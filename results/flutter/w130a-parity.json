@@ -31,5 +31,5 @@
       2400
     ]
   ],
-  "reference": "/home/user/acos/fixtures/reference-device/flutter-hello/screenshot_initial.png"
+  "reference": "/home/user/acos/crates/acos-jni/../../fixtures/reference-device/flutter-hello/screenshot_initial.png"
 }
