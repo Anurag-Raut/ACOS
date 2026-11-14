@@ -97,14 +97,21 @@ text-field name (§5.1) and the Anki device state (§5.2).
 
 **Negative twins** (`scenarios/negative/refapp-*-wrong`, one per scenario) — both sides must fail:
 
-| twin | ACOS | phone | first failing step |
-|---|---|---|---|
-| `refapp-home-wrong` | fail | fail | 7 on both |
-| `refapp-tabs-wrong` | fail | fail | 7 on both (+12, the Anki card) |
-| `refapp-settings-wrong` | fail | fail | 12 on both |
-| the other six | fail | fail | the same wrongly-asserted step on both sides |
+| twin | ACOS first fail | phone first fail |
+|---|---|---|
+| `refapp-home-wrong` | 7 | 7 |
+| `refapp-tabs-wrong` | 7 | 7 (+12, the Anki card) |
+| `refapp-settings-wrong` | 12 | 12 |
+| `refapp-kanji-wrong` | 19 | 19 |
+| `refapp-recognition-wrong` | 28 | 28 |
+| `refapp-support-wrong` | 13 | 13 |
+| `refapp-search-wrong` | 16 | 7 — the field-label step (§5.1) fails first |
+| `refapp-lesson-wrong` | 10 | 7 — the Anki card (§5.2) fails first |
+| `refapp-backstack-wrong` | 23 | 13 — the token field (§5.1) fails first |
 
-No negative twin passes on either side, so the twins are still wrong for the right reason.
+**All nine fail on both sides**; six at the same step, and the three whose positive twin is affected
+by §5.1/§5.2 fail *earlier* on the phone — the wrongly-asserted step still fails, so a twin never
+turns into a pass.
 
 Evidence: `results/phone/refapp-f344272/<scenario>/phone/observations.json` +
 `phone/screenshot-NN-*.png` (360 px wide, 256-colour PNG), the ACOS side in `<scenario>/acos/observations.json`
