@@ -1,0 +1,27 @@
+acos      : /home/user/.paseo/worktrees/3oxa6xao/gr4/.cache/gr4-target/release/acos
+acos-mcp  : /home/user/.paseo/worktrees/3oxa6xao/gr4/.cache/gr4-target/release/acos-mcp
+roots     : /home/user
+artifacts : /home/user/.acos-mcp-artifacts
+scope     : user
+
+dry run: claude mcp add --scope user acos --env ACOS_BIN=/home/user/.paseo/worktrees/3oxa6xao/gr4/.cache/gr4-target/release/acos --env ACOS_ALLOWED_ROOTS=/home/user --env ACOS_ARTIFACTS_DIR=/home/user/.acos-mcp-artifacts -- /home/user/.paseo/worktrees/3oxa6xao/gr4/.cache/gr4-target/release/acos-mcp 
+
+Other MCP clients (Claude Desktop, Cursor, Cline, Continue, Zed, ...) accept an
+mcpServers entry like this:
+
+{
+  "mcpServers": {
+    "acos": {
+      "command": "/home/user/.paseo/worktrees/3oxa6xao/gr4/.cache/gr4-target/release/acos-mcp",
+      "args": [],
+      "env": {
+        "ACOS_BIN": "/home/user/.paseo/worktrees/3oxa6xao/gr4/.cache/gr4-target/release/acos",
+        "ACOS_ALLOWED_ROOTS": "/home/user",
+        "ACOS_ARTIFACTS_DIR": "/home/user/.acos-mcp-artifacts"
+      }
+    }
+  }
+}
+
+Then ask the agent to call acos_help (or read the resource acos://guide) before
+its first ACOS call: it returns the whole agent guide.
