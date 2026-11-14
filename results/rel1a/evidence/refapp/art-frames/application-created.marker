@@ -1,0 +1,9 @@
+package=com.refapp
+application=com.refapp.app.MainApplication
+application_classloader_is_apk=true
+application_base=com.refapp//data/app/refapp-dev-f344272-x86_64-release-unsigned.apk
+instrumentation=android.app.Instrumentation
+instrumentation_source=framework (bind request instrumentationName=null)
+app_flags=0x10c8be44
+app_flags_source=manifest
+sourceDir=/data/app/refapp-dev-f344272-x86_64-release-unsigned.apk
