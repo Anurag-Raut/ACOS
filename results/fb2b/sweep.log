@@ -1,0 +1,34 @@
+######## GATES
+OK     v2-art-counter                     status=pass             want=pass             code=none rc=0 4s
+OK     w22-counter-reset                  status=pass             want=pass             code=none rc=0 2s
+OK     w54-dialog-pixels                  status=pass             want=pass             code=none rc=0 3s
+OK     w42-back-frame                     status=pass             want=pass             code=none rc=0 1s
+OK     w15-dialog-menu                    status=pass             want=pass             code=none rc=0 1s
+OK     form-validation                    status=pass             want=pass             code=none rc=0 7s
+OK     T03-render-good                    status=pass             want=pass             code=none rc=0 0s
+OK     v1-offscreen-pager                 status=pass             want=pass             code=none rc=0 1s
+OK     w7-insets-report                   status=pass             want=pass             code=none rc=0 1s
+OK     se1-expect-change-tap              status=pass             want=pass             code=none rc=0 1s
+OK     T03-render-wrong                   status=fail             want=fail             code=ASSERTION_FAILED rc=1 1s
+OK     w7-insets-carve-negative           status=fail             want=fail             code=ASSERTION_FAILED rc=1 0s
+OK     se1-expect-change-noop             status=fail             want=fail             code=ASSERTION_FAILED rc=1 1s
+OK     offscreen-pager-visible            status=fail             want=fail             code=ELEMENT_OFFSCREEN rc=1 0s
+OK     p11-progress-timeout               status=timeout          want=timeout          code=TIMEOUT rc=1 3s
+
+== summary (/home/user/.paseo/worktrees/3oxa6xao/gr4/.cache/fb2/gates/summary.tsv)
+OK=15 FAIL=0
+
+######## REFAPP
+OK     refapp-home                         status=pass             want=pass             code=none rc=0 7s
+OK     refapp-tabs                         status=pass             want=pass             code=none rc=0 10s
+OK     refapp-settings                     status=pass             want=pass             code=none rc=0 12s
+OK     refapp-search                       status=pass             want=pass             code=none rc=0 11s
+OK     refapp-lesson                       status=pass             want=pass             code=none rc=0 12s
+OK     refapp-home-wrong                   status=fail             want=fail             code=ASSERTION_FAILED rc=1 5s
+OK     refapp-tabs-wrong                   status=fail             want=fail             code=ASSERTION_FAILED rc=1 5s
+OK     refapp-settings-wrong               status=fail             want=fail             code=ASSERTION_FAILED rc=1 5s
+OK     refapp-search-wrong                 status=fail             want=fail             code=ASSERTION_FAILED rc=1 8s
+OK     refapp-lesson-wrong                 status=fail             want=fail             code=ASSERTION_FAILED rc=1 6s
+
+== summary (/home/user/.paseo/worktrees/3oxa6xao/gr4/.cache/fb2/refapp/summary.tsv)
+OK=10 FAIL=0
