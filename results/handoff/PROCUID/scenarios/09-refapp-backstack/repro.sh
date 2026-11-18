@@ -3,6 +3,6 @@
 set -eu
 acos verify \
   --apk /home/user/acos/.cache/refapp/refapp-dev-f344272-x86_64-release-unsigned.apk \
-  --scenario /home/user/.t3/worktrees/acos/t3-8e08fc7d-641fdb5b7092eb8a/scenarios/refapp-backstack.yaml \
+  --scenario /home/user/.t3/worktrees/acos/t3-ca5420a3-71bbf9dbb1a182eb/scenarios/refapp-backstack.yaml \
   --artifacts "${1:?usage: sh repro.sh <new-artifacts-dir>}" \
   --required-fidelity art-reference
