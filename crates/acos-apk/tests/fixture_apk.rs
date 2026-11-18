@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use acos_apk::{Apk, ComponentKind};
+use acos_test_support::require_prereq;
 
 fn data(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -137,11 +138,16 @@ fn refapp_apk_reports_its_alias_launcher() {
 
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../.cache/refapp/refapp-dev-f344272-x86_64-release-unsigned.apk");
-    if !path.is_file() {
-        eprintln!(
-            "SKIP refapp_apk_reports_its_alias_launcher: {} missing",
+    if require_prereq(
+        path.is_file(),
+        "refapp_apk_reports_its_alias_launcher",
+        &format!(
+            "{} is missing — put the RefApp release APK there (.cache/refapp)",
             path.display()
-        );
+        ),
+    )
+    .is_none()
+    {
         return;
     }
     let apk = Apk::open(&path).expect("open refapp");
