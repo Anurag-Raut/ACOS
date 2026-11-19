@@ -720,10 +720,15 @@ mod tests {
         // is printed with its reason (run with --nocapture to see it).
         let refapp = repo_path(".cache/refapp/refapp-dev-f344272-x86_64-release-unsigned.apk");
         if !refapp.is_file() {
-            eprintln!(
-                "SKIP real_apks_resolve_like_aapt2_could_not (RefApp half): {} is absent; \
-                 documented environment gap (the APK is not in git)",
-                refapp.display()
+            acos_test_support::require_prereq(
+                false,
+                "real_apks_resolve_like_aapt2_could_not (RefApp half)",
+                &format!(
+                    "{} is absent — link the read-only RefApp cache (\
+                     .cache/refapp -> /home/user/acos/.cache/refapp) or set \
+                     ACOS_ALLOW_ART_SKIP=1 for a counted skip",
+                    refapp.display()
+                ),
             );
             return;
         }
