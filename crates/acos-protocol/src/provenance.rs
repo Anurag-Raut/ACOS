@@ -558,7 +558,11 @@ mod tests {
             .filter(|path| path.extension().is_some_and(|extension| extension == "apk"))
             .find(|path| path.is_file());
         let Some(apk) = refapp else {
-            eprintln!("SKIP refapp timing: .cache/refapp has no APK");
+            let _ = acos_test_support::require_prereq(
+                false,
+                "a_warm_launch_of_the_refapp_apk_pays_no_digest",
+                ".cache/refapp has no APK — put the RefApp release APK there",
+            );
             return;
         };
         let cold = std::time::Instant::now();
