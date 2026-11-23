@@ -1,7 +1,0 @@
-package=com.refapp.app
-activity=com.refapp.app.MainActivity
-lifecycle=onCreate,onStart,onResume
-resumed=true
-called=true
-stopped=false
-window=com.android.internal.policy.PhoneWindow@2cac0d1
