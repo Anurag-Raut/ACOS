@@ -91,12 +91,24 @@ struct HeldArtSession {
     /// guest (`SESSION_REPLACED`) without breaking live viewers on idempotent
     /// relaunch. Read and rotated only under `session`.
     guest_token: Mutex<String>,
+    /// Last `guest_token` successfully persisted to the live-view registry
+    /// (distinct from `guest_token`, which stays rotated even when a registry
+    /// write fails so stale requests are never re-enabled).
+    published_guest_token: Mutex<PublishedGuestToken>,
     /// Default verb settle inherited by `observe*`/input verbs when `settle`
     /// is omitted (`"content"` if launched with `settle: "content"`, else `"strict"`).
     default_settle: Mutex<&'static str>,
     /// `Mutex` because two connections may address the same session id; the
     /// guest takes one command at a time.
     session: Mutex<ArtSession>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum PublishedGuestToken {
+    #[default]
+    Unpublished,
+    Published(String),
+    Gone,
 }
 
 impl HeldArtSession {
@@ -160,6 +172,27 @@ impl HeldArtSession {
             &mut self.guest_token.lock().unwrap_or_else(|e| e.into_inner()),
             new_launch_token(),
         )
+    }
+
+    fn published_guest_token_state(&self) -> PublishedGuestToken {
+        self.published_guest_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn published_guest_token(&self) -> Option<String> {
+        match self.published_guest_token_state() {
+            PublishedGuestToken::Published(token) => Some(token),
+            PublishedGuestToken::Unpublished | PublishedGuestToken::Gone => None,
+        }
+    }
+
+    fn set_published_guest_token(&self, state: PublishedGuestToken) {
+        *self
+            .published_guest_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = state;
     }
 
     /// Renew and return this session's launch token (SERVELEAK2/F3).
@@ -357,11 +390,20 @@ impl ServeEngine {
 
     /// VIEW1a: publish one ready session to the live-view registry.
     fn publish_live(&self, id: &str, held: &HeldArtSession, session: &ArtSession) {
-        if let Err(error) = self.live.write(&self.live_entry(id, held, session)) {
-            eprintln!(
-                "acos serve: live view: cannot publish session {id} to {}: {error}",
-                self.live.dir().display()
-            );
+        let entry = self.live_entry(id, held, session);
+        let token = entry.launch_token.clone();
+        match self.live.write(&entry) {
+            Ok(_) => {
+                if let Some(token) = token {
+                    held.set_published_guest_token(PublishedGuestToken::Published(token));
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "acos serve: live view: cannot publish session {id} to {}: {error}",
+                    self.live.dir().display()
+                );
+            }
         }
     }
 
@@ -421,21 +463,44 @@ impl ServeEngine {
     ) -> Result<Value, BackendError> {
         // A refused request never touches the guest, so it keeps its identity.
         reset_bind(args)?;
-        let old = held.rotate_guest_token();
+        let _ = held.rotate_guest_token();
         let outcome = reset(session, &held.artifacts, args);
         // Also after a failed relaunch: the old guest is gone either way.
         let entry = self.live_entry(id, held, session);
-        if let Err(error) = self.live.replace_if_token(&entry, &old) {
-            eprintln!("acos serve: live view: cannot republish session {id}: {error}");
+        let new_token = entry.launch_token.clone();
+        let publish_result = match held.published_guest_token_state() {
+            PublishedGuestToken::Unpublished => self.live.write(&entry).map(|_| true),
+            PublishedGuestToken::Published(ref expected) => {
+                self.live.replace_if_token(&entry, expected)
+            }
+            PublishedGuestToken::Gone => return outcome,
+        };
+        match publish_result {
+            Ok(true) => {
+                if let Some(token) = new_token {
+                    held.set_published_guest_token(PublishedGuestToken::Published(token));
+                }
+            }
+            Ok(false) => {
+                // Entry on disk is already removed or owned by a replacement
+                // session; stop trying to replace or remove it.
+                held.set_published_guest_token(PublishedGuestToken::Gone);
+            }
+            Err(error) => {
+                eprintln!("acos serve: live view: cannot republish session {id}: {error}");
+            }
         }
         outcome
     }
 
     /// VIEW1a: refresh a session's `activity` in the registry.
     fn refresh_live_activity(&self, id: &str, held: &HeldArtSession, session: &ArtSession) {
+        let Some(published) = held.published_guest_token() else {
+            return;
+        };
         if let Err(error) =
             self.live
-                .update_activity_if_token(id, Some(&held.guest_token()), session.activity())
+                .update_activity_if_token(id, Some(&published), session.activity())
         {
             eprintln!("acos serve: live view: cannot update session {id} activity: {error}");
         }
@@ -1205,6 +1270,7 @@ impl ServeEngine {
                     started_ms: Mutex::new(0),
                     launch_token: Mutex::new(String::new()),
                     guest_token: Mutex::new(new_launch_token()),
+                    published_guest_token: Mutex::new(PublishedGuestToken::default()),
                     default_settle: Mutex::new(default_settle),
                     session: Mutex::new(session),
                 });
@@ -1263,10 +1329,15 @@ impl ServeEngine {
                 .remove(id);
             // Lock the session before removing its registry entry so an
             // in-flight `call_art`/`panel_rotate` finishes its registry update
-            // first, and gate removal by `guest_token` so a concurrent
-            // replacement session's registry entry is never deleted.
+            // first, and gate removal by the published guest token so failed
+            // reset writes still clean up cleanly without touching replacements.
             let mut session = held.session.lock().unwrap_or_else(|e| e.into_inner());
-            self.live.remove_if_token(id, Some(&held.guest_token()));
+            if let Some(published) = held.published_guest_token() {
+                self.live.remove_if_token(id, Some(&published));
+            }
+            // Also when nothing was ever published: a late reset on this held
+            // session must not create an entry now.
+            held.set_published_guest_token(PublishedGuestToken::Gone);
             let report = session.teardown();
             // GL1: name the destruction path and prove the *session*, not just
             // the spawned process group, is gone. `lifecycle` = the guest ended
@@ -1839,11 +1910,13 @@ impl ServeEngine {
             Ok(result) => {
                 self.refresh_live_activity(id, held, &session);
                 if tool == "panel_rotate" {
-                    let _ = self.live.update_display_if_token(
-                        id,
-                        Some(&held.guest_token()),
-                        session.display_size(),
-                    );
+                    if let Some(published) = held.published_guest_token() {
+                        let _ = self.live.update_display_if_token(
+                            id,
+                            Some(&published),
+                            session.display_size(),
+                        );
+                    }
                 }
                 Envelope::pass(
                     request_id,
@@ -7103,6 +7176,7 @@ mod tests {
             started_ms: Mutex::new(0),
             launch_token: Mutex::new(String::new()),
             guest_token: Mutex::new(new_launch_token()),
+            published_guest_token: Mutex::new(PublishedGuestToken::default()),
             default_settle: Mutex::new("strict"),
             session: Mutex::new(session),
         });
@@ -7112,19 +7186,20 @@ mod tests {
             assert_eq!(reads.len(), 1);
             reads[0].doc["launch_token"].as_str().unwrap().to_string()
         };
-        let ctl = |token: &str| {
-            let envelope = engine.call_art(
+        let ctl_env = |token: &str| {
+            engine.call_art(
                 "r",
                 "s_reset",
                 &held,
                 "acos_service_ctl",
                 &json!({"module": "intents", "op": "list", "expected_launch_token": token}),
                 &[],
-            );
-            serde_json::to_string(&envelope).unwrap()
+            )
         };
+        let ctl = |token: &str| serde_json::to_string(&ctl_env(token)).unwrap();
         let first = published();
-        assert!(!ctl(&first).contains("SESSION_REPLACED"));
+        let first_reply = ctl_env(&first);
+        assert!(first_reply.ok(), "{first_reply:?}");
 
         // A refused reset leaves the guest, and its identity, alone.
         let refused = engine.call_art(
@@ -7144,7 +7219,8 @@ mod tests {
         assert_ne!(second, first);
         assert_eq!(second, held.guest_token());
         assert!(ctl(&first).contains("SESSION_REPLACED"));
-        assert!(!ctl(&second).contains("SESSION_REPLACED"));
+        let second_reply = ctl_env(&second);
+        assert!(second_reply.ok(), "{second_reply:?}");
 
         // An op that arrives while the session is busy resetting.
         std::thread::scope(|scope| {
@@ -7159,7 +7235,9 @@ mod tests {
         });
 
         // A destroyed entry is not recreated by a late republish.
-        engine.live.remove_if_token("s_reset", Some(&held.guest_token()));
+        engine
+            .live
+            .remove_if_token("s_reset", held.published_guest_token().as_deref());
         engine
             .reset_guest(
                 "s_reset",
@@ -7171,6 +7249,91 @@ mod tests {
         assert!(crate::live_registry::read_entries(&dir.join("live")).is_empty());
 
         held.session.lock().unwrap().close().expect("close");
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_recovers_live_registry_after_failed_publication() {
+        use crate::engine::art::tests::{art_bin_env_lock, fake_art_binary};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = fb2_scratch("serve-reset-recover");
+        let script = fake_art_binary(&dir);
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        let _art_bin = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let live_dir = dir.join("live");
+        let mut engine = test_serve_engine(dir.join("art-sessions"));
+        engine.live = crate::live_registry::LiveRegistry::at(live_dir.clone());
+        let session = ArtSession::start(&apk, &dir).expect("fake session starts");
+        let held = Arc::new(HeldArtSession {
+            apk: apk.clone(),
+            artifacts: dir.clone(),
+            trust: Trust::Trusted,
+            label: Mutex::new(String::new()),
+            device_name: Mutex::new(None),
+            started_ms: Mutex::new(0),
+            launch_token: Mutex::new(String::new()),
+            guest_token: Mutex::new(new_launch_token()),
+            published_guest_token: Mutex::new(PublishedGuestToken::default()),
+            default_settle: Mutex::new("strict"),
+            session: Mutex::new(session),
+        });
+        engine.publish_live("s_rec", &held, &held.session.lock().unwrap());
+        let published = || -> String {
+            let reads = crate::live_registry::read_entries(&live_dir);
+            assert_eq!(reads.len(), 1);
+            reads[0].doc["launch_token"].as_str().unwrap().to_string()
+        };
+        let first = published();
+
+        // Fail registry writes during reset: active guest_token must still
+        // rotate (refusing `first`), while `published_guest_token` stays `first`.
+        std::fs::set_permissions(&live_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let reset1 = engine.call_art("r", "s_rec", &held, "acos_reset", &json!({}), &[]);
+        std::fs::set_permissions(&live_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(reset1.ok(), "{reset1:?}");
+        let second_active = held.guest_token();
+        assert_ne!(second_active, first);
+        assert_eq!(published(), first);
+        let stale_reply = engine.call_art(
+            "r",
+            "s_rec",
+            &held,
+            "acos_service_ctl",
+            &json!({"module": "intents", "op": "list", "expected_launch_token": first}),
+            &[],
+        );
+        assert!(serde_json::to_string(&stale_reply)
+            .unwrap()
+            .contains("SESSION_REPLACED"));
+
+        // Once writes recover, a subsequent reset compares against `first` and
+        // replaces the stale entry on disk.
+        let reset2 = engine.call_art("r", "s_rec", &held, "acos_reset", &json!({}), &[]);
+        assert!(reset2.ok(), "{reset2:?}");
+        let third = published();
+        assert_ne!(third, first);
+        assert_ne!(third, second_active);
+        assert_eq!(third, held.guest_token());
+
+        // A failed reset immediately before destroy must still remove the disk entry.
+        std::fs::set_permissions(&live_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let reset3 = engine.call_art("r", "s_rec", &held, "acos_reset", &json!({}), &[]);
+        std::fs::set_permissions(&live_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(reset3.ok(), "{reset3:?}");
+        assert_eq!(published(), third);
+        engine
+            .art
+            .lock()
+            .unwrap()
+            .insert("s_rec".into(), Arc::clone(&held));
+        let destroy = engine.call_destroy("r", "s_rec", &json!({}), &test_call_ctx(&dir));
+        assert!(destroy.ok(), "{destroy:?}");
+        assert!(crate::live_registry::read_entries(&live_dir).is_empty());
+
         std::env::remove_var("ACOS_ART_BIN");
         let _ = std::fs::remove_dir_all(&dir);
     }

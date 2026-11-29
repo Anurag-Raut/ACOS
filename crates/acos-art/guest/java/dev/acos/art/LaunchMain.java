@@ -4026,31 +4026,80 @@ public final class LaunchMain {
      */
     static final java.util.concurrent.ConcurrentHashMap<Integer, IBinder> sResultRequesters =
             new java.util.concurrent.ConcurrentHashMap<Integer, IBinder>();
-
     /**
-     * Remember the requester of an implicit share / view / pick intent the host
-     * accepted: `startActivity(…, Intent, resolvedType, IBinder resultTo,
-     * String resultWho, int requestCode, …)`.
+     * Guards `sResultRequesters` against racing with `acos-result-watcher`:
+     * the host records a capture before `startActivity` returns here, so an
+     * answer can arrive before the requester is stored.
      */
-    static void rememberResultRequester(java.lang.reflect.Method m, Object[] a,
-            android.content.Intent intent) {
-        String action = intent.getAction();
-        if (intent.getComponent() != null || action == null
-                || !action.startsWith("android.intent.action.")) {
-            return;
-        }
+    static final Object sResultRoutingLock = new Object();
+    static int sPendingStarts = 0;
+    /** The host's private success code for a captured start (`ams.rs`). */
+    static final int START_SUCCESS_CAPTURED = 99;
+
+    static IBinder extractRequester(java.lang.reflect.Method m, Object[] a) {
+        if (m == null || a == null) return null;
         Class<?>[] types = m.getParameterTypes();
         boolean afterIntent = false;
-        for (int i = 0; i + 2 < types.length; i++) {
+        for (int i = 0; i + 2 < types.length && i + 2 < a.length; i++) {
             if (types[i] == android.content.Intent.class) {
                 afterIntent = true;
             } else if (afterIntent && types[i] == IBinder.class) {
-                if (a[i] instanceof IBinder && a[i + 2] instanceof Integer
-                        && (Integer) a[i + 2] >= 0) {
-                    sResultRequesters.put((Integer) a[i + 2], (IBinder) a[i]);
-                }
-                return;
+                return (a[i] instanceof IBinder) ? (IBinder) a[i] : null;
             }
+        }
+        return null;
+    }
+
+    static int extractRequestCode(java.lang.reflect.Method m, Object[] a) {
+        if (m == null || a == null) return -1;
+        Class<?>[] types = m.getParameterTypes();
+        boolean afterIntent = false;
+        for (int i = 0; i + 2 < types.length && i + 2 < a.length; i++) {
+            if (types[i] == android.content.Intent.class) {
+                afterIntent = true;
+            } else if (afterIntent && types[i] == IBinder.class) {
+                return (a[i + 2] instanceof Integer) ? (Integer) a[i + 2] : -1;
+            }
+        }
+        return -1;
+    }
+
+    static void beginPendingStart() {
+        synchronized (sResultRoutingLock) {
+            sPendingStarts++;
+        }
+    }
+
+    /**
+     * Only a start the host captured claims its request code: an accepted start
+     * of an installed activity, or a refused one, leaves the entry alone.
+     */
+    static void finishPendingStart(boolean captured, IBinder requester, int requestCode) {
+        synchronized (sResultRoutingLock) {
+            if (captured) {
+                sResultRequesters.put(requestCode, requester);
+            }
+            sPendingStarts--;
+            sResultRoutingLock.notifyAll();
+        }
+    }
+
+    static IBinder resolveResultTarget(int requestCode) {
+        synchronized (sResultRoutingLock) {
+            long deadline = System.currentTimeMillis() + 5000L;
+            while (sPendingStarts > 0) {
+                long remaining = deadline - System.currentTimeMillis();
+                if (remaining <= 0) {
+                    break;
+                }
+                try {
+                    sResultRoutingLock.wait(remaining);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            return sResultRequesters.get(requestCode);
         }
     }
 
@@ -4112,11 +4161,28 @@ public final class LaunchMain {
                                 // Record it host-side first (W35 decodes the
                                 // Intent and `AmsState` records the launch),
                                 // then deliver what AMS would deliver.
-                                Object result;
+                                IBinder requester = extractRequester(m, a);
+                                int requestCode = extractRequestCode(m, a);
+                                boolean mayCapture = intent.getComponent() == null
+                                        && requester != null && requestCode >= 0;
+                                if (mayCapture) beginPendingStart();
+                                boolean captured = false;
+                                Object result = null;
                                 try {
-                                    result = m.invoke(delegate, a);
-                                } catch (java.lang.reflect.InvocationTargetException e) {
-                                    throw e.getCause() == null ? e : e.getCause();
+                                    try {
+                                        result = m.invoke(delegate, a);
+                                    } catch (java.lang.reflect.InvocationTargetException e) {
+                                        throw e.getCause() == null ? e : e.getCause();
+                                    }
+                                    captured = Integer.valueOf(START_SUCCESS_CAPTURED)
+                                            .equals(result);
+                                    // The app sees `START_SUCCESS`, as from a
+                                    // device's share sheet or picker.
+                                    if (captured) result = Integer.valueOf(0);
+                                } finally {
+                                    if (mayCapture) {
+                                        finishPendingStart(captured, requester, requestCode);
+                                    }
                                 }
                                 int code = (result instanceof Integer) ? (Integer) result : 0;
                                 if (code != 0) {
@@ -4127,7 +4193,6 @@ public final class LaunchMain {
                                     System.out.flush();
                                     return result;
                                 }
-                                rememberResultRequester(m, a, intent);
                                 android.content.ComponentName target = intent.getComponent();
                                 if (target != null
                                         && !sPkg.equals(target.getPackageName())) {
@@ -7059,7 +7124,7 @@ public final class LaunchMain {
      */
     static boolean deliverScriptedResult(int requestCode, int resultCode,
             android.content.Intent data) throws Throwable {
-        IBinder token = sResultRequesters.get(requestCode);
+        IBinder token = resolveResultTarget(requestCode);
         // Never hand one activity another's result.
         if (token != null && !activityIsLive(token)) return false;
         if (token == null) token = sCurrentToken;

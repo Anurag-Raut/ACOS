@@ -1127,19 +1127,15 @@ pub const START_CANCELED: i32 = 2;
 /// `Instrumentation.checkStartActivityResult` throws `ActivityNotFoundException`.
 pub const START_NOT_FOUND: i32 = -91;
 
-/// The start code for a captured intent.
+/// The start code for a captured intent a **guest** started.
 ///
-/// `START_SUCCESS` is what the framework would return for
-/// `startActivityForResult`; `START_RETURN_INTENT_TO_CALLER` would tell the
-/// caller nobody handled it, which is wrong here — the capture target *did*
-/// accept the intent (and will answer if a result was scripted), so the app
-/// gets the normal "it was handled" path and the reply says `captured`.
-const START_SUCCESS_CAPTURED: i32 = 0;
-
-fn capture_start_success(record: &crate::intents::CapturedIntent) -> i32 {
-    let _ = record;
-    START_SUCCESS_CAPTURED
-}
+/// Private to ACOS and inside the framework's success range. The guest harness
+/// (`LaunchMain.START_SUCCESS_CAPTURED`) learns from it that this start was
+/// captured, so only this one may claim its request code for the scripted
+/// result, and hands the app `START_SUCCESS`: the capture target accepted the
+/// intent and the control reply says `captured`. Host-originated starts get
+/// plain [`START_SUCCESS`].
+pub const START_SUCCESS_CAPTURED: i32 = 99;
 /// `Service.START_NOT_STICKY`.
 pub const START_NOT_STICKY: i32 = 2;
 
@@ -2189,7 +2185,10 @@ impl AmsState {
                                 prompts.record_captured_intent(&record);
                             }
                         }
-                        Ok(capture_start_success(&record))
+                        Ok(match origin {
+                            LaunchOrigin::Guest => START_SUCCESS_CAPTURED,
+                            LaunchOrigin::Host => START_SUCCESS,
+                        })
                     }
                     None => {
                         let action = intent.action.as_deref().unwrap_or("");
