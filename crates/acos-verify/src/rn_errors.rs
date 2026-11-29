@@ -713,18 +713,32 @@ fn logbox_frames(texts: &[&str]) -> Vec<JsFrame> {
 /// best-effort name and message. An error quoted inside other text, an array
 /// (`[ ... ]`) or a plain object holding an error does not start with one.
 fn console_error_object(text: &str) -> Option<JsError> {
+    let record = without_devtools_stack(text);
+    let (name, message, component_stack) = whole_error_object(record)
+        .or_else(|| leading_error(record).map(|(name, message)| (name, message, None)))?;
+    Some(stackless_error(text, name, message, component_stack))
+}
+
+/// The record without the fake `Stack` error React DevTools appends to it.
+fn without_devtools_stack(text: &str) -> &str {
     static DEVTOOLS_STACK: OnceLock<Regex> = OnceLock::new();
-    let mut record = text.trim_end();
+    let record = text.trim_end();
     let appended = re(
         &DEVTOOLS_STACK,
         r"(?s), \{ \[Stack(?::[^\]]*)?\]\s+name: 'Stack'.*\}$",
     );
-    if let Some(found) = appended.find(record) {
-        record = &record[..found.start()];
-    }
-    let (name, message, component_stack) = whole_error_object(record)
-        .or_else(|| leading_error(record).map(|(name, message)| (name, message, None)))?;
-    Some(JsError {
+    appended
+        .find(record)
+        .map_or(record, |found| &record[..found.start()])
+}
+
+fn stackless_error(
+    text: &str,
+    name: String,
+    message: String,
+    component_stack: Option<String>,
+) -> JsError {
+    JsError {
         name,
         message,
         frames: Vec::new(),
@@ -734,7 +748,36 @@ fn console_error_object(text: &str) -> Option<JsError> {
         log_tail: tail(text),
         symbolicated: false,
         symbolication_reason: Some("React Native logged the error without a stack".to_string()),
-    })
+    }
+}
+
+/// The last resort for an `E ReactNativeJS` record that opens like a printed
+/// error but whose name no other parser knows (`error.name` is free text: `A`,
+/// `Failure`): it counts, with a best-effort name and message, so `none: true`
+/// cannot pass over it. The name must touch the bracket and be followed by
+/// `: `. A name that is more than a dotted identifier (spaces, punctuation)
+/// counts only when the record also closes like one object. The console's own
+/// `[Function: name]` is not an error.
+fn unrecognized_error_record(text: &str) -> Option<JsError> {
+    static HEAD: OnceLock<Regex> = OnceLock::new();
+    let record = without_devtools_stack(text);
+    let c = re(
+        &HEAD,
+        r#"^(?:\{ )?\[(?P<name>[^\s\[\]'"][^\[\]\n]*?): (?P<msg>[^\n]*)"#,
+    )
+    .captures(record)?;
+    let name = &c["name"];
+    let identifier = !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.chars().all(|c| c.is_alphanumeric() || "_$.".contains(c));
+    if name == "Function" || (!identifier && !record.ends_with([']', '}'])) {
+        return None;
+    }
+    let message = strip_engine(c["msg"].trim_end_matches([']', '}', ' ']));
+    let component_stack = record
+        .starts_with('{')
+        .then(|| inspected_component_stack(record))
+        .flatten();
+    Some(stackless_error(text, name.to_string(), message, component_stack))
 }
 
 /// `(name, message, component stack)` of a record that is one error object.
@@ -893,6 +936,11 @@ fn classify(block: &Block) -> Option<Event> {
     }
     if block.tag.starts_with("ReactNativeJS") {
         if let Some(error) = error_stack_text(text) {
+            return Some(Event::Js(error));
+        }
+    }
+    if block.tag == JS_TAG {
+        if let Some(error) = unrecognized_error_record(text) {
             return Some(Event::Js(error));
         }
     }
@@ -1974,6 +2022,42 @@ mod tests {
             let error = state.js_error.clone().unwrap_or_else(|| panic!("dropped: {line}"));
             assert_eq!((error.name.as_str(), error.message.as_str()), (name, message), "{line}");
             assert!(matches!(check(&none, &state, false), JsCheck::Fail(_)), "{line}");
+        }
+    }
+
+    /// `error.name` is free text: a record that opens like a printed error is
+    /// one even when no parser knows the name.
+    #[test]
+    fn a_bracketed_record_with_an_unknown_name_is_still_an_error() {
+        let none = assertion("{none: true}");
+        for (line, name, message) in [
+            ("[A: x], [B: y]", "A", "x], [B: y"),
+            ("[A: x]", "A", "x"),
+            ("[A: x], { [Stack] name: 'Stack' }", "A", "x"),
+            ("{ [A: x] code: 1 }", "A", "x] code: 1"),
+            ("[Failure: boom] while saving", "Failure", "boom] while saving"),
+            ("[app.Failure: boom]", "app.Failure", "boom"),
+            ("[My Failure: boom]", "My Failure", "boom"),
+            ("[Auth/Error (v2): boom]", "Auth/Error (v2)", "boom"),
+        ] {
+            let state = parse_logs(&js(LogLevel::Error, line));
+            let error = state.js_error.clone().unwrap_or_else(|| panic!("dropped: {line}"));
+            assert_eq!((error.name.as_str(), error.message.as_str()), (name, message), "{line}");
+            assert!(matches!(check(&none, &state, false), JsCheck::Fail(_)), "{line}");
+        }
+        // only an error-level `ReactNativeJS` record, and never other text
+        assert!(parse_logs(&js(LogLevel::Warn, "[A: x]")).is_empty());
+        assert!(parse_logs(&[rec(1, LogLevel::Error, "ReactNative", "[A: x]")]).is_empty());
+        for line in [
+            "plain text",
+            "failed: [A: x]",
+            "[A] x: y",
+            "[ A: x ]",
+            "[Function: onPress]",
+            "[sync step: failed] retrying",
+            "[12:00:01] boot: ok",
+        ] {
+            assert!(parse_logs(&js(LogLevel::Error, line)).is_empty(), "{line}");
         }
     }
 

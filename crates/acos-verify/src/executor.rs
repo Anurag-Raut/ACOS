@@ -2381,6 +2381,9 @@ struct JsObservation {
     unread_screen: Option<BackendError>,
     /// The read ended after the step's deadline: it cannot pass the step.
     late: bool,
+    /// The deadline cut a read off, or left no time to start it: what was not
+    /// read proves nothing.
+    incomplete: bool,
 }
 
 impl JsObservation {
@@ -2428,6 +2431,7 @@ impl JsObservation {
             screen,
             unread_screen: unread.filter(|_| wait.assertion.none == Some(true)),
             late: false,
+            incomplete: false,
         }
     }
 
@@ -2457,8 +2461,8 @@ const DEFAULT_TREE_SETTLE: Duration = Duration::from_millis(1500);
 /// that read is returned marked `late`, and can only fail the step. `None`: the
 /// log could not be fetched (`log_failure` says why).
 ///
-/// Every traversal and symbolication gets what is left of the deadline; at
-/// expiry the answer already worked out is reused.
+/// Every traversal, log fetch and symbolication gets what is left of the
+/// deadline; at expiry the answer already worked out is reused.
 fn observe_js_error(
     backend: &mut dyn Backend,
     ui_tree: bool,
@@ -2475,6 +2479,7 @@ fn observe_js_error(
     if bounded {
         // this step's budget never leaks into a later observation
         backend.set_settle_timeout(None);
+        backend.set_read_timeout(None);
     }
     evidence
 }
@@ -2505,29 +2510,43 @@ fn poll_js_error(
     loop {
         // The screen first, then the log: a line the app wrote while the screen
         // was being read belongs to the same evidence. (A first read without a
-        // screen judges what the step's start already collected.)
-        let screen = ui_tree.then(|| {
+        // screen judges what the step's start already collected.) Neither read
+        // starts after the deadline, and each may wait only for what is left.
+        let mut incomplete = ui_tree && expired();
+        let screen = (ui_tree && !incomplete).then(|| {
             backend.set_observation_settle(ObservationSettle::Strict);
             if let Some(left) = left() {
                 backend.set_settle_timeout(
                     (left < DEFAULT_TREE_SETTLE).then(|| (left.as_millis() as u64).max(1)),
                 );
+                backend.set_read_timeout(Some(left.max(Duration::from_millis(1))));
             }
             backend.refresh()
         });
-        let read = screen.is_some() || previous.is_some();
+        let read = ui_tree || previous.is_some();
         if read {
-            match backend.logs_since(*last_log_seq) {
-                Ok(new) => {
-                    for record in new {
-                        *last_log_seq = (*last_log_seq).max(record.seq);
-                        all_logs.push(record);
-                    }
-                    *log_failure = None;
+            if expired() {
+                incomplete = true;
+            } else {
+                if let Some(left) = left() {
+                    backend.set_read_timeout(Some(left.max(Duration::from_millis(1))));
                 }
-                Err(error) => {
-                    *log_failure = Some(error);
-                    return None;
+                match backend.logs_since(*last_log_seq) {
+                    Ok(new) => {
+                        for record in new {
+                            *last_log_seq = (*last_log_seq).max(record.seq);
+                            all_logs.push(record);
+                        }
+                        *log_failure = None;
+                    }
+                    // cut off by this step's deadline, not a lost log stream
+                    Err(error) if error.code() == ErrorCode::Timeout && expired() => {
+                        incomplete = true;
+                    }
+                    Err(error) => {
+                        *log_failure = Some(error);
+                        return None;
+                    }
                 }
             }
         }
@@ -2539,7 +2558,8 @@ fn poll_js_error(
         }
         // Evidence completed after the deadline is not judged over an earlier
         // read, and never passes the step on its own.
-        let late = read && deadline.is_some_and(|deadline| Instant::now() > deadline);
+        let late =
+            incomplete || (read && deadline.is_some_and(|deadline| Instant::now() > deadline));
         if late {
             if let Some(previous) = previous.take() {
                 return finish(previous, symbols);
@@ -2554,6 +2574,7 @@ fn poll_js_error(
         };
         let mut observation = JsObservation::new(&wait, all_logs, screen, retry_after, symbols);
         observation.late = late;
+        observation.incomplete = incomplete;
         let remaining = left().unwrap_or_default();
         if observation.settled(wait.assertion) || remaining.is_zero() {
             return finish(observation, symbols);
@@ -2614,9 +2635,13 @@ fn js_error_step(
     if let (JsCheck::Pass(_), Some(error)) = (&check, &observation.unread_screen) {
         return StepExec::backend_error(error, backend_id, "assert_js_error screen read");
     }
-    if matches!(check, JsCheck::Pass(_)) && observation.late {
+    // Late evidence never passes. With a read missing, only an error that
+    // `none: true` already saw is a verdict.
+    let seen = assertion.none == Some(true) && matches!(check, JsCheck::Fail(_));
+    if (matches!(check, JsCheck::Pass(_)) && observation.late) || (observation.incomplete && !seen)
+    {
         let error = BackendError::Timeout {
-            detail: "the evidence was only complete after `timeout_ms`".to_string(),
+            detail: "the evidence was not complete within `timeout_ms`".to_string(),
         };
         return StepExec::backend_error(&error, backend_id, "assert_js_error");
     }
@@ -7445,6 +7470,15 @@ mod rn_symbolication_tests {
         refreshes: usize,
         /// How long the n-th traversal takes (none: instant).
         delays: std::collections::VecDeque<Duration>,
+        /// How long the n-th log fetch takes (none: instant).
+        log_delays: std::collections::VecDeque<Duration>,
+        /// Reads are cut off at the read timeout; otherwise they ignore it and
+        /// answer late.
+        cuts_reads_off: bool,
+        read_timeout: Option<Duration>,
+        /// The read timeout in force at each traversal and log fetch.
+        screen_timeouts: Vec<Option<Duration>>,
+        log_timeouts: Vec<Option<Duration>>,
         /// When each traversal started.
         read_at: Vec<std::time::Instant>,
         /// Every settle budget the executor set.
@@ -7452,6 +7486,21 @@ mod rn_symbolication_tests {
         log_fetch_fails: bool,
         /// Every tree claims another frame than its observation.
         unbound: bool,
+    }
+
+    impl Screens {
+        fn wait(&self, delay: Duration) -> Result<(), BackendError> {
+            match self.read_timeout.filter(|limit| self.cuts_reads_off && *limit < delay) {
+                Some(limit) => {
+                    std::thread::sleep(limit);
+                    Err(BackendError::Timeout { detail: "read cut off".into() })
+                }
+                None => {
+                    std::thread::sleep(delay);
+                    Ok(())
+                }
+            }
+        }
     }
 
     impl Backend for Screens {
@@ -7473,9 +7522,11 @@ mod rn_symbolication_tests {
         fn refresh(&mut self) -> Result<SessionObservation, BackendError> {
             self.refreshes += 1;
             self.read_at.push(std::time::Instant::now());
-            std::thread::sleep(self.delays.pop_front().unwrap_or_default());
+            self.screen_timeouts.push(self.read_timeout);
+            let delay = self.delays.pop_front().unwrap_or_default();
             let (nodes, logged) = self.reads.pop_front().unwrap_or((Ok(Vec::new()), Vec::new()));
             self.pending.extend(logged);
+            self.wait(delay)?;
             let nodes = nodes.map_err(|()| BackendError::Timeout { detail: "no settle".into() })?;
             let frame = acos_protocol::frame::FrameMeta::new(
                 8, "2026-11-28T00:00:00.000Z", "t", 10, 10, 420, "h", true,
@@ -7498,7 +7549,13 @@ mod rn_symbolication_tests {
         fn set_settle_timeout(&mut self, timeout_ms: Option<u64>) {
             self.budgets.push(timeout_ms);
         }
+        fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+            self.read_timeout = timeout;
+        }
         fn logs_since(&mut self, _since: u64) -> Result<Vec<LogRecord>, BackendError> {
+            self.log_timeouts.push(self.read_timeout);
+            let delay = self.log_delays.pop_front().unwrap_or_default();
+            self.wait(delay)?;
             if self.log_fetch_fails {
                 return Err(BackendError::Timeout { detail: "logd is gone".into() });
             }
@@ -7671,6 +7728,87 @@ mod rn_symbolication_tests {
         let mut backend = Screens::default();
         assert_eq!(judged(&long, &mut backend).status, Status::Pass);
         assert_eq!(backend.budgets, vec![None, None]);
+    }
+
+    /// A slow screen read or log fetch never passes the step, is not followed
+    /// by another read, and a backend that can cut it off holds the step no
+    /// longer than `timeout_ms`.
+    #[test]
+    fn slow_reads_are_bounded_by_the_step_deadline() {
+        const SLOW: Duration = Duration::from_secs(5);
+        let run = |assert: serde_json::Value, backend: &mut Screens| {
+            let assert = assertion(assert);
+            let started = std::time::Instant::now();
+            let (observation, failure) = observed(backend, wait_for(1, None, &assert));
+            let elapsed = started.elapsed();
+            assert!(failure.is_none(), "{failure:?}");
+            assert_eq!(backend.read_timeout, None, "restored after the step");
+            (js_error_step("screens", &assert, observation), elapsed)
+        };
+        let none = serde_json::json!({"none": true, "timeout_ms": 100});
+        let named = serde_json::json!({"name": "TypeError", "timeout_ms": 100});
+        for asserted in [&none, &named] {
+            for slow_screen in [true, false] {
+                for cuts_reads_off in [true, false] {
+                    let delay = if cuts_reads_off { SLOW } else { Duration::from_millis(250) };
+                    let mut backend = Screens { cuts_reads_off, ..Screens::default() };
+                    // late evidence that would satisfy the assertion
+                    if asserted == &named {
+                        backend.reads.push_back((Ok(vec![]), vec![thrown(1, 2)]));
+                    }
+                    if slow_screen {
+                        backend.delays.push_back(delay);
+                    } else {
+                        backend.log_delays.push_back(delay);
+                    }
+                    let (step, elapsed) = run(asserted.clone(), &mut backend);
+                    let case = format!("{asserted} screen={slow_screen} cut={cuts_reads_off}");
+                    assert_eq!(step.status, Status::Timeout, "{case}: {:?}", step.error);
+                    assert_eq!(backend.refreshes, 1, "{case}");
+                    // no log fetch starts once the screen read used the budget
+                    assert_eq!(backend.log_timeouts.len(), usize::from(!slow_screen), "{case}");
+                    for limit in backend.screen_timeouts.iter().chain(&backend.log_timeouts) {
+                        assert!(
+                            limit.is_some_and(|limit| limit <= Duration::from_millis(100)),
+                            "{case}: {limit:?}"
+                        );
+                    }
+                    if cuts_reads_off {
+                        assert!(elapsed < Duration::from_secs(1), "{case}: {elapsed:?}");
+                    }
+                }
+            }
+        }
+
+        // after a read completed in time, a cut-off one leaves that verdict
+        for slow_screen in [true, false] {
+            let mut backend = Screens { cuts_reads_off: true, ..Screens::default() };
+            backend.reads.extend([(Ok(redbox()), vec![]), (Ok(vec![]), vec![])]);
+            let delays = [Duration::ZERO, SLOW];
+            if slow_screen {
+                backend.delays.extend(delays);
+            } else {
+                backend.log_delays.extend(delays);
+            }
+            let (step, elapsed) = run(none.clone(), &mut backend);
+            assert_eq!(step.status, Status::Fail, "{slow_screen}: {:?}", step.error);
+            assert!(step.error.unwrap().message.contains("still reported"));
+            assert_eq!(backend.refreshes, 2);
+            assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+        }
+
+        // an error `none: true` did see stays a failure with the log unread
+        let mut backend = Screens { cuts_reads_off: true, ..Screens::default() };
+        backend.reads.push_back((Ok(redbox()), vec![]));
+        backend.log_delays.push_back(SLOW);
+        let (step, _) = run(none, &mut backend);
+        assert_eq!(step.status, Status::Fail, "{:?}", step.error);
+
+        // no deadline: no read timeout is imposed
+        let mut backend = Screens::default();
+        let (step, _) = run(serde_json::json!({"none": true}), &mut backend);
+        assert_eq!(step.status, Status::Pass);
+        assert_eq!((backend.screen_timeouts, backend.log_timeouts), (vec![None], vec![None]));
     }
 
     #[test]

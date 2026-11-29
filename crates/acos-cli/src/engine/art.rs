@@ -372,6 +372,9 @@ pub struct ArtSession {
     /// receiving a reply; also lets `command_raw` drain stale replies from
     /// legacy peers that do not echo `req_id`.
     unmatched_timeouts: usize,
+    /// A caller's shorter wait for the next replies (`set_read_timeout`);
+    /// `timeout` still caps it.
+    read_timeout: Option<Duration>,
     /// P1: `"fast"`, `"strict"`, or `"content"` for the next input command.
     /// Serve sets it per verb; the default is strict.
     settle_mode: &'static str,
@@ -2424,6 +2427,7 @@ impl ArtSession {
             last_panel_key_event_time: None,
             next_req_id: 1,
             unmatched_timeouts: 0,
+            read_timeout: None,
             settle_mode: "strict",
             default_verb_settle: "strict",
             observation_settle: "strict",
@@ -3452,8 +3456,12 @@ impl ArtSession {
             Ok(Err(error)) => Err(self.session_lost_mut(context, &error.to_string())),
             Err(RecvTimeoutError::Timeout) => Err(BackendError::Timeout {
                 detail: format!(
-                    "{context}: no reply from acos-art within {}s; stderr tail: {}",
-                    reported_budget.as_secs(),
+                    "{context}: no reply from acos-art within {}; stderr tail: {}",
+                    if reported_budget < Duration::from_secs(1) {
+                        format!("{}ms", reported_budget.as_millis())
+                    } else {
+                        format!("{}s", reported_budget.as_secs())
+                    },
                     self.stderr_tail()
                 ),
             }),
@@ -3580,7 +3588,9 @@ impl ArtSession {
                 &format!("bytes={}", line.len()),
             );
         }
-        let timeout = self.timeout;
+        let timeout = self
+            .read_timeout
+            .map_or(self.timeout, |read| read.min(self.timeout));
         let deadline = Instant::now() + timeout;
         let (reply, reply_len): (serde_json::Value, usize) = loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -6141,6 +6151,10 @@ impl SessionBackend for ArtSession {
         ArtSession::set_observation_settle(self, mode.as_str());
     }
 
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+        self.read_timeout = timeout;
+    }
+
     fn bound_settle(&self) -> Option<&serde_json::Value> {
         self.bound_settle.as_ref()
     }
@@ -6753,6 +6767,7 @@ pub struct DeferredArtSession {
     pending_input_settle_fast: Option<bool>,
     pending_input_content_settle: Option<bool>,
     pending_observation_settle: Option<acos_verify::settle::ObservationSettle>,
+    pending_read_timeout: Option<Duration>,
 }
 
 impl DeferredArtSession {
@@ -6770,6 +6785,7 @@ impl DeferredArtSession {
                 pending_input_settle_fast: None,
                 pending_input_content_settle: None,
                 pending_observation_settle: None,
+                pending_read_timeout: None,
             },
             meta,
         )
@@ -6820,6 +6836,9 @@ impl DeferredArtSession {
             }
             if let Some(mode) = self.pending_observation_settle.take() {
                 SessionBackend::set_observation_settle(&mut session, mode);
+            }
+            if let Some(timeout) = self.pending_read_timeout.take() {
+                SessionBackend::set_read_timeout(&mut session, Some(timeout));
             }
             self.session = Some(session);
         }
@@ -6968,6 +6987,13 @@ impl SessionBackend for DeferredArtSession {
             SessionBackend::set_observation_settle(session, mode);
         } else {
             self.pending_observation_settle = Some(mode);
+        }
+    }
+
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+        match self.session.as_mut() {
+            Some(session) => SessionBackend::set_read_timeout(session, timeout),
+            None => self.pending_read_timeout = timeout,
         }
     }
 
@@ -10955,6 +10981,56 @@ mod tests {
         session
             .panel_touch(3, 100, 300, &[(0, 10.0, 20.0)])
             .expect("retry cancel succeeds on matching req_id");
+
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A verifier's deadline cuts a log read short through the engine, and the
+    /// late reply never answers a later command.
+    #[test]
+    fn a_read_timeout_bounds_a_log_read_without_desyncing_the_session() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("read-timeout");
+        let script = dir.join("fake-acos-art-slow-logs.sh");
+        let body = "#!/usr/bin/env bash\n\
+             set -euo pipefail\n\
+             echo '{\"ok\":true,\"cmd\":\"ready\",\"package\":\"dev.rt\",\"activity\":\"dev.rt/.Main\",\"width\":100,\"height\":200,\"density\":160}'\n\
+             while IFS= read -r line; do\n\
+               req_id=$(printf '%s' \"$line\" | sed -n 's/.*\"req_id\":\\([0-9][0-9]*\\).*/\\1/p')\n\
+               case \"$line\" in\n\
+                 *'\"cmd\":\"logs\"'*)\n\
+                   if [ \"$req_id\" = \"1\" ]; then sleep 1; fi\n\
+                   echo \"{\\\"ok\\\":true,\\\"cmd\\\":\\\"logs\\\",\\\"total\\\":0,\\\"entries\\\":[],\\\"req_id\\\":$req_id}\"\n\
+                   ;;\n\
+                 *)\n\
+                   echo \"{\\\"ok\\\":true,\\\"cmd\\\":\\\"noop\\\",\\\"req_id\\\":$req_id}\"\n\
+                   ;;\n\
+               esac\n\
+             done\n";
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        let _guard = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+
+        let mut session = ArtSession::start(&apk, &dir).expect("fake session starts");
+        session.timeout = Duration::from_secs(10);
+        SessionBackend::set_read_timeout(&mut session, Some(Duration::from_millis(100)));
+        let started = Instant::now();
+        let error = SessionBackend::logs_since(&mut session, 0).expect_err("slow logs time out");
+        assert_eq!(error.code(), ErrorCode::Timeout, "{error:?}");
+        assert!(started.elapsed() < Duration::from_millis(800), "{:?}", started.elapsed());
+
+        // restored: the session's own timeout waits out the late reply, drops
+        // it and answers the new request
+        SessionBackend::set_read_timeout(&mut session, None);
+        SessionBackend::logs_since(&mut session, 0).expect("the next read answers");
+        assert_eq!(session.unmatched_timeouts, 0);
 
         std::env::remove_var("ACOS_ART_BIN");
         let _ = std::fs::remove_dir_all(&dir);
