@@ -8,7 +8,11 @@
 //! `display`, `bounds`, `nodes`, `comment`, `kind`, `created_ms`, and optional
 //! `screenshot_path`) so multi-screen annotation batches stay intact as the
 //! user navigates across Activities.
+//!
+//! `add` takes an optional `request_id` idempotency key: repeating it returns
+//! the annotation the first `add` stored instead of storing a second one.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use acos_protocol::ErrorCode;
@@ -33,6 +37,13 @@ pub const MAX_ANNOTATION_NODE_STR_BYTES: usize = 512;
 
 /// Maximum total serialized JSON size across all `nodes` in one annotation (64 KiB).
 pub const MAX_ANNOTATION_NODES_BYTES: usize = 64 * 1024;
+
+/// Maximum `request_id` byte length.
+pub const MAX_ANNOTATION_REQUEST_ID_BYTES: usize = 128;
+
+/// How many of the newest `add` request ids a session remembers after their
+/// annotations are gone, so a late retry cannot bring one back.
+pub const MAX_REMEMBERED_REQUEST_IDS: usize = 256;
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
@@ -74,6 +85,8 @@ pub struct Annotation {
     pub resolution_note: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub screenshot_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
 }
 
 /// Bounded per-session annotation queue.
@@ -81,6 +94,8 @@ pub struct Annotation {
 pub struct AnnotationStore {
     next_id: u64,
     items: Vec<Annotation>,
+    /// `(request_id, annotation id)` of the newest keyed adds, oldest first.
+    recent_requests: VecDeque<(String, u64)>,
 }
 
 impl Default for AnnotationStore {
@@ -96,6 +111,7 @@ impl AnnotationStore {
         Self {
             next_id: 1,
             items: Vec::new(),
+            recent_requests: VecDeque::new(),
         }
     }
 
@@ -157,6 +173,13 @@ impl AnnotationStore {
         artifacts_dir: &Path,
         defaults: AnnotationDefaults,
     ) -> Result<Value, BackendError> {
+        // Before the capacity cap and the other arguments: a retry of a stored
+        // add must be answered even when the store has filled up since.
+        let request_id = parse_request_id(args.get("request_id"))?;
+        if let Some(replay) = request_id.as_deref().and_then(|key| self.replay_add(key)) {
+            return Ok(replay);
+        }
+
         if self.items.len() >= MAX_ANNOTATIONS_PER_SESSION {
             return Err(invalid_arg(format!(
                 "annotation limit reached ({MAX_ANNOTATIONS_PER_SESSION} max per session); resolve, delete, or clear existing annotations first"
@@ -205,7 +228,14 @@ impl AnnotationStore {
             resolved_ms: None,
             resolution_note: None,
             screenshot_path,
+            request_id: request_id.clone(),
         };
+        if let Some(key) = request_id {
+            if self.recent_requests.len() >= MAX_REMEMBERED_REQUEST_IDS {
+                self.recent_requests.pop_front();
+            }
+            self.recent_requests.push_back((key, id));
+        }
         let value = serde_json::to_value(&annotation).unwrap_or(Value::Null);
         self.items.push(annotation);
         let (open_count, resolved_count, total_count) = self.counts();
@@ -216,6 +246,32 @@ impl AnnotationStore {
             "resolved_count": resolved_count,
             "total_count": total_count,
         }))
+    }
+
+    /// The reply for an `add` whose `request_id` already stored an annotation:
+    /// that annotation as it is now, or `removed` with its id once it is gone.
+    /// `None` when the key is new.
+    fn replay_add(&self, key: &str) -> Option<Value> {
+        let (open_count, resolved_count, total_count) = self.counts();
+        let mut reply = json!({
+            "action": "add",
+            "deduplicated": true,
+            "open_count": open_count,
+            "resolved_count": resolved_count,
+            "total_count": total_count,
+        });
+        if let Some(item) = self
+            .items
+            .iter()
+            .find(|a| a.request_id.as_deref() == Some(key))
+        {
+            reply["annotation"] = serde_json::to_value(item).unwrap_or(Value::Null);
+        } else {
+            let (_, id) = self.recent_requests.iter().find(|(seen, _)| seen == key)?;
+            reply["removed"] = json!(true);
+            reply["id"] = json!(id);
+        }
+        Some(reply)
     }
 
     fn resolve(&mut self, args: &Value) -> Result<Value, BackendError> {
@@ -340,6 +396,20 @@ fn parse_id(value: Option<&Value>) -> Result<u64, BackendError> {
     match value.and_then(Value::as_u64) {
         Some(id) if id >= 1 => Ok(id),
         _ => Err(invalid_arg("`id` must be a positive integer")),
+    }
+}
+
+fn parse_request_id(value: Option<&Value>) -> Result<Option<String>, BackendError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.trim().is_empty() => {
+            Err(invalid_arg("`request_id` must not be empty"))
+        }
+        Some(Value::String(s)) if s.len() > MAX_ANNOTATION_REQUEST_ID_BYTES => Err(invalid_arg(
+            format!("`request_id` exceeds {MAX_ANNOTATION_REQUEST_ID_BYTES} bytes"),
+        )),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(invalid_arg("`request_id` must be a string")),
     }
 }
 
@@ -919,6 +989,167 @@ mod tests {
             "expected aggregate node byte cap error, got: {err:?}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn run(store: &mut AnnotationStore, dir: &Path, args: Value) -> Result<Value, BackendError> {
+        store.apply(&args, dir, AnnotationDefaults::default())
+    }
+
+    #[test]
+    fn repeated_request_id_returns_the_stored_annotation() {
+        let dir = temp_dir("idem");
+        let mut store = AnnotationStore::new();
+        let first = run(
+            &mut store,
+            &dir,
+            json!({"action": "add", "comment": "first", "request_id": "req-a"}),
+        )
+        .expect("add");
+        assert_eq!(first["annotation"]["request_id"], "req-a");
+        assert!(first.get("deduplicated").is_none());
+
+        // The retry carries edited text and a screenshot: neither is stored.
+        let retry = run(
+            &mut store,
+            &dir,
+            json!({
+                "action": "add",
+                "comment": "edited",
+                "request_id": "req-a",
+                "image_png_base64": TINY_PNG_B64,
+            }),
+        )
+        .expect("retry");
+        assert_eq!(retry["deduplicated"], true);
+        assert_eq!(retry["annotation"], first["annotation"]);
+        assert_eq!(retry["total_count"], 1);
+        assert!(!dir.join("annotations").exists(), "a replay writes no PNG");
+
+        // The replay shows the item as it is now.
+        run(&mut store, &dir, json!({"action": "resolve", "id": 1})).expect("resolve");
+        let after_resolve = run(
+            &mut store,
+            &dir,
+            json!({"action": "add", "comment": "first", "request_id": "req-a"}),
+        )
+        .expect("retry resolved");
+        assert_eq!(after_resolve["annotation"]["status"], "resolved");
+        assert_eq!(after_resolve["total_count"], 1);
+
+        // A different key, and no key at all, always add.
+        for args in [
+            json!({"action": "add", "comment": "first", "request_id": "req-b"}),
+            json!({"action": "add", "comment": "first"}),
+            json!({"action": "add", "comment": "first", "request_id": null}),
+        ] {
+            let added = run(&mut store, &dir, args).expect("distinct add");
+            assert!(added.get("deduplicated").is_none(), "{added}");
+        }
+        let listed = run(&mut store, &dir, json!({"status": "all"})).expect("list");
+        assert_eq!(listed["count"], 4);
+        assert_eq!(listed["annotations"][1]["request_id"], "req-b");
+        assert!(listed["annotations"][2].get("request_id").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn late_retry_cannot_revive_a_removed_annotation() {
+        let dir = temp_dir("idem-gone");
+        let mut store = AnnotationStore::new();
+        for (key, comment) in [("req-del", "one"), ("req-clr", "two")] {
+            run(
+                &mut store,
+                &dir,
+                json!({"action": "add", "comment": comment, "request_id": key}),
+            )
+            .expect("add");
+        }
+        run(&mut store, &dir, json!({"action": "delete", "id": 1})).expect("delete");
+        run(&mut store, &dir, json!({"action": "clear"})).expect("clear");
+        for (key, id) in [("req-del", 1), ("req-clr", 2)] {
+            let replay = run(
+                &mut store,
+                &dir,
+                json!({"action": "add", "comment": "again", "request_id": key}),
+            )
+            .expect("replay");
+            assert_eq!(replay["deduplicated"], true);
+            assert_eq!(replay["removed"], true);
+            assert_eq!(replay["id"], id);
+            assert!(replay.get("annotation").is_none());
+            assert_eq!(replay["total_count"], 0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn request_id_window_is_bounded_and_replays_ignore_the_capacity_cap() {
+        let dir = temp_dir("idem-window");
+        let mut store = AnnotationStore::new();
+        let keyed = |n: usize| json!({"action": "add", "comment": "c", "request_id": format!("k{n}")});
+
+        // A full store still answers the retry of an add it holds.
+        for n in 0..MAX_ANNOTATIONS_PER_SESSION {
+            run(&mut store, &dir, keyed(n)).expect("within cap");
+        }
+        assert_eq!(
+            run(&mut store, &dir, keyed(0)).expect("replay at cap")["deduplicated"],
+            true
+        );
+        assert!(run(&mut store, &dir, keyed(MAX_ANNOTATIONS_PER_SESSION)).is_err());
+
+        // A rejected add leaves its key unused.
+        run(&mut store, &dir, json!({"action": "clear"})).expect("clear");
+        let added = run(&mut store, &dir, keyed(MAX_ANNOTATIONS_PER_SESSION)).expect("same key");
+        assert!(added.get("deduplicated").is_none());
+
+        // A live item is matched even after its key leaves the window.
+        for n in 1000..1000 + MAX_REMEMBERED_REQUEST_IDS {
+            let id = run(&mut store, &dir, keyed(n)).expect("add")["annotation"]["id"].clone();
+            run(&mut store, &dir, json!({"action": "delete", "id": id})).expect("delete");
+        }
+        assert_eq!(store.recent_requests.len(), MAX_REMEMBERED_REQUEST_IDS);
+        let live = run(&mut store, &dir, keyed(MAX_ANNOTATIONS_PER_SESSION)).expect("live replay");
+        assert_eq!(live["deduplicated"], true);
+        assert_eq!(live["annotation"]["id"], added["annotation"]["id"]);
+
+        // A removed item whose key left the window is forgotten.
+        let forgotten = run(&mut store, &dir, keyed(0)).expect("forgotten key");
+        assert!(forgotten.get("deduplicated").is_none());
+        let remembered = run(&mut store, &dir, keyed(1000 + MAX_REMEMBERED_REQUEST_IDS - 1))
+            .expect("newest key");
+        assert_eq!(remembered["removed"], true);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_malformed_request_ids() {
+        let dir = temp_dir("idem-bad");
+        let mut store = AnnotationStore::new();
+        let long = "x".repeat(MAX_ANNOTATION_REQUEST_ID_BYTES + 1);
+        for bad in [json!(""), json!("   "), json!(7), json!(long)] {
+            let err = run(
+                &mut store,
+                &dir,
+                json!({"action": "add", "comment": "c", "request_id": bad}),
+            )
+            .unwrap_err();
+            assert!(format!("{err:?}").contains("request_id"), "{err:?}");
+        }
+        run(
+            &mut store,
+            &dir,
+            json!({
+                "action": "add",
+                "comment": "c",
+                "request_id": "x".repeat(MAX_ANNOTATION_REQUEST_ID_BYTES),
+            }),
+        )
+        .expect("max length accepted");
+        assert_eq!(store.items.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

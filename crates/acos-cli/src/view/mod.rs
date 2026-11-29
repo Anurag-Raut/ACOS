@@ -2600,7 +2600,8 @@ mod tests {
         let artifacts_bg = artifacts_dir.clone();
 
         let daemon = std::thread::spawn(move || {
-            for incoming in listener.incoming().take(8) {
+            let mut reply_lost = false;
+            for incoming in listener.incoming().take(9) {
                 let Ok(mut stream) = incoming else { break };
                 let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone"));
                 let mut line = String::new();
@@ -2627,6 +2628,11 @@ mod tests {
                         "error": { "code": format!("{:?}", err.code()), "message": err.to_string() }
                     }),
                 };
+                // The first keyed add is stored, then its reply is dropped.
+                if req["args"]["request_id"] == "req-lost" && !reply_lost {
+                    reply_lost = true;
+                    continue;
+                }
                 let _ = writeln!(stream, "{}", json!({ "id": id, "envelope": envelope }));
                 let _ = stream.flush();
             }
@@ -2694,21 +2700,27 @@ mod tests {
         let disk_bytes = std::fs::read(&shot_path).expect("annotation png written on disk");
         assert_eq!(&disk_bytes, b"\x89PNG\r\n\x1a\nABCD");
 
-        // 2. Add #2 on ScreenTwo (multi-screen batch preservation).
-        let add2 = post_json(
-            server.port,
-            &base_path,
-            &json!({
-                "action": "add",
-                "comment": "Checkout total overlaps badge",
-                "kind": "box",
-                "bounds": [40, 1800, 1040, 2100],
-                "activity": "com.example.app/.ScreenTwo",
-            }),
-        );
+        // 2. Add #2 on ScreenTwo (multi-screen batch preservation). The reply is
+        // lost after the store commits, so the browser sees OUTCOME_UNKNOWN and
+        // retries with the same request_id: one item, not two.
+        let add2_body = json!({
+            "action": "add",
+            "comment": "Checkout total overlaps badge",
+            "kind": "box",
+            "bounds": [40, 1800, 1040, 2100],
+            "activity": "com.example.app/.ScreenTwo",
+            "request_id": "req-lost",
+        });
+        let lost = post_json(server.port, &base_path, &add2_body);
+        assert_eq!(status_of(&lost), 504);
+        let lost_json: serde_json::Value = serde_json::from_slice(body_of(&lost)).expect("lost");
+        assert_eq!(lost_json["code"], "OUTCOME_UNKNOWN");
+        let add2 = post_json(server.port, &base_path, &add2_body);
         assert_eq!(status_of(&add2), 200);
         let add2_json: serde_json::Value = serde_json::from_slice(body_of(&add2)).expect("add2");
         assert_eq!(add2_json["annotation"]["id"], 2);
+        assert_eq!(add2_json["annotation"]["request_id"], "req-lost");
+        assert_eq!(add2_json["deduplicated"], true);
         assert_eq!(add2_json["open_count"], 2);
 
         // 3. GET open list contains both ScreenOne (#1) and ScreenTwo (#2).
