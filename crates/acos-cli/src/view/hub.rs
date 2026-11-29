@@ -667,6 +667,17 @@ impl Hub {
         Ok((entry, socket, current))
     }
 
+    /// The guest generation a control request without `g` is bound to: the one
+    /// live now. Refuses watch-only or stale sessions.
+    pub fn ctl_guest_gen(
+        &self,
+        session_id: &str,
+        expected_guest_gen: Option<u64>,
+    ) -> Result<u64, ServiceCtlError> {
+        let (_, _, guest_gen) = self.resolve_ctl_target(session_id, expected_guest_gen)?;
+        Ok(guest_gen)
+    }
+
     /// Host-local directory where `acos view` stages files uploaded for
     /// `/api/picker/<session_id>`. Refuses watch-only or stale sessions before
     /// creating any files.

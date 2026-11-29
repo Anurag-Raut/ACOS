@@ -456,10 +456,19 @@ acos view: http://127.0.0.1:54321/?t=<token>
   or timed-out reply the file stays, because the app may already hold its
   `content://com.acos.picker/...` URI.
 * **Picker routing.** `intents.pick_file` and `intents.result` answer the guest
-  process and activity that made the captured request. They refuse, changing
-  nothing, with `PICKER_REQUESTER_GONE` when that process is no longer running,
-  and with `PICKER_REQUEST_SUPERSEDED` when another activity of the same process
-  has since made a request with the same request code.
+  process and activity that made the captured request. The captured start's reply
+  carries the capture sequence number to the guest, which records the requester
+  under it; the request code never selects the recipient, and a requester that is
+  not recorded within the guest's 5 s wait gets nothing rather than a guessed
+  activity (a capture made without `startActivityForResult` goes to the current
+  activity). Both ops refuse, changing no answer, with `PICKER_REQUESTER_GONE`
+  when that process is no longer running, with `PICKER_REQUEST_SUPERSEDED` when
+  another activity of the same process has since made a request with the same
+  request code, and with `PICKER_ALREADY_ANSWERED` once the app has acknowledged
+  an answer. `pick_file` answers only picker captures.
+* **Picker confirmation.** `/api/picker` answers 200 only when the app
+  acknowledged the result. Otherwise it answers 504 `DELIVERY_UNCONFIRMED`,
+  keeps the staged upload and resends nothing.
 * **Verify runs stay watch-only.** For sessions owned by `acos verify`
   (`watch_only: true`), the page shows a `watch-only: verify run` banner with
   disabled toolbar buttons, and `/api/input` refuses every valid message that

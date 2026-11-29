@@ -158,11 +158,12 @@ pub struct CaptureOrigin {
 /// Why a captured request can no longer be answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplyRefusal {
+    /// The guest already acknowledged an answer; that record stands.
+    AlreadyAnswered,
     /// The requesting process instance is gone.
     RequesterGone,
     /// Another activity of the same process made a newer request with the same
-    /// request code (capture `newer`). The guest routes a result by request
-    /// code, so an answer to the older one would reach the wrong activity.
+    /// request code (capture `newer`), which has to be answered first.
     Superseded {
         /// The newer capture's sequence number.
         newer: u64,
@@ -481,6 +482,13 @@ impl IntentState {
     /// An unknown `seq` is not refused here: scripting it reports that.
     pub fn reply_refusal(&self, seq: u64) -> Option<ReplyRefusal> {
         let target = self.by_seq(seq)?;
+        if target
+            .scripted_result
+            .as_ref()
+            .is_some_and(|r| r.delivered_utc_ms.is_some())
+        {
+            return Some(ReplyRefusal::AlreadyAnswered);
+        }
         if target.requester_gone {
             return Some(ReplyRefusal::RequesterGone);
         }
@@ -516,6 +524,29 @@ impl IntentState {
     #[must_use]
     pub fn last_picker(&self) -> Option<&CapturedIntent> {
         self.captures.iter().rev().find(|c| c.is_picker())
+    }
+
+    /// The picker request a file answer goes to: capture `seq`, else the newest
+    /// picker. Any other kind of capture is refused with the reason.
+    pub fn picker_target(
+        &self,
+        seq: Option<u64>,
+    ) -> std::result::Result<&CapturedIntent, String> {
+        let Some(seq) = seq else {
+            return self
+                .last_picker()
+                .ok_or_else(|| "no captured picker intent to answer".to_string());
+        };
+        let target = self
+            .by_seq(seq)
+            .ok_or_else(|| format!("no captured intent with seq {seq}"))?;
+        if !target.is_picker() {
+            return Err(format!(
+                "capture {seq} is {}, not a file picker request; answer it with `result`",
+                target.effective_action()
+            ));
+        }
+        Ok(target)
     }
 
     /// Every capture, oldest first.

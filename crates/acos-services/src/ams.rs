@@ -572,13 +572,15 @@ impl Filter {
                 {
                     return false;
                 }
-            }
-            if !self.paths.is_empty() {
-                // `Uri.getPath()` is empty string for `https://host` (no slash)
-                // and `Some("/...")` when a path is present.
-                let path = data.path.unwrap_or("");
-                if !self.paths.iter().any(|p| p.matches(path)) {
-                    return false;
+                // AOSP reads `mDataPaths` only after an authority matched: a
+                // filter without a host ignores its paths.
+                if !self.paths.is_empty() {
+                    // `Uri.getPath()` is empty string for `https://host` (no
+                    // slash) and `Some("/...")` when a path is present.
+                    let path = data.path.unwrap_or("");
+                    if !self.paths.iter().any(|p| p.matches(path)) {
+                        return false;
+                    }
                 }
             }
         } else if let Some(data) = parsed.as_ref() {
@@ -633,7 +635,8 @@ impl Filter {
         let path_score = self
             .paths
             .iter()
-            .filter(|p| p.matches(path))
+            // Paths only constrain a filter whose authority matched.
+            .filter(|p| auth_score > 0 && p.matches(path))
             .map(|p| match p.kind {
                 0 => 8, // PATTERN_LITERAL
                 1 => 6, // PATTERN_PREFIX
@@ -1127,15 +1130,27 @@ pub const START_CANCELED: i32 = 2;
 /// `Instrumentation.checkStartActivityResult` throws `ActivityNotFoundException`.
 pub const START_NOT_FOUND: i32 = -91;
 
-/// The start code for a captured intent a **guest** started.
+/// Base of the start code for a captured intent a **guest** started: the code
+/// is this plus the capture sequence number ([`captured_start_code`]).
 ///
-/// Private to ACOS and inside the framework's success range. The guest harness
-/// (`LaunchMain.START_SUCCESS_CAPTURED`) learns from it that this start was
-/// captured, so only this one may claim its request code for the scripted
-/// result, and hands the app `START_SUCCESS`: the capture target accepted the
-/// intent and the control reply says `captured`. Host-originated starts get
-/// plain [`START_SUCCESS`].
-pub const START_SUCCESS_CAPTURED: i32 = 99;
+/// Private to ACOS and not a fatal start result
+/// (`ActivityManager.isStartResultFatalError`). The guest harness
+/// (`LaunchMain.START_CAPTURED_BASE`) records the requesting activity under
+/// that capture, so its scripted result can go to no other, and hands the app
+/// `START_SUCCESS`: the capture target accepted the intent and the control
+/// reply says `captured`. Host-originated starts get plain [`START_SUCCESS`].
+pub const START_CAPTURED_BASE: i32 = 0x4000_0000;
+
+/// [`START_CAPTURED_BASE`] carrying capture `seq`. A sequence number that does
+/// not fit carries none, so the guest records no requester.
+#[must_use]
+pub fn captured_start_code(seq: u64) -> i32 {
+    let seq = i32::try_from(seq)
+        .ok()
+        .filter(|&s| s < START_CAPTURED_BASE)
+        .unwrap_or(0);
+    START_CAPTURED_BASE + seq
+}
 /// `Service.START_NOT_STICKY`.
 pub const START_NOT_STICKY: i32 = 2;
 
@@ -1920,6 +1935,18 @@ impl AmsState {
         mime_type: Option<&str>,
         flags: i32,
     ) -> Result<OpenUrlOutcome> {
+        const NEW_TASK: i32 = 0x1000_0000;
+        const SINGLE_TOP: i32 = 0x2000_0000;
+        if flags & !(NEW_TASK | SINGLE_TOP) != 0 {
+            return Err(ServiceError::UnsupportedAndroidApi {
+                interface: "acos.intents".into(),
+                code: 0,
+                method: format!(
+                    "open_url flags {flags:#x} (honoured: FLAG_ACTIVITY_NEW_TASK \
+                     {NEW_TASK:#x}, FLAG_ACTIVITY_SINGLE_TOP {SINGLE_TOP:#x})"
+                ),
+            });
+        }
         let trimmed = url.trim();
         if trimmed.is_empty() || parse_intent_data(trimmed).is_none() {
             return Err(ServiceError::BadRequest {
@@ -1988,9 +2015,6 @@ impl AmsState {
         let component = candidates.remove(0).1;
 
         intent.component = Some((component.package.clone(), component.class.clone()));
-
-        const NEW_TASK: i32 = 0x1000_0000;
-        const SINGLE_TOP: i32 = 0x2000_0000;
 
         // 1. `singleTask` (2) / `singleInstance` (3): reuse an existing live
         //    instance anywhere in the task stack and deliver `onNewIntent`.
@@ -2186,7 +2210,7 @@ impl AmsState {
                             }
                         }
                         Ok(match origin {
-                            LaunchOrigin::Guest => START_SUCCESS_CAPTURED,
+                            LaunchOrigin::Guest => captured_start_code(record.seq),
                             LaunchOrigin::Host => START_SUCCESS,
                         })
                     }
