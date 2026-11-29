@@ -3126,12 +3126,15 @@ fn logbox_dialog() -> Vec<UiNode> {
 fn metro4_the_logbox_frame_reaches_the_assertion_and_outlives_the_dialog() {
     let steps = "  - assert_js_error: {name: ReferenceError, message: acosMissingFunction, file: App.js, line: 32, symbolicated: true, timeout_ms: 2000}\n  - wait: {ms: 1}\n  - assert_js_error: {none: true, since_last_js_assert: true, timeout_ms: 2000}\n";
     let mut backend = RnLogs::new(vec![vec![], vec![(LogLevel::Error, "ReactNativeJS", RN_BRACKETED)]]);
-    // the wait's read, the step's read, one more stale read for `none: true`
+    // the first step's one read, then two stale reads for `none: true`: each
+    // wait judges the read it stops on, so stopping on a stale one fails
     backend.screen = Some((logbox_dialog(), 3));
+    let started = std::time::Instant::now();
     let (outcome, artifacts) = run_ordered(&js_error_scenario(steps), &mut backend);
+    // real time (the evidence clock is fixed): neither wait burned its timeout
+    assert!(started.elapsed() < std::time::Duration::from_millis(1900), "{:?}", started.elapsed());
     assert_eq!(outcome.verdict.verdict, Status::Pass, "{:?}", outcome.verdict.failure);
     assert_eq!(backend.screen.as_ref().unwrap().1, 0, "`none: true` waited for the screen to clear");
-    assert!(outcome.verdict.steps[1].duration_ms < 2000, "the wait settles on the dialog");
     let error = outcome.verdict.rn.as_ref().unwrap().js_error.as_ref().unwrap();
     assert_eq!(error.kind, "fatal");
     assert!(error.symbolicated);

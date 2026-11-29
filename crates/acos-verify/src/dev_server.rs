@@ -477,6 +477,20 @@ impl DevServerHost {
         }
     }
 
+    /// A "running" server on `port` for tests: a real child, no Metro.
+    #[cfg(test)]
+    pub(crate) fn fake_running(&mut self, port: u16, copy: &Path) {
+        fs::create_dir_all(copy).expect("scratch");
+        self.inner = Some(Running {
+            child: Command::new("sleep").arg("30").spawn().expect("sleep"),
+            port,
+            root: copy.to_path_buf(),
+            project: copy.to_path_buf(),
+            log: copy.join("metro.log"),
+        });
+        self.revision = Some(new_revision());
+    }
+
     fn running(&self) -> Result<&Running, DevServerError> {
         self.inner.as_ref().ok_or_else(|| {
             DevServerError::fail("no dev server is running (`dev_server: {op: start}` first)", Value::Null)
@@ -762,15 +776,16 @@ mod tests {
         let reply = host
             .edit("App.js", Some("ACOS"), Some("Metro"), None)
             .unwrap();
+        // checked before the next edit overwrites the same text
+        assert_eq!(reply["replacements"], 1);
+        assert_eq!(fs::read_to_string(copy.join("App.js")).unwrap(), "Hello Metro");
+        assert_eq!(fs::read_to_string(src.join("App.js")).unwrap(), "Hello ACOS");
         // every edit is a new bundle revision; a refused one is not
         let first = host.bundle_revision().expect("revision").to_string();
         host.edit("App.js", Some("absent"), Some("x"), None).unwrap_err();
         assert_eq!(host.bundle_revision(), Some(first.as_str()));
         host.edit("App.js", None, None, Some("Hello Metro")).unwrap();
         assert_ne!(host.bundle_revision(), Some(first.as_str()));
-        assert_eq!(reply["replacements"], 1);
-        assert_eq!(fs::read_to_string(copy.join("App.js")).unwrap(), "Hello Metro");
-        assert_eq!(fs::read_to_string(src.join("App.js")).unwrap(), "Hello ACOS");
         host.shutdown();
         assert!(host.bundle_revision().is_some(), "kept for errors of the stopped server");
         assert!(!copy.exists(), "stop deletes the project copy");

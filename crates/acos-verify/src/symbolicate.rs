@@ -82,6 +82,8 @@ pub struct Symbolicator {
     /// `false`: Metro is known to serve another revision than the frames', so
     /// only maps cached under [`Symbolicator::revision`] may answer.
     pub metro_serves_revision: bool,
+    /// Why there is no [`Symbolicator::port`] (default: none was configured).
+    pub no_port_reason: Option<String>,
 }
 
 impl Symbolicator {
@@ -98,6 +100,7 @@ impl Symbolicator {
             budget: None,
             revision: None,
             metro_serves_revision: true,
+            no_port_reason: None,
         }
     }
 
@@ -108,7 +111,10 @@ impl Symbolicator {
             return;
         }
         if !error.frames.iter().any(|frame| frame.line.is_some()) {
-            error.symbolication_reason = Some("no frames with a position".to_string());
+            // keep a more specific reason the parser already gave
+            error
+                .symbolication_reason
+                .get_or_insert_with(|| "no frames with a position".to_string());
             return;
         }
         // `JSStackTrace.kt` ids (`1.js`, `seg-1_2.js`) name RAM-bundle modules /
@@ -166,7 +172,11 @@ impl Symbolicator {
                 "the bundle changed since this error was logged; metro's current maps do not describe its frames"
                     .to_string(),
             ),
-            None => reasons.push("no metro configured".to_string()),
+            None => reasons.push(
+                self.no_port_reason
+                    .clone()
+                    .unwrap_or_else(|| "no metro configured".to_string()),
+            ),
         }
         if self.revision.is_none() && self.cache_dir.is_some() {
             reasons.push("bundle revision unknown: cached maps are not used".to_string());
@@ -278,15 +288,18 @@ impl Symbolicator {
 
     /// The path and query of the bundle a frame came from. A full URL keeps its
     /// own. The redbox shows only the file name (`StackTraceHelper`:
-    /// `index.bundle`), so the configured entry's name stands for the configured
-    /// path and query; any other bare name keeps what it says.
+    /// `index.bundle`, even for `/src/index.bundle`), so the configured entry's
+    /// path or file name stands for the configured path and query; any other
+    /// bare name (or one with its own query) keeps what it says.
     fn bundle_of(&self, frame: &JsFrame) -> String {
         match frame.file.as_deref() {
             Some(file) if file.contains("://") && file.contains(".bundle") => path_and_query(file),
             Some(file) if file.contains(".bundle") => {
                 let name = file.trim_start_matches('/');
                 let entry = self.bundle_path.trim_start_matches('/');
-                if entry.split('?').next() == Some(name) {
+                let entry_path = entry.split('?').next().unwrap_or(entry);
+                let entry_name = entry_path.rsplit('/').next().unwrap_or(entry_path);
+                if name == entry_path || name == entry_name {
                     self.bundle_path.clone()
                 } else {
                     format!("/{name}")
@@ -312,7 +325,9 @@ impl Symbolicator {
                 let path = self.bundle_of(frame);
                 let file = match frame.file.as_deref() {
                     Some(file) if file.contains(".bundle") => {
-                        if file.contains("://") || !path.contains('?') {
+                        let as_named = !path.contains('?')
+                            && path.trim_start_matches('/') == file.trim_start_matches('/');
+                        if file.contains("://") || as_named {
                             file.to_string()
                         } else {
                             format!("http://localhost:{port}{path}")
@@ -418,8 +433,9 @@ impl Symbolicator {
         }
         let hash = hex(&Sha256::digest(bytes));
         let file = format!("{}.map", &hash[..16]);
-        if !dir.join(&file).is_file() {
-            let _ = fs::write(dir.join(&file), bytes);
+        // the index names only a map that was written completely
+        if !dir.join(&file).is_file() && write_whole(&dir.join(&file), bytes).is_err() {
+            return;
         }
         let mut index = Self::cache_index(dir).unwrap_or_default();
         index
@@ -427,7 +443,7 @@ impl Symbolicator {
             .or_default()
             .insert(map_path.to_string(), file);
         if let Ok(text) = serde_json::to_vec_pretty(&index) {
-            let _ = fs::write(dir.join("index.json"), text);
+            let _ = write_whole(&dir.join("index.json"), &text);
         }
     }
 
@@ -475,6 +491,8 @@ pub struct SymbolicationMemo {
 struct MemoEntry {
     revision: Option<String>,
     occurrence: Option<u64>,
+    /// The Metro port asked.
+    port: Option<u16>,
     asked: JsError,
     answer: JsError,
     at: Instant,
@@ -491,44 +509,99 @@ impl SymbolicationMemo {
         error: &mut JsError,
         retry_after: Duration,
     ) {
-        if error.symbolicated {
+        if self.recall(symbolicator, occurrence, error, retry_after) {
             return;
         }
-        if occurrence.is_none() && symbolicator.revision.is_none() {
-            symbolicator.symbolicate(error);
-            return;
-        }
-        let found = self.entries.iter().position(|entry| {
+        let asked = error.clone();
+        symbolicator.symbolicate(error);
+        self.remember(symbolicator, occurrence, asked, error);
+    }
+
+    fn position(
+        &self,
+        symbolicator: &Symbolicator,
+        occurrence: Option<u64>,
+        asked: &JsError,
+    ) -> Option<usize> {
+        self.entries.iter().position(|entry| {
             entry.occurrence == occurrence
                 && entry.revision == symbolicator.revision
-                && entry.asked.name == error.name
-                && entry.asked.message == error.message
-                && entry.asked.frames == error.frames
-        });
-        if let Some(index) = found {
-            let entry = &self.entries[index];
-            if entry.answer.symbolicated || entry.at.elapsed() < retry_after {
-                error.frames.clone_from(&entry.answer.frames);
-                error.symbolicated = entry.answer.symbolicated;
-                error
-                    .symbolication_reason
-                    .clone_from(&entry.answer.symbolication_reason);
+                && entry.asked.name == asked.name
+                && entry.asked.message == asked.message
+                && entry.asked.frames == asked.frames
+        })
+    }
+
+    /// The first half of [`SymbolicationMemo::symbolicate`], without any I/O:
+    /// `true` when `error` needs no further work (already mapped, or answered
+    /// from the memo). A caller that shares the memo behind a lock calls this,
+    /// symbolicates **unlocked** on `false`, then
+    /// [`SymbolicationMemo::remember`]s the result, so one slow Metro never
+    /// delays another caller's answer.
+    pub fn recall(
+        &mut self,
+        symbolicator: &Symbolicator,
+        occurrence: Option<u64>,
+        error: &mut JsError,
+        retry_after: Duration,
+    ) -> bool {
+        if error.symbolicated {
+            return true;
+        }
+        let Some(index) = self.position(symbolicator, occurrence, error) else {
+            return false;
+        };
+        let entry = &self.entries[index];
+        // a failure belongs to the endpoint that gave it; a success to the error
+        if entry.answer.symbolicated
+            || (entry.port == symbolicator.port && entry.at.elapsed() < retry_after)
+        {
+            entry.give(error);
+            return true;
+        }
+        false
+    }
+
+    /// Keep what `symbolicator` answered for `asked`. A mapping another caller
+    /// stored meanwhile is never replaced by a failure: `answer` gets it instead.
+    pub fn remember(
+        &mut self,
+        symbolicator: &Symbolicator,
+        occurrence: Option<u64>,
+        asked: JsError,
+        answer: &mut JsError,
+    ) {
+        if occurrence.is_none() && symbolicator.revision.is_none() {
+            return;
+        }
+        if let Some(index) = self.position(symbolicator, occurrence, &asked) {
+            if self.entries[index].answer.symbolicated && !answer.symbolicated {
+                self.entries[index].give(answer);
                 return;
             }
             self.entries.remove(index);
         }
-        let asked = error.clone();
-        symbolicator.symbolicate(error);
         if self.entries.len() >= MEMO_ENTRIES {
             self.entries.pop_front();
         }
         self.entries.push_back(MemoEntry {
             revision: symbolicator.revision.clone(),
             occurrence,
+            port: symbolicator.port,
             asked,
-            answer: error.clone(),
+            answer: answer.clone(),
             at: Instant::now(),
         });
+    }
+}
+
+impl MemoEntry {
+    fn give(&self, error: &mut JsError) {
+        error.frames.clone_from(&self.answer.frames);
+        error.symbolicated = self.answer.symbolicated;
+        error
+            .symbolication_reason
+            .clone_from(&self.answer.symbolication_reason);
     }
 }
 
@@ -539,6 +612,18 @@ fn path_and_query(url: &str) -> String {
         Some(index) => rest[index..].to_string(),
         None => "/".to_string(),
     }
+}
+
+/// Write `path` whole or not at all: a temporary file beside it, then a rename.
+fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let count = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = path.with_extension(format!("{}-{count}.tmp", std::process::id()));
+    let written = fs::write(&temp, bytes).and_then(|()| fs::rename(&temp, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    written
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -734,6 +819,14 @@ pub fn http_call(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<(u16, Vec<u8>), String> {
+    // The path can come from a guest's stack frame: nothing in it may end the
+    // request line or start a header.
+    let unsafe_text = |text: &str| text.chars().any(|c| c.is_whitespace() || c.is_control());
+    if unsafe_text(method) || unsafe_text(host) || unsafe_text(path) {
+        return Err(format!(
+            "refused HTTP request: whitespace or a control character in {path:?}"
+        ));
+    }
     let deadline = Instant::now() + timeout;
     let addr: SocketAddr = (host, port)
         .to_socket_addrs()
@@ -846,6 +939,8 @@ impl Chunks {
             match rest.windows(2).position(|w| w == b"\r\n") {
                 Some(end) if end <= MAX_CHUNK_LINE => Ok(Some((&rest[..end], from + end + 2))),
                 None if rest.len() <= MAX_CHUNK_LINE => Ok(None),
+                // the line is at the limit and only half of its CRLF is here
+                None if rest.len() == MAX_CHUNK_LINE + 1 && rest.ends_with(b"\r") => Ok(None),
                 _ => Err("oversized chunk framing line".to_string()),
             }
         };
@@ -1512,6 +1607,127 @@ mod tests {
         assert_eq!(symbolicator.bundle_of(&frame), "/Lazy.bundle");
         frame.file = Some("http://localhost:8081/index.bundle?dev=false".into());
         assert_eq!(symbolicator.bundle_of(&frame), "/index.bundle?dev=false");
+    }
+
+    /// A CRLF split by a read right at the line limit is still just incomplete.
+    #[test]
+    fn a_crlf_split_at_the_chunk_line_limit_is_incomplete_not_oversized() {
+        let scan = |raw: &[u8]| Chunks::default().scan(raw);
+        let trailer = format!("X: {}", "a".repeat(MAX_CHUNK_LINE - 3));
+        assert_eq!(trailer.len(), MAX_CHUNK_LINE);
+        let head = format!("0\r\n{trailer}");
+        assert_eq!(scan(format!("{head}\r").as_bytes()), Ok(false));
+        assert_eq!(scan(format!("{head}\r\n\r\n").as_bytes()), Ok(true));
+        // longer content is still refused, with or without a pending `\r`
+        for over in [format!("{head}a"), format!("{head}a\r"), format!("{head}a\r\n")] {
+            assert!(scan(over.as_bytes()).is_err(), "{}", over.len());
+        }
+    }
+
+    #[test]
+    fn a_request_target_that_could_split_the_request_is_never_sent() {
+        let (port, seen) = mock_metro(|_, _, _| (200, String::new()));
+        let timeout = Duration::from_secs(2);
+        for path in ["/a.map\r\nX-Injected: 1", "/a.map\n", "/a b.map", "/a\t.map", "/a\0.map"] {
+            let error = http_call("127.0.0.1", port, "GET", path, None, timeout, 1024).unwrap_err();
+            assert!(error.contains("refused HTTP request"), "{path:?}: {error}");
+        }
+        assert!(seen.lock().unwrap().is_empty(), "{:?}", seen.lock().unwrap());
+        http_call("127.0.0.1", port, "GET", "/a%20b.map?x=1&y=%0D", None, timeout, 1024).unwrap();
+        assert_eq!(seen.lock().unwrap().as_slice(), ["GET /a%20b.map?x=1&y=%0D"]);
+
+        // the same through a frame name a guest chose
+        let mut frame = bundle_frame(1, 5);
+        frame.file = Some("x.bundle\r\nHost: evil".into());
+        let mut error = error_with(vec![frame]);
+        Symbolicator::new(Some(port), None).symbolicate(&mut error);
+        assert!(!error.symbolicated);
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().all(|request| !request.contains("x.map")), "{seen:?}");
+    }
+
+    /// A map that could not be published is not indexed, and is fetched again.
+    #[test]
+    fn the_cache_index_names_only_a_completely_written_map() {
+        let cache = scratch("atomic");
+        let map = sample_map();
+        let name = format!("{}.map", &hex(&Sha256::digest(map.as_bytes()))[..16]);
+        // the rename onto a non-empty directory fails
+        fs::create_dir_all(cache.join(&name).join("occupied")).unwrap();
+        let mut symbolicator = Symbolicator::new(None, Some(cache.clone()));
+        symbolicator.revision = Some("r1".into());
+        symbolicator.store("/index.map", map.as_bytes());
+        assert!(!cache.join("index.json").exists());
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 1, "no temporary file is left");
+
+        fs::remove_dir_all(cache.join(&name)).unwrap();
+        symbolicator.store("/index.map", map.as_bytes());
+        assert_eq!(fs::read(symbolicator.cached_file("/index.map").unwrap()).unwrap(), map.as_bytes());
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 2, "the map and the index");
+        let _ = fs::remove_dir_all(&cache);
+    }
+
+    /// `/src/index.bundle` shows as `index.bundle` in the redbox.
+    #[test]
+    fn a_bare_bundle_name_resolves_to_a_nested_configured_entry() {
+        let map = sample_map();
+        let (port, seen) = mock_metro(move |method, path, body| match (method, path) {
+            ("POST", "/symbolicate") => {
+                let request: Value = serde_json::from_str(body).unwrap();
+                let file = request["stack"][0]["file"].as_str().unwrap();
+                assert!(file.ends_with("/src/index.bundle?dev=true"), "{file}");
+                (404, String::new())
+            }
+            ("GET", "/src/index.map?dev=true") => (200, map.clone()),
+            _ => (500, String::new()),
+        });
+        let mut symbolicator = Symbolicator::new(Some(port), None);
+        symbolicator.bundle_path = "/src/index.bundle?dev=true".into();
+        let mut frame = bundle_frame(1, 120);
+        frame.file = Some("index.bundle".into());
+        let mut error = error_with(vec![frame.clone()]);
+        symbolicator.symbolicate(&mut error);
+        assert!(error.symbolicated, "{:?} {:?}", error.symbolication_reason, seen.lock().unwrap());
+        assert_eq!(symbolicator.bundle_of(&frame), "/src/index.bundle?dev=true");
+        // its own query, another name, or another directory is kept as said
+        for (file, path) in [
+            ("index.bundle?dev=false", "/index.bundle?dev=false"),
+            ("Lazy.bundle", "/Lazy.bundle"),
+            ("other/index.bundle", "/other/index.bundle"),
+        ] {
+            frame.file = Some(file.into());
+            assert_eq!(symbolicator.bundle_of(&frame), path);
+        }
+        // a nested entry without a query is still sent to Metro as a URL
+        symbolicator.bundle_path = "/src/index.bundle".into();
+        frame.file = Some("index.bundle".into());
+        assert_eq!(symbolicator.bundle_of(&frame), "/src/index.bundle");
+    }
+
+    /// Unlocked callers: a late failure never replaces another caller's mapping,
+    /// and a failure is not reused for another endpoint.
+    #[test]
+    fn a_shared_memo_keeps_a_mapping_over_a_late_failure() {
+        let symbolicator = Symbolicator::new(Some(1), None);
+        let asked = error_with(vec![bundle_frame(1, 120)]);
+        let mut memo = SymbolicationMemo::default();
+        let mut failed = asked.clone();
+        failed.symbolication_reason = Some("down".into());
+        memo.remember(&symbolicator, Some(1), asked.clone(), &mut failed);
+        let mut again = asked.clone();
+        assert!(memo.recall(&symbolicator, Some(1), &mut again, Duration::MAX));
+        let other = Symbolicator::new(Some(2), None);
+        assert!(!memo.recall(&other, Some(1), &mut asked.clone(), Duration::MAX));
+
+        let mut mapped = asked.clone();
+        mapped.symbolicated = true;
+        memo.remember(&symbolicator, Some(1), asked.clone(), &mut mapped);
+        let mut late = failed.clone();
+        memo.remember(&symbolicator, Some(1), asked.clone(), &mut late);
+        assert!(late.symbolicated);
+        let mut elsewhere = asked.clone();
+        assert!(memo.recall(&other, Some(1), &mut elsewhere, Duration::ZERO));
+        assert!(elsewhere.symbolicated);
     }
 
     #[test]

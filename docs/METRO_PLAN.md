@@ -159,7 +159,9 @@ An error overlay an agent can assert on, not a picture of a red screen.
 - `assert_js_error` (`acos-protocol` + `schema/scenario.json`, `acos-verify`):
   `name`/`message`/`file`+`line`/`symbolicated`, `none: true`,
   `bundle_unreachable: true`, `since_previous_step`, `since_last_js_assert`,
-  `timeout_ms` (the wait ends only when the whole assertion holds). `verdict.json`
+  `timeout_ms` (waits until the whole assertion holds, ends early with
+  `BUNDLE_UNREACHABLE` if a bundle-fetch failure occurs before a match on a
+  JS-error assertion, or fails/blocks at deadline expiry). `verdict.json`
   carries `rn: {js_error, bundle_unreachable}`; the live `acos_logs` reply
   carries the same `rn` block. New codes: `JS_ERROR`, `BUNDLE_UNREACHABLE`.
 
@@ -238,8 +240,9 @@ not at `index.bundle:1:483920`.
   (`no metro configured`, `symbolicate_unreachable: HTTP 404`, `no map: ...`).
   Mapped paths are made relative to the project copy (`App.js`).
 - Applied to `assert_js_error`, to `verdict.json`'s `rn.js_error` (before Metro is
-  stopped) and to the live `acos_logs` reply (Metro port read from the bundle URL
-  the app logged; nothing guessed).
+  stopped) and to the live `acos_logs` reply (the error's own bundle URL,
+  authorized against the session's configured `debug_http_host` or opened
+  `hostport` opt-ins; nothing guessed).
 
 ### METRO7 — the Hermes debugger (optional)
 Attach a debugger to the guest's Hermes runtime over the inspector protocol
