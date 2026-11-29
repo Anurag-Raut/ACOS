@@ -124,3 +124,27 @@ Live (ART + Metro, RN 0.81.4 debug APK; the three committed scenarios unmodified
 
 The probes are uncommitted scenario variants.
 
+## Final review resolution & `origin/main` merge (2026-11-29)
+
+Resolved all 21 CodeRabbit threads on PR #16 (including post-`5b900f954` host-side SSRF/port authorization via `ArtSession::rn_debug_http_host` + `acos-netd` session `host_ports`, non-locking `PendingRn::finish` memo deadline, `executor.rs` UI-observation/deadline/service checks, `rn_errors.rs` bracket/Metro Error/LogBox occurrence disambiguation, `symbolicate.rs` atomic cache/CRLF/header guards, and `docs/METRO_PLAN.md`), merged `origin/main` (`51be65b68`, PR #15 / `0.6.2`), and updated `tools/build/build-rn-hello.sh` to stage native `.so` libraries from all dependency AARs in `deps.txt` (`libimagepipeline.so`, `libnative-filters.so`, `libnative-imagetranscoder.so`), preventing `OkHttp Dispatcher` `SoLoaderDSONotFoundError` under `0.6.2`'s `Thread.UncaughtExceptionHandler` when LogBox loads its banner icon from Metro.
+
+Verification (post-merge):
+
+- `cargo test -p acos-verify`: **197 lib + 54 `tests/scenarios.rs` = 251 passed, 0 failed**.
+- `cargo build --workspace`: ok.
+- `cargo test -p acos-mcp --test docs --test guide --test documentation_args`: **1 + 14 + 4 passed, 0 failed**.
+- `cargo test -p acos-services --test modules_doc`: **2 passed, 0 failed**.
+- `cargo test --offline -p acos-art --lib rn_`: **7 passed, 0 failed**.
+- `cargo test --offline -p acos-cli --bin acos`: `repeated_log_polls_symbolicate_one_error_once` and `pending_rn_finish_does_not_hold_memo_lock_across_metro_io` pass; full bin suite: **278 passed, 3 `engine::zygote_host::tests::*` failed** only due to repo-local `TMPDIR` exceeding Linux's 108-byte `sun_path` limit (123–129 bytes).
+- `tools/verify/check-layout.sh`: ok.
+
+Live rerun (`acos verify --engine art --keep-artifacts all --json`, RN 0.81.4 debug APK, post-merge):
+
+| scenario | status | steps | wall (ms) | key details |
+|---|---|---|---|---|
+| `scenarios/metro-redbox.yaml` | **pass** | 19/19 | 7926 | `ReferenceError`, `kind: fatal`, `App.js:32` col 23, `react native logbox`, `count: 1` after Fast Refresh fix, 0 crashes |
+| `scenarios/metro-reload.yaml` | **pass** | 12/12 | 5537 | nodes `29 -> 18`, `"Hello Metro"` visible, `"Hello ACOS"` absent, no `rn` block, 0 crashes |
+| `scenarios/metro-reload-full.yaml` | **pass** | 12/12 | 5850 | nodes `29 -> 29`, `"Hello Metro"` visible, `"Hello ACOS"` absent, no `rn` block, 0 crashes |
+
+Zero orphan Metro `node` processes remained after all three runs.
+

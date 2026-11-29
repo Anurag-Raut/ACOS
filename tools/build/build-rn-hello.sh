@@ -285,8 +285,18 @@ ls -la "$WORK/dex"
 # 4. assemble the APK (native libs + Hermes bundle + dex)
 # ---------------------------------------------------------------------------
 log "staging native libs"
-unzip -o -j -q "$REACT_AAR"  'jni/x86_64/*' -d "$WORK/lib/x86_64"
-unzip -o -j -q "$HERMES_AAR" 'jni/x86_64/*' -d "$WORK/lib/x86_64"
+stage_native_libs() {
+    local abi_dir="$1" dest="$2"
+    while IFS= read -r dep; do
+        [ -f "$dep" ] || dep="$ROOT/$dep"
+        case "$dep" in
+            *.aar) unzip -o -j -q "$dep" "jni/$abi_dir/*.so" -d "$dest" 2>/dev/null || true ;;
+        esac
+    done < "$WORK/deps.txt"
+    unzip -o -j -q "$REACT_AAR"  "jni/$abi_dir/*" -d "$dest"
+    unzip -o -j -q "$HERMES_AAR" "jni/$abi_dir/*" -d "$dest"
+}
+stage_native_libs x86_64 "$WORK/lib/x86_64"
 cp "$JSPROJ/out/index.android.bundle.hbc" "$WORK/assets/index.android.bundle"
 ls -l "$WORK/lib/x86_64"
 
@@ -298,8 +308,7 @@ build_variant() {
     if [ "$abi" = "x86_64" ]; then
         cp "$WORK/lib/x86_64/"*.so "$v/lib/$abi_dir/"
     else
-        unzip -o -j -q "$REACT_AAR"  "jni/$abi_dir/*" -d "$v/lib/$abi_dir"
-        unzip -o -j -q "$HERMES_AAR" "jni/$abi_dir/*" -d "$v/lib/$abi_dir"
+        stage_native_libs "$abi_dir" "$v/lib/$abi_dir"
     fi
     cp "$WORK/dex/"*.dex "$v/dex/"
     if [ "$DEBUG" = 1 ]; then
