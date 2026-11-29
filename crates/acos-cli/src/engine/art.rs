@@ -2526,6 +2526,12 @@ impl ArtSession {
         &self.session_id
     }
 
+    /// METRO5: the configured `debug_http_host` (`localhost:<port>`) written
+    /// before the guest booted, if any.
+    pub fn rn_debug_http_host(&self) -> Option<&str> {
+        self.rn_debug_http_host.as_deref()
+    }
+
     /// The guest's own pid: the process group `acos-art` started for it
     /// (`guest_process_group` on the ready line; the guest is its own group
     /// leader, so the group id is the pid). `None` before a ready line or for a

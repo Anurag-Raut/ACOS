@@ -3666,31 +3666,100 @@ struct PendingRn {
 /// is asked again.
 const RN_LOGS_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Total time budget for live `acos_logs` symbolication, including waiting for
+/// the shared memo lock.
+const RN_LOGS_BUDGET: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Parse a `localhost:<port>` or `127.0.0.1:<port>` setting into its port.
+fn loopback_host_port(value: &str) -> Option<u16> {
+    let (host, port) = value.trim().rsplit_once(':')?;
+    matches!(host, "localhost" | "127.0.0.1")
+        .then(|| port.parse().ok())
+        .flatten()
+}
+
 impl PendingRn {
     /// The block for `records`; `None` for an app that is not React Native.
     ///
     /// Only an app that logged on a React Native tag has one; symbolication runs
-    /// only for an error that needs it, against the Metro port the app's own
-    /// bundle URL names (host-port forwarded, so the same port on the host).
+    /// only for an error that needs it, and only against a Metro port that the
+    /// session authorized (`configured`: `debug_http_host`, `opened`: relay
+    /// `hostport` opt-ins) and that the selected error's own frames match.
     /// A live session cannot know which bundle revision is being served (the
     /// project is edited outside it), so no source map is cached on disk: the
     /// answer is remembered per error occurrence instead.
-    fn from_records(records: &[acos_verify::backend::LogRecord]) -> Option<Self> {
+    fn from_records(
+        records: &[acos_verify::backend::LogRecord],
+        configured: Option<u16>,
+        opened: &[u16],
+    ) -> Option<Self> {
         let parsed = acos_verify::rn_errors::parse_logs_located(records);
         if parsed.state.is_empty() {
             return None;
         }
-        let mut symbolicator = acos_verify::symbolicate::Symbolicator::new(
-            acos_verify::rn_errors::metro_port_hint(records),
-            None,
-        );
+        let mut symbolicator = acos_verify::symbolicate::Symbolicator::new(None, None);
         symbolicator.timeout = std::time::Duration::from_secs(2);
-        symbolicator.budget = Some(std::time::Duration::from_secs(4));
+        symbolicator.budget = Some(RN_LOGS_BUDGET);
+        if let Some(error) = parsed.state.js_error.as_ref() {
+            if error.frames.iter().any(|f| f.line.is_some()) && !error.symbolicated {
+                match acos_verify::rn_errors::authorized_metro_port(error, configured, opened) {
+                    Ok(port) => symbolicator.port = Some(port),
+                    Err(reason) => symbolicator.no_port_reason = Some(reason),
+                }
+            }
+        }
         Some(Self {
             occurrence: parsed.js_error_at.map(|at| records[at].seq),
             state: parsed.state,
             symbolicator,
         })
+    }
+
+    fn from_session(
+        session: &ArtSession,
+        records: &[acos_verify::backend::LogRecord],
+    ) -> Option<Self> {
+        let parsed = acos_verify::rn_errors::parse_logs_located(records);
+        if parsed.state.is_empty() {
+            return None;
+        }
+        let needs_port = parsed
+            .state
+            .js_error
+            .as_ref()
+            .is_some_and(|e| e.frames.iter().any(|f| f.line.is_some()) && !e.symbolicated);
+        let (configured, opened) = if needs_port {
+            let configured = session
+                .rn_debug_http_host()
+                .map(str::to_string)
+                .or_else(|| std::env::var(acos_art::rn_prefs::DEBUG_HTTP_HOST_ENV).ok())
+                .as_deref()
+                .and_then(loopback_host_port);
+            let has_network = session
+                .modules()
+                .iter()
+                .any(|m| m.get("id").and_then(Value::as_str) == Some("network"))
+                || acos_netd::enabled();
+            let opened = if has_network {
+                let relay_session = format!("acos-{}", session.session_id());
+                acos_netd::client::Client::connect_raw()
+                    .and_then(|mut c| c.status())
+                    .ok()
+                    .and_then(|st| {
+                        st.sessions
+                            .into_iter()
+                            .find(|s| s.name == relay_session)
+                            .map(|s| s.host_ports)
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            (configured, opened)
+        } else {
+            (None, Vec::new())
+        };
+        Self::from_records(records, configured, &opened)
     }
 
     /// Symbolicate (or recall) the error and put the block into `reply["rn"]`.
@@ -3700,12 +3769,25 @@ impl PendingRn {
         reply: &mut Value,
     ) {
         if let Some(error) = self.state.js_error.as_mut() {
-            memo.lock().unwrap_or_else(|e| e.into_inner()).symbolicate(
-                &self.symbolicator,
-                self.occurrence,
-                error,
-                RN_LOGS_RETRY,
-            );
+            // Start the budget before locking `memo`, then release `memo`
+            // during Metro I/O so another poll's memo hit never stalls behind
+            // an unrelated slow Metro.
+            let deadline = std::time::Instant::now() + RN_LOGS_BUDGET;
+            let recalled = memo
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .recall(&self.symbolicator, self.occurrence, error, RN_LOGS_RETRY);
+            if !recalled {
+                let asked = error.clone();
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                self.symbolicator.budget = Some(remaining);
+                self.symbolicator.symbolicate(error);
+                if !remaining.is_zero() {
+                    memo.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remember(&self.symbolicator, self.occurrence, asked, error);
+                }
+            }
         }
         if let Some(object) = reply.as_object_mut() {
             object.insert(
@@ -3752,7 +3834,7 @@ fn logs(
     let records = session.logs_since(0)?;
     // METRO4/METRO6: the React Native redbox as data, read from the whole
     // buffer (not the filtered view).
-    let rn = PendingRn::from_records(&records);
+    let rn = PendingRn::from_session(session, &records);
     let crash = session.last_crash();
     // The default view is small, but the guest's full buffer is still evidence:
     // write it before filtering so `log_path` always names the whole run.
@@ -3822,7 +3904,7 @@ fn logs(
             })
         })
         .collect();
-    let mut reply = json!({
+    let reply = json!({
         "launched": true,
         "stage_reached": "first_frame",
         "total": total,
@@ -6766,7 +6848,10 @@ mod tests {
             tag: tag.to_string(),
             message,
         };
-        assert!(PendingRn::from_records(&[record(1, "AcosFixture", "Error: x".into())]).is_none());
+        assert!(
+            PendingRn::from_records(&[record(1, "AcosFixture", "Error: x".into())], None, &[])
+                .is_none()
+        );
 
         let thrown = |seq| {
             record(
@@ -6776,20 +6861,105 @@ mod tests {
             )
         };
         let memo = Mutex::default();
-        let poll = |records: &[acos_verify::backend::LogRecord]| {
+        let poll_with = |records: &[acos_verify::backend::LogRecord], configured, opened: &[u16]| {
             let mut reply = json!({});
-            PendingRn::from_records(records)
+            PendingRn::from_records(records, configured, opened)
                 .expect("a React Native error")
                 .finish(&memo, &mut reply);
             reply["rn"]["js_error"].clone()
         };
-        let first = poll(&[thrown(1)]);
+        // Guest log URL alone never authorizes a host request.
+        let denied = poll_with(&[thrown(1)], None, &[]);
+        assert_eq!(denied["symbolicated"], json!(false));
+        assert_eq!(*requests.lock().unwrap(), 0);
+        // Same occurrence on a different record seq is unauthorized if another port is opened.
+        let wrong_port = poll_with(&[thrown(9)], Some(port + 1), &[port + 1]);
+        assert_eq!(wrong_port["symbolicated"], json!(false));
+        assert_eq!(*requests.lock().unwrap(), 0);
+
+        // Authorized via host-configured `debug_http_host` (or opened `hostport`): asked once.
+        let first = poll_with(&[thrown(1)], Some(port), &[]);
         assert_eq!(first["symbolicated"], json!(true), "{first}");
         assert_eq!(first["frames"][0]["file"], json!("App.js"));
-        assert_eq!(poll(&[thrown(1)]), first);
+        assert_eq!(poll_with(&[thrown(1)], Some(port), &[]), first);
         assert_eq!(*requests.lock().unwrap(), 1);
-        // the same text thrown again is a new occurrence
-        poll(&[thrown(1), thrown(2)]);
+        // A later informational log naming another Metro never redirects the selected error.
+        let later_hint = record(
+            2,
+            "ReactNative",
+            format!("Loading from http://localhost:{}/index.bundle", port + 1),
+        );
+        let with_later = poll_with(&[thrown(1), later_hint], Some(port), &[port, port + 1]);
+        assert_eq!(with_later, first);
+        assert_eq!(*requests.lock().unwrap(), 1);
+        // The same text thrown again is a new occurrence (authorized via opened hostport).
+        let second = poll_with(&[thrown(1), thrown(3)], None, &[port]);
+        assert_eq!(second["symbolicated"], json!(true));
         assert_eq!(*requests.lock().unwrap(), 2);
+    }
+
+    /// METRO6: `PendingRn::finish` starts the budget before locking `memo` and
+    /// releases `memo` before talking to Metro, so a memo hit never waits behind
+    /// another poll's slow Metro request.
+    #[test]
+    fn pending_rn_finish_does_not_hold_memo_lock_across_metro_io() {
+        use super::PendingRn;
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        let slow_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_port = slow_listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in slow_listener.incoming().flatten() {
+                held.push(stream);
+            }
+        });
+
+        let fast_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let fast_port = fast_listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut stream in fast_listener.incoming().flatten() {
+                let body =
+                    json!({"stack": [{"file": "App.js", "lineNumber": 26, "column": 4}]}).to_string();
+                let _ = stream.write_all(
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+                        .as_bytes(),
+                );
+            }
+        });
+
+        let record = |seq, p| acos_verify::backend::LogRecord {
+            seq,
+            timestamp_ms: seq,
+            level: LogLevel::Error,
+            tag: "ReactNativeJS".to_string(),
+            message: format!("TypeError: x\n    at onPress (http://localhost:{p}/index.bundle?platform=android:1:120)"),
+        };
+
+        let memo = Arc::new(Mutex::new(acos_verify::symbolicate::SymbolicationMemo::default()));
+        let mut warm_reply = json!({});
+        PendingRn::from_records(&[record(1, fast_port)], Some(fast_port), &[])
+            .unwrap()
+            .finish(&memo, &mut warm_reply);
+        assert_eq!(warm_reply["rn"]["js_error"]["symbolicated"], json!(true));
+
+        let slow_memo = Arc::clone(&memo);
+        let slow_handle = std::thread::spawn(move || {
+            let mut reply = json!({});
+            let mut pending = PendingRn::from_records(&[record(2, slow_port)], Some(slow_port), &[]).unwrap();
+            pending.symbolicator.timeout = std::time::Duration::from_millis(300);
+            pending.finish(&slow_memo, &mut reply);
+            reply
+        });
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let started = std::time::Instant::now();
+        let mut hit_reply = json!({});
+        PendingRn::from_records(&[record(1, fast_port)], Some(fast_port), &[])
+            .unwrap()
+            .finish(&memo, &mut hit_reply);
+        assert!(started.elapsed() < std::time::Duration::from_millis(150), "{:?}", started.elapsed());
+        assert_eq!(hit_reply["rn"]["js_error"]["symbolicated"], json!(true));
+        let _ = slow_handle.join();
     }
 }

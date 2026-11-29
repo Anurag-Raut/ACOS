@@ -97,25 +97,58 @@ pub fn parse_logs_located(records: &[LogRecord]) -> ParsedLogs {
     parsed
 }
 
-/// The dev-server port a debug app is using, read from the bundle URLs it
-/// logged (`http://localhost:8081/index.bundle?...`). `None`: the log never
-/// named one, so nothing is guessed.
-#[must_use]
-pub fn metro_port_hint(records: &[LogRecord]) -> Option<u16> {
-    static PORT: OnceLock<Regex> = OnceLock::new();
-    let pattern = re(
-        &PORT,
-        r"https?://(?:localhost|127\.0\.0\.1):(\d{2,5})/[^\s]*\.(?:bundle|map)",
-    );
-    records
-        .iter()
-        .rev()
-        .filter(|record| is_rn_tag(&record.tag))
-        .find_map(|record| {
-            pattern
-                .captures(&record.message)
-                .and_then(|c| c[1].parse::<u16>().ok())
-        })
+/// The Metro port `error` may be symbolicated against.
+///
+/// The error comes from the guest's own log, so it never authorizes a host
+/// request by itself: the port is one the host named for the session
+/// (`configured`: `debug_http_host`) or opened to it (`opened`: the `hostport`
+/// opt-ins). A frame's bundle URL only **selects** among those, from the error's
+/// own frames (a later log line naming another server has no say). Frames that
+/// name no server use the configured port, or the only opened one. `Err` says
+/// why no request may be made.
+pub fn authorized_metro_port(
+    error: &JsError,
+    configured: Option<u16>,
+    opened: &[u16],
+) -> Result<u16, String> {
+    let mut named: Option<u16> = None;
+    for frame in error.frames.iter().filter(|frame| frame.line.is_some()) {
+        let Some(url) = frame.file.as_deref().filter(|file| file.contains("://")) else {
+            continue;
+        };
+        let port = loopback_port(url).ok_or_else(|| {
+            "metro not asked: a frame's bundle URL is not a dev server on localhost".to_string()
+        })?;
+        if named.replace(port).is_some_and(|other| other != port) {
+            return Err("metro not asked: the frames name different dev-server ports".to_string());
+        }
+    }
+    match named {
+        Some(port) if configured == Some(port) || opened.contains(&port) => Ok(port),
+        Some(port) => Err(format!(
+            "metro not asked: port {port} is not this session's dev server (open it with `acos_net {{action: hostport, port: {port}}}`)"
+        )),
+        None => configured
+            .or(match opened {
+                [only] => Some(*only),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                "metro not asked: the frames name no dev server and the session has no single configured or opened port"
+                    .to_string()
+            }),
+    }
+}
+
+/// `http://localhost:8081/index.bundle` -> `8081`: only plain HTTP on the
+/// loopback names a session's dev server.
+fn loopback_port(url: &str) -> Option<u16> {
+    let rest = url.strip_prefix("http://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let (host, port) = authority.rsplit_once(':')?;
+    matches!(host, "localhost" | "127.0.0.1")
+        .then(|| port.parse().ok())
+        .flatten()
 }
 
 /// Whether the assertion's verdict depends on symbolication, so a wait has to
@@ -304,20 +337,22 @@ pub fn parse_ui(nodes: &[UiText<'_>]) -> RnDevState {
         .map(|(_, text)| text.trim().to_string())
         .filter(|text| !text.is_empty())
         .collect();
-    let title = nodes
+    let own_title = nodes
         .iter()
         .find(|(rid, _)| has_id(rid, "catalyst_redbox_title"))
-        .map(|(_, text)| text.trim().to_string())
-        .or_else(|| texts.iter().find(|text| split_name(text).is_some()).cloned());
-    // The title says what this redbox is. A JS exception (`TypeError: ...`) ran
-    // in a loaded bundle, whatever its message says; only otherwise are the
-    // texts read for the native loader's own diagnosis.
-    if !title.as_deref().is_some_and(is_js_title) {
+        .map(|(_, text)| text.trim().to_string());
+    // The redbox's own title says what it is. A JS exception (`TypeError: ...`)
+    // ran in a loaded bundle, whatever its message says; otherwise the texts are
+    // read for the native loader's own diagnosis. Another text that merely looks
+    // like an error never outranks that diagnosis.
+    if !own_title.as_deref().is_some_and(is_js_title) {
         if let Some(error) = unreachable_from_text(&texts.join("\n")) {
             state.bundle_unreachable = Some(error);
             return state;
         }
     }
+    let title = own_title
+        .or_else(|| texts.iter().find(|text| split_name(text).is_some()).cloned());
     let Some(title) = title else {
         return state;
     };
@@ -366,8 +401,12 @@ pub fn parse_ui(nodes: &[UiText<'_>]) -> RnDevState {
 /// ([`parse_logbox`]). `true`: the screen added something.
 ///
 /// The log stays primary. The native redbox fills only what the log did not
-/// say. The LogBox dialog adds frames and the error's kind to the logged error
-/// **with the same message**; it never replaces a different one. With no logged
+/// say, except that a bundle-failure redbox on screen is the latest event. The
+/// LogBox dialog adds frames and the error's kind to the logged error **with the
+/// same message**; it never replaces a different one, and adds nothing when
+/// `history` holds that message more than once: the dialog does not say which
+/// occurrence it shows (LogBox keeps its selection, and folds a repeat into the
+/// earlier entry with the earlier stack). With no logged
 /// error in scope, the dialog on screen is the error, and its name (which
 /// LogBox does not show) is taken from a line of `history` with the same
 /// message, or left empty.
@@ -384,10 +423,15 @@ pub fn merge_screen(parsed: &mut ParsedLogs, tree: &UiTree, history: &[LogRecord
         parsed.state.js_error = redbox.js_error;
         added = true;
     }
-    if parsed.state.bundle_unreachable.is_none() && redbox.bundle_unreachable.is_some() {
-        parsed.state.bundle_unreachable = redbox.bundle_unreachable;
-        parsed.unreachable_last = parsed.state.js_error.is_none();
-        added = true;
+    // A loader redbox on screen is the current state: it outranks an older
+    // logged JS error even before the loader's own line arrives. A logged
+    // failure that is already the latest event keeps its fuller record.
+    if let Some(shown) = redbox.bundle_unreachable {
+        if parsed.state.bundle_unreachable.is_none() || !parsed.unreachable_last {
+            parsed.state.bundle_unreachable = Some(shown);
+            parsed.unreachable_last = true;
+            added = true;
+        }
     }
     let Some(mut dialog) = parse_logbox(tree) else {
         return added;
@@ -395,6 +439,20 @@ pub fn merge_screen(parsed: &mut ParsedLogs, tree: &UiTree, history: &[LogRecord
     match parsed.state.js_error.as_mut() {
         Some(logged) => {
             if !same_error(logged, &dialog) {
+                return added;
+            }
+            let occurrences = blocks(history)
+                .iter()
+                .filter(|block| {
+                    matches!(classify(block), Some(Event::Js(other)) if same_error(&other, &dialog))
+                })
+                .count();
+            if occurrences > 1 {
+                if logged.frames.is_empty() {
+                    logged.symbolication_reason = Some(format!(
+                        "LogBox shows this message but it was logged {occurrences} times: its frames may be an earlier occurrence's"
+                    ));
+                }
                 return added;
             }
             if logged.frames.is_empty() {
@@ -503,6 +561,8 @@ fn logbox_inspector(root: &UiNode) -> Option<JsError> {
     }
     let kind = match (syntax, *title) {
         (true, "Syntax Error" | "Metro Error") => "transform",
+        // a Metro error LogBox files as `fatal`: numbered and dismissible
+        (false, "Metro Error") => "transform",
         (false, "Uncaught Error" | "Render Error") => "fatal",
         (false, "Console Error") => "soft",
         _ => return None,
@@ -641,19 +701,8 @@ fn console_error_object(text: &str) -> Option<JsError> {
     } else {
         (record.strip_prefix('[')?.strip_suffix(']')?, None)
     };
-    // `[A: x] and [y]` is a sentence with two bracketed parts, not one error.
-    let mut depth = 0i32;
-    let mut closed_outer = false;
-    for c in head.chars() {
-        match c {
-            '[' if closed_outer => return None,
-            '[' => depth += 1,
-            ']' => {
-                depth -= 1;
-                closed_outer |= depth < 0;
-            }
-            _ => {}
-        }
+    if closes_before_the_end(head) {
+        return None;
     }
     let unnamed = properties.is_some_and(|properties| {
         re(&UNNAMED, r"(?:^|,)\s*name: ''\s*(?:,|$)").is_match(properties)
@@ -677,6 +726,25 @@ fn console_error_object(text: &str) -> Option<JsError> {
         symbolicated: false,
         symbolication_reason: Some("React Native logged the error without a stack".to_string()),
     })
+}
+
+/// Whether the outer `[` of a console record closes inside `head`, so that its
+/// last `]` closes a second bracketed part: `[A: x], [B: y]` (two values) or
+/// `[A: x] and [y]` (a sentence). The message itself is printed unescaped and may
+/// hold any bracket (`unexpected ] before [`): only a later part with content,
+/// still open at the end, is a second one.
+fn closes_before_the_end(head: &str) -> bool {
+    // byte offsets of the `[` still open, and where a `]` had none to close
+    let mut open = Vec::new();
+    let mut unmatched = None;
+    for (at, c) in head.char_indices() {
+        match c {
+            '[' => open.push(at),
+            ']' if open.pop().is_none() => unmatched = unmatched.or(Some(at)),
+            _ => {}
+        }
+    }
+    unmatched.is_some_and(|closed| open.iter().any(|&at| at > closed && at + 1 < head.len()))
 }
 
 /// `componentStack: '\n    in App ...'` as the console's inspector prints it (a
@@ -1365,28 +1433,79 @@ mod tests {
         assert!(parse_logs(&logs).is_empty());
     }
 
+    /// The guest's log never authorizes a host request: only a configured or
+    /// opened port is asked, and the error's own frames select it.
     #[test]
-    fn the_metro_port_comes_only_from_a_logged_bundle_url() {
-        let logs = vec![rec(1, LogLevel::Error, "ReactNative", RN_FRAMES)];
-        assert_eq!(metro_port_hint(&logs), Some(19000));
-        assert_eq!(
-            metro_port_hint(&[rec(1, LogLevel::Error, "ReactNative", "f@1:2")]),
-            None
-        );
-        assert_eq!(
-            metro_port_hint(&[rec(
+    fn only_a_session_authorized_port_is_symbolicated_against() {
+        let error = |files: &[Option<&str>]| {
+            let mut error = parse_logs(&[rec(
                 1,
-                LogLevel::Info,
-                "OkHttp",
-                "http://localhost:3000/index.bundle"
-            )]),
-            None,
-            "only React Native's own lines"
-        );
+                LogLevel::Error,
+                "ReactNative",
+                "Error: x, stack:\nf@http://localhost:19000/index.bundle?platform=android:1:2",
+            )])
+            .js_error
+            .expect("an error");
+            error.frames = files
+                .iter()
+                .map(|file| JsFrame {
+                    file: file.map(str::to_string),
+                    line: Some(1),
+                    column: Some(2),
+                    function: None,
+                })
+                .collect();
+            error
+        };
+        let a = "http://localhost:8081/index.bundle?platform=android";
+        let on_a = error(&[Some(a)]);
+        assert_eq!(authorized_metro_port(&on_a, Some(8081), &[]), Ok(8081));
+        assert_eq!(authorized_metro_port(&on_a, None, &[19000, 8081]), Ok(8081));
+        // nothing configured, or only another port: no request
+        for (configured, opened) in [(None, vec![]), (Some(19000), vec![3000])] {
+            let refused = authorized_metro_port(&on_a, configured, &opened).unwrap_err();
+            assert!(refused.contains("port 8081 is not this session's dev server"), "{refused}");
+        }
+        // another origin, whatever is open
+        for file in [
+            "http://evil.example:8081/index.bundle",
+            "http://10.0.2.2:8081/index.bundle",
+            "http://localhost.evil.example:8081/index.bundle",
+            "http://localhost:8081@evil.example/index.bundle",
+            "https://localhost:8081/index.bundle",
+            "http://localhost/index.bundle",
+        ] {
+            let refused = authorized_metro_port(&error(&[Some(file)]), Some(8081), &[8081]);
+            assert!(refused.unwrap_err().contains("not a dev server on localhost"), "{file}");
+        }
+        let two = error(&[Some(a), Some("http://localhost:3000/index.bundle")]);
+        assert!(authorized_metro_port(&two, Some(8081), &[3000]).is_err());
+        // no server named: the configured port, or the single opened one
+        let bare = error(&[None, Some("index.bundle")]);
+        assert_eq!(authorized_metro_port(&bare, Some(8081), &[3000]), Ok(8081));
+        assert_eq!(authorized_metro_port(&bare, None, &[3000]), Ok(3000));
+        assert!(authorized_metro_port(&bare, None, &[]).is_err());
+        assert!(authorized_metro_port(&bare, None, &[3000, 8081]).is_err());
     }
 
-    const RN_FRAMES: &str =
-        "Error: x, stack:\nf@http://localhost:19000/index.bundle?platform=android:1:2";
+    /// Some other widget's error-shaped text is not the redbox's title.
+    #[test]
+    fn an_unrelated_error_text_does_not_hide_a_loader_failure() {
+        let p = "dev.acos.app:id/";
+        let stack = format!("{p}rn_redbox_stack");
+        let state = parse_ui(&[
+            ("dev.acos.app:id/banner", "TypeError: previous request failed"),
+            (stack.as_str(), ""),
+            ("", "Could not connect to development server."),
+        ]);
+        assert!(state.js_error.is_none(), "{:?}", state.js_error);
+        assert!(state.bundle_unreachable.is_some());
+        // the redbox's own JS title still wins over words in its message
+        let title = format!("{p}catalyst_redbox_title");
+        let state = parse_ui(&[(title.as_str(), "TypeError: Unable to load script from cache")]);
+        assert!(state.bundle_unreachable.is_none());
+        assert_eq!(state.js_error.expect("a JS error").name, "TypeError");
+    }
 
     #[test]
     fn the_last_error_wins() {
@@ -1704,6 +1823,15 @@ mod tests {
         for line in ["[Error]", "[TypeError: Cannot read [0] of x]", "[SyntaxError: JSON Parse error: Unexpected token: ]]"] {
             assert!(parse_logs(&js(LogLevel::Error, line)).js_error.is_some(), "{line}");
         }
+        // brackets are not escaped inside the message
+        for (line, message) in [
+            ("[SyntaxError: unexpected ] before []", "unexpected ] before ["),
+            ("[SyntaxError: expected [ after ] in [a, b]]", "expected [ after ] in [a, b]"),
+            ("{ [SyntaxError: unexpected ] before [] code: 1 }", "unexpected ] before ["),
+        ] {
+            let error = parse_logs(&js(LogLevel::Error, line)).js_error.expect(line);
+            assert_eq!(error.message, message, "{line}");
+        }
     }
 
     #[test]
@@ -1755,6 +1883,8 @@ mod tests {
             "[TypeError: x] retrying",
             "[TypeError: x] and [y]",
             "[Error: a], [Error: b]",
+            "[Error: a], [Error: b], [1]",
+            "[TypeError: x] and [y [z]]",
             "[ [Error: a] ]",
             "[ 'TypeError: x' ]",
             "{ error: [TypeError: x] }",
@@ -1923,6 +2053,89 @@ mod tests {
         let mut parsed = ParsedLogs::default();
         merge_screen(&mut parsed, &live_dialog(), &js(LogLevel::Info, LIVE_LINE));
         assert_eq!(parsed.state.js_error.expect("js error").name, "");
+    }
+
+    /// Two throws of one message, from different files, both logged without a
+    /// stack: the dialog may still show the first.
+    #[test]
+    fn dialog_frames_are_not_given_to_one_of_two_same_message_errors() {
+        let logs = vec![
+            rec(1, LogLevel::Error, "ReactNativeJS", "[Error: same]"),
+            rec(2, LogLevel::Error, "ReactNativeJS", "[Error: same]"),
+        ];
+        let first = window(
+            "TYPE_APPLICATION",
+            ROOT,
+            &["Log 1 of 2", "Uncaught Error", "same", "Call Stack", "onPress", "First.js:3:1", "Dismiss", "Minimize"],
+        );
+        // scoped to the second occurrence, or over the whole run
+        for scope in [&logs[1..], &logs[..]] {
+            let mut parsed = parse_logs_located(scope);
+            assert!(!merge_screen(&mut parsed, &first, &logs));
+            let error = parsed.state.js_error.expect("js error");
+            assert!(error.frames.is_empty() && !error.symbolicated, "{error:?}");
+            assert_eq!(error.kind, "soft");
+            assert!(error.symbolication_reason.unwrap().contains("logged 2 times"));
+        }
+        // logged once, the dialog is this occurrence
+        let mut parsed = parse_logs_located(&logs[..1]);
+        assert!(merge_screen(&mut parsed, &first, &logs[..1]));
+        assert_eq!(parsed.state.js_error.unwrap().frames[0].file.as_deref(), Some("First.js"));
+    }
+
+    #[test]
+    fn a_loader_redbox_on_screen_outranks_an_older_logged_error() {
+        let p = "dev.acos.app:id/";
+        let mut screen = window("TYPE_APPLICATION", "android.widget.LinearLayout", &["Could not connect to development server."]);
+        screen.nodes[0].resource_id = format!("{p}rn_redbox_stack");
+        screen.nodes[0].text = String::new();
+        let logs = js(LogLevel::Error, "[TypeError: old]");
+        let mut parsed = parse_logs_located(&logs);
+        assert!(merge_screen(&mut parsed, &screen, &logs));
+        assert!(parsed.unreachable_last);
+        let wanted: acos_protocol::scenario::JsErrorAssertion =
+            serde_json::from_value(serde_json::json!({"bundle_unreachable": true})).unwrap();
+        assert!(matches!(check(&wanted, &parsed.state, parsed.unreachable_last), JsCheck::Pass(_)));
+        let stale: acos_protocol::scenario::JsErrorAssertion =
+            serde_json::from_value(serde_json::json!({"name": "TypeError"})).unwrap();
+        assert!(matches!(
+            check(&stale, &parsed.state, parsed.unreachable_last),
+            JsCheck::Unreachable(_)
+        ));
+        // with no loader redbox, a later JS line supersedes an older loader line
+        let logs = vec![
+            rec(1, LogLevel::Error, "ReactNative", "Exception\njava.lang.RuntimeException: Unable to load script."),
+            rec(2, LogLevel::Error, "ReactNativeJS", "[TypeError: newer]"),
+        ];
+        let mut parsed = parse_logs_located(&logs);
+        merge_screen(&mut parsed, &window("TYPE_BASE_APPLICATION", ROOT, &["Hello"]), &logs);
+        assert!(!parsed.unreachable_last);
+    }
+
+    #[test]
+    fn a_numbered_metro_error_dialog_is_an_error() {
+        let texts = [
+            "Log 1 of 1",
+            "Metro Error",
+            "Unable to resolve module ./missing",
+            "Source",
+            "> 3 | import x from './missing';",
+            "App.js (3:15)",
+            "Dismiss",
+            "Minimize",
+        ];
+        let dialog = window("TYPE_APPLICATION", ROOT, &texts);
+        let error = parse_logbox(&dialog).expect("a Metro error");
+        assert_eq!(error.kind, "transform");
+        assert_eq!(error.frames[0].file.as_deref(), Some("App.js"));
+        // on screen only, it fails `none: true`
+        let mut parsed = ParsedLogs::default();
+        assert!(merge_screen(&mut parsed, &dialog, &[]));
+        let none: acos_protocol::scenario::JsErrorAssertion =
+            serde_json::from_value(serde_json::json!({"none": true})).unwrap();
+        assert!(matches!(check(&none, &parsed.state, false), JsCheck::Fail(_)));
+        // the footer and header shapes still gate it
+        assert!(parse_logbox(&window("TYPE_APPLICATION", ROOT, &texts[..6])).is_none());
     }
 
     #[test]
