@@ -2954,6 +2954,8 @@ struct RnLogs {
     /// `Some((dialog, n))`: the backend has a UI tree, and it shows `dialog` on
     /// the first `n` reads, then an empty screen.
     screen: Option<(Vec<UiNode>, usize)>,
+    /// Reads that show an empty screen before `screen` starts.
+    blank_reads: usize,
     refreshes: usize,
     /// `(n, delay, cuts_off)`: the n-th `logs_since` takes `delay`; with
     /// `cuts_off` it answers a timeout once the read timeout has passed.
@@ -2977,6 +2979,7 @@ impl RnLogs {
             inner: ScriptedLogs::new(lines),
             levels,
             screen: None,
+            blank_reads: 0,
             refreshes: 0,
             slow_fetch: None,
             read_timeout: None,
@@ -3010,7 +3013,9 @@ impl Backend for RnLogs {
     fn refresh(&mut self) -> Result<SessionObservation, BackendError> {
         self.refreshes += 1;
         let mut observation = slice_observation(1, 0, b"", true);
-        if let Some((dialog, reads)) = &mut self.screen {
+        if self.refreshes <= self.blank_reads {
+            observation.tree.nodes = vec![];
+        } else if let Some((dialog, reads)) = &mut self.screen {
             observation.tree.nodes = if *reads > 0 { dialog.clone() } else { vec![] };
             *reads = reads.saturating_sub(1);
         }
@@ -3248,6 +3253,43 @@ fn metro4_the_verdict_reads_the_dialog_for_an_error_logged_without_a_stack() {
     let error = outcome.verdict.rn.as_ref().unwrap().js_error.as_ref().unwrap();
     assert_eq!((error.name.as_str(), error.frames[0].line), ("ReferenceError", Some(32)));
     let _ = std::fs::remove_dir_all(&artifacts);
+}
+
+/// The error a step read off the screen after a bundle failure is the run's
+/// newest: the `rn` block shows it, not the one logged before the failure, even
+/// once the dialog is gone. A JS error logged afterwards still wins.
+#[test]
+fn metro4_the_rn_block_keeps_the_screen_error_that_superseded_a_bundle_failure() {
+    let steps = "  - assert_js_error: {name: TypeError}\n  - wait: {ms: 1}\n  - assert_js_error: {message: acosMissingFunction}\n  - wait: {ms: 1}\n";
+    // call 1: the first assertion's flush, call 3: the wait step's
+    let script = || {
+        vec![
+            vec![],
+            vec![(LogLevel::Error, "ReactNative", RN_TYPE_ERROR)],
+            vec![],
+            vec![(LogLevel::Error, "ReactNative", RN_UNREACHABLE)],
+        ]
+    };
+    for later_error in [false, true] {
+        let mut lines = script();
+        if later_error {
+            // call 6: the flush of the step after the one that read the dialog
+            lines.resize(6, vec![]);
+            lines.push(vec![(LogLevel::Error, "ReactNativeJS", "[RangeError: afterwards]")]);
+        }
+        let mut backend = RnLogs::new(lines);
+        // one read for the first assertion (nothing on screen), one for the second
+        backend.screen = Some((logbox_dialog(), 1));
+        backend.blank_reads = 1;
+        let (outcome, artifacts) = run_ordered(&js_error_scenario(steps), &mut backend);
+        assert_eq!(outcome.verdict.verdict, Status::Pass, "{:?}", outcome.verdict.failure);
+        let rn = outcome.verdict.rn.as_ref().unwrap();
+        assert!(rn.bundle_unreachable.is_some());
+        let message = &rn.js_error.as_ref().unwrap().message;
+        let expected = if later_error { "afterwards" } else { "acosMissingFunction" };
+        assert!(message.contains(expected), "{later_error}: {message}");
+        let _ = std::fs::remove_dir_all(&artifacts);
+    }
 }
 
 #[test]

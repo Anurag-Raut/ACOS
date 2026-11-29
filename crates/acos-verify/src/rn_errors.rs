@@ -80,7 +80,8 @@ pub struct ParsedLogs {
     /// logged event ([`ParsedLogs::screen_sampled_after`]).
     screen_may_be_older: bool,
     /// [`merge_screen`] found the screen and such a newer log event disagreeing
-    /// about which came last: only a later screen read can say.
+    /// about which came last: only a later screen read can say, and nothing may
+    /// pass on this slice.
     pub order_unknown: bool,
 }
 
@@ -438,8 +439,10 @@ pub fn parse_ui(nodes: &[UiText<'_>]) -> RnDevState {
 ///
 /// A JS error on screen with no loader redbox supersedes a logged bundle failure
 /// and every error logged before it, but only when the screen was sampled after
-/// that failure was logged ([`ParsedLogs::screen_sampled_after`]); otherwise the
-/// failure stays the latest event.
+/// that failure was logged ([`ParsedLogs::screen_sampled_after`]). A loader
+/// redbox on screen likewise outranks a logged JS error. When the screen may
+/// predate the log event it disagrees with, [`ParsedLogs::order_unknown`] is
+/// set: `unreachable_last` then proves nothing either way.
 pub fn merge_screen(parsed: &mut ParsedLogs, tree: &UiTree, history: &[LogRecord]) -> bool {
     let nodes: Vec<UiText<'_>> = tree
         .all_nodes()
