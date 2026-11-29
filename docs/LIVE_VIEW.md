@@ -460,7 +460,9 @@ acos view: http://127.0.0.1:54321/?t=<token>
   carries the capture sequence number to the guest, which records the requester
   under it; the request code never selects the recipient, and an answer never
   goes to a guessed activity (a capture made without `startActivityForResult`
-  goes to the current activity). If the requester is still not recorded when the
+  goes to the current activity). The guest records the request's `resultWho`
+  with the requester, so a platform `android.app.Fragment` receives its own
+  result. If the requester is still not recorded when the
   guest's 5 s wait on an in-flight start ends, the guest retries the answer.
   Both ops refuse, changing no answer, with `PICKER_REQUESTER_GONE`
   when that process is no longer running, and with `PICKER_ALREADY_ANSWERED`
@@ -473,8 +475,11 @@ acos view: http://127.0.0.1:54321/?t=<token>
   the first acknowledgement missed the Session Controller's 2 s wait, is
   acknowledged as `already-delivered`: both ops reply
   `PICKER_ALREADY_ANSWERED`, the capture records the answer the app received
-  rather than the replacement, and a file registered for the replacement is
-  unregistered.
+  rather than the replacement, and files registered for refused attempts are
+  unregistered. The capture stays answered even when the received answer's
+  payload is no longer among the 256 kept replaced answers. Known limit: a
+  replacement is registered before the guest answers, so with all 64 picker
+  entries in use it evicts the oldest one even if it is then refused.
 * **Picker confirmation.** `/api/picker` answers 200 only when the app
   acknowledged the result. Otherwise it answers 504 `DELIVERY_UNCONFIRMED`,
   keeps the staged upload and resends nothing.

@@ -577,6 +577,32 @@ fn art_secondary_process_picker_and_reset_token() {
         );
     }
 
+    // A platform fragment's request: the answer reaches the fragment, not the
+    // activity's own `onActivityResult`.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let last = ctl(&mut conn, "last", json!({}), Some(&token));
+        let capture = &last["result"]["capture"];
+        // The framework packs the fragment's own request code unchanged.
+        if capture["request_code"] == json!(44) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no fragment request: {last:#?}");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let picked = ctl(
+        &mut conn,
+        "pick_file",
+        json!({"path": document}),
+        Some(&token),
+    );
+    assert_eq!(picked["result"]["delivered"], json!(true), "{picked:#?}");
+    wait_for(
+        &mut conn,
+        "picked",
+        "fragment request=44 result=-1 text=from-the-host",
+    );
+
     let reset = conn.call("acos_reset", json!({"base": b}));
     assert_eq!(reset["ok"], json!(true), "{reset:#?}");
     let stale = ctl(
