@@ -65,9 +65,7 @@ pub fn map_art_code(code: &str) -> ErrorCode {
         "BAD_REQUEST" | "START_NOT_FOUND" => ErrorCode::InvalidArgument,
         // A captured request whose result can no longer reach its requester, or
         // that already has an acknowledged one.
-        "PICKER_REQUESTER_GONE" | "PICKER_REQUEST_SUPERSEDED" | "PICKER_ALREADY_ANSWERED" => {
-            ErrorCode::InvalidArgument
-        }
+        "PICKER_REQUESTER_GONE" | "PICKER_ALREADY_ANSWERED" => ErrorCode::InvalidArgument,
         // ADR-0029 item 4: a module operation the session refuses (attach of an
         // `at-launch` module, unknown profile, unmet `requires`). The message
         // names the refused module and the allowed alternative; the caller
@@ -558,7 +556,6 @@ mod tests {
             ("BAD_REQUEST", ErrorCode::InvalidArgument),
             ("START_NOT_FOUND", ErrorCode::InvalidArgument),
             ("PICKER_REQUESTER_GONE", ErrorCode::InvalidArgument),
-            ("PICKER_REQUEST_SUPERSEDED", ErrorCode::InvalidArgument),
             ("PICKER_ALREADY_ANSWERED", ErrorCode::InvalidArgument),
             ("HOME_UNAVAILABLE", ErrorCode::UnsupportedAndroidApi),
             // ABIGATE: the launcher's pre-guest ABI gate is its own code, not a

@@ -162,12 +162,6 @@ pub enum ReplyRefusal {
     AlreadyAnswered,
     /// The requesting process instance is gone.
     RequesterGone,
-    /// Another activity of the same process made a newer request with the same
-    /// request code (capture `newer`), which has to be answered first.
-    Superseded {
-        /// The newer capture's sequence number.
-        newer: u64,
-    },
 }
 
 /// A scripted answer: what the capture target "returns" to a waiting activity.
@@ -175,6 +169,9 @@ pub enum ReplyRefusal {
 pub struct ScriptedResult {
     /// The capture this result answers.
     pub capture_seq: u64,
+    /// Which scripted answer of the session this is: the guest's
+    /// acknowledgement echoes it, so an earlier answer's cannot confirm it.
+    pub attempt: u64,
     /// `Activity.RESULT_OK` (-1) by default; any `Activity.RESULT_*` value.
     pub result_code: i32,
     /// The request code the result is delivered for.
@@ -382,6 +379,7 @@ pub fn capture_eligible(facts: &IntentFacts) -> bool {
 pub struct IntentState {
     captures: VecDeque<CapturedIntent>,
     next_seq: u64,
+    next_attempt: u64,
 }
 
 impl IntentState {
@@ -489,23 +487,7 @@ impl IntentState {
         {
             return Some(ReplyRefusal::AlreadyAnswered);
         }
-        if target.requester_gone {
-            return Some(ReplyRefusal::RequesterGone);
-        }
-        if !target.for_result {
-            return None;
-        }
-        self.captures
-            .iter()
-            .rev()
-            .find(|c| {
-                c.seq > target.seq
-                    && c.for_result
-                    && c.origin.process_tag == target.origin.process_tag
-                    && c.request_code == target.request_code
-                    && c.origin.requester != target.origin.requester
-            })
-            .map(|c| ReplyRefusal::Superseded { newer: c.seq })
+        target.requester_gone.then_some(ReplyRefusal::RequesterGone)
     }
 
     /// The newest capture.
@@ -615,8 +597,10 @@ impl IntentState {
                 detail: format!("no captured intent with seq {seq}"),
             });
         };
+        self.next_attempt += 1;
         let result = ScriptedResult {
             capture_seq: seq,
+            attempt: self.next_attempt,
             result_code: result_code.unwrap_or(-1),
             request_code: capture.request_code,
             action,

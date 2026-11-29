@@ -458,14 +458,15 @@ acos view: http://127.0.0.1:54321/?t=<token>
 * **Picker routing.** `intents.pick_file` and `intents.result` answer the guest
   process and activity that made the captured request. The captured start's reply
   carries the capture sequence number to the guest, which records the requester
-  under it; the request code never selects the recipient, and a requester that is
-  not recorded within the guest's 5 s wait gets nothing rather than a guessed
-  activity (a capture made without `startActivityForResult` goes to the current
-  activity). Both ops refuse, changing no answer, with `PICKER_REQUESTER_GONE`
-  when that process is no longer running, with `PICKER_REQUEST_SUPERSEDED` when
-  another activity of the same process has since made a request with the same
-  request code, and with `PICKER_ALREADY_ANSWERED` once the app has acknowledged
-  an answer. `pick_file` answers only picker captures.
+  under it; the request code never selects the recipient, and an answer never
+  goes to a guessed activity (a capture made without `startActivityForResult`
+  goes to the current activity). If the requester is still not recorded when the
+  guest's 5 s wait on an in-flight start ends, the guest retries the answer.
+  Both ops refuse, changing no answer, with `PICKER_REQUESTER_GONE`
+  when that process is no longer running, and with `PICKER_ALREADY_ANSWERED`
+  once the app has acknowledged an answer. The acknowledgement names the answer
+  attempt, so one for an earlier answer never confirms a replacement.
+  `pick_file` answers only picker captures.
 * **Picker confirmation.** `/api/picker` answers 200 only when the app
   acknowledged the result. Otherwise it answers 504 `DELIVERY_UNCONFIRMED`,
   keeps the staged upload and resends nothing.

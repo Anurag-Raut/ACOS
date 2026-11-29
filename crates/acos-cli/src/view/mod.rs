@@ -3434,6 +3434,10 @@ mod tests {
         };
         write_live("tok-old");
 
+        let (bound_tx, bound_rx) = std::sync::mpsc::channel();
+        *server.hub.after_ctl_guest_gen.lock().expect("test hook") =
+            Some(Box::new(move || bound_tx.send(()).expect("signal bind")));
+
         let mut stream =
             std::net::TcpStream::connect(("127.0.0.1", server.port)).expect("connect hub");
         stream
@@ -3454,9 +3458,10 @@ mod tests {
         stream.write_all(head.as_bytes()).expect("write head");
         stream.write_all(first).expect("write first half");
         stream.flush().expect("flush");
-        // The hub binds the guest before it waits for the rest of the body;
-        // nothing outside shows that moment, so give it time.
-        std::thread::sleep(Duration::from_millis(500));
+        // The hub binds the guest before it waits for the rest of the body.
+        bound_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the hub bound the guest");
 
         write_live("tok-new");
         stream.write_all(rest).expect("write second half");
