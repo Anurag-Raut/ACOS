@@ -4114,6 +4114,11 @@ public final class LaunchMain {
         }
     }
 
+    /** Whether the same answer may still find its requester on a later poll. */
+    static boolean isTransientRefusal(String refusal) {
+        return "pending-start-timeout".equals(refusal) || "interrupted".equals(refusal);
+    }
+
     /**
      * The recorded requester of capture `captureSeq`, waiting while a start
      * that may be that capture is still in flight. A timeout or an interrupt
@@ -7089,6 +7094,7 @@ public final class LaunchMain {
                         if (seq <= 0 || seq == lastSeq) continue;
                         int requestCode = o.optInt("request_code", 0);
                         int resultCode = o.optInt("result_code", 0);
+                        long attempt = o.optLong("attempt", 0);
                         int flags = o.optInt("flags", 0);
                         org.json.JSONObject extras = o.optJSONObject("extras");
                         android.content.Intent data = null;
@@ -7126,8 +7132,10 @@ public final class LaunchMain {
                         String refusal =
                                 deliverScriptedResult(seq, requestCode, resultCode, data);
                         if (refusal != null) {
-                            // No ack: the host reports `delivered:false`.
-                            lastSeq = seq;
+                            // No ack: the host reports `delivered:false`. A
+                            // transient refusal leaves the sequence unconsumed,
+                            // so the next poll resolves the requester again.
+                            if (!isTransientRefusal(refusal)) lastSeq = seq;
                             System.out.println("ACOSLAUNCH MARK activity-result-refused"
                                     + " seq=" + seq + " request_code=" + requestCode
                                     + " reason=" + refusal);
@@ -7136,6 +7144,7 @@ public final class LaunchMain {
                         }
                         lastSeq = seq;
                         write(ack, "{\"capture_seq\":" + seq
+                                + ",\"attempt\":" + attempt
                                 + ",\"utc_ms\":" + System.currentTimeMillis() + "}");
                         System.out.println("ACOSLAUNCH MARK activity-result-delivered seq=" + seq
                                 + " request_code=" + requestCode + " result_code=" + resultCode

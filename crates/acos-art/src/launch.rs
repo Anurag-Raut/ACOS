@@ -5644,16 +5644,6 @@ fn result_destination(
             ))
         }
         Some(ReplyRefusal::RequesterGone) => return Err(gone()),
-        Some(ReplyRefusal::Superseded { newer }) => {
-            return Err((
-                "PICKER_REQUEST_SUPERSEDED",
-                format!(
-                    "capture {seq} cannot be answered: another activity of process {tag} made a \
-                     newer request with the same request code (capture {newer}); answer that one \
-                     first or repeat the request"
-                ),
-            ))
-        }
         None => {}
     }
     if tag == acos_services::atms::PRIMARY_PROCESS_TAG {
@@ -5761,13 +5751,16 @@ fn remove_stale_results(staging: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Whether `<dir>/activity-result.ack` acknowledges capture `seq`.
-fn result_acknowledged(dir: &std::fs::File, seq: u64) -> bool {
+/// Whether `<dir>/activity-result.ack` acknowledges answer `attempt` of capture
+/// `seq`. An acknowledgement of an earlier answer to that capture does not.
+fn result_acknowledged(dir: &std::fs::File, seq: u64, attempt: u64) -> bool {
     read_regular_file_at(dir, c"activity-result.ack", 16 * 1024)
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|v| v.get("capture_seq").and_then(serde_json::Value::as_u64))
-        == Some(seq)
+        .is_some_and(|v| {
+            let field = |name: &str| v.get(name).and_then(serde_json::Value::as_u64);
+            field("capture_seq") == Some(seq) && field("attempt") == Some(attempt)
+        })
 }
 
 /// Record an acknowledgement that arrived after its delivery wait ended, before
@@ -5782,13 +5775,15 @@ fn record_late_ack(
     let Some(seq) = seq.or_else(|| state.last().map(|c| c.seq)) else {
         return;
     };
-    if state.undelivered_result(seq).is_none() {
+    let Some(attempt) = state.undelivered_result(seq).map(|r| r.attempt) else {
         return;
-    }
+    };
     let Ok(staging) = result_destination(state, Some(seq), primary, secondary_staging) else {
         return;
     };
-    if open_staging_dir_no_follow(&staging).is_ok_and(|dir| result_acknowledged(&dir, seq)) {
+    if open_staging_dir_no_follow(&staging)
+        .is_ok_and(|dir| result_acknowledged(&dir, seq, attempt))
+    {
         state.mark_delivered(seq, acos_services::intents::now_ms());
     }
 }
@@ -5807,6 +5802,7 @@ fn deliver_scripted_result(
     let path = staging.join("activity-result.json");
     let doc = serde_json::json!({
         "capture_seq": scripted.capture_seq,
+        "attempt": scripted.attempt,
         "request_code": scripted.request_code,
         "result_code": scripted.result_code,
         "action": scripted.action,
@@ -5830,7 +5826,7 @@ fn deliver_scripted_result(
     let mut delivered = false;
     if let (Ok(dir), Ok(())) = (&dir_res, &written) {
         while std::time::Instant::now() < deadline {
-            if result_acknowledged(dir, scripted.capture_seq) {
+            if result_acknowledged(dir, scripted.capture_seq, scripted.attempt) {
                 delivered = true;
                 break;
             }
@@ -16518,10 +16514,11 @@ mod picker_routing_tests {
             .expect_err("no running process: never the primary's tree");
         assert_eq!(code, "PICKER_REQUESTER_GONE");
 
+        // Another activity reusing the request code leaves the earlier capture
+        // answerable.
         let newer = ask(&mut state, 1, 21);
-        let (code, message) = route(&state, Some(from_secondary)).expect_err("ambiguous");
-        assert_eq!(code, "PICKER_REQUEST_SUPERSEDED");
-        assert!(message.contains(&format!("capture {newer}")), "{message}");
+        assert_eq!(route(&state, Some(from_secondary)).unwrap(), secondary);
+        assert_eq!(route(&state, Some(newer)).unwrap(), secondary);
 
         // A respawned process under the same tag is a different instance.
         state.orphan_process(1);
@@ -16594,6 +16591,7 @@ mod picker_routing_tests {
         let staging4 = root.join("case4/out/launch");
         std::fs::create_dir_all(&staging4).unwrap();
         let ack_dir = staging4.clone();
+        let attempt = scripted.attempt;
         let ack_thread = std::thread::spawn(move || {
             let result_file = ack_dir.join("activity-result.json");
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -16601,7 +16599,7 @@ mod picker_routing_tests {
                 if result_file.is_file() {
                     std::fs::write(
                         ack_dir.join("activity-result.ack"),
-                        format!("{{\"capture_seq\":{seq}}}"),
+                        format!("{{\"capture_seq\":{seq},\"attempt\":{attempt}}}"),
                     )
                     .unwrap();
                     return;
@@ -16616,7 +16614,7 @@ mod picker_routing_tests {
         assert!(!staging4.join("activity-result.json").exists());
     }
 
-    fn answer(state: &mut IntentState, seq: u64, data: &str) {
+    fn answer(state: &mut IntentState, seq: u64, data: &str) -> u64 {
         state
             .script_result_with_flags(
                 Some(seq),
@@ -16627,7 +16625,8 @@ mod picker_routing_tests {
                 0,
                 Default::default(),
             )
-            .unwrap();
+            .unwrap()
+            .attempt
     }
 
     #[test]
@@ -16640,18 +16639,27 @@ mod picker_routing_tests {
         let seq = ask(&mut state, 0, 1);
 
         // An unacknowledged attempt can be repeated.
-        answer(&mut state, seq, "content://first");
+        let earlier = answer(&mut state, seq, "content://zeroth");
+        let attempt = answer(&mut state, seq, "content://first");
+        let ack_for = |seq: u64, attempt: u64| {
+            format!("{{\"capture_seq\":{seq},\"attempt\":{attempt}}}")
+        };
         record_late_ack(&mut state, Some(seq), &staging, none);
         assert!(result_destination(&state, Some(seq), &staging, none).is_ok());
 
         // An acknowledgement for another capture changes nothing.
         let ack = staging.join("activity-result.ack");
-        std::fs::write(&ack, format!("{{\"capture_seq\":{}}}", seq + 1)).unwrap();
+        std::fs::write(&ack, ack_for(seq + 1, attempt)).unwrap();
+        record_late_ack(&mut state, Some(seq), &staging, none);
+        assert!(state.undelivered_result(seq).is_some());
+
+        // Nor does one for the answer this one replaced.
+        std::fs::write(&ack, ack_for(seq, earlier)).unwrap();
         record_late_ack(&mut state, Some(seq), &staging, none);
         assert!(state.undelivered_result(seq).is_some());
 
         // One that arrived after the delivery wait is recorded first.
-        std::fs::write(&ack, format!("{{\"capture_seq\":{seq}}}")).unwrap();
+        std::fs::write(&ack, ack_for(seq, attempt)).unwrap();
         record_late_ack(&mut state, None, &staging, none);
         assert!(state.undelivered_result(seq).is_none());
         for selector in [Some(seq), None] {
@@ -16663,6 +16671,26 @@ mod picker_routing_tests {
         assert_eq!(
             record.and_then(|r| r.data.as_deref()),
             Some("content://first")
+        );
+    }
+
+    #[test]
+    fn the_guest_retries_a_transient_refusal_and_echoes_the_answer_attempt() {
+        let guest = include_str!("../guest/java/dev/acos/art/LaunchMain.java");
+        assert!(
+            guest.contains("if (!isTransientRefusal(refusal)) lastSeq = seq;"),
+            "a transient refusal must not consume the capture sequence"
+        );
+        assert!(
+            guest.contains(
+                "return \"pending-start-timeout\".equals(refusal) || \"interrupted\".equals(refusal);"
+            ),
+            "only refusals a later poll can resolve are transient"
+        );
+        assert!(
+            guest.contains("long attempt = o.optLong(\"attempt\", 0);")
+                && guest.contains(r#"+ ",\"attempt\":" + attempt"#),
+            "the acknowledgement must name the answer it confirms"
         );
     }
 

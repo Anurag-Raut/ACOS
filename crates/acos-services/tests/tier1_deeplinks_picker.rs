@@ -594,6 +594,29 @@ fn open_url_ranks_only_the_constraints_that_match_the_url() {
 }
 
 #[test]
+fn open_url_matches_filter_paths_against_the_decoded_uri_path() {
+    // `IntentFilter.matchData` compares `Uri.getPath()`, which is decoded.
+    let mut ams = ams_with(vec![
+        view_activity("Host", true, 0, &[]),
+        view_activity("Literal", true, 0, &[("/promo", 0)]),
+        view_activity("Spaced", true, 0, &[("/a b+é", 0)]),
+    ]);
+    for (url, class) in [
+        ("https://example.com/promo", "Literal"),
+        ("https://example.com/%70romo", "Literal"),
+        ("https://example.com/%70%72omo?q=%2F#%70", "Literal"),
+        ("https://example.com/a%20b+%C3%A9", "Spaced"),
+        ("https://example.com/promo%3Fq", "Host"),
+        ("https://example.com/%2570romo", "Host"),
+        ("https://example.com/%zzpromo%4", "Host"),
+    ] {
+        let outcome = ams.open_url(url, None, None, 0).expect(url);
+        assert_eq!(outcome.class, format!("dev.acos.rank.{class}"), "{url}");
+        assert_eq!(outcome.url, url, "the app receives the URL as given");
+    }
+}
+
+#[test]
 fn open_url_never_launches_a_non_exported_activity() {
     let mut ams = ams_with(vec![view_activity("Private", false, 0, &[])]);
     let err = ams
@@ -667,13 +690,14 @@ fn captures_name_their_requester_and_refuse_answers_that_cannot_reach_it() {
         assert_eq!(state.reply_refusal(primary), None);
         assert_eq!(state.reply_refusal(secondary), None);
     }
-    // Another activity of that process reuses the code.
+    // Another activity of that process reuses the code: answers are routed by
+    // capture, so both stay answerable.
     let newer = ask(SECONDARY, token(SECONDARY, 2), 7);
-    assert_eq!(
-        intents.lock().unwrap().reply_refusal(secondary),
-        Some(ReplyRefusal::Superseded { newer })
-    );
-    assert_eq!(intents.lock().unwrap().reply_refusal(newer), None);
+    {
+        let state = intents.lock().unwrap();
+        assert_eq!(state.reply_refusal(secondary), None);
+        assert_eq!(state.reply_refusal(newer), None);
+    }
 
     intents.lock().unwrap().orphan_process(SECONDARY);
     let state = intents.lock().unwrap();

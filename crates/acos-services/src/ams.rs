@@ -32,6 +32,7 @@
 //! * Any unsupported transaction (flag, launch mode, provider method) raises
 //!   `UNSUPPORTED_ANDROID_API`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use acos_aidl::MethodInfo;
@@ -577,7 +578,7 @@ impl Filter {
                 if !self.paths.is_empty() {
                     // `Uri.getPath()` is empty string for `https://host` (no
                     // slash) and `Some("/...")` when a path is present.
-                    let path = data.path.unwrap_or("");
+                    let path = data.path.as_deref().unwrap_or("");
                     if !self.paths.iter().any(|p| p.matches(path)) {
                         return false;
                     }
@@ -610,7 +611,10 @@ impl Filter {
         let data = intent.data.as_deref().and_then(parse_intent_data);
         let host = data.as_ref().and_then(|d| d.host);
         let port = data.as_ref().map_or(-1, |d| d.port);
-        let path = data.as_ref().and_then(|d| d.path).unwrap_or("");
+        let path = data
+            .as_ref()
+            .and_then(|d| d.path.as_deref())
+            .unwrap_or("");
         let mut score = 0u32;
         if !self.schemes.is_empty() {
             score += 1;
@@ -1307,7 +1311,39 @@ struct IntentData<'a> {
     rest: &'a str,
     host: Option<&'a str>,
     port: i32,
-    path: Option<&'a str>,
+    /// `Uri.getPath()`: percent-decoded, which is what filter paths match.
+    path: Option<Cow<'a, str>>,
+}
+
+/// `android.net.Uri.decode` (`UriCodec`): `%XX` octets are UTF-8, `+` stays,
+/// and a bad escape or sequence becomes U+FFFD.
+fn uri_decode(encoded: &str) -> Cow<'_, str> {
+    if !encoded.contains('%') {
+        return Cow::Borrowed(encoded);
+    }
+    let mut out = Vec::with_capacity(encoded.len());
+    let mut chars = encoded.chars();
+    'chars: while let Some(c) = chars.next() {
+        if c != '%' {
+            out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+            continue;
+        }
+        let mut octet = 0u8;
+        for _ in 0..2 {
+            let Some(next) = chars.next() else {
+                out.extend_from_slice("\u{fffd}".as_bytes());
+                break 'chars;
+            };
+            let Some(digit) = next.to_digit(16) else {
+                // `UriCodec` also keeps the partly read octet.
+                out.extend_from_slice("\u{fffd}".as_bytes());
+                break;
+            };
+            octet = octet * 16 + digit as u8;
+        }
+        out.push(octet);
+    }
+    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
 }
 
 fn parse_intent_data(data: &str) -> Option<IntentData<'_>> {
@@ -1318,7 +1354,7 @@ fn parse_intent_data(data: &str) -> Option<IntentData<'_>> {
         let tail = &after[end..];
         let path = if tail.starts_with('/') {
             let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
-            Some(&tail[..path_end])
+            Some(uri_decode(&tail[..path_end]))
         } else {
             None
         };
@@ -1404,7 +1440,7 @@ impl ReceiverFilter {
                 }
             }
             if !self.paths.is_empty() {
-                let Some(path) = data.path else {
+                let Some(path) = data.path.as_deref() else {
                     return false;
                 };
                 if !self.paths.iter().any(|p| p.matches(path)) {

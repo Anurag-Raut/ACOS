@@ -333,6 +333,8 @@ pub struct Hub {
     inner: Mutex<Inner>,
     #[cfg(test)]
     after_open_input_select: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    pub(super) after_ctl_guest_gen: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 struct Inner {
@@ -358,6 +360,8 @@ impl Hub {
             }),
             #[cfg(test)]
             after_open_input_select: Mutex::new(None),
+            #[cfg(test)]
+            after_ctl_guest_gen: Mutex::new(None),
         }
     }
 
@@ -675,6 +679,15 @@ impl Hub {
         expected_guest_gen: Option<u64>,
     ) -> Result<u64, ServiceCtlError> {
         let (_, _, guest_gen) = self.resolve_ctl_target(session_id, expected_guest_gen)?;
+        #[cfg(test)]
+        if let Some(hook) = self
+            .after_ctl_guest_gen
+            .lock()
+            .expect("test hook")
+            .take()
+        {
+            hook();
+        }
         Ok(guest_gen)
     }
 
