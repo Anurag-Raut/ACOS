@@ -776,6 +776,7 @@ mod tests {
             scripted_result: None,
             origin: Default::default(),
             requester_gone: false,
+            answered: false,
         };
         let prompt = state.record_captured_intent(&captured);
         assert_eq!(prompt.trigger, PromptTrigger::IntentCaptured);
@@ -808,6 +809,7 @@ mod tests {
             scripted_result: None,
             origin: Default::default(),
             requester_gone: false,
+            answered: false,
         };
         let prompt = state.record_captured_intent(&captured);
         assert_eq!(prompt.trigger, PromptTrigger::IntentCaptured);

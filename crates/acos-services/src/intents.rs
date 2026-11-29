@@ -144,6 +144,9 @@ pub struct CapturedIntent {
     /// The process instance that made the request has since been replaced, so
     /// no live activity can receive the answer.
     pub requester_gone: bool,
+    /// The guest acknowledged an answer. Stands even when that answer's payload
+    /// is no longer kept, so `scripted_result` cannot carry it.
+    pub answered: bool,
 }
 
 /// The requester of a captured intent: where its result has to go.
@@ -188,6 +191,9 @@ pub struct ScriptedResult {
     pub extras: BTreeMap<String, String>,
     /// When the launcher handed it to the guest (host wall clock, ms).
     pub delivered_utc_ms: Option<u64>,
+    /// The picker registry entry minted for this attempt, dropped if the guest
+    /// refuses the attempt.
+    pub picker_entry: Option<u64>,
 }
 
 impl ScriptedResult {
@@ -464,6 +470,7 @@ impl IntentState {
             scripted_result: None,
             origin,
             requester_gone: false,
+            answered: false,
         };
         if self.captures.len() >= MAX_CAPTURES {
             self.captures.pop_front();
@@ -486,11 +493,7 @@ impl IntentState {
     /// An unknown `seq` is not refused here: scripting it reports that.
     pub fn reply_refusal(&self, seq: u64) -> Option<ReplyRefusal> {
         let target = self.by_seq(seq)?;
-        if target
-            .scripted_result
-            .as_ref()
-            .is_some_and(|r| r.delivered_utc_ms.is_some())
-        {
+        if target.answered {
             return Some(ReplyRefusal::AlreadyAnswered);
         }
         target.requester_gone.then_some(ReplyRefusal::RequesterGone)
@@ -615,6 +618,7 @@ impl IntentState {
             flags,
             extras,
             delivered_utc_ms: None,
+            picker_entry: None,
         };
         if let Some(previous) = capture.scripted_result.replace(result.clone()) {
             if previous.delivered_utc_ms.is_none() {
@@ -625,6 +629,20 @@ impl IntentState {
             }
         }
         Ok(result)
+    }
+
+    /// Record that picker entry `entry` was registered for answer `attempt`,
+    /// the current answer of capture `seq`.
+    pub fn bind_picker_entry(&mut self, seq: u64, attempt: u64, entry: u64) {
+        if let Some(result) = self
+            .captures
+            .iter_mut()
+            .find(|c| c.seq == seq)
+            .and_then(|c| c.scripted_result.as_mut())
+            .filter(|r| r.attempt == attempt)
+        {
+            result.picker_entry = Some(entry);
+        }
     }
 
     /// The scripted result for `seq` that has not been delivered to the guest.
@@ -642,6 +660,7 @@ impl IntentState {
         if let Some(capture) = self.captures.iter_mut().find(|c| c.seq == seq) {
             if let Some(result) = capture.scripted_result.as_mut() {
                 result.delivered_utc_ms = Some(utc_ms);
+                capture.answered = true;
                 return true;
             }
         }
@@ -649,22 +668,31 @@ impl IntentState {
     }
 
     /// The guest reports that the app had already received answer `attempt` of
-    /// capture `seq`, so the answer that replaced it was never delivered. The
-    /// received one becomes the capture's record again; if it is no longer kept,
-    /// the capture records no answer rather than an undelivered one.
-    pub fn mark_already_delivered(&mut self, seq: u64, attempt: u64, utc_ms: u64) {
+    /// capture `seq`, so no other answer to it was delivered. The received one
+    /// becomes the capture's record again; if it is no longer kept, the capture
+    /// records no answer rather than an undelivered one, and stays answered.
+    /// Returns the picker entries of the answers that were never delivered.
+    #[must_use]
+    pub fn mark_already_delivered(&mut self, seq: u64, attempt: u64, utc_ms: u64) -> Vec<u64> {
         let Some(capture) = self.captures.iter_mut().find(|c| c.seq == seq) else {
-            return;
+            return Vec::new();
         };
-        let received = self
-            .replaced
-            .iter()
-            .position(|r| r.capture_seq == seq && r.attempt == attempt)
-            .and_then(|index| self.replaced.remove(index));
-        capture.scripted_result = received.map(|mut result| {
-            result.mark_delivered(utc_ms);
-            result
-        });
+        capture.answered = true;
+        let (replaced, others): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut self.replaced)
+            .into_iter()
+            .partition(|r| r.capture_seq == seq);
+        self.replaced = others;
+        let current = capture.scripted_result.take();
+        let mut refused = Vec::new();
+        for mut result in current.into_iter().chain(replaced) {
+            if result.attempt == attempt {
+                result.mark_delivered(utc_ms);
+                capture.scripted_result = Some(result);
+            } else {
+                refused.extend(result.picker_entry);
+            }
+        }
+        refused
     }
 
     /// The newest capture that is still waiting for a scripted result.

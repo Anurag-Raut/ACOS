@@ -4024,11 +4024,11 @@ public final class LaunchMain {
     static final int MAX_CAPTURES = 32;
     /**
      * Capture sequence number to the activity of this process that sent the
-     * captured request: where that capture's scripted result belongs. Guarded
-     * by `sResultRoutingLock`.
+     * captured request (and the `resultWho` it sent): where that capture's
+     * scripted result belongs. Guarded by `sResultRoutingLock`.
      */
-    static final java.util.TreeMap<Long, IBinder> sResultRequesters =
-            new java.util.TreeMap<Long, IBinder>();
+    static final java.util.TreeMap<Long, ResultTarget> sResultRequesters =
+            new java.util.TreeMap<Long, ResultTarget>();
     /**
      * Guards `sResultRequesters` against racing with `acos-result-watcher`:
      * the host records a capture before `startActivity` returns here, so an
@@ -4072,6 +4072,24 @@ public final class LaunchMain {
         return -1;
     }
 
+    /**
+     * The `resultWho` argument, which follows `resultTo`: the framework's name
+     * for the platform `Fragment` awaiting the result, null for the activity.
+     */
+    static String extractResultWho(java.lang.reflect.Method m, Object[] a) {
+        if (m == null || a == null) return null;
+        Class<?>[] types = m.getParameterTypes();
+        boolean afterIntent = false;
+        for (int i = 0; i + 2 < types.length && i + 2 < a.length; i++) {
+            if (types[i] == android.content.Intent.class) {
+                afterIntent = true;
+            } else if (afterIntent && types[i] == IBinder.class) {
+                return (a[i + 1] instanceof String) ? (String) a[i + 1] : null;
+            }
+        }
+        return null;
+    }
+
     static void beginPendingStart() {
         synchronized (sResultRoutingLock) {
             sPendingStarts++;
@@ -4090,10 +4108,11 @@ public final class LaunchMain {
      * capture: an accepted start of an installed activity, or a refused one,
      * records nothing (`captureSeq` is 0).
      */
-    static void finishPendingStart(long captureSeq, IBinder requester) {
+    static void finishPendingStart(long captureSeq, IBinder requester, String resultWho) {
         synchronized (sResultRoutingLock) {
             if (captureSeq > 0) {
-                sResultRequesters.put(captureSeq, requester);
+                sResultRequesters.put(captureSeq,
+                        new ResultTarget(requester, resultWho, null));
                 while (sResultRequesters.size() > MAX_CAPTURES) {
                     sResultRequesters.pollFirstEntry();
                 }
@@ -4106,10 +4125,13 @@ public final class LaunchMain {
     /** The activity a scripted result goes to, or why none may receive it. */
     static final class ResultTarget {
         final IBinder token;
+        /** `ResultInfo.mResultWho`; null for a request of the activity itself. */
+        final String resultWho;
         final String refusal;
 
-        ResultTarget(IBinder token, String refusal) {
+        ResultTarget(IBinder token, String resultWho, String refusal) {
             this.token = token;
+            this.resultWho = resultWho;
             this.refusal = refusal;
         }
     }
@@ -4130,21 +4152,21 @@ public final class LaunchMain {
         synchronized (sResultRoutingLock) {
             long deadline = System.currentTimeMillis() + sPendingStartWaitMs;
             while (true) {
-                IBinder token = sResultRequesters.get(captureSeq);
-                if (token != null) return new ResultTarget(token, null);
-                if (requestCode < 0) return new ResultTarget(sCurrentToken, null);
+                ResultTarget recorded = sResultRequesters.get(captureSeq);
+                if (recorded != null) return recorded;
+                if (requestCode < 0) return new ResultTarget(sCurrentToken, null, null);
                 if (sPendingStarts <= 0) {
-                    return new ResultTarget(null, "requester-not-recorded");
+                    return new ResultTarget(null, null, "requester-not-recorded");
                 }
                 long remaining = deadline - System.currentTimeMillis();
                 if (remaining <= 0) {
-                    return new ResultTarget(null, "pending-start-timeout");
+                    return new ResultTarget(null, null, "pending-start-timeout");
                 }
                 try {
                     sResultRoutingLock.wait(remaining);
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
-                    return new ResultTarget(null, "interrupted");
+                    return new ResultTarget(null, null, "interrupted");
                 }
             }
         }
@@ -4210,6 +4232,7 @@ public final class LaunchMain {
                                 // then deliver what AMS would deliver.
                                 IBinder requester = extractRequester(m, a);
                                 int requestCode = extractRequestCode(m, a);
+                                String resultWho = extractResultWho(m, a);
                                 boolean mayCapture = intent.getComponent() == null
                                         && requester != null && requestCode >= 0;
                                 if (mayCapture) beginPendingStart();
@@ -4227,7 +4250,7 @@ public final class LaunchMain {
                                     if (captureSeq > 0) result = Integer.valueOf(0);
                                 } finally {
                                     if (mayCapture) {
-                                        finishPendingStart(captureSeq, requester);
+                                        finishPendingStart(captureSeq, requester, resultWho);
                                     }
                                 }
                                 int code = (result instanceof Integer) ? (Integer) result : 0;
@@ -7235,15 +7258,15 @@ public final class LaunchMain {
 
     /** Hands one result to the framework (the host-JVM driver test replaces it). */
     interface ResultScheduler {
-        void schedule(IBinder token, int requestCode, int resultCode,
+        void schedule(IBinder token, String resultWho, int requestCode, int resultCode,
                 android.content.Intent data) throws Throwable;
     }
 
     static ResultScheduler sResultScheduler = new ResultScheduler() {
         @Override
-        public void schedule(IBinder token, int requestCode, int resultCode,
+        public void schedule(IBinder token, String resultWho, int requestCode, int resultCode,
                 android.content.Intent data) throws Throwable {
-            scheduleActivityResult(token, requestCode, resultCode, data);
+            scheduleActivityResult(token, resultWho, requestCode, resultCode, data);
         }
     };
 
@@ -7261,13 +7284,13 @@ public final class LaunchMain {
         if (token == null) throw new IllegalStateException("no current activity token");
         // Never hand one activity another's result.
         if (requestCode >= 0 && !activityIsLive(token)) return "requester-gone";
-        sResultScheduler.schedule(token, requestCode, resultCode, data);
+        sResultScheduler.schedule(token, target.resultWho, requestCode, resultCode, data);
         return null;
     }
 
     /** Schedule the framework's own `ActivityResultItem` for activity `token`. */
-    static void scheduleActivityResult(IBinder token, int requestCode, int resultCode,
-            android.content.Intent data) throws Throwable {
+    static void scheduleActivityResult(IBinder token, String resultWho, int requestCode,
+            int resultCode, android.content.Intent data) throws Throwable {
         // `ResultInfo` has no public constructor on this image (only a `Parcel`
         // one, which is package-private for AMS). Build it the way the wire does:
         // write the fields with the framework's own writers
@@ -7278,7 +7301,7 @@ public final class LaunchMain {
         android.os.Parcel rp = android.os.Parcel.obtain();
         Object resultInfo;
         try {
-            rp.writeString(null);
+            rp.writeString(resultWho);
             rp.writeInt(requestCode);
             rp.writeInt(resultCode);
             if (data != null) {
