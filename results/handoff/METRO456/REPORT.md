@@ -148,3 +148,60 @@ Live rerun (`acos verify --engine art --keep-artifacts all --json`, RN 0.81.4 de
 
 Zero orphan Metro `node` processes remained after all three runs.
 
+
+## Third review round (PR #16, 2026-11-29)
+
+18 threads plus two follow-ups on resolved threads (ambiguous console records, the live memo deadline).
+
+Behaviour changes:
+
+- Scenarios accept `service_ctl: {module: react_native, op: reload | dev_menu}` without a `services:` entry.
+- `dev_menu` succeeds only when the focused window handled `KEYCODE_MENU` or Metro had a React Native app.
+  `handled: true` is the window's answer, not proof that the menu opened.
+- `dev_server: {op: dev_menu}` counts React Native apps only. `@react-native-community/cli-server-api` 20.0.0
+  fails `getpeers` whenever another peer exists (`ws.upgradeReq` is unset under `ws` 6; reproduced with a
+  two-client script against the pinned package), so METRO5's call failed with a real app connected. The fallback
+  asks each earlier peer for an unknown method, which only React Native's client answers.
+- `ActivityManager.isUserAMonkey` answers `false`. Opening React Native's dev menu calls it; the
+  `UNSUPPORTED_ANDROID_API` answer crashed the app, so neither dev-menu route had ever worked. Found by the live
+  probe below, outside the review threads.
+- `assert_js_error` with `timeout_ms`: no read starts after the deadline, reads near it get only the remaining
+  settle budget, and evidence completed later never passes the step.
+- Every error-level `ReactNativeJS` record that starts with a printed error is an error, however its brackets read.
+- A JS error on screen with no loader redbox outranks an older bundle failure; invisible LogBox nodes are ignored.
+- Symbolication sends Metro generated frames only, never assumes column 0, and keeps the first successful mapping.
+- Live `acos_logs`: both memo locks and the relay status query (1 s per read/write) are bounded.
+- `build-rn-hello.sh` fails on an AAR it cannot list or extract, and no longer exits 141 after a successful build
+  (`head` under `pipefail`).
+
+Verification:
+
+- `cargo build --workspace`: ok.
+- `cargo test -p acos-verify`: 210 lib + 55 `tests/scenarios.rs`, 0 failed.
+- `cargo test -p acos-cli --bin acos` (`TMPDIR` unset): 283 passed, 0 failed.
+- `cargo test -p acos-protocol` (`ACOS_ALLOW_ART_SKIP=1`): 137 passed, 72 counted skips. `-p acos-netd-ctl`: 11.
+- `cargo test -p acos-services --lib`: 211. `--test modules_doc`: 2.
+- `cargo test -p acos-mcp --test docs --test guide --test documentation_args`: 1 + 14 + 4.
+- `tools/verify/check-layout.sh`: ok. Clippy (`acos-protocol`, `-verify`, `-cli`, `-services`): nothing on a
+  changed line. `acos-netd-ctl` does not pass clippy on an unchanged line (`pasta.rs:211`).
+- `build-rn-hello.sh debug`: exit 0, the same nine x86_64 libraries. Failure paths checked with a harness over
+  the staging function: corrupt AAR, missing AAR and unwritable destination fail; an AAR without libraries passes.
+
+Live (ART + Metro, RN 0.81.4 debug APK; dev-profile build without debuginfo; committed scenarios unmodified):
+
+| scenario | status | steps | wall (ms) | key details |
+|---|---|---|---|---|
+| `scenarios/metro-redbox.yaml` | pass | 19/19 | 7884 | `ReferenceError`, `kind: fatal`, `App.js:32` col 23, `react native logbox`, 0 crashes |
+| `scenarios/metro-reload.yaml` | pass | 12/12 | 5889 | nodes `29 -> 18`, no `rn` block, 0 crashes |
+| `scenarios/metro-reload-full.yaml` | pass | 12/12 | 6214 | nodes `29 -> 29`, no `rn` block, 0 crashes |
+| dev-menu probe (uncommitted) | pass | 11/11 | 10037 | `service_ctl` dev_menu: `handled: true`, `apps_connected: 1`, "Reload" visible; again after `dev_server: dev_menu` |
+
+Environment trap: a relay supervisor started by hand from the agent shell (`acos-netd status`) made every
+`network: real` guest exit at launch (`GUEST_EXITED`, all four runs). After it was killed by PID and the runner
+started its own, the same scenarios passed. The cause was not investigated.
+
+Still open:
+
+- `react_native` `reload` over `service_ctl` / `acos_service_ctl` has unit coverage only.
+- A follow-up on the Metro-port thread (review comment 4729997767) is not part of this round: a frame that names no
+  server is still mapped against the session's only opened port.
