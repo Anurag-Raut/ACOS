@@ -439,21 +439,31 @@ impl DevServerHost {
     /// (`onPackagerDevMenuCommand` -> `showDevOptionsDialog`). No shake.
     ///
     /// [`message_broadcast`] says how many React Native apps are connected; zero
-    /// is a failure (nobody would receive the broadcast), never a silent pass.
+    /// is a failure (nobody would receive the broadcast), and so is a count it
+    /// could not complete: never a silent pass.
     pub fn dev_menu(&mut self) -> Outcome {
         let port = self.running()?.port;
         let outcome = message_broadcast(port, "devMenu", Duration::from_secs(5))
             .map_err(|error| DevServerError::fail(format!("Metro /message devMenu failed: {error}"), Value::Null))?;
-        if outcome == 0 {
-            return Err(DevServerError::fail(
-                "no React Native app is connected to Metro's /message socket, so the dev menu cannot reach it (is the app a debug build pointed at this server?)",
-                json!({"apps_connected": 0}),
-            ));
-        }
+        let apps = match outcome {
+            RnApps::Counted(0) => {
+                return Err(DevServerError::fail(
+                    "no React Native app is connected to Metro's /message socket, so the dev menu cannot reach it (is the app a debug build pointed at this server?)",
+                    json!({"apps_connected": 0}),
+                ));
+            }
+            RnApps::Counted(apps) => apps,
+            RnApps::Unknown(why) => {
+                return Err(DevServerError::fail(
+                    format!("whether a React Native app received devMenu is unknown: the probe of Metro's /message peers was incomplete ({why})"),
+                    json!({"apps_connected": null, "probe_incomplete": why}),
+                ));
+            }
+        };
         Ok(json!({
             "mode": "dev_menu",
             "transport": "metro /message broadcast devMenu",
-            "apps_connected": outcome,
+            "apps_connected": apps,
         }))
     }
 
@@ -610,8 +620,18 @@ fn http_request(port: u16, method: &str, path: &str, timeout: Duration) -> Resul
     Ok(raw[split + 4..].to_vec())
 }
 
+/// What [`message_broadcast`] learned about the React Native apps on `/message`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RnApps {
+    /// This many apps were identified. `Counted(0)` is confirmed absence: every
+    /// earlier peer was ruled out.
+    Counted(usize),
+    /// No app was identified, but not every earlier peer was ruled out (why).
+    Unknown(String),
+}
+
 /// Open `ws://127.0.0.1:<port>/message`, count the React Native apps connected
-/// to it, then broadcast `{version: 2, method}`. Returns that number of apps;
+/// to it, then broadcast `{version: 2, method}`. Returns what was counted;
 /// other `/message` peers (CLIs, tools) are never counted.
 ///
 /// An app is a peer whose `getpeers` metadata names its package (`app`, which
@@ -620,7 +640,7 @@ fn http_request(port: u16, method: &str, path: &str, timeout: Duration) -> Resul
 /// `ws.upgradeReq`, which `ws` 6 does not set), so each earlier peer is then
 /// asked for a method nobody has: only React Native's client answers it, with
 /// `No request handler for method: ...`.
-pub fn message_broadcast(port: u16, method: &str, timeout: Duration) -> Result<usize, String> {
+pub fn message_broadcast(port: u16, method: &str, timeout: Duration) -> Result<RnApps, String> {
     // One absolute deadline for connect + handshake + every frame: a stalled
     // or trickling peer cannot stretch the exchange past `timeout`.
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -658,10 +678,12 @@ pub fn message_broadcast(port: u16, method: &str, timeout: Duration) -> Result<u
     ws_send_text(&mut stream, r#"{"version":2,"target":"server","method":"getpeers","id":1}"#)?;
     let peers = ws_reply(&mut stream, &json!(1))?;
     let apps = match peers.get("error") {
-        None => peers
-            .get("result")
-            .and_then(Value::as_object)
-            .map_or(0, |peers| peers.values().filter(|peer| is_rn_app(peer)).count()),
+        None => RnApps::Counted(
+            peers
+                .get("result")
+                .and_then(Value::as_object)
+                .map_or(0, |peers| peers.values().filter(|peer| is_rn_app(peer)).count()),
+        ),
         Some(error) => probe_apps(&mut stream, deadline)
             .map_err(|probe| format!("getpeers refused ({error}) and {probe}"))?,
     };
@@ -701,10 +723,12 @@ const PROBE_WINDOW: Duration = Duration::from_secs(1);
 /// Count the React Native apps among the peers connected before this client by
 /// asking each for a method it cannot have. The server answers for an id that
 /// is gone; a peer that is not React Native stays silent or says something else.
+/// Only the newest [`MAX_PROBED_PEERS`] ids are asked, so finding no app rules
+/// one out only when those were all of them and every one answered.
 fn probe_apps(
     stream: &mut crate::deadline_io::DeadlineStream,
     deadline: Instant,
-) -> Result<usize, String> {
+) -> Result<RnApps, String> {
     ws_send_text(stream, r#"{"version":2,"target":"server","method":"getid","id":2}"#)?;
     let own = ws_reply(stream, &json!(2))?;
     let own: u64 = own
@@ -745,7 +769,24 @@ fn probe_apps(
             apps += 1;
         }
     }
-    Ok(apps)
+    if apps > 0 {
+        return Ok(RnApps::Counted(apps));
+    }
+    let mut unchecked = Vec::new();
+    if own > MAX_PROBED_PEERS {
+        unchecked.push(format!(
+            "{} older client ids were not probed",
+            own - MAX_PROBED_PEERS
+        ));
+    }
+    if !waiting.is_empty() {
+        unchecked.push(format!("{} probed peers did not answer", waiting.len()));
+    }
+    Ok(if unchecked.is_empty() {
+        RnApps::Counted(0)
+    } else {
+        RnApps::Unknown(unchecked.join("; "))
+    })
 }
 
 /// A method no `/message` client implements.
@@ -1168,7 +1209,17 @@ mod tests {
             ] {
                 let (port, rx) = mock_message_socket(peers, broken);
                 let counted = message_broadcast(port, "devMenu", Duration::from_secs(5));
-                assert_eq!(counted, Ok(apps), "broken getpeers: {broken}");
+                match counted {
+                    // a silent tool is no app, but nothing proves it
+                    Ok(RnApps::Unknown(why)) => {
+                        assert!(broken && apps == 0, "{why}");
+                        assert!(why.contains("did not answer"), "{why}");
+                    }
+                    counted => {
+                        assert!(!broken || apps > 0);
+                        assert_eq!(counted, Ok(RnApps::Counted(apps)), "broken getpeers: {broken}");
+                    }
+                }
                 let sent = rx.recv_timeout(Duration::from_secs(5)).expect("broadcast sent");
                 assert!(sent.contains("devMenu"), "{sent}");
             }
@@ -1176,7 +1227,31 @@ mod tests {
         let (port, _rx) = mock_message_socket(&[Tool], true);
         let mut host = fake_running(port, "devmenu-tool");
         let error = host.dev_menu().unwrap_err();
-        assert!(error.message.contains("no React Native app is connected"), "{}", error.message);
+        assert!(error.message.contains("is unknown"), "{}", error.message);
+        host.shutdown();
+        // every earlier id ruled out: confirmed absence
+        let (port, _rx) = mock_message_socket(&[Gone, Gone], true);
+        let counted = message_broadcast(port, "devMenu", Duration::from_secs(5));
+        assert_eq!(counted, Ok(RnApps::Counted(0)));
+    }
+
+    /// An app older than the probed ids is never reported as absent.
+    #[test]
+    fn an_app_outside_the_probe_window_is_unknown_not_absent() {
+        const PEERS: [Peer; MAX_PROBED_PEERS as usize + 1] = {
+            let mut peers = [Peer::Gone; MAX_PROBED_PEERS as usize + 1];
+            peers[0] = Peer::App;
+            peers
+        };
+        let (port, rx) = mock_message_socket(&PEERS, true);
+        let mut host = fake_running(port, "devmenu-window");
+        let error = host.dev_menu().unwrap_err();
+        assert!(error.message.contains("1 older client ids were not probed"), "{}", error.message);
+        assert!(!error.message.contains("no React Native app"), "{}", error.message);
+        assert_eq!(error.details["apps_connected"], Value::Null);
+        // the broadcast itself was still sent
+        let sent = rx.recv_timeout(Duration::from_secs(5)).expect("broadcast sent");
+        assert!(sent.contains("devMenu"), "{sent}");
         host.shutdown();
     }
 

@@ -401,17 +401,29 @@ pub fn run_scenario(
     let mut guest_started = false;
 
     for (index, step) in scenario.steps.iter().enumerate() {
+        // A timed `assert_js_error` step's clock covers the flush below too.
+        let mut js_entry = match step.as_step() {
+            // A step whose service module is off is never executed: no deadline.
+            Some(StepRef::AssertJsError(assertion))
+                if missing_service(step, &options.services).is_none() =>
+            {
+                JsEntry::starting_now(assertion.timeout_ms)
+            }
+            _ => JsEntry::default(),
+        };
         // Flush any logs the previous step produced.
         if caps.logs {
-            match backend.logs_since(last_log_seq) {
-                Ok(new) => {
+            match js_entry.flush(backend, last_log_seq) {
+                Some(Ok(new)) => {
                     for record in new {
                         last_log_seq = last_log_seq.max(record.seq);
                         all_logs.push(record);
                     }
                     log_failure = None;
                 }
-                Err(error) => log_failure = Some(error),
+                Some(Err(error)) => log_failure = Some(error),
+                // cut off by the step's own deadline, not a lost log stream
+                None => {}
             }
         }
         step_log_cursors.push(all_logs.len());
@@ -483,6 +495,7 @@ pub fn run_scenario(
                     scope_start: js_scope_start(assertion, index, &step_log_cursors, previous),
                     symbolicator: run_symbolicator(&dev_host, &options.artifacts_dir),
                     current_revision: dev_host.bundle_revision().map(str::to_string),
+                    entry: js_entry,
                 };
                 js_evidence = observe_js_error(
                     backend,
@@ -2360,12 +2373,55 @@ impl RnSymbolication {
     }
 }
 
+/// The start of an `assert_js_error` step: its one deadline (`timeout_ms`, fixed
+/// before the step-entry log flush) and how that flush ended against it.
+#[derive(Debug, Clone, Copy, Default)]
+struct JsEntry {
+    deadline: Option<Instant>,
+    /// The flush ended after the deadline: its lines cannot pass the step.
+    late: bool,
+    /// The deadline cut the flush off: what it did not read proves nothing.
+    cut_off: bool,
+}
+
+impl JsEntry {
+    fn starting_now(timeout_ms: Option<u64>) -> Self {
+        Self {
+            deadline: timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms)),
+            ..Self::default()
+        }
+    }
+
+    /// The step-entry log flush, which with a deadline waits only for what is
+    /// left of it. `None`: the deadline cut it off.
+    fn flush(
+        &mut self,
+        backend: &mut dyn Backend,
+        since: u64,
+    ) -> Option<Result<Vec<LogRecord>, BackendError>> {
+        let Some(deadline) = self.deadline else {
+            return Some(backend.logs_since(since));
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        backend.set_read_timeout(Some(left.max(Duration::from_millis(1))));
+        let read = backend.logs_since(since);
+        backend.set_read_timeout(None);
+        let ended = Instant::now();
+        self.late = ended > deadline;
+        self.cut_off =
+            ended >= deadline && matches!(&read, Err(error) if error.code() == ErrorCode::Timeout);
+        self.late |= self.cut_off;
+        (!self.cut_off).then_some(read)
+    }
+}
+
 /// What one `assert_js_error` step waits for.
 struct JsWait<'a> {
     assertion: &'a acos_protocol::scenario::JsErrorAssertion,
     scope_start: usize,
     symbolicator: crate::symbolicate::Symbolicator,
     current_revision: Option<String>,
+    entry: JsEntry,
 }
 
 /// One read of the evidence an `assert_js_error` step judges.
@@ -2384,20 +2440,25 @@ struct JsObservation {
     /// The deadline cut a read off, or left no time to start it: what was not
     /// read proves nothing.
     incomplete: bool,
+    /// The screen may predate a log event it disagrees with: the wait goes on.
+    order_unknown: bool,
 }
 
 impl JsObservation {
     /// Judge the log in scope plus `screen` (`None`: the backend has no tree),
-    /// symbolicating the latest error.
+    /// symbolicating the latest error. `seen_before_screen` records of
+    /// `all_logs` had been fetched when the screen was sampled.
     fn new(
         wait: &JsWait<'_>,
         all_logs: &[LogRecord],
         screen: Option<Result<SessionObservation, BackendError>>,
+        seen_before_screen: usize,
         retry_after: Duration,
         symbols: &mut RnSymbolication,
     ) -> Self {
         let start = wait.scope_start;
         let mut parsed = crate::rn_errors::parse_logs_located(&all_logs[start..]);
+        parsed.screen_sampled_after(seen_before_screen.saturating_sub(start));
         // The redbox / LogBox itself, from a **fresh** traversal (after a fix +
         // reload the previous step's frame may still show it): the log names
         // the error, the dialog proves it is up and carries what the log did
@@ -2414,6 +2475,7 @@ impl JsObservation {
         let origin = parsed
             .js_error_at
             .map(|at| (start + at, all_logs[start + at].seq));
+        let order_unknown = parsed.order_unknown;
         let mut state = parsed.state;
         if let Some(error) = state.js_error.as_mut() {
             symbols.symbolicate(
@@ -2432,12 +2494,14 @@ impl JsObservation {
             unread_screen: unread.filter(|_| wait.assertion.none == Some(true)),
             late: false,
             incomplete: false,
+            order_unknown,
         }
     }
 
     /// Whether the wait can stop here.
     fn settled(&self, assertion: &acos_protocol::scenario::JsErrorAssertion) -> bool {
         self.unread_screen.is_none()
+            && !self.order_unknown
             && crate::rn_errors::wait_settled(assertion, &self.state, self.unreachable_last)
     }
 }
@@ -2460,6 +2524,8 @@ const DEFAULT_TREE_SETTLE: Duration = Duration::from_millis(1500);
 /// No read starts after the deadline. When even the first one ends after it,
 /// that read is returned marked `late`, and can only fail the step. `None`: the
 /// log could not be fetched (`log_failure` says why).
+///
+/// The deadline is `wait.entry`'s: it started before the step-entry log flush.
 ///
 /// Every traversal, log fetch and symbolication gets what is left of the
 /// deadline; at expiry the answer already worked out is reused.
@@ -2493,10 +2559,8 @@ fn poll_js_error(
     log_failure: &mut Option<BackendError>,
     symbols: &mut RnSymbolication,
 ) -> Option<JsEvidence> {
-    let deadline = wait
-        .assertion
-        .timeout_ms
-        .map(|ms| Instant::now() + Duration::from_millis(ms));
+    let entry = wait.entry;
+    let deadline = entry.deadline;
     let expired = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
     let left = || deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
     let finish = |observation: JsObservation, symbols: &mut RnSymbolication| {
@@ -2512,8 +2576,9 @@ fn poll_js_error(
         // was being read belongs to the same evidence. (A first read without a
         // screen judges what the step's start already collected.) Neither read
         // starts after the deadline, and each may wait only for what is left.
-        let mut incomplete = ui_tree && expired();
-        let screen = (ui_tree && !incomplete).then(|| {
+        let mut incomplete = entry.cut_off || (ui_tree && expired());
+        let seen_before_screen = all_logs.len();
+        let screen = (ui_tree && !expired()).then(|| {
             backend.set_observation_settle(ObservationSettle::Strict);
             if let Some(left) = left() {
                 backend.set_settle_timeout(
@@ -2558,8 +2623,8 @@ fn poll_js_error(
         }
         // Evidence completed after the deadline is not judged over an earlier
         // read, and never passes the step on its own.
-        let late =
-            incomplete || (read && deadline.is_some_and(|deadline| Instant::now() > deadline));
+        let past = || deadline.is_some_and(|deadline| Instant::now() > deadline);
+        let late = incomplete || entry.late || (read && past());
         if late {
             if let Some(previous) = previous.take() {
                 return finish(previous, symbols);
@@ -2572,9 +2637,24 @@ fn poll_js_error(
             Some(budget) if budget.is_zero() => Duration::MAX,
             Some(_) => SYMBOLICATE_RETRY,
         };
-        let mut observation = JsObservation::new(&wait, all_logs, screen, retry_after, symbols);
+        let mut observation = JsObservation::new(
+            &wait,
+            all_logs,
+            screen,
+            seen_before_screen,
+            retry_after,
+            symbols,
+        );
         observation.late = late;
         observation.incomplete = incomplete;
+        // Symbolication can end after the deadline (a cached map is read without
+        // a budget): what it mapped is late evidence too.
+        if !late && past() {
+            observation.late = true;
+            if let Some(previous) = previous.take() {
+                return finish(previous, symbols);
+            }
+        }
         let remaining = left().unwrap_or_default();
         if observation.settled(wait.assertion) || remaining.is_zero() {
             return finish(observation, symbols);
@@ -7442,6 +7522,7 @@ mod rn_symbolication_tests {
             scope_start: 0,
             symbolicator: crate::symbolicate::Symbolicator::new(Some(port), None),
             current_revision: current.map(str::to_string),
+            entry: JsEntry::starting_now(assertion.timeout_ms),
         }
     }
 
@@ -7453,7 +7534,7 @@ mod rn_symbolication_tests {
         symbols: &mut RnSymbolication,
     ) -> bool {
         let wait = wait_for(port, None, assertion);
-        JsObservation::new(&wait, logs, None, SYMBOLICATE_RETRY, symbols).settled(assertion)
+        JsObservation::new(&wait, logs, None, 0, SYMBOLICATE_RETRY, symbols).settled(assertion)
     }
 
     fn assertion(value: serde_json::Value) -> acos_protocol::scenario::JsErrorAssertion {
@@ -7669,6 +7750,100 @@ mod rn_symbolication_tests {
             assert_eq!(step.error.expect("refused").code, ErrorCode::Internal);
             assert!(step.observation.is_none() && step.assertions.is_empty());
         }
+    }
+
+    /// A bundle failure logged while an older JS error was being read off the
+    /// screen stays the latest event until a later screen read says otherwise.
+    #[test]
+    fn a_stale_screen_never_hides_a_newer_bundle_failure() {
+        let failed = || LogRecord {
+            seq: 1,
+            timestamp_ms: 1,
+            level: acos_protocol::LogLevel::Error,
+            tag: "ReactNative".into(),
+            message: "Unable to load script. Make sure Metro is running".into(),
+        };
+        // one read: the order is unknown, so the failure is current
+        let named = assertion(serde_json::json!({"name": "TypeError"}));
+        let mut backend = Screens::default();
+        backend.reads.push_back((Ok(redbox()), vec![failed()]));
+        let step = judged(&named, &mut backend);
+        assert_eq!(step.error.expect("blocked").code, ErrorCode::BundleUnreachable);
+
+        // a timed wait reads the screen again: the failure is still the latest
+        let timed = assertion(serde_json::json!({"bundle_unreachable": true, "timeout_ms": 2000}));
+        let mut backend = Screens::default();
+        backend.reads.push_back((Ok(redbox()), vec![failed()]));
+        let step = judged(&timed, &mut backend);
+        assert_eq!(step.status, Status::Pass, "{:?}", step.error);
+        assert_eq!(backend.refreshes, 2, "not settled on the unordered read");
+
+        // or the later screen still shows JavaScript: it ran after the failure
+        let timed = assertion(serde_json::json!({"name": "TypeError", "timeout_ms": 2000}));
+        let mut backend = Screens::default();
+        backend.reads.extend([(Ok(redbox()), vec![failed()]), (Ok(redbox()), vec![])]);
+        let step = judged(&timed, &mut backend);
+        assert_eq!(step.status, Status::Pass, "{:?}", step.error);
+        assert_eq!(backend.refreshes, 2);
+    }
+
+    /// A cached map read has no budget: a mapping that arrives after
+    /// `timeout_ms` cannot pass the step.
+    #[test]
+    fn a_mapping_that_ends_after_the_deadline_never_passes() {
+        const INDEX: &str = r#"{"r1":{"/index.map":"app.map"}}"#;
+        const MAP: &str = r#"{"version":3,"sources":["App.js"],"names":[],"mappings":";AAMA"}"#;
+        let dir = std::env::temp_dir().join(format!("acos-late-map-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("app.map"), MAP).unwrap();
+        let index = dir.join("index.json");
+        let judge = |timeout_ms: u64| {
+            let mapped = assertion(
+                serde_json::json!({"file": "App.js", "line": 7, "timeout_ms": timeout_ms}),
+            );
+            let mut symbolicator =
+                crate::symbolicate::Symbolicator::new(None, Some(dir.clone()));
+            symbolicator.bundle_path = "/index.bundle".into();
+            let wait = JsWait {
+                assertion: &mapped,
+                scope_start: 0,
+                symbolicator,
+                current_revision: Some("r1".into()),
+                entry: JsEntry::starting_now(mapped.timeout_ms),
+            };
+            let mut symbols = RnSymbolication::default();
+            symbols.note_revision(0, Some("r1"));
+            let evidence = observe_js_error(
+                &mut Screens::default(),
+                false,
+                wait,
+                &mut vec![thrown(1, 2)],
+                &mut 1,
+                &mut None,
+                &mut symbols,
+            );
+            js_error_step("screens", &mapped, evidence)
+        };
+        // in time, the cached map satisfies the assertion
+        std::fs::write(&index, INDEX).unwrap();
+        let step = judge(60_000);
+        assert_eq!(step.status, Status::Pass, "{:?}", step.error);
+
+        // the same read, answering late: a FIFO holds it until a writer comes
+        std::fs::remove_file(&index).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(&index).status().unwrap().success());
+        let writer = {
+            let index = index.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                std::fs::write(index, INDEX).unwrap();
+            })
+        };
+        let step = judge(100);
+        writer.join().unwrap();
+        assert_eq!(step.status, Status::Timeout, "{:?}", step.error);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A screen read that ends after `timeout_ms` cannot turn into a pass: an

@@ -3,7 +3,7 @@ name: metro-dev-menu
 description: >-
   METRO5: React Native's dev menu without a shake, by both routes. A debug RN app
   renders Metro's bundle; `service_ctl {module: react_native, op: dev_menu}`
-  (the focused window handles KEYCODE_MENU, with Metro seeing one app) opens the
+  without `metro_port` (only the focused window's KEYCODE_MENU) opens the
   menu, Back closes it, and Metro's own `devMenu` broadcast
   (`dev_server: {op: dev_menu}`, the CLI's `d`) opens it again. The visible
   "Reload" entry is the proof each time: `handled: true` alone is only the
@@ -55,8 +55,7 @@ steps:
   - service_ctl:
       module: react_native
       op: dev_menu
-      args: {metro_port: 8081}
-      expect: {handled: true, metro_dev_menu: {apps_connected: 1}}
+      expect: {handled: true}
 
   - wait_for:
       selector: {text: {contains: "Reload"}}
