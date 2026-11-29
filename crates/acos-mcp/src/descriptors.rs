@@ -1094,7 +1094,9 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              and optional annotated PNG `screenshot_path` on disk so multi-screen batches stay \
              intact across navigation. Default `action` is `list` (`status: \"open\"` default). \
              Use `resolve` (with `id` and optional `resolution_note`) after fixing an item, \
-             `delete` to remove one, or `clear` to wipe matching items.",
+             `delete` to remove one, or `clear` to wipe matching items. Pass a unique `request_id` \
+             on `add` to make a retry safe: repeating it returns the stored annotation \
+             (`deduplicated: true`) instead of adding another.",
             with_base(json!({
                 "action": {
                     "type": "string",
@@ -1158,6 +1160,12 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                 "resolution_note": {
                     "type": "string",
                     "description": "`resolve`: optional short note recording how the annotation was addressed."
+                },
+                "request_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "`add`: optional idempotency key (max 128 bytes). Repeating it returns the annotation the first `add` stored, with `deduplicated: true`; if that annotation was since deleted or cleared, the reply has `removed: true` and its `id`, and nothing is added. The session remembers the newest 256 keys."
                 }
             })),
         ),

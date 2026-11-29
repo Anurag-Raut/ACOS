@@ -9,6 +9,9 @@
 //!    (tap on `counter.apk`, text on `text-input.apk`, `KEYCODE_BACK` on
 //!    `multi-activity.apk`) and Acceptance 2 (`source: panel` vs
 //!    `source: agent` on `/api/events/<session_id>`).
+//! 3. `cp2_live_annotation_request_id_stores_one_item` (`#[ignore]`) — retries
+//!    one annotation `add` through `acos view` and `acos serve` under the same
+//!    `request_id`.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpStream};
@@ -433,6 +436,37 @@ fn http_status(port: u16, host: &str, raw_req: &str) -> u16 {
         .unwrap_or(0)
 }
 
+/// One `acos view` HTTP request; returns the status and the JSON body.
+fn http_json(hub: &ViewHubProc, method: &str, path: &str, body: Option<&Value>) -> (u16, Value) {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, hub.port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let body = body.map(Value::to_string).unwrap_or_default();
+    let sep = if path.contains('?') { '&' } else { '?' };
+    let request = format!(
+        "{method} {path}{sep}t={} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        hub.token,
+        hub.port,
+        body.len(),
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut buf = Vec::new();
+    let _ = stream.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let json = text
+        .split_once("\r\n\r\n")
+        .and_then(|(_, body)| serde_json::from_str(body).ok())
+        .unwrap_or(Value::Null);
+    (status, json)
+}
+
 fn find_in_tree(node: &Value, text_contains: Option<&str>, class_suffix: Option<&str>) -> Option<Value> {
     if node.is_object() {
         let matches_text = text_contains.is_none_or(|needle| {
@@ -803,4 +837,47 @@ fn cp2_ws_live_tap_text_back_and_source_labels() {
 
     drop(ws_multi);
     let _ = conn.call("acos_destroy", json!({ "base": base_multi }));
+}
+
+#[test]
+#[ignore = "live ART runtime test; run under run-exclusive.sh + guarded.sh"]
+fn cp2_live_annotation_request_id_stores_one_item() {
+    let daemon = Daemon::start("annot");
+    let hub = ViewHubProc::start(&daemon.viewreg);
+    let mut conn = daemon.connect();
+    let base = json!({ "session_id": "cp2-annot" });
+    let launch = conn.call(
+        "acos_launch",
+        json!({ "base": base, "apk": find_fixture_apk("counter.apk"), "animations": "off" }),
+    );
+    assert_eq!(launch["ok"], json!(true), "{launch:#?}");
+
+    let path = "/api/annotations/cp2-annot";
+    let add = json!({ "action": "add", "comment": "live retry", "request_id": "live-req-1" });
+    let (status, first) = http_json(&hub, "POST", path, Some(&add));
+    assert_eq!(status, 200, "{first:#?}");
+    assert_eq!(first["annotation"]["request_id"], "live-req-1", "{first:#?}");
+    let (status, retry) = http_json(&hub, "POST", path, Some(&add));
+    assert_eq!(status, 200, "{retry:#?}");
+    assert_eq!(retry["deduplicated"], true, "{retry:#?}");
+    assert_eq!(retry["annotation"]["id"], first["annotation"]["id"]);
+
+    // The agent surface shares the store and accepts the optional argument.
+    let agent = conn.call(
+        "acos_annotations",
+        json!({ "base": base, "action": "add", "comment": "live retry", "request_id": "live-req-1" }),
+    );
+    assert_eq!(agent["ok"], json!(true), "{agent:#?}");
+    assert_eq!(agent["result"]["deduplicated"], true, "{agent:#?}");
+    let (status, listed) = http_json(&hub, "GET", &format!("{path}?status=all"), None);
+    assert_eq!(status, 200, "{listed:#?}");
+    assert_eq!(listed["total_count"], 1, "{listed:#?}");
+
+    let (status, cleared) = http_json(&hub, "POST", path, Some(&json!({ "action": "clear" })));
+    assert_eq!(status, 200, "{cleared:#?}");
+    let (status, late) = http_json(&hub, "POST", path, Some(&add));
+    assert_eq!(status, 200, "{late:#?}");
+    assert_eq!(late["removed"], true, "{late:#?}");
+    assert_eq!(late["total_count"], 0, "{late:#?}");
+    let _ = conn.call("acos_destroy", json!({ "base": base }));
 }

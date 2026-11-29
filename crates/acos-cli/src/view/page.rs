@@ -77,6 +77,8 @@ pub const PAGE: &str = r####"<!doctype html>
     pointer-events: none; z-index: 2; overflow: hidden; }
   #offline { position: absolute; inset: auto 0 0 0; background: rgba(13,17,23,.82);
     color: var(--warn); font-size: 12px; padding: 6px 10px; z-index: 4; }
+  #annot-screen-msg { position: absolute; inset: 0 0 auto 0; background: rgba(13,17,23,.92);
+    color: var(--warn); font-size: 12px; line-height: 1.4; padding: 6px 10px; z-index: 6; pointer-events: none; }
   #overlay { position: absolute; inset: 0; pointer-events: none; z-index: 3; overflow: hidden; }
   .touch-dot { position: absolute; width: 26px; height: 26px; margin: -13px 0 0 -13px;
     border: 2px solid var(--ok); background: rgba(63, 185, 80, .18); border-radius: 50%;
@@ -288,6 +290,7 @@ pub const PAGE: &str = r####"<!doctype html>
           <button id="annot-submit" type="button" class="primary">Add</button>
         </div>
       </div>
+      <div id="annot-screen-msg" role="status" hidden></div>
       <div id="offline" hidden>stream offline · reconnecting…</div>
     </div>
     <aside>
@@ -322,7 +325,7 @@ const token = new URLSearchParams(location.search).get("t") || "";
 const auth = (path) => path + (path.includes("?") ? "&" : "?") + "t=" + encodeURIComponent(token);
 const $ = (id) => document.getElementById(id);
 const grid = $("grid"), detail = $("detail"), statusPill = $("status");
-const frame = $("frame"), frameCtx = frame.getContext("2d"), screenWrap = $("screenwrap"), mirrorDom = $("mirror-dom"), gestureSvg = $("gesture-svg"), overlay = $("overlay"), annotLayer = $("annot-layer"), annotSvg = $("annot-svg"), annotPopover = $("annot-popover"), annotPopTarget = $("annot-pop-target"), annotComment = $("annot-comment"), annotPopErr = $("annot-pop-err"), annotSubmit = $("annot-submit"), annotSubmitNoShot = $("annot-submit-no-shot"), annotCancel = $("annot-cancel"), annotPanelMsg = $("annot-panel-msg"), eventsList = $("events"), capTray = $("cap-tray");
+const frame = $("frame"), frameCtx = frame.getContext("2d"), screenWrap = $("screenwrap"), mirrorDom = $("mirror-dom"), gestureSvg = $("gesture-svg"), overlay = $("overlay"), annotLayer = $("annot-layer"), annotSvg = $("annot-svg"), annotPopover = $("annot-popover"), annotPopTarget = $("annot-pop-target"), annotComment = $("annot-comment"), annotPopErr = $("annot-pop-err"), annotSubmit = $("annot-submit"), annotSubmitNoShot = $("annot-submit-no-shot"), annotCancel = $("annot-cancel"), annotPanelMsg = $("annot-panel-msg"), annotScreenMsg = $("annot-screen-msg"), eventsList = $("events"), capTray = $("cap-tray");
 const btnBack = $("btn-back"), btnHome = $("btn-home"), btnRecents = $("btn-recents"), btnRotate = $("btn-rotate");
 const btnVolDown = $("btn-vol-down"), btnVolUp = $("btn-vol-up"), btnPower = $("btn-power"), btnPinch = $("btn-pinch"), btnShot = $("btn-shot");
 const btnAnnotate = $("btn-annotate"), annotTools = $("annot-tools"), btnAnnotPick = $("btn-annot-pick"), btnAnnotBox = $("btn-annot-box"), btnAnnotDraw = $("btn-annot-draw"), btnAnnotCopy = $("btn-annot-copy");
@@ -393,6 +396,10 @@ let annotGeneration = 0;
 let annotListSeq = 0; // newest list GET issued; older replies are dropped
 let annotListLatest = null; // promise of that newest GET
 let annotRevision = 0; // bumped when a mutation reply changes annotItems
+let annotListAbort = null; // aborts the newest list GET once a newer one replaces it
+let annotUnverifiedSeq = null; // set by a Clear: no copying until a list GET newer than this applies
+let annotClearCount = 0; // Clears sent
+let annotClearsPending = 0;
 
 const KEY_MAP = {
   Backspace: "KEYCODE_DEL",
@@ -533,7 +540,7 @@ function applyToolbarUi() {
   btnAnnotBox.setAttribute("aria-pressed", String(annotTool === "box"));
   btnAnnotDraw.classList.toggle("active", annotTool === "draw");
   btnAnnotDraw.setAttribute("aria-pressed", String(annotTool === "draw"));
-  btnAnnotCopy.disabled = annotOpenCount === 0;
+  btnAnnotCopy.disabled = annotOpenCount === 0 || annotUnverifiedSeq !== null;
   screenWrap.classList.toggle("annotating", annotMode);
   screenWrap.classList.toggle("tool-pick", annotMode && annotTool === "pick");
 
@@ -1295,6 +1302,7 @@ function markSessionEnded(sid) {
   annotMode = false;
   annotDraft = null;
   hoveredMirrorNode = null;
+  showAnnotScreenNotice("");
   closeAnnotPopover();
   cancelMirrorFetch();
   resetPanelTouchState();
@@ -2626,6 +2634,13 @@ function showAnnotPanelNotice(msg) {
   }
 }
 
+// For notices about the screen itself: visible whichever aside tab is selected.
+function showAnnotScreenNotice(msg) {
+  if (!annotScreenMsg) return;
+  annotScreenMsg.textContent = msg || "";
+  annotScreenMsg.hidden = !msg;
+}
+
 function isSameAnnotSession(sid, gen, guestGen) {
   return (
     annotGeneration === gen &&
@@ -2661,7 +2676,9 @@ function resetAnnotationsState() {
   annotOpenCount = 0;
   annotDraft = null;
   hoveredMirrorNode = null;
+  annotUnverifiedSeq = null;
   showAnnotPanelNotice("");
+  showAnnotScreenNotice("");
   closeAnnotPopover();
   renderAnnotationsPanel();
   renderAnnotOverlay();
@@ -2680,6 +2697,7 @@ function setAnnotMode(enabled) {
   } else {
     annotDraft = null;
     hoveredMirrorNode = null;
+    showAnnotScreenNotice("");
     closeAnnotPopover();
   }
   applyToolbarUi();
@@ -2714,16 +2732,20 @@ function setAsideTab(tab, preserveNotice) {
 function fetchAnnotations(preserveNotice) {
   if (!current || sessionEnded || !canAnnotateSession(current)) return Promise.resolve(false);
   const seq = ++annotListSeq;
-  annotListLatest = loadAnnotations(seq, preserveNotice);
+  // A stalled GET must not hold back whoever is waiting on it: abort it, and it
+  // settles with this newer one's result.
+  if (annotListAbort) annotListAbort.abort();
+  annotListAbort = new AbortController();
+  annotListLatest = loadAnnotations(seq, preserveNotice, annotListAbort.signal);
   return annotListLatest;
 }
 
-async function loadAnnotations(seq, preserveNotice) {
+async function loadAnnotations(seq, preserveNotice, signal) {
   const view = captureAnnotView();
   const revision = annotRevision;
   let list = null;
   try {
-    const resp = await fetch(annotationsApiPath("?status=all"), { cache: "no-store" });
+    const resp = await fetch(annotationsApiPath("?status=all"), { cache: "no-store", signal });
     if (!view.same()) return false;
     if (resp.status === 409) {
       markSessionEnded(view.sid);
@@ -2740,6 +2762,7 @@ async function loadAnnotations(seq, preserveNotice) {
   // A mutation reply landed while this GET was in flight, so it may predate it.
   if (revision !== annotRevision) return fetchAnnotations(preserveNotice);
   annotItems = list;
+  if (annotUnverifiedSeq !== null && seq > annotUnverifiedSeq) annotUnverifiedSeq = null;
   if (!preserveNotice) showAnnotPanelNotice("");
   renderAnnotationsPanel();
   renderAnnotOverlay();
@@ -2782,37 +2805,56 @@ async function reconcileUnknownMutation(view, summary) {
   showAnnotPanelNotice(summary + " Refreshing the list…");
   const refreshed = await fetchAnnotations(true);
   if (!view.same()) return;
-  showAnnotPanelNotice(summary + " " + (refreshed ? "Refreshed list." : ANNOT_REFRESH_FAILED));
+  showAnnotPanelNotice(summary + " " + (refreshed ? "Refreshed list." : ANNOT_REFRESH_FAILED)
+    + annotUnverifiedHint());
 }
 
 async function warnIfListStale(view, refresh) {
   if ((await refresh) || !view.same()) return;
-  showAnnotPanelNotice("The change was saved, but the list could not be refreshed; it may be out of date.");
+  showAnnotPanelNotice("The change was saved, but the list could not be refreshed; it may be out of date."
+    + annotUnverifiedHint());
 }
 
-// Finds an item on the refreshed list that an unconfirmed Add created: new
-// since that attempt was sent, with the same kind, comment and bounds.
-function findSavedAttempt(attempts) {
-  for (const attempt of attempts) {
-    const item = annotItems.find((a) =>
-      !attempt.knownIds.has(a.id) &&
-      a.kind === attempt.kind &&
-      String(a.comment || "").trim() === attempt.comment &&
-      String(a.bounds) === attempt.bounds
-    );
-    if (item) return { item, attempt };
+// After a Clear, what is listed may be gone until a newer list GET says otherwise.
+function markAnnotListUnverified() {
+  annotUnverifiedSeq = annotListSeq;
+  renderAnnotationsPanel();
+}
+
+function annotUnverifiedHint() {
+  return annotUnverifiedSeq === null ? ""
+    : " Copy is disabled until the list refreshes; open the Annotations tab to retry.";
+}
+
+function copyableAnnotations() {
+  return annotUnverifiedSeq === null ? annotItems.filter((a) => a.status === "open") : [];
+}
+
+// Idempotency key for one Add. It is reused until that Add is known to be
+// stored, so a retry cannot store a second copy.
+function newAnnotRequestId() {
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
   }
-  return null;
+  return "view-" + Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-function finishSavedDraft(draft, saved) {
-  const id = saved.item.id;
-  draft.unknownSaves = draft.unknownSaves.filter((a) => a !== saved.attempt);
-  for (const attempt of draft.unknownSaves) attempt.knownIds.add(id);
-  if (!draft.unknownSaves.length) draft.unknownSaves = null;
-  showAnnotPanelNotice("Annotation #" + id + " was saved (found in the refreshed list). It was not sent again.");
+// Only the request id attributes a listed item to this draft's Add: another
+// client can save the same kind, comment and bounds.
+function findSavedAdd(requestId) {
+  return annotItems.find((a) => a.request_id === requestId) || null;
+}
+
+function finishSavedDraft(draft, item, how) {
+  const id = item.id;
+  draft.requestId = null;
+  draft.saveUnknown = false;
+  showAnnotPanelNotice("Annotation #" + id + " was saved (" + how + "). It was not stored twice.");
   if (!annotPending || annotPending.draftId !== draft.draftId) return;
-  if (String(annotComment.value || "").trim() === saved.attempt.comment) {
+  if (String(annotComment.value || "").trim() === String(item.comment || "").trim()) {
     closeAnnotPopover();
     setAsideTab("annotations", true);
     return;
@@ -2836,7 +2878,7 @@ async function submitAnnotation(skipScreenshot) {
   };
 
   const view = captureAnnotView();
-  if (draft.unknownSaves) {
+  if (draft.saveUnknown) {
     // An earlier Add was never confirmed: look for it before sending again.
     annotSubmittingDraftId = submittedDraftId;
     annotSubmit.disabled = true;
@@ -2852,9 +2894,9 @@ async function submitAnnotation(skipScreenshot) {
       enableSubmit();
       return;
     }
-    const saved = findSavedAttempt(draft.unknownSaves);
+    const saved = findSavedAdd(draft.requestId);
     if (saved) {
-      finishSavedDraft(draft, saved);
+      finishSavedDraft(draft, saved, "found in the refreshed list");
       return;
     }
   }
@@ -2892,8 +2934,11 @@ async function submitAnnotation(skipScreenshot) {
   annotPopErr.hidden = true;
 
   const { w: dw, h: dh } = currentDisplaySize();
+  if (!draft.requestId) draft.requestId = newAnnotRequestId();
+  const requestId = draft.requestId;
   const payload = {
     action: "add",
+    request_id: requestId,
     comment,
     kind: draft.kind,
     bounds: draft.bounds,
@@ -2903,12 +2948,8 @@ async function submitAnnotation(skipScreenshot) {
   if (draft.activity) payload.activity = draft.activity;
   if (draft.package) payload.package = draft.package;
   if (pngBase64) payload.image_png_base64 = pngBase64;
-  const attempt = {
-    knownIds: new Set(annotItems.map((a) => a.id)),
-    kind: draft.kind,
-    comment,
-    bounds: String(draft.bounds),
-  };
+  const clearCountAtSend = annotClearCount;
+  const clearPendingAtSend = annotClearsPending > 0;
 
   const { outcome, resp, data } = await sendAnnotationMutation(view, annotationsApiPath(""), {
     method: "POST",
@@ -2917,7 +2958,7 @@ async function submitAnnotation(skipScreenshot) {
   });
   if (outcome === "stale") return;
   if (outcome === "unknown") {
-    draft.unknownSaves = (draft.unknownSaves || []).concat(attempt);
+    draft.saveUnknown = true;
     const timedOut = !!resp && isOutcomeUnknownResponse(resp, data);
     const summary = "Annotation save " + (timedOut ? "timed out" : "was not confirmed")
       + " — it may have already succeeded.";
@@ -2930,15 +2971,15 @@ async function submitAnnotation(skipScreenshot) {
     const refreshed = await fetchAnnotations(true);
     if (!view.same()) return;
     if (annotSubmittingDraftId === submittedDraftId) annotSubmittingDraftId = null;
-    const saved = refreshed ? findSavedAttempt(draft.unknownSaves || []) : null;
+    const saved = refreshed ? findSavedAdd(requestId) : null;
     if (saved) {
-      finishSavedDraft(draft, saved);
+      finishSavedDraft(draft, saved, "found in the refreshed list");
       return;
     }
     const listState = refreshed
       ? "Refreshed list; this annotation is not shown yet."
       : ANNOT_REFRESH_FAILED;
-    showAnnotPanelNotice(summary + " " + listState);
+    showAnnotPanelNotice(summary + " " + listState + annotUnverifiedHint());
     if (isSameDraft()) {
       annotPopErr.textContent =
         "Save outcome unknown — this annotation may have already been saved. " + listState
@@ -2962,8 +3003,31 @@ async function submitAnnotation(skipScreenshot) {
     return;
   }
   annotRevision += 1;
+  // The server may have processed an overlapping Clear after this Add.
+  if (clearPendingAtSend || annotClearCount !== clearCountAtSend) markAnnotListUnverified();
+  if (data.removed) {
+    // An earlier attempt was stored and the item has been removed since.
+    draft.requestId = null;
+    draft.saveUnknown = false;
+    const gone = "Your earlier attempt was saved as #" + data.id + " and has since been removed.";
+    showAnnotPanelNotice(gone);
+    if (isSameDraft()) {
+      annotPopErr.textContent = gone + " Add saves it again as a new annotation.";
+      annotPopErr.hidden = false;
+      enableSubmit();
+    }
+    await warnIfListStale(view, fetchAnnotations(true));
+    return;
+  }
   if (data.annotation && !annotItems.some((a) => a.id === data.annotation.id)) {
     annotItems.push(data.annotation);
+  }
+  if (data.deduplicated && data.annotation) {
+    renderAnnotationsPanel();
+    renderAnnotOverlay();
+    finishSavedDraft(draft, data.annotation, "by an earlier attempt");
+    await warnIfListStale(view, fetchAnnotations(true));
+    return;
   }
   showAnnotPanelNotice("");
   if (isSameDraft()) {
@@ -3026,17 +3090,22 @@ async function clearAnnotations() {
   // Only what was listed when Clear was sent is known to be gone; anything
   // added since may have been accepted after the Clear.
   const sentIds = new Set(annotItems.map((a) => a.id));
+  annotClearCount += 1;
+  annotClearsPending += 1;
   const { outcome } = await sendAnnotationMutation(view, annotationsApiPath(""), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ action: "clear", status: "all" }),
   });
+  annotClearsPending -= 1;
   if (outcome === "unknown") {
+    markAnnotListUnverified();
     await reconcileUnknownMutation(view,
       "Clear outcome unknown — annotations may already have been cleared.");
   } else if (outcome === "ok") {
     await applyConfirmedMutation(view, () => {
       annotItems = annotItems.filter((a) => !sentIds.has(a.id));
+      markAnnotListUnverified();
     });
   }
 }
@@ -3083,7 +3152,8 @@ function renderAnnotationsPanel() {
   }
   applyToolbarUi();
   const canAnnot = canAnnotateSession(current);
-  if (btnAnnotCopyAll) btnAnnotCopyAll.disabled = !canAnnot || openItems.length === 0;
+  const unverified = annotUnverifiedSeq !== null;
+  if (btnAnnotCopyAll) btnAnnotCopyAll.disabled = !canAnnot || unverified || openItems.length === 0;
   if (btnAnnotClear) btnAnnotClear.disabled = !canAnnot || annotItems.length === 0;
   if (!annotList || !annotEmpty) return;
 
@@ -3108,6 +3178,9 @@ function renderAnnotationsPanel() {
     head.appendChild(el("span", "annot-tag", item.kind || "element"));
     if (item.status === "resolved") {
       head.appendChild(el("span", "annot-tag ok", "resolved"));
+    }
+    if (unverified) {
+      head.appendChild(el("span", "annot-tag", "unverified"));
     }
     const actName = item.activity ? shortClassName(item.activity) : "-";
     const actEl = el("span", "annot-act", actName);
@@ -3134,7 +3207,9 @@ function renderAnnotationsPanel() {
     const actions = el("div", "annot-item-actions");
     const copyBtn = el("button", null, "Copy");
     copyBtn.type = "button";
+    copyBtn.disabled = unverified;
     copyBtn.addEventListener("click", () => {
+      if (annotUnverifiedSeq !== null) return;
       copyTextToClipboard(formatAnnotationsForAgent([item]), copyBtn, "Copy", "Copied!");
     });
     actions.appendChild(copyBtn);
@@ -3157,6 +3232,7 @@ function renderAnnotationsPanel() {
 }
 
 function handleAnnotPointerDown(e, pt) {
+  showAnnotScreenNotice("");
   if (annotPending) closeAnnotPopover();
   const { w: dw, h: dh } = currentDisplaySize();
   const act = currentActivityName();
@@ -3253,7 +3329,7 @@ function finishAnnotPointer(e, cancelled) {
   }
   if (draft.epoch !== screenEpoch || isRotationPending()) {
     // The drawn coordinates belong to a screen that is no longer shown.
-    showAnnotPanelNotice("Screen changed during the gesture; it was discarded. Draw it again.");
+    showAnnotScreenNotice("Screen changed during the gesture; it was discarded. Draw it again.");
     renderAnnotOverlay();
     return;
   }
@@ -3649,7 +3725,7 @@ btnAnnotPick.addEventListener("click", () => setAnnotTool("pick"));
 btnAnnotBox.addEventListener("click", () => setAnnotTool("box"));
 btnAnnotDraw.addEventListener("click", () => setAnnotTool("draw"));
 btnAnnotCopy.addEventListener("click", () => {
-  const openItems = annotItems.filter((a) => a.status === "open");
+  const openItems = copyableAnnotations();
   if (!openItems.length) return;
   copyTextToClipboard(formatAnnotationsForAgent(openItems), btnAnnotCopy, "Copy for Agent", "Copied!");
 });
@@ -3670,7 +3746,7 @@ annotComment.addEventListener("keydown", (e) => {
 tabActivity.addEventListener("click", () => setAsideTab("activity"));
 tabAnnotations.addEventListener("click", () => setAsideTab("annotations"));
 btnAnnotCopyAll.addEventListener("click", () => {
-  const openItems = annotItems.filter((a) => a.status === "open");
+  const openItems = copyableAnnotations();
   if (!openItems.length) return;
   copyTextToClipboard(formatAnnotationsForAgent(openItems), btnAnnotCopyAll, "Copy All for Agent", "Copied!");
 });
@@ -4837,6 +4913,7 @@ const h = createHarness({
       return new Promise((resolve, reject) => pending.push({
         method: (init && init.method) || "GET",
         body: init && init.body ? JSON.parse(init.body) : null,
+        signal: init && init.signal,
         resolve, reject,
       }));
     }
@@ -4963,16 +5040,24 @@ await start();
 // 1. Stored, reply lost: the refreshed list closes the draft, nothing is resent.
 let bounds = draft("  stored but unacknowledged ");
 await add();
-take("POST").reject(lost());
-await settle();
+// Takes the pending Add, loses its reply and returns its request id.
+async function loseAdd() {
+  const sent = take("POST");
+  sent.reject(lost());
+  await settle();
+  return sent.body.request_id;
+}
+const first = await loseAdd();
+assert.match(first, /^view-[0-9a-f]{32}$/);
 assert.equal(h.getEl("annot-submit").disabled, true, "Add stays disabled while reconciling");
 await add();
 assert.equal(count("POST"), 0);
 assert.match(panel(), /was not confirmed/);
 assert.doesNotMatch(panel(), /Refreshed list/);
-take("GET").resolve(list(item(1, "stored but unacknowledged", { bounds })));
+const old = item(1, "stored but unacknowledged", { bounds, request_id: first });
+take("GET").resolve(list(old));
 await settle();
-while (count("GET")) take("GET").resolve(list(item(1, "stored but unacknowledged", { bounds })));
+while (count("GET")) take("GET").resolve(list(old));
 await settle();
 assert.equal(popOpen(), false);
 assert.equal(count("POST"), 0);
@@ -4980,10 +5065,12 @@ assert.equal(ids(), "1");
 assert.match(panel(), /#1 was saved/);
 
 // 2. Unreadable success body, refresh fails: draft kept, retry checks first.
-const old = item(1, "stored but unacknowledged", { bounds });
 bounds = draft("second");
 await add();
-take("POST").resolve(unreadable(200));
+const unread = take("POST");
+const second = unread.body.request_id;
+assert.notEqual(second, first, "each draft has its own request id");
+unread.resolve(unreadable(200));
 await settle();
 take("GET").reject(lost());
 await settle();
@@ -5001,54 +5088,61 @@ assert.match(popErr(), /nothing was resent/);
 assert.equal(h.getEl("annot-submit").disabled, false);
 // The first attempt landed late: the retry finds it and does not duplicate it.
 await add();
-take("GET").resolve(list(old, item(2, "second", { bounds })));
+const two = item(2, "second", { bounds, request_id: second });
+take("GET").resolve(list(old, two));
 await settle();
-while (count("GET")) take("GET").resolve(list(old, item(2, "second", { bounds })));
+while (count("GET")) take("GET").resolve(list(old, two));
 await settle();
 assert.equal(count("POST"), 0);
 assert.equal(popOpen(), false);
 assert.equal(ids(), "1,2");
 
-// 3. Never stored: an identical *older* item does not count, so the retry sends.
-let saved = [old, item(2, "second", { bounds })];
+// 3. Never stored: identical items from earlier drafts or another client do not
+// count, so the retry sends, under the same request id.
+let saved = [old, two];
 bounds = draft("second");
 await add();
-take("POST").reject(lost());
-await settle();
+const third = await loseAdd();
+const foreign = item(3, "second", { bounds, request_id: "view-someone-else" });
+const unkeyed = item(4, "second", { bounds });
+saved = saved.concat(foreign, unkeyed);
 take("GET").resolve(list(...saved));
 await settle();
-assert.equal(popOpen(), true);
+assert.equal(popOpen(), true, "another client's identical item is not this Add");
 assert.match(popErr(), /not shown yet/);
+assert.doesNotMatch(panel(), /was saved/);
 await add();
 take("GET").resolve(list(...saved));
 await settle();
 assert.equal(count("POST"), 1);
-saved = saved.concat(item(3, "second", { bounds }));
-take("POST").resolve(reply(200, { ok: true, annotation: saved[2] }));
+assert.equal(pending.find((p) => p.method === "POST").body.request_id, third);
+saved = saved.concat(item(5, "second", { bounds, request_id: third }));
+take("POST").resolve(reply(200, { ok: true, annotation: saved[4] }));
 await settle();
 while (count("GET")) take("GET").resolve(list(...saved));
 await settle();
 assert.equal(popOpen(), false);
-assert.equal(ids(), "1,2,3");
+assert.equal(ids(), "1,2,3,4,5");
 
 // 4. Text edited after the lost reply: the edit is kept, then saved on request.
 bounds = draft("before edit");
 await add();
-take("POST").reject(lost());
-await settle();
+const fourth = await loseAdd();
 take("GET").resolve(list(...saved));
 await settle();
 h.getEl("annot-comment").value = "after edit";
-saved = saved.concat(item(4, "before edit", { bounds }));
+saved = saved.concat(item(6, "before edit", { bounds, request_id: fourth }));
 await add();
 take("GET").resolve(list(...saved));
 await settle();
 assert.equal(count("POST"), 0);
 assert.equal(popOpen(), true);
 assert.equal(h.getEl("annot-comment").value, "after edit");
-assert.match(popErr(), /saved as #4/);
+assert.match(popErr(), /saved as #6/);
 await add();
-assert.equal(take("POST").body.comment, "after edit");
+const edited = take("POST").body;
+assert.equal(edited.comment, "after edit");
+assert.notEqual(edited.request_id, fourth, "the edited text is a new annotation");
 
 // 5. Explicit rejection stays a rejection.
 h.eval(`closeAnnotPopover()`);
@@ -5151,6 +5245,8 @@ assert.equal(ids(), "", "superseded GET must not revive a deleted item");
         run_annot_scenario(
             r#"
 await start();
+const screenMsg = h.getEl("annot-screen-msg");
+h.eval(`setAsideTab("activity")`);
 const changes = {
   rotateEvent: `onEvent({ kind: "action", cmd: "rotate", status: "ok" }, "action")`,
   frameSize: `screenEpoch += 1; invalidateMirrorTree(true)`,
@@ -5158,7 +5254,7 @@ const changes = {
 };
 for (const tool of ["box", "draw"]) {
   for (const [name, change] of Object.entries(changes)) {
-    h.eval(`pendingRotate = null; showAnnotPanelNotice(""); setAnnotTool("${tool}")`);
+    h.eval(`pendingRotate = null; showAnnotScreenNotice(""); setAnnotTool("${tool}")`);
     pointer("pointerdown", 10, 10);
     pointer("pointermove", 60, 60);
     h.eval(change);
@@ -5167,11 +5263,15 @@ for (const tool of ["box", "draw"]) {
     assert.equal(h.eval(`annotDraft`), null, at);
     assert.equal(h.eval(`annotPending`), null, at);
     assert.equal(popOpen(), false, at);
-    assert.match(panel(), /gesture; it was discarded/, at);
+    assert.match(screenMsg.textContent, /gesture; it was discarded/, at);
+    assert.equal(screenMsg.hidden, false, at);
+    assert.equal(panel(), "", at + ": not left in the hidden Annotations pane");
+    assert.equal(h.eval(`asideTab`), "activity", at);
   }
   // An unchanged screen completes, and a later change leaves that draft alone.
   h.eval(`pendingRotate = null; setAnnotTool("${tool}")`);
   pointer("pointerdown", 10, 10);
+  assert.equal(screenMsg.hidden, true, "the next gesture clears the notice");
   pointer("pointermove", 60, 60);
   pointer("pointerup", 60, 60);
   assert.equal(popOpen(), true, tool);
@@ -5181,6 +5281,251 @@ for (const tool of ["box", "draw"]) {
   assert.equal(h.eval(`JSON.stringify([annotPending.bounds, annotPending.display])`), before);
   h.eval(`closeAnnotPopover()`);
 }
+// Leaving annotate mode clears it too.
+pointer("pointerdown", 10, 10);
+h.eval(changes.frameSize);
+pointer("pointerup", 60, 60);
+assert.equal(screenMsg.hidden, false);
+h.eval(`setAnnotMode(false)`);
+assert.equal(screenMsg.hidden, true);
+assert.equal(screenMsg.textContent, "");
+"#,
+        );
+    }
+
+    #[test]
+    fn screen_notice_sits_beside_the_screen_not_in_an_aside_pane() {
+        let at = |needle: &str| PAGE.find(needle).unwrap_or_else(|| panic!("missing {needle}"));
+        let notice = at(r#"id="annot-screen-msg" role="status""#);
+        assert!(at(r#"id="screenwrap""#) < notice);
+        assert!(notice < at("<aside>"));
+    }
+
+    #[test]
+    fn a_deduplicated_add_reply_finishes_the_draft_without_a_second_item() {
+        run_annot_scenario(
+            r#"
+await start();
+// Loses the first Add while it can still commit, then retries it.
+async function lostThenRetried(comment) {
+  const bounds = draft(comment);
+  await add();
+  const first = take("POST");
+  first.reject(lost());
+  await settle();
+  take("GET").resolve(list(...saved));
+  await settle();
+  await add();
+  take("GET").resolve(list(...saved)); // still not there
+  await settle();
+  const retry = take("POST");
+  assert.equal(retry.body.request_id, first.body.request_id, "a retry reuses the id");
+  return { bounds, retry, id: retry.body.request_id };
+}
+const dedup = (extra) => reply(200, Object.assign({ ok: true, deduplicated: true }, extra));
+async function drain() {
+  while (count("GET")) take("GET").resolve(list(...saved));
+  await settle();
+}
+let saved = [];
+
+// 1. The first attempt won: the retry is answered with it.
+let r = await lostThenRetried("one");
+saved = [item(1, "one", { bounds: r.bounds, request_id: r.id })];
+r.retry.resolve(dedup({ annotation: saved[0] }));
+await settle();
+await drain();
+assert.equal(popOpen(), false);
+assert.equal(ids(), "1");
+assert.match(panel(), /#1 was saved \(by an earlier attempt\)/);
+
+// 2. The first attempt won with older text: the edit stays open under a new id.
+let bounds = draft("old text");
+await add();
+let post = take("POST");
+const oldId = post.body.request_id;
+post.reject(lost());
+await settle();
+take("GET").resolve(list(...saved));
+await settle();
+h.getEl("annot-comment").value = "new text";
+await add();
+take("GET").resolve(list(...saved));
+await settle();
+post = take("POST");
+assert.equal(post.body.request_id, oldId);
+assert.equal(post.body.comment, "new text");
+saved = saved.concat(item(2, "old text", { bounds, request_id: oldId }));
+post.resolve(dedup({ annotation: saved[1] }));
+await settle();
+await drain();
+assert.equal(popOpen(), true);
+assert.equal(h.getEl("annot-comment").value, "new text");
+assert.match(popErr(), /saved as #2/);
+assert.equal(h.getEl("annot-submit").disabled, false);
+assert.equal(ids(), "1,2");
+await add();
+post = take("POST");
+assert.notEqual(post.body.request_id, oldId);
+saved = saved.concat(item(3, "new text", { bounds, request_id: post.body.request_id }));
+post.resolve(reply(200, { ok: true, annotation: saved[2] }));
+await settle();
+await drain();
+assert.equal(popOpen(), false);
+assert.equal(ids(), "1,2,3");
+
+// 3. The first attempt was stored and removed again: nothing is revived.
+r = await lostThenRetried("gone");
+r.retry.resolve(dedup({ removed: true, id: 4 }));
+await settle();
+await drain();
+assert.equal(ids(), "1,2,3");
+assert.equal(popOpen(), true);
+assert.match(popErr(), /saved as #4 and has since been removed/);
+assert.equal(h.getEl("annot-submit").disabled, false);
+await add();
+assert.equal(count("GET"), 0);
+assert.notEqual(take("POST").body.request_id, r.id);
+"#,
+        );
+    }
+
+    #[test]
+    fn a_stalled_list_get_does_not_keep_the_draft_locked() {
+        run_annot_scenario(
+            r#"
+await start();
+const bounds = draft("stalled");
+await add();
+const post = take("POST");
+post.reject(lost());
+await settle();
+const stalled = take("GET");
+// What fetch does when its signal aborts.
+stalled.signal.addEventListener("abort", () => stalled.reject(new Error("AbortError")));
+assert.equal(h.getEl("annot-submit").disabled, true);
+h.eval(`setAsideTab("annotations")`);
+await settle();
+assert.equal(stalled.signal.aborted, true, "the superseded GET is aborted");
+const newer = take("GET");
+assert.equal(newer.signal.aborted, false);
+newer.resolve(list(item(1, "stalled", { bounds, request_id: post.body.request_id })));
+await settle();
+while (count("GET")) take("GET").resolve(list(item(1, "stalled", { bounds, request_id: post.body.request_id })));
+await settle();
+assert.equal(popOpen(), false);
+assert.match(panel(), /#1 was saved/);
+assert.equal(ids(), "1");
+"#,
+        );
+    }
+
+    #[test]
+    fn items_not_confirmed_after_a_clear_cannot_be_copied() {
+        run_annot_scenario(
+            r#"
+const copied = [];
+h.ctx.navigator.clipboard = { writeText: (t) => { copied.push(t); return Promise.resolve(); } };
+const copyAll = h.getEl("btn-annot-copy-all"), copyTool = h.getEl("btn-annot-copy");
+const rows = () => h.getEl("annot-list").children;
+const rowCopy = (li) => li.children[li.children.length - 1].children[0];
+const tags = (li) => li.children[0].children.map((c) => c.textContent);
+async function assertCopyable(expected, at) {
+  copied.length = 0;
+  assert.equal(copyAll.disabled, !expected, at);
+  assert.equal(copyTool.disabled, !expected, at);
+  assert.ok(rows().length > 0, at);
+  for (const li of rows()) {
+    const label = rowCopy(li).textContent;
+    assert.ok(expected ? (label === "Copy" || label === "Copied!") : label === "Copy", at);
+    assert.equal(rowCopy(li).disabled, !expected, at);
+    assert.equal(tags(li).includes("unverified"), !expected, at);
+  }
+  copyAll.click();
+  copyTool.click();
+  rowCopy(rows()[0]).click();
+  await settle();
+  assert.equal(copied.length, expected ? 3 : 0, at);
+}
+const clearReply = reply(200, { ok: true, cleared: 2 });
+async function sendClear() {
+  h.eval(`clearAnnotations()`);
+  await settle();
+  return take("POST");
+}
+
+// 1. #2 is listed by a GET before the Clear reply; the reload then fails.
+await start(item(1, "one"));
+await assertCopyable(true, "before Clear");
+let clear = await sendClear();
+h.eval(`setAsideTab("annotations")`);
+await settle();
+take("GET").resolve(list(item(1, "one"), item(2, "two")));
+await settle();
+clear.resolve(clearReply);
+await settle();
+assert.equal(ids(), "2");
+await assertCopyable(false, "reload pending");
+take("GET").reject(lost());
+await settle();
+assert.match(panel(), /could not be refreshed.*Copy is disabled/);
+await assertCopyable(false, "reload failed");
+// A successful refresh restores what the server kept.
+h.eval(`setAsideTab("annotations")`);
+await settle();
+take("GET").resolve(list(item(2, "two")));
+await settle();
+await assertCopyable(true, "refreshed");
+
+// 2. Unknown Clear: unverified until a list GET succeeds.
+clear = await sendClear();
+clear.reject(lost());
+await settle();
+await assertCopyable(false, "unknown, reload pending");
+take("GET").resolve(reply(502, { ok: false }));
+await settle();
+assert.match(panel(), /Clear outcome unknown.*Copy is disabled/);
+await assertCopyable(false, "unknown, reload failed");
+h.eval(`setAsideTab("annotations")`);
+await settle();
+take("GET").resolve(list(item(2, "two")));
+await settle();
+await assertCopyable(true, "unknown, refreshed");
+
+// 3. An Add that overlapped the Clear replies after a good reload.
+h.eval(`annotItems = [${JSON.stringify(item(1, "one"))}]`);
+draft("overlap");
+await add();
+const added = take("POST");
+clear = await sendClear();
+clear.resolve(clearReply);
+await settle();
+take("GET").resolve(list(item(9, "kept")));
+await settle();
+await assertCopyable(true, "post-Clear list");
+added.resolve(reply(200, { ok: true, annotation: item(3, "overlap") }));
+await settle();
+await assertCopyable(false, "overlapping Add reply");
+take("GET").reject(lost());
+await settle();
+await assertCopyable(false, "overlapping Add reply, reload failed");
+h.eval(`setAsideTab("annotations")`);
+await settle();
+take("GET").resolve(list(item(9, "kept")));
+await settle();
+assert.equal(ids(), "9");
+await assertCopyable(true, "overlap refreshed");
+
+// 4. A rejected Clear changes nothing.
+clear = await sendClear();
+clear.resolve(reply(400, { ok: false, error: "no" }));
+await settle();
+await assertCopyable(true, "rejected Clear");
+
+// 5. Switching sessions starts verified.
+h.eval(`markAnnotListUnverified()`);
+await start(item(1, "one"));
+await assertCopyable(true, "new session");
 "#,
         );
     }
