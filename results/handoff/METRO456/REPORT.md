@@ -278,11 +278,37 @@ its fix removed.
 | `scenarios/metro-reload-full.yaml` | pass | 12/12 | 6157 | no `rn` block |
 | `scenarios/metro-dev-menu.yaml` | pass | 11/11 | 10146 | key route alone: `handled: true`, "Reload" visible; Metro route: `apps_connected: 1` |
 
+The three limits recorded for this round are closed by the follow-up below.
+
+## Order-unknown follow-up (2026-11-29)
+
+Behaviour changes:
+
+- An `assert_js_error` read whose screen and a later-fetched log line disagree on whether the bundle failure or the
+  JS error came last now fails with `order unknown` (`ASSERTION_FAILED`), whatever the step asserts. This covers both
+  directions: a loader redbox with a newer JS line, and a JS error on screen with a newer bundle-failure line. It
+  applies to a single read and to the last read at the deadline; a timed step reads again first. Before,
+  `bundle_unreachable: true` passed on such a read, and a JS-error assertion answered `BUNDLE_UNREACHABLE`.
+  Reads whose order is established are judged as before.
+- The `verdict.json` `rn` block selects the JS error as the assertion does: an error read off the screen after a
+  logged bundle failure replaces the one logged before that failure, unless a JS error was logged since. When a bundle
+  failure is the latest logged event, the end-of-run screen is read even if the logged error already has frames.
+
+Verification (`TMPDIR` unset): `cargo build --workspace` ok; `-p acos-verify` 218 lib + 57 `tests/scenarios.rs`;
+`-p acos-cli --bin acos` 285; `-p acos-mcp --test docs --test guide --test documentation_args` 1 + 14 + 4;
+`check-layout.sh` ok; clippy (`acos-verify`) reports nothing on a changed line. With the two changes disabled, the two
+order tests and the `rn` block test fail.
+
+| scenario (live, ART + Metro) | status | steps | wall (ms) | key details |
+|---|---|---|---|---|
+| `scenarios/metro-redbox.yaml` | pass | 19/19 | 8159 | `ReferenceError`, `kind: fatal`, `App.js:32` col 23, `react native logbox` |
+| `scenarios/metro-reload.yaml` | pass | 12/12 | 5814 | no `rn` block |
+| `scenarios/metro-dev-menu.yaml` | pass | 11/11 | 10003 | `handled: true`, `apps_connected: 1` |
+
+The order-unknown and superseding-screen cases have unit and mock-backend coverage only: no live scenario produces them.
+
 Limits:
 
-- A failure fetched after the screen read stays current in a single read (no `timeout_ms`) even if the app had
-  already recovered: the step is `BUNDLE_UNREACHABLE`, and `bundle_unreachable: true` passes on the logged failure.
-- The reverse order is only covered by the re-read: in a single read, or at the deadline, a loader redbox on screen
-  still outranks a JS error fetched after it, as before.
-- The end-of-run `verdict.json` `rn` block stays log-first. After a screen error superseded a failure, it can still
-  show the error logged before that failure (the step's own assertion result has the screen's).
+- Order is judged from when lines were fetched. A line logged before the screen was sampled but fetched after it is
+  also `order unknown`, so a single read can fail although one side was in fact current; `timeout_ms` reads again.
+- The `rn` block lists the latest JS error and the latest bundle failure without saying which came last.
