@@ -380,7 +380,13 @@ pub struct IntentState {
     captures: VecDeque<CapturedIntent>,
     next_seq: u64,
     next_attempt: u64,
+    /// Unacknowledged answers that a later one replaced, oldest first: the app
+    /// may turn out to have received one (see [`IntentState::mark_already_delivered`]).
+    replaced: VecDeque<ScriptedResult>,
 }
+
+/// How many replaced answers are kept.
+const MAX_REPLACED_RESULTS: usize = 256;
 
 impl IntentState {
     /// Empty state.
@@ -610,7 +616,14 @@ impl IntentState {
             extras,
             delivered_utc_ms: None,
         };
-        capture.scripted_result = Some(result.clone());
+        if let Some(previous) = capture.scripted_result.replace(result.clone()) {
+            if previous.delivered_utc_ms.is_none() {
+                if self.replaced.len() >= MAX_REPLACED_RESULTS {
+                    self.replaced.pop_front();
+                }
+                self.replaced.push_back(previous);
+            }
+        }
         Ok(result)
     }
 
@@ -633,6 +646,25 @@ impl IntentState {
             }
         }
         false
+    }
+
+    /// The guest reports that the app had already received answer `attempt` of
+    /// capture `seq`, so the answer that replaced it was never delivered. The
+    /// received one becomes the capture's record again; if it is no longer kept,
+    /// the capture records no answer rather than an undelivered one.
+    pub fn mark_already_delivered(&mut self, seq: u64, attempt: u64, utc_ms: u64) {
+        let Some(capture) = self.captures.iter_mut().find(|c| c.seq == seq) else {
+            return;
+        };
+        let received = self
+            .replaced
+            .iter()
+            .position(|r| r.capture_seq == seq && r.attempt == attempt)
+            .and_then(|index| self.replaced.remove(index));
+        capture.scripted_result = received.map(|mut result| {
+            result.mark_delivered(utc_ms);
+            result
+        });
     }
 
     /// The newest capture that is still waiting for a scripted result.

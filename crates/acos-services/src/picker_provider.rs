@@ -252,6 +252,17 @@ impl PickerRegistry {
         true
     }
 
+    /// Drop entry `id`, whose URI never reached the app; an owned file that no
+    /// other entry serves is deleted with it.
+    pub fn unregister(&mut self, id: u64) {
+        let Some(index) = self.entries.iter().position(|e| e.id == id) else {
+            return;
+        };
+        if let Some(entry) = self.entries.remove(index) {
+            self.release_if_unserved(&entry.host_path);
+        }
+    }
+
     /// End of session: drop every entry serving an owned file and delete it.
     pub fn release_staged(&mut self) {
         let owned = std::mem::take(&mut self.owned);
