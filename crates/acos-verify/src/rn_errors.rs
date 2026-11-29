@@ -418,7 +418,26 @@ pub fn merge_screen(parsed: &mut ParsedLogs, tree: &UiTree, history: &[LogRecord
         .map(|node| (node.resource_id.as_str(), node.text.as_str()))
         .collect();
     let redbox = parse_ui(&nodes);
+    let dialog = parse_logbox(tree);
     let mut added = false;
+    // A JS error on screen and no loader redbox: JavaScript ran after the
+    // logged bundle failure, so that failure is history, and a logged error
+    // older than it is not the one shown.
+    if parsed.unreachable_last && redbox.bundle_unreachable.is_none() {
+        if let Some(shown) = dialog.as_ref().or(redbox.js_error.as_ref()) {
+            if parsed
+                .state
+                .js_error
+                .as_ref()
+                .is_some_and(|logged| !same_error(logged, shown))
+            {
+                parsed.state.js_error = None;
+                parsed.js_error_at = None;
+            }
+            parsed.unreachable_last = false;
+            added = true;
+        }
+    }
     if parsed.state.js_error.is_none() && redbox.js_error.is_some() {
         parsed.state.js_error = redbox.js_error;
         added = true;
@@ -433,7 +452,7 @@ pub fn merge_screen(parsed: &mut ParsedLogs, tree: &UiTree, history: &[LogRecord
             added = true;
         }
     }
-    let Some(mut dialog) = parse_logbox(tree) else {
+    let Some(mut dialog) = dialog else {
         return added;
     };
     match parsed.state.js_error.as_mut() {
@@ -542,7 +561,7 @@ pub fn parse_logbox(tree: &UiTree) -> Option<JsError> {
 fn logbox_inspector(root: &UiNode) -> Option<JsError> {
     fn collect<'a>(node: &'a UiNode, out: &mut Vec<&'a str>) {
         let text = node.text.trim();
-        if !text.is_empty() {
+        if node.visible && !text.is_empty() {
             out.push(text);
         }
         for child in &node.children {
@@ -676,16 +695,19 @@ fn logbox_frames(texts: &[&str]) -> Vec<JsFrame> {
 }
 
 /// The line `console.error` prints for an `Error` object: `[Name: message]`, or
-/// `{ [Name: message] key: value, ... }` when it has enumerable properties. The
-/// whole record must be that object: an error quoted inside other text, an array
-/// (`[ ... ]`) or a plain object holding an error is not one. Two things React
-/// Native itself adds are read too: React DevTools appends a fake `Stack` error
-/// to `console.error` calls made inside components, and a thrown non-`Error`
-/// value becomes a `SyntheticError`, printed as `{ [value] name: '' }`.
+/// `{ [Name: message] key: value, ... }` when it has enumerable properties. Two
+/// things React Native itself adds are read too: React DevTools appends a fake
+/// `Stack` error to `console.error` calls made inside components, and a thrown
+/// non-`Error` value becomes a `SyntheticError`, printed as
+/// `{ [value] name: '' }`.
+///
+/// The message is printed unescaped, so `[A: x], [B: y]` (two values) cannot be
+/// told from one error whose message holds brackets, and neither can be
+/// dropped: a record that **starts** with a printed error is an error, with a
+/// best-effort name and message. An error quoted inside other text, an array
+/// (`[ ... ]`) or a plain object holding an error does not start with one.
 fn console_error_object(text: &str) -> Option<JsError> {
-    static PROPERTY: OnceLock<Regex> = OnceLock::new();
     static DEVTOOLS_STACK: OnceLock<Regex> = OnceLock::new();
-    static UNNAMED: OnceLock<Regex> = OnceLock::new();
     let mut record = text.trim_end();
     let appended = re(
         &DEVTOOLS_STACK,
@@ -694,6 +716,25 @@ fn console_error_object(text: &str) -> Option<JsError> {
     if let Some(found) = appended.find(record) {
         record = &record[..found.start()];
     }
+    let (name, message, component_stack) = whole_error_object(record)
+        .or_else(|| leading_error(record).map(|(name, message)| (name, message, None)))?;
+    Some(JsError {
+        name,
+        message,
+        frames: Vec::new(),
+        component_stack,
+        kind: "soft".to_string(),
+        source: "log".to_string(),
+        log_tail: tail(text),
+        symbolicated: false,
+        symbolication_reason: Some("React Native logged the error without a stack".to_string()),
+    })
+}
+
+/// `(name, message, component stack)` of a record that is one error object.
+fn whole_error_object(record: &str) -> Option<(String, String, Option<String>)> {
+    static PROPERTY: OnceLock<Regex> = OnceLock::new();
+    static UNNAMED: OnceLock<Regex> = OnceLock::new();
     let (head, properties) = if let Some(rest) = record.strip_prefix("{ [") {
         let rest = rest.strip_suffix('}')?;
         let separator = re(&PROPERTY, r"\]\s+(?:[A-Za-z_$][\w$]*|'[^'\n]*'): ").find(rest)?;
@@ -701,9 +742,6 @@ fn console_error_object(text: &str) -> Option<JsError> {
     } else {
         (record.strip_prefix('[')?.strip_suffix(']')?, None)
     };
-    if closes_before_the_end(head) {
-        return None;
-    }
     let unnamed = properties.is_some_and(|properties| {
         re(&UNNAMED, r"(?:^|,)\s*name: ''\s*(?:,|$)").is_match(properties)
     });
@@ -715,36 +753,17 @@ fn console_error_object(text: &str) -> Option<JsError> {
         ),
         None => return None,
     };
-    Some(JsError {
-        name,
-        message,
-        frames: Vec::new(),
-        component_stack: properties.and_then(inspected_component_stack),
-        kind: "soft".to_string(),
-        source: "log".to_string(),
-        log_tail: tail(text),
-        symbolicated: false,
-        symbolication_reason: Some("React Native logged the error without a stack".to_string()),
-    })
+    Some((name, message, properties.and_then(inspected_component_stack)))
 }
 
-/// Whether the outer `[` of a console record closes inside `head`, so that its
-/// last `]` closes a second bracketed part: `[A: x], [B: y]` (two values) or
-/// `[A: x] and [y]` (a sentence). The message itself is printed unescaped and may
-/// hold any bracket (`unexpected ] before [`): only a later part with content,
-/// still open at the end, is a second one.
-fn closes_before_the_end(head: &str) -> bool {
-    // byte offsets of the `[` still open, and where a `]` had none to close
-    let mut open = Vec::new();
-    let mut unmatched = None;
-    for (at, c) in head.char_indices() {
-        match c {
-            '[' => open.push(at),
-            ']' if open.pop().is_none() => unmatched = unmatched.or(Some(at)),
-            _ => {}
-        }
-    }
-    unmatched.is_some_and(|closed| open.iter().any(|&at| at > closed && at + 1 < head.len()))
+/// The `Name: message` a record starts with when it opens like a printed error
+/// but is not one as a whole (more text after it, or no readable properties).
+fn leading_error(record: &str) -> Option<(String, String)> {
+    let rest = record
+        .strip_prefix("{ [")
+        .or_else(|| record.strip_prefix('['))?;
+    let first = rest.lines().next()?.trim_end_matches([']', '}', ' ']);
+    split_name(first)
 }
 
 /// `componentStack: '\n    in App ...'` as the console's inspector prints it (a
@@ -843,6 +862,11 @@ fn classify(block: &Block) -> Option<Event> {
         || text.contains("JavascriptException")
         || text.contains(", stack:");
     if !js_exception {
+        // A Metro build error quotes the failing source, which may hold the
+        // loader's wording: its own source location decides first.
+        if let Some(error) = transform_error(text) {
+            return Some(Event::Js(error));
+        }
         if let Some(failure) = unreachable_from_text(text) {
             return Some(Event::Unreachable(failure));
         }
@@ -1040,7 +1064,7 @@ fn json_payload(text: &str) -> Option<JsError> {
 
 /// `JSStackTrace.format`: `<message>, stack:\n<fn>@[<N.js>:]<line>[:<col>]`.
 fn js_stack_trace_format(text: &str) -> Option<JsError> {
-    let marker = text.find(", stack:")?;
+    let marker = stack_delimiter(text)?;
     let head = &text[..marker];
     let fatal = text.contains("JavascriptException");
     let message_start = head
@@ -1072,6 +1096,26 @@ fn js_stack_trace_format(text: &str) -> Option<JsError> {
         symbolicated: false,
         symbolication_reason: None,
     }))
+}
+
+/// Where `, stack:` introduces the frames: the first one that ends its line and
+/// is followed by a frame (or by nothing). The message before it may hold the
+/// same words. Without such a one, the first occurrence.
+fn stack_delimiter(text: &str) -> Option<usize> {
+    const DELIMITER: &str = ", stack:";
+    text.match_indices(DELIMITER)
+        .map(|(at, _)| at)
+        .find(|at| {
+            let rest = &text[at + DELIMITER.len()..];
+            let (same_line, below) = rest.split_once('\n').unwrap_or((rest, ""));
+            same_line.trim().is_empty()
+                && below
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .is_none_or(|line| frame_line(line).is_some())
+        })
+        .or_else(|| text.find(DELIMITER))
 }
 
 /// An `Error.stack`-style text on `ReactNativeJS` (`console.error`, LogBox).
@@ -1880,15 +1924,9 @@ mod tests {
         for line in [
             "request failed: [TypeError: x]",
             " [TypeError: x] ",
-            "[TypeError: x] retrying",
-            "[TypeError: x] and [y]",
-            "[Error: a], [Error: b]",
-            "[Error: a], [Error: b], [1]",
-            "[TypeError: x] and [y [z]]",
             "[ [Error: a] ]",
             "[ 'TypeError: x' ]",
             "{ error: [TypeError: x] }",
-            "{ [TypeError: x] }",
             "'failed', [TypeError: x]",
             "[object Object]",
             "[Error handling] done",
@@ -1897,6 +1935,109 @@ mod tests {
         ] {
             assert!(parse_logs(&js(LogLevel::Error, line)).is_empty(), "{line}");
         }
+    }
+
+    /// A record that starts with a printed error is never dropped, however its
+    /// brackets read: `none: true` must not pass over it.
+    #[test]
+    fn an_ambiguous_bracketed_error_record_is_still_an_error() {
+        let none = assertion("{none: true}");
+        for (line, name, message) in [
+            ("[SyntaxError: unexpected ] before [value]", "SyntaxError", "unexpected ] before [value"),
+            ("{ [SyntaxError: unexpected ] before [value] componentStack: '\\n    in App', isComponentError: true }", "SyntaxError", "unexpected ] before [value"),
+            ("{ [unexpected ] before [value] name: '' }", "", "unexpected ] before [value"),
+            ("[TypeError: x] retrying", "TypeError", "x] retrying"),
+            ("[TypeError: x], 'while saving'", "TypeError", "x], 'while saving'"),
+            ("[TypeError: x] and [y]", "TypeError", "x] and [y"),
+            ("[TypeError: x] and [y [z]]", "TypeError", "x] and [y [z]"),
+            ("[Error: a], [Error: b]", "Error", "a], [Error: b"),
+            ("{ [TypeError: x] }", "TypeError", "x"),
+        ] {
+            let state = parse_logs(&js(LogLevel::Error, line));
+            let error = state.js_error.clone().unwrap_or_else(|| panic!("dropped: {line}"));
+            assert_eq!((error.name.as_str(), error.message.as_str()), (name, message), "{line}");
+            assert!(matches!(check(&none, &state, false), JsCheck::Fail(_)), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_stack_delimiter_follows_the_message() {
+        let error = parse_logs(&[rec(
+            1,
+            LogLevel::Error,
+            "ReactNative",
+            "TypeError: diagnostic, stack: unavailable, stack:\nonPress@2:7\nrun@3:1",
+        )])
+        .js_error
+        .expect("js error");
+        assert_eq!(error.message, "diagnostic, stack: unavailable");
+        assert_eq!(error.frames.len(), 2);
+        assert_eq!(error.frames[0].line, Some(2));
+    }
+
+    #[test]
+    fn a_build_error_quoting_loader_wording_is_not_unreachable() {
+        let state = parse_logs(&[rec(
+            1,
+            LogLevel::Error,
+            "ReactNative",
+            "Unable to download JS bundle\ncom.facebook.react.common.DebugServerException: SyntaxError: /p/App.js: Unexpected token\n  1 | const hint = 'Unable to load script'\n\n  at /p/App.js:1:36",
+        )]);
+        assert!(state.bundle_unreachable.is_none(), "{state:?}");
+        let error = state.js_error.expect("build error");
+        assert_eq!((error.kind.as_str(), error.frames[0].line), ("transform", Some(1)));
+    }
+
+    /// JavaScript on screen after a logged bundle failure is the current state;
+    /// a loader redbox on screen still is the loader's.
+    #[test]
+    fn a_visible_js_error_outranks_an_older_loader_failure() {
+        let failed = || {
+            rec(2, LogLevel::Error, "ReactNative", "Unable to load script. Make sure Metro is running")
+        };
+        let named = assertion("{name: ReferenceError}");
+        let older = rec(1, LogLevel::Error, JS_TAG, "[RangeError: before the reload]");
+        for logs in [vec![failed()], vec![older, failed()]] {
+            let mut parsed = parse_logs_located(&logs);
+            assert!(parsed.unreachable_last);
+            assert!(merge_screen(&mut parsed, &live_dialog(), &logs));
+            assert!(!parsed.unreachable_last);
+            let error = parsed.state.js_error.as_ref().expect("the dialog's error");
+            assert!(error.message.contains("acosMissingFunction"), "{}", error.message);
+            assert_eq!(parsed.js_error_at, None);
+            assert!(
+                matches!(check(&assertion("{none: true}"), &parsed.state, false), JsCheck::Fail(_))
+            );
+            assert!(!matches!(
+                check(&named, &parsed.state, parsed.unreachable_last),
+                JsCheck::Unreachable(_)
+            ));
+        }
+        let mut redbox_title = node("android.widget.TextView", "TYPE_APPLICATION", Vec::new());
+        redbox_title.resource_id = "app:id/catalyst_redbox_title".into();
+        redbox_title.text = "Unable to load script. Make sure Metro is running".into();
+        let mut tree = live_dialog();
+        tree.nodes.push(redbox_title);
+        let logs = vec![failed()];
+        let mut parsed = parse_logs_located(&logs);
+        merge_screen(&mut parsed, &tree, &logs);
+        assert!(parsed.unreachable_last, "the loader redbox is still up");
+    }
+
+    #[test]
+    fn hidden_logbox_content_is_not_evidence() {
+        fn hide(node: &mut UiNode, text: &str) {
+            if node.text == text {
+                node.visible = false;
+            }
+            node.children.iter_mut().for_each(|child| hide(child, text));
+        }
+        for hidden in ["Dismiss", "Minimize", "Uncaught Error"] {
+            let mut tree = live_dialog();
+            tree.nodes.iter_mut().for_each(|node| hide(node, hidden));
+            assert_eq!(parse_logbox(&tree), None, "{hidden}");
+        }
+        assert!(parse_logbox(&live_dialog()).is_some());
     }
 
     const TEXT: &str = "com.facebook.react.views.text.ReactTextView";

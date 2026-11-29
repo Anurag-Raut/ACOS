@@ -105,6 +105,31 @@ fn missing_service(step: &Step, services: &[(String, String)]) -> Option<String>
     })
 }
 
+/// Add what an `assert_js_error` step read from the screen to the run's last
+/// read of the same error. The last read is newer, so what it has stands; the
+/// screen fills what it lacks and keeps its fatal kind (the dialog may be gone
+/// by now).
+fn merge_saved_screen(
+    current: &mut Option<acos_protocol::rn::JsError>,
+    saved: acos_protocol::rn::JsError,
+) {
+    let Some(error) = current else {
+        *current = Some(saved);
+        return;
+    };
+    if error.frames.is_empty() {
+        error.frames = saved.frames;
+        error.symbolicated = saved.symbolicated;
+        error.symbolication_reason = saved.symbolication_reason;
+    }
+    if error.component_stack.is_none() {
+        error.component_stack = saved.component_stack;
+    }
+    if saved.kind != "soft" {
+        error.kind = saved.kind;
+    }
+}
+
 /// Internal per-step execution state.
 struct StepExec {
     status: Status,
@@ -125,6 +150,8 @@ struct StepExec {
     /// the settled `frame_seq`). `None` for every other step; `found: false`
     /// with the miss's attempts when the search exhausted its budget.
     until: Option<serde_json::Value>,
+    /// The step called [`Backend::launch`], whatever it answered.
+    launch_called: bool,
     /// REL3H2: structured step-level warnings (copied into the step JSON and the
     /// verdict's `provenance.warnings[]`). Empty for a step with nothing to say.
     warnings: Vec<serde_json::Value>,
@@ -142,6 +169,7 @@ impl StepExec {
             settle: None,
             delivery: None,
             until: None,
+            launch_called: false,
             warnings: Vec::new(),
         }
     }
@@ -168,6 +196,7 @@ impl StepExec {
             delivery: None,
             until: None,
             warnings: Vec::new(),
+            launch_called: false,
         }
     }
 
@@ -190,6 +219,7 @@ impl StepExec {
             delivery: None,
             until: None,
             warnings: Vec::new(),
+            launch_called: false,
         }
     }
 
@@ -223,6 +253,7 @@ impl StepExec {
             delivery: None,
             until: None,
             warnings: Vec::new(),
+            launch_called: false,
         }
     }
 
@@ -241,6 +272,7 @@ impl StepExec {
             delivery: None,
             until: None,
             warnings: Vec::new(),
+            launch_called: false,
         }
     }
 
@@ -256,6 +288,7 @@ impl StepExec {
             delivery: None,
             until: None,
             warnings: Vec::new(),
+            launch_called: false,
         }
     }
 }
@@ -363,6 +396,9 @@ pub fn run_scenario(
         .steps
         .iter()
         .any(|step| step.dev_server.is_some() || step.assert_js_error.is_some());
+
+    // Whether any step has booted (or tried to boot) the guest.
+    let mut guest_started = false;
 
     for (index, step) in scenario.steps.iter().enumerate() {
         // Flush any logs the previous step produced.
@@ -499,6 +535,7 @@ pub fn run_scenario(
                 session: None,
                 settle: None,
                 until: None,
+                launch_called: false,
                 warnings: Vec::new(),
             }
         } else if bound_is_fast && binds_to_bound_frame(step) {
@@ -537,6 +574,10 @@ pub fn run_scenario(
                 js_evidence,
             )
         };
+        guest_started |= exec.launch_called
+            || exec.session.is_some()
+            || exec.observation.is_some()
+            || exec.produced_frame.is_some();
         // Lines collected from here on come from the bundle served now.
         rn_symbols.note_revision(all_logs.len(), dev_host.bundle_revision());
         // ---- SE2: a requested content settle must be honoured ----------------
@@ -783,13 +824,15 @@ pub fn run_scenario(
     // error the log gave no frames for, or a dev-loop run that logged none.
     let logged_seq = parsed.js_error_at.map(|at| all_logs[at].seq);
     match rn_symbols.take_screen(logged_seq) {
-        Some(error) => parsed.state.js_error = Some(error),
+        Some(saved) => merge_saved_screen(&mut parsed.state.js_error, saved),
         None => {
             let wanted = match &parsed.state.js_error {
                 Some(error) => error.frames.is_empty(),
                 None => uses_dev_loop,
             };
-            if wanted && caps.ui_tree {
+            // A deferred backend boots on its first read: never boot a guest
+            // only to enrich a failure that came before it.
+            if wanted && caps.ui_tree && guest_started {
                 if let Ok(observation) = backend.refresh() {
                     if observation.binding_violation().is_none() {
                         crate::rn_errors::merge_screen(&mut parsed, &observation.tree, &all_logs);
@@ -1330,9 +1373,14 @@ fn execute_step(
                         exec.error = Some(error.to_protocol_error());
                     }
                     exec.observation = None;
+                    exec.launch_called = true;
                     exec
                 }
-                Err(error) => StepExec::backend_error(&error, backend.id(), "launch"),
+                Err(error) => {
+                    let mut exec = StepExec::backend_error(&error, backend.id(), "launch");
+                    exec.launch_called = true;
+                    exec
+                }
             }
         }
         StepRef::WaitFor(wait) => {
@@ -2331,6 +2379,8 @@ struct JsObservation {
     from_screen: Option<Option<u64>>,
     /// `none: true` also claims a clear screen: why it could not be read.
     unread_screen: Option<BackendError>,
+    /// The read ended after the step's deadline: it cannot pass the step.
+    late: bool,
 }
 
 impl JsObservation {
@@ -2345,9 +2395,6 @@ impl JsObservation {
     ) -> Self {
         let start = wait.scope_start;
         let mut parsed = crate::rn_errors::parse_logs_located(&all_logs[start..]);
-        let origin = parsed
-            .js_error_at
-            .map(|at| (start + at, all_logs[start + at].seq));
         // The redbox / LogBox itself, from a **fresh** traversal (after a fix +
         // reload the previous step's frame may still show it): the log names
         // the error, the dialog proves it is up and carries what the log did
@@ -2360,6 +2407,10 @@ impl JsObservation {
         let added = screen.as_ref().is_some_and(|observation| {
             crate::rn_errors::merge_screen(&mut parsed, &observation.tree, all_logs)
         });
+        // after the screen: it may show another error than the logged one
+        let origin = parsed
+            .js_error_at
+            .map(|at| (start + at, all_logs[start + at].seq));
         let mut state = parsed.state;
         if let Some(error) = state.js_error.as_mut() {
             symbols.symbolicate(
@@ -2376,6 +2427,7 @@ impl JsObservation {
             unreachable_last: parsed.unreachable_last,
             screen,
             unread_screen: unread.filter(|_| wait.assertion.none == Some(true)),
+            late: false,
         }
     }
 
@@ -2394,14 +2446,40 @@ enum JsEvidence {
     Refused(Box<StepExec>),
 }
 
+/// The ART guest's own settle budget for a traversal. A read with less than this
+/// left of its step's deadline is given only what is left.
+const DEFAULT_TREE_SETTLE: Duration = Duration::from_millis(1500);
+
 /// Read an `assert_js_error` step's evidence until it settles the assertion or
 /// the step's one deadline (`timeout_ms`; without it, one read) has passed, and
-/// return that last read: no later one can change the verdict. `None`: the log
-/// could not be fetched (`log_failure` says why).
+/// return the last read completed in time: no later one can change the verdict.
+/// No read starts after the deadline. When even the first one ends after it,
+/// that read is returned marked `late`, and can only fail the step. `None`: the
+/// log could not be fetched (`log_failure` says why).
 ///
-/// Every symbolication gets what is left of the deadline; at expiry the answer
-/// already worked out is reused.
+/// Every traversal and symbolication gets what is left of the deadline; at
+/// expiry the answer already worked out is reused.
 fn observe_js_error(
+    backend: &mut dyn Backend,
+    ui_tree: bool,
+    wait: JsWait<'_>,
+    all_logs: &mut Vec<LogRecord>,
+    last_log_seq: &mut u64,
+    log_failure: &mut Option<BackendError>,
+    symbols: &mut RnSymbolication,
+) -> Option<JsEvidence> {
+    let bounded = wait.assertion.timeout_ms.is_some();
+    let evidence = poll_js_error(
+        backend, ui_tree, wait, all_logs, last_log_seq, log_failure, symbols,
+    );
+    if bounded {
+        // this step's budget never leaks into a later observation
+        backend.set_settle_timeout(None);
+    }
+    evidence
+}
+
+fn poll_js_error(
     backend: &mut dyn Backend,
     ui_tree: bool,
     mut wait: JsWait<'_>,
@@ -2414,18 +2492,31 @@ fn observe_js_error(
         .assertion
         .timeout_ms
         .map(|ms| Instant::now() + Duration::from_millis(ms));
+    let expired = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
     let left = || deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+    let finish = |observation: JsObservation, symbols: &mut RnSymbolication| {
+        if let (Some(seq), Some(error)) = (observation.from_screen, &observation.state.js_error) {
+            symbols.keep_screen(seq, error.clone());
+        }
+        Some(JsEvidence::Read(Box::new(observation)))
+    };
     let mut backoff = Duration::from_millis(10);
-    let mut first = true;
+    let mut previous: Option<JsObservation> = None;
     loop {
         // The screen first, then the log: a line the app wrote while the screen
         // was being read belongs to the same evidence. (A first read without a
         // screen judges what the step's start already collected.)
         let screen = ui_tree.then(|| {
             backend.set_observation_settle(ObservationSettle::Strict);
+            if let Some(left) = left() {
+                backend.set_settle_timeout(
+                    (left < DEFAULT_TREE_SETTLE).then(|| (left.as_millis() as u64).max(1)),
+                );
+            }
             backend.refresh()
         });
-        if screen.is_some() || !first {
+        let read = screen.is_some() || previous.is_some();
+        if read {
             match backend.logs_since(*last_log_seq) {
                 Ok(new) => {
                     for record in new {
@@ -2440,11 +2531,18 @@ fn observe_js_error(
                 }
             }
         }
-        first = false;
         // A tree from another frame than its observation names proves nothing.
         if let Some(Ok(observation)) = &screen {
             if let Some(failure) = observation_binding_error(backend.id(), observation) {
                 return Some(JsEvidence::Refused(Box::new(failure)));
+            }
+        }
+        // Evidence completed after the deadline is not judged over an earlier
+        // read, and never passes the step on its own.
+        let late = read && deadline.is_some_and(|deadline| Instant::now() > deadline);
+        if late {
+            if let Some(previous) = previous.take() {
+                return finish(previous, symbols);
             }
         }
         let budget = left();
@@ -2454,18 +2552,18 @@ fn observe_js_error(
             Some(budget) if budget.is_zero() => Duration::MAX,
             Some(_) => SYMBOLICATE_RETRY,
         };
-        let observation = JsObservation::new(&wait, all_logs, screen, retry_after, symbols);
+        let mut observation = JsObservation::new(&wait, all_logs, screen, retry_after, symbols);
+        observation.late = late;
         let remaining = left().unwrap_or_default();
         if observation.settled(wait.assertion) || remaining.is_zero() {
-            if let (Some(seq), Some(error)) =
-                (observation.from_screen, &observation.state.js_error)
-            {
-                symbols.keep_screen(seq, error.clone());
-            }
-            return Some(JsEvidence::Read(Box::new(observation)));
+            return finish(observation, symbols);
         }
         std::thread::sleep(backoff.min(remaining));
         backoff = (backoff * 2).min(Duration::from_millis(100));
+        if expired() {
+            return finish(observation, symbols);
+        }
+        previous = Some(observation);
     }
 }
 
@@ -2515,6 +2613,12 @@ fn js_error_step(
     // An unread screen never proves it is clear.
     if let (JsCheck::Pass(_), Some(error)) = (&check, &observation.unread_screen) {
         return StepExec::backend_error(error, backend_id, "assert_js_error screen read");
+    }
+    if matches!(check, JsCheck::Pass(_)) && observation.late {
+        let error = BackendError::Timeout {
+            detail: "the evidence was only complete after `timeout_ms`".to_string(),
+        };
+        return StepExec::backend_error(&error, backend_id, "assert_js_error");
     }
     let state = observation.state;
     let expected = serde_json::to_value(assertion).unwrap_or(serde_json::Value::Null);
@@ -3371,6 +3475,7 @@ fn observation_binding_error(backend: &str, observation: &SessionObservation) ->
         delivery: None,
         until: None,
         warnings: Vec::new(),
+        launch_called: false,
     })
 }
 
@@ -3416,6 +3521,7 @@ fn meaningful_error(observation: &SessionObservation) -> Option<StepExec> {
         delivery: None,
         until: None,
         warnings: Vec::new(),
+        launch_called: false,
     })
 }
 
@@ -4552,6 +4658,7 @@ fn no_fresh_frame_failure(
         delivery: None,
         until: None,
         warnings: Vec::new(),
+        launch_called: false,
     }
 }
 
@@ -5001,6 +5108,7 @@ fn static_launch_assertion(
                 delivery: None,
                 until: None,
                 warnings: Vec::new(),
+                launch_called: false,
             });
         }
     } else if launch.intent_action.is_none() && manifest.launcher_activity.is_none() {
@@ -5024,6 +5132,7 @@ fn static_launch_assertion(
             delivery: None,
             until: None,
             warnings: Vec::new(),
+            launch_called: false,
         });
     }
     None
@@ -7334,6 +7443,12 @@ mod rn_symbolication_tests {
         reads: std::collections::VecDeque<(Result<Vec<acos_protocol::ui::UiNode>, ()>, Vec<LogRecord>)>,
         pending: Vec<LogRecord>,
         refreshes: usize,
+        /// How long the n-th traversal takes (none: instant).
+        delays: std::collections::VecDeque<Duration>,
+        /// When each traversal started.
+        read_at: Vec<std::time::Instant>,
+        /// Every settle budget the executor set.
+        budgets: Vec<Option<u64>>,
         log_fetch_fails: bool,
         /// Every tree claims another frame than its observation.
         unbound: bool,
@@ -7357,6 +7472,8 @@ mod rn_symbolication_tests {
         }
         fn refresh(&mut self) -> Result<SessionObservation, BackendError> {
             self.refreshes += 1;
+            self.read_at.push(std::time::Instant::now());
+            std::thread::sleep(self.delays.pop_front().unwrap_or_default());
             let (nodes, logged) = self.reads.pop_front().unwrap_or((Ok(Vec::new()), Vec::new()));
             self.pending.extend(logged);
             let nodes = nodes.map_err(|()| BackendError::Timeout { detail: "no settle".into() })?;
@@ -7377,6 +7494,9 @@ mod rn_symbolication_tests {
                 input: None,
                 settle: None,
             })
+        }
+        fn set_settle_timeout(&mut self, timeout_ms: Option<u64>) {
+            self.budgets.push(timeout_ms);
         }
         fn logs_since(&mut self, _since: u64) -> Result<Vec<LogRecord>, BackendError> {
             if self.log_fetch_fails {
@@ -7492,6 +7612,93 @@ mod rn_symbolication_tests {
             assert_eq!(step.error.expect("refused").code, ErrorCode::Internal);
             assert!(step.observation.is_none() && step.assertions.is_empty());
         }
+    }
+
+    /// A screen read that ends after `timeout_ms` cannot turn into a pass: an
+    /// earlier read stands, and a first read that is late times the step out.
+    #[test]
+    fn late_evidence_never_passes_the_step() {
+        let none = assertion(serde_json::json!({"none": true, "timeout_ms": 150}));
+        let mut backend = Screens::default();
+        backend.reads.extend([(Ok(redbox()), vec![]), (Ok(vec![]), vec![])]);
+        backend.delays.extend([Duration::ZERO, Duration::from_millis(400)]);
+        let step = judged(&none, &mut backend);
+        assert_eq!(backend.refreshes, 2);
+        assert_eq!(step.status, Status::Fail, "{:?}", step.error);
+        assert!(step.error.unwrap().message.contains("still reported"));
+
+        // the only read is late, and clear: not proof within the deadline
+        let none = assertion(serde_json::json!({"none": true, "timeout_ms": 20}));
+        let mut backend = Screens::default();
+        backend.delays.push_back(Duration::from_millis(80));
+        let step = judged(&none, &mut backend);
+        assert_eq!(step.status, Status::Timeout, "{:?}", step.error);
+        assert_eq!(backend.refreshes, 1);
+
+        // the same for an error that a late read is the first to show
+        let named = assertion(serde_json::json!({"name": "TypeError", "timeout_ms": 20}));
+        let mut backend = Screens::default();
+        backend.reads.push_back((Ok(vec![]), vec![thrown(1, 2)]));
+        backend.delays.push_back(Duration::from_millis(80));
+        assert_eq!(judged(&named, &mut backend).status, Status::Timeout);
+
+        // without a deadline a slow single read is judged as ever
+        let none = assertion(serde_json::json!({"none": true}));
+        let mut backend = Screens::default();
+        backend.delays.push_back(Duration::from_millis(40));
+        assert_eq!(judged(&none, &mut backend).status, Status::Pass);
+        assert!(backend.budgets.is_empty());
+    }
+
+    #[test]
+    fn no_read_starts_after_the_deadline_and_reads_get_what_is_left() {
+        let short = assertion(serde_json::json!({"none": true, "timeout_ms": 60}));
+        let mut backend = Screens::default();
+        backend.reads.extend((0..100).map(|_| (Ok(redbox()), vec![])));
+        let started = std::time::Instant::now();
+        assert_eq!(judged(&short, &mut backend).status, Status::Fail);
+        for at in &backend.read_at {
+            // the deadline is set just after `started`
+            assert!(at.duration_since(started) < Duration::from_millis(70), "{:?}", backend.read_at);
+        }
+        let (last, during) = backend.budgets.split_last().expect("budgets");
+        assert_eq!(*last, None, "restored after the step");
+        assert_eq!(during.len(), backend.refreshes);
+        assert!(during.iter().all(|budget| budget.is_some_and(|ms| (1..=60).contains(&ms))), "{during:?}");
+
+        // far from the deadline a read keeps the engine's own budget
+        let long = assertion(serde_json::json!({"none": true, "timeout_ms": 60000}));
+        let mut backend = Screens::default();
+        assert_eq!(judged(&long, &mut backend).status, Status::Pass);
+        assert_eq!(backend.budgets, vec![None, None]);
+    }
+
+    #[test]
+    fn saved_screen_evidence_fills_the_final_read_without_replacing_it() {
+        let logged = crate::rn_errors::parse_logs(&[thrown(1, 2)]).js_error.unwrap();
+        let mut stackless = logged.clone();
+        stackless.frames.clear();
+        stackless.kind = "fatal".into();
+        stackless.component_stack = Some("in App".into());
+
+        // frames the final parse recovered stay; the dialog's kind survives
+        let mut current = Some(logged.clone());
+        merge_saved_screen(&mut current, stackless.clone());
+        let merged = current.unwrap();
+        assert_eq!(merged.frames, logged.frames);
+        assert_eq!(merged.kind, "fatal");
+        assert_eq!(merged.component_stack.as_deref(), Some("in App"));
+
+        // frames only the screen had are kept
+        let mut current = Some(stackless.clone());
+        current.as_mut().unwrap().kind = "soft".into();
+        merge_saved_screen(&mut current, logged.clone());
+        assert_eq!(current.unwrap().frames, logged.frames);
+
+        // nothing from the log: the screen's error is the error
+        let mut current = None;
+        merge_saved_screen(&mut current, stackless.clone());
+        assert_eq!(current, Some(stackless));
     }
 
     /// A second step that only the screen informs cannot erase what an earlier

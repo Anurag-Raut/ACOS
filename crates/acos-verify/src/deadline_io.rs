@@ -24,6 +24,11 @@ impl DeadlineStream {
         Ok(Self { stream, deadline })
     }
 
+    /// Move the deadline for the calls that follow.
+    pub fn set_deadline(&mut self, deadline: Instant) {
+        self.deadline = deadline;
+    }
+
     fn arm(&self) -> io::Result<()> {
         let remaining = remaining(self.deadline)?;
         self.stream.set_read_timeout(Some(remaining))?;

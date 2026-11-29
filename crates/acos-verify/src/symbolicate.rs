@@ -57,6 +57,12 @@ type CacheIndex = BTreeMap<String, BTreeMap<String, String>>;
 /// The most results a [`SymbolicationMemo`] keeps (oldest dropped first).
 const MEMO_ENTRIES: usize = 32;
 
+/// A frame that names a position in generated code: it has a line and is not a
+/// source position yet.
+fn needs_mapping(frame: &JsFrame) -> bool {
+    frame.line.is_some() && !is_source_frame(frame)
+}
+
 /// Where Metro is and where to keep maps.
 #[derive(Debug, Clone)]
 pub struct Symbolicator {
@@ -132,6 +138,11 @@ impl Symbolicator {
             ));
             return;
         }
+        if !error.frames.iter().any(needs_mapping) {
+            error.symbolicated = true;
+            error.symbolication_reason = Some("already source positions".to_string());
+            return;
+        }
         let deadline = self.budget.map(|budget| Instant::now() + budget);
         let mut reasons: Vec<String> = Vec::new();
         let mut frames = error.frames.clone();
@@ -199,6 +210,12 @@ impl Symbolicator {
         } else {
             reasons.extend(missing.into_iter().map(|reason| format!("cache: {reason}")));
         }
+        if error.frames.iter().any(|frame| needs_mapping(frame) && frame.column.is_none()) {
+            reasons.push(
+                "a frame has a line but no column: its position is ambiguous and stays unmapped"
+                    .to_string(),
+            );
+        }
         error.symbolicated = false;
         error.symbolication_reason = Some(reasons.join("; "));
     }
@@ -249,7 +266,7 @@ impl Symbolicator {
     fn map_paths(&self, frames: &[JsFrame]) -> Vec<String> {
         let mut paths: Vec<String> = frames
             .iter()
-            .filter(|frame| frame.line.is_some() && !is_source_frame(frame))
+            .filter(|frame| needs_mapping(frame))
             .map(|frame| self.map_path_of(frame))
             .collect();
         paths.sort();
@@ -315,9 +332,15 @@ impl Symbolicator {
         frames: &[JsFrame],
         deadline: Option<Instant>,
     ) -> Result<Vec<JsFrame>, String> {
-        let stack: Vec<Value> = frames
+        // Only generated frames are sent: Metro would read a source position
+        // (`App.js:26`) as a line of the bundle.
+        let asked: Vec<usize> = (0..frames.len())
+            .filter(|index| needs_mapping(&frames[*index]))
+            .collect();
+        let stack: Vec<Value> = asked
             .iter()
-            .map(|frame| {
+            .map(|index| {
+                let frame = &frames[*index];
                 // Metro finds a frame's map by its URL, so the configured
                 // entry (a frame with no file, or the redbox's bare name) and a
                 // name with its own query are sent as one. Another bare bundle
@@ -361,42 +384,38 @@ impl Symbolicator {
             .get("stack")
             .and_then(Value::as_array)
             .ok_or("no `stack` in the reply")?;
-        if mapped.len() != frames.len() {
+        if mapped.len() != asked.len() {
             return Err(format!(
                 "the reply has {} frames for {} asked",
                 mapped.len(),
-                frames.len()
+                asked.len()
             ));
         }
-        Ok(mapped
-            .iter()
-            .zip(frames)
-            .map(|(frame, original)| {
-                if original.line.is_none() {
-                    return original.clone();
-                }
-                JsFrame {
-                    file: frame
-                        .get("file")
-                        .and_then(Value::as_str)
-                        .map(|file| self.strip(file)),
-                    line: frame
-                        .get("lineNumber")
-                        .and_then(Value::as_u64)
-                        .and_then(|v| u32::try_from(v).ok()),
-                    column: frame
-                        .get("column")
-                        .and_then(Value::as_u64)
-                        .and_then(|v| u32::try_from(v).ok()),
-                    function: frame
-                        .get("methodName")
-                        .and_then(Value::as_str)
-                        .filter(|name| !name.is_empty())
-                        .map(str::to_string)
-                        .or_else(|| original.function.clone()),
-                }
-            })
-            .collect())
+        let mut out = frames.to_vec();
+        for (frame, index) in mapped.iter().zip(asked) {
+            let original = &frames[index];
+            out[index] = JsFrame {
+                file: frame
+                    .get("file")
+                    .and_then(Value::as_str)
+                    .map(|file| self.strip(file)),
+                line: frame
+                    .get("lineNumber")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok()),
+                column: frame
+                    .get("column")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok()),
+                function: frame
+                    .get("methodName")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| original.function.clone()),
+            };
+        }
+        Ok(out)
     }
 
     fn map_path_of(&self, frame: &JsFrame) -> String {
@@ -563,7 +582,7 @@ impl SymbolicationMemo {
     }
 
     /// Keep what `symbolicator` answered for `asked`. A mapping another caller
-    /// stored meanwhile is never replaced by a failure: `answer` gets it instead.
+    /// stored meanwhile stands: `answer` gets it instead of replacing it.
     pub fn remember(
         &mut self,
         symbolicator: &Symbolicator,
@@ -575,7 +594,7 @@ impl SymbolicationMemo {
             return;
         }
         if let Some(index) = self.position(symbolicator, occurrence, &asked) {
-            if self.entries[index].answer.symbolicated && !answer.symbolicated {
+            if self.entries[index].answer.symbolicated {
                 self.entries[index].give(answer);
                 return;
             }
@@ -714,15 +733,17 @@ impl SourceMap {
     }
 
     fn map_frame(&self, frame: &JsFrame, owner: &Symbolicator) -> JsFrame {
-        match frame.line {
-            Some(line) => match self.lookup(line, frame.column.unwrap_or(0)) {
-                Some((file, line, column, name)) => JsFrame {
-                    file: Some(owner.strip(&file)),
-                    line: Some(line),
-                    column: Some(column),
-                    function: frame.function.clone().filter(|f| !f.is_empty()).or(name),
-                },
-                None => frame.clone(),
+        // Without a column the line's segments cannot be told apart.
+        let found = frame
+            .line
+            .zip(frame.column)
+            .and_then(|(line, column)| self.lookup(line, column));
+        match found {
+            Some((file, line, column, name)) => JsFrame {
+                file: Some(owner.strip(&file)),
+                line: Some(line),
+                column: Some(column),
+                function: frame.function.clone().filter(|f| !f.is_empty()).or(name),
             },
             None => frame.clone(),
         }
@@ -867,7 +888,12 @@ pub fn http_call(
         .nth(1)
         .and_then(|code| code.parse().ok())
         .ok_or("no HTTP status")?;
-    let chunked = head.contains("transfer-encoding: chunked");
+    let chunked = head
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .any(|(name, value)| {
+            name == "transfer-encoding" && value.split(',').any(|coding| coding.trim() == "chunked")
+        });
     let content_length: Option<usize> = head.lines().find_map(|line| {
         line.strip_prefix("content-length:")
             .and_then(|value| value.trim().parse().ok())
@@ -1162,6 +1188,100 @@ mod tests {
         assert_eq!(map.lookup(2, 7).unwrap().1, 3);
         assert!(map.lookup(9, 0).is_none());
         assert!(SourceMap::parse(br#"{"version":3,"sections":[]}"#).is_err());
+    }
+
+    #[test]
+    fn a_mixed_stack_sends_only_generated_frames_to_metro() {
+        let (port, _) = mock_metro(|_, _, body| {
+            let request: Value = serde_json::from_str(body).unwrap();
+            let stack = request["stack"].as_array().unwrap();
+            assert_eq!(stack.len(), 1, "{request}");
+            assert_eq!(stack[0]["lineNumber"], 1);
+            (200, json!({"stack": [{"file": "util.js", "lineNumber": 3, "column": 0}]}).to_string())
+        });
+        let source = JsFrame {
+            file: Some("App.js".into()),
+            line: Some(26),
+            column: Some(4),
+            function: None,
+        };
+        let mut error = error_with(vec![source.clone(), bundle_frame(1, 100)]);
+        Symbolicator::new(Some(port), None).symbolicate(&mut error);
+        assert!(error.symbolicated, "{:?}", error.symbolication_reason);
+        assert_eq!(error.frames[0], source);
+        assert_eq!(error.frames[1].file.as_deref(), Some("util.js"));
+        assert_eq!(error.frames[1].line, Some(3));
+    }
+
+    #[test]
+    fn an_unknown_column_is_never_read_as_zero() {
+        let map = SourceMap::parse(sample_map().as_bytes()).unwrap();
+        let owner = Symbolicator::new(None, None);
+        let mut frame = bundle_frame(1, 0);
+        assert_eq!(map.map_frame(&frame, &owner).line, Some(1), "column 0 is a position");
+        frame.column = None;
+        assert_eq!(map.map_frame(&frame, &owner), frame);
+        let (port, _) = mock_metro(|method, _, body| match method {
+            // Metro leaves a frame without a column as it came
+            "POST" => (200, body.to_string()),
+            _ => (200, sample_map()),
+        });
+        let mut error = error_with(vec![frame.clone()]);
+        Symbolicator::new(Some(port), None).symbolicate(&mut error);
+        assert!(!error.symbolicated);
+        assert_eq!(error.frames, vec![frame]);
+        assert!(error.symbolication_reason.unwrap().contains("no column"));
+    }
+
+    #[test]
+    fn the_first_successful_mapping_stays() {
+        let symbolicator = Symbolicator::new(None, None);
+        let asked = error_with(vec![bundle_frame(1, 100)]);
+        let mapped = |line| {
+            let mut error = asked.clone();
+            error.frames = vec![JsFrame {
+                file: Some("App.js".into()),
+                line: Some(line),
+                column: Some(0),
+                function: None,
+            }];
+            error.symbolicated = true;
+            error
+        };
+        let mut memo = SymbolicationMemo::default();
+        let mut first = mapped(1);
+        memo.remember(&symbolicator, Some(7), asked.clone(), &mut first);
+        let mut second = mapped(2);
+        memo.remember(&symbolicator, Some(7), asked.clone(), &mut second);
+        assert_eq!(second.frames, first.frames);
+        let mut later = asked.clone();
+        assert!(memo.recall(&symbolicator, Some(7), &mut later, Duration::ZERO));
+        assert_eq!(later.frames, first.frames);
+    }
+
+    #[test]
+    fn transfer_encoding_is_read_by_header_name_and_value() {
+        for (header, chunked) in [
+            ("Transfer-Encoding: chunked", true),
+            ("Transfer-Encoding:\tchunked", true),
+            ("transfer-encoding:chunked ", true),
+            ("X-Transfer-Encoding: chunked", false),
+            ("X-Note: transfer-encoding: chunked", false),
+        ] {
+            let body: &str = if chunked { "2\r\n{}\r\n0\r\n\r\n" } else { "{}" };
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let reply = format!("HTTP/1.1 200 OK\r\n{header}\r\n\r\n{body}");
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request);
+                stream.write_all(reply.as_bytes()).unwrap();
+            });
+            let answer = http_call("127.0.0.1", port, "GET", "/x", None, Duration::from_secs(5), 1024);
+            assert_eq!(answer, Ok((200, b"{}".to_vec())), "{header:?}");
+            server.join().unwrap();
+        }
     }
 
     #[test]

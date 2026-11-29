@@ -2733,7 +2733,11 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                 // earlier `service_ctl {op: attach}` step does. A step that can
                 // only ever be refused is a scenario error, not a runtime one —
                 // but the step that *does* the attaching is never one.
-                if ctl.op != "attach" && !ctl.module.trim().is_empty() {
+                // `react_native` `reload` / `dev_menu` are the ART session's
+                // own dev-loop controls (METRO5), not an attachable module.
+                let session_control = ctl.module == "react_native"
+                    && matches!(ctl.op.as_str(), "reload" | "dev_menu");
+                if ctl.op != "attach" && !ctl.module.trim().is_empty() && !session_control {
                     let attached_at_launch = scenario
                         .services
                         .iter()
@@ -3012,6 +3016,29 @@ steps:
         assert!(!check("  - assert_tree: {not_grown_since: never}\n").is_empty());
         assert!(check("  - assert_tree: {record: before}\n  - assert_tree: {not_grown_since: before}\n").is_empty());
         assert!(KNOWN_NEEDS_ENV.contains(&"metro"));
+    }
+
+    /// METRO5: the React Native dev-loop controls need no attached module;
+    /// anything else on `react_native` still does.
+    #[test]
+    fn metro5_react_native_controls_need_no_attached_module() {
+        let head = "version: 1\nname: rn-ctl\napp: a.apk\nisolation: process\ndisplay: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}\nexpectation: pass\nsteps:\n  - launch: {activity: a.b/.Main}\n";
+        for step in [
+            "{module: react_native, op: reload}",
+            "{module: react_native, op: dev_menu, args: {metro_port: 8081}}",
+        ] {
+            let yaml = format!("{head}  - service_ctl: {step}\n");
+            Scenario::from_yaml_str(&yaml).unwrap_or_else(|error| panic!("{step}: {error:?}"));
+        }
+        for step in [
+            "{module: react_native, op: status}",
+            "{module: react_native, op: detach}",
+            "{module: sensors, op: reload}",
+        ] {
+            let yaml = format!("{head}  - service_ctl: {step}\n");
+            let error = format!("{:?}", Scenario::from_yaml_str(&yaml).unwrap_err());
+            assert!(error.contains("not attached by this scenario"), "{step}: {error}");
+        }
     }
 
     /// GATENE2E: `service_ctl.timeout_ms` is a wait for `expect`, so it needs one,

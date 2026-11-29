@@ -192,7 +192,8 @@ A phone gets the dev menu from a shake/`Ctrl+M` and its debug server from
 #### METRO5 outcome (2026-11-28)
 
 - Scenario: `dev_server: {op: dev_menu}` (Metro `/message` broadcast `devMenu`,
-  the CLI's `d`; `getpeers` first, so "no app connected" is a failure) next to
+  the CLI's `d`; the connected React Native apps are counted first, so "no app
+  connected" is a failure, and other `/message` peers never count) next to
   the existing `{op: reload}` (`POST /reload`).
 - Live session / scenario `service_ctl`: `acos_service_ctl {module:
   "react_native", op: "reload" | "dev_menu", args: {metro_port?}}`. `reload` is a
@@ -234,8 +235,10 @@ not at `index.bundle:1:483920`.
   `acos_logs` path does not know the revision: it uses no disk cache, remembers
   results per logged error, and contacts Metro after releasing the session lock
   (4 s budget per call). Every request has a
-  strict timeout (5 s while Metro runs, 0.5 s after it stopped, 2 s on the live
-  `acos_logs` path); a dead Metro answers within the connect timeout.
+  strict timeout (5 s while Metro runs, 2 s on the live `acos_logs` path); a
+  dead Metro answers within the connect timeout. After `dev_server: stop` the
+  runner makes no Metro request at all: only a remembered answer or the
+  revision's cached maps can still place the frames.
 - Honest fallback: frames stay untouched with `symbolicated: false` and a reason
   (`no metro configured`, `symbolicate_unreachable: HTTP 404`, `no map: ...`).
   Mapped paths are made relative to the project copy (`App.js`).

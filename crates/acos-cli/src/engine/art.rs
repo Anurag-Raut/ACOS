@@ -98,6 +98,51 @@ const DEFAULT_CONTENT_SETTLE_TIMEOUT_MS: u64 = 10_000;
 /// METRO5: the session control id of the React Native dev-loop ops.
 pub const REACT_NATIVE_CTL: &str = "react_native";
 
+/// METRO5: the `dev_menu` reply. It succeeds only when a route confirms
+/// delivery: the focused window consumed `KEYCODE_MENU` (`handled`), or Metro
+/// had a React Native app to broadcast `devMenu` to. `handled` is the window's
+/// answer (any Android window may consume MENU), not proof that the menu
+/// opened: the caller reads the tree for that.
+fn react_native_dev_menu_result(
+    handled: Option<bool>,
+    metro: Option<Result<usize, String>>,
+) -> Result<serde_json::Value, BackendError> {
+    let metro_confirms = matches!(metro, Some(Ok(apps)) if apps > 0);
+    let metro = metro.map(|outcome| match outcome {
+        Ok(apps) => serde_json::json!({"apps_connected": apps}),
+        Err(error) => serde_json::json!({"error": error}),
+    });
+    if handled != Some(true) && !metro_confirms {
+        let (code, key) = match handled {
+            Some(false) => (
+                acos_protocol::ErrorCode::UnsupportedRn,
+                "the focused window did not handle KEYCODE_MENU",
+            ),
+            _ => (
+                acos_protocol::ErrorCode::Timeout,
+                "the focused window never acknowledged KEYCODE_MENU",
+            ),
+        };
+        let metro = match metro {
+            Some(metro) => format!("Metro did not confirm either: {metro}"),
+            None => "no `metro_port` was given for Metro's devMenu broadcast".to_string(),
+        };
+        return Err(BackendError::Failed {
+            code,
+            detail: format!("react_native dev_menu was not confirmed: {key}; {metro}"),
+        });
+    }
+    let mut value = serde_json::json!({
+        "module": REACT_NATIVE_CTL, "op": "dev_menu",
+        "delivered": "KEYCODE_MENU",
+        "handled": handled,
+    });
+    if let Some(metro) = metro {
+        value["metro_dev_menu"] = metro;
+    }
+    Ok(value)
+}
+
 /// METRO5: the launcher's `rn_reload` answer as the control's reply. Zero
 /// receivers is `UNSUPPORTED_RN` (React Native dev support is not registered),
 /// a refusal keeps the launcher's reason; neither is ever a pass.
@@ -2934,7 +2979,9 @@ impl ArtSession {
     ///   with `args.metro_port` also Metro's `POST /reload`.
     /// - `dev_menu`: `KEYCODE_MENU` to the focused activity
     ///   (`ReactActivity.onKeyUp` -> `showDevOptionsDialog`), and with
-    ///   `args.metro_port` also Metro's `/message` broadcast `devMenu`.
+    ///   `args.metro_port` also Metro's `/message` broadcast `devMenu`. At
+    ///   least one route must confirm delivery
+    ///   ([`react_native_dev_menu_result`]).
     ///
     /// A delivery nobody received is a structured failure: zero reload
     /// receivers is `UNSUPPORTED_RN` (no RN dev support: a release build or not
@@ -2980,20 +3027,16 @@ impl ArtSession {
                 Ok(value)
             }
             "dev_menu" => {
+                // never judge this key on an earlier action's record
+                self.last_input = None;
                 self.key_code_i32(82)?;
-                let mut value = serde_json::json!({
-                    "module": REACT_NATIVE_CTL, "op": "dev_menu",
-                    "delivered": "KEYCODE_MENU",
-                });
-                if let Some(port) = metro_port {
-                    value["metro_dev_menu"] = match acos_verify::dev_server::message_broadcast(
+                let handled = self.last_input.as_ref().and_then(|input| input.handled);
+                let metro = metro_port.map(|port| {
+                    acos_verify::dev_server::message_broadcast(
                         port, "devMenu", Duration::from_secs(5),
-                    ) {
-                        Ok(apps) => serde_json::json!({"apps_connected": apps}),
-                        Err(error) => serde_json::json!({"error": error}),
-                    };
-                }
-                Ok(value)
+                    )
+                });
+                react_native_dev_menu_result(handled, metro)
             }
             other => Err(BackendError::Failed {
                 code: acos_protocol::ErrorCode::InvalidArgument,
@@ -7743,6 +7786,27 @@ mod tests {
     /// app never consumed; `acos-art` cannot depend on `acos-protocol` (it is the
     /// guest side of the wire), so the two literals are pinned equal here - in
     /// the one crate that sees both.
+    #[test]
+    fn metro5_dev_menu_needs_a_route_that_confirms_it() {
+        let unconfirmed = |handled, metro| {
+            react_native_dev_menu_result(handled, metro)
+                .expect_err("no route confirmed the menu")
+                .to_protocol_error()
+        };
+        for metro in [None, Some(Ok(0)), Some(Err("refused".to_string()))] {
+            let error = unconfirmed(Some(false), metro.clone());
+            assert_eq!(error.code, acos_protocol::ErrorCode::UnsupportedRn);
+            assert!(error.message.contains("not confirmed"), "{}", error.message);
+            assert_eq!(unconfirmed(None, metro).code, acos_protocol::ErrorCode::Timeout);
+        }
+        let key = react_native_dev_menu_result(Some(true), Some(Err("refused".into()))).unwrap();
+        assert_eq!(key["handled"], true);
+        assert_eq!(key["metro_dev_menu"]["error"], "refused");
+        let metro = react_native_dev_menu_result(Some(false), Some(Ok(1))).unwrap();
+        assert_eq!(metro["handled"], false);
+        assert_eq!(metro["metro_dev_menu"]["apps_connected"], 1);
+    }
+
     #[test]
     fn metro5_react_native_reload_never_passes_without_a_receiver() {
         let ok = react_native_reload_result(
