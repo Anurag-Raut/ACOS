@@ -203,5 +203,22 @@ started its own, the same scenarios passed. The cause was not investigated.
 Still open:
 
 - `react_native` `reload` over `service_ctl` / `acos_service_ctl` has unit coverage only.
-- A follow-up on the Metro-port thread (review comment 4729997767) is not part of this round: a frame that names no
-  server is still mapped against the session's only opened port.
+
+## Metro-port follow-up (review comment 4729997767, 2026-11-29)
+
+- Live `acos_logs` maps a frame that names no server only against the configured `debug_http_host`; an opened
+  `hostport` no longer stands in for it, and without the setting the frames stay unsymbolicated with the reason.
+  An error mixing named and unnamed frames is sent only when the named port is the configured one.
+- The dev-menu probe is now `scenarios/metro-dev-menu.yaml`.
+
+Verification (`TMPDIR` unset): `-p acos-verify` 210 lib + 55 `tests/scenarios.rs`; `-p acos-cli --bin acos` 284;
+`-p acos-protocol` (`ACOS_ALLOW_ART_SKIP=1`) 137; `-p acos-mcp --test docs --test guide --test documentation_args`
+1 + 14 + 4 (after `cargo build --workspace`; `guide` needs the `acos` binary); `check-layout.sh` ok.
+
+| scenario (live, ART + Metro) | status | steps | wall (ms) | key details |
+|---|---|---|---|---|
+| `scenarios/metro-redbox.yaml` | pass | 19/19 | 8080 | `ReferenceError`, `kind: fatal`, `App.js:32` col 23, `react native logbox` |
+| `scenarios/metro-dev-menu.yaml` | pass | 11/11 | 10017 | `handled: true`, `apps_connected: 1`, "Reload" visible by both routes |
+
+The live-session rule for unnamed frames has unit coverage only: the redbox run symbolicates through the scenario
+runner's own dev server.

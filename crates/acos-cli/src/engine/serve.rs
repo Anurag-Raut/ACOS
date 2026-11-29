@@ -7417,6 +7417,51 @@ mod tests {
         assert_eq!(*requests.lock().unwrap(), 2);
     }
 
+    /// A frame that names no server is never mapped against a port the session
+    /// merely opened: only the configured `debug_http_host` may answer for it.
+    #[test]
+    fn a_bare_bundle_frame_is_not_mapped_against_an_opened_port() {
+        use super::PendingRn;
+        use std::sync::Mutex;
+
+        let (port, asked, release) = gated_metro();
+        release.send(()).unwrap();
+        let record = acos_verify::backend::LogRecord {
+            seq: 1,
+            timestamp_ms: 1,
+            level: LogLevel::Error,
+            tag: "ReactNativeJS".to_string(),
+            message: "TypeError: x\n    at onPress (index.bundle:1:120)".to_string(),
+        };
+        let memo = Mutex::default();
+        let poll = |configured, opened: &[u16]| {
+            let mut reply = json!({});
+            PendingRn::from_records(std::slice::from_ref(&record), configured, opened)
+                .expect("a React Native error")
+                .finish(&memo, &mut reply);
+            reply["rn"]["js_error"].clone()
+        };
+
+        let unconfigured = poll(None, &[port]);
+        assert_eq!(unconfigured["symbolicated"], json!(false), "{unconfigured}");
+        assert_eq!(unconfigured["frames"][0]["file"], json!("index.bundle"));
+        assert_eq!(unconfigured["frames"][0]["line"], json!(1));
+        let reason = unconfigured["symbolication_reason"].as_str().unwrap();
+        assert!(reason.contains("no configured `debug_http_host`"), "{reason}");
+        assert!(asked.try_recv().is_err(), "metro was asked");
+
+        // a fresh memo: the failure above is otherwise replayed for a while
+        let memo = Mutex::default();
+        let mut reply = json!({});
+        PendingRn::from_records(std::slice::from_ref(&record), Some(port), &[])
+            .expect("a React Native error")
+            .finish(&memo, &mut reply);
+        let mapped = &reply["rn"]["js_error"];
+        assert_eq!(mapped["symbolicated"], json!(true), "{mapped}");
+        assert_eq!(mapped["frames"][0]["file"], json!("App.js"));
+        asked.try_recv().expect("metro was asked");
+    }
+
     /// One `/symbolicate` answer, sent only once the returned sender fires; the
     /// receiver fires when the request has arrived.
     fn gated_metro() -> (u16, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
