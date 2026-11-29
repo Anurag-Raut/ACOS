@@ -644,7 +644,7 @@ impl Hub {
         &self,
         session_id: &str,
         expected_guest_gen: Option<u64>,
-    ) -> Result<(Entry, String), ServiceCtlError> {
+    ) -> Result<(Entry, String, u64), ServiceCtlError> {
         let mut inner = self.inner.lock().expect("hub");
         self.refresh_locked(&mut inner);
         let entry = inner
@@ -652,8 +652,8 @@ impl Hub {
             .get(session_id)
             .ok_or(ServiceCtlError::NotFound)?
             .clone();
+        let current = inner.guest_gens.get(session_id).copied().unwrap_or(0);
         if let Some(expected) = expected_guest_gen {
-            let current = inner.guest_gens.get(session_id).copied().unwrap_or(0);
             if expected != current {
                 return Err(ServiceCtlError::Replaced);
             }
@@ -664,7 +664,7 @@ impl Hub {
         let Some(socket) = entry.serve_socket.clone() else {
             return Err(ServiceCtlError::WatchOnly);
         };
-        Ok((entry, socket))
+        Ok((entry, socket, current))
     }
 
     /// Host-local directory where `acos view` stages files uploaded for
@@ -674,8 +674,8 @@ impl Hub {
         &self,
         session_id: &str,
         expected_guest_gen: Option<u64>,
-    ) -> Result<PathBuf, ServiceCtlError> {
-        let (entry, _) = self.resolve_ctl_target(session_id, expected_guest_gen)?;
+    ) -> Result<(PathBuf, u64), ServiceCtlError> {
+        let (entry, _, guest_gen) = self.resolve_ctl_target(session_id, expected_guest_gen)?;
         let dir = if let Some(artifacts) = entry.artifacts_dir.as_deref() {
             PathBuf::from(artifacts).join("picker")
         } else {
@@ -696,7 +696,7 @@ impl Hub {
             };
             self.dir.join("picker-uploads").join(safe_sid)
         };
-        Ok(dir)
+        Ok((dir, guest_gen))
     }
 
     /// Invoke `acos_service_ctl` against the session's `acos serve` daemon
@@ -709,7 +709,7 @@ impl Hub {
         op: &str,
         args: Value,
     ) -> Result<Value, ServiceCtlError> {
-        let (entry, socket) = self.resolve_ctl_target(session_id, expected_guest_gen)?;
+        let (entry, socket, _) = self.resolve_ctl_target(session_id, expected_guest_gen)?;
         let mut conn = DaemonConn::connect(&socket)
             .map_err(|(_code, message)| ServiceCtlError::Unavailable {
                 message,

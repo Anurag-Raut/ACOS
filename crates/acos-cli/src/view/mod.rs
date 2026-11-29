@@ -870,13 +870,14 @@ fn handle_picker(
     else {
         return;
     };
-    let upload_dir = match hub.picker_upload_dir(&session_id, expected_guest_gen) {
-        Ok(dir) => dir,
-        Err(err) => {
-            respond_ctl_error(&mut connection, err);
-            return;
-        }
-    };
+    let (upload_dir, pinned_guest_gen) =
+        match hub.picker_upload_dir(&session_id, expected_guest_gen) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                respond_ctl_error(&mut connection, err);
+                return;
+            }
+        };
     let display_name = sanitize_upload_filename(raw_name.as_deref());
     let staged_path = match stream_upload_to_file(
         &mut connection,
@@ -921,7 +922,7 @@ fn handle_picker(
 
     match hub.service_ctl(
         &session_id,
-        expected_guest_gen,
+        expected_guest_gen.or(Some(pinned_guest_gen)),
         "intents",
         "pick_file",
         args,
@@ -1378,10 +1379,12 @@ impl Request {
             .map(|value| decode_component(&value.replace('+', " ")))
     }
 
+    /// A key without `=` has an empty value, so a bare selector is refused as
+    /// malformed instead of reading as absent.
     fn raw_param(&self, name: &str) -> Option<&str> {
         self.query
             .split('&')
-            .filter_map(|pair| pair.split_once('='))
+            .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
             .find_map(|(key, value)| (key == name).then_some(value))
     }
 }
@@ -2986,6 +2989,8 @@ mod tests {
         for (query, content_type, body) in [
             ("&name=a.bin&seq=4x", "application/octet-stream", &b"DATA"[..]),
             ("&seq=-1", "application/json", &br#"{"cancel":true}"#[..]),
+            ("&seq", "application/json", &br#"{"cancel":true}"#[..]),
+            ("&name=a.bin&seq", "application/octet-stream", &b"DATA"[..]),
             ("", "application/json", &br#"{"cancel":true,"capture_seq":"4"}"#[..]),
         ] {
             let length = body.len().to_string();
@@ -3126,6 +3131,96 @@ mod tests {
                 replies[index]
             );
         }
+    }
+
+    #[test]
+    fn picker_upload_without_guest_gen_refuses_guest_reset_mid_stream() {
+        use std::sync::atomic::AtomicUsize;
+
+        let server = Server::start("picker-reset-mid-stream");
+        let artifacts_dir = server.registry.join("artifacts");
+        std::fs::create_dir_all(&artifacts_dir).expect("mkdir artifacts");
+        let serve_sock = server.registry.join("serve.sock");
+        let listener = UnixListener::bind(&serve_sock).expect("bind");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = Arc::clone(&calls);
+        std::thread::spawn(move || {
+            while let Ok((_stream, _)) = listener.accept() {
+                calls_srv.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        let write_live = |token: &str| {
+            let live_doc = json!({
+                "v": 1,
+                "session_id": "s_rst",
+                "daemon_pid": std::process::id(),
+                "launcher_pid": std::process::id(),
+                "started_ms": crate::live_registry::now_ms(),
+                "serve_socket": serve_sock.to_string_lossy(),
+                "launch_token": token,
+                "artifacts_dir": artifacts_dir.to_string_lossy(),
+                "display": {"w": 1080, "h": 2400},
+            });
+            std::fs::write(server.registry.join("s_rst.json"), live_doc.to_string()).expect("live");
+        };
+        write_live("tok-old");
+
+        let mut stream =
+            std::net::TcpStream::connect(("127.0.0.1", server.port)).expect("connect hub");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let head = format!(
+            "POST /api/picker/s_rst?t={}&name=mid.bin HTTP/1.1\r\n\
+             Host: 127.0.0.1:{}\r\n\
+             Content-Type: application/octet-stream\r\n\
+             Content-Length: 8\r\n\
+             Connection: close\r\n\r\n\
+             ABCD",
+            server.token, server.port
+        );
+        stream.write_all(head.as_bytes()).expect("write first half");
+        stream.flush().expect("flush first half");
+
+        let picker_dir = artifacts_dir.join("picker");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let count = std::fs::read_dir(&picker_dir)
+                .map(Iterator::count)
+                .unwrap_or(0);
+            if count == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            std::fs::read_dir(&picker_dir).map(Iterator::count).unwrap_or(0),
+            1,
+            "staged file should be created after initial lookup"
+        );
+
+        // Guest resets mid-stream: launch_token changes before the body finishes.
+        write_live("tok-new");
+        stream.write_all(b"EFGH").expect("write second half");
+        stream.flush().expect("flush second half");
+
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).expect("read response");
+        assert_eq!(status_of(&response), 409);
+        let body: serde_json::Value =
+            serde_json::from_slice(body_of(&response)).expect("error json");
+        assert_eq!(body["code"], "SESSION_REPLACED");
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            0,
+            "replaced guest must never receive pick_file"
+        );
+        assert_eq!(
+            std::fs::read_dir(&picker_dir).map(Iterator::count).unwrap_or(0),
+            0,
+            "staged file must be removed after definitive SESSION_REPLACED refusal"
+        );
     }
 
     fn send(

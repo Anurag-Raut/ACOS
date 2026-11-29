@@ -463,7 +463,14 @@ fn art_secondary_process_picker_and_reset_token() {
         return;
     }
     let live = scratch("art-pick-live");
-    let daemon = Daemon::start_with_env("art-pick", &[("ACOS_VIEW_REGISTRY_DIR", live.as_os_str())]);
+    let art_bin = art.canonicalize().expect("canonical acos-art");
+    let daemon = Daemon::start_with_env(
+        "art-pick",
+        &[
+            ("ACOS_VIEW_REGISTRY_DIR", live.as_os_str()),
+            ("ACOS_ART_BIN", art_bin.as_os_str()),
+        ],
+    );
     let mut conn = daemon.connect();
     let b = base("s_w50_art_pick");
     let launch = conn.call(
@@ -531,7 +538,44 @@ fn art_secondary_process_picker_and_reset_token() {
     );
     assert_eq!(picked["ok"], json!(true), "{picked:#?}");
     assert_eq!(picked["result"]["delivered"], json!(true), "{picked:#?}");
-    wait_for(&mut conn, "picked", "result=-1 text=from-the-host");
+    wait_for(
+        &mut conn,
+        "picked",
+        "result=-1 text=from-the-host fd=from-the-host",
+    );
+
+    // Create-document targets: a new file, then a longer one to truncate.
+    let created = daemon.dir.join("created.txt");
+    let overwritten = daemon.dir.join("overwritten.txt");
+    std::fs::write(&overwritten, "old content ".repeat(20)).unwrap();
+    for (request, target) in [(42, &created), (43, &overwritten)] {
+        // The app asks for the next document right after showing its reply.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let last = ctl(&mut conn, "last", json!({}), Some(&token));
+            if last["result"]["capture"]["request_code"] == json!(request) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no request {request}: {last:#?}");
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let saved = ctl(
+            &mut conn,
+            "pick_file",
+            json!({"path": target}),
+            Some(&token),
+        );
+        assert_eq!(saved["result"]["delivered"], json!(true), "{saved:#?}");
+        wait_for(
+            &mut conn,
+            "picked",
+            &format!("save request={request} result=-1 wrote=ok"),
+        );
+        assert_eq!(
+            std::fs::read_to_string(target).unwrap(),
+            format!("from-the-guest {request}\n")
+        );
+    }
 
     let reset = conn.call("acos_reset", json!({"base": b}));
     assert_eq!(reset["ok"], json!(true), "{reset:#?}");

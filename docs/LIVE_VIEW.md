@@ -384,8 +384,12 @@ acos view: http://127.0.0.1:54321/?t=<token>
 * **Token on every request.** A fresh 32-byte token (256 bits, hex) is read from
   `/dev/urandom` at startup and compared in constant time; `/?t=` missing or
   wrong is `HTTP 403` on the page, the JSON API, the MJPEG/SSE streams, and the
-  `/api/input` WebSocket. Only `GET` is answered (`405` otherwise). The token is
-  printed once and never logged again.
+  `/api/input` WebSocket. Only `GET` is answered (`405` otherwise), except
+  `POST /api/open_url/<session_id>` (URL opening) and
+  `POST /api/picker/<session_id>` (picker replies and file uploads), both of
+  which enforce the same `127.0.0.1:<port>` `Host` header check and
+  constant-time `t=` token check before acting. The token is printed once and
+  never logged again.
 * **Browsing.** The page polls `/api/sessions` every 2 s: a grid of live
   sessions from the registry (title from `device_name` or
   `<app_label or package> · <session_id>`, agent/client, project dir,

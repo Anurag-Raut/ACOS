@@ -8215,6 +8215,16 @@ pub(crate) mod tests {
         body.push_str("    *'\"cmd\":\"logs\"'*)\n");
         body.push_str("      echo '{\"ok\":true,\"cmd\":\"logs\",\"total\":1,\"kept\":1,\"dropped\":0,\"entries\":[{\"prio\":4,\"tag\":\"AcosTest\",\"message\":\"onCreate\"}]}'\n");
         body.push_str("      ;;\n");
+        body.push_str("    *'\"cmd\":\"ctl\"'*)\n");
+        body.push_str("      case \"$line\" in\n");
+        body.push_str("        *'\"module\":\"intents\"'*'\"op\":\"list\"'*|*'\"op\":\"list\"'*'\"module\":\"intents\"'*)\n");
+        body.push_str("          echo '{\"ok\":true,\"cmd\":\"ctl\",\"module\":\"intents\",\"op\":\"list\",\"captures\":[]}'\n");
+        body.push_str("          ;;\n");
+        body.push_str("        *)\n");
+        body.push_str("          echo '{\"ok\":false,\"code\":\"UNSUPPORTED_ANDROID_API\",\"error\":\"unsupported\"}'\n");
+        body.push_str("          ;;\n");
+        body.push_str("      esac\n");
+        body.push_str("      ;;\n");
         body.push_str("    *'\"cmd\":\"close\"'*)\n");
         body.push_str("      echo '{\"ok\":true,\"cmd\":\"close\"}'\n");
         body.push_str("      exit 0\n");

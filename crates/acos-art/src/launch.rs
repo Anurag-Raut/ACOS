@@ -5655,6 +5655,94 @@ fn result_destination(
     secondary_staging(tag).ok_or_else(gone)
 }
 
+/// Open the result directory `staging` (`<run>/out/launch`) without following
+/// symlinks: the guest can write `<run>/out`, so it can plant a link there or
+/// inside `launch` to redirect a Session Controller write.
+fn open_staging_dir_no_follow(staging: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+    let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW;
+    let (Some(parent), Some(leaf)) = (staging.parent(), staging.file_name()) else {
+        return Err(invalid());
+    };
+    let leaf = std::ffi::CString::new(leaf.as_bytes()).map_err(|_| invalid())?;
+    let parent = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(parent)?;
+    openat_no_follow(&parent, &leaf, libc::O_RDONLY | flags | libc::O_CLOEXEC, 0)
+}
+
+fn openat_no_follow(
+    dir: &std::fs::File,
+    name: &std::ffi::CStr,
+    flags: libc::c_int,
+    mode: libc::mode_t,
+) -> std::io::Result<std::fs::File> {
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    // SAFETY: `dir` is an open directory fd and `name` is a single-component C string.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, mode) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is freshly opened and owned by the returned `File`.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+fn write_regular_file_at(
+    dir: &std::fs::File,
+    name: &std::ffi::CStr,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut file = openat_no_follow(
+        dir,
+        name,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        0o666,
+    )?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "destination is not a regular file",
+        ));
+    }
+    file.set_len(0)?;
+    file.write_all(bytes)?;
+    Ok(())
+}
+
+fn read_regular_file_at(
+    dir: &std::fs::File,
+    name: &std::ffi::CStr,
+    max_bytes: u64,
+) -> std::io::Result<String> {
+    use std::io::Read as _;
+    let file = openat_no_follow(
+        dir,
+        name,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        0,
+    )?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "source is not a regular file",
+        ));
+    }
+    let mut buf = String::new();
+    file.take(max_bytes).read_to_string(&mut buf)?;
+    Ok(buf)
+}
+
+fn unlink_at(dir: &std::fs::File, name: &std::ffi::CStr) {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: `dir` is an open directory fd and `name` is a single-component C string.
+    let _ = unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
+}
+
 /// Hand a scripted answer to the guest process whose result directory is
 /// `staging`: its watcher delivers `<staging>/activity-result.json` as the
 /// framework's own `ActivityResultItem` transaction to the requesting activity
@@ -5679,14 +5767,20 @@ fn deliver_scripted_result(
     });
     // Bound the wait for the guest's ack: a session whose guest is not
     // running must say `delivered:false` instead of claiming a delivery.
-    let ack_path = staging.join("activity-result.ack");
-    let _ = std::fs::remove_file(&ack_path);
-    let written = std::fs::write(&path, serde_json::to_vec(&doc).unwrap_or_default());
+    let bytes = serde_json::to_vec(&doc).unwrap_or_default();
+    let dir_res = open_staging_dir_no_follow(staging);
+    let written = match &dir_res {
+        Ok(dir) => {
+            unlink_at(dir, c"activity-result.ack");
+            write_regular_file_at(dir, c"activity-result.json", &bytes)
+        }
+        Err(err) => Err(std::io::Error::new(err.kind(), err.to_string())),
+    };
     let deadline = std::time::Instant::now() + Duration::from_millis(2000);
     let mut delivered = false;
-    if written.is_ok() {
+    if let (Ok(dir), Ok(())) = (&dir_res, &written) {
         while std::time::Instant::now() < deadline {
-            if let Ok(text) = std::fs::read_to_string(&ack_path) {
+            if let Ok(text) = read_regular_file_at(dir, c"activity-result.ack", 16 * 1024) {
                 if serde_json::from_str::<serde_json::Value>(&text)
                     .ok()
                     .and_then(|v| v.get("capture_seq").and_then(serde_json::Value::as_u64))
@@ -5698,10 +5792,10 @@ fn deliver_scripted_result(
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-    }
-    if delivered {
-        let _ = std::fs::remove_file(&path);
-        state.mark_delivered(scripted.capture_seq, acos_services::intents::now_ms());
+        if delivered {
+            unlink_at(dir, c"activity-result.json");
+            state.mark_delivered(scripted.capture_seq, acos_services::intents::now_ms());
+        }
     }
     // The reply names the record *after* the delivery mark, so a caller
     // that only reads this reply sees the same `delivered`/`delivered_utc_ms`
@@ -16162,6 +16256,111 @@ public final class ConcurrentRecordDriver {
             "commit-text acknowledgment after a partial app write must parse"
         );
     }
+
+    #[test]
+    fn launch_main_routes_results_only_to_a_captured_requester() {
+        let src = include_str!("../guest/java/dev/acos/art/LaunchMain.java");
+        assert!(src.contains(&format!(
+            "static final int START_SUCCESS_CAPTURED = {};",
+            acos_services::ams::START_SUCCESS_CAPTURED
+        )));
+        for needle in [
+            "captured = Integer.valueOf(START_SUCCESS_CAPTURED)",
+            "static IBinder resolveResultTarget(int requestCode)",
+            "IBinder token = resolveResultTarget(requestCode);",
+        ] {
+            assert!(src.contains(needle), "missing {needle:?} in LaunchMain.java");
+        }
+        let Some((run, stdout, stderr)) = run_launch_main_driver(
+            "ResultRoutingDriver",
+            r#"package dev.acos.art;
+import android.os.IBinder;
+import java.io.FileOutputStream;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+
+public final class ResultRoutingDriver {
+    static IBinder fakeBinder(final String tag) {
+        return (IBinder) Proxy.newProxyInstance(
+                IBinder.class.getClassLoader(),
+                new Class<?>[]{IBinder.class},
+                new InvocationHandler() {
+                    @Override
+                    public Object invoke(Object proxy, Method m, Object[] args) {
+                        if ("toString".equals(m.getName())) return tag;
+                        if ("equals".equals(m.getName())) return args != null && args.length > 0 && proxy == args[0];
+                        if ("hashCode".equals(m.getName())) return System.identityHashCode(proxy);
+                        return null;
+                    }
+                });
+    }
+
+    public static void main(String[] args) throws Exception {
+        IBinder reqA = fakeBinder("A");
+        IBinder reqB = fakeBinder("B");
+        LaunchMain.sResultRequesters.clear();
+        LaunchMain.sResultRequesters.put(7, reqA);
+
+        // 1. A start the host did not capture (installed target, or refused)
+        // must not overwrite an existing captured requester.
+        LaunchMain.beginPendingStart();
+        LaunchMain.finishPendingStart(false, reqB, 7);
+        if (LaunchMain.resolveResultTarget(7) != reqA) {
+            throw new AssertionError("non-captured start overwrote requester");
+        }
+
+        // 2. Delayed requester commit blocks result target resolution until committed.
+        LaunchMain.beginPendingStart();
+        final CountDownLatch entered = new CountDownLatch(1);
+        final AtomicReference<IBinder> resolved = new AtomicReference<IBinder>();
+        Thread watcher = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                entered.countDown();
+                resolved.set(LaunchMain.resolveResultTarget(7));
+            }
+        });
+        watcher.start();
+        if (!entered.await(2, TimeUnit.SECONDS)) {
+            throw new AssertionError("watcher did not enter");
+        }
+        Thread.sleep(80);
+        if (resolved.get() != null) {
+            throw new AssertionError("resolveResultTarget did not wait for pending capture commit");
+        }
+        LaunchMain.finishPendingStart(true, reqB, 7);
+        watcher.join(2000);
+        if (watcher.isAlive()) {
+            throw new AssertionError("watcher remained blocked after commit");
+        }
+        if (resolved.get() != reqB) {
+            throw new AssertionError("expected reqB, got " + resolved.get());
+        }
+
+        try (FileOutputStream fo = new FileOutputStream(args[0]);
+             FileOutputStream fe = new FileOutputStream(args[1])) {
+            fo.write("ok\n".getBytes(StandardCharsets.UTF_8));
+            fe.write(new byte[0]);
+        }
+    }
+}
+"#,
+        ) else {
+            return;
+        };
+        assert!(
+            run.status.success(),
+            "ResultRoutingDriver failed:\nstdout={stdout}\nstderr={stderr}\nproc_out={}\nproc_err={}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(stdout, "ok\n");
+    }
 }
 
 #[cfg(test)]
@@ -16216,5 +16415,91 @@ mod picker_routing_tests {
         let (code, _) = route(&state, Some(newer)).expect_err("instance replaced");
         assert_eq!(code, "PICKER_REQUESTER_GONE");
         assert_eq!(route(&state, Some(from_primary)).unwrap(), primary);
+    }
+
+    struct ScratchCleanup(PathBuf);
+    impl Drop for ScratchCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn staging_scratch(label: &str) -> (PathBuf, ScratchCleanup) {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.cache")
+            .join(format!("art-picker-test-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mkdir scratch");
+        (root.clone(), ScratchCleanup(root))
+    }
+
+    #[test]
+    fn deliver_scripted_result_rejects_symlinks_and_fifos_and_writes_regular_files() {
+        let (root, _cleanup) = staging_scratch("deliver-safe");
+
+        // 1. Symlink at activity-result.json must be refused without touching target.
+        let staging1 = root.join("case1/out/launch");
+        std::fs::create_dir_all(&staging1).unwrap();
+        let victim = root.join("victim.txt");
+        std::fs::write(&victim, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&victim, staging1.join("activity-result.json")).unwrap();
+        let mut state = IntentState::new();
+        let seq = ask(&mut state, 0, 1);
+        let scripted = state
+            .script_result_with_flags(Some(seq), None, None, None, None, 0, Default::default())
+            .unwrap();
+        let (_, delivered, _, err) = deliver_scripted_result(&mut state, scripted.clone(), &staging1);
+        assert!(!delivered);
+        assert!(err.is_some(), "symlink result path must fail");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+
+        // 2. Symlink at `launch` staging directory itself must be refused.
+        let outside = root.join("outside_dir");
+        std::fs::create_dir_all(&outside).unwrap();
+        let out2 = root.join("case2/out");
+        std::fs::create_dir_all(&out2).unwrap();
+        let staging2 = out2.join("launch");
+        std::os::unix::fs::symlink(&outside, &staging2).unwrap();
+        let (_, delivered, _, err) = deliver_scripted_result(&mut state, scripted.clone(), &staging2);
+        assert!(!delivered);
+        assert!(err.is_some(), "symlink staging dir must fail");
+        assert!(!outside.join("activity-result.json").exists());
+
+        // 3. FIFO (no reader) at activity-result.json must fail promptly without blocking.
+        let staging3 = root.join("case3/out/launch");
+        std::fs::create_dir_all(&staging3).unwrap();
+        let fifo = staging3.join("activity-result.json");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let started = std::time::Instant::now();
+        let (_, delivered, _, err) = deliver_scripted_result(&mut state, scripted.clone(), &staging3);
+        assert!(started.elapsed() < Duration::from_secs(1), "FIFO blocked");
+        assert!(!delivered);
+        assert!(err.is_some(), "FIFO result path must fail");
+
+        // 4. Regular file delivery + ack succeeds cleanly.
+        let staging4 = root.join("case4/out/launch");
+        std::fs::create_dir_all(&staging4).unwrap();
+        let ack_dir = staging4.clone();
+        let ack_thread = std::thread::spawn(move || {
+            let result_file = ack_dir.join("activity-result.json");
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < deadline {
+                if result_file.is_file() {
+                    std::fs::write(
+                        ack_dir.join("activity-result.ack"),
+                        format!("{{\"capture_seq\":{seq}}}"),
+                    )
+                    .unwrap();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let (res, delivered, _, err) = deliver_scripted_result(&mut state, scripted, &staging4);
+        ack_thread.join().unwrap();
+        assert!(err.is_none(), "unexpected write error: {err:?}");
+        assert!(delivered, "regular file delivery should succeed: {res}");
+        assert!(!staging4.join("activity-result.json").exists());
     }
 }
