@@ -380,6 +380,7 @@ let mirrorGeneration = 0;
 let lastTreeFrameSeq = -1;
 let screenEpoch = 0;
 let liveActivity = "";
+let activityFromStream = false; // liveActivity came from the event stream, with no gap since
 
 let annotMode = false;
 let annotTool = "pick"; // "pick" | "box" | "draw"
@@ -400,6 +401,12 @@ let annotListAbort = null; // aborts the newest list GET once a newer one replac
 let annotUnverifiedSeq = null; // set by a Clear: no copying until a list GET newer than this applies
 let annotClearCount = 0; // Clears sent
 let annotClearsPending = 0;
+// id -> newest list GET issued when that item's state became uncertain; only a
+// newer applied list makes it copyable again.
+const annotUnverifiedItems = new Map();
+// Ids known to be removed (ids are never reused within a guest).
+const annotRemovedIds = new Set();
+let annotListApplied = 0; // list snapshots applied
 
 const KEY_MAP = {
   Backspace: "KEYCODE_DEL",
@@ -540,7 +547,7 @@ function applyToolbarUi() {
   btnAnnotBox.setAttribute("aria-pressed", String(annotTool === "box"));
   btnAnnotDraw.classList.toggle("active", annotTool === "draw");
   btnAnnotDraw.setAttribute("aria-pressed", String(annotTool === "draw"));
-  btnAnnotCopy.disabled = annotOpenCount === 0 || annotUnverifiedSeq !== null;
+  btnAnnotCopy.disabled = copyableAnnotations().length === 0;
   screenWrap.classList.toggle("annotating", annotMode);
   screenWrap.classList.toggle("tool-pick", annotMode && annotTool === "pick");
 
@@ -687,8 +694,9 @@ async function refresh() {
             }
             positionMirrorDom();
           }
+          if (updated.connected === false) activityFromStream = false;
           if (updated.activity) {
-            setLiveActivity(updated.activity, true);
+            applySnapshotActivity(updated.activity, true);
           }
           applyToolbarUi();
         }
@@ -1218,6 +1226,7 @@ function openSession(s) {
   disconnectedPolls = 0;
   current = s;
   liveActivity = (s && typeof s.activity === "string") ? s.activity : "";
+  activityFromStream = false;
   screenEpoch += 1;
   currentGuestGen = (typeof s.guest_gen === "number" && s.guest_gen > 0) ? s.guest_gen : null;
   pendingRotate = null;
@@ -1272,6 +1281,7 @@ function closeSession() {
   resetAnnotationsState();
   current = null;
   liveActivity = "";
+  activityFromStream = false;
   screenEpoch += 1;
   currentGuestGen = null;
   pendingRotate = null;
@@ -1352,6 +1362,7 @@ function connectEvents(s) {
       }
       positionMirrorDom();
     }
+    if (data.connected === false) activityFromStream = false;
     if (current) {
       if (typeof entry.watch_only === "boolean") {
         current.watch_only = entry.watch_only;
@@ -1365,11 +1376,11 @@ function connectEvents(s) {
         current.has_home = hello.has_home;
       }
       if (entry.activity) {
-        setLiveActivity(entry.activity, true);
+        applySnapshotActivity(entry.activity, true);
       }
       applyToolbarUi();
     } else if (entry.activity) {
-      setLiveActivity(entry.activity, false);
+      applySnapshotActivity(entry.activity, false);
     }
     if (data.connected === true) {
       sessionEverConnected = true;
@@ -1390,6 +1401,7 @@ function connectEvents(s) {
   source.addEventListener("lag", (message) => {
     if (sessionEnded) return;
     resetPanelTouchState();
+    activityFromStream = false;
     let data = {};
     try { data = JSON.parse(message.data); } catch (error) { return; }
     if (data.missed) addEvent({ cmd: "…", status: "", text: data.missed + " earlier events dropped" }, "lag");
@@ -1401,6 +1413,7 @@ function connectEvents(s) {
   };
   source.onerror = () => {
     if (sessionEnded) return;
+    activityFromStream = false;
     $("offline").textContent = "stream offline · reconnecting…";
     $("offline").hidden = false;
     $("dstate").textContent = "reconnecting";
@@ -1483,38 +1496,33 @@ function clearCapabilityPrompts() {
 }
 
 function copyTextToClipboard(text, button, fallbackLabel, copiedLabel) {
-  const done = () => {
+  const show = (label) => {
     if (!button) return;
     const prev = button.textContent;
-    button.textContent = copiedLabel || "Copied";
+    button.textContent = label;
     setTimeout(() => { button.textContent = fallbackLabel || prev; }, 1400);
   };
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(text).then(done).catch(() => {
-      try {
-        const ta = document.createElement("textarea");
-        ta.value = text;
-        ta.style.position = "fixed";
-        ta.style.opacity = "0";
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand("copy");
-        ta.remove();
-        done();
-      } catch (_) {}
-    });
-  } else {
+  const done = () => show(copiedLabel || "Copied");
+  const fallback = () => {
+    let ta = null;
+    let copied = false;
     try {
-      const ta = document.createElement("textarea");
+      ta = document.createElement("textarea");
       ta.value = text;
       ta.style.position = "fixed";
       ta.style.opacity = "0";
       document.body.appendChild(ta);
       ta.select();
-      document.execCommand("copy");
-      ta.remove();
-      done();
+      copied = document.execCommand("copy") === true;
     } catch (_) {}
+    if (ta) ta.remove();
+    if (copied) done();
+    else show("Copy failed");
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done).catch(fallback);
+  } else {
+    fallback();
   }
 }
 
@@ -1695,7 +1703,7 @@ function onEvent(event, kind) {
   }
   if (kind === "activity") {
     if (event.activity) {
-      setLiveActivity(event.activity, true);
+      applyStreamActivity(event.activity);
     } else {
       $("dactivity").textContent = "-";
     }
@@ -1703,7 +1711,7 @@ function onEvent(event, kind) {
     return;
   }
   if (event.kind === "activity" && event.activity) {
-    setLiveActivity(event.activity, true);
+    applyStreamActivity(event.activity);
     addEvent(event, "activity");
     return;
   }
@@ -1994,6 +2002,23 @@ function currentActivityName() {
   return shown && shown !== "-" ? shown : "";
 }
 
+// Registry snapshots (the sessions poll and the stream's "state" message) carry
+// no observation order and are written after the event is published, so while the
+// event stream has no gap they only fill in what it has not reported.
+function applySnapshotActivity(act, triggerInvalidate) {
+  if (activityFromStream) {
+    if (current) current.activity = liveActivity;
+    return;
+  }
+  setLiveActivity(act, triggerInvalidate);
+}
+
+function applyStreamActivity(act) {
+  if (typeof act !== "string" || !act.trim()) return;
+  setLiveActivity(act, true);
+  activityFromStream = true;
+}
+
 function setLiveActivity(act, triggerInvalidate) {
   const next = typeof act === "string" ? act.trim() : "";
   if (!next) return false;
@@ -2226,6 +2251,15 @@ async function fetchTreeNow() {
     if (frameSize.w > 0 && frameSize.h > 0 && disp.w > 0 && disp.h > 0 &&
         ((disp.w < disp.h) !== (frameSize.w < frameSize.h))) {
       staleEpoch = true;
+      return;
+    }
+    // Hit testing maps pointers into the live display, so a tree measured in any
+    // other size waits until the two agree.
+    const liveW = display.w || frameSize.w || 0;
+    const liveH = display.h || frameSize.h || 0;
+    if (liveW > 0 && liveH > 0 && disp.w > 0 && disp.h > 0 && (disp.w !== liveW || disp.h !== liveH)) {
+      invalidateMirrorTree(false);
+      mirrorFetchPending = true;
       return;
     }
     lastTreeFrameSeq = seqAtStart;
@@ -2677,6 +2711,9 @@ function resetAnnotationsState() {
   annotDraft = null;
   hoveredMirrorNode = null;
   annotUnverifiedSeq = null;
+  annotUnverifiedItems.clear();
+  annotRemovedIds.clear();
+  annotClearsPending = 0;
   showAnnotPanelNotice("");
   showAnnotScreenNotice("");
   closeAnnotPopover();
@@ -2761,8 +2798,16 @@ async function loadAnnotations(seq, preserveNotice, signal) {
   if (!list) return false;
   // A mutation reply landed while this GET was in flight, so it may predate it.
   if (revision !== annotRevision) return fetchAnnotations(preserveNotice);
+  const listed = new Set(list.map((a) => a.id));
+  for (const a of annotItems) {
+    if (!listed.has(a.id)) annotRemovedIds.add(a.id);
+  }
   annotItems = list;
-  if (annotUnverifiedSeq !== null && seq > annotUnverifiedSeq) annotUnverifiedSeq = null;
+  annotListApplied += 1;
+  if (annotUnverifiedSeq !== null && annotClearsPending === 0 && seq > annotUnverifiedSeq) annotUnverifiedSeq = null;
+  for (const [id, since] of annotUnverifiedItems) {
+    if (seq > since) annotUnverifiedItems.delete(id);
+  }
   if (!preserveNotice) showAnnotPanelNotice("");
   renderAnnotationsPanel();
   renderAnnotOverlay();
@@ -2822,12 +2867,31 @@ function markAnnotListUnverified() {
 }
 
 function annotUnverifiedHint() {
-  return annotUnverifiedSeq === null ? ""
-    : " Copy is disabled until the list refreshes; open the Annotations tab to retry.";
+  if (isAnnotListUnverified()) {
+    return " Copy is disabled until the list refreshes; open the Annotations tab to retry.";
+  }
+  if (!annotUnverifiedItems.size) return "";
+  const ids = Array.from(annotUnverifiedItems.keys(), (id) => "#" + id).join(", ");
+  return " Copy excludes " + ids + " until the list refreshes; open the Annotations tab to retry.";
+}
+
+// No item can be trusted while a Clear is outstanding or not yet followed by a list.
+function isAnnotListUnverified() {
+  return annotUnverifiedSeq !== null || annotClearsPending > 0;
+}
+
+function isAnnotCopyable(id) {
+  return !isAnnotListUnverified() && !annotUnverifiedItems.has(id);
 }
 
 function copyableAnnotations() {
-  return annotUnverifiedSeq === null ? annotItems.filter((a) => a.status === "open") : [];
+  return annotItems.filter((a) => a.status === "open" && isAnnotCopyable(a.id));
+}
+
+// After an unconfirmed Resolve or Delete, until a newer list says what happened.
+function markAnnotItemUnverified(id) {
+  annotUnverifiedItems.set(id, annotListSeq);
+  renderAnnotationsPanel();
 }
 
 // Idempotency key for one Add. It is reused until that Add is known to be
@@ -2950,6 +3014,7 @@ async function submitAnnotation(skipScreenshot) {
   if (pngBase64) payload.image_png_base64 = pngBase64;
   const clearCountAtSend = annotClearCount;
   const clearPendingAtSend = annotClearsPending > 0;
+  const listAppliedAtSend = annotListApplied;
 
   const { outcome, resp, data } = await sendAnnotationMutation(view, annotationsApiPath(""), {
     method: "POST",
@@ -3005,11 +3070,14 @@ async function submitAnnotation(skipScreenshot) {
   annotRevision += 1;
   // The server may have processed an overlapping Clear after this Add.
   if (clearPendingAtSend || annotClearCount !== clearCountAtSend) markAnnotListUnverified();
-  if (data.removed) {
-    // An earlier attempt was stored and the item has been removed since.
+  const added = data.annotation || null;
+  if (data.removed || (added && annotRemovedIds.has(added.id))) {
+    // The Add was stored and the item has been removed since.
     draft.requestId = null;
     draft.saveUnknown = false;
-    const gone = "Your earlier attempt was saved as #" + data.id + " and has since been removed.";
+    const gone = (data.removed
+      ? "Your earlier attempt was saved as #" + data.id
+      : "Annotation #" + added.id + " was saved") + " and has since been removed.";
     showAnnotPanelNotice(gone);
     if (isSameDraft()) {
       annotPopErr.textContent = gone + " Add saves it again as a new annotation.";
@@ -3019,8 +3087,11 @@ async function submitAnnotation(skipScreenshot) {
     await warnIfListStale(view, fetchAnnotations(true));
     return;
   }
-  if (data.annotation && !annotItems.some((a) => a.id === data.annotation.id)) {
-    annotItems.push(data.annotation);
+  if (added && !annotItems.some((a) => a.id === added.id)) {
+    annotItems.push(added);
+    // A list applied while this Add was pending omits it: either that list is
+    // older than the Add or the item is already gone. A newer list decides.
+    if (annotListApplied !== listAppliedAtSend) annotUnverifiedItems.set(added.id, annotListSeq);
   }
   if (data.deduplicated && data.annotation) {
     renderAnnotationsPanel();
@@ -3031,7 +3102,17 @@ async function submitAnnotation(skipScreenshot) {
   }
   showAnnotPanelNotice("");
   if (isSameDraft()) {
-    closeAnnotPopover();
+    if (String(annotComment.value || "").trim() === comment) {
+      closeAnnotPopover();
+    } else {
+      // Edited while the Add was pending: keep the text, as a new annotation.
+      draft.requestId = null;
+      draft.saveUnknown = false;
+      annotPopErr.textContent = "Your earlier text was saved"
+        + (added ? " as #" + added.id : "") + ". Add saves the edited text as a new annotation.";
+      annotPopErr.hidden = false;
+      enableSubmit();
+    }
   }
   const refresh = setAsideTab("annotations");
   renderAnnotationsPanel();
@@ -3059,6 +3140,7 @@ async function resolveAnnotation(id) {
     body: JSON.stringify({ action: "resolve", id }),
   });
   if (outcome === "unknown") {
+    markAnnotItemUnverified(id);
     await reconcileUnknownMutation(view,
       "Resolve outcome unknown — annotation #" + id + " may already be resolved.");
   } else if (outcome === "ok") {
@@ -3075,10 +3157,12 @@ async function deleteAnnotation(id) {
   const { outcome } = await sendAnnotationMutation(view,
     annotationsApiPath("/" + encodeURIComponent(id)), { method: "DELETE" });
   if (outcome === "unknown") {
+    markAnnotItemUnverified(id);
     await reconcileUnknownMutation(view,
       "Delete outcome unknown — annotation #" + id + " may already be deleted.");
   } else if (outcome === "ok") {
     await applyConfirmedMutation(view, () => {
+      annotRemovedIds.add(id);
       annotItems = annotItems.filter((a) => a.id !== id);
     });
   }
@@ -3090,23 +3174,33 @@ async function clearAnnotations() {
   // Only what was listed when Clear was sent is known to be gone; anything
   // added since may have been accepted after the Clear.
   const sentIds = new Set(annotItems.map((a) => a.id));
+  const genAtSend = annotGeneration;
   annotClearCount += 1;
   annotClearsPending += 1;
+  renderAnnotationsPanel();
   const { outcome } = await sendAnnotationMutation(view, annotationsApiPath(""), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ action: "clear", status: "all" }),
   });
-  annotClearsPending -= 1;
+  // A reset view has already dropped its count.
+  if (annotGeneration === genAtSend) {
+    annotClearsPending -= 1;
+    renderAnnotationsPanel();
+  }
   if (outcome === "unknown") {
     markAnnotListUnverified();
     await reconcileUnknownMutation(view,
       "Clear outcome unknown — annotations may already have been cleared.");
   } else if (outcome === "ok") {
     await applyConfirmedMutation(view, () => {
+      for (const id of sentIds) annotRemovedIds.add(id);
       annotItems = annotItems.filter((a) => !sentIds.has(a.id));
       markAnnotListUnverified();
     });
+  } else if (outcome === "rejected" && annotUnverifiedSeq !== null) {
+    // Lists applied while this Clear was pending could not lift an earlier mark.
+    await fetchAnnotations(true);
   }
 }
 
@@ -3122,7 +3216,9 @@ function formatAnnotationBlock(item) {
       const extras = nodes.slice(1, 5).map((n) => formatNodeSummary(n)).join("; ");
       lines.push("- **Other intersecting views:** " + extras + (nodes.length > 5 ? " (+" + (nodes.length - 5) + " more)" : ""));
     }
-  } else if (item.bounds) {
+  }
+  // A box or sketch marks its own area, which differs from the views it touches.
+  if (item.bounds && (!nodes.length || item.kind === "box" || item.kind === "draw")) {
     lines.push("- **Bounds:** `[" + item.bounds.join(",") + "]`");
   }
   lines.push("- **Comment:** " + item.comment);
@@ -3152,8 +3248,7 @@ function renderAnnotationsPanel() {
   }
   applyToolbarUi();
   const canAnnot = canAnnotateSession(current);
-  const unverified = annotUnverifiedSeq !== null;
-  if (btnAnnotCopyAll) btnAnnotCopyAll.disabled = !canAnnot || unverified || openItems.length === 0;
+  if (btnAnnotCopyAll) btnAnnotCopyAll.disabled = !canAnnot || copyableAnnotations().length === 0;
   if (btnAnnotClear) btnAnnotClear.disabled = !canAnnot || annotItems.length === 0;
   if (!annotList || !annotEmpty) return;
 
@@ -3179,6 +3274,7 @@ function renderAnnotationsPanel() {
     if (item.status === "resolved") {
       head.appendChild(el("span", "annot-tag ok", "resolved"));
     }
+    const unverified = !isAnnotCopyable(item.id);
     if (unverified) {
       head.appendChild(el("span", "annot-tag", "unverified"));
     }
@@ -3209,7 +3305,7 @@ function renderAnnotationsPanel() {
     copyBtn.type = "button";
     copyBtn.disabled = unverified;
     copyBtn.addEventListener("click", () => {
-      if (annotUnverifiedSeq !== null) return;
+      if (!isAnnotCopyable(item.id)) return;
       copyTextToClipboard(formatAnnotationsForAgent([item]), copyBtn, "Copy", "Copied!");
     });
     actions.appendChild(copyBtn);
@@ -3813,7 +3909,7 @@ if (location.hash.startsWith("#s=")) {
 mod tests {
     use super::PAGE;
     use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::{Command, Output, Stdio};
 
     fn extract_script() -> &'static str {
         let start_tag = "<script>";
@@ -3827,6 +3923,20 @@ mod tests {
     }
 
     fn run_page_js_scenario(test_body: &str) {
+        let Some(output) = page_js_scenario_output(test_body) else {
+            return;
+        };
+        assert!(
+            output.status.success(),
+            "node JS test failed (status {:?})\nstdout:\n{}\nstderr:\n{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    /// `None` when `node` is not installed.
+    fn page_js_scenario_output(test_body: &str) -> Option<Output> {
         let page_js = serde_json::to_string(extract_script()).expect("serialize page script");
         let runner = format!(
             r#"
@@ -4012,6 +4122,7 @@ function createHarness(opts = {{}}) {{
       return "data:image/png;base64," + Buffer.from("png:" + tag).toString("base64");
     }}
     focus() {{}}
+    select() {{}}
     getBoundingClientRect() {{ return {{ left: 0, top: 0, width: 100, height: 200, right: 100, bottom: 200 }}; }}
     querySelector() {{ return null; }}
     hasPointerCapture() {{ return false; }}
@@ -4154,9 +4265,21 @@ function createHarness(opts = {{}}) {{
   }};
 }}
 
+// A scenario parked on a promise that never settles leaves Node nothing to wait
+// for, so it would otherwise exit 0.
+let scenarioCompleted = false;
+process.on("exit", (code) => {{
+  if (code === 0 && !scenarioCompleted) {{
+    console.error("page.rs JS scenario never completed");
+    process.exitCode = 1;
+  }}
+}});
+
 (async () => {{
 {test_body}
-}})().catch((err) => {{
+}})().then(() => {{
+  scenarioCompleted = true;
+}}).catch((err) => {{
   console.error(err);
   process.exit(1);
 }});
@@ -4175,7 +4298,7 @@ function createHarness(opts = {{}}) {{
             Ok(child) => child,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 eprintln!("skipping page.rs JS test: `node` not found on PATH");
-                return;
+                return None;
             }
             Err(err) => panic!("failed to spawn `node` for page.rs JS test: {err}"),
         };
@@ -4187,14 +4310,16 @@ function createHarness(opts = {{}}) {{
             .write_all(runner.as_bytes())
             .expect("write runner script to node stdin");
 
-        let output = child.wait_with_output().expect("wait for node");
-        assert!(
-            output.status.success(),
-            "node JS test failed (status {:?})\nstdout:\n{}\nstderr:\n{}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
+        Some(child.wait_with_output().expect("wait for node"))
+    }
+
+    #[test]
+    fn a_scenario_that_never_completes_fails() {
+        let Some(output) = page_js_scenario_output("await new Promise(() => {});") else {
+            return;
+        };
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("never completed"));
     }
 
     #[test]
@@ -5416,6 +5541,349 @@ await settle();
 assert.equal(popOpen(), false);
 assert.match(panel(), /#1 was saved/);
 assert.equal(ids(), "1");
+"#,
+        );
+    }
+
+    #[test]
+    fn session_snapshots_do_not_overwrite_activity_reported_by_the_event_stream() {
+        run_page_js_scenario(
+            r#"
+const sess = {
+  session_id: "sess-o", guest_gen: 1, stream: true, watch_only: false,
+  can_annotate: false, activity: ".Login", display: { w: 1000, h: 2000 },
+};
+const polls = [];
+const h = createHarness({
+  fetch: (url) => String(url).includes("/api/sessions")
+    ? new Promise((resolve) => polls.push(resolve))
+    : new Promise(() => {}),
+});
+const snapshot = (extra) => ({
+  ok: true, status: 200,
+  json: async () => ({ sessions: [Object.assign({}, sess, extra)] }),
+});
+async function poll(extra) {
+  h.eval(`refresh()`);
+  polls.pop()(snapshot(extra));
+  await flushMicrotasks();
+}
+const activity = () => h.eval(`[liveActivity, current.activity, $("dactivity").textContent].join(" ")`);
+const all = (name) => [name, name, name].join(" ");
+h.eval(`openSession(${JSON.stringify(sess)})`);
+const events = h.createdEventSources[0];
+
+// Before the stream reports anything, a snapshot may move the view.
+await poll({ activity: ".Splash" });
+assert.equal(activity(), all(".Splash"));
+
+// A poll captured before the event, completing after it.
+h.eval(`refresh()`);
+const older = polls.pop();
+events.emit("ev", { kind: "activity", event: { kind: "activity", activity: ".Home" } });
+older(snapshot({ activity: ".Login" }));
+await flushMicrotasks();
+assert.equal(activity(), all(".Home"));
+// The registry trails the event, so a later poll is no newer evidence.
+await poll({ activity: ".Login" });
+assert.equal(activity(), all(".Home"));
+events.emit("state", { guest_gen: 1, connected: true, entry: { activity: ".Login" } });
+assert.equal(activity(), all(".Home"));
+
+// After any gap in the stream, snapshots resynchronize the view.
+const gaps = [
+  () => events.emit("lag", { missed: 3 }),
+  () => events.onerror(),
+  () => events.emit("state", { guest_gen: 1, connected: false, entry: {} }),
+];
+for (const [i, gap] of gaps.entries()) {
+  events.emit("ev", { kind: "activity", event: { activity: ".Home" } });
+  gap();
+  await poll({ activity: ".After" + i });
+  assert.equal(activity(), all(".After" + i));
+}
+events.emit("ev", { kind: "activity", event: { activity: ".Home" } });
+await poll({ activity: ".Disconnected", connected: false });
+assert.equal(activity(), all(".Disconnected"));
+"#,
+        );
+    }
+
+    #[test]
+    fn a_tree_sized_differently_from_the_live_display_stays_stale() {
+        run_page_js_scenario(
+            r#"
+const sess = {
+  session_id: "sess-d", guest_gen: 1, stream: false, watch_only: false,
+  can_annotate: true, activity: ".Main", display: { w: 1000, h: 2000 },
+};
+let treeDisplay = { w: 1000, h: 2000 };
+const h = createHarness({
+  fetch: async (url) => ({
+    ok: true, status: 200,
+    json: async () => String(url).includes("/tree")
+      ? { ok: true, activity: ".Main", display: treeDisplay,
+          tree: { nodes: [{ class: "V", bounds: "[500,900][700,1100]", visible: true, children: [] }] } }
+      : { ok: true, annotations: [], sessions: [sess] },
+  }),
+});
+await flushMicrotasks();
+h.eval(`openSession(${JSON.stringify(sess)}); frameSize = { w: 500, h: 1000 };`);
+h.advanceTimers(200);
+await flushMicrotasks();
+assert.equal(h.eval(`mirrorTreeValid`), true, "a scaled frame is not a size mismatch");
+for (const size of [{ w: 1200, h: 2400 }, { w: 1000, h: 2400 }, { w: 800, h: 2000 }]) {
+  treeDisplay = size;
+  h.eval(`fetchTreeNow()`);
+  await flushMicrotasks();
+  assert.equal(h.eval(`mirrorTreeValid`), false, JSON.stringify(size));
+  assert.equal(h.eval(`mirrorNodes.length`), 0);
+}
+// Accepted once the live display reports the same size.
+h.eval(`display = { w: 800, h: 2000 }`);
+h.advanceTimers(400);
+await flushMicrotasks();
+assert.equal(h.eval(`mirrorTreeValid`), true);
+"#,
+        );
+    }
+
+    #[test]
+    fn copy_stays_disabled_while_any_clear_is_pending() {
+        run_annot_scenario(
+            r#"
+await start(item(1, "one"));
+const copyAll = h.getEl("btn-annot-copy-all"), copyTool = h.getEl("btn-annot-copy");
+const disabled = () => [copyAll.disabled, copyTool.disabled];
+async function sendClear() {
+  h.eval(`clearAnnotations()`);
+  await settle();
+  return take("POST");
+}
+async function reload(...items) {
+  h.eval(`setAsideTab("annotations")`);
+  await settle();
+  take("GET").resolve(list(...items));
+  await settle();
+}
+const first = await sendClear();
+assert.deepEqual(disabled(), [true, true], "first Clear pending");
+const second = await sendClear();
+first.resolve(reply(200, { ok: true, cleared: 1 }));
+await settle();
+take("GET").resolve(list(item(2, "two")));
+await settle();
+assert.equal(ids(), "2");
+assert.deepEqual(disabled(), [true, true], "a list cannot verify while a Clear is pending");
+await reload(item(2, "two"));
+assert.deepEqual(disabled(), [true, true]);
+// The rejected second Clear leaves the earlier mark; a fresh list lifts it.
+second.resolve(reply(400, { ok: false, error: "no" }));
+await settle();
+take("GET").resolve(list(item(2, "two")));
+await settle();
+assert.deepEqual(disabled(), [false, false]);
+
+// A reply for a session that is gone does not disturb the next one's count.
+const stale = await sendClear();
+await start(item(1, "one"));
+const live = await sendClear();
+stale.resolve(reply(200, { ok: true }));
+await settle();
+assert.equal(h.eval(`annotClearsPending`), 1);
+assert.deepEqual(disabled(), [true, true]);
+"#,
+        );
+    }
+
+    #[test]
+    fn comment_edited_while_add_is_pending_is_kept() {
+        run_annot_scenario(
+            r#"
+await start();
+draft("sent text");
+await add();
+const first = take("POST");
+h.getEl("annot-comment").value = "edited while pending";
+const saved = item(1, "sent text", { request_id: first.body.request_id });
+first.resolve(reply(200, { ok: true, annotation: saved }));
+await settle();
+take("GET").resolve(list(saved));
+await settle();
+assert.equal(popOpen(), true);
+assert.equal(h.getEl("annot-comment").value, "edited while pending");
+assert.match(popErr(), /saved as #1/);
+assert.equal(h.getEl("annot-submit").disabled, false);
+assert.equal(ids(), "1");
+await add();
+const second = take("POST");
+assert.equal(second.body.comment, "edited while pending");
+assert.notEqual(second.body.request_id, first.body.request_id);
+// Unchanged text closes the draft.
+second.resolve(reply(200, { ok: true, annotation: item(2, "edited while pending") }));
+await settle();
+assert.equal(popOpen(), false);
+"#,
+        );
+    }
+
+    #[test]
+    fn unconfirmed_resolve_or_delete_excludes_only_that_item_from_copy() {
+        run_annot_scenario(
+            r#"
+const copied = [];
+h.ctx.navigator.clipboard = { writeText: (t) => { copied.push(t); return Promise.resolve(); } };
+const one = item(1, "first comment"), two = item(2, "second comment");
+await start(one, two);
+const copyAll = h.getEl("btn-annot-copy-all");
+const rows = () => h.getEl("annot-list").children;
+const rowCopy = (li) => li.children[li.children.length - 1].children[0];
+async function copyEverything() {
+  copied.length = 0;
+  copyAll.click();
+  h.getEl("btn-annot-copy").click();
+  await settle();
+  return copied.join("\n");
+}
+for (const [call, method] of [["resolveAnnotation(1)", "POST"], ["deleteAnnotation(1)", "DELETE"]]) {
+  h.eval(call);
+  await settle();
+  take(method).reject(lost());
+  await settle();
+  take("GET").reject(lost());
+  await settle();
+  assert.match(panel(), /Copy excludes #1/);
+  assert.equal(rowCopy(rows()[0]).disabled, true, call);
+  assert.equal(rowCopy(rows()[1]).disabled, false, call);
+  const text = await copyEverything();
+  assert.doesNotMatch(text, /first comment/, call);
+  assert.match(text, /second comment/, call);
+  h.eval(`setAsideTab("annotations")`);
+  await settle();
+  take("GET").resolve(list(one, two));
+  await settle();
+  assert.equal(rowCopy(rows()[0]).disabled, false, "confirmed by a newer list");
+  assert.match(await copyEverything(), /first comment/);
+}
+// With nothing else open, Copy All is disabled.
+h.eval(`annotItems = [annotItems[0]]; deleteAnnotation(1)`);
+await settle();
+take("DELETE").reject(lost());
+await settle();
+assert.equal(copyAll.disabled, true);
+assert.equal(h.getEl("btn-annot-copy").disabled, true);
+"#,
+        );
+    }
+
+    #[test]
+    fn late_add_reply_cannot_restore_a_deleted_annotation() {
+        run_annot_scenario(
+            r#"
+await start();
+async function pendingAdd(comment) {
+  draft(comment);
+  await add();
+  return take("POST");
+}
+async function reload(...items) {
+  h.eval(`setAsideTab("annotations")`);
+  await settle();
+  take("GET").resolve(list(...items));
+  await settle();
+}
+// 1. Listed, then deleted, before the Add reply; the final reload fails.
+let post = await pendingAdd("one");
+await reload(item(1, "one"));
+h.eval(`deleteAnnotation(1)`);
+await settle();
+take("DELETE").resolve(reply(200, { ok: true }));
+await settle();
+take("GET").resolve(list());
+await settle();
+post.resolve(reply(200, { ok: true, annotation: item(1, "one") }));
+await settle();
+assert.equal(ids(), "");
+assert.match(panel(), /#1 was saved and has since been removed/);
+take("GET").reject(lost());
+await settle();
+assert.equal(ids(), "");
+
+// 2. A list without it was applied while pending: shown, not yet copyable.
+h.eval(`closeAnnotPopover()`);
+post = await pendingAdd("two");
+await reload();
+post.resolve(reply(200, { ok: true, annotation: item(2, "two") }));
+await settle();
+take("GET").reject(lost());
+await settle();
+assert.equal(ids(), "2");
+assert.equal(h.getEl("btn-annot-copy-all").disabled, true);
+await reload(item(2, "two"));
+assert.equal(h.getEl("btn-annot-copy-all").disabled, false);
+
+// 3. An ordinary Add is copyable at once.
+draft("three");
+await add();
+take("POST").resolve(reply(200, { ok: true, annotation: item(3, "three") }));
+await settle();
+assert.equal(ids(), "2,3");
+assert.equal(h.eval(`isAnnotCopyable(3)`), true);
+"#,
+        );
+    }
+
+    #[test]
+    fn exported_box_and_draw_annotations_keep_their_selected_bounds() {
+        run_annot_scenario(
+            r#"
+const view = { class: "android.widget.Button", bounds: [0, 0, 400, 200], clickable: true };
+const block = (kind, nodes) => h.eval(`formatAnnotationBlock(${JSON.stringify(
+  item(1, "c", { kind, nodes, bounds: [11, 22, 33, 44] }))})`);
+for (const kind of ["box", "draw"]) {
+  const text = block(kind, [view, view]);
+  assert.ok(text.includes("- **Bounds:** `[11,22,33,44]`"), text);
+  assert.ok(text.includes("[0,0,400,200]"), text);
+  assert.ok(text.includes("Other intersecting views"), text);
+}
+assert.ok(block("element", []).includes("- **Bounds:** `[11,22,33,44]`"));
+assert.ok(!block("element", [view]).includes("**Bounds:**"));
+"#,
+        );
+    }
+
+    #[test]
+    fn copied_is_reported_only_when_a_clipboard_write_succeeds() {
+        run_page_js_scenario(
+            r#"
+const h = createHarness();
+const button = h.getEl("copy-button");
+let textareas = 0;
+async function copy() {
+  button.textContent = "Copy";
+  h.eval(`copyTextToClipboard("t", $("copy-button"), "Copy", "Copied!")`);
+  await flushMicrotasks();
+  textareas = h.ctx.document.body.children.filter((c) => c.tagName === "TEXTAREA").length;
+  return button.textContent;
+}
+const rejecting = { writeText: () => Promise.reject(new Error("denied")) };
+const exec = {
+  succeeds: () => true,
+  refuses: () => false,
+  throws: () => { throw new Error("no"); },
+};
+for (const clipboard of [undefined, rejecting]) {
+  h.ctx.navigator.clipboard = clipboard;
+  for (const [name, fn] of Object.entries(exec)) {
+    h.ctx.document.execCommand = fn;
+    assert.equal(await copy(), name === "succeeds" ? "Copied!" : "Copy failed", name);
+    assert.equal(textareas, 0, "the helper textarea is removed");
+    h.advanceTimers(1500);
+    assert.equal(button.textContent, "Copy");
+  }
+}
+h.ctx.navigator.clipboard = { writeText: () => Promise.resolve() };
+assert.equal(await copy(), "Copied!");
 "#,
         );
     }
