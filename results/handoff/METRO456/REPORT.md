@@ -222,3 +222,30 @@ Verification (`TMPDIR` unset): `-p acos-verify` 210 lib + 55 `tests/scenarios.rs
 
 The live-session rule for unnamed frames has unit coverage only: the redbox run symbolicates through the scenario
 runner's own dev server.
+
+## Incomplete-fix follow-up (review replies 4730063705, 4730064096, 4730065524, 2026-11-29)
+
+- `assert_js_error` with `timeout_ms`: expiry is checked before the screen read and again before the log fetch, and
+  both get the remaining budget as their wait (`Backend::set_read_timeout`; the ART engine caps its command timeout
+  with it and drops the late reply by `req_id`). A read that was cut off or never started leaves the last in-time
+  verdict standing. Without one the step times out, except `none: true` over an error it already saw, which fails.
+- An error-level `ReactNativeJS` record that opens like a printed error under an unknown name (`[A: x], [B: y]`,
+  `[My Failure: x]`) is a JS error with a best-effort name and message.
+
+Verification (`TMPDIR` unset): `cargo build --workspace` ok; `-p acos-verify` 212 lib + 55 `tests/scenarios.rs`;
+`-p acos-cli --bin acos` 285; `-p acos-mcp --test docs --test guide --test documentation_args` 1 + 14 + 4;
+`check-layout.sh` ok.
+
+| scenario (live, ART + Metro) | status | steps | wall (ms) | key details |
+|---|---|---|---|---|
+| `scenarios/metro-redbox.yaml` | pass | 19/19 | 8769 | `ReferenceError`, `kind: fatal`, `App.js:32` col 23, `react native logbox` |
+| `scenarios/metro-reload.yaml` | pass | 12/12 | 5704 | no `rn` block |
+
+Limits:
+
+- The read timeout bounds the wait for the answer; the guest still finishes the command. Engines that cannot cut a
+  read short keep a no-op, and their late evidence never passes.
+- Evidence-only reads outside the assertion (the refresh of a failed step's one-node tree, the end-of-run screen
+  read) keep the session timeout.
+- A custom error with an empty message prints as `[Name]`, which cannot be told from text, and is not counted unless
+  the name ends in `Error` or `Exception`.

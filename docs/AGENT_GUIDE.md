@@ -1015,7 +1015,10 @@ Rules and lifecycle guarantees:
   the text as `message`, an empty `name`, no frames and `kind: soft`.
   `console.log` / `console.warn` of an error never counts. An error-level line
   that starts with `[SomeError: ...` counts even when its brackets could be
-  read as several values: `name` and `message` are then best-effort.
+  read as several values: `name` and `message` are then best-effort. So does a
+  custom name (`[A: ...`; one with spaces or punctuation, like
+  `[My Failure: ...]`, only when the line also ends with `]` or `}`), which also
+  means a `console.error` string written in that shape counts.
 
   ```yaml
   - dev_server: {op: edit, file: App.js, find: "return (", replace: "return (("}
