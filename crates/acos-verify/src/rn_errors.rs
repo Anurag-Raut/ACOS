@@ -103,9 +103,10 @@ pub fn parse_logs_located(records: &[LogRecord]) -> ParsedLogs {
 /// request by itself: the port is one the host named for the session
 /// (`configured`: `debug_http_host`) or opened to it (`opened`: the `hostport`
 /// opt-ins). A frame's bundle URL only **selects** among those, from the error's
-/// own frames (a later log line naming another server has no say). Frames that
-/// name no server use the configured port, or the only opened one. `Err` says
-/// why no request may be made.
+/// own frames (a later log line naming another server has no say). A frame that
+/// still needs mapping and names no server may use the configured port only: an
+/// opened port does not say which Metro served that bundle. `Err` says why no
+/// request may be made.
 pub fn authorized_metro_port(
     error: &JsError,
     configured: Option<u16>,
@@ -123,20 +124,25 @@ pub fn authorized_metro_port(
             return Err("metro not asked: the frames name different dev-server ports".to_string());
         }
     }
+    // A frame that still needs mapping and says nothing about its server.
+    let unnamed = error.frames.iter().any(|frame| {
+        frame.line.is_some()
+            && !is_source_frame(frame)
+            && !frame.file.as_deref().is_some_and(|file| file.contains("://"))
+    });
     match named {
-        Some(port) if configured == Some(port) || opened.contains(&port) => Ok(port),
-        Some(port) => Err(format!(
+        Some(port) if configured != Some(port) && !opened.contains(&port) => Err(format!(
             "metro not asked: port {port} is not this session's dev server (open it with `acos_net {{action: hostport, port: {port}}}`)"
         )),
-        None => configured
-            .or(match opened {
-                [only] => Some(*only),
-                _ => None,
-            })
-            .ok_or_else(|| {
-                "metro not asked: the frames name no dev server and the session has no single configured or opened port"
-                    .to_string()
-            }),
+        // one request goes to one port, so it must be right for every frame
+        Some(port) if unnamed && configured != Some(port) => Err(format!(
+            "metro not asked: some frames name no dev server, and port {port} is not the session's configured `debug_http_host`"
+        )),
+        Some(port) => Ok(port),
+        None => configured.ok_or_else(|| {
+            "metro not asked: the frames name no dev server and the session has no configured `debug_http_host`"
+                .to_string()
+        }),
     }
 }
 
@@ -1524,12 +1530,23 @@ mod tests {
         }
         let two = error(&[Some(a), Some("http://localhost:3000/index.bundle")]);
         assert!(authorized_metro_port(&two, Some(8081), &[3000]).is_err());
-        // no server named: the configured port, or the single opened one
+        // no server named: only the configured port, never an opened one
         let bare = error(&[None, Some("index.bundle")]);
         assert_eq!(authorized_metro_port(&bare, Some(8081), &[3000]), Ok(8081));
-        assert_eq!(authorized_metro_port(&bare, None, &[3000]), Ok(3000));
-        assert!(authorized_metro_port(&bare, None, &[]).is_err());
-        assert!(authorized_metro_port(&bare, None, &[3000, 8081]).is_err());
+        for opened in [vec![], vec![3000], vec![3000, 8081]] {
+            let refused = authorized_metro_port(&bare, None, &opened).unwrap_err();
+            assert!(refused.contains("no configured `debug_http_host`"), "{refused}");
+        }
+        // named and unnamed together: the named port must be the configured one
+        let mixed = error(&[Some(a), Some("index.bundle")]);
+        assert_eq!(authorized_metro_port(&mixed, Some(8081), &[]), Ok(8081));
+        for configured in [None, Some(3000)] {
+            let refused = authorized_metro_port(&mixed, configured, &[8081]).unwrap_err();
+            assert!(refused.contains("some frames name no dev server"), "{refused}");
+        }
+        // a frame that is already a source position needs no server
+        let with_source = error(&[Some(a), Some("App.js")]);
+        assert_eq!(authorized_metro_port(&with_source, None, &[8081]), Ok(8081));
     }
 
     /// Some other widget's error-shaped text is not the redbox's title.

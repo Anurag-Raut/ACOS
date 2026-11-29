@@ -1042,7 +1042,9 @@ Rules and lifecycle guarantees:
   answers for the bundle it serves at that moment. When neither works the
   frames are left as they are with `symbolicated: false` and a reason
   (`no metro configured`, `symbolicate_unreachable: ...`, `no map: ...`), never a
-  guessed position. Columns follow Metro's convention (0-based).
+  guessed position. On a live session, frames that name no server are mapped
+  only through the configured `debug_http_host`; an opened `hostport` alone is
+  not enough. Columns follow Metro's convention (0-based).
 * **Reload and the dev menu without a shake.** `dev_server: {op: reload}` is
   Metro's `POST /reload` and `{op: dev_menu}` Metro's `devMenu` broadcast (the
   CLI's `r` and `d`). On a live session (any Metro, or none),

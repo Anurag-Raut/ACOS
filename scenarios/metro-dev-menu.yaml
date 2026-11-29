@@ -1,0 +1,79 @@
+version: 1
+name: metro-dev-menu
+description: >-
+  METRO5: React Native's dev menu without a shake, by both routes. A debug RN app
+  renders Metro's bundle; `service_ctl {module: react_native, op: dev_menu}`
+  (the focused window handles KEYCODE_MENU, with Metro seeing one app) opens the
+  menu, Back closes it, and Metro's own `devMenu` broadcast
+  (`dev_server: {op: dev_menu}`, the CLI's `d`) opens it again. The visible
+  "Reload" entry is the proof each time: `handled: true` alone is only the
+  window's answer.
+app: fixtures/build/apps/rn-debug.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: network
+    profile: real
+expectation: pass
+needs_env: [pasta, metro]
+expectation_reason: >-
+  The Metro dev server runs on the host and reaches the guest through the
+  network:real relay; without pasta or node+Metro the arm cannot be honest.
+budgets:
+  memory_mib: 512
+  wall_ms: 600000
+steps:
+  - dev_server:
+      op: start
+      project: fixtures/apps/rn-hello-dev
+      port: 8081
+      debug_http_host: true
+      timeout_ms: 180000
+
+  - launch:
+      activity: dev.acos.fixtures.rnhello/.MainActivity
+      clear_state: true
+      settle_timeout_ms: 120000
+
+  - assert_text:
+      selector: {text: {exact: "Hello ACOS"}}
+      text: {exact: "Hello ACOS"}
+      timeout_ms: 120000
+
+  - service_ctl:
+      module: react_native
+      op: dev_menu
+      args: {metro_port: 8081}
+      expect: {handled: true, metro_dev_menu: {apps_connected: 1}}
+
+  - wait_for:
+      selector: {text: {contains: "Reload"}}
+      timeout_ms: 20000
+
+  - key: {key: back}
+
+  - wait_for:
+      selector: {text: {exact: "Hello ACOS"}}
+      timeout_ms: 20000
+
+  - dev_server: {op: dev_menu}
+
+  - wait_for:
+      selector: {text: {contains: "Reload"}}
+      timeout_ms: 20000
+
+  - dev_server: {op: stop}
+
+  - assert_no_crash: {}
