@@ -510,8 +510,8 @@ A step is a **one-key map**. Valid keys:
 | `set_permission` | `permission`, `state: grant\|deny\|revoke\|reset` |
 | `set_locale` / `set_density` / `set_theme` / `set_time` | `locale` / `density_dpi` / `theme` / `timestamp` |
 | `service_ctl` | `module`, `op` (`attach`/`detach`/a module control op), optional `profile`+`config` (attach), `args` (control arguments), `expect` (a JSON subset the reply must contain — this is what makes the op an assertion) |
-| `dev_server` | `op` (`start`\|`edit`\|`wait_serves`\|`fast_refresh`\|`reload`\|`dev_menu`\|`stop`) — drives a run-owned host Metro server for a React Native dev loop (`needs_env: [pasta, metro]`); `start` copies `project`, opens the relay host-loopback opt-in (`expose_to_guest`, default `true`), optionally writes the app's `debug_http_host = localhost:<port>` before the guest boots (`debug_http_host: true`, must precede `launch`), and waits for `/status`; `edit` edits only the copy; `fast_refresh` (default) waits for Metro to serve the edit for `/hot` delivery; `reload` sends best-effort `POST /reload`; `dev_menu` opens the RN dev menu without a shake (Metro `/message` broadcast `devMenu`; fails when no app is connected); `stop` terminates Metro and deletes the copy (also enforced automatically on every exit path, failure, or timeout) |
-| `assert_js_error` | the React Native JS error (redbox / LogBox / `ExceptionsManager`) in scope: `name` (exact), `message` (substring), `file` (frame file suffix) + `line`, `symbolicated`; or `none: true` (no error, e.g. after a fix + reload — usually with `since_previous_step: true`, or `since_last_js_assert: true` when the fix spans several steps); or `bundle_unreachable: true`. Optional `timeout_ms` waits until the whole assertion holds, source frame included. An unreachable bundle fails a JS-error assertion as `BUNDLE_UNREACHABLE` (blocked), never as a JS fail |
+| `dev_server` | `op` (`start`\|`edit`\|`wait_serves`\|`fast_refresh`\|`reload`\|`dev_menu`\|`stop`) — drives a run-owned host Metro server for a React Native dev loop (`needs_env: [pasta, metro]`); `start` copies `project`, opens the relay host-loopback opt-in (`expose_to_guest`, default `true`), optionally writes the app's `debug_http_host = localhost:<port>` before the guest boots (`debug_http_host: true`, must precede `launch`), and waits for `/status`; `edit` edits only the copy; `fast_refresh` (default) waits for Metro to serve the edit for `/hot` delivery; `reload` sends best-effort `POST /reload`; `dev_menu` opens the RN dev menu without a shake (Metro `/message` broadcast `devMenu`; fails when no React Native app is connected); `stop` terminates Metro and deletes the copy (also enforced automatically on every exit path, failure, or timeout) |
+| `assert_js_error` | the React Native JS error (redbox / LogBox / `ExceptionsManager`) in scope: `name` (exact), `message` (substring), `file` (frame file suffix) + `line`, `symbolicated`; or `none: true` (no error, e.g. after a fix + reload — usually with `since_previous_step: true`, or `since_last_js_assert: true` when the fix spans several steps); or `bundle_unreachable: true`. Optional `timeout_ms` waits until the whole assertion holds, source frame included; no read starts after it, and evidence completed later never passes the step (without it, one read). An unreachable bundle fails a JS-error assertion as `BUNDLE_UNREACHABLE` (blocked), never as a JS fail |
 | `assert_tree` | `record: <label>` (remember the UI tree node count) or `not_grown_since: <label>` (assert node count `<=` the recorded count so a stale/doubled root fails), optional `timeout_ms`, `settle` |
 | `call_activity_method` | only for debuggable, source-owned builds with an injected hook |
 
@@ -1013,7 +1013,9 @@ Rules and lifecycle guarantees:
   `console.error(error)` (LogBox shows only a toast), and the live `acos_logs`
   reply, which reads the log alone. A thrown non-`Error` (`throw 'text'`) has
   the text as `message`, an empty `name`, no frames and `kind: soft`.
-  `console.log` / `console.warn` of an error never counts.
+  `console.log` / `console.warn` of an error never counts. An error-level line
+  that starts with `[SomeError: ...` counts even when its brackets could be
+  read as several values: `name` and `message` are then best-effort.
 
   ```yaml
   - dev_server: {op: edit, file: App.js, find: "return (", replace: "return (("}
@@ -1049,7 +1051,11 @@ Rules and lifecycle guarantees:
   registers) and `op: "dev_menu"` sends `KEYCODE_MENU` (what `Ctrl+M` / `adb shell
   input keyevent 82` do); `args: {metro_port: 8081}` also sends the Metro
   command. A reload nobody receives is `UNSUPPORTED_RN` (a release build, or not
-  React Native), never a pass. Read the menu's items with `acos_observe_tree`.
+  React Native), never a pass. `dev_menu` fails unless the focused window handled
+  the key or Metro had a React Native app to send to; `handled: true` is the
+  window's answer, not proof the menu opened, so read its items with
+  `acos_observe_tree`. A scenario spells the same controls `service_ctl:
+  {module: react_native, op: reload}` (no `services:` entry needed).
 * **Host preflight.** `acos doctor` includes a `metro` check using the same
   rule as `dev_server: start` (Node.js on `PATH` plus a `node_modules` containing
   `react-native/cli.js` and `metro/`). Missing Node or Metro is reported clearly

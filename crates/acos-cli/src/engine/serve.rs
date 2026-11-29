@@ -3937,6 +3937,29 @@ const RN_LOGS_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
 /// the shared memo lock.
 const RN_LOGS_BUDGET: std::time::Duration = std::time::Duration::from_secs(4);
 
+/// Per-read/write bound on the relay status query made for `acos_logs`.
+const RN_RELAY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// `memo`'s lock, or `None` when it is still held at `deadline`.
+fn lock_until<T>(
+    memo: &Mutex<T>,
+    deadline: std::time::Instant,
+) -> Option<std::sync::MutexGuard<'_, T>> {
+    loop {
+        match memo.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return None;
+                }
+                std::thread::sleep(left.min(std::time::Duration::from_millis(5)));
+            }
+        }
+    }
+}
+
 /// Parse a `localhost:<port>` or `127.0.0.1:<port>` setting into its port.
 fn loopback_host_port(value: &str) -> Option<u16> {
     let (host, port) = value.trim().rsplit_once(':')?;
@@ -4009,7 +4032,10 @@ impl PendingRn {
                 || acos_netd::enabled();
             let opened = if has_network {
                 let relay_session = format!("acos-{}", session.session_id());
+                // The session lock is held here: a stalled relay must not hold
+                // it. No answer means no opened port, never a guessed one.
                 acos_netd::client::Client::connect_raw()
+                    .and_then(|c| c.with_io_timeout(RN_RELAY_TIMEOUT))
                     .and_then(|mut c| c.status())
                     .ok()
                     .and_then(|st| {
@@ -4029,30 +4055,53 @@ impl PendingRn {
         Self::from_records(records, configured, &opened)
     }
 
-    /// Symbolicate (or recall) the error and put the block into `reply["rn"]`.
+    /// Symbolicate (or recall) the error and put the block into `reply["rn"]`,
+    /// within [`RN_LOGS_BUDGET`].
     fn finish(
+        self,
+        memo: &Mutex<acos_verify::symbolicate::SymbolicationMemo>,
+        reply: &mut Value,
+    ) {
+        self.finish_within(RN_LOGS_BUDGET, memo, reply);
+    }
+
+    /// [`PendingRn::finish`] under one deadline that covers both waits for the
+    /// shared memo and the Metro requests.
+    fn finish_within(
         mut self,
+        budget: std::time::Duration,
         memo: &Mutex<acos_verify::symbolicate::SymbolicationMemo>,
         reply: &mut Value,
     ) {
         if let Some(error) = self.state.js_error.as_mut() {
-            // Start the budget before locking `memo`, then release `memo`
+            // Start the budget before locking `memo`, and release `memo`
             // during Metro I/O so another poll's memo hit never stalls behind
             // an unrelated slow Metro.
-            let deadline = std::time::Instant::now() + RN_LOGS_BUDGET;
-            let recalled = memo
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .recall(&self.symbolicator, self.occurrence, error, RN_LOGS_RETRY);
-            if !recalled {
-                let asked = error.clone();
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                self.symbolicator.budget = Some(remaining);
-                self.symbolicator.symbolicate(error);
-                if !remaining.is_zero() {
-                    memo.lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remember(&self.symbolicator, self.occurrence, asked, error);
+            let deadline = std::time::Instant::now() + budget;
+            let recalled = lock_until(memo, deadline).map(|mut memo| {
+                memo.recall(&self.symbolicator, self.occurrence, error, RN_LOGS_RETRY)
+            });
+            match recalled {
+                Some(true) => {}
+                None => {
+                    if !error.symbolicated {
+                        error.symbolication_reason = Some(
+                            "the symbolication memo stayed busy past the time budget".to_string(),
+                        );
+                    }
+                }
+                Some(false) => {
+                    let asked = error.clone();
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    self.symbolicator.budget = Some(left);
+                    self.symbolicator.symbolicate(error);
+                    // Only a real attempt is remembered. Metro may have used the
+                    // whole budget: then the memo is taken only if it is free.
+                    if !left.is_zero() {
+                        if let Some(mut memo) = lock_until(memo, deadline) {
+                            memo.remember(&self.symbolicator, self.occurrence, asked, error);
+                        }
+                    }
                 }
             }
         }
@@ -7368,6 +7417,89 @@ mod tests {
         assert_eq!(*requests.lock().unwrap(), 2);
     }
 
+    /// One `/symbolicate` answer, sent only once the returned sender fires; the
+    /// receiver fires when the request has arrived.
+    fn gated_metro() -> (u16, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (asked_tx, asked) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = [0u8; 1024];
+            let _ = stream.read(&mut head);
+            let _ = asked_tx.send(());
+            let _ = released.recv_timeout(std::time::Duration::from_secs(10));
+            let body =
+                json!({"stack": [{"file": "App.js", "lineNumber": 26, "column": 4}]}).to_string();
+            let _ = stream.write_all(
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+                    .as_bytes(),
+            );
+        });
+        (port, asked, release)
+    }
+
+    /// METRO6: a `memo` held past the budget never holds an `acos_logs` poll,
+    /// before the Metro request or after it.
+    #[test]
+    fn pending_rn_finish_gives_up_on_a_busy_memo_at_its_deadline() {
+        use super::PendingRn;
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let record = |port| acos_verify::backend::LogRecord {
+            seq: 1,
+            timestamp_ms: 1,
+            level: LogLevel::Error,
+            tag: "ReactNativeJS".to_string(),
+            message: format!("TypeError: x\n    at onPress (http://localhost:{port}/index.bundle?platform=android:1:120)"),
+        };
+        let wait = Duration::from_secs(5);
+        let poll = |memo: Arc<Mutex<acos_verify::symbolicate::SymbolicationMemo>>, port, budget| {
+            let (done, reply) = std::sync::mpsc::channel();
+            let line = record(port);
+            std::thread::spawn(move || {
+                let mut reply = json!({});
+                PendingRn::from_records(&[line], Some(port), &[])
+                    .unwrap()
+                    .finish_within(budget, &memo, &mut reply);
+                let _ = done.send(reply);
+            });
+            reply
+        };
+
+        // held before the poll: no request, an honest reason, back on time
+        let (port, asked, _release) = gated_metro();
+        let memo = Arc::new(Mutex::new(acos_verify::symbolicate::SymbolicationMemo::default()));
+        let held = memo.lock().unwrap();
+        let started = Instant::now();
+        let reply = poll(Arc::clone(&memo), port, Duration::from_millis(100))
+            .recv_timeout(wait)
+            .expect("the poll returns while the memo is still held");
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert_eq!(reply["rn"]["js_error"]["symbolicated"], json!(false));
+        assert!(reply["rn"]["js_error"]["symbolication_reason"]
+            .as_str()
+            .unwrap()
+            .contains("memo stayed busy"));
+        assert!(asked.try_recv().is_err(), "Metro is not asked after the budget");
+        drop(held);
+
+        // taken while Metro is being asked: the answer still arrives on time
+        let (port, asked, release) = gated_metro();
+        let reply = poll(Arc::clone(&memo), port, Duration::from_millis(1500));
+        asked.recv_timeout(wait).expect("Metro asked");
+        let held = memo.lock().unwrap();
+        release.send(()).unwrap();
+        let reply = reply
+            .recv_timeout(wait)
+            .expect("the poll returns while the memo is still held");
+        assert_eq!(reply["rn"]["js_error"]["symbolicated"], json!(true), "{reply}");
+        drop(held);
+    }
+
     /// METRO6: `PendingRn::finish` starts the budget before locking `memo` and
     /// releases `memo` before talking to Metro, so a memo hit never waits behind
     /// another poll's slow Metro request.
@@ -7377,14 +7509,8 @@ mod tests {
         use std::io::Write;
         use std::sync::{Arc, Mutex};
 
-        let slow_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let slow_port = slow_listener.local_addr().unwrap().port();
-        std::thread::spawn(move || {
-            let mut held = Vec::new();
-            for stream in slow_listener.incoming().flatten() {
-                held.push(stream);
-            }
-        });
+        // A Metro that says when it was asked and answers only when released.
+        let (slow_port, slow_asked, release_slow) = gated_metro();
 
         let fast_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let fast_port = fast_listener.local_addr().unwrap().port();
@@ -7415,21 +7541,27 @@ mod tests {
         assert_eq!(warm_reply["rn"]["js_error"]["symbolicated"], json!(true));
 
         let slow_memo = Arc::clone(&memo);
-        let slow_handle = std::thread::spawn(move || {
+        let (slow_done, slow_reply) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
             let mut reply = json!({});
-            let mut pending = PendingRn::from_records(&[record(2, slow_port)], Some(slow_port), &[]).unwrap();
-            pending.symbolicator.timeout = std::time::Duration::from_millis(300);
+            let mut pending =
+                PendingRn::from_records(&[record(2, slow_port)], Some(slow_port), &[]).unwrap();
+            pending.symbolicator.timeout = std::time::Duration::from_secs(10);
             pending.finish(&slow_memo, &mut reply);
-            reply
+            let _ = slow_done.send(reply);
         });
-        std::thread::sleep(std::time::Duration::from_millis(30));
+        let wait = std::time::Duration::from_secs(5);
+        slow_asked.recv_timeout(wait).expect("the slow poll reached Metro");
         let started = std::time::Instant::now();
         let mut hit_reply = json!({});
         PendingRn::from_records(&[record(1, fast_port)], Some(fast_port), &[])
             .unwrap()
             .finish(&memo, &mut hit_reply);
-        assert!(started.elapsed() < std::time::Duration::from_millis(150), "{:?}", started.elapsed());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "{:?}", started.elapsed());
         assert_eq!(hit_reply["rn"]["js_error"]["symbolicated"], json!(true));
-        let _ = slow_handle.join();
+        assert!(slow_reply.try_recv().is_err(), "the slow poll is still waiting for Metro");
+        release_slow.send(()).unwrap();
+        let slow = slow_reply.recv_timeout(wait).expect("the released poll ends");
+        assert_eq!(slow["rn"]["js_error"]["symbolicated"], json!(true), "{slow}");
     }
 }

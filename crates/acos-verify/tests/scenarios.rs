@@ -2908,6 +2908,39 @@ steps:
     assert!(std::net::TcpStream::connect(("127.0.0.1", 18082)).is_err());
 }
 
+/// A deferred session boots on its first read, so a run that fails before
+/// `launch` is never refreshed just to describe a React Native error.
+#[test]
+fn a_dev_server_failure_before_launch_never_reads_the_screen() {
+    let scenario = js_error_scenario("")
+        .steps
+        .into_iter()
+        .next()
+        .expect("launch step");
+    let yaml = r#"
+version: 1
+name: dev-server-before-launch
+app: fixtures/build/apps/hello-views.apk
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+needs_env: [metro]
+expectation_reason: host needs node and Metro
+expectation: pass
+steps:
+  - dev_server: {op: start, project: fixtures/apps/does-not-exist, port: 18083, expose_to_guest: false}
+"#;
+    let mut failing = Scenario::from_yaml_str(yaml).expect("valid scenario");
+    failing.steps.push(scenario);
+    let artifacts = scratch("dev-server-before-launch");
+    let mut backend = RnLogs::new(Vec::new());
+    backend.screen = Some((Vec::new(), 0));
+    let outcome = run_log_scenario(&failing, &artifacts, &mut backend);
+    let _ = std::fs::remove_dir_all(&artifacts);
+    assert_ne!(outcome.verdict.verdict, Status::Pass);
+    assert_eq!(outcome.verdict.steps.len(), 1);
+    assert_eq!(backend.refreshes, 0);
+}
+
 // ---------------------------------------------------------------------------
 // METRO4: `assert_js_error` end to end — a JS error is data, an unreachable
 // bundle is a distinct BUNDLE_UNREACHABLE (blocked, never a JS fail), and
@@ -2921,6 +2954,7 @@ struct RnLogs {
     /// `Some((dialog, n))`: the backend has a UI tree, and it shows `dialog` on
     /// the first `n` reads, then an empty screen.
     screen: Option<(Vec<UiNode>, usize)>,
+    refreshes: usize,
 }
 
 impl RnLogs {
@@ -2937,6 +2971,7 @@ impl RnLogs {
             inner: ScriptedLogs::new(lines),
             levels,
             screen: None,
+            refreshes: 0,
         }
     }
 }
@@ -2964,6 +2999,7 @@ impl Backend for RnLogs {
         self.inner.launch(request)
     }
     fn refresh(&mut self) -> Result<SessionObservation, BackendError> {
+        self.refreshes += 1;
         let mut observation = slice_observation(1, 0, b"", true);
         if let Some((dialog, reads)) = &mut self.screen {
             observation.tree.nodes = if *reads > 0 { dialog.clone() } else { vec![] };
