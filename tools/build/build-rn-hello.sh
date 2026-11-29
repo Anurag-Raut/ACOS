@@ -290,7 +290,15 @@ stage_native_libs() {
     while IFS= read -r dep; do
         [ -f "$dep" ] || dep="$ROOT/$dep"
         case "$dep" in
-            *.aar) unzip -o -j -q "$dep" "jni/$abi_dir/*.so" -d "$dest" 2>/dev/null || true ;;
+            *.aar)
+                # An AAR without libraries for this ABI is fine; one that cannot
+                # be listed or extracted would leave the APK incomplete.
+                local members
+                members="$(unzip -Z1 "$dep")" || die "cannot list $dep"
+                if grep -q "^jni/$abi_dir/.*\.so$" <<<"$members"; then
+                    unzip -o -j -q "$dep" "jni/$abi_dir/*.so" -d "$dest" ||
+                        die "cannot extract jni/$abi_dir libraries from $dep"
+                fi ;;
         esac
     done < "$WORK/deps.txt"
     unzip -o -j -q "$REACT_AAR"  "jni/$abi_dir/*" -d "$dest"
@@ -351,7 +359,7 @@ fi
 # 5. verify
 # ---------------------------------------------------------------------------
 log "badging:"
-"$AAPT2" dump badging "$OUT_DIR/$APK_NAME" | sed 's/^/    /' | head -n 12
+"$AAPT2" dump badging "$OUT_DIR/$APK_NAME" | sed -n '1,12s/^/    /p'
 log "native libs in rn-hello.apk:"
 unzip -l "$OUT_DIR/$APK_NAME" | grep -E "lib/.*\.so|assets/.*bundle" | awk '{print "    "$1" "$4}'
 if [ "$DEBUG" = 1 ] && unzip -l "$OUT_DIR/$APK_NAME" | grep -q "assets/index.android.bundle"; then
