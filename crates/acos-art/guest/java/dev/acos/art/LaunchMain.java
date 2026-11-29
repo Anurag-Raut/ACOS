@@ -7083,6 +7083,7 @@ public final class LaunchMain {
                 java.io.File file = new java.io.File(sOut, "activity-result.json");
                 java.io.File ack = new java.io.File(sOut, "activity-result.ack");
                 long lastSeq = -1;
+                long lastAttempt = -1;
                 while (true) {
                     try {
                         Thread.sleep(50);
@@ -7091,10 +7092,10 @@ public final class LaunchMain {
                         if (text.isEmpty()) continue;
                         org.json.JSONObject o = new org.json.JSONObject(text);
                         long seq = o.optLong("capture_seq", -1);
-                        if (seq <= 0 || seq == lastSeq) continue;
+                        long attempt = o.optLong("attempt", 0);
+                        if (seq <= 0 || (seq == lastSeq && attempt == lastAttempt)) continue;
                         int requestCode = o.optInt("request_code", 0);
                         int resultCode = o.optInt("result_code", 0);
-                        long attempt = o.optLong("attempt", 0);
                         int flags = o.optInt("flags", 0);
                         org.json.JSONObject extras = o.optJSONObject("extras");
                         android.content.Intent data = null;
@@ -7129,27 +7130,38 @@ public final class LaunchMain {
                                 }
                             }
                         }
-                        String refusal =
-                                deliverScriptedResult(seq, requestCode, resultCode, data);
-                        if (refusal != null) {
+                        ResultOutcome outcome =
+                                answerResult(seq, attempt, requestCode, resultCode, data);
+                        if (outcome.refusal != null) {
                             // No ack: the host reports `delivered:false`. A
-                            // transient refusal leaves the sequence unconsumed,
+                            // transient refusal leaves the answer unconsumed,
                             // so the next poll resolves the requester again.
-                            if (!isTransientRefusal(refusal)) lastSeq = seq;
+                            if (!isTransientRefusal(outcome.refusal)) {
+                                lastSeq = seq;
+                                lastAttempt = attempt;
+                            }
                             System.out.println("ACOSLAUNCH MARK activity-result-refused"
                                     + " seq=" + seq + " request_code=" + requestCode
-                                    + " reason=" + refusal);
+                                    + " reason=" + outcome.refusal);
                             System.out.flush();
                             continue;
                         }
+                        // Consumed only once acknowledged: a failed write is
+                        // retried, and `answerResult` never delivers twice.
+                        write(ack, outcome.ack);
                         lastSeq = seq;
-                        write(ack, "{\"capture_seq\":" + seq
-                                + ",\"attempt\":" + attempt
-                                + ",\"utc_ms\":" + System.currentTimeMillis() + "}");
-                        System.out.println("ACOSLAUNCH MARK activity-result-delivered seq=" + seq
-                                + " request_code=" + requestCode + " result_code=" + resultCode
-                                + " data=" + (data == null ? "null"
-                                        : String.valueOf(data.getDataString())));
+                        lastAttempt = attempt;
+                        if (outcome.deliveredAttempt != attempt) {
+                            System.out.println("ACOSLAUNCH MARK activity-result-already-delivered"
+                                    + " seq=" + seq + " attempt=" + attempt
+                                    + " delivered_attempt=" + outcome.deliveredAttempt);
+                        } else {
+                            System.out.println("ACOSLAUNCH MARK activity-result-delivered seq="
+                                    + seq + " request_code=" + requestCode
+                                    + " result_code=" + resultCode
+                                    + " data=" + (data == null ? "null"
+                                            : String.valueOf(data.getDataString())));
+                        }
                         System.out.flush();
                     } catch (Throwable e) {
                         System.out.println("ACOSLAUNCH MARK activity-result-delivery-error "
@@ -7170,6 +7182,71 @@ public final class LaunchMain {
         System.out.flush();
     }
 
+    /** How many captures' deliveries are remembered; the host keeps far fewer. */
+    static final int MAX_DELIVERED_RESULTS = 256;
+    /**
+     * Capture sequence number to the answer attempt that was handed to the
+     * framework for it, oldest delivery first. Only `acos-result-watcher`
+     * touches it.
+     */
+    static final java.util.LinkedHashMap<Long, Long> sDeliveredResults =
+            new java.util.LinkedHashMap<Long, Long>();
+
+    /** What the watcher does with one answer: write `ack`, or report `refusal`. */
+    static final class ResultOutcome {
+        final String ack;
+        final String refusal;
+        /** The attempt the app received for this capture (0 on a refusal). */
+        final long deliveredAttempt;
+
+        ResultOutcome(String ack, String refusal, long deliveredAttempt) {
+            this.ack = ack;
+            this.refusal = refusal;
+            this.deliveredAttempt = deliveredAttempt;
+        }
+    }
+
+    /**
+     * Deliver answer `attempt` of capture `captureSeq`, unless an answer to that
+     * capture was already handed to the framework: a request gets at most one
+     * `ActivityResultItem`. The host may not have seen that delivery's ack in
+     * time, so a replacement attempt is acknowledged as `already-delivered`,
+     * naming the attempt the app received.
+     */
+    static ResultOutcome answerResult(long captureSeq, long attempt, int requestCode,
+            int resultCode, android.content.Intent data) throws Throwable {
+        Long delivered = sDeliveredResults.get(captureSeq);
+        if (delivered == null) {
+            String refusal = deliverScriptedResult(captureSeq, requestCode, resultCode, data);
+            if (refusal != null) return new ResultOutcome(null, refusal, 0);
+            delivered = attempt;
+            sDeliveredResults.put(captureSeq, delivered);
+            while (sDeliveredResults.size() > MAX_DELIVERED_RESULTS) {
+                sDeliveredResults.remove(sDeliveredResults.keySet().iterator().next());
+            }
+        }
+        String ack = "{\"capture_seq\":" + captureSeq + ",\"attempt\":" + attempt;
+        if (delivered != attempt) {
+            ack += ",\"outcome\":\"already-delivered\",\"delivered_attempt\":" + delivered;
+        }
+        ack += ",\"utc_ms\":" + System.currentTimeMillis() + "}";
+        return new ResultOutcome(ack, null, delivered);
+    }
+
+    /** Hands one result to the framework (the host-JVM driver test replaces it). */
+    interface ResultScheduler {
+        void schedule(IBinder token, int requestCode, int resultCode,
+                android.content.Intent data) throws Throwable;
+    }
+
+    static ResultScheduler sResultScheduler = new ResultScheduler() {
+        @Override
+        public void schedule(IBinder token, int requestCode, int resultCode,
+                android.content.Intent data) throws Throwable {
+            scheduleActivityResult(token, requestCode, resultCode, data);
+        }
+    };
+
     /**
      * Deliver one `ActivityResultItem` to the Activity that made capture
      * `captureSeq` (see {@link #resolveResultTarget}) through the real
@@ -7184,6 +7261,13 @@ public final class LaunchMain {
         if (token == null) throw new IllegalStateException("no current activity token");
         // Never hand one activity another's result.
         if (requestCode >= 0 && !activityIsLive(token)) return "requester-gone";
+        sResultScheduler.schedule(token, requestCode, resultCode, data);
+        return null;
+    }
+
+    /** Schedule the framework's own `ActivityResultItem` for activity `token`. */
+    static void scheduleActivityResult(IBinder token, int requestCode, int resultCode,
+            android.content.Intent data) throws Throwable {
         // `ResultInfo` has no public constructor on this image (only a `Parcel`
         // one, which is package-private for AMS). Build it the way the wire does:
         // write the fields with the framework's own writers
@@ -7235,7 +7319,6 @@ public final class LaunchMain {
         setPrivateField(ctxCls, tx, "mLifecycleStateRequest", null);
         setPrivateFieldIfPresent(ctxCls, tx, "mTransactionItems", callbacks);
         scheduleLocal(tx);
-        return null;
     }
 
     /** Whether `ActivityThread` still holds an activity record for `token`. */

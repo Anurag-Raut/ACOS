@@ -467,6 +467,14 @@ acos view: http://127.0.0.1:54321/?t=<token>
   once the app has acknowledged an answer. The acknowledgement names the answer
   attempt, so one for an earlier answer never confirms a replacement.
   `pick_file` answers only picker captures.
+* **One result per capture.** The guest remembers the last 256 captures whose
+  answer it handed to the framework and never schedules a second
+  `ActivityResultItem` for one. A replacement for such a capture, possible when
+  the first acknowledgement missed the Session Controller's 2 s wait, is
+  acknowledged as `already-delivered`: both ops reply
+  `PICKER_ALREADY_ANSWERED`, the capture records the answer the app received
+  rather than the replacement, and a file registered for the replacement is
+  unregistered.
 * **Picker confirmation.** `/api/picker` answers 200 only when the app
   acknowledged the result. Otherwise it answers 504 `DELIVERY_UNCONFIRMED`,
   keeps the staged upload and resends nothing.

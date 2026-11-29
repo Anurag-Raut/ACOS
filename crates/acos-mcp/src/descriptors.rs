@@ -1080,7 +1080,8 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              `result` answer the activity that made the captured request, in whichever app \
              process (`PICKER_REQUESTER_GONE` refuses a reply that cannot reach it, \
              `PICKER_ALREADY_ANSWERED` one for a capture whose answer the app \
-             acknowledged); `delivered:false` means unconfirmed. \
+             acknowledged, even if that acknowledgement came after an earlier reply \
+             said `delivered:false`); `delivered:false` means unconfirmed. \
              The module answers with the op's own value plus compact \
              `modules_summary` (use `acos_services` for the full 28-module catalog): a refused or \
              unknown op is a structured error, never a silent success. `intents` is a core service \

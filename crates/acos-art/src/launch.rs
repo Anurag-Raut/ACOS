@@ -5634,15 +5634,7 @@ fn result_destination(
         )
     };
     match state.reply_refusal(seq) {
-        Some(ReplyRefusal::AlreadyAnswered) => {
-            return Err((
-                "PICKER_ALREADY_ANSWERED",
-                format!(
-                    "capture {seq} already has an answer the app acknowledged; it is unchanged \
-                     (see `last` or `list`)"
-                ),
-            ))
-        }
+        Some(ReplyRefusal::AlreadyAnswered) => return Err(already_answered(seq)),
         Some(ReplyRefusal::RequesterGone) => return Err(gone()),
         None => {}
     }
@@ -5650,6 +5642,17 @@ fn result_destination(
         return Ok(primary.to_path_buf());
     }
     secondary_staging(tag).ok_or_else(gone)
+}
+
+/// The refusal for a capture whose answer the app already received.
+fn already_answered(seq: u64) -> (&'static str, String) {
+    (
+        "PICKER_ALREADY_ANSWERED",
+        format!(
+            "capture {seq} already has an answer the app acknowledged; no other answer was \
+             delivered (see `last` or `list`)"
+        ),
+    )
 }
 
 /// Open the result directory `staging` (`<run>/out/launch`) without following
@@ -5751,16 +5754,47 @@ fn remove_stale_results(staging: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Whether `<dir>/activity-result.ack` acknowledges answer `attempt` of capture
-/// `seq`. An acknowledgement of an earlier answer to that capture does not.
-fn result_acknowledged(dir: &std::fs::File, seq: u64, attempt: u64) -> bool {
-    read_regular_file_at(dir, c"activity-result.ack", 16 * 1024)
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .is_some_and(|v| {
-            let field = |name: &str| v.get(name).and_then(serde_json::Value::as_u64);
-            field("capture_seq") == Some(seq) && field("attempt") == Some(attempt)
-        })
+/// What the guest says it did with one answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResultAck {
+    /// This answer was handed to the framework.
+    Delivered,
+    /// Not delivered: the app had already received answer `attempt` of the same
+    /// capture.
+    AlreadyDelivered { attempt: u64 },
+}
+
+/// The acknowledgement in `<dir>/activity-result.ack` of answer `attempt` of
+/// capture `seq`. One naming an earlier answer to that capture is not it.
+fn read_result_ack(dir: &std::fs::File, seq: u64, attempt: u64) -> Option<ResultAck> {
+    let text = read_regular_file_at(dir, c"activity-result.ack", 16 * 1024).ok()?;
+    let ack = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+    let field = |name: &str| ack.get(name).and_then(serde_json::Value::as_u64);
+    if field("capture_seq") != Some(seq) || field("attempt") != Some(attempt) {
+        return None;
+    }
+    match ack.get("outcome") {
+        None => Some(ResultAck::Delivered),
+        Some(outcome) if outcome.as_str() == Some("already-delivered") => {
+            Some(ResultAck::AlreadyDelivered {
+                attempt: field("delivered_attempt")?,
+            })
+        }
+        Some(_) => None,
+    }
+}
+
+/// Record what an acknowledgement of capture `seq`'s current answer says.
+fn record_ack(state: &mut acos_services::intents::IntentState, seq: u64, ack: ResultAck) {
+    let now = acos_services::intents::now_ms();
+    match ack {
+        ResultAck::Delivered => {
+            state.mark_delivered(seq, now);
+        }
+        ResultAck::AlreadyDelivered { attempt } => {
+            state.mark_already_delivered(seq, attempt, now);
+        }
+    }
 }
 
 /// Record an acknowledgement that arrived after its delivery wait ended, before
@@ -5781,22 +5815,27 @@ fn record_late_ack(
     let Ok(staging) = result_destination(state, Some(seq), primary, secondary_staging) else {
         return;
     };
-    if open_staging_dir_no_follow(&staging)
-        .is_ok_and(|dir| result_acknowledged(&dir, seq, attempt))
+    if let Some(ack) = open_staging_dir_no_follow(&staging)
+        .ok()
+        .and_then(|dir| read_result_ack(&dir, seq, attempt))
     {
-        state.mark_delivered(seq, acos_services::intents::now_ms());
+        record_ack(state, seq, ack);
     }
 }
 
 /// Hand a scripted answer to the guest process whose result directory is
 /// `staging`: its watcher delivers `<staging>/activity-result.json` as the
 /// framework's own `ActivityResultItem` transaction to the requesting activity
-/// and acks in `<staging>/activity-result.ack`.
+/// and acks in `<staging>/activity-result.ack`. `Err` is the refusal for an
+/// answer the guest did not deliver because the app already had one.
 fn deliver_scripted_result(
     state: &mut acos_services::intents::IntentState,
     scripted: acos_services::intents::ScriptedResult,
     staging: &Path,
-) -> (serde_json::Value, bool, PathBuf, Option<String>) {
+) -> std::result::Result<
+    (serde_json::Value, bool, PathBuf, Option<String>),
+    (&'static str, String),
+> {
     // Hand it to the guest: the result file is the session's control
     // channel (the guest reads only this run's own tree).
     let path = staging.join("activity-result.json");
@@ -5825,16 +5864,20 @@ fn deliver_scripted_result(
     let deadline = std::time::Instant::now() + Duration::from_millis(2000);
     let mut delivered = false;
     if let (Ok(dir), Ok(())) = (&dir_res, &written) {
-        while std::time::Instant::now() < deadline {
-            if result_acknowledged(dir, scripted.capture_seq, scripted.attempt) {
-                delivered = true;
-                break;
+        let mut ack = None;
+        while ack.is_none() && std::time::Instant::now() < deadline {
+            ack = read_result_ack(dir, scripted.capture_seq, scripted.attempt);
+            if ack.is_none() {
+                std::thread::sleep(Duration::from_millis(20));
             }
-            std::thread::sleep(Duration::from_millis(20));
         }
-        if delivered {
+        if let Some(ack) = ack {
             unlink_at(dir, c"activity-result.json");
-            state.mark_delivered(scripted.capture_seq, acos_services::intents::now_ms());
+            record_ack(state, scripted.capture_seq, ack);
+            if matches!(ack, ResultAck::AlreadyDelivered { .. }) {
+                return Err(already_answered(scripted.capture_seq));
+            }
+            delivered = true;
         }
     }
     // The reply names the record *after* the delivery mark, so a caller
@@ -5847,7 +5890,7 @@ fn deliver_scripted_result(
         .and_then(|capture| capture.scripted_result.as_ref().map(|r| r.to_json()))
         .unwrap_or_else(|| scripted.to_json());
     result["delivered"] = serde_json::json!(delivered);
-    (result, delivered, path, written.err().map(|e| e.to_string()))
+    Ok((result, delivered, path, written.err().map(|e| e.to_string())))
 }
 
 /// MPROC1: one session control op over a session service.
@@ -6068,7 +6111,15 @@ fn session_ctl(
                 }
             };
             let (result, delivered, path, write_error) =
-                deliver_scripted_result(&mut state, scripted, &destination);
+                match deliver_scripted_result(&mut state, scripted, &destination) {
+                    Ok(sent) => sent,
+                    Err((code, error)) => {
+                        return serde_json::json!({
+                            "ok": false, "cmd": "ctl", "module": module, "op": op,
+                            "code": code, "error": error,
+                        })
+                    }
+                };
             serde_json::json!({
                 "ok": true, "cmd": "ctl", "module": module, "op": op,
                 "result": result,
@@ -6127,7 +6178,15 @@ fn session_ctl(
                     }
                 };
                 let (result, delivered, path, write_error) =
-                    deliver_scripted_result(&mut state, scripted, &destination);
+                    match deliver_scripted_result(&mut state, scripted, &destination) {
+                        Ok(sent) => sent,
+                        Err((code, error)) => {
+                            return serde_json::json!({
+                                "ok": false, "cmd": "ctl", "module": module, "op": op,
+                                "code": code, "error": error,
+                            })
+                        }
+                    };
                 return serde_json::json!({
                     "ok": true, "cmd": "ctl", "module": module, "op": op,
                     "canceled": true,
@@ -6207,7 +6266,20 @@ fn session_ctl(
                 }
             };
             let (result, delivered, path, write_error) =
-                deliver_scripted_result(&mut state, scripted, &destination);
+                match deliver_scripted_result(&mut state, scripted, &destination) {
+                    Ok(sent) => sent,
+                    Err((code, error)) => {
+                        // The app never got this URI: drop its registration.
+                        live.picker
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .unregister(entry.id);
+                        return serde_json::json!({
+                            "ok": false, "cmd": "ctl", "module": module, "op": op,
+                            "code": code, "error": error,
+                        });
+                    }
+                };
             serde_json::json!({
                 "ok": true, "cmd": "ctl", "module": module, "op": op,
                 "canceled": false,
@@ -16326,7 +16398,8 @@ public final class ConcurrentRecordDriver {
             "captureSeq = capturedSeq(result);",
             "finishPendingStart(captureSeq, requester);",
             "ResultTarget target = resolveResultTarget(captureSeq, requestCode);",
-            "deliverScriptedResult(seq, requestCode, resultCode, data);",
+            "answerResult(seq, attempt, requestCode, resultCode, data);",
+            "deliverScriptedResult(captureSeq, requestCode, resultCode, data);",
         ] {
             assert!(src.contains(needle), "missing {needle:?} in LaunchMain.java");
         }
@@ -16367,6 +16440,16 @@ public final class ResultRoutingDriver {
         check(got.token == token, what + ": token " + got.token);
         check(refusal == null ? got.refusal == null : refusal.equals(got.refusal),
                 what + ": refusal " + got.refusal);
+    }
+
+    static void delivered(LaunchMain.ResultOutcome got, long seq, long attempt, long received,
+            String what) {
+        String head = "{\"capture_seq\":" + seq + ",\"attempt\":" + attempt;
+        String body = attempt == received ? ",\"utc_ms\":"
+                : ",\"outcome\":\"already-delivered\",\"delivered_attempt\":" + received
+                        + ",\"utc_ms\":";
+        check(got.refusal == null && got.deliveredAttempt == received, what + ": " + got.refusal);
+        check(got.ack.startsWith(head + body), what + ": ack " + got.ack);
     }
 
     static String refusalAfter(long seq, long waitMs) throws Exception {
@@ -16450,6 +16533,39 @@ public final class ResultRoutingDriver {
         }
         check(LaunchMain.sResultRequesters.size() == LaunchMain.MAX_CAPTURES, "unbounded");
         expect(LaunchMain.resolveResultTarget(41, 7), null, "requester-not-recorded", "evicted");
+
+        // 7. A capture gets one result: after A was delivered and another
+        // capture B too, a replacement attempt for A reaches no activity.
+        final java.util.ArrayList<IBinder> scheduled = new java.util.ArrayList<IBinder>();
+        LaunchMain.sResultScheduler = new LaunchMain.ResultScheduler() {
+            @Override
+            public void schedule(IBinder token, int requestCode, int resultCode,
+                    android.content.Intent data) {
+                scheduled.add(token);
+            }
+        };
+        LaunchMain.beginPendingStart();
+        LaunchMain.finishPendingStart(200, reqA);
+        LaunchMain.beginPendingStart();
+        LaunchMain.finishPendingStart(201, reqB);
+        delivered(LaunchMain.answerResult(200, 1, 7, -1, null), 200, 1, 1, "A");
+        delivered(LaunchMain.answerResult(201, 2, 7, -1, null), 201, 2, 2, "B");
+        delivered(LaunchMain.answerResult(200, 3, 7, -1, null), 200, 3, 1, "A again");
+        check(scheduled.size() == 2 && scheduled.get(0) == reqA && scheduled.get(1) == reqB,
+                "a second result was scheduled: " + scheduled);
+        // The delivered attempt itself stays acknowledged as delivered.
+        delivered(LaunchMain.answerResult(200, 1, 7, -1, null), 200, 1, 1, "A same attempt");
+        // A refused answer is not remembered as delivered.
+        LaunchMain.ResultOutcome refused = LaunchMain.answerResult(999, 4, 7, -1, null);
+        check("requester-not-recorded".equals(refused.refusal) && refused.ack == null, "refusal");
+        check(!LaunchMain.sDeliveredResults.containsKey(999L), "refusal remembered");
+        check(scheduled.size() == 2, "scheduled after a repeat or refusal");
+        // The memory is bounded, dropping the oldest delivery first.
+        for (long seq = 1000; seq < 1000 + LaunchMain.MAX_DELIVERED_RESULTS; seq++) {
+            LaunchMain.answerResult(seq, seq, -1, -1, null);
+        }
+        check(LaunchMain.sDeliveredResults.size() == LaunchMain.MAX_DELIVERED_RESULTS, "unbounded");
+        check(!LaunchMain.sDeliveredResults.containsKey(200L), "oldest kept");
 
         try (FileOutputStream fo = new FileOutputStream(args[0]);
              FileOutputStream fe = new FileOutputStream(args[1])) {
@@ -16558,7 +16674,7 @@ mod picker_routing_tests {
         let scripted = state
             .script_result_with_flags(Some(seq), None, None, None, None, 0, Default::default())
             .unwrap();
-        let (_, delivered, _, err) = deliver_scripted_result(&mut state, scripted.clone(), &staging1);
+        let (_, delivered, _, err) = deliver_scripted_result(&mut state, scripted.clone(), &staging1).expect("no refusal");
         assert!(!delivered);
         assert!(err.is_some(), "symlink result path must fail");
         assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
@@ -16570,7 +16686,7 @@ mod picker_routing_tests {
         std::fs::create_dir_all(&out2).unwrap();
         let staging2 = out2.join("launch");
         std::os::unix::fs::symlink(&outside, &staging2).unwrap();
-        let (_, delivered, _, err) = deliver_scripted_result(&mut state, scripted.clone(), &staging2);
+        let (_, delivered, _, err) = deliver_scripted_result(&mut state, scripted.clone(), &staging2).expect("no refusal");
         assert!(!delivered);
         assert!(err.is_some(), "symlink staging dir must fail");
         assert!(!outside.join("activity-result.json").exists());
@@ -16582,7 +16698,7 @@ mod picker_routing_tests {
         let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
         let started = std::time::Instant::now();
-        let (_, delivered, _, err) = deliver_scripted_result(&mut state, scripted.clone(), &staging3);
+        let (_, delivered, _, err) = deliver_scripted_result(&mut state, scripted.clone(), &staging3).expect("no refusal");
         assert!(started.elapsed() < Duration::from_secs(1), "FIFO blocked");
         assert!(!delivered);
         assert!(err.is_some(), "FIFO result path must fail");
@@ -16607,7 +16723,8 @@ mod picker_routing_tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
         });
-        let (res, delivered, _, err) = deliver_scripted_result(&mut state, scripted, &staging4);
+        let (res, delivered, _, err) =
+            deliver_scripted_result(&mut state, scripted, &staging4).expect("no refusal");
         ack_thread.join().unwrap();
         assert!(err.is_none(), "unexpected write error: {err:?}");
         assert!(delivered, "regular file delivery should succeed: {res}");
@@ -16674,12 +16791,103 @@ mod picker_routing_tests {
         );
     }
 
+    /// Plays the guest: once the answer is written, acknowledge it with `ack`.
+    fn ack_when_written(staging: &Path, ack: String) -> std::thread::JoinHandle<()> {
+        let staging = staging.to_path_buf();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < deadline {
+                if staging.join("activity-result.json").is_file() {
+                    std::fs::write(staging.join("activity-result.ack"), ack).unwrap();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })
+    }
+
+    #[test]
+    fn a_replacement_for_a_delivered_answer_is_reported_as_already_answered() {
+        let (root, _cleanup) = staging_scratch("already-delivered");
+        let staging = root.join("out/launch");
+        std::fs::create_dir_all(&staging).unwrap();
+        let none = |_: u32| None::<PathBuf>;
+        let already = |seq: u64, attempt: u64, delivered: u64| {
+            format!(
+                "{{\"capture_seq\":{seq},\"attempt\":{attempt},\
+                 \"outcome\":\"already-delivered\",\"delivered_attempt\":{delivered}}}"
+            )
+        };
+        let record = |state: &IntentState, seq| {
+            let result = state.by_seq(seq).and_then(|c| c.scripted_result.as_ref())?;
+            Some((result.data.clone()?, result.delivered_utc_ms.is_some()))
+        };
+        let mut state = IntentState::new();
+
+        // The guest answers within the wait: the reply is a refusal and the
+        // record is the answer the app received, not the replacement.
+        let seq = ask(&mut state, 0, 1);
+        let first = answer(&mut state, seq, "content://first");
+        answer(&mut state, seq, "content://second");
+        let data = Some("content://third".to_string());
+        let third = state
+            .script_result(Some(seq), None, data, None, None, Default::default())
+            .unwrap();
+        let guest = ack_when_written(&staging, already(seq, third.attempt, first));
+        let (code, _) = deliver_scripted_result(&mut state, third, &staging)
+            .expect_err("never delivered");
+        guest.join().unwrap();
+        assert_eq!(code, "PICKER_ALREADY_ANSWERED");
+        assert_eq!(
+            record(&state, seq),
+            Some(("content://first".to_string(), true))
+        );
+        assert!(!staging.join("activity-result.json").exists());
+        assert!(result_destination(&state, Some(seq), &staging, none).is_err());
+
+        // The same answer arriving after the wait is recorded the same way.
+        let seq = ask(&mut state, 0, 1);
+        let first = answer(&mut state, seq, "content://early");
+        let second = answer(&mut state, seq, "content://late");
+        std::fs::write(
+            staging.join("activity-result.ack"),
+            already(seq, second, first),
+        )
+        .unwrap();
+        record_late_ack(&mut state, Some(seq), &staging, none);
+        assert_eq!(
+            record(&state, seq),
+            Some(("content://early".to_string(), true))
+        );
+        let (code, _) = result_destination(&state, Some(seq), &staging, none)
+            .expect_err("already received");
+        assert_eq!(code, "PICKER_ALREADY_ANSWERED");
+
+        // A received answer that is no longer kept leaves no claim that the
+        // replacement is the capture's answer.
+        let seq = ask(&mut state, 0, 1);
+        let attempt = answer(&mut state, seq, "content://replacement");
+        std::fs::write(staging.join("activity-result.ack"), already(seq, attempt, 0)).unwrap();
+        record_late_ack(&mut state, Some(seq), &staging, none);
+        assert_eq!(record(&state, seq), None);
+
+        // An outcome the host does not know acknowledges nothing.
+        let attempt = answer(&mut state, seq, "content://unknown");
+        std::fs::write(
+            staging.join("activity-result.ack"),
+            format!("{{\"capture_seq\":{seq},\"attempt\":{attempt},\"outcome\":\"other\"}}"),
+        )
+        .unwrap();
+        record_late_ack(&mut state, Some(seq), &staging, none);
+        assert!(state.undelivered_result(seq).is_some());
+    }
+
     #[test]
     fn the_guest_retries_a_transient_refusal_and_echoes_the_answer_attempt() {
         let guest = include_str!("../guest/java/dev/acos/art/LaunchMain.java");
         assert!(
-            guest.contains("if (!isTransientRefusal(refusal)) lastSeq = seq;"),
-            "a transient refusal must not consume the capture sequence"
+            guest.contains("if (!isTransientRefusal(outcome.refusal)) {"),
+            "a transient refusal must not consume the answer"
         );
         assert!(
             guest.contains(
@@ -16689,7 +16897,7 @@ mod picker_routing_tests {
         );
         assert!(
             guest.contains("long attempt = o.optLong(\"attempt\", 0);")
-                && guest.contains(r#"+ ",\"attempt\":" + attempt"#),
+                && guest.contains(r#"+ ",\"attempt\":" + attempt;"#),
             "the acknowledgement must name the answer it confirms"
         );
     }
