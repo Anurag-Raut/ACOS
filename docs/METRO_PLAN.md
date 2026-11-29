@@ -201,8 +201,8 @@ A phone gets the dev menu from a shake/`Ctrl+M` and its debug server from
   activity manager (the launcher's `rn_reload` peer op); zero receivers is
   `UNSUPPORTED_RN`. `dev_menu` is `KEYCODE_MENU` (`ReactActivity.onKeyUp` ->
   `showDevOptionsDialog`). With `metro_port` both also send the Metro command.
-- `scenarios/metro-dev-menu.yaml` opens the menu by both routes and checks that
-  "Reload" is visible after each.
+- `scenarios/metro-dev-menu.yaml` opens the menu by each route alone (the key
+  step passes no `metro_port`) and checks that "Reload" is visible after each.
 - `debug_http_host`: `dev_server: {op: start, debug_http_host: true}` (before
   `launch`) or `ACOS_RN_DEBUG_HTTP_HOST=localhost:PORT` makes the launcher write
   `<string name="debug_http_host">localhost:PORT</string>` into

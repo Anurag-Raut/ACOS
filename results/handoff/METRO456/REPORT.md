@@ -249,3 +249,40 @@ Limits:
   read) keep the session timeout.
 - A custom error with an empty message prints as `[Name]`, which cannot be told from text, and is not counted unless
   the name ends in `Error` or `Exception`.
+
+## Fourth review round (PR #16, 6 threads + 1 outside-diff comment, 2026-11-29)
+
+Behaviour changes:
+
+- `assert_js_error`: a screen cannot supersede a bundle failure fetched from the log after it was sampled. The
+  failure stays the latest event, and a timed wait reads the screen again before it stops on that disagreement
+  (the same re-read applies to a loader redbox and a JS error logged since).
+- A JS error on screen that supersedes a bundle failure replaces the error logged before the failure, even with the
+  same message, so its frames win.
+- `timeout_ms` starts at step entry. The step-entry log fetch gets the remaining budget; a fetch or a symbolication
+  that ends after the deadline can only fail the step. Steps without `timeout_ms` are unchanged.
+- `{ [A: x] code: 1 }` has the message `x`.
+- The Metro peer probe reports `unknown` (`apps_connected: null`, `probe_incomplete`) instead of 0 when it found no
+  app and left an id unprobed or a probed peer silent. Both still fail `dev_server: {op: dev_menu}`.
+- `metro-dev-menu.yaml`: the key-route step has no `metro_port`, so only `KEYCODE_MENU` can open the menu there.
+
+Verification (`TMPDIR` unset): `cargo build --workspace` ok; `-p acos-verify` 217 lib + 56 `tests/scenarios.rs`;
+`-p acos-cli --bin acos` 285; `-p acos-mcp --test docs --test guide --test documentation_args` 1 + 14 + 4;
+`check-layout.sh` ok; clippy (`acos-verify`, `acos-cli`) reports no new warning. Each new regression test fails with
+its fix removed.
+
+| scenario (live, ART + Metro) | status | steps | wall (ms) | key details |
+|---|---|---|---|---|
+| `scenarios/metro-redbox.yaml` | pass | 19/19 | 7990 | `ReferenceError`, `kind: fatal`, `App.js:32` col 23, `react native logbox` |
+| `scenarios/metro-reload.yaml` | pass | 12/12 | 5840 | no `rn` block |
+| `scenarios/metro-reload-full.yaml` | pass | 12/12 | 6157 | no `rn` block |
+| `scenarios/metro-dev-menu.yaml` | pass | 11/11 | 10146 | key route alone: `handled: true`, "Reload" visible; Metro route: `apps_connected: 1` |
+
+Limits:
+
+- A failure fetched after the screen read stays current in a single read (no `timeout_ms`) even if the app had
+  already recovered: the step is `BUNDLE_UNREACHABLE`, and `bundle_unreachable: true` passes on the logged failure.
+- The reverse order is only covered by the re-read: in a single read, or at the deadline, a loader redbox on screen
+  still outranks a JS error fetched after it, as before.
+- The end-of-run `verdict.json` `rn` block stays log-first. After a screen error superseded a failure, it can still
+  show the error logged before that failure (the step's own assertion result has the screen's).

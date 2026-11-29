@@ -52,6 +52,7 @@ use std::time::{Duration, Instant};
 use acos_protocol::ui::{UiNode, UiTree};
 use acos_protocol::{ErrorCode, FrameMeta, LogLevel, Selector};
 use acos_verify::backend::{CrashRecord, InputAck, InputDelivery, LogRecord};
+use acos_verify::dev_server::RnApps;
 use acos_verify::{BackendError, LaunchOutcome};
 
 use super::host_mem;
@@ -100,16 +101,20 @@ pub const REACT_NATIVE_CTL: &str = "react_native";
 
 /// METRO5: the `dev_menu` reply. It succeeds only when a route confirms
 /// delivery: the focused window consumed `KEYCODE_MENU` (`handled`), or Metro
-/// had a React Native app to broadcast `devMenu` to. `handled` is the window's
+/// identified a React Native app to broadcast `devMenu` to (an incomplete probe
+/// confirms nothing and is reported as such). `handled` is the window's
 /// answer (any Android window may consume MENU), not proof that the menu
 /// opened: the caller reads the tree for that.
 fn react_native_dev_menu_result(
     handled: Option<bool>,
-    metro: Option<Result<usize, String>>,
+    metro: Option<Result<RnApps, String>>,
 ) -> Result<serde_json::Value, BackendError> {
-    let metro_confirms = matches!(metro, Some(Ok(apps)) if apps > 0);
+    let metro_confirms = matches!(metro, Some(Ok(RnApps::Counted(apps))) if apps > 0);
     let metro = metro.map(|outcome| match outcome {
-        Ok(apps) => serde_json::json!({"apps_connected": apps}),
+        Ok(RnApps::Counted(apps)) => serde_json::json!({"apps_connected": apps}),
+        Ok(RnApps::Unknown(why)) => {
+            serde_json::json!({"apps_connected": null, "probe_incomplete": why})
+        }
         Err(error) => serde_json::json!({"error": error}),
     });
     if handled != Some(true) && !metro_confirms {
@@ -7819,7 +7824,8 @@ mod tests {
                 .expect_err("no route confirmed the menu")
                 .to_protocol_error()
         };
-        for metro in [None, Some(Ok(0)), Some(Err("refused".to_string()))] {
+        let unknown = || Some(Ok(RnApps::Unknown("1 older client ids were not probed".into())));
+        for metro in [None, Some(Ok(RnApps::Counted(0))), unknown(), Some(Err("refused".to_string()))] {
             let error = unconfirmed(Some(false), metro.clone());
             assert_eq!(error.code, acos_protocol::ErrorCode::UnsupportedRn);
             assert!(error.message.contains("not confirmed"), "{}", error.message);
@@ -7828,7 +7834,13 @@ mod tests {
         let key = react_native_dev_menu_result(Some(true), Some(Err("refused".into()))).unwrap();
         assert_eq!(key["handled"], true);
         assert_eq!(key["metro_dev_menu"]["error"], "refused");
-        let metro = react_native_dev_menu_result(Some(false), Some(Ok(1))).unwrap();
+        let error = unconfirmed(Some(false), unknown());
+        assert!(error.message.contains("not probed"), "{}", error.message);
+        assert!(!error.message.contains("\"apps_connected\":0"), "{}", error.message);
+        let key = react_native_dev_menu_result(Some(true), unknown()).unwrap();
+        assert!(key["metro_dev_menu"]["apps_connected"].is_null());
+        assert_eq!(key["metro_dev_menu"]["probe_incomplete"], "1 older client ids were not probed");
+        let metro = react_native_dev_menu_result(Some(false), Some(Ok(RnApps::Counted(1)))).unwrap();
         assert_eq!(metro["handled"], false);
         assert_eq!(metro["metro_dev_menu"]["apps_connected"], 1);
     }

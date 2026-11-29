@@ -74,6 +74,23 @@ pub struct ParsedLogs {
     /// Index (in the parsed slice) of the first record of `state.js_error`: which
     /// occurrence of the error this is.
     pub js_error_at: Option<usize>,
+    /// Index of the first record of the latest dev-loop event, of either kind.
+    latest_at: Option<usize>,
+    /// The screen about to be merged may have been sampled before the latest
+    /// logged event ([`ParsedLogs::screen_sampled_after`]).
+    screen_may_be_older: bool,
+    /// [`merge_screen`] found the screen and such a newer log event disagreeing
+    /// about which came last: only a later screen read can say.
+    pub order_unknown: bool,
+}
+
+impl ParsedLogs {
+    /// The screen about to be merged was sampled when only the first `seen`
+    /// records of the parsed slice had been fetched. An event logged after them
+    /// may be newer than the screen, so the screen cannot supersede it.
+    pub fn screen_sampled_after(&mut self, seen: usize) {
+        self.screen_may_be_older = self.latest_at.is_some_and(|at| at >= seen);
+    }
 }
 
 /// [`parse_logs_ordered`] plus the record the latest JS error starts at.
@@ -85,10 +102,12 @@ pub fn parse_logs_located(records: &[LogRecord]) -> ParsedLogs {
             Some(Event::Js(error)) => {
                 parsed.state.js_error = Some(error);
                 parsed.js_error_at = Some(block.first);
+                parsed.latest_at = Some(block.first);
                 parsed.unreachable_last = false;
             }
             Some(Event::Unreachable(failure)) => {
                 parsed.state.bundle_unreachable = Some(failure);
+                parsed.latest_at = Some(block.first);
                 parsed.unreachable_last = true;
             }
             None => {}
@@ -416,6 +435,11 @@ pub fn parse_ui(nodes: &[UiText<'_>]) -> RnDevState {
 /// error in scope, the dialog on screen is the error, and its name (which
 /// LogBox does not show) is taken from a line of `history` with the same
 /// message, or left empty.
+///
+/// A JS error on screen with no loader redbox supersedes a logged bundle failure
+/// and every error logged before it, but only when the screen was sampled after
+/// that failure was logged ([`ParsedLogs::screen_sampled_after`]); otherwise the
+/// failure stays the latest event.
 pub fn merge_screen(parsed: &mut ParsedLogs, tree: &UiTree, history: &[LogRecord]) -> bool {
     let nodes: Vec<UiText<'_>> = tree
         .all_nodes()
@@ -427,19 +451,18 @@ pub fn merge_screen(parsed: &mut ParsedLogs, tree: &UiTree, history: &[LogRecord
     let dialog = parse_logbox(tree);
     let mut added = false;
     // A JS error on screen and no loader redbox: JavaScript ran after the
-    // logged bundle failure, so that failure is history, and a logged error
-    // older than it is not the one shown.
-    if parsed.unreachable_last && redbox.bundle_unreachable.is_none() {
-        if let Some(shown) = dialog.as_ref().or(redbox.js_error.as_ref()) {
-            if parsed
-                .state
-                .js_error
-                .as_ref()
-                .is_some_and(|logged| !same_error(logged, shown))
-            {
-                parsed.state.js_error = None;
-                parsed.js_error_at = None;
-            }
+    // logged bundle failure, so that failure is history. So is a logged error
+    // older than it, even with the same message: its frames may be from the
+    // bundle before the reload.
+    if parsed.unreachable_last
+        && redbox.bundle_unreachable.is_none()
+        && (dialog.is_some() || redbox.js_error.is_some())
+    {
+        if parsed.screen_may_be_older {
+            parsed.order_unknown = true;
+        } else {
+            parsed.state.js_error = None;
+            parsed.js_error_at = None;
             parsed.unreachable_last = false;
             added = true;
         }
@@ -452,6 +475,11 @@ pub fn merge_screen(parsed: &mut ParsedLogs, tree: &UiTree, history: &[LogRecord
     // logged JS error even before the loader's own line arrives. A logged
     // failure that is already the latest event keeps its fuller record.
     if let Some(shown) = redbox.bundle_unreachable {
+        // the same doubt the other way round: a JS error logged since the screen
+        // was sampled may mean this loader redbox is already gone
+        if parsed.screen_may_be_older && !parsed.unreachable_last && parsed.js_error_at.is_some() {
+            parsed.order_unknown = true;
+        }
         if parsed.state.bundle_unreachable.is_none() || !parsed.unreachable_last {
             parsed.state.bundle_unreachable = Some(shown);
             parsed.unreachable_last = true;
@@ -772,7 +800,13 @@ fn unrecognized_error_record(text: &str) -> Option<JsError> {
     if name == "Function" || (!identifier && !record.ends_with([']', '}'])) {
         return None;
     }
-    let message = strip_engine(c["msg"].trim_end_matches([']', '}', ' ']));
+    // `{ [A: x] code: 1 }`: where the properties start, the message ends before
+    let object = object_parts(record).filter(|(_, properties)| properties.is_some());
+    let head_message = object.and_then(|(head, _)| head.strip_prefix(name)?.strip_prefix(": "));
+    let message = strip_engine(match head_message {
+        Some(message) => message.lines().next().unwrap_or("").trim(),
+        None => c["msg"].trim_end_matches([']', '}', ' ']),
+    });
     let component_stack = record
         .starts_with('{')
         .then(|| inspected_component_stack(record))
@@ -780,17 +814,22 @@ fn unrecognized_error_record(text: &str) -> Option<JsError> {
     Some(stackless_error(text, name.to_string(), message, component_stack))
 }
 
+/// The bracketed head of a record that is one printed object, and its
+/// enumerable properties: `[head]`, or `{ [head] key: value }`.
+fn object_parts(record: &str) -> Option<(&str, Option<&str>)> {
+    static PROPERTY: OnceLock<Regex> = OnceLock::new();
+    let Some(rest) = record.strip_prefix("{ [") else {
+        return Some((record.strip_prefix('[')?.strip_suffix(']')?, None));
+    };
+    let rest = rest.strip_suffix('}')?;
+    let separator = re(&PROPERTY, r"\]\s+(?:[A-Za-z_$][\w$]*|'[^'\n]*'): ").find(rest)?;
+    Some((&rest[..separator.start()], Some(&rest[separator.start() + 1..])))
+}
+
 /// `(name, message, component stack)` of a record that is one error object.
 fn whole_error_object(record: &str) -> Option<(String, String, Option<String>)> {
-    static PROPERTY: OnceLock<Regex> = OnceLock::new();
     static UNNAMED: OnceLock<Regex> = OnceLock::new();
-    let (head, properties) = if let Some(rest) = record.strip_prefix("{ [") {
-        let rest = rest.strip_suffix('}')?;
-        let separator = re(&PROPERTY, r"\]\s+(?:[A-Za-z_$][\w$]*|'[^'\n]*'): ").find(rest)?;
-        (&rest[..separator.start()], Some(&rest[separator.start() + 1..]))
-    } else {
-        (record.strip_prefix('[')?.strip_suffix(']')?, None)
-    };
+    let (head, properties) = object_parts(record)?;
     let unnamed = properties.is_some_and(|properties| {
         re(&UNNAMED, r"(?:^|,)\s*name: ''\s*(?:,|$)").is_match(properties)
     });
@@ -2034,7 +2073,11 @@ mod tests {
             ("[A: x], [B: y]", "A", "x], [B: y"),
             ("[A: x]", "A", "x"),
             ("[A: x], { [Stack] name: 'Stack' }", "A", "x"),
-            ("{ [A: x] code: 1 }", "A", "x] code: 1"),
+            ("{ [A: x] code: 1 }", "A", "x"),
+            ("{ [My Failure: boom] code: 1, 'k y': 2 }", "My Failure", "boom"),
+            ("{ [A: x] and [y] code: 1 }", "A", "x] and [y"),
+            // no readable property boundary: the best-effort message
+            ("{ [A: x] code }", "A", "x] code"),
             ("[Failure: boom] while saving", "Failure", "boom] while saving"),
             ("[app.Failure: boom]", "app.Failure", "boom"),
             ("[My Failure: boom]", "My Failure", "boom"),
@@ -2045,6 +2088,10 @@ mod tests {
             assert_eq!((error.name.as_str(), error.message.as_str()), (name, message), "{line}");
             assert!(matches!(check(&none, &state, false), JsCheck::Fail(_)), "{line}");
         }
+        // an enumerable property is never part of the message
+        let state = parse_logs(&js(LogLevel::Error, "{ [A: x] code: 1 }"));
+        let property = assertion("{message: 'code: 1'}");
+        assert!(matches!(check(&property, &state, false), JsCheck::Fail(_)));
         // only an error-level `ReactNativeJS` record, and never other text
         assert!(parse_logs(&js(LogLevel::Warn, "[A: x]")).is_empty());
         assert!(parse_logs(&[rec(1, LogLevel::Error, "ReactNative", "[A: x]")]).is_empty());
@@ -2123,6 +2170,77 @@ mod tests {
         let mut parsed = parse_logs_located(&logs);
         merge_screen(&mut parsed, &tree, &logs);
         assert!(parsed.unreachable_last, "the loader redbox is still up");
+    }
+
+    /// The same message before and after a failed reload: the fresh dialog's
+    /// frames are the error's, never the logged ones from before.
+    #[test]
+    fn a_fresh_redbox_replaces_the_frames_logged_before_a_loader_failure() {
+        let old = rec(1, LogLevel::Error, "ReactNative", "TypeError: boom, stack:\nonPress@Old.js:3:1");
+        let failed =
+            rec(2, LogLevel::Error, "ReactNative", "Unable to load script. Make sure Metro is running");
+        let logbox = window(
+            "TYPE_APPLICATION",
+            ROOT,
+            &["Log 1 of 1", "Uncaught Error", "boom", "Call Stack", "onPress", "New.js:7:1", "Dismiss", "Minimize"],
+        );
+        let p = "dev.acos.app:id/";
+        let mut redbox = window(
+            "TYPE_APPLICATION",
+            "android.widget.LinearLayout",
+            &["TypeError: boom", "onPress", "New.js:7:1"],
+        );
+        let rows = &mut redbox.nodes[0].children[0].children[0].children;
+        rows[0].resource_id = format!("{p}catalyst_redbox_title");
+        rows[1].resource_id = format!("{p}rn_frame_method");
+        rows[2].resource_id = format!("{p}rn_frame_file");
+        let new = assertion("{file: New.js, line: 7}");
+        let stale = assertion("{file: Old.js}");
+        for screen in [&logbox, &redbox] {
+            let logs = vec![old.clone(), failed.clone()];
+            let mut parsed = parse_logs_located(&logs);
+            assert!(merge_screen(&mut parsed, screen, &logs));
+            assert_eq!(parsed.js_error_at, None);
+            let judged = |wanted| check(wanted, &parsed.state, parsed.unreachable_last);
+            assert!(matches!(judged(&new), JsCheck::Pass(_)), "{:?}", parsed.state.js_error);
+            assert!(matches!(judged(&stale), JsCheck::Fail(_)));
+            // with no failure in between, the logged frames stay
+            let logs = vec![old.clone()];
+            let mut parsed = parse_logs_located(&logs);
+            merge_screen(&mut parsed, screen, &logs);
+            let error = parsed.state.js_error.expect("logged");
+            assert_eq!(error.frames[0].file.as_deref(), Some("Old.js"));
+            assert_eq!(parsed.js_error_at, Some(0));
+        }
+    }
+
+    /// A screen sampled before an event was fetched cannot supersede it.
+    #[test]
+    fn a_screen_that_may_be_older_never_hides_a_newer_log_event() {
+        let thrown = rec(1, LogLevel::Error, JS_TAG, LIVE_LINE);
+        let failed =
+            rec(2, LogLevel::Error, "ReactNative", "Unable to load script. Make sure Metro is running");
+        let logs = vec![thrown.clone(), failed.clone()];
+        for (seen, unordered) in [(0, true), (1, true), (2, false)] {
+            let mut parsed = parse_logs_located(&logs);
+            parsed.screen_sampled_after(seen);
+            merge_screen(&mut parsed, &live_dialog(), &logs);
+            assert_eq!(parsed.order_unknown, unordered, "{seen}");
+            assert_eq!(parsed.unreachable_last, unordered, "{seen}");
+        }
+        // and a loader redbox that a newer JS line may have replaced
+        let mut loader = node("android.widget.TextView", "TYPE_APPLICATION", Vec::new());
+        loader.resource_id = "app:id/catalyst_redbox_title".into();
+        loader.text = "Unable to load script. Make sure Metro is running".into();
+        let mut tree = live_dialog();
+        tree.nodes = vec![loader];
+        let logs = vec![failed, thrown];
+        for (seen, unordered) in [(1, true), (2, false)] {
+            let mut parsed = parse_logs_located(&logs);
+            parsed.screen_sampled_after(seen);
+            merge_screen(&mut parsed, &tree, &logs);
+            assert_eq!(parsed.order_unknown, unordered, "{seen}");
+        }
     }
 
     #[test]

@@ -2955,6 +2955,12 @@ struct RnLogs {
     /// the first `n` reads, then an empty screen.
     screen: Option<(Vec<UiNode>, usize)>,
     refreshes: usize,
+    /// `(n, delay, cuts_off)`: the n-th `logs_since` takes `delay`; with
+    /// `cuts_off` it answers a timeout once the read timeout has passed.
+    slow_fetch: Option<(usize, std::time::Duration, bool)>,
+    read_timeout: Option<std::time::Duration>,
+    /// The read timeout in force at each `logs_since`.
+    log_timeouts: Vec<Option<std::time::Duration>>,
 }
 
 impl RnLogs {
@@ -2972,6 +2978,9 @@ impl RnLogs {
             levels,
             screen: None,
             refreshes: 0,
+            slow_fetch: None,
+            read_timeout: None,
+            log_timeouts: Vec::new(),
         }
     }
 }
@@ -3007,8 +3016,22 @@ impl Backend for RnLogs {
         }
         Ok(observation)
     }
+    fn set_read_timeout(&mut self, timeout: Option<std::time::Duration>) {
+        self.read_timeout = timeout;
+    }
     fn logs_since(&mut self, since: u64) -> Result<Vec<LogRecord>, BackendError> {
         let call = self.inner.calls;
+        self.log_timeouts.push(self.read_timeout);
+        if let Some((_, delay, cuts_off)) = self.slow_fetch.filter(|(slow, ..)| *slow == call) {
+            match self.read_timeout.filter(|limit| cuts_off && *limit < delay) {
+                Some(limit) => {
+                    std::thread::sleep(limit);
+                    self.inner.calls += 1;
+                    return Err(BackendError::Timeout { detail: "read cut off".into() });
+                }
+                None => std::thread::sleep(delay),
+            }
+        }
         let mut records = self.inner.logs_since(since)?;
         if let Some(levels) = self.levels.get(call) {
             for (record, level) in records.iter_mut().zip(levels) {
@@ -3063,6 +3086,43 @@ fn metro4_assert_js_error_reads_the_error_and_reports_it_in_the_verdict() {
     let failure = outcome.verdict.failure.as_ref().unwrap();
     assert_eq!(failure.code, acos_protocol::ErrorCode::AssertionFailed);
     assert!(failure.error.message.contains("name is `TypeError`"), "{}", failure.error.message);
+    let _ = std::fs::remove_dir_all(&artifacts);
+}
+
+/// `timeout_ms` starts before the step-entry log flush: a flush that outlives
+/// it cannot pass the step.
+#[test]
+fn metro4_the_step_entry_flush_is_bounded_by_the_assert_deadline() {
+    const SLOW: std::time::Duration = std::time::Duration::from_secs(3);
+    const LATE: std::time::Duration = std::time::Duration::from_millis(300);
+    // call 0: the launch flush, call 1: the assert's own flush
+    let backend = |slow| {
+        let mut backend = RnLogs::new(vec![vec![], vec![(LogLevel::Error, "ReactNative", RN_TYPE_ERROR)]]);
+        backend.slow_fetch = slow;
+        backend
+    };
+    let timed = js_error_scenario("  - assert_js_error: {name: TypeError, timeout_ms: 100}\n");
+    for cuts_off in [true, false] {
+        let mut slow = backend(Some((1, if cuts_off { SLOW } else { LATE }, cuts_off)));
+        let started = std::time::Instant::now();
+        let (outcome, artifacts) = run_ordered(&timed, &mut slow);
+        assert_eq!(outcome.verdict.verdict, Status::Timeout, "{cuts_off}: {:?}", outcome.verdict.failure);
+        if cuts_off {
+            assert!(started.elapsed() < std::time::Duration::from_secs(1), "{:?}", started.elapsed());
+        }
+        assert_eq!(slow.log_timeouts[0], None, "other steps keep the session timeout");
+        let entry = slow.log_timeouts[1].expect("the assert's flush is bounded");
+        assert!(entry <= std::time::Duration::from_millis(100), "{entry:?}");
+        assert_eq!(slow.read_timeout, None, "restored");
+        let _ = std::fs::remove_dir_all(&artifacts);
+    }
+
+    // without `timeout_ms` the flush is unbounded and judged as ever
+    let untimed = js_error_scenario("  - assert_js_error: {name: TypeError}\n");
+    let mut slow = backend(Some((1, LATE, true)));
+    let (outcome, artifacts) = run_ordered(&untimed, &mut slow);
+    assert_eq!(outcome.verdict.verdict, Status::Pass, "{:?}", outcome.verdict.failure);
+    assert!(slow.log_timeouts.iter().all(Option::is_none), "{:?}", slow.log_timeouts);
     let _ = std::fs::remove_dir_all(&artifacts);
 }
 
