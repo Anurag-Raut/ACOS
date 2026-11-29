@@ -7,8 +7,8 @@ use std::io::Read;
 
 use acos_parcel::{BinderId, Parcel};
 use acos_services::ams::{
-    AmsState, DataAuthority, DataPattern, DeclaredComponent, Extra, Filter, IntentFacts,
-    LaunchOrigin, OpenUrlDelivery, PackageRecord,
+    captured_start_code, AmsState, DataAuthority, DataPattern, DeclaredComponent, Extra, Filter,
+    IntentFacts, LaunchOrigin, OpenUrlDelivery, PackageRecord, START_CAPTURED_BASE,
 };
 use acos_services::capability_prompts::{CapabilityPromptState, PromptOptionKind, PromptTrigger};
 use acos_services::cursor::read_query_reply;
@@ -682,4 +682,87 @@ fn captures_name_their_requester_and_refuse_answers_that_cannot_reach_it() {
         Some(ReplyRefusal::RequesterGone)
     );
     assert_eq!(state.reply_refusal(primary), None);
+}
+
+#[test]
+fn filter_paths_apply_only_under_a_declared_authority() {
+    // AOSP `IntentFilter.matchData` reads `mDataPaths` inside the authority
+    // branch, so a filter without a host ignores them.
+    let mut hostless = Filter {
+        actions: vec!["android.intent.action.VIEW".into()],
+        categories: vec!["android.intent.category.DEFAULT".into()],
+        schemes: vec!["myapp".into()],
+        paths: vec![DataPattern {
+            pattern: Some("/x".into()),
+            kind: 1, // PATTERN_PREFIX
+        }],
+        ..Filter::default()
+    };
+    let intent = IntentFacts {
+        action: Some("android.intent.action.VIEW".into()),
+        data: Some("myapp://anything/y".into()),
+        ..IntentFacts::default()
+    };
+    assert!(hostless.matches(&intent));
+    assert!(hostless.matches_receiver(&intent));
+    let under_prefix = IntentFacts {
+        data: Some("myapp://anything/x".into()),
+        ..intent.clone()
+    };
+    assert_eq!(
+        hostless.specificity(&under_prefix),
+        hostless.specificity(&intent),
+        "an ignored path adds no rank"
+    );
+
+    hostless.authorities = vec![DataAuthority {
+        host: Some("anything".into()),
+        port: -1,
+        wild: false,
+    }];
+    assert!(!hostless.matches(&intent), "the path constrains this host");
+    assert!(hostless.matches(&under_prefix));
+}
+
+#[test]
+fn open_url_refuses_flags_it_does_not_honour() {
+    const NEW_TASK: i32 = 0x1000_0000;
+    const SINGLE_TOP: i32 = 0x2000_0000;
+    let url = "myapp://product/item/42";
+    let mut ams = deep_link_ams();
+    for flags in [
+        0x0400_0000,              // FLAG_ACTIVITY_CLEAR_TOP
+        0x0000_8000,              // FLAG_ACTIVITY_CLEAR_TASK
+        NEW_TASK | 0x0020_0000,   // FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+        i32::MIN,
+    ] {
+        let err = ams
+            .open_url(url, None, None, flags)
+            .expect_err("unhonoured flag");
+        assert_eq!(err.code(), codes::UNSUPPORTED_ANDROID_API, "{flags:#x}");
+        assert!(err.to_string().contains(&format!("{flags:#x}")), "{err}");
+        assert!(ams.pending_launches.is_empty(), "{flags:#x} changed state");
+    }
+    ams.open_url(url, None, None, NEW_TASK | SINGLE_TOP)
+        .expect("both honoured flags");
+}
+
+#[test]
+fn a_captured_start_reply_names_its_own_capture() {
+    let intents = std::sync::Arc::new(std::sync::Mutex::new(IntentState::new()));
+    let mut ams = AmsState::new();
+    ams.intents = Some(std::sync::Arc::clone(&intents));
+    let pick = IntentFacts {
+        action: Some(ACTION_OPEN_DOCUMENT.into()),
+        ..IntentFacts::default()
+    };
+    // Two starts with one request code get two distinct replies.
+    for seq in [1, 2] {
+        let code = ams
+            .start_activity_with_caller(&pick, 0, 9, 7, None, Some(0))
+            .expect("captured");
+        assert_eq!(code, captured_start_code(seq));
+        assert_eq!(code - START_CAPTURED_BASE, i32::try_from(seq).unwrap());
+    }
+    assert_eq!(captured_start_code(u64::MAX), START_CAPTURED_BASE);
 }

@@ -719,8 +719,9 @@ fn handle_open_url(
     if let Some(mime) = parsed.get("mime_type").and_then(serde_json::Value::as_str) {
         args["mime_type"] = json!(mime);
     }
-    if let Some(flags) = parsed.get("flags").and_then(serde_json::Value::as_i64) {
-        args["flags"] = json!(flags);
+    // Forwarded as sent: the session refuses what it cannot honour.
+    if let Some(flags) = parsed.get("flags") {
+        args["flags"] = flags.clone();
     }
     match hub.service_ctl(&session_id, expected_guest_gen, "intents", "open_url", args) {
         Ok(mut result) => {
@@ -733,6 +734,35 @@ fn handle_open_url(
     }
 }
 
+/// Answer a `pick_file` the session ran: success only once the app
+/// acknowledged the result. Anything else is 504 `DELIVERY_UNCONFIRMED`, since
+/// the app may or may not receive it; a staged upload stays and nothing is
+/// resent.
+fn respond_picker_reply(connection: &mut TcpStream, mut reply: serde_json::Value) {
+    if !reply.is_object() {
+        reply = json!({});
+    }
+    if reply.get("delivered").and_then(serde_json::Value::as_bool) == Some(true) {
+        if let Some(obj) = reply.as_object_mut() {
+            obj.entry("ok").or_insert_with(|| json!(true));
+        }
+        respond_json(connection, 200, &reply);
+        return;
+    }
+    let cause = reply
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .map(|e| format!(" ({e})"))
+        .unwrap_or_default();
+    reply["ok"] = json!(false);
+    reply["code"] = json!("DELIVERY_UNCONFIRMED");
+    reply["error"] = json!(format!(
+        "delivery unconfirmed: the app did not acknowledge the picker result{cause}. \
+         Check the app before retrying."
+    ));
+    respond_json(connection, 504, &reply);
+}
+
 /// `POST /api/picker/<session_id>?t=<token>[&g=<guest_gen>][&name=...&seq=...&mime=...]`
 ///
 /// Accepts either:
@@ -740,6 +770,9 @@ fn handle_open_url(
 ///   and no file name (`name` / `X-Filename`) to deliver `RESULT_CANCELED`; or
 /// - a raw file body (bounded at [`MAX_PICKER_UPLOAD`], 25 MiB) streamed straight to
 ///   `<artifacts_dir>/picker/` and handed to `intents.pick_file`.
+///
+/// Either way 200 means the app acknowledged the result (see
+/// [`respond_picker_reply`]).
 fn handle_picker(
     mut connection: TcpStream,
     request: &Request,
@@ -784,16 +817,25 @@ fn handle_picker(
         .or_else(|| request.x_filename.clone());
     // A named body is an upload even when the file itself is JSON.
     let is_json_cancel = raw_name.is_none()
-        && request
-            .content_type
-            .as_deref()
-            .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/json"));
+        && request.content_type.as_deref().is_some_and(|ct| {
+            let media_type = ct.split(';').next().unwrap_or("").trim();
+            media_type.eq_ignore_ascii_case("application/json")
+        });
 
     if is_json_cancel {
         let Some(content_length) =
             validate_post_length(&mut connection, request, MAX_OPEN_URL_BODY)
         else {
             return;
+        };
+        // Bound to the guest live before the body is read: capture numbers
+        // restart with the guest.
+        let pinned_guest_gen = match hub.ctl_guest_gen(&session_id, expected_guest_gen) {
+            Ok(guest_gen) => guest_gen,
+            Err(err) => {
+                respond_ctl_error(&mut connection, err);
+                return;
+            }
         };
         let body = match read_bounded_body(
             &mut connection,
@@ -848,17 +890,12 @@ fn handle_picker(
         }
         match hub.service_ctl(
             &session_id,
-            expected_guest_gen,
+            Some(pinned_guest_gen),
             "intents",
             "pick_file",
             args,
         ) {
-            Ok(mut result) => {
-                if let Some(obj) = result.as_object_mut() {
-                    obj.entry("ok").or_insert_with(|| json!(true));
-                }
-                respond_json(&mut connection, 200, &result);
-            }
+            Ok(result) => respond_picker_reply(&mut connection, result),
             Err(err) => respond_ctl_error(&mut connection, err),
         }
         return;
@@ -927,12 +964,7 @@ fn handle_picker(
         "pick_file",
         args,
     ) {
-        Ok(mut result) => {
-            if let Some(obj) = result.as_object_mut() {
-                obj.entry("ok").or_insert_with(|| json!(true));
-            }
-            respond_json(&mut connection, 200, &result);
-        }
+        Ok(result) => respond_picker_reply(&mut connection, result),
         Err(err) => {
             // After a lost or timed-out reply the session may already serve
             // this file under a picker URI, so only a refusal removes it.
@@ -1334,6 +1366,7 @@ fn respond(
         413 => "Payload Too Large",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "Error",
     };
     write!(
@@ -3075,7 +3108,13 @@ mod tests {
             error("INTERNAL"),
             error("INVALID_ARGUMENT"),
         ];
-        let expected_kept = [true, true, true, true, false];
+        let expected = [
+            (503, "UNAVAILABLE", true),
+            (500, "TIMEOUT", true),
+            (500, "APP_NOT_RESPONDING", true),
+            (500, "INTERNAL", true),
+            (400, "INVALID_ARGUMENT", false),
+        ];
         let script = replies.clone();
         std::thread::spawn(move || {
             for reply in script {
@@ -3111,7 +3150,7 @@ mod tests {
                 .map(Iterator::count)
                 .unwrap_or(0)
         };
-        for (index, kept) in expected_kept.into_iter().enumerate() {
+        for (index, (status, code, kept)) in expected.into_iter().enumerate() {
             let before = staged();
             let response = post_raw(
                 server.port,
@@ -3123,7 +3162,11 @@ mod tests {
                 ],
                 b"DATA",
             );
-            assert_ne!(status_of(&response), 200, "reply {index}");
+            assert_eq!(status_of(&response), status, "reply {index}");
+            let body: serde_json::Value =
+                serde_json::from_slice(body_of(&response)).expect("error json");
+            assert_eq!(body["ok"], false, "reply {index}");
+            assert_eq!(body["code"], code, "reply {index}");
             assert_eq!(
                 staged(),
                 before + usize::from(kept),
@@ -3221,6 +3264,211 @@ mod tests {
             0,
             "staged file must be removed after definitive SESSION_REPLACED refusal"
         );
+    }
+
+    /// A `pick_file` the guest did not acknowledge is not a success: 504, the
+    /// staged upload stays and nothing is resent.
+    #[test]
+    fn picker_reply_without_guest_ack_is_unconfirmed() {
+        use std::io::BufRead;
+
+        let server = Server::start("picker-unconfirmed");
+        let artifacts_dir = server.registry.join("artifacts");
+        std::fs::create_dir_all(&artifacts_dir).expect("mkdir artifacts");
+        let serve_sock = server.registry.join("serve.sock");
+        let listener = UnixListener::bind(&serve_sock).expect("bind");
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_srv = Arc::clone(&calls);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut line = String::new();
+                let mut reader =
+                    std::io::BufReader::new(stream.try_clone().expect("clone stream"));
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                calls_srv.fetch_add(1, Ordering::Relaxed);
+                let reply = json!({
+                    "id": 1,
+                    "envelope": {"ok": true, "result": {
+                        "ok": true, "delivered": false, "error": null,
+                    }},
+                });
+                let _ = writeln!(stream, "{reply}");
+            }
+        });
+        let live_doc = json!({
+            "v": 1,
+            "session_id": "s_unc",
+            "daemon_pid": std::process::id(),
+            "launcher_pid": std::process::id(),
+            "started_ms": crate::live_registry::now_ms(),
+            "serve_socket": serve_sock.to_string_lossy(),
+            "launch_token": "tok-unc",
+            "artifacts_dir": artifacts_dir.to_string_lossy(),
+            "display": {"w": 1080, "h": 2400},
+        });
+        std::fs::write(server.registry.join("s_unc.json"), live_doc.to_string()).expect("live");
+
+        for (query, content_type, body) in [
+            ("&name=a.bin", "application/octet-stream", &b"DATA"[..]),
+            ("", "application/json", &br#"{"cancel":true}"#[..]),
+        ] {
+            let length = body.len().to_string();
+            let response = post_raw(
+                server.port,
+                &format!("/api/picker/s_unc?t={}{query}", server.token),
+                None,
+                &[("Content-Type", content_type), ("Content-Length", &length)],
+                body,
+            );
+            assert_eq!(status_of(&response), 504, "{content_type}");
+            let reply: serde_json::Value =
+                serde_json::from_slice(body_of(&response)).expect("reply json");
+            assert_eq!(reply["ok"], false);
+            assert_eq!(reply["code"], "DELIVERY_UNCONFIRMED");
+            assert_eq!(reply["delivered"], false);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 2, "no resend");
+        assert_eq!(
+            std::fs::read_dir(artifacts_dir.join("picker"))
+                .expect("picker dir")
+                .count(),
+            1,
+            "an unconfirmed upload stays staged"
+        );
+    }
+
+    /// Only the exact `application/json` media type is a cancellation.
+    #[test]
+    fn picker_cancel_matches_the_media_type_exactly() {
+        use std::io::BufRead;
+
+        let server = Server::start("picker-media-type");
+        let artifacts_dir = server.registry.join("artifacts");
+        std::fs::create_dir_all(&artifacts_dir).expect("mkdir artifacts");
+        let serve_sock = server.registry.join("serve.sock");
+        let listener = UnixListener::bind(&serve_sock).expect("bind");
+        let received = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let received_srv = Arc::clone(&received);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut line = String::new();
+                let mut reader =
+                    std::io::BufReader::new(stream.try_clone().expect("clone stream"));
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let request = serde_json::from_str(&line).expect("request json");
+                received_srv.lock().unwrap().push(request);
+                let reply = json!({
+                    "id": 1,
+                    "envelope": {"ok": true, "result": {"delivered": true}},
+                });
+                let _ = writeln!(stream, "{reply}");
+            }
+        });
+        let live_doc = json!({
+            "v": 1,
+            "session_id": "s_mt",
+            "daemon_pid": std::process::id(),
+            "launcher_pid": std::process::id(),
+            "started_ms": crate::live_registry::now_ms(),
+            "serve_socket": serve_sock.to_string_lossy(),
+            "launch_token": "tok-mt",
+            "artifacts_dir": artifacts_dir.to_string_lossy(),
+            "display": {"w": 1080, "h": 2400},
+        });
+        std::fs::write(server.registry.join("s_mt.json"), live_doc.to_string()).expect("live");
+
+        let body = br#"{"cancel":true}"#;
+        let length = body.len().to_string();
+        for content_type in [
+            "application/json-seq",
+            "Application/JSON ; charset=utf-8",
+        ] {
+            let response = post_raw(
+                server.port,
+                &format!("/api/picker/s_mt?t={}", server.token),
+                None,
+                &[("Content-Type", content_type), ("Content-Length", &length)],
+                body,
+            );
+            assert_eq!(status_of(&response), 200, "{content_type}");
+        }
+        let log = received.lock().unwrap();
+        assert!(log[0]["args"]["args"].get("cancel").is_none(), "an upload");
+        assert_eq!(log[0]["args"]["args"]["staged"], true);
+        assert_eq!(log[1]["args"]["args"]["cancel"], true);
+    }
+
+    #[test]
+    fn picker_cancel_without_guest_gen_refuses_guest_reset_mid_body() {
+        use std::sync::atomic::AtomicUsize;
+
+        let server = Server::start("picker-cancel-reset");
+        let serve_sock = server.registry.join("serve.sock");
+        let listener = UnixListener::bind(&serve_sock).expect("bind");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = Arc::clone(&calls);
+        std::thread::spawn(move || {
+            while let Ok((_stream, _)) = listener.accept() {
+                calls_srv.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let write_live = |token: &str| {
+            let live_doc = json!({
+                "v": 1,
+                "session_id": "s_crst",
+                "daemon_pid": std::process::id(),
+                "launcher_pid": std::process::id(),
+                "started_ms": crate::live_registry::now_ms(),
+                "serve_socket": serve_sock.to_string_lossy(),
+                "launch_token": token,
+                "display": {"w": 1080, "h": 2400},
+            });
+            std::fs::write(server.registry.join("s_crst.json"), live_doc.to_string())
+                .expect("live");
+        };
+        write_live("tok-old");
+
+        let mut stream =
+            std::net::TcpStream::connect(("127.0.0.1", server.port)).expect("connect hub");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let body = br#"{"cancel":true,"capture_seq":1}"#;
+        let (first, rest) = body.split_at(8);
+        let head = format!(
+            "POST /api/picker/s_crst?t={}&x=1 HTTP/1.1\r\n\
+             Host: 127.0.0.1:{}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n",
+            server.token,
+            server.port,
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).expect("write head");
+        stream.write_all(first).expect("write first half");
+        stream.flush().expect("flush");
+        // The hub binds the guest before it waits for the rest of the body;
+        // nothing outside shows that moment, so give it time.
+        std::thread::sleep(Duration::from_millis(500));
+
+        write_live("tok-new");
+        stream.write_all(rest).expect("write second half");
+        stream.flush().expect("flush");
+
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).expect("read response");
+        assert_eq!(status_of(&response), 409);
+        let reply: serde_json::Value =
+            serde_json::from_slice(body_of(&response)).expect("error json");
+        assert_eq!(reply["code"], "SESSION_REPLACED");
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 
     fn send(

@@ -4020,12 +4020,15 @@ public final class LaunchMain {
     static Object sThread;
     /** W38: token of the activity on top of the guest stack (a real Binder). */
     static IBinder sCurrentToken;
+    /** The host keeps this many captures per session (`intents.rs`). */
+    static final int MAX_CAPTURES = 32;
     /**
-     * Request code to the activity of this process that last sent a captured
-     * request with it: where that request's scripted result belongs.
+     * Capture sequence number to the activity of this process that sent the
+     * captured request: where that capture's scripted result belongs. Guarded
+     * by `sResultRoutingLock`.
      */
-    static final java.util.concurrent.ConcurrentHashMap<Integer, IBinder> sResultRequesters =
-            new java.util.concurrent.ConcurrentHashMap<Integer, IBinder>();
+    static final java.util.TreeMap<Long, IBinder> sResultRequesters =
+            new java.util.TreeMap<Long, IBinder>();
     /**
      * Guards `sResultRequesters` against racing with `acos-result-watcher`:
      * the host records a capture before `startActivity` returns here, so an
@@ -4033,8 +4036,13 @@ public final class LaunchMain {
      */
     static final Object sResultRoutingLock = new Object();
     static int sPendingStarts = 0;
-    /** The host's private success code for a captured start (`ams.rs`). */
-    static final int START_SUCCESS_CAPTURED = 99;
+    /** How long an answer waits for its requester to be recorded. */
+    static long sPendingStartWaitMs = 5000L;
+    /**
+     * The host's private reply to a captured start is this base plus the
+     * capture sequence number (`ams.rs`).
+     */
+    static final int START_CAPTURED_BASE = 0x40000000;
 
     static IBinder extractRequester(java.lang.reflect.Method m, Object[] a) {
         if (m == null || a == null) return null;
@@ -4070,36 +4078,70 @@ public final class LaunchMain {
         }
     }
 
+    /** The capture sequence number in a start reply, or 0 when not captured. */
+    static long capturedSeq(Object startResult) {
+        if (!(startResult instanceof Integer)) return 0;
+        int code = (Integer) startResult;
+        return code > START_CAPTURED_BASE ? code - START_CAPTURED_BASE : 0;
+    }
+
     /**
-     * Only a start the host captured claims its request code: an accepted start
-     * of an installed activity, or a refused one, leaves the entry alone.
+     * Only a start the host captured records its requester, under its own
+     * capture: an accepted start of an installed activity, or a refused one,
+     * records nothing (`captureSeq` is 0).
      */
-    static void finishPendingStart(boolean captured, IBinder requester, int requestCode) {
+    static void finishPendingStart(long captureSeq, IBinder requester) {
         synchronized (sResultRoutingLock) {
-            if (captured) {
-                sResultRequesters.put(requestCode, requester);
+            if (captureSeq > 0) {
+                sResultRequesters.put(captureSeq, requester);
+                while (sResultRequesters.size() > MAX_CAPTURES) {
+                    sResultRequesters.pollFirstEntry();
+                }
             }
             sPendingStarts--;
             sResultRoutingLock.notifyAll();
         }
     }
 
-    static IBinder resolveResultTarget(int requestCode) {
+    /** The activity a scripted result goes to, or why none may receive it. */
+    static final class ResultTarget {
+        final IBinder token;
+        final String refusal;
+
+        ResultTarget(IBinder token, String refusal) {
+            this.token = token;
+            this.refusal = refusal;
+        }
+    }
+
+    /**
+     * The recorded requester of capture `captureSeq`, waiting while a start
+     * that may be that capture is still in flight. A timeout or an interrupt
+     * refuses: no other activity is guessed. A capture nobody awaits a result
+     * for (`requestCode < 0`) records no requester and goes to the current
+     * activity.
+     */
+    static ResultTarget resolveResultTarget(long captureSeq, int requestCode) {
         synchronized (sResultRoutingLock) {
-            long deadline = System.currentTimeMillis() + 5000L;
-            while (sPendingStarts > 0) {
+            long deadline = System.currentTimeMillis() + sPendingStartWaitMs;
+            while (true) {
+                IBinder token = sResultRequesters.get(captureSeq);
+                if (token != null) return new ResultTarget(token, null);
+                if (requestCode < 0) return new ResultTarget(sCurrentToken, null);
+                if (sPendingStarts <= 0) {
+                    return new ResultTarget(null, "requester-not-recorded");
+                }
                 long remaining = deadline - System.currentTimeMillis();
                 if (remaining <= 0) {
-                    break;
+                    return new ResultTarget(null, "pending-start-timeout");
                 }
                 try {
                     sResultRoutingLock.wait(remaining);
-                } catch (InterruptedException ignored) {
+                } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
-                    break;
+                    return new ResultTarget(null, "interrupted");
                 }
             }
-            return sResultRequesters.get(requestCode);
         }
     }
 
@@ -4166,7 +4208,7 @@ public final class LaunchMain {
                                 boolean mayCapture = intent.getComponent() == null
                                         && requester != null && requestCode >= 0;
                                 if (mayCapture) beginPendingStart();
-                                boolean captured = false;
+                                long captureSeq = 0;
                                 Object result = null;
                                 try {
                                     try {
@@ -4174,14 +4216,13 @@ public final class LaunchMain {
                                     } catch (java.lang.reflect.InvocationTargetException e) {
                                         throw e.getCause() == null ? e : e.getCause();
                                     }
-                                    captured = Integer.valueOf(START_SUCCESS_CAPTURED)
-                                            .equals(result);
+                                    captureSeq = capturedSeq(result);
                                     // The app sees `START_SUCCESS`, as from a
                                     // device's share sheet or picker.
-                                    if (captured) result = Integer.valueOf(0);
+                                    if (captureSeq > 0) result = Integer.valueOf(0);
                                 } finally {
                                     if (mayCapture) {
-                                        finishPendingStart(captured, requester, requestCode);
+                                        finishPendingStart(captureSeq, requester);
                                     }
                                 }
                                 int code = (result instanceof Integer) ? (Integer) result : 0;
@@ -7082,11 +7123,14 @@ public final class LaunchMain {
                                 }
                             }
                         }
-                        if (!deliverScriptedResult(requestCode, resultCode, data)) {
+                        String refusal =
+                                deliverScriptedResult(seq, requestCode, resultCode, data);
+                        if (refusal != null) {
                             // No ack: the host reports `delivered:false`.
                             lastSeq = seq;
-                            System.out.println("ACOSLAUNCH MARK activity-result-requester-gone"
-                                    + " seq=" + seq + " request_code=" + requestCode);
+                            System.out.println("ACOSLAUNCH MARK activity-result-refused"
+                                    + " seq=" + seq + " request_code=" + requestCode
+                                    + " reason=" + refusal);
                             System.out.flush();
                             continue;
                         }
@@ -7118,17 +7162,19 @@ public final class LaunchMain {
     }
 
     /**
-     * Deliver one `ActivityResultItem` to the Activity that made the request
-     * (the current Activity when none was recorded) through the real
+     * Deliver one `ActivityResultItem` to the Activity that made capture
+     * `captureSeq` (see {@link #resolveResultTarget}) through the real
      * `IApplicationThread.scheduleTransaction` (the same path AMS uses).
+     * Returns null once scheduled, else why no activity may receive it.
      */
-    static boolean deliverScriptedResult(int requestCode, int resultCode,
+    static String deliverScriptedResult(long captureSeq, int requestCode, int resultCode,
             android.content.Intent data) throws Throwable {
-        IBinder token = resolveResultTarget(requestCode);
-        // Never hand one activity another's result.
-        if (token != null && !activityIsLive(token)) return false;
-        if (token == null) token = sCurrentToken;
+        ResultTarget target = resolveResultTarget(captureSeq, requestCode);
+        if (target.refusal != null) return target.refusal;
+        IBinder token = target.token;
         if (token == null) throw new IllegalStateException("no current activity token");
+        // Never hand one activity another's result.
+        if (requestCode >= 0 && !activityIsLive(token)) return "requester-gone";
         // `ResultInfo` has no public constructor on this image (only a `Parcel`
         // one, which is package-private for AMS). Build it the way the wire does:
         // write the fields with the framework's own writers
@@ -7180,7 +7226,7 @@ public final class LaunchMain {
         setPrivateField(ctxCls, tx, "mLifecycleStateRequest", null);
         setPrivateFieldIfPresent(ctxCls, tx, "mTransactionItems", callbacks);
         scheduleLocal(tx);
-        return true;
+        return null;
     }
 
     /** Whether `ActivityThread` still holds an activity record for `token`. */

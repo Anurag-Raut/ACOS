@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 
 use acos_parcel::Parcel;
 use acos_services::ams::{
-    AmsState, Extra, IntentFacts, START_NOT_FOUND, START_SUCCESS, START_SUCCESS_CAPTURED,
+    captured_start_code, AmsState, Extra, IntentFacts, START_NOT_FOUND, START_SUCCESS,
 };
 use acos_services::intents::{IntentState, CAPTURE_PACKAGE};
 
@@ -65,7 +65,7 @@ fn state_with_capture() -> Arc<Mutex<IntentState>> {
     let code = ams
         .start_activity(&send_facts(), 0, 0, -1)
         .expect("a SEND with no installed target is accepted by the capture target");
-    assert_eq!(code, START_SUCCESS_CAPTURED);
+    assert_eq!(code, captured_start_code(1), "the reply names its capture");
     intents
 }
 

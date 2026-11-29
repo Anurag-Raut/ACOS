@@ -1071,12 +1071,16 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              `pick_file`, `last`, `list`, `result`, `clear`, `calls`, `reset`, `sms`, \
              `call_state`, `scan`, `auth`, ...) and `args` is that op's object. For `intents`: \
              `open_url` (`{url, package?, mime_type?, flags?}`) resolves and delivers an \
-             `ACTION_VIEW` deep link / App Link (returning `START_NOT_FOUND` if unmatched); \
+             `ACTION_VIEW` deep link / App Link (returning `START_NOT_FOUND` if unmatched; \
+             `flags` may hold only `FLAG_ACTIVITY_NEW_TASK` `0x10000000` and \
+             `FLAG_ACTIVITY_SINGLE_TOP` `0x20000000`, else `UNSUPPORTED_ANDROID_API`); \
              `pick_file` (`{path?, cancel?, display_name?, mime_type?, writable?, capture_seq?}`) \
              fulfills a captured file/photo picker via `content://com.acos.picker/...` or cancels \
-             it with `RESULT_CANCELED`. `pick_file` and `result` answer the activity that made \
-             the captured request, in whichever app process (`PICKER_REQUESTER_GONE` / \
-             `PICKER_REQUEST_SUPERSEDED` refuse a reply that cannot reach it). \
+             it with `RESULT_CANCELED`; it answers only picker captures. `pick_file` and \
+             `result` answer the activity that made the captured request, in whichever app \
+             process (`PICKER_REQUESTER_GONE` / `PICKER_REQUEST_SUPERSEDED` refuse a reply \
+             that cannot reach it, `PICKER_ALREADY_ANSWERED` one for a capture whose answer \
+             the app acknowledged); `delivered:false` means unconfirmed. \
              The module answers with the op's own value plus compact \
              `modules_summary` (use `acos_services` for the full 28-module catalog): a refused or \
              unknown op is a structured error, never a silent success. `intents` is a core service \
