@@ -938,7 +938,7 @@ services:
     profile: real
 needs_env: [pasta, metro]
 steps:
-  - dev_server: {op: start, project: fixtures/apps/rn-hello-dev, port: 8081, timeout_ms: 180000}
+  - dev_server: {op: start, project: fixtures/apps/rn-hello-dev, port: 8081, timeout_ms: 180000, debug_http_host: true}
   - launch: {activity: dev.acos.fixtures.rnhello/.MainActivity, clear_state: true, settle_timeout_ms: 120000}
   - assert_text: {selector: {text: {exact: "Hello ACOS"}}, text: {exact: "Hello ACOS"}, timeout_ms: 120000}
   - assert_tree: {record: before, timeout_ms: 10000}

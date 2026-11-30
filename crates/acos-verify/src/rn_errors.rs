@@ -74,7 +74,8 @@ pub struct ParsedLogs {
     /// Index (in the parsed slice) of the first record of `state.js_error`: which
     /// occurrence of the error this is.
     pub js_error_at: Option<usize>,
-    /// Index of the first record of the latest dev-loop event, of either kind.
+    /// Index of the **last** record of the latest dev-loop event, of either
+    /// kind: the event is only known, as what it is, once all of its records are.
     latest_at: Option<usize>,
     /// The screen about to be merged may have been sampled before the latest
     /// logged event ([`ParsedLogs::screen_sampled_after`]).
@@ -87,8 +88,9 @@ pub struct ParsedLogs {
 
 impl ParsedLogs {
     /// The screen about to be merged was sampled when only the first `seen`
-    /// records of the parsed slice had been fetched. An event logged after them
-    /// may be newer than the screen, so the screen cannot supersede it.
+    /// records of the parsed slice had been fetched. An event with any record
+    /// after them may be newer than the screen, so the screen cannot supersede
+    /// it.
     pub fn screen_sampled_after(&mut self, seen: usize) {
         self.screen_may_be_older = self.latest_at.is_some_and(|at| at >= seen);
     }
@@ -103,12 +105,12 @@ pub fn parse_logs_located(records: &[LogRecord]) -> ParsedLogs {
             Some(Event::Js(error)) => {
                 parsed.state.js_error = Some(error);
                 parsed.js_error_at = Some(block.first);
-                parsed.latest_at = Some(block.first);
+                parsed.latest_at = Some(block.last);
                 parsed.unreachable_last = false;
             }
             Some(Event::Unreachable(failure)) => {
                 parsed.state.bundle_unreachable = Some(failure);
-                parsed.latest_at = Some(block.first);
+                parsed.latest_at = Some(block.last);
                 parsed.unreachable_last = true;
             }
             None => {}
@@ -435,7 +437,7 @@ pub fn parse_ui(nodes: &[UiText<'_>]) -> RnDevState {
 /// earlier entry with the earlier stack). With no logged
 /// error in scope, the dialog on screen is the error, and its name (which
 /// LogBox does not show) is taken from a line of `history` with the same
-/// message, or left empty.
+/// message, logged after the last bundle failure there, or left empty.
 ///
 /// A JS error on screen with no loader redbox supersedes a logged bundle failure
 /// and every error logged before it, but only when the screen was sampled after
@@ -523,7 +525,13 @@ pub fn merge_screen(parsed: &mut ParsedLogs, tree: &UiTree, history: &[LogRecord
             }
         }
         None => {
-            if let Some(name) = history
+            // an error logged before a bundle failure is not the one a dialog
+            // shows after it, even with the same message
+            let since = blocks(history)
+                .iter()
+                .rfind(|block| matches!(classify(block), Some(Event::Unreachable(_))))
+                .map_or(0, |failure| failure.last + 1);
+            if let Some(name) = history[since..]
                 .iter()
                 .rev()
                 .filter(|record| record.level == LogLevel::Error && record.tag == JS_TAG)
@@ -882,6 +890,8 @@ fn is_js_title(title: &str) -> bool {
 struct Block {
     /// Index of its first record.
     first: usize,
+    /// Index of its last record.
+    last: usize,
     tag: String,
     level: LogLevel,
     text: String,
@@ -924,11 +934,13 @@ fn blocks(records: &[LogRecord]) -> Vec<Block> {
             if let Some(last) = out.last_mut() {
                 last.text.push('\n');
                 last.text.push_str(&record.message);
+                last.last = index;
                 continue;
             }
         }
         out.push(Block {
             first: index,
+            last: index,
             tag: record.tag.clone(),
             level: record.level,
             text: record.message.clone(),
@@ -2093,7 +2105,7 @@ mod tests {
         }
         // an enumerable property is never part of the message
         let state = parse_logs(&js(LogLevel::Error, "{ [A: x] code: 1 }"));
-        let property = assertion("{message: 'code: 1'}");
+        let property = assertion("{message: code: 1}");
         assert!(matches!(check(&property, &state, false), JsCheck::Fail(_)));
         // only an error-level `ReactNativeJS` record, and never other text
         assert!(parse_logs(&js(LogLevel::Warn, "[A: x]")).is_empty());
@@ -2244,6 +2256,63 @@ mod tests {
             merge_screen(&mut parsed, &tree, &logs);
             assert_eq!(parsed.order_unknown, unordered, "{seen}");
         }
+    }
+
+    /// An event whose records straddle the screen read is as new as its last
+    /// one: only the whole block says what it is.
+    #[test]
+    fn an_event_completed_after_the_screen_read_is_not_superseded() {
+        let thrown = rec(1, LogLevel::Error, JS_TAG, LIVE_LINE);
+        let head = rec(2, LogLevel::Error, "ReactNative", "Unable to download JS bundle");
+        let cause = rec(3, LogLevel::Error, "ReactNative", "Caused by: java.net.ConnectException: ECONNREFUSED");
+        assert!(parse_logs(std::slice::from_ref(&head)).is_empty(), "no failure by itself");
+        let logs = vec![thrown, head, cause];
+        for (seen, unordered) in [(2, true), (3, false)] {
+            let mut parsed = parse_logs_located(&logs);
+            parsed.screen_sampled_after(seen);
+            merge_screen(&mut parsed, &live_dialog(), &logs);
+            assert_eq!(parsed.order_unknown, unordered, "{seen}");
+            assert_eq!(parsed.unreachable_last, unordered, "{seen}");
+        }
+        // the other way round: a JS error still being logged, under a loader redbox
+        let logs = vec![
+            rec(1, LogLevel::Error, "ReactNative", "Unable to load script. Make sure Metro is running"),
+            rec(2, LogLevel::Error, "ReactNative", "TypeError: boom, stack:"),
+            rec(3, LogLevel::Error, "ReactNative", "onPress@2:7"),
+        ];
+        let mut loader = node("android.widget.TextView", "TYPE_APPLICATION", Vec::new());
+        loader.resource_id = "app:id/catalyst_redbox_title".into();
+        loader.text = "Unable to load script. Make sure Metro is running".into();
+        let mut tree = live_dialog();
+        tree.nodes = vec![loader];
+        for (seen, unordered) in [(2, true), (3, false)] {
+            let mut parsed = parse_logs_located(&logs);
+            assert_eq!(parsed.js_error_at, Some(1), "the occurrence is its first record");
+            parsed.screen_sampled_after(seen);
+            merge_screen(&mut parsed, &tree, &logs);
+            assert_eq!(parsed.order_unknown, unordered, "{seen}");
+        }
+    }
+
+    /// An error logged before a bundle failure does not name the dialog shown
+    /// after it, whether or not the step's scope holds that failure.
+    #[test]
+    fn a_dialog_after_a_loader_failure_takes_no_name_from_before_it() {
+        let old = rec(1, LogLevel::Error, JS_TAG, "[RangeError: Property 'acosMissingFunction' doesn't exist]");
+        let failed =
+            rec(2, LogLevel::Error, "ReactNative", "Unable to load script. Make sure Metro is running");
+        let logs = vec![old.clone(), failed.clone()];
+        for scope in [&logs[..], &logs[2..]] {
+            let mut parsed = parse_logs_located(scope);
+            assert!(merge_screen(&mut parsed, &live_dialog(), &logs));
+            let error = parsed.state.js_error.expect("the dialog's error");
+            assert_eq!((error.name.as_str(), error.source.as_str()), ("", "ui"), "{}", scope.len());
+        }
+        // a line logged after the failure still names it
+        let logs = vec![old, failed, rec(3, LogLevel::Error, JS_TAG, LIVE_LINE)];
+        let mut parsed = ParsedLogs::default();
+        merge_screen(&mut parsed, &live_dialog(), &logs);
+        assert_eq!(parsed.state.js_error.expect("js error").name, "ReferenceError");
     }
 
     #[test]

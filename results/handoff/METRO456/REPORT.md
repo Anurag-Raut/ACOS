@@ -312,3 +312,36 @@ Limits:
 - Order is judged from when lines were fetched. A line logged before the screen was sampled but fetched after it is
   also `order unknown`, so a single read can fail although one side was in fact current; `timeout_ms` reads again.
 - The `rn` block lists the latest JS error and the latest bundle failure without saying which came last.
+
+## Final review round (PR #16, review 6101681320: 7 threads + 1 outside-diff comment, 2026-11-30)
+
+Behaviour changes:
+
+- `assert_js_error`: a logged event is as new as the **last** record of its message block. A loader failure that is
+  only recognised once a later line (`Caused by: ... ECONNREFUSED`) arrives after the screen read is now
+  `order unknown` instead of being superseded by that screen. The block's first record still identifies the occurrence.
+- A dialog takes its name from the log only from lines after the last logged bundle failure.
+- A step whose own entry log flush is cut off by `timeout_ms` times out; it no longer reports an earlier step's failed
+  log fetch as its `fail`.
+- The Metro example in `docs/AGENT_GUIDE.md` sets `debug_http_host: true`.
+
+Declined (none of them can produce a pass): `duration_ms` of a timed step omits its entry flush; a runner paused past
+the deadline still starts one 1 ms log read, whose result cannot pass the step; the message boundary below.
+
+Limit: `{ [A: x] cache: stale] code: 1 }` (a message holding `] word: `) is read with the message `x`. The console
+prints messages unescaped, so the boundary is a best guess. The record still counts as a JS error; an assertion on the
+cut-off text fails.
+
+Verification (`TMPDIR` unset): `cargo build --workspace` ok; `-p acos-verify` 220 lib + 58 `tests/scenarios.rs`;
+`-p acos-cli --bin acos` 285; `-p acos-mcp --test docs --test guide --test documentation_args` 1 + 14 + 4;
+`check-layout.sh` ok; clippy (`acos-verify`) reports nothing on a changed line. With the three behaviour changes
+removed, the three new regression tests fail.
+
+| scenario (live, ART + Metro) | status | steps | wall (ms) | key details |
+|---|---|---|---|---|
+| `scenarios/metro-redbox.yaml` | pass | 19/19 | 13788 | `ReferenceError`, `kind: fatal`, `App.js:32` col 23, `react native logbox` |
+| `scenarios/metro-reload.yaml` | pass | 12/12 | 5735 | no `rn` block |
+| `scenarios/metro-dev-menu.yaml` | pass | 11/11 | 9582 | `handled: true`, `apps_connected: 1` |
+
+The split loader block, the stale name and the cut-off flush have unit and mock-backend coverage only.
+
