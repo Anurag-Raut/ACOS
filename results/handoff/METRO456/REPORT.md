@@ -345,3 +345,23 @@ removed, the three new regression tests fail.
 
 The split loader block, the stale name and the cut-off flush have unit and mock-backend coverage only.
 
+
+## Non-meaningful screen follow-up (review comment 4735338377, 2026-11-30)
+
+- `assert_js_error`: a blank/placeholder frame (`meaningful: false`) is no screen evidence. Its tree adds nothing, and
+  `none: true` cannot pass on it: a timed step reads again, and an untimed step or the last in-time read answers
+  `NO_FRESH_FRAME`, as the other UI and screenshot paths do. Late or incomplete evidence still times out. Log evidence
+  is judged as before, and a backend with no screen is unchanged.
+
+Verification (`TMPDIR` unset): `cargo build --workspace` ok; `-p acos-verify` 222 lib + 58 `tests/scenarios.rs`;
+`-p acos-cli --bin acos` 285; `-p acos-mcp --test docs --test guide --test documentation_args` 1 + 14 + 4;
+`check-layout.sh` ok; clippy (`acos-verify`) reports nothing on a changed line. With the check removed, both new
+regression tests fail.
+
+| scenario (live, ART + Metro) | status | steps | wall (ms) | key details |
+|---|---|---|---|---|
+| `scenarios/metro-redbox.yaml` | pass | 19/19 | 8118 | `ReferenceError`, `kind: fatal`, `App.js:32` col 23, `react native logbox` |
+| `scenarios/metro-reload.yaml` | pass | 12/12 | 5574 | no `rn` block |
+| `scenarios/metro-dev-menu.yaml` | pass | 11/11 | 10041 | `handled: true`, `apps_connected: 1` |
+
+The blank-frame case has unit and mock-backend coverage only: no live scenario produces one.
