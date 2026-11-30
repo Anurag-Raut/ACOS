@@ -2960,6 +2960,8 @@ struct RnLogs {
     /// `(n, delay, cuts_off)`: the n-th `logs_since` takes `delay`; with
     /// `cuts_off` it answers a timeout once the read timeout has passed.
     slow_fetch: Option<(usize, std::time::Duration, bool)>,
+    /// The n-th `logs_since` fails on its own, with no read timeout to blame.
+    failed_fetch: Option<usize>,
     read_timeout: Option<std::time::Duration>,
     /// The read timeout in force at each `logs_since`.
     log_timeouts: Vec<Option<std::time::Duration>>,
@@ -2982,6 +2984,7 @@ impl RnLogs {
             blank_reads: 0,
             refreshes: 0,
             slow_fetch: None,
+            failed_fetch: None,
             read_timeout: None,
             log_timeouts: Vec::new(),
         }
@@ -3027,6 +3030,10 @@ impl Backend for RnLogs {
     fn logs_since(&mut self, since: u64) -> Result<Vec<LogRecord>, BackendError> {
         let call = self.inner.calls;
         self.log_timeouts.push(self.read_timeout);
+        if self.failed_fetch == Some(call) {
+            self.inner.calls += 1;
+            return Err(BackendError::Timeout { detail: "logd is gone".into() });
+        }
         if let Some((_, delay, cuts_off)) = self.slow_fetch.filter(|(slow, ..)| *slow == call) {
             match self.read_timeout.filter(|limit| cuts_off && *limit < delay) {
                 Some(limit) => {
@@ -3128,6 +3135,23 @@ fn metro4_the_step_entry_flush_is_bounded_by_the_assert_deadline() {
     let (outcome, artifacts) = run_ordered(&untimed, &mut slow);
     assert_eq!(outcome.verdict.verdict, Status::Pass, "{:?}", outcome.verdict.failure);
     assert!(slow.log_timeouts.iter().all(Option::is_none), "{:?}", slow.log_timeouts);
+    let _ = std::fs::remove_dir_all(&artifacts);
+}
+
+/// A step whose own entry flush is cut off times out; it does not report the
+/// log fetch an earlier step lost.
+#[test]
+fn metro4_a_cut_off_entry_flush_forgets_an_earlier_log_failure() {
+    let timed = js_error_scenario("  - assert_js_error: {name: TypeError, timeout_ms: 100}\n");
+    let mut backend = RnLogs::new(Vec::new());
+    // call 0: the launch flush fails; call 1: the assert's own, cut off
+    backend.failed_fetch = Some(0);
+    backend.slow_fetch = Some((1, std::time::Duration::from_secs(3), true));
+    let (outcome, artifacts) = run_ordered(&timed, &mut backend);
+    assert_eq!(outcome.verdict.verdict, Status::Timeout, "{:?}", outcome.verdict.failure);
+    let failure = outcome.verdict.failure.as_ref().unwrap();
+    assert_eq!(failure.step_index, Some(1));
+    assert!(!failure.error.message.contains("logd is gone"), "{}", failure.error.message);
     let _ = std::fs::remove_dir_all(&artifacts);
 }
 

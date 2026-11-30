@@ -422,8 +422,9 @@ pub fn run_scenario(
                     log_failure = None;
                 }
                 Some(Err(error)) => log_failure = Some(error),
-                // cut off by the step's own deadline, not a lost log stream
-                None => {}
+                // cut off by the step's own deadline, not a lost log stream:
+                // an earlier step's failed fetch is not this step's
+                None => log_failure = None,
             }
         }
         step_log_cursors.push(all_logs.len());
