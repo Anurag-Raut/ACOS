@@ -2476,6 +2476,8 @@ struct JsObservation {
     seen_before_screen: usize,
     /// `none: true` also claims a clear screen: why it could not be read.
     unread_screen: Option<BackendError>,
+    /// The same claim over a frame that is not meaningful: the step's failure.
+    blank_screen: Option<Box<StepExec>>,
     /// The read ended after the step's deadline: it cannot pass the step.
     late: bool,
     /// The deadline cut a read off, or left no time to start it: what was not
@@ -2509,9 +2511,13 @@ impl JsObservation {
             Some(Err(error)) => (None, Some(error)),
             None => (None, None),
         };
-        let added = screen.as_ref().is_some_and(|observation| {
-            crate::rn_errors::merge_screen(&mut parsed, &observation.tree, all_logs)
-        });
+        // A blank/placeholder frame is no evidence: its tree adds nothing, and
+        // it is not a clear screen.
+        let blank = screen.as_ref().and_then(meaningful_error);
+        let added = blank.is_none()
+            && screen.as_ref().is_some_and(|observation| {
+                crate::rn_errors::merge_screen(&mut parsed, &observation.tree, all_logs)
+            });
         // after the screen: it may show another error than the logged one
         let origin = parsed
             .js_error_at
@@ -2534,6 +2540,9 @@ impl JsObservation {
             unreachable_last: parsed.unreachable_last,
             screen,
             unread_screen: unread.filter(|_| wait.assertion.none == Some(true)),
+            blank_screen: blank
+                .filter(|_| wait.assertion.none == Some(true))
+                .map(Box::new),
             late: false,
             incomplete: false,
             order_unknown,
@@ -2543,6 +2552,7 @@ impl JsObservation {
     /// Whether the wait can stop here.
     fn settled(&self, assertion: &acos_protocol::scenario::JsErrorAssertion) -> bool {
         self.unread_screen.is_none()
+            && self.blank_screen.is_none()
             && !self.order_unknown
             && crate::rn_errors::wait_settled(assertion, &self.state, self.unreachable_last)
     }
@@ -2775,6 +2785,9 @@ fn js_error_step(
             detail: "the evidence was not complete within `timeout_ms`".to_string(),
         };
         return StepExec::backend_error(&error, backend_id, "assert_js_error");
+    }
+    if let (JsCheck::Pass(_), Some(failure)) = (&check, observation.blank_screen) {
+        return *failure;
     }
     let state = observation.state;
     let expected = serde_json::to_value(assertion).unwrap_or(serde_json::Value::Null);
@@ -7620,6 +7633,8 @@ mod rn_symbolication_tests {
         log_fetch_fails: bool,
         /// Every tree claims another frame than its observation.
         unbound: bool,
+        /// How many of the first traversals return a non-meaningful frame.
+        blank_frames: usize,
     }
 
     impl Screens {
@@ -7663,7 +7678,8 @@ mod rn_symbolication_tests {
             self.wait(delay)?;
             let nodes = nodes.map_err(|()| BackendError::Timeout { detail: "no settle".into() })?;
             let frame = acos_protocol::frame::FrameMeta::new(
-                8, "2026-11-28T00:00:00.000Z", "t", 10, 10, 420, "h", true,
+                8, "2026-11-28T00:00:00.000Z", "t", 10, 10, 420, "h",
+                self.refreshes > self.blank_frames,
             );
             let mut tree = acos_protocol::ui::UiTree::new(frame.clone(), "dev.acos.fixtures.rnhello", nodes);
             if self.unbound {
@@ -7772,6 +7788,64 @@ mod rn_symbolication_tests {
         let mut backend = Screens::default();
         backend.reads.push_back((Err(()), vec![thrown(1, 2)]));
         assert_eq!(judged(&named, &mut backend).status, Status::Pass);
+    }
+
+    /// A blank frame is not a clear screen, however clean the log is.
+    #[test]
+    fn none_never_passes_on_a_non_meaningful_frame() {
+        for timeout in [None, Some(40)] {
+            let none = assertion(serde_json::json!({"none": true, "timeout_ms": timeout}));
+            let mut backend = Screens { blank_frames: usize::MAX, ..Screens::default() };
+            let step = judged(&none, &mut backend);
+            assert_ne!(step.status, Status::Pass, "{timeout:?}");
+            let error = step.error.expect("structured");
+            assert_eq!(error.code, ErrorCode::NoFreshFrame, "{timeout:?}: {error:?}");
+            assert!(step.observation.is_none() && step.assertions.is_empty());
+            assert_eq!(backend.refreshes > 1, timeout.is_some(), "a timed step reads again");
+        }
+
+        // a timed wait goes on until a meaningful frame shows the clear screen
+        let timed = assertion(serde_json::json!({"none": true, "timeout_ms": 2000}));
+        let mut backend = Screens { blank_frames: 2, ..Screens::default() };
+        let step = judged(&timed, &mut backend);
+        assert_eq!(step.status, Status::Pass, "{:?}", step.error);
+        assert_eq!(backend.refreshes, 3);
+        assert!(step.observation.unwrap().frame.meaningful);
+
+        // a blank frame read in time stands when the next read ends late
+        let short = assertion(serde_json::json!({"none": true, "timeout_ms": 150}));
+        let mut backend = Screens { blank_frames: 1, ..Screens::default() };
+        backend.delays.extend([Duration::ZERO, Duration::from_millis(400)]);
+        let step = judged(&short, &mut backend);
+        assert_eq!(step.error.expect("structured").code, ErrorCode::NoFreshFrame);
+        assert_eq!(backend.refreshes, 2);
+    }
+
+    /// The log's own evidence is judged as ever beside a blank frame, whose tree
+    /// proves nothing.
+    #[test]
+    fn a_non_meaningful_frame_leaves_the_log_evidence_alone() {
+        let blank = || Screens { blank_frames: usize::MAX, ..Screens::default() };
+        let named = assertion(serde_json::json!({"name": "TypeError"}));
+        let mut backend = blank();
+        backend.reads.push_back((Ok(vec![]), vec![thrown(1, 2)]));
+        assert_eq!(judged(&named, &mut backend).status, Status::Pass);
+
+        let none = assertion(serde_json::json!({"none": true}));
+        let mut backend = blank();
+        backend.reads.push_back((Ok(vec![]), vec![thrown(1, 2)]));
+        let step = judged(&none, &mut backend);
+        assert_eq!(step.status, Status::Fail, "{:?}", step.error);
+        assert!(step.error.unwrap().message.contains("still reported"));
+
+        // an error only the blank frame's tree names satisfies nothing
+        let shown = assertion(serde_json::json!({"message": "still up"}));
+        let mut backend = Screens::default();
+        backend.reads.push_back((Ok(redbox()), vec![]));
+        assert_eq!(judged(&shown, &mut backend).status, Status::Pass);
+        let mut backend = blank();
+        backend.reads.push_back((Ok(redbox()), vec![]));
+        assert_eq!(judged(&shown, &mut backend).status, Status::Fail);
     }
 
     /// A line written while the last screen was read is part of the verdict.
