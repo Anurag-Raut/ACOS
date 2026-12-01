@@ -9,6 +9,7 @@ Start here to understand how ACOS works, what is shared on the Host vs private p
 - **[Architecture Overview](internals/overview.md)** — AOSP vs ACOS Binder cut, Host vs Session vs Session Controller ownership, measured RAM & N=20 scaling, Host-shared services concurrency (`acos-netd`, `acos-webview`, read-only page pool, software GLES, Host Zygote), attachable modules, and settle/verification rules.
 - **[Glossary](internals/glossary.md)** — Canonical vocabulary (**Host**, **Session**, **Session Controller**, **Guest App Process**, **Module**, **Profile**, **Settle**, **Verdict**, **Fidelity**).
 - **[Active Architectural Decisions](internals/decisions.md)** — Curated summary of active ADRs by subsystem (links to the full log in [`../DECISIONS.md`](../DECISIONS.md)).
+- **[Architecture Explorer](explorer/explorer.html)** — Self-contained interactive concept map (`L0 System → L1 Domain → L2 Component & Sub-Concepts`, guided flows, ADRs, and glossary).
 - **[AOSP vs ACOS Resource Diagram (Excalidraw)](internals/diagrams/aosp-vs-acos-resources.excalidraw)** — Editable visual breakdown of Host-shared vs Session-private components and RAM budgets.
 
 ## Agent & User Contracts
