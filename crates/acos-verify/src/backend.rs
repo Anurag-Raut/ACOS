@@ -1351,6 +1351,13 @@ pub trait Backend {
     /// asked for content fails closed (`content_settle_unhonored`) instead of
     /// running under a different rule than it reports.
     fn set_observation_settle(&mut self, _mode: crate::settle::ObservationSettle) {}
+
+    /// The longest the next [`Self::refresh`] / [`Self::logs_since`] calls may
+    /// wait for the backend before answering a timeout (`None`, the default
+    /// state: the backend's own timeout). It never extends that timeout. A
+    /// backend that cannot cut a read short keeps the no-op; a caller with a
+    /// deadline must still refuse evidence that arrives after it.
+    fn set_read_timeout(&mut self, _timeout: Option<std::time::Duration>) {}
 }
 
 #[cfg(test)]

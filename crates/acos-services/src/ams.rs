@@ -3120,6 +3120,9 @@ pub fn dispatch_with_caller(
             }]
         }
         "getRunningAppProcesses" => vec![Value::List(Some(Vec::new()))],
+        // No Monkey drives an ACOS session. React Native asks before it opens
+        // its dev menu (`DevSupportManagerBase.showDevOptionsDialog`).
+        "isUserAMonkey" => vec![Value::Bool(false)],
         // No prior process exits exist on a fresh single-session guest.
         "getHistoricalProcessExitReasons" => {
             vec![Value::TypedObject(crate::parcelable::parceled_list_of(
@@ -3965,6 +3968,19 @@ mod tests {
             component.field(1).and_then(Value::as_str),
             Some("dev.acos.fixtures.svcprovider.EchoService")
         );
+    }
+
+    /// METRO5: React Native's dev menu asks this before it opens; an
+    /// unsupported answer crashed the app.
+    #[test]
+    fn no_monkey_drives_a_session() {
+        let method = acos_aidl::lookup_by_name("android.app.IActivityManager", "isUserAMonkey")
+            .expect("decoded");
+        let mut state = AmsState::new();
+        let result = dispatch(&mut state, "android.app.IActivityManager", method, &[])
+            .expect("dispatch")
+            .expect("handled");
+        assert_eq!(result.reply, vec![Value::Bool(false)]);
     }
 
     /// Wall 5 of the WebView provider load (WV3):
