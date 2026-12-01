@@ -52,6 +52,7 @@ use std::time::{Duration, Instant};
 use acos_protocol::ui::{UiNode, UiTree};
 use acos_protocol::{ErrorCode, FrameMeta, LogLevel, Selector};
 use acos_verify::backend::{CrashRecord, InputAck, InputDelivery, LogRecord};
+use acos_verify::dev_server::RnApps;
 use acos_verify::{BackendError, LaunchOutcome};
 
 use super::host_mem;
@@ -94,6 +95,98 @@ const SETTLE_POLL_GAP_MS: u64 = 250;
 /// is ~300 ms; the budget bounds the wait, and running out is an honest
 /// `TIMEOUT` (the screen kept changing its content), never a pass.
 const DEFAULT_CONTENT_SETTLE_TIMEOUT_MS: u64 = 10_000;
+
+/// METRO5: the session control id of the React Native dev-loop ops.
+pub const REACT_NATIVE_CTL: &str = "react_native";
+
+/// METRO5: the `dev_menu` reply. It succeeds only when a route confirms
+/// delivery: the focused window consumed `KEYCODE_MENU` (`handled`), or Metro
+/// identified a React Native app to broadcast `devMenu` to (an incomplete probe
+/// confirms nothing and is reported as such). `handled` is the window's
+/// answer (any Android window may consume MENU), not proof that the menu
+/// opened: the caller reads the tree for that.
+fn react_native_dev_menu_result(
+    handled: Option<bool>,
+    metro: Option<Result<RnApps, String>>,
+) -> Result<serde_json::Value, BackendError> {
+    let metro_confirms = matches!(metro, Some(Ok(RnApps::Counted(apps))) if apps > 0);
+    let metro = metro.map(|outcome| match outcome {
+        Ok(RnApps::Counted(apps)) => serde_json::json!({"apps_connected": apps}),
+        Ok(RnApps::Unknown(why)) => {
+            serde_json::json!({"apps_connected": null, "probe_incomplete": why})
+        }
+        Err(error) => serde_json::json!({"error": error}),
+    });
+    if handled != Some(true) && !metro_confirms {
+        let (code, key) = match handled {
+            Some(false) => (
+                acos_protocol::ErrorCode::UnsupportedRn,
+                "the focused window did not handle KEYCODE_MENU",
+            ),
+            _ => (
+                acos_protocol::ErrorCode::Timeout,
+                "the focused window never acknowledged KEYCODE_MENU",
+            ),
+        };
+        let metro = match metro {
+            Some(metro) => format!("Metro did not confirm either: {metro}"),
+            None => "no `metro_port` was given for Metro's devMenu broadcast".to_string(),
+        };
+        return Err(BackendError::Failed {
+            code,
+            detail: format!("react_native dev_menu was not confirmed: {key}; {metro}"),
+        });
+    }
+    let mut value = serde_json::json!({
+        "module": REACT_NATIVE_CTL, "op": "dev_menu",
+        "delivered": "KEYCODE_MENU",
+        "handled": handled,
+    });
+    if let Some(metro) = metro {
+        value["metro_dev_menu"] = metro;
+    }
+    Ok(value)
+}
+
+/// METRO5: the launcher's `rn_reload` answer as the control's reply. Zero
+/// receivers is `UNSUPPORTED_RN` (React Native dev support is not registered),
+/// a refusal keeps the launcher's reason; neither is ever a pass.
+fn react_native_reload_result(
+    package: &str,
+    reply: &serde_json::Value,
+) -> Result<serde_json::Value, BackendError> {
+    if reply.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+        return Err(BackendError::Failed {
+            code: acos_protocol::ErrorCode::Internal,
+            detail: format!(
+                "react_native reload: the session refused the broadcast: {}",
+                reply
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("no reason")
+            ),
+        });
+    }
+    let receivers = reply
+        .get("receivers")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    if receivers <= 0 {
+        return Err(BackendError::Failed {
+            code: acos_protocol::ErrorCode::UnsupportedRn,
+            detail: format!(
+                "react_native reload: no receiver for {package}.RELOAD_APP_ACTION is registered \
+                 (React Native dev support is off: a release build, or not a React Native app)"
+            ),
+        });
+    }
+    Ok(serde_json::json!({
+        "module": REACT_NATIVE_CTL,
+        "op": "reload",
+        "broadcast": reply.get("action").cloned().unwrap_or_default(),
+        "receivers": receivers,
+    }))
+}
 
 /// One ART session.
 pub struct ArtSession {
@@ -284,6 +377,9 @@ pub struct ArtSession {
     /// receiving a reply; also lets `command_raw` drain stale replies from
     /// legacy peers that do not echo `req_id`.
     unmatched_timeouts: usize,
+    /// A caller's shorter wait for the next replies (`set_read_timeout`);
+    /// `timeout` still caps it.
+    read_timeout: Option<Duration>,
     /// P1: `"fast"`, `"strict"`, or `"content"` for the next input command.
     /// Serve sets it per verb; the default is strict.
     settle_mode: &'static str,
@@ -337,6 +433,9 @@ pub struct ArtSession {
     /// MPROC7: the launcher's idle kill in seconds (`None` keeps the launcher
     /// default of 30; `Some(0)` disables it). Launch-time, like `extra_apks`.
     idle_kill_seconds: Option<u64>,
+    /// METRO5: `host:port` written as the RN app's `debug_http_host` before the
+    /// guest boots (launch-time; a `reset` relaunch writes it again).
+    rn_debug_http_host: Option<String>,
     /// P12b: per-request strict/fast settle deadline (`settle_timeout_ms`).
     /// `None` keeps the engine's documented default; on timeout the guest still
     /// returns the latest tree and frame identity with `settled:false`.
@@ -1778,6 +1877,37 @@ impl ArtSession {
         services: &[serde_json::Value],
         intent: &acos_protocol::LaunchIntent,
     ) -> Result<ArtSession, BackendError> {
+        Self::start_with_apks_session_and_rn(
+            apk,
+            extra_apks,
+            artifacts,
+            animations,
+            insets,
+            idle_kill_seconds,
+            zygote,
+            session_id,
+            services,
+            intent,
+            None,
+        )
+    }
+
+    /// METRO5: [`Self::start_with_apks_and_session`] plus the React Native
+    /// `debug_http_host` the launcher writes before the guest boots.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_apks_session_and_rn(
+        apk: &Path,
+        extra_apks: &[PathBuf],
+        artifacts: &Path,
+        animations: &str,
+        insets: &str,
+        idle_kill_seconds: Option<u64>,
+        zygote: Option<Arc<ZygoteHost>>,
+        session_id: Option<&str>,
+        services: &[serde_json::Value],
+        intent: &acos_protocol::LaunchIntent,
+        rn_debug_http_host: Option<&str>,
+    ) -> Result<ArtSession, BackendError> {
         let start = zygote.map(|host| ZygoteStart {
             key: zygote_key_of(apk, insets, animations, extra_apks),
             host,
@@ -1794,6 +1924,7 @@ impl ArtSession {
             session_id,
             services,
             intent,
+            rn_debug_http_host,
         )
     }
 
@@ -1808,6 +1939,7 @@ impl ArtSession {
         session_id: Option<&str>,
         services: &[serde_json::Value],
         intent: &acos_protocol::LaunchIntent,
+        rn_debug_http_host: Option<&str>,
     ) -> Result<ArtSession, BackendError> {
         // NET4: every session has an id. `acos serve` supplies its own (the id
         // a client addresses); a one-shot run gets one from this process, which
@@ -1966,6 +2098,11 @@ impl ArtSession {
         if let Some(seconds) = idle_kill_seconds {
             command.arg("--idle-kill-seconds").arg(seconds.to_string());
             command.env("ACOSLAUNCH_IDLE_KILL_SECS", seconds.to_string());
+        }
+        // METRO5: only a dev-loop launch sets it; otherwise the launcher reads
+        // nothing and writes nothing.
+        if let Some(host_port) = rn_debug_http_host {
+            command.env(acos_art::rn_prefs::DEBUG_HTTP_HOST_ENV, host_port);
         }
         command
             .stdin(Stdio::piped())
@@ -2295,6 +2432,7 @@ impl ArtSession {
             last_panel_key_event_time: None,
             next_req_id: 1,
             unmatched_timeouts: 0,
+            read_timeout: None,
             settle_mode: "strict",
             default_verb_settle: "strict",
             observation_settle: "strict",
@@ -2311,6 +2449,7 @@ impl ArtSession {
             animations,
             extra_apks: extra_apks.to_vec(),
             idle_kill_seconds,
+            rn_debug_http_host: rn_debug_http_host.map(str::to_string),
             settle_timeout_ms: None,
             bound_settle: None,
             reset_settle_timeout_ms: None,
@@ -2446,6 +2585,12 @@ impl ArtSession {
         &self.session_id
     }
 
+    /// METRO5: the configured `debug_http_host` (`localhost:<port>`) written
+    /// before the guest booted, if any.
+    pub fn rn_debug_http_host(&self) -> Option<&str> {
+        self.rn_debug_http_host.as_deref()
+    }
+
     /// The guest's own pid: the process group `acos-art` started for it
     /// (`guest_process_group` on the ready line; the guest is its own group
     /// leader, so the group id is the pid). `None` before a ready line or for a
@@ -2506,6 +2651,19 @@ impl ArtSession {
         &mut self,
         request: serde_json::Value,
     ) -> Result<serde_json::Value, BackendError> {
+        // METRO5: `service_ctl: {module: react_native, ...}` is the session's
+        // own dev-loop control, not a service module.
+        if request.get("op").and_then(serde_json::Value::as_str) == Some("ctl")
+            && request.get("id").and_then(serde_json::Value::as_str) == Some(REACT_NATIVE_CTL)
+        {
+            let op = request
+                .get("ctl_op")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let args = request.get("args").cloned().unwrap_or(serde_json::Value::Null);
+            return self.react_native_ctl(&op, &args);
+        }
         let mut request = request;
         request["cmd"] = serde_json::json!("services");
         let reply = self.command(request)?;
@@ -2791,6 +2949,9 @@ impl ArtSession {
         op: &str,
         args: serde_json::Value,
     ) -> Result<serde_json::Value, BackendError> {
+        if module == REACT_NATIVE_CTL {
+            return self.react_native_ctl(op, &args);
+        }
         let request = serde_json::json!({
             "cmd": "ctl",
             "module": module,
@@ -2800,6 +2961,82 @@ impl ArtSession {
         // A refusal (`ok != true`) is already an error here, classified by
         // `failure::map_art_code`.
         self.command(request)
+    }
+
+    /// METRO5: the React Native dev-loop control (`acos_service_ctl {module:
+    /// react_native, op}` / scenario `service_ctl`), the agent's shake and `r`:
+    ///
+    /// - `reload`: broadcast `<package>.RELOAD_APP_ACTION` through the session's
+    ///   activity manager (the receiver `DevSupportManagerBase` registers), and
+    ///   with `args.metro_port` also Metro's `POST /reload`.
+    /// - `dev_menu`: `KEYCODE_MENU` to the focused activity
+    ///   (`ReactActivity.onKeyUp` -> `showDevOptionsDialog`), and with
+    ///   `args.metro_port` also Metro's `/message` broadcast `devMenu`. At
+    ///   least one route must confirm delivery
+    ///   ([`react_native_dev_menu_result`]).
+    ///
+    /// A delivery nobody received is a structured failure: zero reload
+    /// receivers is `UNSUPPORTED_RN` (no RN dev support: a release build or not
+    /// React Native), never a pass.
+    pub fn react_native_ctl(
+        &mut self,
+        op: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, BackendError> {
+        let metro_port = match args.get("metro_port") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_u64()
+                    .and_then(|port| u16::try_from(port).ok())
+                    .filter(|port| *port >= 1024)
+                    .ok_or_else(|| BackendError::Failed {
+                        code: acos_protocol::ErrorCode::InvalidArgument,
+                        detail: "react_native: `metro_port` must be a port 1024..=65535".into(),
+                    })?,
+            ),
+        };
+        match op {
+            "reload" => {
+                let package = self.package().to_string();
+                let reply = self.command(serde_json::json!({
+                    "cmd": "services", "op": "rn_reload", "package": package,
+                }))?;
+                let mut value = react_native_reload_result(&package, &reply)?;
+                if let Some(port) = metro_port {
+                    let metro = acos_verify::symbolicate::http_call(
+                        "127.0.0.1", port, "POST", "/reload", None, Duration::from_secs(5),
+                        64 * 1024,
+                    );
+                    value["metro_reload"] = match metro {
+                        Ok((status, body)) if (200..300).contains(&status) => {
+                            serde_json::json!({"status": status, "body": String::from_utf8_lossy(&body).trim()})
+                        }
+                        Ok((status, _)) => serde_json::json!({"error": format!("HTTP {status}")}),
+                        Err(error) => serde_json::json!({"error": error}),
+                    };
+                }
+                Ok(value)
+            }
+            "dev_menu" => {
+                // never judge this key on an earlier action's record
+                self.last_input = None;
+                self.key_code_i32(82)?;
+                let handled = self.last_input.as_ref().and_then(|input| input.handled);
+                let metro = metro_port.map(|port| {
+                    acos_verify::dev_server::message_broadcast(
+                        port, "devMenu", Duration::from_secs(5),
+                    )
+                });
+                react_native_dev_menu_result(handled, metro)
+            }
+            other => Err(BackendError::Failed {
+                code: acos_protocol::ErrorCode::InvalidArgument,
+                detail: format!(
+                    "react_native control op {other:?} does not exist (ops: reload, dev_menu)"
+                ),
+            }),
+        }
     }
 
     /// W7: the app-window inset model this guest was launched with.
@@ -3207,8 +3444,12 @@ impl ArtSession {
             Ok(Err(error)) => Err(self.session_lost_mut(context, &error.to_string())),
             Err(RecvTimeoutError::Timeout) => Err(BackendError::Timeout {
                 detail: format!(
-                    "{context}: no reply from acos-art within {}s; stderr tail: {}",
-                    reported_budget.as_secs(),
+                    "{context}: no reply from acos-art within {}; stderr tail: {}",
+                    if reported_budget < Duration::from_secs(1) {
+                        format!("{}ms", reported_budget.as_millis())
+                    } else {
+                        format!("{}s", reported_budget.as_secs())
+                    },
                     self.stderr_tail()
                 ),
             }),
@@ -3335,7 +3576,9 @@ impl ArtSession {
                 &format!("bytes={}", line.len()),
             );
         }
-        let timeout = self.timeout;
+        let timeout = self
+            .read_timeout
+            .map_or(self.timeout, |read| read.min(self.timeout));
         let deadline = Instant::now() + timeout;
         let (reply, reply_len): (serde_json::Value, usize) = loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -5896,6 +6139,10 @@ impl SessionBackend for ArtSession {
         ArtSession::set_observation_settle(self, mode.as_str());
     }
 
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+        self.read_timeout = timeout;
+    }
+
     fn bound_settle(&self) -> Option<&serde_json::Value> {
         self.bound_settle.as_ref()
     }
@@ -6317,6 +6564,7 @@ impl SessionBackend for ArtSession {
                 Some(&self.session_id),
                 &self.services,
                 &self.intent,
+                self.rn_debug_http_host.as_deref(),
             ) {
                 Ok(session) => {
                     fresh = Some(session);
@@ -6474,6 +6722,8 @@ pub struct DeferredArtStart {
     pub services: Vec<serde_json::Value>,
     pub intent: acos_protocol::LaunchIntent,
     pub on_started: Option<Box<dyn FnOnce(&ArtSession) + Send>>,
+    /// METRO5: `dev_server: {op: start, debug_http_host: true}` before launch.
+    pub rn_debug_http_host: Option<String>,
 }
 
 /// Session metadata populated once a [`DeferredArtSession`] actually boots,
@@ -6505,6 +6755,7 @@ pub struct DeferredArtSession {
     pending_input_settle_fast: Option<bool>,
     pending_input_content_settle: Option<bool>,
     pending_observation_settle: Option<acos_verify::settle::ObservationSettle>,
+    pending_read_timeout: Option<Duration>,
 }
 
 impl DeferredArtSession {
@@ -6522,6 +6773,7 @@ impl DeferredArtSession {
                 pending_input_settle_fast: None,
                 pending_input_content_settle: None,
                 pending_observation_settle: None,
+                pending_read_timeout: None,
             },
             meta,
         )
@@ -6533,7 +6785,7 @@ impl DeferredArtSession {
                 code: ErrorCode::Internal,
                 detail: "deferred ART session start parameters already consumed".to_string(),
             })?;
-            let mut session = ArtSession::start_with_apks_and_session(
+            let mut session = ArtSession::start_with_apks_session_and_rn(
                 &cfg.apk,
                 &cfg.extra_apks,
                 &cfg.artifacts,
@@ -6544,6 +6796,7 @@ impl DeferredArtSession {
                 cfg.session_id.as_deref(),
                 &cfg.services,
                 &cfg.intent,
+                cfg.rn_debug_http_host.as_deref(),
             )?;
             if let Ok(mut meta) = self.meta.lock() {
                 meta.session_id = Some(session.session_id().to_string());
@@ -6571,6 +6824,9 @@ impl DeferredArtSession {
             }
             if let Some(mode) = self.pending_observation_settle.take() {
                 SessionBackend::set_observation_settle(&mut session, mode);
+            }
+            if let Some(timeout) = self.pending_read_timeout.take() {
+                SessionBackend::set_read_timeout(&mut session, Some(timeout));
             }
             self.session = Some(session);
         }
@@ -6719,6 +6975,13 @@ impl SessionBackend for DeferredArtSession {
             SessionBackend::set_observation_settle(session, mode);
         } else {
             self.pending_observation_settle = Some(mode);
+        }
+    }
+
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+        match self.session.as_mut() {
+            Some(session) => SessionBackend::set_read_timeout(session, timeout),
+            None => self.pending_read_timeout = timeout,
         }
     }
 
@@ -7537,6 +7800,54 @@ pub(crate) mod tests {
     /// app never consumed; `acos-art` cannot depend on `acos-protocol` (it is the
     /// guest side of the wire), so the two literals are pinned equal here - in
     /// the one crate that sees both.
+    #[test]
+    fn metro5_dev_menu_needs_a_route_that_confirms_it() {
+        let unconfirmed = |handled, metro| {
+            react_native_dev_menu_result(handled, metro)
+                .expect_err("no route confirmed the menu")
+                .to_protocol_error()
+        };
+        let unknown = || Some(Ok(RnApps::Unknown("1 older client ids were not probed".into())));
+        for metro in [None, Some(Ok(RnApps::Counted(0))), unknown(), Some(Err("refused".to_string()))] {
+            let error = unconfirmed(Some(false), metro.clone());
+            assert_eq!(error.code, acos_protocol::ErrorCode::UnsupportedRn);
+            assert!(error.message.contains("not confirmed"), "{}", error.message);
+            assert_eq!(unconfirmed(None, metro).code, acos_protocol::ErrorCode::Timeout);
+        }
+        let key = react_native_dev_menu_result(Some(true), Some(Err("refused".into()))).unwrap();
+        assert_eq!(key["handled"], true);
+        assert_eq!(key["metro_dev_menu"]["error"], "refused");
+        let error = unconfirmed(Some(false), unknown());
+        assert!(error.message.contains("not probed"), "{}", error.message);
+        assert!(!error.message.contains("\"apps_connected\":0"), "{}", error.message);
+        let key = react_native_dev_menu_result(Some(true), unknown()).unwrap();
+        assert!(key["metro_dev_menu"]["apps_connected"].is_null());
+        assert_eq!(key["metro_dev_menu"]["probe_incomplete"], "1 older client ids were not probed");
+        let metro = react_native_dev_menu_result(Some(false), Some(Ok(RnApps::Counted(1)))).unwrap();
+        assert_eq!(metro["handled"], false);
+        assert_eq!(metro["metro_dev_menu"]["apps_connected"], 1);
+    }
+
+    #[test]
+    fn metro5_react_native_reload_never_passes_without_a_receiver() {
+        let ok = react_native_reload_result(
+            "p",
+            &serde_json::json!({"ok": true, "action": "p.RELOAD_APP_ACTION", "receivers": 1}),
+        )
+        .unwrap();
+        assert_eq!(ok["receivers"], 1);
+        assert_eq!(ok["broadcast"], "p.RELOAD_APP_ACTION");
+        let none = react_native_reload_result("p", &serde_json::json!({"ok": true, "receivers": 0}))
+            .unwrap_err();
+        assert_eq!(none.to_protocol_error().code, ErrorCode::UnsupportedRn);
+        let refused = react_native_reload_result(
+            "p",
+            &serde_json::json!({"ok": false, "error": "rn_reload needs a string `package`"}),
+        )
+        .unwrap_err();
+        assert!(refused.to_protocol_error().message.contains("needs a string"));
+    }
+
     #[test]
     fn the_unhandled_input_settle_reason_is_one_string() {
         assert_eq!(
@@ -10675,6 +10986,56 @@ pub(crate) mod tests {
         session
             .panel_touch(3, 100, 300, &[(0, 10.0, 20.0)])
             .expect("retry cancel succeeds on matching req_id");
+
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A verifier's deadline cuts a log read short through the engine, and the
+    /// late reply never answers a later command.
+    #[test]
+    fn a_read_timeout_bounds_a_log_read_without_desyncing_the_session() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("read-timeout");
+        let script = dir.join("fake-acos-art-slow-logs.sh");
+        let body = "#!/usr/bin/env bash\n\
+             set -euo pipefail\n\
+             echo '{\"ok\":true,\"cmd\":\"ready\",\"package\":\"dev.rt\",\"activity\":\"dev.rt/.Main\",\"width\":100,\"height\":200,\"density\":160}'\n\
+             while IFS= read -r line; do\n\
+               req_id=$(printf '%s' \"$line\" | sed -n 's/.*\"req_id\":\\([0-9][0-9]*\\).*/\\1/p')\n\
+               case \"$line\" in\n\
+                 *'\"cmd\":\"logs\"'*)\n\
+                   if [ \"$req_id\" = \"1\" ]; then sleep 1; fi\n\
+                   echo \"{\\\"ok\\\":true,\\\"cmd\\\":\\\"logs\\\",\\\"total\\\":0,\\\"entries\\\":[],\\\"req_id\\\":$req_id}\"\n\
+                   ;;\n\
+                 *)\n\
+                   echo \"{\\\"ok\\\":true,\\\"cmd\\\":\\\"noop\\\",\\\"req_id\\\":$req_id}\"\n\
+                   ;;\n\
+               esac\n\
+             done\n";
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        let _guard = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+
+        let mut session = ArtSession::start(&apk, &dir).expect("fake session starts");
+        session.timeout = Duration::from_secs(10);
+        SessionBackend::set_read_timeout(&mut session, Some(Duration::from_millis(100)));
+        let started = Instant::now();
+        let error = SessionBackend::logs_since(&mut session, 0).expect_err("slow logs time out");
+        assert_eq!(error.code(), ErrorCode::Timeout, "{error:?}");
+        assert!(started.elapsed() < Duration::from_millis(800), "{:?}", started.elapsed());
+
+        // restored: the session's own timeout waits out the late reply, drops
+        // it and answers the new request
+        SessionBackend::set_read_timeout(&mut session, None);
+        SessionBackend::logs_since(&mut session, 0).expect("the next read answers");
+        assert_eq!(session.unmatched_timeouts, 0);
 
         std::env::remove_var("ACOS_ART_BIN");
         let _ = std::fs::remove_dir_all(&dir);
