@@ -444,6 +444,12 @@ pub fn install_with_handles_and_insets(
     // trusting the launch config, and the dispatcher needs the state for the
     // system -> app bind (`attachApplication` / `publishService`).
     let pms_shared = Arc::new(Mutex::new(crate::pms::PmsState::hello_views()));
+    // S3: the package manager counts its Google Play services probes in the
+    // session's capability-prompt state (`gms_probed`).
+    pms_shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .prompts = Some(Arc::clone(&prompts));
     {
         let mut a11y_state = a11y
             .lock()

@@ -1184,6 +1184,7 @@ fn package_info_reply_reads_back_in_the_framework_order() {
         first_install_time: 1,
         last_update_time: 2,
         signatures: vec![vec![0x30, 0x82, 0x01, 0x0a, 0xde, 0xad]],
+        signature_scheme: 2,
     };
     let value = info.to_parcelable_with_flags(0x1000_24c0);
 
@@ -1379,6 +1380,7 @@ fn typed_array_elements_round_trip_with_their_presence_marker() {
         first_install_time: 0,
         last_update_time: 0,
         signatures: vec![vec![0x30, 0x82, 0x01, 0x0a]],
+        signature_scheme: 2,
     };
     let value = info.to_parcelable_with_flags(0x1000_24c0);
     let mut parcel = acos_parcel::Parcel::new();

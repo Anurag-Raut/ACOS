@@ -1262,6 +1262,31 @@ Two session-specific hints worth memorising:
   refused with the launch call in the message.
   `acos_capabilities {"session_id": "..."}` shows one session's attached set.
 
+* **Google Play services are absent, and ACOS says so like a phone without them.**
+  No session has `com.google.android.gms`, `com.android.vending` or
+  `com.google.android.gsf`, and nothing fakes them. The framework answers as stock
+  Android does: `getPackageInfo`/`getApplicationInfo` throw `NameNotFoundException`,
+  `resolveService` is `null`, `queryIntentServices`/`queryBroadcastReceivers` are
+  empty, `checkSignatures` is `SIGNATURE_UNKNOWN_PACKAGE` (-4), `getInstalledPackages`
+  lists only what the session installed, `bindService` returns `false`,
+  `startService` returns `null` (an implicit, package-less service intent still throws
+  `IllegalArgumentException: Service Intent must be explicit` on targetSdk >= 21, from
+  the framework itself). Real Google client libraries degrade on that (the
+  availability check answers `SERVICE_INVALID`, Play Review/Asset Delivery report
+  `PLAY_STORE_NOT_FOUND`, `FirebaseMessaging.getToken()` does not produce a token).
+  Play Integrity, Billing and real FCM delivery are not available; an app that
+  hard-requires GMS stays on its own error screen.
+  When an app probes any of those packages, or a GMS/Play action such as
+  `com.google.android.c2dm.intent.REGISTER`, ACOS counts it as **`gms_probed`**
+  (packages, actions and the Android API used): the first probe raises one
+  `info_only` capability prompt ("app probed Google Play services; ACOS answered
+  absent, as a phone without GMS would"; no option to turn on, because nothing is
+  attachable), `acos_services` `status`/`list` carries the live `gms_probed` block,
+  and `verdict.json` carries `gms_probed` plus a `notes` entry once the run ended. Use it
+  to explain a failure ("the screen shows an error because the app wanted GMS"), not to
+  work around it: never rewrite the app to hide it and never read it as a pass. A
+  session whose app never probes carries no `gms_probed` field and pays nothing.
+
 <!-- modules:generated -->
 
 <!-- /topic:limits -->

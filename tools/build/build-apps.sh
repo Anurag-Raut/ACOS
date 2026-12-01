@@ -394,6 +394,13 @@ build_apk net-check
 # --- keystore-probe ----------------------------------------------------------
 build_apk keystore-probe
 
+# --- gms-probe ---------------------------------------------------------------
+# Google Play services "honest absent" probe (docs/PLAY_SERVICES_PLAN.md S2):
+# framework calls only, no GMS jar. Shows `name => result` lines for the calls a
+# Play Services client makes with GMS absent, plus controls on its own service,
+# receiver and signing certificate.
+build_apk gms-probe
+
 # SPIKE-WV (ADR-0031 gate, research/spike-wv/): webview-probe creates a real
 # android.webkit.WebView and reports the exact outcome (uid, hasSystemFeature,
 # provider discovery, load, JS) into its UI tree and logcat tag WVProbe.

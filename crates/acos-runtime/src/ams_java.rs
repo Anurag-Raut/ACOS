@@ -1062,9 +1062,14 @@ pub fn transact(
         }
         "startService" => {
             let intent = intent_at(&args, 1)?;
-            let (package, class) = state.start_service(&intent).map_err(err)?;
-            let cn = component_name(vm, &package, &class)?;
-            crate::pms_java::typed_object(vm, Some(cn), reply)?;
+            match state.start_service(&intent).map_err(err)? {
+                Some((package, class)) => {
+                    let cn = component_name(vm, &package, &class)?;
+                    crate::pms_java::typed_object(vm, Some(cn), reply)?;
+                }
+                // AOSP: an unresolved service is a `null` `ComponentName`.
+                None => crate::pms_java::typed_object(vm, None, reply)?,
+            }
             Ok(Vec::new())
         }
         "stopService" => {
@@ -1077,10 +1082,10 @@ pub fn transact(
             let connection = args.get(4).map(Arg::binder).unwrap_or(0);
             let intent = intent_at(&args, 2)?;
             let flags = args.get(5).map(Arg::long).unwrap_or(0);
-            let binder = state
+            let bound = state
                 .bind_service(connection, &intent, flags)
                 .map_err(err)?;
-            reply.write_int32(i32::try_from(binder & 0x7fff_ffff).unwrap_or(0));
+            reply.write_int32(i32::from(bound.is_some()));
             Ok(Vec::new())
         }
         "unbindService" => {

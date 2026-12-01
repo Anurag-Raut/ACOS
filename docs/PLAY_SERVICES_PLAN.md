@@ -1,6 +1,8 @@
 # Google Play Services / Firebase compatibility plan
 
-Status: spec only, no product code. Roadmap item: Tier 2 #5 (`docs/ROADMAP.md`).
+Status: slices S1a-S3 (option (a), honest-absent plus diagnostics) are implemented on
+`feat/gms-absent`; S4 onward is still spec only (results: `results/handoff/GMS-ABSENT/REPORT.md`).
+Roadmap item: Tier 2 #5 (`docs/ROADMAP.md`).
 Measured 2026-12-01 on `origin/main` f33c86aae, real ART (`acos verify --engine art`).
 
 ## 1. Summary
@@ -309,6 +311,21 @@ AGENTS (`cargo test -p acos-mcp --test docs --test guide --test documentation_ar
 | S7b | microG spike: opt-in spoof flag and fused location handoff; measure RAM/boot | notes | go/no-go numbers |
 
 Dependencies: S2 needs S1a/S1b; S3 needs S2; S5x need S4; S7 needs S1c.
+
+S1a-S3 as built: `ManifestDb::find_service`/`matching_services`/`matching_receivers` (a
+filter without `CATEGORY_DEFAULT` now resolves for a service, an intent with no action,
+data or type matches nothing, the first match wins as in `resolveServiceInternal`);
+`PmsState` answers `resolveService`, `queryIntentServices`, `queryIntentReceivers`,
+`getInstalledPackages`, `checkSignatures` (`ResolveInfo` component union marker 1/2/3,
+`FieldOp::ComponentUnion`); `signingInfo` is the `SigningInfo`/`SigningDetails` spec
+(DEX-verified `Full`) under `GET_SIGNING_CERTIFICATES`; probes are counted in
+`CapabilityPromptState::gms_probes()` and written to `art-frames/gms-probed.json`, which
+`acos verify` copies into `verdict.json` (`gms_probed`, plus a `notes` line). Known
+limits: package visibility (`<queries>` filtering) is not modelled, the legacy
+`PackageInfo.signatures` field is still filled without `GET_SIGNATURES`, `checkUidSignatures`
+is still `UNSUPPORTED_ANDROID_API`, past-signing-certificate lineage and `mPublicKeys` are
+sent as null, and the receiver `ActivityInfo` is built from the declared component
+(name, package, exported) without meta-data or permission.
 
 ## 8. Repro (local only)
 

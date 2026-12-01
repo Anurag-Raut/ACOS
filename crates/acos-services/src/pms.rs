@@ -742,6 +742,41 @@ impl ServiceInfo {
     }
 }
 
+/// A `ResolveInfo` wrapping one component (`ActivityInfo` or `ServiceInfo`) in
+/// the `ResolveInfo.writeToParcel` order, with no intent filter and the
+/// default match metadata a query result has.
+fn resolve_info_parcelable(component: Parcelable, system: i32) -> Parcelable {
+    Parcelable::ordered(
+        "android.content.pm.ResolveInfo",
+        vec![
+            Value::Cond {
+                present: true,
+                values: vec![Value::Parcelable(component)],
+            },
+            Value::Cond {
+                present: false,
+                values: Vec::new(),
+            },
+            Value::Int(0),         // priority
+            Value::Int(0),         // preferredOrder
+            Value::Int(0x10_0000), // match (MATCH_CATEGORY_EMPTY)
+            Value::Int(-1),        // specificIndex
+            Value::Int(0),         // labelRes (defer to the component / application)
+            Value::Str(None),      // nonLocalizedLabel
+            Value::Int(0),         // icon
+            Value::Str8(None),     // resolvePackageName
+            Value::Int(0),         // targetUserId
+            Value::Int(system),    // system
+            Value::Int(0),         // noResourceId
+            Value::Int(0),         // iconResourceId
+            Value::Int(0),         // handleAllWebDataURI
+            Value::Int(0),         // mAutoResolutionAllowed
+            Value::Int(0),         // isInstantAppAvailable
+            Value::Int(-2),        // userHandle (USER_CURRENT)
+        ],
+    )
+}
+
 fn opt(empty: bool, value: String) -> Option<String> {
     if empty {
         None
@@ -861,6 +896,48 @@ pub struct PackageInfo {
     /// The APK's signing certificates (DER X.509), as
     /// `PackageInfo.signatures` carries them under `GET_SIGNATURES`.
     pub signatures: Vec<Vec<u8>>,
+    /// `SigningDetails.SignatureSchemeVersion` of those certificates: `3`
+    /// (v3/v3.1 block), `2` (v2 block), `1` (JAR) or `0` (unknown). Read from
+    /// the signing block `acos-apk` detects, never inferred.
+    pub signature_scheme: i32,
+}
+
+/// `PackageManager.GET_SIGNING_CERTIFICATES`.
+pub const GET_SIGNING_CERTIFICATES: i64 = 0x0800_0000;
+/// `PackageManager.SIGNATURE_MATCH`.
+pub const SIGNATURE_MATCH: i32 = 0;
+/// `PackageManager.SIGNATURE_NEITHER_SIGNED`.
+pub const SIGNATURE_NEITHER_SIGNED: i32 = 1;
+/// `PackageManager.SIGNATURE_FIRST_NOT_SIGNED`.
+pub const SIGNATURE_FIRST_NOT_SIGNED: i32 = -1;
+/// `PackageManager.SIGNATURE_SECOND_NOT_SIGNED`.
+pub const SIGNATURE_SECOND_NOT_SIGNED: i32 = -2;
+/// `PackageManager.SIGNATURE_NO_MATCH`.
+pub const SIGNATURE_NO_MATCH: i32 = -3;
+/// `PackageManager.SIGNATURE_UNKNOWN_PACKAGE`.
+pub const SIGNATURE_UNKNOWN_PACKAGE: i32 = -4;
+
+/// `PackageManagerServiceUtils.compareSignatureArrays` over DER certificates:
+/// both unsigned, one unsigned, equal length and the same set of signers, else
+/// no match. An empty set stands for AOSP's `null` signature array.
+#[must_use]
+pub fn compare_signatures(first: &[Vec<u8>], second: &[Vec<u8>]) -> i32 {
+    match (first.is_empty(), second.is_empty()) {
+        (true, true) => return SIGNATURE_NEITHER_SIGNED,
+        (true, false) => return SIGNATURE_FIRST_NOT_SIGNED,
+        (false, true) => return SIGNATURE_SECOND_NOT_SIGNED,
+        (false, false) => {}
+    }
+    if first.len() != second.len() {
+        return SIGNATURE_NO_MATCH;
+    }
+    let a: std::collections::BTreeSet<&Vec<u8>> = first.iter().collect();
+    let b: std::collections::BTreeSet<&Vec<u8>> = second.iter().collect();
+    if a == b {
+        SIGNATURE_MATCH
+    } else {
+        SIGNATURE_NO_MATCH
+    }
 }
 
 impl PackageInfo {
@@ -934,10 +1011,7 @@ impl PackageInfo {
                 Value::Bool(false), // mOverlayIsStatic
                 Value::Int(0),      // compileSdkVersion
                 Value::Str8(None),  // compileSdkVersionCodename
-                Value::Cond {
-                    present: false,
-                    values: Vec::new(),
-                }, // signingInfo
+                self.signing_info_value(flags), // signingInfo
                 Value::Bool(false), // isApex
                 Value::Bool(false), // isActiveApex
             ],
@@ -948,6 +1022,48 @@ impl PackageInfo {
     #[must_use]
     pub fn to_parcelable(&self) -> Parcelable {
         self.to_parcelable_with_flags(0)
+    }
+
+    /// `PackageInfo.signingInfo`: set only under `GET_SIGNING_CERTIFICATES`
+    /// and only when the package has signing information to report
+    /// (`PackageInfoUtils.generate`: `SigningDetails.UNKNOWN` -> `null`).
+    /// The signer array is the same certificate list `signatures` carries, so
+    /// the two views and `checkSignatures` cannot disagree.
+    fn signing_info_value(&self, flags: i64) -> Value {
+        if flags & GET_SIGNING_CERTIFICATES == 0 || self.signatures.is_empty() {
+            return Value::Cond {
+                present: false,
+                values: Vec::new(),
+            };
+        }
+        let signers = Value::List(Some(
+            self.signatures
+                .iter()
+                .map(|der| {
+                    Value::Parcelable(Parcelable::ordered(
+                        "android.content.pm.Signature",
+                        vec![Value::ByteArray(Some(der.clone()))],
+                    ))
+                })
+                .collect(),
+        ));
+        let details = Parcelable::ordered(
+            "android.content.pm.SigningDetails",
+            vec![
+                Value::Bool(false), // isUnknown
+                signers,
+                Value::Int(self.signature_scheme),
+                Value::List(None), // mPublicKeys (null ArraySet)
+                Value::List(None), // mPastSigningCertificates (no lineage parsed)
+            ],
+        );
+        Value::Cond {
+            present: true,
+            values: vec![Value::Parcelable(Parcelable::ordered(
+                "android.content.pm.SigningInfo",
+                vec![Value::Parcelable(details)],
+            ))],
+        }
     }
 }
 
@@ -1132,6 +1248,21 @@ pub(crate) fn labels_from_manifest(manifest: &acos_apk::manifest::Manifest) -> M
     }
 }
 
+/// `SigningDetails.SignatureSchemeVersion` for the strongest scheme the APK
+/// carries (`SIGNING_BLOCK_V3` = 3, `SIGNING_BLOCK_V2` = 2, `JAR` = 1,
+/// `UNKNOWN` = 0). v3.1 is a v3-family block.
+fn signature_scheme_version(signing: &acos_apk::SigningInfo) -> i32 {
+    if signing.v3 || signing.v3_1 {
+        3
+    } else if signing.v2 {
+        2
+    } else if signing.v1 {
+        1
+    } else {
+        0
+    }
+}
+
 /// One installed package: everything PMS knows about it.
 ///
 /// A session installs the app under test (`primary`) plus any extra APK given
@@ -1266,6 +1397,7 @@ impl InstalledPackage {
             first_install_time: 0,
             last_update_time: 0,
             signatures: apk.signing_certificates.clone(),
+            signature_scheme: signature_scheme_version(&apk.signing),
         };
         Ok(Self {
             app,
@@ -1336,6 +1468,11 @@ pub struct PmsState {
     /// *setting*, and `PackageManager.getComponentEnabledSetting` reports
     /// `COMPONENT_ENABLED_STATE_DEFAULT` (0) until an app calls the setter.
     pub component_settings: Vec<((String, String), i32)>,
+    /// The session's capability-prompt state: where a probe of Google Play
+    /// services that this table answered "absent" is counted (`gms_probed`).
+    /// `None` in a bare state machine; nothing is recorded then.
+    pub prompts:
+        Option<std::sync::Arc<std::sync::Mutex<crate::capability_prompts::CapabilityPromptState>>>,
 }
 
 impl PmsState {
@@ -1366,6 +1503,7 @@ impl PmsState {
             first_install_time: 0,
             last_update_time: 0,
             signatures: Vec::new(),
+            signature_scheme: 0,
         };
         let manifest = crate::ams::PackageRecord {
             package: app.package_name.clone(),
@@ -1398,6 +1536,48 @@ impl PmsState {
             uid_packages,
             dex_loads: Vec::new(),
             component_settings: Vec::new(),
+            prompts: None,
+        }
+    }
+
+    /// S3: count a probe of a Google Play services package that this table
+    /// answers "not installed". An installed package (a microG
+    /// `--extra-apk`) is a real answer, never a probe of an absent one.
+    pub fn note_gms_package_probe(&self, api: &str, package: Option<&str>) {
+        let Some(package) = package else {
+            return;
+        };
+        if !crate::capability_prompts::is_gms_package(package)
+            || self.lookup(Some(package)).is_some()
+        {
+            return;
+        }
+        if let Some(prompts) = self.prompts.as_ref() {
+            if let Ok(mut prompts) = prompts.lock() {
+                prompts.record_gms_package_probe(api, package, crate::intents::now_ms());
+            }
+        }
+    }
+
+    /// S3: count a service/receiver/activity query aimed at Google Play
+    /// services that matched nothing.
+    pub fn note_gms_intent_probe(&self, intent: &crate::ams::IntentFacts) {
+        if let Some(prompts) = self.prompts.as_ref() {
+            if let Ok(mut prompts) = prompts.lock() {
+                prompts.record_gms_intent_probe(intent, crate::intents::now_ms(), |package| {
+                    self.lookup(Some(package)).is_some()
+                });
+            }
+        }
+    }
+
+    /// S3: count a content-provider authority lookup of GMS / GSF that found
+    /// no provider.
+    pub fn note_gms_authority_probe(&self, authority: &str) {
+        if let Some(prompts) = self.prompts.as_ref() {
+            if let Ok(mut prompts) = prompts.lock() {
+                prompts.record_gms_authority_probe(authority, crate::intents::now_ms());
+            }
         }
     }
 
@@ -1437,6 +1617,7 @@ impl PmsState {
             uid_packages,
             dex_loads: Vec::new(),
             component_settings: Vec::new(),
+            prompts: None,
         })
     }
 
@@ -1924,6 +2105,8 @@ impl PmsService {
         // re-pointed here, before any guest can ask.
         let mut guard = self.state.lock().unwrap();
         state.runtime_permissions = guard.runtime_permissions.clone();
+        // S3: so does the session's probe counter (`gms_probed`).
+        state.prompts = guard.prompts.clone();
         // MODFILL: the feature table outlives a package replacement too. A
         // service module turns its system features on at attach
         // (`ModuleManifest::features`), and the session attaches its modules
@@ -2041,7 +2224,10 @@ impl ServiceObject for PmsService {
                         Self::cache(record);
                         record.app.to_parcelable_with_flags(flags)
                     }
-                    Err(ServiceError::UnknownService { .. }) => Parcelable::Null,
+                    Err(ServiceError::UnknownService { .. }) => {
+                        state.note_gms_package_probe("getApplicationInfo", package);
+                        Parcelable::Null
+                    }
                     Err(e) => return Err(e),
                 };
                 vec![Value::TypedObject(info)]
@@ -2065,7 +2251,10 @@ impl ServiceObject for PmsService {
                         );
                         value
                     }
-                    Err(ServiceError::UnknownService { .. }) => Parcelable::Null,
+                    Err(ServiceError::UnknownService { .. }) => {
+                        state.note_gms_package_probe("getPackageInfo", package);
+                        Parcelable::Null
+                    }
                     Err(e) => return Err(e),
                 };
                 vec![Value::TypedObject(info)]
@@ -2175,7 +2364,10 @@ impl ServiceObject for PmsService {
                 let package = args.first().and_then(Value::as_str);
                 match Self::lookup(&state, package) {
                     Ok(record) => vec![Value::Int(record.app.uid)],
-                    Err(_) => vec![Value::Int(-1)],
+                    Err(_) => {
+                        state.note_gms_package_probe("getPackageUid", package);
+                        vec![Value::Int(-1)]
+                    }
                 }
             }
             "hasSystemFeature" => {
@@ -2240,6 +2432,7 @@ impl ServiceObject for PmsService {
                 // package's manifest grants otherwise.
                 let permission = args.first().and_then(Value::as_str).unwrap_or_default();
                 let package = args.get(1).and_then(Value::as_str);
+                state.note_gms_package_probe("checkPermission", package);
                 vec![Value::Int(state.check_permission_for(package, permission))]
             }
             // `acos-apk` does not parse `<instrumentation>` yet, so there is no
@@ -2256,7 +2449,10 @@ impl ServiceObject for PmsService {
                 let package = args.first().and_then(Value::as_str);
                 match Self::lookup(&state, package) {
                     Ok(record) => vec![Value::Str(record.installer_package.clone())],
-                    _ => vec![Value::Str(None)],
+                    _ => {
+                        state.note_gms_package_probe("getInstallerPackageName", package);
+                        vec![Value::Str(None)]
+                    }
                 }
             }
             // W32: `IPackageManager.getComponentEnabledSetting` (code 85)
@@ -2316,6 +2512,9 @@ impl ServiceObject for PmsService {
                     flags,
                     found.as_ref().map_or(0, |(_, p)| p.meta_data.len()),
                 );
+                if found.is_none() {
+                    state.note_gms_authority_probe(authority);
+                }
                 cache_provider_info(found.map(|(r, p)| (r.app.clone(), p.clone())));
                 vec![match found {
                     Some((r, p)) => {
@@ -2377,38 +2576,13 @@ impl ServiceObject for PmsService {
                     });
                 }
                 cache_intent_activities(resolved.clone());
+                if resolved.is_empty() {
+                    state.note_gms_intent_probe(&intent);
+                }
                 let to_resolve_info = |m: &ResolvedActivity| -> Parcelable {
-                    let system = i32::from((m.app.flags & 1) != 0);
-                    Parcelable::ordered(
-                        "android.content.pm.ResolveInfo",
-                        vec![
-                            Value::Cond {
-                                present: true,
-                                values: vec![Value::Parcelable(
-                                    m.activity.to_parcelable_with_flags(&m.app, flags),
-                                )],
-                            },
-                            Value::Cond {
-                                present: false,
-                                values: Vec::new(),
-                            },
-                            Value::Int(0),         // priority
-                            Value::Int(0),         // preferredOrder
-                            Value::Int(0x10_0000), // match (MATCH_CATEGORY_EMPTY)
-                            Value::Int(-1),        // specificIndex
-                            Value::Int(0),         // labelRes (defer to ActivityInfo/AppInfo)
-                            Value::Str(None),      // nonLocalizedLabel
-                            Value::Int(0),         // icon
-                            Value::Str8(None),     // resolvePackageName
-                            Value::Int(0),         // targetUserId
-                            Value::Int(system),    // system
-                            Value::Int(0),         // noResourceId
-                            Value::Int(0),         // iconResourceId
-                            Value::Int(0),         // handleAllWebDataURI
-                            Value::Int(0),         // mAutoResolutionAllowed
-                            Value::Int(0),         // isInstantAppAvailable
-                            Value::Int(-2),        // userHandle (USER_CURRENT)
-                        ],
+                    resolve_info_parcelable(
+                        m.activity.to_parcelable_with_flags(&m.app, flags),
+                        i32::from((m.app.flags & 1) != 0),
                     )
                 };
                 if method.name == "resolveIntent" {
@@ -2424,16 +2598,117 @@ impl ServiceObject for PmsService {
                     vec![Value::TypedObject(parcelable::parceled_list_of(items))]
                 }
             }
-            // A service `ResolveInfo` uses the component marker `2` and a
-            // `ParceledListSlice` for `queryIntentServices`; neither is modelled
-            // by the activity-branch `ResolveInfo` spec yet. Structured
-            // `UNSUPPORTED` instead of an empty/false match.
-            "resolveService" | "queryIntentServices" => {
-                return Err(ServiceError::UnsupportedAndroidApi {
-                    interface: interface.to_string(),
-                    code: method.code,
-                    method: method.name.clone(),
-                })
+            // `resolveService(Intent, String, long, int) -> ResolveInfo`,
+            // `queryIntentServices` / `queryIntentReceivers(Intent, String,
+            // long, int) -> ParceledListSlice<ResolveInfo>`, computed from the
+            // same `ManifestDb` the activity manager resolves `bindService`,
+            // `startService` and `sendBroadcast` against. Nothing matching is
+            // `null` / an empty slice, as `ResolveIntentHelper` answers; a
+            // matching service is a `ResolveInfo` carrying its `ServiceInfo`
+            // (component marker `2`), a receiver one carrying an `ActivityInfo`.
+            "resolveService" | "queryIntentServices" | "queryIntentReceivers" => {
+                let intent = args
+                    .first()
+                    .and_then(Value::as_parcelable)
+                    .map(crate::ams::IntentFacts::from_parcelable)
+                    .unwrap_or_default();
+                let flags = args.get(2).and_then(Value::as_long).unwrap_or(0);
+                let db = crate::ams::ManifestDb {
+                    packages: state.packages.iter().map(|r| r.manifest.clone()).collect(),
+                };
+                let receivers = method.name == "queryIntentReceivers";
+                let declared = if receivers {
+                    db.matching_receivers(&intent)
+                } else {
+                    db.matching_services(&intent)
+                };
+                let mut infos: Vec<Parcelable> = Vec::new();
+                for declared in declared {
+                    let Some(record) = state.lookup(Some(&declared.package)) else {
+                        continue;
+                    };
+                    let system = i32::from((record.app.flags & 1) != 0);
+                    let component = if receivers {
+                        ActivityInfo {
+                            name: declared.class.clone(),
+                            package_name: declared.package.clone(),
+                            launch_mode: 0,
+                            flags: 0,
+                            theme: 0,
+                            label_res: 0,
+                            non_localized_label: None,
+                            exported: declared.exported,
+                            parent_activity_name: String::new(),
+                            meta_data: Vec::new(),
+                        }
+                        .to_parcelable_with_flags(&record.app, flags)
+                    } else {
+                        let Some(service) = record
+                            .services
+                            .iter()
+                            .find(|s| s.name == declared.class)
+                        else {
+                            continue;
+                        };
+                        service.to_parcelable_with_flags(&record.app, flags)
+                    };
+                    infos.push(resolve_info_parcelable(component, system));
+                }
+                if infos.is_empty() {
+                    state.note_gms_intent_probe(&intent);
+                }
+                if method.name == "resolveService" {
+                    // `resolveServiceInternal` returns the first match or `null`.
+                    vec![Value::TypedObject(
+                        infos.into_iter().next().unwrap_or(Parcelable::Null),
+                    )]
+                } else {
+                    vec![Value::TypedObject(parcelable::parceled_list_of(
+                        infos.into_iter().map(Value::Parcelable).collect(),
+                    ))]
+                }
+            }
+            // `getInstalledPackages(long flags, int userId) -> ParceledListSlice
+            // <PackageInfo>`: every package of this session's table, with the
+            // request flags honoured exactly as `getPackageInfo` does.
+            "getInstalledPackages" => {
+                let flags = args.first().and_then(Value::as_long).unwrap_or(0);
+                trace_query("getInstalledPackages", "", flags, state.packages.len());
+                let items: Vec<Value> = state
+                    .packages
+                    .iter()
+                    .map(|r| Value::Parcelable(r.package.to_parcelable_with_flags(flags)))
+                    .collect();
+                vec![Value::TypedObject(parcelable::parceled_list_of(items))]
+            }
+            // `checkSignatures(String, String, int) -> int`
+            // (`ComputerEngine.checkSignatures`): `SIGNATURE_UNKNOWN_PACKAGE`
+            // when either name is not an installed package, else the
+            // `compareSignatureArrays` verdict over the two APKs' signer
+            // certificates (the same list `PackageInfo.signatures` and
+            // `signingInfo` carry).
+            "checkSignatures" => {
+                let first = args.first().and_then(Value::as_str).unwrap_or_default();
+                let second = args.get(1).and_then(Value::as_str).unwrap_or_default();
+                let find = |name: &str| {
+                    state
+                        .packages
+                        .iter()
+                        .find(|r| !name.is_empty() && r.package.package_name == name)
+                };
+                let (a, b) = (find(first), find(second));
+                if a.is_none() {
+                    state.note_gms_package_probe("checkSignatures", Some(first));
+                }
+                if b.is_none() {
+                    state.note_gms_package_probe("checkSignatures", Some(second));
+                }
+                vec![Value::Int(match (a, b) {
+                    (Some(a), Some(b)) => {
+                        compare_signatures(&a.package.signatures, &b.package.signatures)
+                    }
+                    _ => SIGNATURE_UNKNOWN_PACKAGE,
+                })]
             }
             // K2/R3: read-only package queries. The permission controller is
             // the AOSP module package (a device with the module has it); an

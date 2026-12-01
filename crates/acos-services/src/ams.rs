@@ -744,9 +744,87 @@ impl ManifestDb {
         self.resolve_component(intent, ComponentKind::Activity)
     }
 
-    /// Resolve a service via explicit component or implicit filter.
+    /// Resolve a service via explicit component or implicit filter, failing
+    /// with a structured `IllegalState` when nothing matches. The
+    /// `startService`/`bindService` paths use [`Self::find_service`] instead:
+    /// the real `ActiveServices.retrieveServiceLocked` answers "not found"
+    /// with a `null` result, never an exception.
     pub fn resolve_service(&self, intent: &IntentFacts) -> Result<DeclaredComponent> {
-        self.resolve_component(intent, ComponentKind::Service)
+        self.find_service(intent)
+            .ok_or_else(|| ServiceError::IllegalState {
+                component: "ams",
+                detail: format!("no service matches {:?}", intent.action),
+            })
+    }
+
+    /// The service `intent` resolves to, or `None` when nothing matches.
+    ///
+    /// AOSP `ActiveServices.retrieveServiceLocked` asks
+    /// `PackageManagerInternal.resolveService`, whose
+    /// `ResolveIntentHelper.resolveServiceInternal` returns the **first**
+    /// element of `queryIntentServicesInternal` (an arbitrary pick among equal
+    /// priorities) or `null`. A `null` `ServiceInfo` is logged as
+    /// "Unable to start service ...: not found" and the lookup returns `null`;
+    /// `startServiceLocked` then returns a `null` `ComponentName`,
+    /// `bindServiceLocked` returns `0` and `stopServiceLocked` returns `0`.
+    #[must_use]
+    pub fn find_service(&self, intent: &IntentFacts) -> Option<DeclaredComponent> {
+        self.matching_services(intent).into_iter().next()
+    }
+
+    /// Every declared service matching `intent`, across every installed
+    /// package (`PackageManager.queryIntentServices`). Empty is a legitimate
+    /// "no match".
+    #[must_use]
+    pub fn matching_services(&self, intent: &IntentFacts) -> Vec<DeclaredComponent> {
+        self.matching_filtered(intent, ComponentKind::Service)
+    }
+
+    /// Every declared manifest receiver matching `intent`, honouring an
+    /// explicit component or package (`PackageManager.queryIntentReceivers`).
+    /// [`Self::resolve_receivers`] drives broadcast delivery; this is the
+    /// read-only query.
+    #[must_use]
+    pub fn matching_receivers(&self, intent: &IntentFacts) -> Vec<DeclaredComponent> {
+        self.matching_filtered(intent, ComponentKind::Receiver)
+    }
+
+    /// Shared service/receiver query. Neither kind requires
+    /// `CATEGORY_DEFAULT` (only `MATCH_DEFAULT_ONLY` activity queries do), and
+    /// an implicit intent with no action, data or type matches nothing: the
+    /// `IntentResolver` indexes filters by action, scheme and type.
+    fn matching_filtered(
+        &self,
+        intent: &IntentFacts,
+        kind: ComponentKind,
+    ) -> Vec<DeclaredComponent> {
+        if let Some((package, class)) = &intent.component {
+            return self
+                .component_by_class(package, class, kind)
+                .into_iter()
+                .collect();
+        }
+        if intent.action.is_none() && intent.data.is_none() && intent.mime_type.is_none() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for package in &self.packages {
+            if let Some(filter_pkg) = &intent.package {
+                if filter_pkg != &package.package {
+                    continue;
+                }
+            }
+            for component in package.components(kind) {
+                if component
+                    .filters
+                    .iter()
+                    .any(|f| f.matches_receiver(intent))
+                {
+                    out.push(component.clone());
+                }
+            }
+        }
+        out
     }
 
     /// Every declared activity matching `intent`, across every installed
@@ -1770,6 +1848,9 @@ impl AmsState {
                     }
                     None => {
                         let action = intent.action.as_deref().unwrap_or("");
+                        // S3: a launch aimed at Google Play services / the Play
+                        // Store that nothing handles is a probe answered absent.
+                        self.note_gms_probe_intent(intent);
                         if crate::capability_prompts::settings_action_supported(action)
                             && self
                                 .manifests
@@ -2466,8 +2547,14 @@ impl AmsState {
         Ok(evidence)
     }
 
-    pub fn start_service(&mut self, intent: &IntentFacts) -> Result<(String, String)> {
-        let component = self.manifests.resolve_service(intent)?;
+    /// `startService`. `Ok(None)` is AOSP's `null` `ComponentName` (the
+    /// service did not resolve): `ContextImpl.startServiceCommon` hands it
+    /// back unchanged, so the app sees `null`, not an exception.
+    pub fn start_service(&mut self, intent: &IntentFacts) -> Result<Option<(String, String)>> {
+        let Some(component) = self.manifests.find_service(intent) else {
+            self.note_gms_probe_intent(intent);
+            return Ok(None);
+        };
         // MPROC4 step 3b: the service's code runs in its package's process.
         self.request_process(&component.package, &component.class, "startService");
         let key = format!("{}/{}", component.package, component.class);
@@ -2480,12 +2567,16 @@ impl AmsState {
                 started: true,
                 bind_count: 0,
             });
-        Ok((component.package, component.class))
+        Ok(Some((component.package, component.class)))
     }
 
-    /// `stopService`: stop a started service. Returns whether anything stopped.
+    /// `stopService`: stop a started service. Returns whether anything stopped
+    /// (`false`, AOSP's `0`, also when the service does not resolve).
     pub fn stop_service(&mut self, intent: &IntentFacts) -> Result<bool> {
-        let component = self.manifests.resolve_service(intent)?;
+        let Some(component) = self.manifests.find_service(intent) else {
+            self.note_gms_probe_intent(intent);
+            return Ok(false);
+        };
         let key = format!("{}/{}", component.package, component.class);
         let Some(service) = self.services.get_mut(&key) else {
             return Ok(false);
@@ -2499,14 +2590,19 @@ impl AmsState {
     }
 
     /// `bindService`: resolve the service and queue `connected(connection, binder)`.
-    /// Returns the synthetic service binder.
+    /// Returns the synthetic service binder, or `None` when the service does
+    /// not resolve (AOSP `bindServiceLocked` returns `0`, which
+    /// `ContextImpl.bindServiceCommon` turns into `false`).
     pub fn bind_service(
         &mut self,
         connection: u64,
         intent: &IntentFacts,
         _flags: i64,
-    ) -> Result<u64> {
-        let component = self.manifests.resolve_service(intent)?;
+    ) -> Result<Option<u64>> {
+        let Some(component) = self.manifests.find_service(intent) else {
+            self.note_gms_probe_intent(intent);
+            return Ok(None);
+        };
         // MPROC4 step 3b: a bound service's code runs in its package's process.
         self.request_process(&component.package, &component.class, "bindService");
         let key = format!("{}/{}", component.package, component.class);
@@ -2530,7 +2626,22 @@ impl AmsState {
             class: component.class,
             binder,
         });
-        Ok(binder)
+        Ok(Some(binder))
+    }
+
+    /// S3: a service/activity request that resolved to nothing and names a
+    /// Google Play services package or action is a GMS probe answered
+    /// "absent". Recorded in the session's capability-prompt state; nothing
+    /// is attached and nothing is faked.
+    fn note_gms_probe_intent(&self, intent: &IntentFacts) {
+        let Some(prompts) = self.prompts.as_ref() else {
+            return;
+        };
+        if let Ok(mut prompts) = prompts.lock() {
+            prompts.record_gms_intent_probe(intent, crate::intents::now_ms(), |package| {
+                self.manifests.package(package).is_some()
+            });
+        }
     }
 
     /// Record that `package` needs a process (MPROC4 step 3b).
@@ -2968,10 +3079,11 @@ pub fn dispatch_with_caller(
         }
         "startService" => {
             let intent = intent(1)?;
-            let (package, class) = state.start_service(&intent)?;
-            vec![Value::TypedObject(component_name_parcelable(
-                &package, &class,
-            ))]
+            // `null` `ComponentName` when the service does not resolve.
+            vec![Value::TypedObject(match state.start_service(&intent)? {
+                Some((package, class)) => component_name_parcelable(&package, &class),
+                None => Parcelable::Null,
+            })]
         }
         "stopService" => {
             let intent = intent(1)?;
@@ -2984,8 +3096,15 @@ pub fn dispatch_with_caller(
                 .unwrap_or(0);
             let intent = intent(2)?;
             let flags = value(5).and_then(Value::as_long).unwrap_or(0);
-            let binder = state.bind_service(connection, &intent, flags)?;
-            vec![Value::Int(i32::try_from(binder & 0x7fff_ffff).unwrap_or(0))]
+            // `bindServiceLocked` returns `1` once the bind is set up and `0`
+            // when the service does not resolve; `ContextImpl.bindServiceCommon`
+            // turns the int into `res != 0`.
+            let result = i32::from(
+                state
+                    .bind_service(connection, &intent, flags)?
+                    .is_some(),
+            );
+            vec![Value::Int(result)]
         }
         "serviceDoneExecuting" => {
             // `ActivityThread` reports the end of a service lifecycle call
@@ -3496,12 +3615,18 @@ mod tests {
             "dev.acos.fixtures.svcprovider",
             "dev.acos.fixtures.svcprovider.EchoService",
         );
-        let (package, class) = state.start_service(&intent).expect("start");
+        let (package, class) = state
+            .start_service(&intent)
+            .expect("start")
+            .expect("the declared service resolves");
         assert_eq!(class, "dev.acos.fixtures.svcprovider.EchoService");
         let key = format!("{package}/{class}");
         assert!(state.services[&key].started);
 
-        let binder = state.bind_service(0xabc, &intent, 0).expect("bind");
+        let binder = state
+            .bind_service(0xabc, &intent, 0)
+            .expect("bind")
+            .expect("the declared service resolves");
         assert_eq!(state.pending_binds.len(), 1);
         assert_ne!(binder, 0);
         assert!(state.unbind_service(0xabc));
@@ -3510,6 +3635,147 @@ mod tests {
         assert!(state.stop_service(&intent).expect("stop"));
         assert!(!state.services.contains_key(&key));
         assert!(!state.stop_service(&intent).expect("second stop"));
+    }
+
+    /// AOSP `ActiveServices.retrieveServiceLocked` returns `null` for a service that
+    /// does not resolve: `startService` answers a `null` `ComponentName`,
+    /// `bindService` answers `0` (`false` to the app) and `stopService` `0`. None
+    /// of them is an exception.
+    #[test]
+    fn unresolved_services_are_not_found_not_exceptions() {
+        let mut state = AmsState::new();
+        state.manifests = db_with_fixture();
+        let gms_action = IntentFacts {
+            action: Some("com.google.android.c2dm.intent.REGISTER".into()),
+            package: Some("com.google.android.gms".into()),
+            ..IntentFacts::default()
+        };
+        assert_eq!(state.start_service(&gms_action).expect("no error"), None);
+        assert_eq!(
+            state.bind_service(0x1, &gms_action, 1).expect("no error"),
+            None
+        );
+        assert!(!state.stop_service(&gms_action).expect("no error"));
+        // An explicit component the manifest does not declare is the same answer.
+        let missing = IntentFacts::explicit(
+            "com.google.android.gms",
+            "com.google.android.gms.chimera.GmsIntentOperationService",
+        );
+        assert_eq!(state.start_service(&missing).expect("no error"), None);
+        assert_eq!(state.bind_service(0x2, &missing, 1).expect("no error"), None);
+        // Nothing was recorded as running or bound, and no process was requested.
+        assert!(state.services.is_empty());
+        assert!(state.pending_binds.is_empty());
+        assert!(state.take_spawn_requests().is_empty());
+    }
+
+    /// A service whose filter has no `CATEGORY_DEFAULT` still resolves for an
+    /// implicit intent (`CATEGORY_DEFAULT` is only required of activity
+    /// queries), and an intent with no action/data/type matches nothing.
+    #[test]
+    fn declared_service_filters_resolve_without_the_default_category() {
+        let mut state = AmsState::new();
+        let mut db = db_with_fixture();
+        db.packages[0].services[0].filters = vec![Filter {
+            actions: vec!["dev.acos.fixtures.svcprovider.ECHO".into()],
+            ..Filter::default()
+        }];
+        state.manifests = db;
+        let implicit = IntentFacts {
+            action: Some("dev.acos.fixtures.svcprovider.ECHO".into()),
+            package: Some("dev.acos.fixtures.svcprovider".into()),
+            ..IntentFacts::default()
+        };
+        let (package, class) = state
+            .start_service(&implicit)
+            .expect("start")
+            .expect("the declared service resolves");
+        assert_eq!(package, "dev.acos.fixtures.svcprovider");
+        assert_eq!(class, "dev.acos.fixtures.svcprovider.EchoService");
+        assert!(state
+            .bind_service(0x3, &implicit, 1)
+            .expect("bind")
+            .is_some());
+        // A different action under the same package does not match.
+        let other = IntentFacts {
+            action: Some("dev.acos.fixtures.svcprovider.OTHER".into()),
+            package: Some("dev.acos.fixtures.svcprovider".into()),
+            ..IntentFacts::default()
+        };
+        assert!(state.manifests.find_service(&other).is_none());
+        assert!(state
+            .manifests
+            .find_service(&IntentFacts {
+                package: Some("dev.acos.fixtures.svcprovider".into()),
+                ..IntentFacts::default()
+            })
+            .is_none());
+        // The receiver query answers from the same table.
+        assert_eq!(
+            state
+                .manifests
+                .matching_receivers(&IntentFacts {
+                    action: Some("dev.acos.fixtures.svcprovider.ECHO".into()),
+                    package: Some("com.google.android.gms".into()),
+                    ..IntentFacts::default()
+                })
+                .len(),
+            0
+        );
+    }
+
+    /// S3: a missed bind/start aimed at Google Play services is counted and raises
+    /// exactly one info-only prompt; a miss that names neither a GMS package nor
+    /// a GMS action is not a GMS probe.
+    #[test]
+    fn gms_probes_are_counted_and_prompt_once() {
+        use crate::capability_prompts::{CapabilityPromptState, PromptOptionKind, PromptTrigger};
+        use std::sync::{Arc, Mutex};
+        let prompts = Arc::new(Mutex::new(CapabilityPromptState::new()));
+        let mut state = AmsState::new();
+        state.manifests = db_with_fixture();
+        state.prompts = Some(Arc::clone(&prompts));
+
+        let unrelated = IntentFacts {
+            action: Some("com.example.NOT_GMS".into()),
+            package: Some("com.example".into()),
+            ..IntentFacts::default()
+        };
+        assert_eq!(state.bind_service(1, &unrelated, 0).unwrap(), None);
+        assert_eq!(prompts.lock().unwrap().gms_probes().total, 0);
+
+        let gms = IntentFacts {
+            action: Some("com.google.android.gms.common.internal.service.START".into()),
+            package: Some("com.google.android.gms".into()),
+            ..IntentFacts::default()
+        };
+        assert_eq!(state.bind_service(2, &gms, 1).unwrap(), None);
+        assert_eq!(state.start_service(&gms).unwrap(), None);
+        let register = IntentFacts {
+            action: Some("com.google.android.c2dm.intent.REGISTER".into()),
+            ..IntentFacts::default()
+        };
+        assert_eq!(state.start_service(&register).unwrap(), None);
+
+        let guard = prompts.lock().unwrap();
+        let log = guard.gms_probes();
+        assert_eq!(log.total, 3);
+        assert_eq!(log.packages.get("com.google.android.gms"), Some(&2));
+        assert_eq!(
+            log.actions
+                .get("com.google.android.gms.common.internal.service.START"),
+            Some(&2)
+        );
+        assert_eq!(
+            log.actions.get("com.google.android.c2dm.intent.REGISTER"),
+            Some(&1)
+        );
+        let recent = guard.recent(8);
+        assert_eq!(recent.len(), 1, "one prompt for the whole session");
+        assert_eq!(recent[0].trigger, PromptTrigger::GmsProbed);
+        assert_eq!(recent[0].options[0].kind, PromptOptionKind::InfoOnly);
+        assert!(recent[0].message.contains("answered absent"));
+        assert!(log.verdict_note().unwrap().starts_with("gms_probed:"));
     }
 
     #[test]
