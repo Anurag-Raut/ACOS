@@ -3783,6 +3783,7 @@ pub(crate) fn launch_session(
         } else {
             None
         };
+    write_gms_probed(&out, &live.prompts);
     write_session_exit(
         &out,
         &result,
@@ -3792,6 +3793,37 @@ pub(crate) fn launch_session(
         kept_run_dir.as_deref(),
     );
     Ok(result)
+}
+
+/// Name of the Google Play services probe record next to `session-exit.json`.
+/// Written only when the app probed GMS / the Play Store / the GSF and ACOS
+/// answered "absent" (`docs/PLAY_SERVICES_PLAN.md` S3); a run that never
+/// probed leaves no file, so the verdict carries no extra field.
+pub const GMS_PROBED_FILE: &str = "gms-probed.json";
+
+/// Write [`GMS_PROBED_FILE`] from the session's probe counters (a no-op when
+/// nothing probed). The verifier reads it into the verdict's `gms_probed`
+/// block and notes.
+fn write_gms_probed(
+    out: &Path,
+    prompts: &Arc<std::sync::Mutex<acos_services::capability_prompts::CapabilityPromptState>>,
+) {
+    let log = prompts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .gms_probes()
+        .clone();
+    let Some(mut doc) = log.to_json() else {
+        return;
+    };
+    if let (Some(object), Some(note)) = (doc.as_object_mut(), log.verdict_note()) {
+        object.insert("note".into(), serde_json::json!(note));
+    }
+    let _ = fs::create_dir_all(out);
+    let _ = fs::write(
+        out.join(GMS_PROBED_FILE),
+        serde_json::to_vec_pretty(&doc).unwrap_or_default(),
+    );
 }
 
 /// Write the native-crash record next to the session exit record.
@@ -11698,16 +11730,18 @@ fn service_request(
                 "modules": modules.verdict_modules(),
             });
             if let Some(prompts_arc) = peer.host_mut().capability_prompts() {
-                let prompts: Vec<serde_json::Value> = prompts_arc
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .recent(16)
-                    .into_iter()
-                    .map(|p| p.to_json())
-                    .collect();
-                if !prompts.is_empty() {
-                    if let Some(obj) = body.as_object_mut() {
+                let guard = prompts_arc.lock().unwrap_or_else(|e| e.into_inner());
+                let prompts: Vec<serde_json::Value> =
+                    guard.recent(16).into_iter().map(|p| p.to_json()).collect();
+                // S3: the Google Play services probes ACOS answered "absent".
+                let gms_probed = guard.gms_probes().to_json();
+                drop(guard);
+                if let Some(obj) = body.as_object_mut() {
+                    if !prompts.is_empty() {
                         obj.insert("capability_prompts".into(), serde_json::json!(prompts));
+                    }
+                    if let Some(gms_probed) = gms_probed {
+                        obj.insert("gms_probed".into(), gms_probed);
                     }
                 }
             }

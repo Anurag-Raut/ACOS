@@ -12,7 +12,7 @@
 //! Modules are **never** auto-attached: every enable action is an explicit user
 //! click or agent tool call, preserving zero-false-pass guarantees.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use serde_json::{json, Value};
 
@@ -38,6 +38,10 @@ pub enum PromptTrigger {
     /// An implicit external intent (`VIEW`, `SEND`, `PICK`, `GET_CONTENT`) was
     /// captured by [`crate::intents::IntentState`].
     IntentCaptured,
+    /// The app probed Google Play services / the Play Store / the GSF and ACOS
+    /// answered "absent", exactly as a phone without GMS would
+    /// (`docs/PLAY_SERVICES_PLAN.md`, slice S3). Info only: no module fakes it.
+    GmsProbed,
 }
 
 impl PromptTrigger {
@@ -48,6 +52,7 @@ impl PromptTrigger {
             Self::IntentNotFound => "intent_not_found",
             Self::ServiceTombstone => "service_tombstone",
             Self::IntentCaptured => "intent_captured",
+            Self::GmsProbed => "gms_probed",
         }
     }
 }
@@ -280,6 +285,113 @@ fn is_valid_package_id(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_'))
 }
 
+/// The packages whose absence ACOS answers honestly and counts as a probe: Google
+/// Play services, the Play Store and the Google Services Framework.
+pub const GMS_PACKAGES: [&str; 3] = [
+    "com.google.android.gms",
+    "com.android.vending",
+    "com.google.android.gsf",
+];
+
+/// Action prefixes of the GMS / Play Store service surface (FCM and instance-ID
+/// registration, GMS client services, Play billing, Play Core).
+pub const GMS_ACTION_PREFIXES: [&str; 6] = [
+    "com.google.android.gms.",
+    "com.google.android.c2dm.",
+    "com.google.android.gsf.",
+    "com.google.iid.",
+    "com.android.vending.",
+    "com.google.android.finsky.",
+];
+
+/// Most distinct package or action names one session's probe log keeps.
+const MAX_GMS_KEYS: usize = 64;
+
+/// Whether `package` is one of [`GMS_PACKAGES`].
+#[must_use]
+pub fn is_gms_package(package: &str) -> bool {
+    GMS_PACKAGES.contains(&package)
+}
+
+/// Whether `action` belongs to the GMS / Play Store service surface.
+#[must_use]
+pub fn is_gms_action(action: &str) -> bool {
+    GMS_ACTION_PREFIXES.iter().any(|p| action.starts_with(p))
+}
+
+/// Whether a `ContentProvider` authority belongs to GMS or the GSF
+/// (`com.google.android.gsf.gservices`, `com.google.android.gms.*`).
+#[must_use]
+pub fn is_gms_authority(authority: &str) -> bool {
+    authority.starts_with("com.google.android.gms.")
+        || authority.starts_with("com.google.android.gsf.")
+}
+
+/// Counts of the Google Play services probes ACOS answered "absent"
+/// (`gms_probed`). Bounded: at most [`MAX_GMS_KEYS`] distinct names per map.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct GmsProbeLog {
+    /// Total probes answered absent.
+    pub total: u64,
+    /// Probes by GMS package (`com.google.android.gms`, ...).
+    pub packages: BTreeMap<String, u64>,
+    /// Probes by GMS action (`com.google.android.c2dm.intent.REGISTER`, ...).
+    pub actions: BTreeMap<String, u64>,
+    /// Probes by Android API (`getPackageInfo`, `bindService`, ...).
+    pub apis: BTreeMap<String, u64>,
+}
+
+impl GmsProbeLog {
+    fn bump(map: &mut BTreeMap<String, u64>, key: &str) {
+        if let Some(count) = map.get_mut(key) {
+            *count += 1;
+        } else if map.len() < MAX_GMS_KEYS {
+            map.insert(key.to_string(), 1);
+        }
+    }
+
+    /// Wire JSON (`{total, packages, actions, apis, answered}`), or `None` when
+    /// nothing was probed so a normal session carries no extra field.
+    #[must_use]
+    pub fn to_json(&self) -> Option<Value> {
+        (self.total > 0).then(|| {
+            json!({
+                "total": self.total,
+                "packages": self.packages,
+                "actions": self.actions,
+                "apis": self.apis,
+                "answered": "absent",
+            })
+        })
+    }
+
+    /// One verdict note naming what the app asked about.
+    #[must_use]
+    pub fn verdict_note(&self) -> Option<String> {
+        if self.total == 0 {
+            return None;
+        }
+        let names = |map: &BTreeMap<String, u64>| {
+            map.iter()
+                .map(|(k, v)| format!("{k} x{v}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut what = Vec::new();
+        if !self.packages.is_empty() {
+            what.push(format!("packages [{}]", names(&self.packages)));
+        }
+        if !self.actions.is_empty() {
+            what.push(format!("actions [{}]", names(&self.actions)));
+        }
+        Some(format!(
+            "gms_probed: the app probed Google Play services {} time(s) ({}); ACOS answered \"absent\", as a phone without GMS would. Nothing was faked: a flow that hard-requires GMS shows its own error path.",
+            self.total,
+            what.join("; "),
+        ))
+    }
+}
+
 /// Per-session bounded buffer of capability prompts and replayable intents.
 #[derive(Debug, Default)]
 pub struct CapabilityPromptState {
@@ -287,6 +399,7 @@ pub struct CapabilityPromptState {
     next_intent_id: u64,
     prompts: VecDeque<CapabilityPrompt>,
     saved_intents: VecDeque<SavedIntent>,
+    gms: GmsProbeLog,
 }
 
 impl CapabilityPromptState {
@@ -320,6 +433,127 @@ impl CapabilityPromptState {
         }
         let skip = self.prompts.len().saturating_sub(limit);
         self.prompts.iter().skip(skip).cloned().collect()
+    }
+
+    /// The Google Play services probes answered "absent" so far.
+    #[must_use]
+    pub fn gms_probes(&self) -> &GmsProbeLog {
+        &self.gms
+    }
+
+    /// Record one probe of a GMS package (`getPackageInfo`, `checkSignatures`,
+    /// ...) that ACOS answered "not installed". The first probe of a session
+    /// raises one `info_only` prompt; later probes only update the counters
+    /// (`services status` and the verdict carry them), so a chatty library
+    /// cannot flood the prompt buffer.
+    pub fn record_gms_package_probe(
+        &mut self,
+        api: &str,
+        package: &str,
+        now_ms: u64,
+    ) -> Option<CapabilityPrompt> {
+        if !is_gms_package(package) {
+            return None;
+        }
+        self.gms.total += 1;
+        GmsProbeLog::bump(&mut self.gms.packages, package);
+        GmsProbeLog::bump(&mut self.gms.apis, api);
+        self.gms_prompt_once(api, package, now_ms)
+    }
+
+    /// Record a content-provider authority lookup of GMS / GSF that found nothing.
+    pub fn record_gms_authority_probe(
+        &mut self,
+        authority: &str,
+        now_ms: u64,
+    ) -> Option<CapabilityPrompt> {
+        if !is_gms_authority(authority) {
+            return None;
+        }
+        self.gms.total += 1;
+        let package = if authority.starts_with("com.google.android.gsf.") {
+            "com.google.android.gsf"
+        } else {
+            "com.google.android.gms"
+        };
+        GmsProbeLog::bump(&mut self.gms.packages, package);
+        GmsProbeLog::bump(&mut self.gms.apis, "resolveContentProvider");
+        self.gms_prompt_once("resolveContentProvider", authority, now_ms)
+    }
+
+    /// Record an intent (service bind/start/stop, service/receiver/activity
+    /// query, activity launch) aimed at GMS that matched nothing. Counted when
+    /// the intent names a GMS package (`setPackage` / component) or carries a
+    /// GMS action.
+    ///
+    /// `installed` says whether a package is installed in the session: a GMS
+    /// package that **is** installed (an `--extra-apk` microG, say) was not
+    /// answered "absent", so that probe is not counted.
+    pub fn record_gms_intent_probe(
+        &mut self,
+        intent: &IntentFacts,
+        now_ms: u64,
+        installed: impl Fn(&str) -> bool,
+    ) -> Option<CapabilityPrompt> {
+        let package = intent
+            .component
+            .as_ref()
+            .map(|(package, _)| package.as_str())
+            .or(intent.package.as_deref())
+            .filter(|p| is_gms_package(p));
+        if package.is_some_and(&installed) {
+            return None;
+        }
+        let action = intent.action.as_deref().filter(|a| is_gms_action(a));
+        if package.is_none() && action.is_none() {
+            return None;
+        }
+        self.gms.total += 1;
+        if let Some(package) = package {
+            GmsProbeLog::bump(&mut self.gms.packages, package);
+        }
+        if let Some(action) = action {
+            GmsProbeLog::bump(&mut self.gms.actions, action);
+        }
+        let request = action.or(package).unwrap_or_default().to_string();
+        self.gms_prompt_once("intent", &request, now_ms)
+    }
+
+    fn gms_prompt_once(
+        &mut self,
+        api: &str,
+        request: &str,
+        now_ms: u64,
+    ) -> Option<CapabilityPrompt> {
+        if self
+            .prompts
+            .iter()
+            .any(|p| p.trigger == PromptTrigger::GmsProbed)
+        {
+            return None;
+        }
+        self.next_seq += 1;
+        let prompt = CapabilityPrompt {
+            seq: self.next_seq,
+            utc_ms: now_ms,
+            trigger: PromptTrigger::GmsProbed,
+            request: format!("{api} {request}"),
+            title: "Google Play services probed (absent)".into(),
+            message: "App probed Google Play services; ACOS answered absent, as a phone without GMS would. \
+                      Nothing is faked and nothing needs turning on: an app that hard-requires GMS shows its own \
+                      error path. Counts are in `services status` (`gms_probed`) and the verdict notes."
+                .into(),
+            options: vec![PromptOption {
+                id: "none_required".into(),
+                label: "No action needed: absent is the honest answer".into(),
+                kind: PromptOptionKind::InfoOnly,
+                modules: Vec::new(),
+                control: None,
+                replay_intent: None,
+                url: None,
+            }],
+        };
+        Some(self.push_prompt(prompt))
     }
 
     /// Look up a saved intent by id for replay.
@@ -683,6 +917,62 @@ mod tests {
         );
         assert!(later.is_some());
         assert_eq!(state.cursor(), 2);
+    }
+
+    #[test]
+    fn gms_probes_are_recognised_counted_and_prompt_once() {
+        assert!(is_gms_package("com.google.android.gms"));
+        assert!(is_gms_package("com.android.vending"));
+        assert!(is_gms_package("com.google.android.gsf"));
+        assert!(!is_gms_package("com.google.android.apps.maps"));
+        assert!(is_gms_action("com.google.android.c2dm.intent.REGISTER"));
+        assert!(is_gms_action("com.google.iid.TOKEN_REQUEST"));
+        assert!(!is_gms_action("android.intent.action.VIEW"));
+        assert!(is_gms_authority("com.google.android.gsf.gservices"));
+        assert!(!is_gms_authority("com.example.provider"));
+
+        let mut state = CapabilityPromptState::new();
+        assert!(state.gms_probes().to_json().is_none(), "no probe, no field");
+        assert!(state
+            .record_gms_package_probe("getPackageInfo", "com.example", 1)
+            .is_none());
+        let first = state
+            .record_gms_package_probe("getPackageInfo", "com.google.android.gms", 10)
+            .expect("the first probe raises a prompt");
+        assert_eq!(first.trigger, PromptTrigger::GmsProbed);
+        assert_eq!(first.trigger.as_str(), "gms_probed");
+        assert_eq!(first.options.len(), 1);
+        assert_eq!(first.options[0].kind, PromptOptionKind::InfoOnly);
+        assert!(first.message.contains("answered absent"));
+        assert!(state
+            .record_gms_package_probe("checkSignatures", "com.android.vending", 20)
+            .is_none());
+        assert!(state.record_gms_authority_probe("com.google.android.gsf.gservices", 30).is_none());
+        let log = state.gms_probes();
+        assert_eq!(log.total, 3);
+        assert_eq!(log.packages.len(), 3);
+        assert_eq!(log.apis.get("getPackageInfo"), Some(&1));
+        let json = log.to_json().expect("probed");
+        assert_eq!(json["answered"], "absent");
+        assert_eq!(json["total"], 3);
+        assert_eq!(state.recent(8).len(), 1);
+    }
+
+    #[test]
+    fn an_installed_gms_package_is_not_an_absent_probe() {
+        let mut state = CapabilityPromptState::new();
+        let intent = IntentFacts {
+            action: Some("com.google.android.c2dm.intent.REGISTER".into()),
+            package: Some("com.google.android.gms".into()),
+            ..IntentFacts::default()
+        };
+        // The package is installed (a microG `--extra-apk`): nothing was answered absent.
+        assert!(state
+            .record_gms_intent_probe(&intent, 1, |p| p == "com.google.android.gms")
+            .is_none());
+        assert_eq!(state.gms_probes().total, 0);
+        assert!(state.record_gms_intent_probe(&intent, 2, |_| false).is_some());
+        assert_eq!(state.gms_probes().total, 1);
     }
 
     #[test]
