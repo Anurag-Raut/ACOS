@@ -2907,3 +2907,445 @@ steps:
     assert_ne!(outcome.verdict.verdict, Status::Pass);
     assert!(std::net::TcpStream::connect(("127.0.0.1", 18082)).is_err());
 }
+
+/// A deferred session boots on its first read, so a run that fails before
+/// `launch` is never refreshed just to describe a React Native error.
+#[test]
+fn a_dev_server_failure_before_launch_never_reads_the_screen() {
+    let scenario = js_error_scenario("")
+        .steps
+        .into_iter()
+        .next()
+        .expect("launch step");
+    let yaml = r#"
+version: 1
+name: dev-server-before-launch
+app: fixtures/build/apps/hello-views.apk
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+needs_env: [metro]
+expectation_reason: host needs node and Metro
+expectation: pass
+steps:
+  - dev_server: {op: start, project: fixtures/apps/does-not-exist, port: 18083, expose_to_guest: false}
+"#;
+    let mut failing = Scenario::from_yaml_str(yaml).expect("valid scenario");
+    failing.steps.push(scenario);
+    let artifacts = scratch("dev-server-before-launch");
+    let mut backend = RnLogs::new(Vec::new());
+    backend.screen = Some((Vec::new(), 0));
+    let outcome = run_log_scenario(&failing, &artifacts, &mut backend);
+    let _ = std::fs::remove_dir_all(&artifacts);
+    assert_ne!(outcome.verdict.verdict, Status::Pass);
+    assert_eq!(outcome.verdict.steps.len(), 1);
+    assert_eq!(backend.refreshes, 0);
+}
+
+// ---------------------------------------------------------------------------
+// METRO4: `assert_js_error` end to end — a JS error is data, an unreachable
+// bundle is a distinct BUNDLE_UNREACHABLE (blocked, never a JS fail), and
+// `none: true` after a reload judges only the lines since the previous step.
+// ---------------------------------------------------------------------------
+
+/// `script[n]` is what the n-th `logs_since` returns, as `(level, tag, message)`.
+struct RnLogs {
+    inner: ScriptedLogs,
+    levels: Vec<Vec<LogLevel>>,
+    /// `Some((dialog, n))`: the backend has a UI tree, and it shows `dialog` on
+    /// the first `n` reads, then an empty screen.
+    screen: Option<(Vec<UiNode>, usize)>,
+    /// Reads that show an empty screen before `screen` starts.
+    blank_reads: usize,
+    refreshes: usize,
+    /// `(n, delay, cuts_off)`: the n-th `logs_since` takes `delay`; with
+    /// `cuts_off` it answers a timeout once the read timeout has passed.
+    slow_fetch: Option<(usize, std::time::Duration, bool)>,
+    /// The n-th `logs_since` fails on its own, with no read timeout to blame.
+    failed_fetch: Option<usize>,
+    read_timeout: Option<std::time::Duration>,
+    /// The read timeout in force at each `logs_since`.
+    log_timeouts: Vec<Option<std::time::Duration>>,
+}
+
+impl RnLogs {
+    fn new(script: Vec<Vec<(LogLevel, &'static str, &'static str)>>) -> Self {
+        let levels = script
+            .iter()
+            .map(|batch| batch.iter().map(|(level, _, _)| *level).collect())
+            .collect();
+        let lines = script
+            .into_iter()
+            .map(|batch| batch.into_iter().map(|(_, tag, message)| (tag, message)).collect())
+            .collect();
+        RnLogs {
+            inner: ScriptedLogs::new(lines),
+            levels,
+            screen: None,
+            blank_reads: 0,
+            refreshes: 0,
+            slow_fetch: None,
+            failed_fetch: None,
+            read_timeout: None,
+            log_timeouts: Vec::new(),
+        }
+    }
+}
+
+impl Backend for RnLogs {
+    fn id(&self) -> &'static str {
+        "rn-logs"
+    }
+    fn protocol_backend(&self) -> ProtocolBackend {
+        ProtocolBackend::AcosNative
+    }
+    fn fidelity(&self) -> Fidelity {
+        Fidelity::NativeRuntime
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            ui_tree: self.screen.is_some(),
+            ..self.inner.capabilities()
+        }
+    }
+    fn manifest(&mut self, apk: &Path) -> Result<ManifestInfo, BackendError> {
+        self.inner.manifest(apk)
+    }
+    fn launch(&mut self, request: &LaunchRequest) -> Result<LaunchOutcome, BackendError> {
+        self.inner.launch(request)
+    }
+    fn refresh(&mut self) -> Result<SessionObservation, BackendError> {
+        self.refreshes += 1;
+        let mut observation = slice_observation(1, 0, b"", true);
+        if self.refreshes <= self.blank_reads {
+            observation.tree.nodes = vec![];
+        } else if let Some((dialog, reads)) = &mut self.screen {
+            observation.tree.nodes = if *reads > 0 { dialog.clone() } else { vec![] };
+            *reads = reads.saturating_sub(1);
+        }
+        Ok(observation)
+    }
+    fn set_read_timeout(&mut self, timeout: Option<std::time::Duration>) {
+        self.read_timeout = timeout;
+    }
+    fn logs_since(&mut self, since: u64) -> Result<Vec<LogRecord>, BackendError> {
+        let call = self.inner.calls;
+        self.log_timeouts.push(self.read_timeout);
+        if self.failed_fetch == Some(call) {
+            self.inner.calls += 1;
+            return Err(BackendError::Timeout { detail: "logd is gone".into() });
+        }
+        if let Some((_, delay, cuts_off)) = self.slow_fetch.filter(|(slow, ..)| *slow == call) {
+            match self.read_timeout.filter(|limit| cuts_off && *limit < delay) {
+                Some(limit) => {
+                    std::thread::sleep(limit);
+                    self.inner.calls += 1;
+                    return Err(BackendError::Timeout { detail: "read cut off".into() });
+                }
+                None => std::thread::sleep(delay),
+            }
+        }
+        let mut records = self.inner.logs_since(since)?;
+        if let Some(levels) = self.levels.get(call) {
+            for (record, level) in records.iter_mut().zip(levels) {
+                record.level = *level;
+            }
+        }
+        Ok(records)
+    }
+}
+
+const RN_TYPE_ERROR: &str = "Exception in native call from JS\ncom.facebook.react.common.JavascriptException: TypeError: undefined is not a function, js engine: hermes, stack:\nonPress@1:483920\n\tat com.facebook.react.modules.core.ExceptionsManagerModule.reportException(ExceptionsManagerModule.kt:52)";
+const RN_UNREACHABLE: &str = "Unable to download JS bundle\ncom.facebook.react.common.DebugServerException: Could not connect to development server.\nURL: http://localhost:8081/index.bundle?platform=android&dev=true\nCaused by: java.net.ConnectException: failed to connect to localhost/127.0.0.1 (port 8081): ECONNREFUSED (Connection refused)";
+
+fn js_error_scenario(steps: &str) -> Scenario {
+    let yaml = format!(
+        "version: 1\nname: js-error\napp: fixtures/build/apps/hello-views.apk\nisolation: process\ndisplay: {{mode: offscreen, width: 1080, height: 2400, density_dpi: 420}}\nexpectation: pass\nsteps:\n  - launch: {{activity: dev.acos.fixtures.helloviews/.MainActivity}}\n{steps}"
+    );
+    Scenario::from_yaml_str(&yaml).expect("valid scenario")
+}
+
+#[test]
+fn metro4_assert_js_error_reads_the_error_and_reports_it_in_the_verdict() {
+    let scenario = js_error_scenario(
+        "  - assert_js_error: {name: TypeError, message: not a function, timeout_ms: 2000}\n",
+    );
+    // call 1: launch flush, call 2: the assert's flush, call 3: its first wait poll
+    let mut backend = RnLogs::new(vec![vec![], vec![], vec![(LogLevel::Error, "ReactNative", RN_TYPE_ERROR)]]);
+    let (outcome, artifacts) = run_ordered(&scenario, &mut backend);
+    assert_eq!(outcome.verdict.verdict, Status::Pass, "{:?}", outcome.verdict.failure);
+    let step = &outcome.verdict.steps[1];
+    assert_eq!(step.step, "assert_js_error");
+    assert_eq!(step.assertions[0].kind, "js_error");
+    let rn = outcome.verdict.rn.as_ref().expect("verdict carries the rn block");
+    let error = rn.js_error.as_ref().expect("js_error");
+    assert_eq!(error.name, "TypeError");
+    assert_eq!(error.frames[0].function.as_deref(), Some("onPress"));
+    assert!(!error.symbolicated, "no Metro in this run: never a fake symbolication");
+    assert!(
+        error.symbolication_reason.as_deref().unwrap_or("").contains("no metro configured"),
+        "{:?}",
+        error.symbolication_reason
+    );
+    let json = std::fs::read_to_string(artifacts.join("verdict.json")).unwrap();
+    assert!(json.contains("\"js_error\""), "verdict.json carries js_error");
+    let _ = std::fs::remove_dir_all(&artifacts);
+
+    // Negative: the wrong name is an assertion failure that names what was seen.
+    let scenario = js_error_scenario("  - assert_js_error: {name: SyntaxError, timeout_ms: 2000}\n");
+    let mut backend = RnLogs::new(vec![vec![], vec![(LogLevel::Error, "ReactNative", RN_TYPE_ERROR)]]);
+    let (outcome, artifacts) = run_ordered(&scenario, &mut backend);
+    assert_eq!(outcome.verdict.verdict, Status::Fail);
+    let failure = outcome.verdict.failure.as_ref().unwrap();
+    assert_eq!(failure.code, acos_protocol::ErrorCode::AssertionFailed);
+    assert!(failure.error.message.contains("name is `TypeError`"), "{}", failure.error.message);
+    let _ = std::fs::remove_dir_all(&artifacts);
+}
+
+/// `timeout_ms` starts before the step-entry log flush: a flush that outlives
+/// it cannot pass the step.
+#[test]
+fn metro4_the_step_entry_flush_is_bounded_by_the_assert_deadline() {
+    const SLOW: std::time::Duration = std::time::Duration::from_secs(3);
+    const LATE: std::time::Duration = std::time::Duration::from_millis(300);
+    // call 0: the launch flush, call 1: the assert's own flush
+    let backend = |slow| {
+        let mut backend = RnLogs::new(vec![vec![], vec![(LogLevel::Error, "ReactNative", RN_TYPE_ERROR)]]);
+        backend.slow_fetch = slow;
+        backend
+    };
+    let timed = js_error_scenario("  - assert_js_error: {name: TypeError, timeout_ms: 100}\n");
+    for cuts_off in [true, false] {
+        let mut slow = backend(Some((1, if cuts_off { SLOW } else { LATE }, cuts_off)));
+        let started = std::time::Instant::now();
+        let (outcome, artifacts) = run_ordered(&timed, &mut slow);
+        assert_eq!(outcome.verdict.verdict, Status::Timeout, "{cuts_off}: {:?}", outcome.verdict.failure);
+        if cuts_off {
+            assert!(started.elapsed() < std::time::Duration::from_secs(1), "{:?}", started.elapsed());
+        }
+        assert_eq!(slow.log_timeouts[0], None, "other steps keep the session timeout");
+        let entry = slow.log_timeouts[1].expect("the assert's flush is bounded");
+        assert!(entry <= std::time::Duration::from_millis(100), "{entry:?}");
+        assert_eq!(slow.read_timeout, None, "restored");
+        let _ = std::fs::remove_dir_all(&artifacts);
+    }
+
+    // without `timeout_ms` the flush is unbounded and judged as ever
+    let untimed = js_error_scenario("  - assert_js_error: {name: TypeError}\n");
+    let mut slow = backend(Some((1, LATE, true)));
+    let (outcome, artifacts) = run_ordered(&untimed, &mut slow);
+    assert_eq!(outcome.verdict.verdict, Status::Pass, "{:?}", outcome.verdict.failure);
+    assert!(slow.log_timeouts.iter().all(Option::is_none), "{:?}", slow.log_timeouts);
+    let _ = std::fs::remove_dir_all(&artifacts);
+}
+
+/// A step whose own entry flush is cut off times out; it does not report the
+/// log fetch an earlier step lost.
+#[test]
+fn metro4_a_cut_off_entry_flush_forgets_an_earlier_log_failure() {
+    let timed = js_error_scenario("  - assert_js_error: {name: TypeError, timeout_ms: 100}\n");
+    let mut backend = RnLogs::new(Vec::new());
+    // call 0: the launch flush fails; call 1: the assert's own, cut off
+    backend.failed_fetch = Some(0);
+    backend.slow_fetch = Some((1, std::time::Duration::from_secs(3), true));
+    let (outcome, artifacts) = run_ordered(&timed, &mut backend);
+    assert_eq!(outcome.verdict.verdict, Status::Timeout, "{:?}", outcome.verdict.failure);
+    let failure = outcome.verdict.failure.as_ref().unwrap();
+    assert_eq!(failure.step_index, Some(1));
+    assert!(!failure.error.message.contains("logd is gone"), "{}", failure.error.message);
+    let _ = std::fs::remove_dir_all(&artifacts);
+}
+
+#[test]
+fn metro4_an_unreachable_bundle_is_blocked_not_a_js_failure() {
+    let scenario = js_error_scenario("  - assert_js_error: {name: TypeError, timeout_ms: 2000}\n");
+    let mut backend = RnLogs::new(vec![vec![], vec![(LogLevel::Error, "ReactNative", RN_UNREACHABLE)]]);
+    let (outcome, artifacts) = run_ordered(&scenario, &mut backend);
+    assert_eq!(outcome.verdict.verdict, Status::Blocked);
+    let failure = outcome.verdict.failure.as_ref().unwrap();
+    assert_eq!(failure.code, acos_protocol::ErrorCode::BundleUnreachable);
+    let rn = outcome.verdict.rn.as_ref().unwrap();
+    assert!(rn.js_error.is_none());
+    let unreachable = rn.bundle_unreachable.as_ref().unwrap();
+    assert_eq!(unreachable.url.as_deref(), Some("http://localhost:8081/index.bundle?platform=android&dev=true"));
+    assert!(unreachable.error.contains("ECONNREFUSED"));
+    let _ = std::fs::remove_dir_all(&artifacts);
+
+    // and `bundle_unreachable: true` is the pass condition when that is the point
+    let scenario = js_error_scenario("  - assert_js_error: {bundle_unreachable: true, timeout_ms: 2000}\n");
+    let mut backend = RnLogs::new(vec![vec![], vec![(LogLevel::Error, "ReactNative", RN_UNREACHABLE)]]);
+    let (outcome, artifacts) = run_ordered(&scenario, &mut backend);
+    assert_eq!(outcome.verdict.verdict, Status::Pass, "{:?}", outcome.verdict.failure);
+    let _ = std::fs::remove_dir_all(&artifacts);
+}
+
+#[test]
+fn metro4_none_true_after_a_reload_judges_only_the_new_lines() {
+    let steps = "  - assert_js_error: {name: TypeError}\n  - wait: {ms: 1}\n  - assert_js_error: {none: true, since_previous_step: true}\n";
+    let mut backend = RnLogs::new(vec![vec![], vec![(LogLevel::Error, "ReactNative", RN_TYPE_ERROR)]]);
+    let (outcome, artifacts) = run_ordered(&js_error_scenario(steps), &mut backend);
+    assert_eq!(outcome.verdict.verdict, Status::Pass, "{:?}", outcome.verdict.failure);
+    assert_eq!(outcome.verdict.steps[3].step, "assert_js_error");
+    let _ = std::fs::remove_dir_all(&artifacts);
+
+    // Without the scope, the old error is still in the run: `none` fails.
+    let steps = "  - assert_js_error: {name: TypeError}\n  - wait: {ms: 1}\n  - assert_js_error: {none: true}\n";
+    let mut backend = RnLogs::new(vec![vec![], vec![(LogLevel::Error, "ReactNative", RN_TYPE_ERROR)]]);
+    let (outcome, artifacts) = run_ordered(&js_error_scenario(steps), &mut backend);
+    assert_eq!(outcome.verdict.verdict, Status::Fail);
+    assert!(outcome.verdict.failure.as_ref().unwrap().error.message.contains("still reported"));
+    let _ = std::fs::remove_dir_all(&artifacts);
+}
+
+/// `since_last_js_assert`: what the fix logged is judged, in whichever step it
+/// was collected; the error the previous assertion judged is not.
+#[test]
+fn metro4_since_last_js_assert_covers_every_step_of_the_recovery() {
+    let steps = "  - assert_js_error: {name: TypeError}\n  - wait: {ms: 1}\n  - wait: {ms: 1}\n  - wait: {ms: 1}\n  - assert_js_error: {none: true, since_last_js_assert: true}\n";
+    let error = || vec![(LogLevel::Error, "ReactNative", RN_TYPE_ERROR)];
+    // call n is step n's flush; the intentional error arrives for step 1
+    let mut backend = RnLogs::new(vec![vec![], error()]);
+    let (outcome, artifacts) = run_ordered(&js_error_scenario(steps), &mut backend);
+    assert_eq!(outcome.verdict.verdict, Status::Pass, "{:?}", outcome.verdict.failure);
+    let _ = std::fs::remove_dir_all(&artifacts);
+
+    // a second error logged during the first recovery step fails it, although
+    // two more steps run before the assertion
+    let mut backend = RnLogs::new(vec![vec![], error(), vec![], error()]);
+    let (outcome, artifacts) = run_ordered(&js_error_scenario(steps), &mut backend);
+    assert_eq!(outcome.verdict.verdict, Status::Fail);
+    let failure = outcome.verdict.failure.as_ref().unwrap();
+    assert_eq!(failure.step_index, Some(5));
+    assert!(failure.error.message.contains("still reported"), "{}", failure.error.message);
+    let _ = std::fs::remove_dir_all(&artifacts);
+}
+
+/// RN 0.81.4 dev: the uncaught error's log line, and its LogBox dialog.
+const RN_BRACKETED: &str = "[ReferenceError: Property 'acosMissingFunction' doesn't exist]";
+
+fn logbox_dialog() -> Vec<UiNode> {
+    let node = |class: &str, children: Vec<UiNode>| {
+        let mut node = UiNode::new("n", class, Bounds::new(0, 0, 100, 100));
+        node.window_type = "TYPE_APPLICATION".to_string();
+        node.children = children;
+        node
+    };
+    let texts = [
+        "Log 1 of 1",
+        "Uncaught Error",
+        "Property 'acosMissingFunction' doesn't exist",
+        "Call Stack",
+        "onPress",
+        "App.js:32:24",
+        "See 16 more frames",
+        "Dismiss",
+        "Minimize",
+    ]
+    .iter()
+    .map(|text| node("com.facebook.react.views.text.ReactTextView", vec![]).with_text(*text))
+    .collect();
+    let root = node("com.facebook.react.ReactRootView", texts);
+    vec![node("android.widget.FrameLayout", vec![root]).with_resource_id("android:id/content")]
+}
+
+#[test]
+fn metro4_the_logbox_frame_reaches_the_assertion_and_outlives_the_dialog() {
+    let steps = "  - assert_js_error: {name: ReferenceError, message: acosMissingFunction, file: App.js, line: 32, symbolicated: true, timeout_ms: 2000}\n  - wait: {ms: 1}\n  - assert_js_error: {none: true, since_last_js_assert: true, timeout_ms: 2000}\n";
+    let mut backend = RnLogs::new(vec![vec![], vec![(LogLevel::Error, "ReactNativeJS", RN_BRACKETED)]]);
+    // the first step's one read, then two stale reads for `none: true`: each
+    // wait judges the read it stops on, so stopping on a stale one fails
+    backend.screen = Some((logbox_dialog(), 3));
+    let started = std::time::Instant::now();
+    let (outcome, artifacts) = run_ordered(&js_error_scenario(steps), &mut backend);
+    // real time (the evidence clock is fixed): neither wait burned its timeout
+    assert!(started.elapsed() < std::time::Duration::from_millis(1900), "{:?}", started.elapsed());
+    assert_eq!(outcome.verdict.verdict, Status::Pass, "{:?}", outcome.verdict.failure);
+    assert_eq!(backend.screen.as_ref().unwrap().1, 0, "`none: true` waited for the screen to clear");
+    let error = outcome.verdict.rn.as_ref().unwrap().js_error.as_ref().unwrap();
+    assert_eq!(error.kind, "fatal");
+    assert!(error.symbolicated);
+    assert_eq!(error.frames[0].file.as_deref(), Some("App.js"));
+    let _ = std::fs::remove_dir_all(&artifacts);
+}
+
+/// No `assert_js_error` ran (the run may have failed on whatever the dialog
+/// covers): the verdict still reads the frame off the screen.
+#[test]
+fn metro4_the_verdict_reads_the_dialog_for_an_error_logged_without_a_stack() {
+    let mut backend = RnLogs::new(vec![vec![(LogLevel::Error, "ReactNativeJS", RN_BRACKETED)]]);
+    backend.screen = Some((logbox_dialog(), usize::MAX));
+    let (outcome, artifacts) = run_ordered(&js_error_scenario("  - wait: {ms: 1}\n"), &mut backend);
+    let error = outcome.verdict.rn.as_ref().unwrap().js_error.as_ref().unwrap();
+    assert_eq!((error.name.as_str(), error.frames[0].line), ("ReferenceError", Some(32)));
+    let _ = std::fs::remove_dir_all(&artifacts);
+}
+
+/// The error a step read off the screen after a bundle failure is the run's
+/// newest: the `rn` block shows it, not the one logged before the failure, even
+/// once the dialog is gone. A JS error logged afterwards still wins.
+#[test]
+fn metro4_the_rn_block_keeps_the_screen_error_that_superseded_a_bundle_failure() {
+    let steps = "  - assert_js_error: {name: TypeError}\n  - wait: {ms: 1}\n  - assert_js_error: {message: acosMissingFunction}\n  - wait: {ms: 1}\n";
+    // call 1: the first assertion's flush, call 3: the wait step's
+    let script = || {
+        vec![
+            vec![],
+            vec![(LogLevel::Error, "ReactNative", RN_TYPE_ERROR)],
+            vec![],
+            vec![(LogLevel::Error, "ReactNative", RN_UNREACHABLE)],
+        ]
+    };
+    for later_error in [false, true] {
+        let mut lines = script();
+        if later_error {
+            // call 6: the flush of the step after the one that read the dialog
+            lines.resize(6, vec![]);
+            lines.push(vec![(LogLevel::Error, "ReactNativeJS", "[RangeError: afterwards]")]);
+        }
+        let mut backend = RnLogs::new(lines);
+        // one read for the first assertion (nothing on screen), one for the second
+        backend.screen = Some((logbox_dialog(), 1));
+        backend.blank_reads = 1;
+        let (outcome, artifacts) = run_ordered(&js_error_scenario(steps), &mut backend);
+        assert_eq!(outcome.verdict.verdict, Status::Pass, "{:?}", outcome.verdict.failure);
+        let rn = outcome.verdict.rn.as_ref().unwrap();
+        assert!(rn.bundle_unreachable.is_some());
+        let message = &rn.js_error.as_ref().unwrap().message;
+        let expected = if later_error { "afterwards" } else { "acosMissingFunction" };
+        assert!(message.contains(expected), "{later_error}: {message}");
+        let _ = std::fs::remove_dir_all(&artifacts);
+    }
+}
+
+#[test]
+fn metro4_a_dialog_still_on_screen_fails_none() {
+    // no new log line in scope: the dialog alone is a JS error
+    let steps = "  - assert_js_error: {none: true, since_previous_step: true, timeout_ms: 50}\n";
+    let mut backend = RnLogs::new(vec![]);
+    backend.screen = Some((logbox_dialog(), usize::MAX));
+    let (outcome, artifacts) = run_ordered(&js_error_scenario(steps), &mut backend);
+    assert_eq!(outcome.verdict.verdict, Status::Fail);
+    assert!(outcome.verdict.failure.as_ref().unwrap().error.message.contains("still reported"));
+    let _ = std::fs::remove_dir_all(&artifacts);
+}
+
+#[test]
+fn metro4_a_logged_error_like_string_below_error_level_never_counts() {
+    let steps = "  - assert_js_error: {none: true, timeout_ms: 50}\n";
+    let mut backend = RnLogs::new(vec![vec![
+        (LogLevel::Info, "ReactNativeJS", RN_BRACKETED),
+        (LogLevel::Warn, "ReactNativeJS", RN_BRACKETED),
+    ]]);
+    let (outcome, artifacts) = run_ordered(&js_error_scenario(steps), &mut backend);
+    assert_eq!(outcome.verdict.verdict, Status::Pass, "{:?}", outcome.verdict.failure);
+    assert!(outcome.verdict.rn.is_none());
+    let _ = std::fs::remove_dir_all(&artifacts);
+}
+
+#[test]
+fn metro4_a_non_rn_run_has_no_rn_block() {
+    let scenario = js_error_scenario("  - wait: {ms: 1}\n");
+    let mut backend = RnLogs::new(vec![vec![(LogLevel::Error, "AcosFixture", "TypeError: app text, stack:\nf@1:1")]]);
+    let (outcome, artifacts) = run_ordered(&scenario, &mut backend);
+    assert!(outcome.verdict.rn.is_none());
+    let _ = std::fs::remove_dir_all(&artifacts);
+}

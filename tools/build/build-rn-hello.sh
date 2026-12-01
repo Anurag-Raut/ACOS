@@ -285,8 +285,26 @@ ls -la "$WORK/dex"
 # 4. assemble the APK (native libs + Hermes bundle + dex)
 # ---------------------------------------------------------------------------
 log "staging native libs"
-unzip -o -j -q "$REACT_AAR"  'jni/x86_64/*' -d "$WORK/lib/x86_64"
-unzip -o -j -q "$HERMES_AAR" 'jni/x86_64/*' -d "$WORK/lib/x86_64"
+stage_native_libs() {
+    local abi_dir="$1" dest="$2"
+    while IFS= read -r dep; do
+        [ -f "$dep" ] || dep="$ROOT/$dep"
+        case "$dep" in
+            *.aar)
+                # An AAR without libraries for this ABI is fine; one that cannot
+                # be listed or extracted would leave the APK incomplete.
+                local members
+                members="$(unzip -Z1 "$dep")" || die "cannot list $dep"
+                if grep -q "^jni/$abi_dir/.*\.so$" <<<"$members"; then
+                    unzip -o -j -q "$dep" "jni/$abi_dir/*.so" -d "$dest" ||
+                        die "cannot extract jni/$abi_dir libraries from $dep"
+                fi ;;
+        esac
+    done < "$WORK/deps.txt"
+    unzip -o -j -q "$REACT_AAR"  "jni/$abi_dir/*" -d "$dest"
+    unzip -o -j -q "$HERMES_AAR" "jni/$abi_dir/*" -d "$dest"
+}
+stage_native_libs x86_64 "$WORK/lib/x86_64"
 cp "$JSPROJ/out/index.android.bundle.hbc" "$WORK/assets/index.android.bundle"
 ls -l "$WORK/lib/x86_64"
 
@@ -298,8 +316,7 @@ build_variant() {
     if [ "$abi" = "x86_64" ]; then
         cp "$WORK/lib/x86_64/"*.so "$v/lib/$abi_dir/"
     else
-        unzip -o -j -q "$REACT_AAR"  "jni/$abi_dir/*" -d "$v/lib/$abi_dir"
-        unzip -o -j -q "$HERMES_AAR" "jni/$abi_dir/*" -d "$v/lib/$abi_dir"
+        stage_native_libs "$abi_dir" "$v/lib/$abi_dir"
     fi
     cp "$WORK/dex/"*.dex "$v/dex/"
     if [ "$DEBUG" = 1 ]; then
@@ -342,7 +359,7 @@ fi
 # 5. verify
 # ---------------------------------------------------------------------------
 log "badging:"
-"$AAPT2" dump badging "$OUT_DIR/$APK_NAME" | sed 's/^/    /' | head -n 12
+"$AAPT2" dump badging "$OUT_DIR/$APK_NAME" | sed -n '1,12s/^/    /p'
 log "native libs in rn-hello.apk:"
 unzip -l "$OUT_DIR/$APK_NAME" | grep -E "lib/.*\.so|assets/.*bundle" | awk '{print "    "$1" "$4}'
 if [ "$DEBUG" = 1 ] && unzip -l "$OUT_DIR/$APK_NAME" | grep -q "assets/index.android.bundle"; then

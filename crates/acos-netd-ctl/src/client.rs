@@ -226,6 +226,15 @@ impl Client {
         Ok(Self { stream })
     }
 
+    /// Bound every later read and write on this connection by `timeout`, for a
+    /// caller that must not wait the default two minutes on a stalled
+    /// supervisor.
+    pub fn with_io_timeout(self, timeout: Duration) -> Result<Self, ProtoError> {
+        self.stream.set_read_timeout(Some(timeout)).map_err(io)?;
+        self.stream.set_write_timeout(Some(timeout)).map_err(io)?;
+        Ok(self)
+    }
+
     /// The supervisor's own identity (binary path + content build id).
     pub fn identity(&mut self) -> Result<crate::proto::SupervisorInfo, ProtoError> {
         let mut r = self.request(&Request::Identity)?;

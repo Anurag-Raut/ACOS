@@ -401,6 +401,10 @@ impl Backend for TrustGuard {
         self.inner.set_settle_timeout(timeout_ms);
     }
 
+    fn set_read_timeout(&mut self, timeout: Option<std::time::Duration>) {
+        self.inner.set_read_timeout(timeout);
+    }
+
     fn set_input_settle(&mut self, fast: bool) {
         self.inner.set_input_settle(fast);
     }
