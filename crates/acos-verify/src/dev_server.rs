@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 
 /// The bundle URL React Native's debug app asks for (`DevServerHelper`), so the
 /// "does Metro serve my edit" probe builds the same bundle the guest fetches.
-const BUNDLE_PATH: &str =
+pub const BUNDLE_PATH: &str =
     "/index.bundle?platform=android&dev=true&minify=false&app=rnhello&modulesOnly=false&runModule=true";
 
 /// What the host provides: `node`, and a `node_modules` holding Metro + React Native.
@@ -124,6 +124,20 @@ pub struct DevServerHost {
     log_dir: Option<PathBuf>,
     /// The `replace`/`contents` text of the latest edit (what `fast_refresh` waits for).
     last_edit_needle: Option<String>,
+    /// Which bundle is being served: renewed by `start` and by every `edit`.
+    /// Kept after `stop`, so errors of the last bundle can still be mapped.
+    revision: Option<String>,
+}
+
+/// A bundle revision no other server, edit or run has used (a reused artifacts
+/// directory may hold maps cached by an earlier run).
+fn new_revision() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let count = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{nanos:x}-{}-{count}", std::process::id())
 }
 
 struct Running {
@@ -148,6 +162,17 @@ impl DevServerHost {
     /// The port of the running server.
     pub fn port(&self) -> Option<u16> {
         self.inner.as_ref().map(|running| running.port)
+    }
+
+    /// The project copy Metro serves (source paths in its maps start here).
+    pub fn project_root(&self) -> Option<&Path> {
+        self.inner.as_ref().map(|running| running.project.as_path())
+    }
+
+    /// The revision of the bundle the (last) server serves; `None` before any
+    /// `start`.
+    pub fn bundle_revision(&self) -> Option<&str> {
+        self.revision.as_deref()
     }
 
     /// Where `stop` saved Metro's log (relative reporting is the caller's job).
@@ -269,6 +294,7 @@ impl DevServerHost {
         });
         self.inner = Some(running);
         self.last_edit_needle = None;
+        self.revision = Some(new_revision());
         Ok(reply)
     }
 
@@ -323,6 +349,7 @@ impl DevServerHost {
         let staging = target.with_extension("acos-edit.tmp");
         fs::write(&staging, &new_text).map_err(io_error("write the edit"))?;
         fs::rename(&staging, &target).map_err(io_error("move the edit into place"))?;
+        self.revision = Some(new_revision());
         self.last_edit_needle = replace.or(contents).map(str::to_string);
         Ok(json!({"file": file, "replacements": replaced, "bytes": new_text.len()}))
     }
@@ -407,6 +434,39 @@ impl DevServerHost {
         }))
     }
 
+    /// `dev_menu` (METRO5): Metro's `/message` broadcast `devMenu` — the CLI's
+    /// `d` key, delivered to every connected app's `DevServerHelper`
+    /// (`onPackagerDevMenuCommand` -> `showDevOptionsDialog`). No shake.
+    ///
+    /// [`message_broadcast`] says how many React Native apps are connected; zero
+    /// is a failure (nobody would receive the broadcast), and so is a count it
+    /// could not complete: never a silent pass.
+    pub fn dev_menu(&mut self) -> Outcome {
+        let port = self.running()?.port;
+        let outcome = message_broadcast(port, "devMenu", Duration::from_secs(5))
+            .map_err(|error| DevServerError::fail(format!("Metro /message devMenu failed: {error}"), Value::Null))?;
+        let apps = match outcome {
+            RnApps::Counted(0) => {
+                return Err(DevServerError::fail(
+                    "no React Native app is connected to Metro's /message socket, so the dev menu cannot reach it (is the app a debug build pointed at this server?)",
+                    json!({"apps_connected": 0}),
+                ));
+            }
+            RnApps::Counted(apps) => apps,
+            RnApps::Unknown(why) => {
+                return Err(DevServerError::fail(
+                    format!("whether a React Native app received devMenu is unknown: the probe of Metro's /message peers was incomplete ({why})"),
+                    json!({"apps_connected": null, "probe_incomplete": why}),
+                ));
+            }
+        };
+        Ok(json!({
+            "mode": "dev_menu",
+            "transport": "metro /message broadcast devMenu",
+            "apps_connected": apps,
+        }))
+    }
+
     /// `stop`: stop Metro and delete the project copy.
     pub fn stop(&mut self) -> Outcome {
         let mut running = self.inner.take().ok_or_else(|| {
@@ -425,6 +485,20 @@ impl DevServerHost {
         if let Some(mut running) = self.inner.take() {
             self.saved_log = running.stop(self.log_dir.as_deref());
         }
+    }
+
+    /// A "running" server on `port` for tests: a real child, no Metro.
+    #[cfg(test)]
+    pub(crate) fn fake_running(&mut self, port: u16, copy: &Path) {
+        fs::create_dir_all(copy).expect("scratch");
+        self.inner = Some(Running {
+            child: Command::new("sleep").arg("30").spawn().expect("sleep"),
+            port,
+            root: copy.to_path_buf(),
+            project: copy.to_path_buf(),
+            log: copy.join("metro.log"),
+        });
+        self.revision = Some(new_revision());
     }
 
     fn running(&self) -> Result<&Running, DevServerError> {
@@ -546,6 +620,257 @@ fn http_request(port: u16, method: &str, path: &str, timeout: Duration) -> Resul
     Ok(raw[split + 4..].to_vec())
 }
 
+/// What [`message_broadcast`] learned about the React Native apps on `/message`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RnApps {
+    /// This many apps were identified. `Counted(0)` is confirmed absence: every
+    /// earlier peer was ruled out.
+    Counted(usize),
+    /// No app was identified, but not every earlier peer was ruled out (why).
+    Unknown(String),
+}
+
+/// Open `ws://127.0.0.1:<port>/message`, count the React Native apps connected
+/// to it, then broadcast `{version: 2, method}`. Returns what was counted;
+/// other `/message` peers (CLIs, tools) are never counted.
+///
+/// An app is a peer whose `getpeers` metadata names its package (`app`, which
+/// `JSPackagerClient` puts in its URL). `@react-native-community/cli-server-api`
+/// 20 cannot answer `getpeers` once any other peer exists (it reads
+/// `ws.upgradeReq`, which `ws` 6 does not set), so each earlier peer is then
+/// asked for a method nobody has: only React Native's client answers it, with
+/// `No request handler for method: ...`.
+pub fn message_broadcast(port: u16, method: &str, timeout: Duration) -> Result<RnApps, String> {
+    // One absolute deadline for connect + handshake + every frame: a stalled
+    // or trickling peer cannot stretch the exchange past `timeout`.
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let deadline = Instant::now() + timeout;
+    let mut stream = crate::deadline_io::DeadlineStream::connect(&addr, deadline)
+        .map_err(|e| e.to_string())?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+        .to_le_bytes();
+    let key = base64(&nonce[..16]);
+    let request = format!(
+        "GET /message HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).map_err(|e| e.to_string())?;
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if stream.read(&mut byte).map_err(|e| e.to_string())? == 0 {
+            return Err("the server closed the websocket handshake".to_string());
+        }
+        head.push(byte[0]);
+        if head.len() > 16 * 1024 {
+            return Err("oversized handshake reply".to_string());
+        }
+    }
+    let status = String::from_utf8_lossy(&head);
+    if status.split_whitespace().nth(1) != Some("101") {
+        return Err(format!(
+            "no websocket upgrade: {}",
+            status.lines().next().unwrap_or("").trim()
+        ));
+    }
+    ws_send_text(&mut stream, r#"{"version":2,"target":"server","method":"getpeers","id":1}"#)?;
+    let peers = ws_reply(&mut stream, &json!(1))?;
+    let apps = match peers.get("error") {
+        None => RnApps::Counted(
+            peers
+                .get("result")
+                .and_then(Value::as_object)
+                .map_or(0, |peers| peers.values().filter(|peer| is_rn_app(peer)).count()),
+        ),
+        Some(error) => probe_apps(&mut stream, deadline)
+            .map_err(|probe| format!("getpeers refused ({error}) and {probe}"))?,
+    };
+    stream.set_deadline(deadline);
+    ws_send_text(&mut stream, &json!({"version": 2, "method": method}).to_string())?;
+    // A clean close, so the broadcast is flushed before the socket goes away.
+    let _ = ws_send(&mut stream, 0x8, &[]);
+    Ok(apps)
+}
+
+/// `getpeers` metadata of React Native's `JSPackagerClient`: the URL query it
+/// connects with names the app's package.
+fn is_rn_app(query: &Value) -> bool {
+    query
+        .get("app")
+        .and_then(Value::as_str)
+        .is_some_and(|app| !app.is_empty())
+}
+
+/// The next message answering request `id`.
+fn ws_reply(stream: &mut impl Read, id: &Value) -> Result<Value, String> {
+    loop {
+        let text = ws_read_text(stream)?;
+        let value: Value = serde_json::from_str(&text).map_err(|e| format!("bad message: {e}"))?;
+        if value.get("id") == Some(id) {
+            return Ok(value);
+        }
+    }
+}
+
+/// The most earlier `/message` client ids probed (newest first).
+const MAX_PROBED_PEERS: u64 = 256;
+
+/// How long the probed peers have to answer (inside the call's deadline).
+const PROBE_WINDOW: Duration = Duration::from_secs(1);
+
+/// Count the React Native apps among the peers connected before this client by
+/// asking each for a method it cannot have. The server answers for an id that
+/// is gone; a peer that is not React Native stays silent or says something else.
+/// Only the newest [`MAX_PROBED_PEERS`] ids are asked, so finding no app rules
+/// one out only when those were all of them and every one answered.
+fn probe_apps(
+    stream: &mut crate::deadline_io::DeadlineStream,
+    deadline: Instant,
+) -> Result<RnApps, String> {
+    ws_send_text(stream, r#"{"version":2,"target":"server","method":"getid","id":2}"#)?;
+    let own = ws_reply(stream, &json!(2))?;
+    let own: u64 = own
+        .get("result")
+        .and_then(Value::as_str)
+        .and_then(|id| id.strip_prefix("client#"))
+        .and_then(|number| number.parse().ok())
+        .ok_or_else(|| "the server did not name this client (`getid`)".to_string())?;
+    let mut waiting = std::collections::BTreeSet::new();
+    for peer in (own.saturating_sub(MAX_PROBED_PEERS)..own).rev() {
+        let id = format!("probe-{peer}");
+        let probe = json!({
+            "version": 2, "target": format!("client#{peer}"), "method": PROBE_METHOD, "id": id,
+        });
+        ws_send_text(stream, &probe.to_string())?;
+        waiting.insert(id);
+    }
+    // Silence ends the count, so the window closes before the call's deadline
+    // and the broadcast can still be sent.
+    stream.set_deadline(deadline.min(Instant::now() + PROBE_WINDOW));
+    let mut apps = 0;
+    while !waiting.is_empty() {
+        let Ok(text) = ws_read_text(stream) else {
+            break;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let Some(id) = value.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if waiting.remove(id)
+            && value
+                .get("error")
+                .and_then(Value::as_str)
+                .is_some_and(|error| error == format!("No request handler for method: {PROBE_METHOD}"))
+        {
+            apps += 1;
+        }
+    }
+    if apps > 0 {
+        return Ok(RnApps::Counted(apps));
+    }
+    let mut unchecked = Vec::new();
+    if own > MAX_PROBED_PEERS {
+        unchecked.push(format!(
+            "{} older client ids were not probed",
+            own - MAX_PROBED_PEERS
+        ));
+    }
+    if !waiting.is_empty() {
+        unchecked.push(format!("{} probed peers did not answer", waiting.len()));
+    }
+    Ok(if unchecked.is_empty() {
+        RnApps::Counted(0)
+    } else {
+        RnApps::Unknown(unchecked.join("; "))
+    })
+}
+
+/// A method no `/message` client implements.
+const PROBE_METHOD: &str = "acosProbePeer";
+
+fn ws_send_text(stream: &mut impl Write, text: &str) -> Result<(), String> {
+    ws_send(stream, 0x1, text.as_bytes())
+}
+
+/// A client frame (FIN, masked, as RFC 6455 requires of a client).
+fn ws_send(stream: &mut impl Write, opcode: u8, payload: &[u8]) -> Result<(), String> {
+    let mut frame = vec![0x80 | opcode];
+    let len = payload.len();
+    if len < 126 {
+        frame.push(0x80 | len as u8);
+    } else if len <= 0xFFFF {
+        frame.push(0x80 | 126);
+        frame.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        frame.push(0x80 | 127);
+        frame.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    let mask = [0x5a, 0x1c, 0xe3, 0x07];
+    frame.extend_from_slice(&mask);
+    frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+    stream.write_all(&frame).map_err(|e| e.to_string())
+}
+
+/// Read the next text frame (skips ping/pong; a close is an error).
+fn ws_read_text(stream: &mut impl Read) -> Result<String, String> {
+    loop {
+        let mut head = [0u8; 2];
+        stream.read_exact(&mut head).map_err(|e| e.to_string())?;
+        let opcode = head[0] & 0x0F;
+        let masked = head[1] & 0x80 != 0;
+        let mut len = u64::from(head[1] & 0x7F);
+        if len == 126 {
+            let mut ext = [0u8; 2];
+            stream.read_exact(&mut ext).map_err(|e| e.to_string())?;
+            len = u64::from(u16::from_be_bytes(ext));
+        } else if len == 127 {
+            let mut ext = [0u8; 8];
+            stream.read_exact(&mut ext).map_err(|e| e.to_string())?;
+            len = u64::from_be_bytes(ext);
+        }
+        if len > 1024 * 1024 {
+            return Err("oversized websocket frame".to_string());
+        }
+        let mut mask = [0u8; 4];
+        if masked {
+            stream.read_exact(&mut mask).map_err(|e| e.to_string())?;
+        }
+        let mut payload = vec![0u8; len as usize];
+        stream.read_exact(&mut payload).map_err(|e| e.to_string())?;
+        if masked {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= mask[i % 4];
+            }
+        }
+        match opcode {
+            0x1 => return String::from_utf8(payload).map_err(|e| e.to_string()),
+            0x8 => return Err("the server closed the websocket".to_string()),
+            _ => continue,
+        }
+    }
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(CHARS[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -572,13 +897,22 @@ mod tests {
             project: copy.clone(),
             log: copy.join("metro.log"),
         });
+        assert_eq!(host.bundle_revision(), None);
         let reply = host
             .edit("App.js", Some("ACOS"), Some("Metro"), None)
             .unwrap();
+        // checked before the next edit overwrites the same text
         assert_eq!(reply["replacements"], 1);
         assert_eq!(fs::read_to_string(copy.join("App.js")).unwrap(), "Hello Metro");
         assert_eq!(fs::read_to_string(src.join("App.js")).unwrap(), "Hello ACOS");
+        // every edit is a new bundle revision; a refused one is not
+        let first = host.bundle_revision().expect("revision").to_string();
+        host.edit("App.js", Some("absent"), Some("x"), None).unwrap_err();
+        assert_eq!(host.bundle_revision(), Some(first.as_str()));
+        host.edit("App.js", None, None, Some("Hello Metro")).unwrap();
+        assert_ne!(host.bundle_revision(), Some(first.as_str()));
         host.shutdown();
+        assert!(host.bundle_revision().is_some(), "kept for errors of the stopped server");
         assert!(!copy.exists(), "stop deletes the project copy");
         let _ = fs::remove_dir_all(&src);
     }
@@ -716,5 +1050,239 @@ mod tests {
             "descendant worker pid {worker_pid} survived process-group teardown"
         );
         assert!(!copy.exists(), "scratch dir was not cleaned up");
+    }
+
+    /// One peer already on a mock `/message` socket.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Peer {
+        App,
+        /// A CLI or tool: no app metadata, never answers a request.
+        Tool,
+        /// An id whose socket has closed.
+        Gone,
+    }
+
+    /// A mock Metro `/message` endpoint with `peers` already connected: upgrade,
+    /// answer `getpeers` (or fail it as CLI 20 does), route requests, and report
+    /// the broadcast.
+    fn mock_message_socket(
+        peers: &'static [Peer],
+        broken_getpeers: bool,
+    ) -> (u16, std::sync::mpsc::Receiver<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            let text = String::from_utf8_lossy(&head).to_string();
+            assert!(text.starts_with("GET /message HTTP/1.1"), "{text}");
+            assert!(text.contains("Upgrade: websocket"));
+            stream
+                .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+                .unwrap();
+            let read_client = |stream: &mut TcpStream| -> Option<(u8, String)> {
+                let mut h = [0u8; 2];
+                stream.read_exact(&mut h).ok()?;
+                assert!(h[1] & 0x80 != 0, "client frames are masked");
+                let mut len = usize::from(h[1] & 0x7F);
+                if len == 126 {
+                    let mut ext = [0u8; 2];
+                    stream.read_exact(&mut ext).ok()?;
+                    len = usize::from(u16::from_be_bytes(ext));
+                }
+                let mut mask = [0u8; 4];
+                stream.read_exact(&mut mask).ok()?;
+                let mut p = vec![0u8; len];
+                stream.read_exact(&mut p).ok()?;
+                for (i, b) in p.iter_mut().enumerate() {
+                    *b ^= mask[i % 4];
+                }
+                Some((h[0] & 0x0F, String::from_utf8(p).unwrap()))
+            };
+            while let Some((opcode, text)) = read_client(&mut stream) {
+                if opcode != 1 {
+                    break;
+                }
+                let message: Value = serde_json::from_str(&text).unwrap();
+                let id = message["id"].clone();
+                let reply = match message["target"].as_str() {
+                    None => {
+                        tx.send(text).unwrap();
+                        continue;
+                    }
+                    Some("server") if message["method"] == "getid" => {
+                        json!({"version": 2, "result": format!("client#{}", peers.len()), "id": id})
+                    }
+                    Some("server") if broken_getpeers && !peers.is_empty() => json!({
+                        "version": 2, "id": id,
+                        "error": "TypeError: Cannot read properties of undefined (reading 'url')",
+                    }),
+                    Some("server") => {
+                        let result: serde_json::Map<String, Value> = peers
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, peer)| **peer != Peer::Gone)
+                            .map(|(i, peer)| {
+                                let query = match peer {
+                                    Peer::App => json!({"device": "d", "app": "dev.acos.x", "clientid": "c"}),
+                                    _ => json!({}),
+                                };
+                                (format!("client#{i}"), query)
+                            })
+                            .collect();
+                        json!({"version": 2, "result": result, "id": id})
+                    }
+                    Some(target) => {
+                        let peer = peers[target.strip_prefix("client#").unwrap().parse::<usize>().unwrap()];
+                        let method = message["method"].as_str().unwrap();
+                        match peer {
+                            Peer::App => json!({"version": 2, "id": id, "error": format!("No request handler for method: {method}")}),
+                            Peer::Gone => json!({"version": 2, "id": id, "error": format!("Error: could not find id \"{target}\" while forwarding request")}),
+                            Peer::Tool => continue,
+                        }
+                    }
+                };
+                let reply = reply.to_string();
+                let mut frame = vec![0x81];
+                if reply.len() < 126 {
+                    frame.push(reply.len() as u8);
+                } else {
+                    frame.push(126);
+                    frame.extend_from_slice(&(reply.len() as u16).to_be_bytes());
+                }
+                frame.extend_from_slice(reply.as_bytes());
+                stream.write_all(&frame).unwrap();
+            }
+        });
+        (port, rx)
+    }
+
+    fn fake_running(port: u16, name: &str) -> DevServerHost {
+        let copy = scratch(name);
+        let mut host = DevServerHost::default();
+        host.inner = Some(Running {
+            child: Command::new("sleep").arg("30").spawn().unwrap(),
+            port,
+            root: copy.clone(),
+            project: copy,
+            log: PathBuf::from("/nonexistent/metro.log"),
+        });
+        host
+    }
+
+    #[test]
+    fn dev_menu_broadcasts_over_the_message_socket() {
+        let (port, rx) = mock_message_socket(&[Peer::App], false);
+        let mut host = fake_running(port, "devmenu");
+        let reply = host.dev_menu().expect("dev menu delivered");
+        assert_eq!(reply["apps_connected"], 1);
+        let broadcast: Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
+        assert_eq!(broadcast, json!({"version": 2, "method": "devMenu"}));
+        host.shutdown();
+    }
+
+    #[test]
+    fn dev_menu_with_no_connected_app_fails_honestly() {
+        let (port, _rx) = mock_message_socket(&[], false);
+        let mut host = fake_running(port, "devmenu-none");
+        let error = host.dev_menu().unwrap_err();
+        assert!(error.message.contains("no React Native app is connected"), "{}", error.message);
+        host.shutdown();
+    }
+
+    /// Only React Native apps count, whether `getpeers` works or fails the way
+    /// CLI 20 fails it; a tool alone never makes the dev menu "delivered".
+    #[test]
+    fn only_react_native_peers_count_as_apps() {
+        use Peer::{App, Gone, Tool};
+        for broken in [false, true] {
+            for (peers, apps) in [
+                (&[Tool, Tool][..], 0),
+                (&[Gone, App, Tool, App][..], 2),
+                (&[App][..], 1),
+            ] {
+                let (port, rx) = mock_message_socket(peers, broken);
+                let counted = message_broadcast(port, "devMenu", Duration::from_secs(5));
+                match counted {
+                    // a silent tool is no app, but nothing proves it
+                    Ok(RnApps::Unknown(why)) => {
+                        assert!(broken && apps == 0, "{why}");
+                        assert!(why.contains("did not answer"), "{why}");
+                    }
+                    counted => {
+                        assert!(!broken || apps > 0);
+                        assert_eq!(counted, Ok(RnApps::Counted(apps)), "broken getpeers: {broken}");
+                    }
+                }
+                let sent = rx.recv_timeout(Duration::from_secs(5)).expect("broadcast sent");
+                assert!(sent.contains("devMenu"), "{sent}");
+            }
+        }
+        let (port, _rx) = mock_message_socket(&[Tool], true);
+        let mut host = fake_running(port, "devmenu-tool");
+        let error = host.dev_menu().unwrap_err();
+        assert!(error.message.contains("is unknown"), "{}", error.message);
+        host.shutdown();
+        // every earlier id ruled out: confirmed absence
+        let (port, _rx) = mock_message_socket(&[Gone, Gone], true);
+        let counted = message_broadcast(port, "devMenu", Duration::from_secs(5));
+        assert_eq!(counted, Ok(RnApps::Counted(0)));
+    }
+
+    /// An app older than the probed ids is never reported as absent.
+    #[test]
+    fn an_app_outside_the_probe_window_is_unknown_not_absent() {
+        const PEERS: [Peer; MAX_PROBED_PEERS as usize + 1] = {
+            let mut peers = [Peer::Gone; MAX_PROBED_PEERS as usize + 1];
+            peers[0] = Peer::App;
+            peers
+        };
+        let (port, rx) = mock_message_socket(&PEERS, true);
+        let mut host = fake_running(port, "devmenu-window");
+        let error = host.dev_menu().unwrap_err();
+        assert!(error.message.contains("1 older client ids were not probed"), "{}", error.message);
+        assert!(!error.message.contains("no React Native app"), "{}", error.message);
+        assert_eq!(error.details["apps_connected"], Value::Null);
+        // the broadcast itself was still sent
+        let sent = rx.recv_timeout(Duration::from_secs(5)).expect("broadcast sent");
+        assert!(sent.contains("devMenu"), "{sent}");
+        host.shutdown();
+    }
+
+    /// A peer that upgrades and then never answers `getpeers` is cut at the
+    /// one deadline, not left to hang a step.
+    #[test]
+    fn a_stalled_message_socket_is_cut_at_the_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            // the handshake reply, one byte at a time, then silence
+            for byte in b"HTTP/1.1 101 Switching Protocols\r\n\r\n" {
+                let _ = stream.write_all(&[*byte]);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        let started = Instant::now();
+        let error = message_broadcast(port, "devMenu", Duration::from_millis(500)).unwrap_err();
+        assert!(started.elapsed() < Duration::from_millis(1500), "{:?}", started.elapsed());
+        assert!(!error.is_empty());
+    }
+
+    #[test]
+    fn base64_matches_rfc4648() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
     }
 }

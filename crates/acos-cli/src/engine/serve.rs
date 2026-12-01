@@ -101,6 +101,11 @@ struct HeldArtSession {
     /// `Mutex` because two connections may address the same session id; the
     /// guest takes one command at a time.
     session: Mutex<ArtSession>,
+    /// METRO6: `acos_logs` symbolication results. Its own lock, so Metro is
+    /// never contacted while `session` is held.
+    rn_symbols: Mutex<acos_verify::symbolicate::SymbolicationMemo>,
+    /// Per-session host-side visual annotation store (`acos_annotations`).
+    annotations: Mutex<super::annotations::AnnotationStore>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -208,34 +213,6 @@ impl HeldArtSession {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
-}
-
-/// `SESSION_REPLACED` when `args.expected_launch_token` names another guest
-/// instance than `guest_token`. `None` when it matches or is absent.
-fn replaced_guest_refusal(
-    request_id: &str,
-    id: &str,
-    trust: Trust,
-    guest_token: &str,
-    tool: &str,
-    args: &Value,
-) -> Option<Envelope> {
-    let expected = args.get("expected_launch_token").and_then(Value::as_str)?;
-    if expected == guest_token {
-        return None;
-    }
-    Some(art_failure(
-        request_id,
-        Some(id),
-        trust,
-        ErrorCode::SessionNotFound,
-        format!("SESSION_REPLACED: session `{id}` was replaced by a newer guest"),
-        json!({
-            "reason": "SESSION_REPLACED",
-            "tool": tool,
-            "expected_launch_token": expected,
-        }),
-    ))
 }
 
 /// A fresh per-launch identity (SERVELEAK2/F3).
@@ -464,8 +441,24 @@ impl ServeEngine {
         // A refused request never touches the guest, so it keeps its identity.
         reset_bind(args)?;
         let _ = held.rotate_guest_token();
-        let outcome = reset(session, &held.artifacts, args);
-        // Also after a failed relaunch: the old guest is gone either way.
+        // Republish as soon as the fresh guest process replaces the old one
+        // (`reset`'s callback), so stale viewers fail closed early; and also
+        // after a failed relaunch, where the callback never runs: the old guest
+        // is gone either way.
+        let mut republished = false;
+        let outcome = reset(session, &held.artifacts, args, |fresh| {
+            republished = true;
+            self.republish_reset_guest(id, held, fresh);
+        });
+        if !republished {
+            self.republish_reset_guest(id, held, session);
+        }
+        outcome
+    }
+
+    /// Replace the live-view registry entry of a session whose guest was just
+    /// replaced (`reset_guest`), tracking what is actually persisted.
+    fn republish_reset_guest(&self, id: &str, held: &HeldArtSession, session: &ArtSession) {
         let entry = self.live_entry(id, held, session);
         let new_token = entry.launch_token.clone();
         let publish_result = match held.published_guest_token_state() {
@@ -473,7 +466,7 @@ impl ServeEngine {
             PublishedGuestToken::Published(ref expected) => {
                 self.live.replace_if_token(&entry, expected)
             }
-            PublishedGuestToken::Gone => return outcome,
+            PublishedGuestToken::Gone => return,
         };
         match publish_result {
             Ok(true) => {
@@ -490,7 +483,6 @@ impl ServeEngine {
                 eprintln!("acos serve: live view: cannot republish session {id}: {error}");
             }
         }
-        outcome
     }
 
     /// VIEW1a: refresh a session's `activity` in the registry.
@@ -1273,6 +1265,8 @@ impl ServeEngine {
                     published_guest_token: Mutex::new(PublishedGuestToken::default()),
                     default_settle: Mutex::new(default_settle),
                     session: Mutex::new(session),
+                    rn_symbols: Mutex::default(),
+                    annotations: Mutex::new(super::annotations::AnnotationStore::new()),
                 });
                 held.note_launch(&agent_label);
                 self.art
@@ -1476,15 +1470,10 @@ impl ServeEngine {
     ) -> Envelope {
         let trust = held.trust;
         let mut session = held.session.lock().unwrap_or_else(|e| e.into_inner());
-        // A control op may carry the guest identity its caller validated
-        // (`acos view` does): it must never run on a replacement guest. Checked
-        // under the session lock, so a reset cannot slip in between.
-        if tool == "acos_service_ctl" {
-            if let Some(refusal) =
-                replaced_guest_refusal(request_id, id, trust, &held.guest_token(), tool, args)
-            {
-                return refusal;
-            }
+        if let Some(rejection) =
+            check_expected_launch_token(request_id, id, trust, &held.guest_token(), tool, args)
+        {
+            return rejection;
         }
         // REL3A: every serve verb starts from the strict observation rule. Serve
         // never asks for a content observation (its tree verbs select
@@ -1522,6 +1511,8 @@ impl ServeEngine {
         // P12b: one per-request settle deadline for whichever verb runs next;
         // the guest still answers a timeout with the latest tree/frame identity.
         session.set_settle_timeout(settle_timeout_arg(args));
+        // The part of an `acos_logs` reply finished after the session is released.
+        let mut rn_pending = None;
         let outcome = match tool {
             "acos_observe_tree" => observe_tree(&mut session, &held.artifacts, allowed_roots, args),
             "acos_observe" => observe(&mut session, &held.artifacts, allowed_roots, args),
@@ -1529,8 +1520,14 @@ impl ServeEngine {
             "acos_text" => type_text(&mut session, args),
             "acos_key" => key(&mut session, args),
             "acos_assert" => assert(&mut session, args, trust),
-            "acos_logs" => logs(&mut session, &held.artifacts, args),
+            "acos_logs" => logs(&mut session, &held.artifacts, args).map(|(reply, rn)| {
+                rn_pending = rn;
+                reply
+            }),
             "acos_status" => Ok(status_value(&session)),
+            "acos_annotations" => {
+                annotations_verb(&session, &held.annotations, &held.artifacts, args)
+            }
             // ADR-0029 item 4: list/status/attach/detach on the live guest.
             // The launcher's peer thread owns the service table, so this is a
             // command; an `at-launch` module is refused by the launcher with
@@ -1601,6 +1598,15 @@ impl ServeEngine {
                         return settle_timeout_envelope(request_id, id, trust, &settle, result);
                     }
                 }
+                // Everything the reply reads from the guest is in hand: release
+                // it before any request to Metro.
+                drop(session);
+                if let Some(pending) = rn_pending {
+                    pending.finish(&held.rn_symbols, &mut result);
+                    if let Some(total) = result.pointer_mut("/timing/total_ms") {
+                        *total = json!(started.elapsed().as_millis() as u64);
+                    }
+                }
                 let envelope = Envelope::pass(
                     request_id,
                     ProtocolBackend::AcosNative,
@@ -1643,10 +1649,10 @@ impl ServeEngine {
     ) -> Envelope {
         let trust = held.trust;
         let mut session = held.session.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(refusal) =
-            replaced_guest_refusal(request_id, id, trust, &held.guest_token(), tool, args)
+        if let Some(rejection) =
+            check_expected_launch_token(request_id, id, trust, &held.guest_token(), tool, args)
         {
-            return refusal;
+            return rejection;
         }
         if let Some(exit) = session.liveness() {
             return guest_exit_envelope(request_id, id, held, &mut session, tool, &exit);
@@ -2187,6 +2193,7 @@ fn evidence_for(tool: &str) -> &'static str {
     match tool {
         "acos_observe" | "acos_screenshot" => EVIDENCE_HOST_PIXEL,
         "acos_observe_tree" | "acos_assert" => EVIDENCE_GUEST_ASSERTED,
+        "acos_annotations" => EVIDENCE_NO_GUEST,
         _ => EVIDENCE_HOST_PIXEL,
     }
 }
@@ -2199,6 +2206,7 @@ fn capabilities_for(tool: &str) -> Vec<&'static str> {
         "acos_logs" => vec!["logs"],
         "acos_reset" => vec!["reset"],
         "acos_status" => vec!["lifecycle"],
+        "acos_annotations" => vec!["annotations"],
         _ => Vec::new(),
     }
 }
@@ -3245,8 +3253,11 @@ fn observe_tree(
             ),
         );
     }
+    let (display_w, display_h) = session.display_size();
     let mut result = json!({
         "package": session.package(),
+        "activity": session.activity(),
+        "display": {"w": display_w, "h": display_h},
         "stage_reached": "first_frame",
         "windows": distinct_windows(&tree),
         "truncated": truncated,
@@ -3273,6 +3284,24 @@ fn observe_tree(
         shot["windows"] = json!(tree.windows.len());
     }
     Ok(result)
+}
+
+fn annotations_verb(
+    session: &ArtSession,
+    store: &Mutex<super::annotations::AnnotationStore>,
+    artifacts: &Path,
+    args: &Value,
+) -> Result<Value, BackendError> {
+    let (w, h) = session.display_size();
+    let defaults = super::annotations::AnnotationDefaults {
+        activity: session.activity().map(str::to_string),
+        package: (!session.package().is_empty()).then(|| session.package().to_string()),
+        display: (w > 0 && h > 0).then_some(super::annotations::DisplaySize { w, h }),
+    };
+    store
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .apply(args, artifacts, defaults)
 }
 
 fn observe(
@@ -4058,26 +4087,206 @@ fn core_service_ctl(session: &mut ArtSession, args: &Value) -> Result<Value, Bac
     session.ctl(module, op, inner)
 }
 
-fn logs(session: &mut ArtSession, artifacts: &Path, args: &Value) -> Result<Value, BackendError> {
-    let records = session.logs_since(0)?;
-    let crash = session.last_crash();
-    // The default view is small, but the guest's full buffer is still evidence:
-    // write it before filtering so `log_path` always names the whole run.
-    // Single writer for `logs/logcat.txt`: a live logd mirror (flushed by the
-    // `logs` round trip above) owns the file; only without one is it written
-    // here.
-    let logcat_file = artifacts.join(acos_protocol::artifacts::logcat_file_name());
-    let written = if session.has_live_logcat_mirror(&logcat_file) {
-        Ok(())
-    } else {
-        acos_verify::artifacts::write_logcat(artifacts, &records)
-    };
-    let log_path = written.ok().map(|()| {
-        std::fs::canonicalize(artifacts.join(acos_protocol::artifacts::logcat_file_name()))
-            .unwrap_or_else(|_| artifacts.join(acos_protocol::artifacts::logcat_file_name()))
-            .display()
-            .to_string()
-    });
+/// METRO4/METRO6: the React Native block of an `acos_logs` reply, collected
+/// under the session lock and symbolicated after it is released.
+struct PendingRn {
+    state: acos_protocol::rn::RnDevState,
+    symbolicator: acos_verify::symbolicate::Symbolicator,
+    /// The log `seq` of the error's first line: which occurrence it is.
+    occurrence: Option<u64>,
+}
+
+/// How long a failed live symbolication is answered from the memo before Metro
+/// is asked again.
+const RN_LOGS_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Total time budget for live `acos_logs` symbolication, including waiting for
+/// the shared memo lock.
+const RN_LOGS_BUDGET: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Per-read/write bound on the relay status query made for `acos_logs`.
+const RN_RELAY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// `memo`'s lock, or `None` when it is still held at `deadline`.
+fn lock_until<T>(
+    memo: &Mutex<T>,
+    deadline: std::time::Instant,
+) -> Option<std::sync::MutexGuard<'_, T>> {
+    loop {
+        match memo.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return None;
+                }
+                std::thread::sleep(left.min(std::time::Duration::from_millis(5)));
+            }
+        }
+    }
+}
+
+/// Parse a `localhost:<port>` or `127.0.0.1:<port>` setting into its port.
+fn loopback_host_port(value: &str) -> Option<u16> {
+    let (host, port) = value.trim().rsplit_once(':')?;
+    matches!(host, "localhost" | "127.0.0.1")
+        .then(|| port.parse().ok())
+        .flatten()
+}
+
+impl PendingRn {
+    /// The block for `records`; `None` for an app that is not React Native.
+    ///
+    /// Only an app that logged on a React Native tag has one; symbolication runs
+    /// only for an error that needs it, and only against a Metro port that the
+    /// session authorized (`configured`: `debug_http_host`, `opened`: relay
+    /// `hostport` opt-ins) and that the selected error's own frames match.
+    /// A live session cannot know which bundle revision is being served (the
+    /// project is edited outside it), so no source map is cached on disk: the
+    /// answer is remembered per error occurrence instead.
+    fn from_records(
+        records: &[acos_verify::backend::LogRecord],
+        configured: Option<u16>,
+        opened: &[u16],
+    ) -> Option<Self> {
+        let parsed = acos_verify::rn_errors::parse_logs_located(records);
+        if parsed.state.is_empty() {
+            return None;
+        }
+        let mut symbolicator = acos_verify::symbolicate::Symbolicator::new(None, None);
+        symbolicator.timeout = std::time::Duration::from_secs(2);
+        symbolicator.budget = Some(RN_LOGS_BUDGET);
+        if let Some(error) = parsed.state.js_error.as_ref() {
+            if error.frames.iter().any(|f| f.line.is_some()) && !error.symbolicated {
+                match acos_verify::rn_errors::authorized_metro_port(error, configured, opened) {
+                    Ok(port) => symbolicator.port = Some(port),
+                    Err(reason) => symbolicator.no_port_reason = Some(reason),
+                }
+            }
+        }
+        Some(Self {
+            occurrence: parsed.js_error_at.map(|at| records[at].seq),
+            state: parsed.state,
+            symbolicator,
+        })
+    }
+
+    fn from_session(
+        session: &ArtSession,
+        records: &[acos_verify::backend::LogRecord],
+    ) -> Option<Self> {
+        let parsed = acos_verify::rn_errors::parse_logs_located(records);
+        if parsed.state.is_empty() {
+            return None;
+        }
+        let needs_port = parsed
+            .state
+            .js_error
+            .as_ref()
+            .is_some_and(|e| e.frames.iter().any(|f| f.line.is_some()) && !e.symbolicated);
+        let (configured, opened) = if needs_port {
+            let configured = session
+                .rn_debug_http_host()
+                .map(str::to_string)
+                .or_else(|| std::env::var(acos_art::rn_prefs::DEBUG_HTTP_HOST_ENV).ok())
+                .as_deref()
+                .and_then(loopback_host_port);
+            let has_network = session
+                .modules()
+                .iter()
+                .any(|m| m.get("id").and_then(Value::as_str) == Some("network"))
+                || acos_netd::enabled();
+            let opened = if has_network {
+                let relay_session = format!("acos-{}", session.session_id());
+                // The session lock is held here: a stalled relay must not hold
+                // it. No answer means no opened port, never a guessed one.
+                acos_netd::client::Client::connect_raw()
+                    .and_then(|c| c.with_io_timeout(RN_RELAY_TIMEOUT))
+                    .and_then(|mut c| c.status())
+                    .ok()
+                    .and_then(|st| {
+                        st.sessions
+                            .into_iter()
+                            .find(|s| s.name == relay_session)
+                            .map(|s| s.host_ports)
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            (configured, opened)
+        } else {
+            (None, Vec::new())
+        };
+        Self::from_records(records, configured, &opened)
+    }
+
+    /// Symbolicate (or recall) the error and put the block into `reply["rn"]`,
+    /// within [`RN_LOGS_BUDGET`].
+    fn finish(
+        self,
+        memo: &Mutex<acos_verify::symbolicate::SymbolicationMemo>,
+        reply: &mut Value,
+    ) {
+        self.finish_within(RN_LOGS_BUDGET, memo, reply);
+    }
+
+    /// [`PendingRn::finish`] under one deadline that covers both waits for the
+    /// shared memo and the Metro requests.
+    fn finish_within(
+        mut self,
+        budget: std::time::Duration,
+        memo: &Mutex<acos_verify::symbolicate::SymbolicationMemo>,
+        reply: &mut Value,
+    ) {
+        if let Some(error) = self.state.js_error.as_mut() {
+            // Start the budget before locking `memo`, and release `memo`
+            // during Metro I/O so another poll's memo hit never stalls behind
+            // an unrelated slow Metro.
+            let deadline = std::time::Instant::now() + budget;
+            let recalled = lock_until(memo, deadline).map(|mut memo| {
+                memo.recall(&self.symbolicator, self.occurrence, error, RN_LOGS_RETRY)
+            });
+            match recalled {
+                Some(true) => {}
+                None => {
+                    if !error.symbolicated {
+                        error.symbolication_reason = Some(
+                            "the symbolication memo stayed busy past the time budget".to_string(),
+                        );
+                    }
+                }
+                Some(false) => {
+                    let asked = error.clone();
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    self.symbolicator.budget = Some(left);
+                    self.symbolicator.symbolicate(error);
+                    // Only a real attempt is remembered. Metro may have used the
+                    // whole budget: then the memo is taken only if it is free.
+                    if !left.is_zero() {
+                        if let Some(mut memo) = lock_until(memo, deadline) {
+                            memo.remember(&self.symbolicator, self.occurrence, asked, error);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(object) = reply.as_object_mut() {
+            object.insert(
+                "rn".to_string(),
+                serde_json::to_value(&self.state).unwrap_or(Value::Null),
+            );
+        }
+    }
+}
+
+fn logs(
+    session: &mut ArtSession,
+    artifacts: &Path,
+    args: &Value,
+) -> Result<(Value, Option<PendingRn>), BackendError> {
+    // Arguments first: an invalid one fails before the guest buffer is read.
     let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
     let requested = args.get("min_priority");
     let explicit_priority = match requested {
@@ -4105,6 +4314,28 @@ fn logs(session: &mut ArtSession, artifacts: &Path, args: &Value) -> Result<Valu
         .get("tag")
         .and_then(Value::as_str)
         .map(str::to_ascii_lowercase);
+    let records = session.logs_since(0)?;
+    // METRO4/METRO6: the React Native redbox as data, read from the whole
+    // buffer (not the filtered view).
+    let rn = PendingRn::from_session(session, &records);
+    let crash = session.last_crash();
+    // The default view is small, but the guest's full buffer is still evidence:
+    // write it before filtering so `log_path` always names the whole run.
+    // Single writer for `logs/logcat.txt`: a live logd mirror (flushed by the
+    // `logs` round trip above) owns the file; only without one is it written
+    // here.
+    let logcat_file = artifacts.join(acos_protocol::artifacts::logcat_file_name());
+    let written = if session.has_live_logcat_mirror(&logcat_file) {
+        Ok(())
+    } else {
+        acos_verify::artifacts::write_logcat(artifacts, &records)
+    };
+    let log_path = written.ok().map(|()| {
+        std::fs::canonicalize(artifacts.join(acos_protocol::artifacts::logcat_file_name()))
+            .unwrap_or_else(|_| artifacts.join(acos_protocol::artifacts::logcat_file_name()))
+            .display()
+            .to_string()
+    });
     let package = session.package().to_string();
     // An explicit request disables the default package union: the caller asked
     // for one filter and must get exactly that.
@@ -4163,7 +4394,7 @@ fn logs(session: &mut ArtSession, artifacts: &Path, args: &Value) -> Result<Valu
             })
         })
         .collect();
-    Ok(json!({
+    let reply = json!({
         "launched": true,
         "stage_reached": "first_frame",
         "total": total,
@@ -4189,7 +4420,8 @@ fn logs(session: &mut ArtSession, artifacts: &Path, args: &Value) -> Result<Valu
             "fatal": crash.fatal,
         })),
         "note": logs_empty_note(total, records.len()),
-    }))
+    });
+    Ok((reply, rn))
 }
 
 fn logs_empty_note(total: usize, matched: usize) -> String {
@@ -4540,7 +4772,41 @@ fn service_control(session: &mut ArtSession, args: &Value) -> Result<Value, Back
     Ok(reply)
 }
 
-fn reset(session: &mut ArtSession, artifacts: &Path, args: &Value) -> Result<Value, BackendError> {
+fn check_expected_launch_token(
+    request_id: &str,
+    id: &str,
+    trust: Trust,
+    current_token: &str,
+    tool: &str,
+    args: &Value,
+) -> Option<Envelope> {
+    let expected = args.get("expected_launch_token").and_then(Value::as_str)?;
+    if expected == current_token {
+        return None;
+    }
+    Some(art_failure(
+        request_id,
+        Some(id),
+        trust,
+        ErrorCode::SessionNotFound,
+        format!("SESSION_REPLACED: session `{id}` was replaced by a newer guest"),
+        json!({
+            "reason": "SESSION_REPLACED",
+            "tool": tool,
+            "expected_launch_token": expected,
+        }),
+    ))
+}
+
+fn reset<F>(
+    session: &mut ArtSession,
+    artifacts: &Path,
+    args: &Value,
+    on_process_replaced: F,
+) -> Result<Value, BackendError>
+where
+    F: FnOnce(&ArtSession),
+{
     // P9: reset consumes the same settle vocabulary as launch. `strict` is the
     // default and unchanged (150 ms quiet window + capture); `fast` binds the
     // relaunched guest's first traversal from a fresh probe sample, with no
@@ -4553,6 +4819,11 @@ fn reset(session: &mut ArtSession, artifacts: &Path, args: &Value) -> Result<Val
     let before = session.last_frame_seq();
     session.set_reset_bind(settle, pixels, settle_timeout_arg(args));
     session.reset()?;
+    // Rotate `guest_token` and republish the live registry entry under the
+    // held session lock as soon as the fresh guest process replaces the old
+    // one, so stale viewers bound to the pre-reset guest fail closed with
+    // `SESSION_REPLACED`.
+    on_process_replaced(session);
     let tree = session.ensure_bound_tree()?;
     // P9: the reset reply carries the relaunched app's bound tree, so "reset ->
     // first correct screen" is one round trip (the tree was already bound by
@@ -5714,7 +5985,7 @@ mod tests {
     #[test]
     fn a_stale_launch_token_is_refused_as_session_replaced() {
         let refusal = |args: Value| {
-            replaced_guest_refusal("r", "s1", Trust::Trusted, "new", "acos_service_ctl", &args)
+            check_expected_launch_token("r", "s1", Trust::Trusted, "new", "acos_service_ctl", &args)
         };
         assert!(refusal(json!({})).is_none());
         assert!(refusal(json!({"expected_launch_token": "new"})).is_none());
@@ -7179,6 +7450,8 @@ mod tests {
             published_guest_token: Mutex::new(PublishedGuestToken::default()),
             default_settle: Mutex::new("strict"),
             session: Mutex::new(session),
+            rn_symbols: Mutex::default(),
+            annotations: Mutex::new(crate::engine::annotations::AnnotationStore::new()),
         });
         engine.publish_live("s_reset", &held, &held.session.lock().unwrap());
         let published = || -> String {
@@ -7280,6 +7553,8 @@ mod tests {
             published_guest_token: Mutex::new(PublishedGuestToken::default()),
             default_settle: Mutex::new("strict"),
             session: Mutex::new(session),
+            rn_symbols: Mutex::default(),
+            annotations: Mutex::new(crate::engine::annotations::AnnotationStore::new()),
         });
         engine.publish_live("s_rec", &held, &held.session.lock().unwrap());
         let published = || -> String {
@@ -7461,5 +7736,353 @@ mod tests {
         );
         assert_eq!(destroy.result().unwrap()["engine_frozen"], json!(false));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// METRO6: polling `acos_logs` on the same error asks Metro once. The work
+    /// is done by `PendingRn::finish`, which has no session to hold.
+    #[test]
+    fn repeated_log_polls_symbolicate_one_error_once() {
+        use super::PendingRn;
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Mutex};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(Mutex::new(0));
+        let count = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !raw.ends_with(b"]}") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                *count.lock().unwrap() += 1;
+                let body =
+                    json!({"stack": [{"file": "App.js", "lineNumber": 26, "column": 4}]}).to_string();
+                let _ = stream.write_all(
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+                        .as_bytes(),
+                );
+            }
+        });
+        let record = |seq, tag: &str, message: String| acos_verify::backend::LogRecord {
+            seq,
+            timestamp_ms: seq,
+            level: LogLevel::Error,
+            tag: tag.to_string(),
+            message,
+        };
+        assert!(
+            PendingRn::from_records(&[record(1, "AcosFixture", "Error: x".into())], None, &[])
+                .is_none()
+        );
+
+        let thrown = |seq| {
+            record(
+                seq,
+                "ReactNativeJS",
+                format!("TypeError: x\n    at onPress (http://localhost:{port}/index.bundle?platform=android:1:120)"),
+            )
+        };
+        let memo = Mutex::default();
+        let poll_with = |records: &[acos_verify::backend::LogRecord], configured, opened: &[u16]| {
+            let mut reply = json!({});
+            PendingRn::from_records(records, configured, opened)
+                .expect("a React Native error")
+                .finish(&memo, &mut reply);
+            reply["rn"]["js_error"].clone()
+        };
+        // Guest log URL alone never authorizes a host request.
+        let denied = poll_with(&[thrown(1)], None, &[]);
+        assert_eq!(denied["symbolicated"], json!(false));
+        assert_eq!(*requests.lock().unwrap(), 0);
+        // Same occurrence on a different record seq is unauthorized if another port is opened.
+        let wrong_port = poll_with(&[thrown(9)], Some(port + 1), &[port + 1]);
+        assert_eq!(wrong_port["symbolicated"], json!(false));
+        assert_eq!(*requests.lock().unwrap(), 0);
+
+        // Authorized via host-configured `debug_http_host` (or opened `hostport`): asked once.
+        let first = poll_with(&[thrown(1)], Some(port), &[]);
+        assert_eq!(first["symbolicated"], json!(true), "{first}");
+        assert_eq!(first["frames"][0]["file"], json!("App.js"));
+        assert_eq!(poll_with(&[thrown(1)], Some(port), &[]), first);
+        assert_eq!(*requests.lock().unwrap(), 1);
+        // A later informational log naming another Metro never redirects the selected error.
+        let later_hint = record(
+            2,
+            "ReactNative",
+            format!("Loading from http://localhost:{}/index.bundle", port + 1),
+        );
+        let with_later = poll_with(&[thrown(1), later_hint], Some(port), &[port, port + 1]);
+        assert_eq!(with_later, first);
+        assert_eq!(*requests.lock().unwrap(), 1);
+        // The same text thrown again is a new occurrence (authorized via opened hostport).
+        let second = poll_with(&[thrown(1), thrown(3)], None, &[port]);
+        assert_eq!(second["symbolicated"], json!(true));
+        assert_eq!(*requests.lock().unwrap(), 2);
+    }
+
+    /// A frame that names no server is never mapped against a port the session
+    /// merely opened: only the configured `debug_http_host` may answer for it.
+    #[test]
+    fn a_bare_bundle_frame_is_not_mapped_against_an_opened_port() {
+        use super::PendingRn;
+        use std::sync::Mutex;
+
+        let (port, asked, release) = gated_metro();
+        release.send(()).unwrap();
+        let record = acos_verify::backend::LogRecord {
+            seq: 1,
+            timestamp_ms: 1,
+            level: LogLevel::Error,
+            tag: "ReactNativeJS".to_string(),
+            message: "TypeError: x\n    at onPress (index.bundle:1:120)".to_string(),
+        };
+        let memo = Mutex::default();
+        let poll = |configured, opened: &[u16]| {
+            let mut reply = json!({});
+            PendingRn::from_records(std::slice::from_ref(&record), configured, opened)
+                .expect("a React Native error")
+                .finish(&memo, &mut reply);
+            reply["rn"]["js_error"].clone()
+        };
+
+        let unconfigured = poll(None, &[port]);
+        assert_eq!(unconfigured["symbolicated"], json!(false), "{unconfigured}");
+        assert_eq!(unconfigured["frames"][0]["file"], json!("index.bundle"));
+        assert_eq!(unconfigured["frames"][0]["line"], json!(1));
+        let reason = unconfigured["symbolication_reason"].as_str().unwrap();
+        assert!(reason.contains("no configured `debug_http_host`"), "{reason}");
+        assert!(asked.try_recv().is_err(), "metro was asked");
+
+        // a fresh memo: the failure above is otherwise replayed for a while
+        let memo = Mutex::default();
+        let mut reply = json!({});
+        PendingRn::from_records(std::slice::from_ref(&record), Some(port), &[])
+            .expect("a React Native error")
+            .finish(&memo, &mut reply);
+        let mapped = &reply["rn"]["js_error"];
+        assert_eq!(mapped["symbolicated"], json!(true), "{mapped}");
+        assert_eq!(mapped["frames"][0]["file"], json!("App.js"));
+        asked.try_recv().expect("metro was asked");
+    }
+
+    /// One `/symbolicate` answer, sent only once the returned sender fires; the
+    /// receiver fires when the request has arrived.
+    fn gated_metro() -> (u16, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (asked_tx, asked) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = [0u8; 1024];
+            let _ = stream.read(&mut head);
+            let _ = asked_tx.send(());
+            let _ = released.recv_timeout(std::time::Duration::from_secs(10));
+            let body =
+                json!({"stack": [{"file": "App.js", "lineNumber": 26, "column": 4}]}).to_string();
+            let _ = stream.write_all(
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+                    .as_bytes(),
+            );
+        });
+        (port, asked, release)
+    }
+
+    /// METRO6: a `memo` held past the budget never holds an `acos_logs` poll,
+    /// before the Metro request or after it.
+    #[test]
+    fn pending_rn_finish_gives_up_on_a_busy_memo_at_its_deadline() {
+        use super::PendingRn;
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let record = |port| acos_verify::backend::LogRecord {
+            seq: 1,
+            timestamp_ms: 1,
+            level: LogLevel::Error,
+            tag: "ReactNativeJS".to_string(),
+            message: format!("TypeError: x\n    at onPress (http://localhost:{port}/index.bundle?platform=android:1:120)"),
+        };
+        let wait = Duration::from_secs(5);
+        let poll = |memo: Arc<Mutex<acos_verify::symbolicate::SymbolicationMemo>>, port, budget| {
+            let (done, reply) = std::sync::mpsc::channel();
+            let line = record(port);
+            std::thread::spawn(move || {
+                let mut reply = json!({});
+                PendingRn::from_records(&[line], Some(port), &[])
+                    .unwrap()
+                    .finish_within(budget, &memo, &mut reply);
+                let _ = done.send(reply);
+            });
+            reply
+        };
+
+        // held before the poll: no request, an honest reason, back on time
+        let (port, asked, _release) = gated_metro();
+        let memo = Arc::new(Mutex::new(acos_verify::symbolicate::SymbolicationMemo::default()));
+        let held = memo.lock().unwrap();
+        let started = Instant::now();
+        let reply = poll(Arc::clone(&memo), port, Duration::from_millis(100))
+            .recv_timeout(wait)
+            .expect("the poll returns while the memo is still held");
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert_eq!(reply["rn"]["js_error"]["symbolicated"], json!(false));
+        assert!(reply["rn"]["js_error"]["symbolication_reason"]
+            .as_str()
+            .unwrap()
+            .contains("memo stayed busy"));
+        assert!(asked.try_recv().is_err(), "Metro is not asked after the budget");
+        drop(held);
+
+        // taken while Metro is being asked: the answer still arrives on time
+        let (port, asked, release) = gated_metro();
+        let reply = poll(Arc::clone(&memo), port, Duration::from_millis(1500));
+        asked.recv_timeout(wait).expect("Metro asked");
+        let held = memo.lock().unwrap();
+        release.send(()).unwrap();
+        let reply = reply
+            .recv_timeout(wait)
+            .expect("the poll returns while the memo is still held");
+        assert_eq!(reply["rn"]["js_error"]["symbolicated"], json!(true), "{reply}");
+        drop(held);
+    }
+
+    /// METRO6: `PendingRn::finish` starts the budget before locking `memo` and
+    /// releases `memo` before talking to Metro, so a memo hit never waits behind
+    /// another poll's slow Metro request.
+    #[test]
+    fn pending_rn_finish_does_not_hold_memo_lock_across_metro_io() {
+        use super::PendingRn;
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        // A Metro that says when it was asked and answers only when released.
+        let (slow_port, slow_asked, release_slow) = gated_metro();
+
+        let fast_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let fast_port = fast_listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut stream in fast_listener.incoming().flatten() {
+                let body =
+                    json!({"stack": [{"file": "App.js", "lineNumber": 26, "column": 4}]}).to_string();
+                let _ = stream.write_all(
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+                        .as_bytes(),
+                );
+            }
+        });
+
+        let record = |seq, p| acos_verify::backend::LogRecord {
+            seq,
+            timestamp_ms: seq,
+            level: LogLevel::Error,
+            tag: "ReactNativeJS".to_string(),
+            message: format!("TypeError: x\n    at onPress (http://localhost:{p}/index.bundle?platform=android:1:120)"),
+        };
+
+        let memo = Arc::new(Mutex::new(acos_verify::symbolicate::SymbolicationMemo::default()));
+        let mut warm_reply = json!({});
+        PendingRn::from_records(&[record(1, fast_port)], Some(fast_port), &[])
+            .unwrap()
+            .finish(&memo, &mut warm_reply);
+        assert_eq!(warm_reply["rn"]["js_error"]["symbolicated"], json!(true));
+
+        let slow_memo = Arc::clone(&memo);
+        let (slow_done, slow_reply) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reply = json!({});
+            let mut pending =
+                PendingRn::from_records(&[record(2, slow_port)], Some(slow_port), &[]).unwrap();
+            pending.symbolicator.timeout = std::time::Duration::from_secs(10);
+            pending.finish(&slow_memo, &mut reply);
+            let _ = slow_done.send(reply);
+        });
+        let wait = std::time::Duration::from_secs(5);
+        slow_asked.recv_timeout(wait).expect("the slow poll reached Metro");
+        let started = std::time::Instant::now();
+        let mut hit_reply = json!({});
+        PendingRn::from_records(&[record(1, fast_port)], Some(fast_port), &[])
+            .unwrap()
+            .finish(&memo, &mut hit_reply);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "{:?}", started.elapsed());
+        assert_eq!(hit_reply["rn"]["js_error"]["symbolicated"], json!(true));
+        assert!(slow_reply.try_recv().is_err(), "the slow poll is still waiting for Metro");
+        release_slow.send(()).unwrap();
+        let slow = slow_reply.recv_timeout(wait).expect("the released poll ends");
+        assert_eq!(slow["rn"]["js_error"]["symbolicated"], json!(true), "{slow}");
+    }
+
+    #[test]
+    fn guest_token_rotation_rejects_stale_token_with_session_replaced() {
+        let initial_token = new_launch_token();
+        let token_slot = Mutex::new(initial_token.clone());
+
+        // Matching token is accepted (idempotent launch retains the same guest token).
+        let ok = check_expected_launch_token(
+            "req-1",
+            "sess-reset",
+            Trust::Trusted,
+            &token_slot.lock().unwrap(),
+            "acos_annotations",
+            &json!({ "expected_launch_token": initial_token }),
+        );
+        assert!(ok.is_none(), "matching token must be accepted");
+
+        // Omitting expected_launch_token is also accepted for direct MCP callers.
+        let omitted = check_expected_launch_token(
+            "req-2",
+            "sess-reset",
+            Trust::Trusted,
+            &token_slot.lock().unwrap(),
+            "acos_annotations",
+            &json!({}),
+        );
+        assert!(omitted.is_none(), "missing expected_launch_token must be accepted");
+
+        // Simulate acos_reset rotating the guest token under the session lock.
+        let rotated_token = new_launch_token();
+        assert_ne!(initial_token, rotated_token);
+        *token_slot.lock().unwrap() = rotated_token.clone();
+
+        // Stale pre-reset token is rejected with SESSION_REPLACED.
+        let rejected = check_expected_launch_token(
+            "req-3",
+            "sess-reset",
+            Trust::Trusted,
+            &token_slot.lock().unwrap(),
+            "acos_annotations",
+            &json!({ "expected_launch_token": initial_token }),
+        )
+        .expect("stale pre-reset token must be rejected");
+        assert!(!rejected.ok());
+        let err = rejected.error().expect("error envelope");
+        assert_eq!(err.code, ErrorCode::SessionNotFound);
+        assert!(
+            err.message.contains("SESSION_REPLACED"),
+            "expected SESSION_REPLACED message, got: {}",
+            err.message
+        );
+        assert_eq!(
+            err.details.as_ref().unwrap()["reason"],
+            json!("SESSION_REPLACED")
+        );
+
+        // Fresh post-reset token is accepted.
+        let accepted = check_expected_launch_token(
+            "req-4",
+            "sess-reset",
+            Trust::Trusted,
+            &token_slot.lock().unwrap(),
+            "acos_annotations",
+            &json!({ "expected_launch_token": rotated_token }),
+        );
+        assert!(accepted.is_none(), "post-reset token must be accepted");
     }
 }

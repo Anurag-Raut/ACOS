@@ -29,6 +29,7 @@ use acos_verify::{
     SessionObservation,
 };
 
+pub mod annotations;
 pub mod art;
 #[cfg(test)]
 pub mod fake;
@@ -472,6 +473,11 @@ pub trait SessionBackend {
     /// the rule keeps the default no-op and reports no content record, so a step
     /// that asked for content fails closed.
     fn set_observation_settle(&mut self, _mode: acos_verify::settle::ObservationSettle) {}
+
+    /// Bound how long the next tree / log reads may wait for the session
+    /// (`None`: the session's own timeout). The default no-op suits an engine
+    /// that cannot cut a read short.
+    fn set_read_timeout(&mut self, _timeout: Option<std::time::Duration>) {}
 
     /// SE2b: the settle rule the next input action will apply (`strict`,
     /// `fast` or `content`). Target resolution reads it so a content action
@@ -1239,6 +1245,13 @@ impl Backend for EngineBackend {
     fn set_observation_settle(&mut self, mode: acos_verify::settle::ObservationSettle) {
         if let EngineBackend::Session { session, .. } = self {
             session.set_observation_settle(mode);
+        }
+    }
+
+    fn set_read_timeout(&mut self, timeout: Option<std::time::Duration>) {
+        match self {
+            EngineBackend::Native(backend) => backend.set_read_timeout(timeout),
+            EngineBackend::Session { session, .. } => session.set_read_timeout(timeout),
         }
     }
 
