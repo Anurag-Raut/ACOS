@@ -32,6 +32,7 @@
 //! * Any unsupported transaction (flag, launch mode, provider method) raises
 //!   `UNSUPPORTED_ANDROID_API`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use acos_aidl::MethodInfo;
@@ -488,11 +489,80 @@ pub struct Filter {
     pub categories: Vec<String>,
     /// `<data android:scheme>`.
     pub schemes: Vec<String>,
+    /// `<data android:host>` + optional `<data android:port>`.
+    pub authorities: Vec<DataAuthority>,
+    /// `<data android:path>` / `pathPrefix` / `pathPattern`.
+    pub paths: Vec<DataPattern>,
     /// `<data android:mimeType>`.
     pub mime_types: Vec<String>,
 }
 
 impl Filter {
+    fn from_apk(filter: &acos_apk::manifest::IntentFilter) -> Self {
+        let mut schemes = Vec::new();
+        let mut mime_types = Vec::new();
+        let mut authorities = Vec::new();
+        let mut paths = Vec::new();
+        for data in &filter.data {
+            if let Some(scheme) = &data.scheme {
+                schemes.push(scheme.clone());
+            }
+            if let Some(mime_type) = &data.mime_type {
+                mime_types.push(mime_type.clone());
+            }
+            if let Some(host) = data.host.as_deref().filter(|h| !h.is_empty()) {
+                let port = data
+                    .port
+                    .as_deref()
+                    .and_then(|p| p.trim().parse::<i32>().ok())
+                    .unwrap_or(-1);
+                authorities.push(DataAuthority {
+                    wild: host.starts_with('*'),
+                    host: Some(host.to_string()),
+                    port,
+                });
+            }
+            if let Some(path) = data.path.as_deref() {
+                paths.push(DataPattern {
+                    pattern: Some(path.to_string()),
+                    kind: 0,
+                });
+            }
+            if let Some(path_prefix) = data.path_prefix.as_deref() {
+                paths.push(DataPattern {
+                    pattern: Some(path_prefix.to_string()),
+                    kind: 1,
+                });
+            }
+            if let Some(path_pattern) = data.path_pattern.as_deref() {
+                paths.push(DataPattern {
+                    pattern: Some(path_pattern.to_string()),
+                    kind: 2,
+                });
+            }
+            if let Some(suffix) = data.path_suffix.as_deref() {
+                paths.push(DataPattern {
+                    pattern: Some(suffix.to_string()),
+                    kind: 4,
+                });
+            }
+            if let Some(pat) = data.path_advanced_pattern.as_deref() {
+                paths.push(DataPattern {
+                    pattern: Some(pat.to_string()),
+                    kind: 3,
+                });
+            }
+        }
+        Self {
+            actions: filter.actions.clone(),
+            categories: filter.categories.clone(),
+            schemes,
+            mime_types,
+            authorities,
+            paths,
+        }
+    }
+
     /// Receiver matching: unlike activities, an implicit broadcast does not
     /// require `CATEGORY_DEFAULT`.
     #[must_use]
@@ -509,20 +579,13 @@ impl Filter {
         {
             return false;
         }
-        if !self.schemes.is_empty() {
-            let Some(scheme) = intent.data.as_deref().and_then(scheme_of) else {
-                return false;
-            };
-            if !self.schemes.iter().any(|s| s == scheme) {
-                return false;
-            }
-        }
-        true
+        self.matches_data(intent)
     }
 
-    /// Android's matching rule for the filter subset ACOS models: every intent
-    /// action/category/scheme must be present in the filter. An intent with no
-    /// categories only matches a filter that declares `DEFAULT`.
+    /// Android's matching rule (`IntentFilter.match`): every intent action,
+    /// category, and data constraint (`scheme`, `host`, `port`, `path`,
+    /// `pathPrefix`, `pathPattern`, `mimeType`) must match. An intent with no
+    /// categories only matches a filter that declares `CATEGORY_DEFAULT`.
     #[must_use]
     pub fn matches(&self, intent: &IntentFacts) -> bool {
         if let Some(action) = &intent.action {
@@ -541,20 +604,162 @@ impl Filter {
         {
             return false;
         }
+        self.matches_data(intent)
+    }
+
+    /// AOSP `IntentFilter.matchData` semantics for scheme, authority
+    /// (host + optional port), path (`path` / `pathPrefix` / `pathPattern`),
+    /// and MIME type.
+    fn matches_data(&self, intent: &IntentFacts) -> bool {
+        let parsed = intent.data.as_deref().and_then(parse_intent_data);
+        let type_ = intent.mime_type.as_deref();
+        if self.schemes.is_empty() && self.mime_types.is_empty() {
+            return type_.is_none() && intent.data.is_none();
+        }
         if !self.schemes.is_empty() {
-            let Some(scheme) = intent.data.as_deref().and_then(scheme_of) else {
+            let Some(data) = parsed.as_ref() else {
                 return false;
             };
-            if !self.schemes.iter().any(|s| s == scheme) {
+            if !self
+                .schemes
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(data.scheme))
+            {
                 return false;
             }
+            if !self.authorities.is_empty() {
+                let Some(host) = data.host.as_deref() else {
+                    return false;
+                };
+                if !self
+                    .authorities
+                    .iter()
+                    .any(|a| a.matches(host, data.port))
+                {
+                    return false;
+                }
+                // AOSP reads `mDataPaths` only after an authority matched: a
+                // filter without a host ignores its paths.
+                if !self.paths.is_empty() {
+                    // `Uri.getPath()` is empty string for `https://host` (no
+                    // slash) and `Some("/...")` when a path is present.
+                    let path = data.path.as_deref().unwrap_or("");
+                    if !self.paths.iter().any(|p| p.matches(path)) {
+                        return false;
+                    }
+                }
+            }
+        } else if let Some(data) = parsed.as_ref() {
+            // AOSP `IntentFilter.matchData`: when a filter specifies MIME types
+            // without schemes, only `""`, `"content"`, or `"file"` URIs match.
+            if !data.scheme.is_empty()
+                && !data.scheme.eq_ignore_ascii_case("content")
+                && !data.scheme.eq_ignore_ascii_case("file")
+            {
+                return false;
+            }
+        } else if intent.data.is_some() {
+            return false;
         }
-        true
+        if self.mime_types.is_empty() {
+            return type_.is_none();
+        }
+        type_.is_some_and(|t| self.mime_types.iter().any(|d| mime_matches(d, t)))
+    }
+
+    /// Specificity score used to rank competing `<intent-filter>` matches for a
+    /// deep link (higher = more specific: literal path > prefix > glob > host >
+    /// wildcard host > port > scheme > MIME type). Only the authority and path
+    /// alternatives that match `intent` count.
+    #[must_use]
+    pub fn specificity(&self, intent: &IntentFacts) -> u32 {
+        let data = intent.data.as_deref().and_then(parse_intent_data);
+        let host = data.as_ref().and_then(|d| d.host.as_deref());
+        let port = data.as_ref().map_or(-1, |d| d.port);
+        let path = data
+            .as_ref()
+            .and_then(|d| d.path.as_deref())
+            .unwrap_or("");
+        let scheme_bit = u32::from(!self.schemes.is_empty());
+        let mime_bit = u32::from(!self.mime_types.is_empty());
+        let auth_rank = self
+            .authorities
+            .iter()
+            .filter(|a| !self.schemes.is_empty() && host.is_some_and(|h| a.matches(h, port)))
+            .map(|a| {
+                let base = if a.wild { 1u32 } else { 3u32 };
+                base + u32::from(a.port != -1)
+            })
+            .max()
+            .unwrap_or(0);
+        let path_rank = self
+            .paths
+            .iter()
+            .filter(|p| auth_rank > 0 && p.matches(path))
+            .map(|p| match p.kind {
+                0 => 4u32,
+                1 => 3,
+                2 | 4 => 2,
+                _ => 1,
+            })
+            .max()
+            .unwrap_or(0);
+        (path_rank << 5) | (auth_rank << 2) | (scheme_bit << 1) | mime_bit
     }
 }
 
-fn scheme_of(data: &str) -> Option<&str> {
-    data.split_once(':').map(|(scheme, _)| scheme)
+/// How [`AmsState::open_url`] delivered a deep-link intent to the guest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenUrlDelivery {
+    /// Delivered to an existing activity instance via `onNewIntent`
+    /// (`NewIntentItem`).
+    NewIntent,
+    /// Queued a fresh `LaunchActivityItem` (`LaunchOrigin::Host`).
+    Launch,
+}
+
+impl OpenUrlDelivery {
+    /// Wire spelling for JSON replies.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NewIntent => "on_new_intent",
+            Self::Launch => "launch",
+        }
+    }
+}
+
+/// Structured outcome of [`AmsState::open_url`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenUrlOutcome {
+    /// Whether the intent went to `onNewIntent` or started a fresh Activity.
+    pub delivery: OpenUrlDelivery,
+    /// Resolved target package.
+    pub package: String,
+    /// Resolved target Activity class.
+    pub class: String,
+    /// Activity token (existing token for `NewIntent`, placeholder for `Launch`).
+    pub token: u64,
+    /// Task id owning the activity.
+    pub task_id: i32,
+    /// Normalized URI string delivered to the app.
+    pub url: String,
+}
+
+impl OpenUrlOutcome {
+    /// Wire JSON representation for `acos_service_ctl` / `acos view`.
+    #[must_use]
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "ok": true,
+            "delivery": self.delivery.as_str(),
+            "package": self.package,
+            "class": self.class,
+            "component": format!("{}/{}", self.package, self.class),
+            "task_id": self.task_id,
+            "url": self.url,
+        })
+    }
 }
 
 /// A declared activity/service/receiver.
@@ -578,18 +783,11 @@ impl DeclaredComponent {
         Self {
             package: package.to_string(),
             class: acos_apk::manifest::fq_name(package, &c.name),
-            exported: c.exported.unwrap_or(false),
+            // `PackageParser`: an omitted `android:exported` is true exactly
+            // when the component declares an intent filter.
+            exported: c.exported.unwrap_or(!c.intent_filters.is_empty()),
             launch_mode: launch_mode_code(c.launch_mode.as_deref()),
-            filters: c
-                .intent_filters
-                .iter()
-                .map(|f| Filter {
-                    actions: f.actions.clone(),
-                    categories: f.categories.clone(),
-                    schemes: f.data.iter().filter_map(|d| d.scheme.clone()).collect(),
-                    mime_types: f.data.iter().filter_map(|d| d.mime_type.clone()).collect(),
-                })
-                .collect(),
+            filters: c.intent_filters.iter().map(Filter::from_apk).collect(),
         }
     }
 }
@@ -744,9 +942,87 @@ impl ManifestDb {
         self.resolve_component(intent, ComponentKind::Activity)
     }
 
-    /// Resolve a service via explicit component or implicit filter.
+    /// Resolve a service via explicit component or implicit filter, failing
+    /// with a structured `IllegalState` when nothing matches. The
+    /// `startService`/`bindService` paths use [`Self::find_service`] instead:
+    /// the real `ActiveServices.retrieveServiceLocked` answers "not found"
+    /// with a `null` result, never an exception.
     pub fn resolve_service(&self, intent: &IntentFacts) -> Result<DeclaredComponent> {
-        self.resolve_component(intent, ComponentKind::Service)
+        self.find_service(intent)
+            .ok_or_else(|| ServiceError::IllegalState {
+                component: "ams",
+                detail: format!("no service matches {:?}", intent.action),
+            })
+    }
+
+    /// The service `intent` resolves to, or `None` when nothing matches.
+    ///
+    /// AOSP `ActiveServices.retrieveServiceLocked` asks
+    /// `PackageManagerInternal.resolveService`, whose
+    /// `ResolveIntentHelper.resolveServiceInternal` returns the **first**
+    /// element of `queryIntentServicesInternal` (an arbitrary pick among equal
+    /// priorities) or `null`. A `null` `ServiceInfo` is logged as
+    /// "Unable to start service ...: not found" and the lookup returns `null`;
+    /// `startServiceLocked` then returns a `null` `ComponentName`,
+    /// `bindServiceLocked` returns `0` and `stopServiceLocked` returns `0`.
+    #[must_use]
+    pub fn find_service(&self, intent: &IntentFacts) -> Option<DeclaredComponent> {
+        self.matching_services(intent).into_iter().next()
+    }
+
+    /// Every declared service matching `intent`, across every installed
+    /// package (`PackageManager.queryIntentServices`). Empty is a legitimate
+    /// "no match".
+    #[must_use]
+    pub fn matching_services(&self, intent: &IntentFacts) -> Vec<DeclaredComponent> {
+        self.matching_filtered(intent, ComponentKind::Service)
+    }
+
+    /// Every declared manifest receiver matching `intent`, honouring an
+    /// explicit component or package (`PackageManager.queryIntentReceivers`).
+    /// [`Self::resolve_receivers`] drives broadcast delivery; this is the
+    /// read-only query.
+    #[must_use]
+    pub fn matching_receivers(&self, intent: &IntentFacts) -> Vec<DeclaredComponent> {
+        self.matching_filtered(intent, ComponentKind::Receiver)
+    }
+
+    /// Shared service/receiver query. Neither kind requires
+    /// `CATEGORY_DEFAULT` (only `MATCH_DEFAULT_ONLY` activity queries do), and
+    /// an implicit intent with no action, data or type matches nothing: the
+    /// `IntentResolver` indexes filters by action, scheme and type.
+    fn matching_filtered(
+        &self,
+        intent: &IntentFacts,
+        kind: ComponentKind,
+    ) -> Vec<DeclaredComponent> {
+        if let Some((package, class)) = &intent.component {
+            return self
+                .component_by_class(package, class, kind)
+                .into_iter()
+                .collect();
+        }
+        if intent.action.is_none() && intent.data.is_none() && intent.mime_type.is_none() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for package in &self.packages {
+            if let Some(filter_pkg) = &intent.package {
+                if filter_pkg != &package.package {
+                    continue;
+                }
+            }
+            for component in package.components(kind) {
+                if component
+                    .filters
+                    .iter()
+                    .any(|f| f.matches_receiver(intent))
+                {
+                    out.push(component.clone());
+                }
+            }
+        }
+        out
     }
 
     /// Every declared activity matching `intent`, across every installed
@@ -928,18 +1204,26 @@ pub const START_CANCELED: i32 = 2;
 /// `Instrumentation.checkStartActivityResult` throws `ActivityNotFoundException`.
 pub const START_NOT_FOUND: i32 = -91;
 
-/// The start code for a captured intent.
+/// Base of the start code for a captured intent a **guest** started: the code
+/// is this plus the capture sequence number ([`captured_start_code`]).
 ///
-/// `START_SUCCESS` is what the framework would return for
-/// `startActivityForResult`; `START_RETURN_INTENT_TO_CALLER` would tell the
-/// caller nobody handled it, which is wrong here — the capture target *did*
-/// accept the intent (and will answer if a result was scripted), so the app
-/// gets the normal "it was handled" path and the reply says `captured`.
-const START_SUCCESS_CAPTURED: i32 = 0;
+/// Private to ACOS and not a fatal start result
+/// (`ActivityManager.isStartResultFatalError`). The guest harness
+/// (`LaunchMain.START_CAPTURED_BASE`) records the requesting activity under
+/// that capture, so its scripted result can go to no other, and hands the app
+/// `START_SUCCESS`: the capture target accepted the intent and the control
+/// reply says `captured`. Host-originated starts get plain [`START_SUCCESS`].
+pub const START_CAPTURED_BASE: i32 = 0x4000_0000;
 
-fn capture_start_success(record: &crate::intents::CapturedIntent) -> i32 {
-    let _ = record;
-    START_SUCCESS_CAPTURED
+/// [`START_CAPTURED_BASE`] carrying capture `seq`. A sequence number that does
+/// not fit carries none, so the guest records no requester.
+#[must_use]
+pub fn captured_start_code(seq: u64) -> i32 {
+    let seq = i32::try_from(seq)
+        .ok()
+        .filter(|&s| s < START_CAPTURED_BASE)
+        .unwrap_or(0);
+    START_CAPTURED_BASE + seq
 }
 /// `Service.START_NOT_STICKY`.
 pub const START_NOT_STICKY: i32 = 2;
@@ -1003,7 +1287,8 @@ pub struct DataPattern {
     /// `PatternMatcher.mPattern`.
     pub pattern: Option<String>,
     /// `PatternMatcher.mType` (`PATTERN_LITERAL` = 0, `PATTERN_PREFIX` = 1,
-    /// `PATTERN_SIMPLE_GLOB` = 2, `PATTERN_ADVANCED_GLOB` = 3).
+    /// `PATTERN_SIMPLE_GLOB` = 2, `PATTERN_ADVANCED_GLOB` = 3,
+    /// `PATTERN_SUFFIX` = 4).
     pub kind: i32,
 }
 
@@ -1050,11 +1335,15 @@ impl DataAuthority {
         if self.wild {
             // `*.example.com` matches any sub-domain but not the domain itself
             // (`IntentFilter.AuthorityEntry.match` compares against
-            // `mHost` = `.example.com`).
+            // `mHost` = `.example.com`, case-insensitively).
             let suffix = declared.trim_start_matches('*');
-            return host.len() > suffix.len() && host.ends_with(suffix);
+            // Compare bytes: `host` comes from an untrusted URI, and slicing
+            // the `str` at this offset panics inside a multi-byte character.
+            let (host, suffix) = (host.as_bytes(), suffix.as_bytes());
+            return host.len() > suffix.len()
+                && host[host.len() - suffix.len()..].eq_ignore_ascii_case(suffix);
         }
-        declared == host
+        declared.eq_ignore_ascii_case(host)
     }
 }
 
@@ -1090,9 +1379,40 @@ pub struct ReceiverFilter {
 struct IntentData<'a> {
     scheme: &'a str,
     rest: &'a str,
-    host: Option<&'a str>,
+    host: Option<Cow<'a, str>>,
     port: i32,
-    path: Option<&'a str>,
+    path: Option<Cow<'a, str>>,
+}
+
+/// `android.net.Uri.decode` (`UriCodec`): `%XX` octets are UTF-8, `+` stays,
+/// and a bad escape or sequence becomes U+FFFD.
+fn uri_decode(encoded: &str) -> Cow<'_, str> {
+    if !encoded.contains('%') {
+        return Cow::Borrowed(encoded);
+    }
+    let mut out = Vec::with_capacity(encoded.len());
+    let mut chars = encoded.chars();
+    'chars: while let Some(c) = chars.next() {
+        if c != '%' {
+            out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+            continue;
+        }
+        let mut octet = 0u8;
+        for _ in 0..2 {
+            let Some(next) = chars.next() else {
+                out.extend_from_slice("\u{fffd}".as_bytes());
+                break 'chars;
+            };
+            let Some(digit) = next.to_digit(16) else {
+                // `UriCodec` also keeps the partly read octet.
+                out.extend_from_slice("\u{fffd}".as_bytes());
+                break;
+            };
+            octet = octet * 16 + digit as u8;
+        }
+        out.push(octet);
+    }
+    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
 }
 
 fn parse_intent_data(data: &str) -> Option<IntentData<'_>> {
@@ -1100,18 +1420,23 @@ fn parse_intent_data(data: &str) -> Option<IntentData<'_>> {
     let (host, port, path) = if let Some(after) = rest.strip_prefix("//") {
         let end = after.find(['/', '?', '#']).unwrap_or(after.len());
         let authority = &after[..end];
-        let path = if end < after.len() {
-            Some(&after[end..])
+        let tail = &after[end..];
+        let path = if tail.starts_with('/') {
+            let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
+            Some(uri_decode(&tail[..path_end]))
         } else {
             None
         };
-        let (host, port) = match authority.rsplit_once(':') {
+        let hostport = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, hp)| hp);
+        let (host, port) = match hostport.rsplit_once(':') {
             Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) => {
                 (host, port.parse::<i32>().unwrap_or(-1))
             }
-            _ => (authority, -1),
+            _ => (hostport, -1),
         };
-        (Some(host), port, path)
+        (Some(uri_decode(host)), port, path)
     } else {
         (None, -1, None)
     };
@@ -1129,80 +1454,108 @@ impl ReceiverFilter {
     /// boolean. Categories are the caller's subset rule (`matchCategories`).
     #[must_use]
     pub fn matches(&self, intent: &IntentFacts) -> bool {
-        // `IntentFilter.match`: `if (action != null && !matchAction(action))`.
-        // An intent with no action matches any filter.
-        if let Some(action) = &intent.action {
-            if !self.actions.iter().any(|a| a == action) {
-                return false;
-            }
+        matches_filter_parts(
+            &self.actions,
+            &self.categories,
+            &self.schemes,
+            &self.data_types,
+            &self.scheme_specific_parts,
+            &self.authorities,
+            &self.paths,
+            intent,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn matches_filter_parts(
+    actions: &[String],
+    categories: &[String],
+    schemes: &[String],
+    data_types: &[String],
+    scheme_specific_parts: &[DataPattern],
+    authorities: &[DataAuthority],
+    paths: &[DataPattern],
+    intent: &IntentFacts,
+) -> bool {
+    if let Some(action) = &intent.action {
+        if !actions.iter().any(|a| a == action) {
+            return false;
         }
-        // `matchCategories`: every intent category must be declared.
-        if !intent
-            .categories
-            .iter()
-            .all(|c| self.categories.iter().any(|f| f == c))
+    }
+    if !intent
+        .categories
+        .iter()
+        .all(|c| categories.iter().any(|f| f == c))
+    {
+        return false;
+    }
+    matches_data_parts(
+        schemes,
+        data_types,
+        scheme_specific_parts,
+        authorities,
+        paths,
+        intent,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn matches_data_parts(
+    schemes: &[String],
+    data_types: &[String],
+    scheme_specific_parts: &[DataPattern],
+    authorities: &[DataAuthority],
+    paths: &[DataPattern],
+    intent: &IntentFacts,
+) -> bool {
+    let parsed = intent.data.as_deref().and_then(parse_intent_data);
+    let type_ = intent.mime_type.as_deref();
+    if schemes.is_empty() && data_types.is_empty() {
+        return type_.is_none() && intent.data.is_none();
+    }
+    if !schemes.is_empty() {
+        let Some(data) = parsed.as_ref() else {
+            return false;
+        };
+        if !schemes.iter().any(|s| s.eq_ignore_ascii_case(data.scheme)) {
+            return false;
+        }
+        if !scheme_specific_parts.is_empty()
+            && !scheme_specific_parts.iter().any(|p| p.matches(data.rest))
         {
             return false;
         }
-        self.matches_data(intent)
-    }
-
-    /// `IntentFilter.matchData`. The filter has no data constraints only when
-    /// it declares no schemes and no types; then it matches an intent that
-    /// carries neither a type nor a data URI.
-    fn matches_data(&self, intent: &IntentFacts) -> bool {
-        let parsed = intent.data.as_deref().and_then(parse_intent_data);
-        let type_ = intent.mime_type.as_deref();
-        if self.schemes.is_empty() && self.data_types.is_empty() {
-            return type_.is_none() && parsed.is_none();
-        }
-        if !self.schemes.is_empty() {
-            let Some(data) = parsed.as_ref() else {
+        if !authorities.is_empty() {
+            let Some(host) = data.host.as_deref() else {
                 return false;
             };
-            if !self.schemes.iter().any(|s| s == data.scheme) {
+            if !authorities.iter().any(|a| a.matches(host, data.port)) {
                 return false;
             }
-            if !self.scheme_specific_parts.is_empty()
-                && !self
-                    .scheme_specific_parts
-                    .iter()
-                    .any(|p| p.matches(data.rest))
-            {
+        }
+        if !paths.is_empty() {
+            let Some(path) = data.path.as_deref() else {
+                return false;
+            };
+            if !paths.iter().any(|p| p.matches(path)) {
                 return false;
             }
-            if !self.authorities.is_empty() {
-                let Some(host) = data.host else {
-                    return false;
-                };
-                if !self
-                    .authorities
-                    .iter()
-                    .any(|a| a.matches(host, data.port))
-                {
-                    return false;
-                }
-            }
-            if !self.paths.is_empty() {
-                let Some(path) = data.path else {
-                    return false;
-                };
-                if !self.paths.iter().any(|p| p.matches(path)) {
-                    return false;
-                }
-            }
-        } else if parsed.is_some() {
-            // A filter that declares types but no scheme does not match a
-            // `data:` URI (`IntentFilter`'s "types without schemes" case).
+        }
+    } else if let Some(data) = parsed.as_ref() {
+        if !data.scheme.is_empty()
+            && !data.scheme.eq_ignore_ascii_case("content")
+            && !data.scheme.eq_ignore_ascii_case("file")
+        {
             return false;
         }
-        if self.data_types.is_empty() {
-            // `IntentFilter`: with no types declared, an intent that carries a
-            // type is a data mismatch.
-            return type_.is_none();
-        }
-        type_.is_some_and(|t| self.data_types.iter().any(|d| mime_matches(d, t)))
+    } else if intent.data.is_some() {
+        return false;
     }
+    if data_types.is_empty() {
+        return type_.is_none();
+    }
+    type_.is_some_and(|t| data_types.iter().any(|d| mime_matches(d, t)))
 }
 
 /// `IntentFilter.findMatchingType` for one filter type: `*/*` matches
@@ -1692,6 +2045,224 @@ impl AmsState {
         )
     }
 
+    /// Deliver a host-initiated deep link (`ACTION_VIEW` + `CATEGORY_DEFAULT` +
+    /// `CATEGORY_BROWSABLE`) to a matching installed Activity in the guest.
+    ///
+    /// Resolves `url` (with optional explicit `package` and `mime_type`
+    /// overrides) against [`ManifestDb`]'s exported `<intent-filter>` entries.
+    ///
+    /// * If **no** installed exported activity matches, fails honestly with
+    ///   [`ServiceError::StartNotFound`] — never falls back to external intent
+    ///   capture or a synthetic success.
+    /// * If the matched activity is `singleTask`/`singleInstance` and already
+    ///   has a live instance, brings its task to front, clears activities above
+    ///   it, and queues a `NewIntentItem` (`onNewIntent`).
+    /// * If the matched activity is `singleTop` (or `FLAG_ACTIVITY_SINGLE_TOP`
+    ///   is set) and is already the foreground task's top unfinished activity,
+    ///   reuses it via `NewIntentItem` (`onNewIntent`).
+    /// * Otherwise launches a fresh instance with [`LaunchOrigin::Host`] and
+    ///   requests the target process if needed.
+    pub fn open_url(
+        &mut self,
+        url: &str,
+        package: Option<&str>,
+        mime_type: Option<&str>,
+        flags: i32,
+    ) -> Result<OpenUrlOutcome> {
+        const NEW_TASK: i32 = 0x1000_0000;
+        const SINGLE_TOP: i32 = 0x2000_0000;
+        if flags & !(NEW_TASK | SINGLE_TOP) != 0 {
+            return Err(ServiceError::UnsupportedAndroidApi {
+                interface: "acos.intents".into(),
+                code: 0,
+                method: format!(
+                    "open_url flags {flags:#x} (honoured: FLAG_ACTIVITY_NEW_TASK \
+                     {NEW_TASK:#x}, FLAG_ACTIVITY_SINGLE_TOP {SINGLE_TOP:#x})"
+                ),
+            });
+        }
+        let trimmed = url.trim();
+        if trimmed.is_empty() || parse_intent_data(trimmed).is_none() {
+            return Err(ServiceError::BadRequest {
+                interface: "acos.intents".into(),
+                method: "open_url".into(),
+                detail: format!("invalid URL {url:?}: expected a URI with a scheme (e.g. myapp://... or https://...)"),
+            });
+        }
+        let mut intent = IntentFacts {
+            action: Some("android.intent.action.VIEW".to_string()),
+            data: Some(trimmed.to_string()),
+            mime_type: mime_type
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            flags,
+            package: package
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            categories: vec![
+                "android.intent.category.DEFAULT".to_string(),
+                "android.intent.category.BROWSABLE".to_string(),
+            ],
+            ..IntentFacts::default()
+        };
+
+        // Match activities against the manifest `<intent-filter>` table. The
+        // host is an outside caller, so a non-exported activity is never a
+        // candidate (AOSP refuses that start: `ActivityTaskSupervisor`,
+        // "not exported from uid").
+        let mut candidates: Vec<(u32, DeclaredComponent)> = self
+            .manifests
+            .matching_activities(&intent)
+            .into_iter()
+            .filter(|c| c.exported)
+            .map(|c| {
+                let score = c
+                    .filters
+                    .iter()
+                    .filter(|f| f.matches(&intent))
+                    .map(|f| f.specificity(&intent))
+                    .max()
+                    .unwrap_or(0);
+                (score, c)
+            })
+            .collect();
+
+        if candidates.is_empty() {
+            let pkg_note = intent
+                .package
+                .as_deref()
+                .map(|p| format!(" in package {p:?}"))
+                .unwrap_or_default();
+            return Err(ServiceError::StartNotFound {
+                detail: format!(
+                    "no installed exported activity matches ACTION_VIEW for URI \
+                     {trimmed:?}{pkg_note}"
+                ),
+            });
+        }
+
+        // Stable sort descending by specificity so more specific path/authority
+        // filters win while preserving install order on ties.
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        let component = candidates.remove(0).1;
+
+        intent.component = Some((component.package.clone(), component.class.clone()));
+
+        // 1. `singleTask` (2) / `singleInstance` (3): reuse an existing live
+        //    instance anywhere in the task stack and deliver `onNewIntent`.
+        if matches!(component.launch_mode, 2 | 3) {
+            let found = self.tasks.iter().rev().find_map(|task| {
+                task.activities
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|tok| {
+                        self.activities.iter().any(|a| {
+                            a.token == *tok
+                                && !a.finished
+                                && a.package == component.package
+                                && a.class == component.class
+                        })
+                    })
+                    .map(|tok| (task.id, tok))
+            });
+            if let Some((existing_task_id, token)) = found {
+                self.bring_task_to_front(existing_task_id);
+                let above = self.clear_above(existing_task_id, token);
+                for finished in above {
+                    if let Some(a) = self.activities.iter_mut().find(|a| a.token == finished) {
+                        a.finished = true;
+                    }
+                }
+                self.new_intents.push((token, intent.clone()));
+                self.pending_new_intents.push((token, intent));
+                return Ok(OpenUrlOutcome {
+                    delivery: OpenUrlDelivery::NewIntent,
+                    package: component.package,
+                    class: component.class,
+                    token,
+                    task_id: existing_task_id,
+                    url: trimmed.to_string(),
+                });
+            }
+        }
+
+        // 2. `singleTop` (1) or `FLAG_ACTIVITY_SINGLE_TOP`: reuse when already
+        //    the foreground task's top unfinished activity.
+        if component.launch_mode == 1 || (flags & SINGLE_TOP) != 0 {
+            let top = self.tasks.last().and_then(|task| {
+                task.activities
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|tok| self.activities.iter().any(|a| a.token == *tok && !a.finished))
+                    .map(|tok| (task.id, tok))
+            });
+            if let Some((top_task_id, token)) = top {
+                let top_matches = self.activities.iter().any(|a| {
+                    a.token == token
+                        && !a.finished
+                        && a.package == component.package
+                        && a.class == component.class
+                });
+                if top_matches {
+                    self.new_intents.push((token, intent.clone()));
+                    self.pending_new_intents.push((token, intent));
+                    return Ok(OpenUrlOutcome {
+                        delivery: OpenUrlDelivery::NewIntent,
+                        package: component.package,
+                        class: component.class,
+                        token,
+                        task_id: top_task_id,
+                        url: trimmed.to_string(),
+                    });
+                }
+            }
+        }
+
+        // 3. Otherwise launch a new activity instance from the host.
+        let behaviour = if (flags & NEW_TASK) != 0 || component.launch_mode == 3 {
+            LaunchBehaviour::NewTask
+        } else {
+            LaunchBehaviour::NewInstance
+        };
+        let task_id = self.task_for(&component, behaviour);
+        let token = self.next_token;
+        self.next_token += 1;
+        self.activities.push(ActivityEntry {
+            token,
+            package: component.package.clone(),
+            class: component.class.clone(),
+            task_id,
+            finished: false,
+            reused: false,
+        });
+        self.task_mut(task_id).activities.push(token);
+        self.request_process(&component.package, &component.class, "open_url");
+        self.pending_launches.push(PendingLaunch {
+            token,
+            package: component.package.clone(),
+            class: component.class.clone(),
+            intent,
+            task_id,
+            result_to: 0,
+            request_code: 0,
+            result_who: None,
+            origin: LaunchOrigin::Host,
+            caller_tag: None,
+        });
+        Ok(OpenUrlOutcome {
+            delivery: OpenUrlDelivery::Launch,
+            package: component.package,
+            class: component.class,
+            token,
+            task_id,
+            url: trimmed.to_string(),
+        })
+    }
+
     /// Full activity-start implementation with explicit `origin` and `caller_tag`.
     #[allow(clippy::too_many_arguments)]
     pub fn start_activity_origin_tagged(
@@ -1745,7 +2316,12 @@ impl AmsState {
                 // target does not stand in for stays `START_NOT_FOUND`.
                 let captured = self.intents.as_ref().and_then(|state| {
                     state.lock().ok().and_then(|mut state| {
-                        state.capture(
+                        state.capture_from(
+                            crate::intents::CaptureOrigin {
+                                process_tag: caller_tag
+                                    .unwrap_or(crate::atms::PRIMARY_PROCESS_TAG),
+                                requester: result_to,
+                            },
                             intent,
                             flags,
                             request_code,
@@ -1767,10 +2343,16 @@ impl AmsState {
                                 prompts.record_captured_intent(&record);
                             }
                         }
-                        Ok(capture_start_success(&record))
+                        Ok(match origin {
+                            LaunchOrigin::Guest => captured_start_code(record.seq),
+                            LaunchOrigin::Host => START_SUCCESS,
+                        })
                     }
                     None => {
                         let action = intent.action.as_deref().unwrap_or("");
+                        // S3: a launch aimed at Google Play services / the Play
+                        // Store that nothing handles is a probe answered absent.
+                        self.note_gms_probe_intent(intent);
                         if crate::capability_prompts::settings_action_supported(action)
                             && self
                                 .manifests
@@ -2157,18 +2739,7 @@ impl AmsState {
                     == crate::atms::PRIMARY_PROCESS_TAG
         })?;
         let pending = self.pending_launches.remove(index);
-        for activity in &mut self.activities {
-            if activity.token == pending.token {
-                activity.token = real;
-            }
-        }
-        for task in &mut self.tasks {
-            for token in &mut task.activities {
-                if *token == pending.token {
-                    *token = real;
-                }
-            }
-        }
+        self.rebind_activity_token(pending.token, real);
         Some((pending.token, pending.class))
     }
 
@@ -2262,11 +2833,14 @@ impl AmsState {
     /// (`singleTop` / `FLAG_ACTIVITY_SINGLE_TOP`). `new_intents` stays the
     /// evidence stream; this queue is what the peer drains into a
     /// `NewIntentItem`.
+    ///
+    /// An entry whose activity still waits for its launch stays queued: its
+    /// token is a placeholder that names no process yet.
     pub fn take_pending_new_intent(&mut self, tag: u32) -> Option<(u64, IntentFacts)> {
-        let index = self
-            .pending_new_intents
-            .iter()
-            .position(|(token, _)| crate::atms::process_tag_of(*token) == tag)?;
+        let index = self.pending_new_intents.iter().position(|(token, _)| {
+            crate::atms::process_tag_of(*token) == tag
+                && !self.pending_launches.iter().any(|l| l.token == *token)
+        })?;
         Some(self.pending_new_intents.remove(index))
     }
 
@@ -2280,6 +2854,20 @@ impl AmsState {
     /// `startActivityForResult` receiver (`result_to`, an activity token) still
     /// names the right activity.
     pub fn bind_launch_token(&mut self, old: u64, new: u64) {
+        self.rebind_activity_token(old, new);
+        for launch in &mut self.pending_launches {
+            if launch.token == old {
+                launch.token = new;
+            }
+            if launch.result_to == old {
+                launch.result_to = new;
+            }
+        }
+    }
+
+    /// Move everything keyed by an activity's token from `old` to `new`: its
+    /// record, its task slot and the `onNewIntent` deliveries queued for it.
+    fn rebind_activity_token(&mut self, old: u64, new: u64) {
         for activity in &mut self.activities {
             if activity.token == old {
                 activity.token = new;
@@ -2292,12 +2880,9 @@ impl AmsState {
                 }
             }
         }
-        for launch in &mut self.pending_launches {
-            if launch.token == old {
-                launch.token = new;
-            }
-            if launch.result_to == old {
-                launch.result_to = new;
+        for (token, _) in &mut self.pending_new_intents {
+            if *token == old {
+                *token = new;
             }
         }
     }
@@ -2467,8 +3052,14 @@ impl AmsState {
         Ok(evidence)
     }
 
-    pub fn start_service(&mut self, intent: &IntentFacts) -> Result<(String, String)> {
-        let component = self.manifests.resolve_service(intent)?;
+    /// `startService`. `Ok(None)` is AOSP's `null` `ComponentName` (the
+    /// service did not resolve): `ContextImpl.startServiceCommon` hands it
+    /// back unchanged, so the app sees `null`, not an exception.
+    pub fn start_service(&mut self, intent: &IntentFacts) -> Result<Option<(String, String)>> {
+        let Some(component) = self.manifests.find_service(intent) else {
+            self.note_gms_probe_intent(intent);
+            return Ok(None);
+        };
         // MPROC4 step 3b: the service's code runs in its package's process.
         self.request_process(&component.package, &component.class, "startService");
         let key = format!("{}/{}", component.package, component.class);
@@ -2481,12 +3072,16 @@ impl AmsState {
                 started: true,
                 bind_count: 0,
             });
-        Ok((component.package, component.class))
+        Ok(Some((component.package, component.class)))
     }
 
-    /// `stopService`: stop a started service. Returns whether anything stopped.
+    /// `stopService`: stop a started service. Returns whether anything stopped
+    /// (`false`, AOSP's `0`, also when the service does not resolve).
     pub fn stop_service(&mut self, intent: &IntentFacts) -> Result<bool> {
-        let component = self.manifests.resolve_service(intent)?;
+        let Some(component) = self.manifests.find_service(intent) else {
+            self.note_gms_probe_intent(intent);
+            return Ok(false);
+        };
         let key = format!("{}/{}", component.package, component.class);
         let Some(service) = self.services.get_mut(&key) else {
             return Ok(false);
@@ -2500,14 +3095,19 @@ impl AmsState {
     }
 
     /// `bindService`: resolve the service and queue `connected(connection, binder)`.
-    /// Returns the synthetic service binder.
+    /// Returns the synthetic service binder, or `None` when the service does
+    /// not resolve (AOSP `bindServiceLocked` returns `0`, which
+    /// `ContextImpl.bindServiceCommon` turns into `false`).
     pub fn bind_service(
         &mut self,
         connection: u64,
         intent: &IntentFacts,
         _flags: i64,
-    ) -> Result<u64> {
-        let component = self.manifests.resolve_service(intent)?;
+    ) -> Result<Option<u64>> {
+        let Some(component) = self.manifests.find_service(intent) else {
+            self.note_gms_probe_intent(intent);
+            return Ok(None);
+        };
         // MPROC4 step 3b: a bound service's code runs in its package's process.
         self.request_process(&component.package, &component.class, "bindService");
         let key = format!("{}/{}", component.package, component.class);
@@ -2531,7 +3131,22 @@ impl AmsState {
             class: component.class,
             binder,
         });
-        Ok(binder)
+        Ok(Some(binder))
+    }
+
+    /// S3: a service/activity request that resolved to nothing and names a
+    /// Google Play services package or action is a GMS probe answered
+    /// "absent". Recorded in the session's capability-prompt state; nothing
+    /// is attached and nothing is faked.
+    fn note_gms_probe_intent(&self, intent: &IntentFacts) {
+        let Some(prompts) = self.prompts.as_ref() else {
+            return;
+        };
+        if let Ok(mut prompts) = prompts.lock() {
+            prompts.record_gms_intent_probe(intent, crate::intents::now_ms(), |package| {
+                self.manifests.package(package).is_some()
+            });
+        }
     }
 
     /// Record that `package` needs a process (MPROC4 step 3b).
@@ -2995,14 +3610,26 @@ pub fn dispatch_with_caller(
             vec![Value::Int(code)]
         }
         "startService" => {
-            let intent = intent(1)?;
-            let (package, class) = state.start_service(&intent)?;
-            vec![Value::TypedObject(component_name_parcelable(
-                &package, &class,
-            ))]
+            let mut intent = intent(1)?;
+            if intent.component.is_none() && intent.mime_type.is_none() {
+                intent.mime_type = value(2)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+            vec![Value::TypedObject(match state.start_service(&intent)? {
+                Some((package, class)) => component_name_parcelable(&package, &class),
+                None => Parcelable::Null,
+            })]
         }
         "stopService" => {
-            let intent = intent(1)?;
+            let mut intent = intent(1)?;
+            if intent.component.is_none() && intent.mime_type.is_none() {
+                intent.mime_type = value(2)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
             vec![Value::Int(i32::from(state.stop_service(&intent)?))]
         }
         "bindService" | "bindServiceInstance" => {
@@ -3010,10 +3637,20 @@ pub fn dispatch_with_caller(
                 .and_then(Value::as_binder)
                 .map(|b| b.0)
                 .unwrap_or(0);
-            let intent = intent(2)?;
+            let mut intent = intent(2)?;
+            if intent.component.is_none() && intent.mime_type.is_none() {
+                intent.mime_type = value(3)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
             let flags = value(5).and_then(Value::as_long).unwrap_or(0);
-            let binder = state.bind_service(connection, &intent, flags)?;
-            vec![Value::Int(i32::try_from(binder & 0x7fff_ffff).unwrap_or(0))]
+            let result = i32::from(
+                state
+                    .bind_service(connection, &intent, flags)?
+                    .is_some(),
+            );
+            vec![Value::Int(result)]
         }
         "serviceDoneExecuting" => {
             // `ActivityThread` reports the end of a service lifecycle call
@@ -3388,6 +4025,88 @@ fn provider_from_holder(holder: &Parcelable) -> Option<ProviderRecord> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn wildcard_authority_handles_non_ascii_hosts_without_panicking() {
+        let authority = DataAuthority {
+            host: Some("*.a".into()),
+            port: -1,
+            wild: true,
+        };
+        // `.a` starts inside `é`: byte 1 is not a character boundary.
+        assert!(!authority.matches("\u{e9}a", -1));
+        assert!(authority.matches("\u{e9}.A", -1));
+    }
+
+    #[test]
+    fn suffix_and_advanced_path_filters_do_not_accept_every_path() {
+        let data = |suffix: Option<&str>, advanced: Option<&str>| acos_apk::manifest::IntentData {
+            path_suffix: suffix.map(str::to_string),
+            path_advanced_pattern: advanced.map(str::to_string),
+            ..Default::default()
+        };
+        let component = acos_apk::manifest::Component {
+            kind: acos_apk::manifest::ComponentKind::Activity,
+            name: ".Main".into(),
+            authorities: Vec::new(),
+            exported: Some(true),
+            launch_mode: None,
+            process: None,
+            permission: None,
+            grant_uri_permissions: None,
+            init_order: None,
+            label: None,
+            label_ref: None,
+            intent_filters: vec![
+                acos_apk::manifest::IntentFilter {
+                    data: vec![data(Some(".pdf"), None)],
+                    ..Default::default()
+                },
+                acos_apk::manifest::IntentFilter {
+                    data: vec![data(None, Some("/item/[0-9]+"))],
+                    ..Default::default()
+                },
+            ],
+            target_activity: None,
+            enabled: None,
+            meta_data: Vec::new(),
+        };
+        let declared = DeclaredComponent::from_apk("pkg", &component);
+        let suffix = &declared.filters[0].paths;
+        assert_eq!(suffix.len(), 1);
+        assert!(suffix[0].matches("/docs/a.pdf"));
+        assert!(!suffix[0].matches("/admin"));
+        let advanced = &declared.filters[1].paths;
+        assert_eq!(advanced.len(), 1, "an empty list would match any path");
+        assert!(!advanced[0].matches("/admin"));
+    }
+
+    #[test]
+    fn an_omitted_exported_attribute_follows_the_presence_of_intent_filters() {
+        let component = |exported: Option<bool>, filters: usize| acos_apk::manifest::Component {
+            kind: acos_apk::manifest::ComponentKind::Activity,
+            name: ".Main".into(),
+            authorities: Vec::new(),
+            exported,
+            launch_mode: None,
+            process: None,
+            permission: None,
+            grant_uri_permissions: None,
+            init_order: None,
+            label: None,
+            label_ref: None,
+            intent_filters: vec![acos_apk::manifest::IntentFilter::default(); filters],
+            target_activity: None,
+            enabled: None,
+            meta_data: Vec::new(),
+        };
+        let exported =
+            |e, n| DeclaredComponent::from_apk("pkg", &component(e, n)).exported;
+        assert!(exported(None, 1));
+        assert!(!exported(None, 0));
+        assert!(!exported(Some(false), 1));
+        assert!(exported(Some(true), 0));
+    }
+
     fn db_with_fixture() -> ManifestDb {
         let path = crate::workspace_path("fixtures/apps/service-provider/AndroidManifest.xml");
         // Build from the bundled manifest via a minimal APK is not possible for
@@ -3526,12 +4245,18 @@ mod tests {
             "dev.acos.fixtures.svcprovider",
             "dev.acos.fixtures.svcprovider.EchoService",
         );
-        let (package, class) = state.start_service(&intent).expect("start");
+        let (package, class) = state
+            .start_service(&intent)
+            .expect("start")
+            .expect("the declared service resolves");
         assert_eq!(class, "dev.acos.fixtures.svcprovider.EchoService");
         let key = format!("{package}/{class}");
         assert!(state.services[&key].started);
 
-        let binder = state.bind_service(0xabc, &intent, 0).expect("bind");
+        let binder = state
+            .bind_service(0xabc, &intent, 0)
+            .expect("bind")
+            .expect("the declared service resolves");
         assert_eq!(state.pending_binds.len(), 1);
         assert_ne!(binder, 0);
         assert!(state.unbind_service(0xabc));
@@ -3540,6 +4265,147 @@ mod tests {
         assert!(state.stop_service(&intent).expect("stop"));
         assert!(!state.services.contains_key(&key));
         assert!(!state.stop_service(&intent).expect("second stop"));
+    }
+
+    /// AOSP `ActiveServices.retrieveServiceLocked` returns `null` for a service that
+    /// does not resolve: `startService` answers a `null` `ComponentName`,
+    /// `bindService` answers `0` (`false` to the app) and `stopService` `0`. None
+    /// of them is an exception.
+    #[test]
+    fn unresolved_services_are_not_found_not_exceptions() {
+        let mut state = AmsState::new();
+        state.manifests = db_with_fixture();
+        let gms_action = IntentFacts {
+            action: Some("com.google.android.c2dm.intent.REGISTER".into()),
+            package: Some("com.google.android.gms".into()),
+            ..IntentFacts::default()
+        };
+        assert_eq!(state.start_service(&gms_action).expect("no error"), None);
+        assert_eq!(
+            state.bind_service(0x1, &gms_action, 1).expect("no error"),
+            None
+        );
+        assert!(!state.stop_service(&gms_action).expect("no error"));
+        // An explicit component the manifest does not declare is the same answer.
+        let missing = IntentFacts::explicit(
+            "com.google.android.gms",
+            "com.google.android.gms.chimera.GmsIntentOperationService",
+        );
+        assert_eq!(state.start_service(&missing).expect("no error"), None);
+        assert_eq!(state.bind_service(0x2, &missing, 1).expect("no error"), None);
+        // Nothing was recorded as running or bound, and no process was requested.
+        assert!(state.services.is_empty());
+        assert!(state.pending_binds.is_empty());
+        assert!(state.take_spawn_requests().is_empty());
+    }
+
+    /// A service whose filter has no `CATEGORY_DEFAULT` still resolves for an
+    /// implicit intent (`CATEGORY_DEFAULT` is only required of activity
+    /// queries), and an intent with no action/data/type matches nothing.
+    #[test]
+    fn declared_service_filters_resolve_without_the_default_category() {
+        let mut state = AmsState::new();
+        let mut db = db_with_fixture();
+        db.packages[0].services[0].filters = vec![Filter {
+            actions: vec!["dev.acos.fixtures.svcprovider.ECHO".into()],
+            ..Filter::default()
+        }];
+        state.manifests = db;
+        let implicit = IntentFacts {
+            action: Some("dev.acos.fixtures.svcprovider.ECHO".into()),
+            package: Some("dev.acos.fixtures.svcprovider".into()),
+            ..IntentFacts::default()
+        };
+        let (package, class) = state
+            .start_service(&implicit)
+            .expect("start")
+            .expect("the declared service resolves");
+        assert_eq!(package, "dev.acos.fixtures.svcprovider");
+        assert_eq!(class, "dev.acos.fixtures.svcprovider.EchoService");
+        assert!(state
+            .bind_service(0x3, &implicit, 1)
+            .expect("bind")
+            .is_some());
+        // A different action under the same package does not match.
+        let other = IntentFacts {
+            action: Some("dev.acos.fixtures.svcprovider.OTHER".into()),
+            package: Some("dev.acos.fixtures.svcprovider".into()),
+            ..IntentFacts::default()
+        };
+        assert!(state.manifests.find_service(&other).is_none());
+        assert!(state
+            .manifests
+            .find_service(&IntentFacts {
+                package: Some("dev.acos.fixtures.svcprovider".into()),
+                ..IntentFacts::default()
+            })
+            .is_none());
+        // The receiver query answers from the same table.
+        assert_eq!(
+            state
+                .manifests
+                .matching_receivers(&IntentFacts {
+                    action: Some("dev.acos.fixtures.svcprovider.ECHO".into()),
+                    package: Some("com.google.android.gms".into()),
+                    ..IntentFacts::default()
+                })
+                .len(),
+            0
+        );
+    }
+
+    /// S3: a missed bind/start aimed at Google Play services is counted and raises
+    /// exactly one info-only prompt; a miss that names neither a GMS package nor
+    /// a GMS action is not a GMS probe.
+    #[test]
+    fn gms_probes_are_counted_and_prompt_once() {
+        use crate::capability_prompts::{CapabilityPromptState, PromptOptionKind, PromptTrigger};
+        use std::sync::{Arc, Mutex};
+        let prompts = Arc::new(Mutex::new(CapabilityPromptState::new()));
+        let mut state = AmsState::new();
+        state.manifests = db_with_fixture();
+        state.prompts = Some(Arc::clone(&prompts));
+
+        let unrelated = IntentFacts {
+            action: Some("com.example.NOT_GMS".into()),
+            package: Some("com.example".into()),
+            ..IntentFacts::default()
+        };
+        assert_eq!(state.bind_service(1, &unrelated, 0).unwrap(), None);
+        assert_eq!(prompts.lock().unwrap().gms_probes().total, 0);
+
+        let gms = IntentFacts {
+            action: Some("com.google.android.gms.common.internal.service.START".into()),
+            package: Some("com.google.android.gms".into()),
+            ..IntentFacts::default()
+        };
+        assert_eq!(state.bind_service(2, &gms, 1).unwrap(), None);
+        assert_eq!(state.start_service(&gms).unwrap(), None);
+        let register = IntentFacts {
+            action: Some("com.google.android.c2dm.intent.REGISTER".into()),
+            ..IntentFacts::default()
+        };
+        assert_eq!(state.start_service(&register).unwrap(), None);
+
+        let guard = prompts.lock().unwrap();
+        let log = guard.gms_probes();
+        assert_eq!(log.total, 3);
+        assert_eq!(log.packages.get("com.google.android.gms"), Some(&2));
+        assert_eq!(
+            log.actions
+                .get("com.google.android.gms.common.internal.service.START"),
+            Some(&2)
+        );
+        assert_eq!(
+            log.actions.get("com.google.android.c2dm.intent.REGISTER"),
+            Some(&1)
+        );
+        let recent = guard.recent(8);
+        assert_eq!(recent.len(), 1, "one prompt for the whole session");
+        assert_eq!(recent[0].trigger, PromptTrigger::GmsProbed);
+        assert_eq!(recent[0].options[0].kind, PromptOptionKind::InfoOnly);
+        assert!(recent[0].message.contains("answered absent"));
+        assert!(log.verdict_note().unwrap().starts_with("gms_probed:"));
     }
 
     #[test]
@@ -4085,7 +4951,7 @@ mod tests {
             actions: vec!["android.settings.APPLICATION_DETAILS_SETTINGS".into()],
             categories: vec!["android.intent.category.DEFAULT".into()],
             schemes: vec!["package".into()],
-            mime_types: Vec::new(),
+            ..Filter::default()
         };
         let missing_data = IntentFacts {
             action: Some("android.settings.APPLICATION_DETAILS_SETTINGS".into()),
@@ -4124,8 +4990,7 @@ mod tests {
                 filters: vec![Filter {
                     actions: vec!["android.intent.action.MAIN".into()],
                     categories: vec!["android.intent.category.LAUNCHER".into()],
-                    schemes: Vec::new(),
-                    mime_types: Vec::new(),
+                    ..Filter::default()
                 }],
             }],
             ..Default::default()
@@ -4144,8 +5009,7 @@ mod tests {
                         "android.intent.category.HOME".into(),
                         "android.intent.category.DEFAULT".into(),
                     ],
-                    schemes: Vec::new(),
-                    mime_types: Vec::new(),
+                    ..Filter::default()
                 }],
             }],
             ..Default::default()
@@ -4230,6 +5094,444 @@ mod tests {
             vec![Value::TypedObject(crate::parcelable::parceled_list_of(
                 Vec::new()
             ))]
+        );
+    }
+
+    #[test]
+    fn shared_service_and_receiver_queries_enforce_mime_and_uri_constraints() {
+        let mut state = AmsState::new();
+        let mut db = ManifestDb::new();
+        db.packages.push(PackageRecord {
+            package: "dev.acos.filtertest".into(),
+            uid: 10_250,
+            activities: vec![],
+            services: vec![
+                DeclaredComponent {
+                    package: "dev.acos.filtertest".into(),
+                    class: "dev.acos.filtertest.TextService".into(),
+                    exported: true,
+                    launch_mode: 0,
+                    filters: vec![Filter {
+                        actions: vec!["dev.acos.filtertest.PROCESS".into()],
+                        mime_types: vec!["text/plain".into()],
+                        ..Filter::default()
+                    }],
+                },
+                DeclaredComponent {
+                    package: "dev.acos.filtertest".into(),
+                    class: "dev.acos.filtertest.PlainService".into(),
+                    exported: true,
+                    launch_mode: 0,
+                    filters: vec![Filter {
+                        actions: vec!["dev.acos.filtertest.PLAIN".into()],
+                        ..Filter::default()
+                    }],
+                },
+                DeclaredComponent {
+                    package: "dev.acos.filtertest".into(),
+                    class: "dev.acos.filtertest.PathService".into(),
+                    exported: true,
+                    launch_mode: 0,
+                    filters: vec![Filter {
+                        actions: vec!["dev.acos.filtertest.OPEN".into()],
+                        schemes: vec!["https".into()],
+                        authorities: vec![DataAuthority {
+                            host: Some("api.example.com".into()),
+                            port: -1,
+                            wild: false,
+                        }],
+                        paths: vec![DataPattern {
+                            pattern: Some("/v1/".into()),
+                            kind: 1,
+                        }],
+                        ..Filter::default()
+                    }],
+                },
+            ],
+            receivers: vec![
+                DeclaredComponent {
+                    package: "dev.acos.filtertest".into(),
+                    class: "dev.acos.filtertest.TextReceiver".into(),
+                    exported: true,
+                    launch_mode: 0,
+                    filters: vec![Filter {
+                        actions: vec!["dev.acos.filtertest.PROCESS".into()],
+                        mime_types: vec!["text/plain".into()],
+                        ..Filter::default()
+                    }],
+                },
+                DeclaredComponent {
+                    package: "dev.acos.filtertest".into(),
+                    class: "dev.acos.filtertest.PlainReceiver".into(),
+                    exported: true,
+                    launch_mode: 0,
+                    filters: vec![Filter {
+                        actions: vec!["dev.acos.filtertest.PLAIN".into()],
+                        ..Filter::default()
+                    }],
+                },
+            ],
+            providers: vec![],
+        });
+        state.manifests = db;
+
+        let matching_mime = IntentFacts {
+            action: Some("dev.acos.filtertest.PROCESS".into()),
+            mime_type: Some("text/plain".into()),
+            ..IntentFacts::default()
+        };
+        assert_eq!(
+            state
+                .manifests
+                .find_service(&matching_mime)
+                .map(|c| c.class),
+            Some("dev.acos.filtertest.TextService".into())
+        );
+        assert_eq!(state.manifests.matching_services(&matching_mime).len(), 1);
+        assert_eq!(
+            state
+                .manifests
+                .matching_receivers(&matching_mime)
+                .into_iter()
+                .map(|c| c.class)
+                .collect::<Vec<_>>(),
+            vec!["dev.acos.filtertest.TextReceiver".to_string()]
+        );
+        assert_eq!(state.manifests.resolve_receivers(&matching_mime).len(), 1);
+
+        let mismatched_mime = IntentFacts {
+            action: Some("dev.acos.filtertest.PROCESS".into()),
+            mime_type: Some("image/png".into()),
+            ..IntentFacts::default()
+        };
+        assert!(state.manifests.find_service(&mismatched_mime).is_none());
+        assert!(state
+            .manifests
+            .matching_services(&mismatched_mime)
+            .is_empty());
+        assert!(state
+            .manifests
+            .matching_receivers(&mismatched_mime)
+            .is_empty());
+        assert!(state
+            .manifests
+            .resolve_receivers(&mismatched_mime)
+            .is_empty());
+        assert_eq!(state.start_service(&mismatched_mime).unwrap(), None);
+        assert!(state.take_spawn_requests().is_empty());
+
+        let uri_without_scheme_filter = IntentFacts {
+            action: Some("dev.acos.filtertest.PLAIN".into()),
+            data: Some("https://example.com/item".into()),
+            ..IntentFacts::default()
+        };
+        assert!(state
+            .manifests
+            .find_service(&uri_without_scheme_filter)
+            .is_none());
+        assert!(state
+            .manifests
+            .matching_services(&uri_without_scheme_filter)
+            .is_empty());
+        assert!(state
+            .manifests
+            .matching_receivers(&uri_without_scheme_filter)
+            .is_empty());
+
+        let https_against_mime_only = IntentFacts {
+            action: Some("dev.acos.filtertest.PROCESS".into()),
+            data: Some("https://example.com/item.txt".into()),
+            mime_type: Some("text/plain".into()),
+            ..IntentFacts::default()
+        };
+        assert!(state
+            .manifests
+            .find_service(&https_against_mime_only)
+            .is_none());
+        assert!(state
+            .manifests
+            .matching_receivers(&https_against_mime_only)
+            .is_empty());
+
+        let content_against_mime_only = IntentFacts {
+            action: Some("dev.acos.filtertest.PROCESS".into()),
+            data: Some("content://dev.acos.provider/doc/1".into()),
+            mime_type: Some("text/plain".into()),
+            ..IntentFacts::default()
+        };
+        assert!(state
+            .manifests
+            .find_service(&content_against_mime_only)
+            .is_some());
+        assert_eq!(
+            state
+                .manifests
+                .matching_receivers(&content_against_mime_only)
+                .len(),
+            1
+        );
+
+        let path_ok = IntentFacts {
+            action: Some("dev.acos.filtertest.OPEN".into()),
+            data: Some("https://api.example.com/v1/items".into()),
+            ..IntentFacts::default()
+        };
+        assert!(state.manifests.find_service(&path_ok).is_some());
+        let path_bad = IntentFacts {
+            action: Some("dev.acos.filtertest.OPEN".into()),
+            data: Some("https://api.example.com/v2/items".into()),
+            ..IntentFacts::default()
+        };
+        assert!(state.manifests.find_service(&path_bad).is_none());
+    }
+
+    #[test]
+    fn service_lifecycle_dispatch_uses_resolved_type_when_intent_type_absent() {
+        let mut state = AmsState::new();
+        let mut db = ManifestDb::new();
+        db.packages.push(PackageRecord {
+            package: "dev.acos.resolved".into(),
+            uid: 10_251,
+            activities: vec![],
+            services: vec![DeclaredComponent {
+                package: "dev.acos.resolved".into(),
+                class: "dev.acos.resolved.DocService".into(),
+                exported: true,
+                launch_mode: 0,
+                filters: vec![Filter {
+                    actions: vec!["dev.acos.resolved.PROCESS".into()],
+                    categories: vec![],
+                    schemes: vec![],
+                    authorities: vec![],
+                    paths: vec![],
+                    mime_types: vec!["text/plain".into()],
+                }],
+            }],
+            receivers: vec![],
+            providers: vec![],
+        });
+        state.manifests = db;
+
+        let make_intent = |mime: Option<&str>| IntentFacts {
+            action: Some("dev.acos.resolved.PROCESS".into()),
+            data: Some("content://dev.acos.provider/doc/1".into()),
+            mime_type: mime.map(str::to_string),
+            package: Some("dev.acos.resolved".into()),
+            ..IntentFacts::default()
+        };
+
+        let start_method =
+            acos_aidl::lookup_by_name("android.app.IActivityManager", "startService").unwrap();
+        let started = dispatch(
+            &mut state,
+            "android.app.IActivityManager",
+            start_method,
+            &[
+                Value::Binder(None),
+                Value::TypedObject(make_intent(None).to_parcelable()),
+                Value::Str(Some("text/plain".into())),
+                Value::Bool(false),
+                Value::Str(Some("dev.acos.resolved".into())),
+                Value::Str(None),
+                Value::Int(0),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!matches!(
+            started.reply.first(),
+            Some(Value::TypedObject(Parcelable::Null))
+        ));
+
+        let explicit_mismatch = dispatch(
+            &mut state,
+            "android.app.IActivityManager",
+            start_method,
+            &[
+                Value::Binder(None),
+                Value::TypedObject(make_intent(Some("image/png")).to_parcelable()),
+                Value::Str(Some("text/plain".into())),
+                Value::Bool(false),
+                Value::Str(Some("dev.acos.resolved".into())),
+                Value::Str(None),
+                Value::Int(0),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            explicit_mismatch.reply.first(),
+            Some(Value::TypedObject(Parcelable::Null))
+        ));
+
+        let bind_method =
+            acos_aidl::lookup_by_name("android.app.IActivityManager", "bindService").unwrap();
+        let bound = dispatch(
+            &mut state,
+            "android.app.IActivityManager",
+            bind_method,
+            &[
+                Value::Binder(None),
+                Value::Binder(None),
+                Value::TypedObject(make_intent(None).to_parcelable()),
+                Value::Str(Some("text/plain".into())),
+                Value::Binder(Some(acos_parcel::BinderId(99))),
+                Value::Long(1),
+                Value::Str(Some("dev.acos.resolved".into())),
+                Value::Int(0),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(bound.reply, vec![Value::Int(1)]);
+
+        let stop_method =
+            acos_aidl::lookup_by_name("android.app.IActivityManager", "stopService").unwrap();
+        let stopped = dispatch(
+            &mut state,
+            "android.app.IActivityManager",
+            stop_method,
+            &[
+                Value::Binder(None),
+                Value::TypedObject(make_intent(None).to_parcelable()),
+                Value::Str(Some("text/plain".into())),
+                Value::Int(0),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(stopped.reply, vec![Value::Int(1)]);
+    }
+
+    #[test]
+    fn parse_intent_data_preserves_host_with_empty_port() {
+        let parsed = parse_intent_data("https://shop.example:/promo").expect("parsed");
+        assert_eq!(parsed.scheme, "https");
+        assert_eq!(parsed.host.as_deref(), Some("shop.example"));
+        assert_eq!(parsed.port, -1);
+        assert_eq!(parsed.path.as_deref(), Some("/promo"));
+
+        let with_port = parse_intent_data("https://shop.example:8443/promo").expect("with port");
+        assert_eq!(with_port.host.as_deref(), Some("shop.example"));
+        assert_eq!(with_port.port, 8443);
+
+        let non_numeric = parse_intent_data("https://shop.example:abc/promo").expect("non numeric");
+        assert_eq!(non_numeric.host.as_deref(), Some("shop.example:abc"));
+        assert_eq!(non_numeric.port, -1);
+
+        let decoded = parse_intent_data("https://shop%2Eexample/promo").expect("decoded host");
+        assert_eq!(decoded.host.as_deref(), Some("shop.example"));
+
+        let filter = Filter {
+            actions: vec!["android.intent.action.VIEW".into()],
+            categories: vec!["android.intent.category.DEFAULT".into()],
+            schemes: vec!["https".into()],
+            authorities: vec![DataAuthority {
+                host: Some("shop.example".into()),
+                port: -1,
+                wild: false,
+            }],
+            paths: vec![DataPattern {
+                pattern: Some("/promo".into()),
+                kind: 0,
+            }],
+            mime_types: Vec::new(),
+        };
+        let intent = IntentFacts {
+            action: Some("android.intent.action.VIEW".into()),
+            data: Some("https://shop.example:/promo".into()),
+            ..Default::default()
+        };
+        assert!(filter.matches(&intent));
+
+        let encoded_intent = IntentFacts {
+            action: Some("android.intent.action.VIEW".into()),
+            data: Some("https://shop%2Eexample/promo".into()),
+            ..Default::default()
+        };
+        assert!(filter.matches(&encoded_intent));
+        assert_eq!(
+            encoded_intent.data.as_deref(),
+            Some("https://shop%2Eexample/promo")
+        );
+
+        let literal_wild = Filter {
+            actions: vec!["android.intent.action.VIEW".into()],
+            categories: vec!["android.intent.category.DEFAULT".into()],
+            schemes: vec!["https".into()],
+            authorities: vec![DataAuthority {
+                host: Some("example.com".into()),
+                port: -1,
+                wild: true,
+            }],
+            paths: vec![DataPattern {
+                pattern: Some("/promo".into()),
+                kind: 0,
+            }],
+            mime_types: Vec::new(),
+        };
+        let prefix_exact_port = Filter {
+            actions: vec!["android.intent.action.VIEW".into()],
+            categories: vec!["android.intent.category.DEFAULT".into()],
+            schemes: vec!["https".into()],
+            authorities: vec![DataAuthority {
+                host: Some("shop.example.com".into()),
+                port: 443,
+                wild: false,
+            }],
+            paths: vec![DataPattern {
+                pattern: Some("/".into()),
+                kind: 1,
+            }],
+            mime_types: Vec::new(),
+        };
+        let ranked_intent = IntentFacts {
+            action: Some("android.intent.action.VIEW".into()),
+            data: Some("https://shop.example.com:443/promo".into()),
+            ..Default::default()
+        };
+        assert!(literal_wild.specificity(&ranked_intent) > prefix_exact_port.specificity(&ranked_intent));
+
+        let mime_only_with_auth = Filter {
+            actions: vec!["android.intent.action.VIEW".into()],
+            categories: vec!["android.intent.category.DEFAULT".into()],
+            schemes: Vec::new(),
+            authorities: vec![DataAuthority {
+                host: Some("gallery".into()),
+                port: -1,
+                wild: false,
+            }],
+            paths: vec![DataPattern {
+                pattern: Some("/photo.png".into()),
+                kind: 0,
+            }],
+            mime_types: vec!["image/png".into()],
+        };
+        let scheme_with_prefix = Filter {
+            actions: vec!["android.intent.action.VIEW".into()],
+            categories: vec!["android.intent.category.DEFAULT".into()],
+            schemes: vec!["content".into()],
+            authorities: vec![DataAuthority {
+                host: Some("gallery".into()),
+                port: -1,
+                wild: false,
+            }],
+            paths: vec![DataPattern {
+                pattern: Some("/".into()),
+                kind: 1,
+            }],
+            mime_types: vec!["image/png".into()],
+        };
+        let content_intent = IntentFacts {
+            action: Some("android.intent.action.VIEW".into()),
+            data: Some("content://gallery/photo.png".into()),
+            mime_type: Some("image/png".into()),
+            ..Default::default()
+        };
+        assert_eq!(mime_only_with_auth.specificity(&content_intent), 1);
+        assert!(
+            scheme_with_prefix.specificity(&content_intent)
+                > mime_only_with_auth.specificity(&content_intent)
         );
     }
 }

@@ -60,8 +60,12 @@ pub fn map_art_code(code: &str) -> ErrorCode {
         "NO_TEXT" => ErrorCode::NoText,
         "INPUT_UNAVAILABLE" => ErrorCode::UnsupportedBackend,
         "RESOURCE_LIMIT" => ErrorCode::ResourceLimit,
-        // Bad request shape (caller bug).
-        "BAD_REQUEST" => ErrorCode::InvalidArgument,
+        // Bad request shape (caller bug), or a URL/intent no installed
+        // activity handles.
+        "BAD_REQUEST" | "START_NOT_FOUND" => ErrorCode::InvalidArgument,
+        // A captured request whose result can no longer reach its requester, or
+        // that already has an acknowledged one.
+        "PICKER_REQUESTER_GONE" | "PICKER_ALREADY_ANSWERED" => ErrorCode::InvalidArgument,
         // ADR-0029 item 4: a module operation the session refuses (attach of an
         // `at-launch` module, unknown profile, unmet `requires`). The message
         // names the refused module and the allowed alternative; the caller
@@ -99,6 +103,18 @@ pub fn is_known_art_code(code: &str) -> bool {
 /// Path of the session exit record inside an artifacts directory.
 pub fn session_exit_path(artifacts: &Path) -> PathBuf {
     artifacts.join("art-frames").join(SESSION_EXIT_FILE)
+}
+
+/// Name of the Google Play services probe record the session controller writes
+/// next to `session-exit.json` when the app probed GMS (S3).
+pub const GMS_PROBED_FILE: &str = "gms-probed.json";
+
+/// Read `<artifacts>/art-frames/gms-probed.json`: the Google Play services
+/// probes ACOS answered "absent". `None` when the app never probed (the common
+/// case), so a normal verdict carries nothing extra.
+pub fn read_gms_probed(artifacts: &Path) -> Option<Value> {
+    let text = std::fs::read_to_string(artifacts.join("art-frames").join(GMS_PROBED_FILE)).ok()?;
+    serde_json::from_str::<Value>(&text).ok()
 }
 
 /// Read `<artifacts>/art-frames/session-exit.json`, if the session wrote one.
@@ -550,6 +566,9 @@ mod tests {
             ("NO_FRESH_FRAME", ErrorCode::NoFreshFrame),
             ("ART_FATAL_CHECK", ErrorCode::AppCrashed),
             ("BAD_REQUEST", ErrorCode::InvalidArgument),
+            ("START_NOT_FOUND", ErrorCode::InvalidArgument),
+            ("PICKER_REQUESTER_GONE", ErrorCode::InvalidArgument),
+            ("PICKER_ALREADY_ANSWERED", ErrorCode::InvalidArgument),
             ("HOME_UNAVAILABLE", ErrorCode::UnsupportedAndroidApi),
             // ABIGATE: the launcher's pre-guest ABI gate is its own code, not a
             // guest death.

@@ -119,6 +119,13 @@ pub enum FieldOp {
     /// label, icon and icon filename this way). The nested list must be empty
     /// for an absent field.
     Cond(&'static [FieldOp]),
+    /// `ResolveInfo`'s component union: an `int` marker `0` (none), `1`
+    /// (`ActivityInfo`), `2` (`ServiceInfo`) or `3` (`ProviderInfo`) followed
+    /// by that component's payload (`ResolveInfo.writeToParcel`, API 34). The
+    /// value is a [`Value::Cond`] whose single body value is the component
+    /// parcelable; its class picks the marker on write, and the marker picks
+    /// the class on read.
+    ComponentUnion,
     /// A conditional group with a one-byte presence marker: the API-34
     /// `NotificationChannel`/`NotificationChannelGroup` write every nullable
     /// field as `writeByte(0|1)` and only then the payload. Same body rule as
@@ -485,6 +492,31 @@ pub static SPECS: &[ParcelableSpec] = &[
         ],
         verification: Verification::Full,
     },
+    // `SigningDetails.writeToParcel` (API 34, `SigningDetails.java:815`): a
+    // `writeBoolean(isUnknown)` (an unknown record stops there; ACOS never
+    // sends one, it replies a null `signingInfo` instead), the signer
+    // `Signature[]`, the signature-scheme version, `writeArraySet(mPublicKeys)`
+    // (ACOS sends the null set, `-1`) and the past-certificate `Signature[]`
+    // (the proof-of-rotation lineage, which `acos-apk` does not parse: null).
+    ParcelableSpec {
+        class: "android.content.pm.SigningDetails",
+        fields: &[
+            FieldOp::Bool,      // isUnknown
+            FieldOp::TypedArray("android.content.pm.Signature"), // mSignatures
+            FieldOp::Int,       // mSignatureSchemeVersion
+            FieldOp::ArraySet,  // mPublicKeys
+            FieldOp::TypedArray("android.content.pm.Signature"), // mPastSigningCertificates
+        ],
+        verification: Verification::Full,
+    },
+    // `SigningInfo.writeToParcel` (API 34): the one nested
+    // `mSigningDetails.writeToParcel`, which `PackageInfo` writes with
+    // `writeTypedObject` (the presence marker is `PackageInfo`'s `Cond`).
+    ParcelableSpec {
+        class: "android.content.pm.SigningInfo",
+        fields: &[FieldOp::Nested("android.content.pm.SigningDetails")],
+        verification: Verification::Full,
+    },
     // `ProviderInfo.writeToParcel` (API 34): the `ComponentInfo` prefix then
     // the provider fields (28 `Parcel.write*` calls).
     // `android.content.pm.Signature.writeToParcel`: one `writeByteArray`
@@ -662,16 +694,15 @@ pub static SPECS: &[ParcelableSpec] = &[
         verification: Verification::Full,
     },
     // `ResolveInfo.writeToParcel` (API 34): a component-type marker selects one
-    // of `ActivityInfo`/`ServiceInfo`/`ProviderInfo` (1/2/3), then an optional
-    // `IntentFilter`, then the scalar match metadata. ACOS models the launcher
-    // `ActivityInfo` branch (`Cond` writes the marker `1`); the `ServiceInfo`
-    // (`2`) and `ProviderInfo` (`3`) branches share the same marker slot and are
-    // not expressible with `Cond`. `IntentFilter` has no codec yet, so a present
-    // filter is a structured `UnsupportedParcelable`.
+    // of `ActivityInfo`/`ServiceInfo`/`ProviderInfo` (1/2/3; [`FieldOp::
+    // ComponentUnion`] writes the marker from the component's class), then an
+    // optional `IntentFilter`, then the scalar match metadata. A present
+    // `IntentFilter` is a structured `UnsupportedParcelable` (ACOS replies
+    // with the filter absent).
     ParcelableSpec {
         class: "android.content.pm.ResolveInfo",
         fields: &[
-            FieldOp::Cond(&[FieldOp::Nested("android.content.pm.ActivityInfo")]),
+            FieldOp::ComponentUnion,
             FieldOp::Cond(&[FieldOp::Nested("android.content.IntentFilter")]),
             FieldOp::Int,          // priority
             FieldOp::Int,          // preferredOrder
@@ -2900,6 +2931,25 @@ fn read_field(field: FieldOp, parcel: &mut Parcel) -> Result<Value> {
             }
             Value::Cond { present, values }
         }
+        FieldOp::ComponentUnion => {
+            let class = match parcel.read_int32()? {
+                0 => None,
+                1 => Some("android.content.pm.ActivityInfo"),
+                2 => Some("android.content.pm.ServiceInfo"),
+                3 => Some("android.content.pm.ProviderInfo"),
+                other => return Err(bad(format!("ResolveInfo component marker {other}"))),
+            };
+            match class {
+                Some(class) => Value::Cond {
+                    present: true,
+                    values: vec![Value::Parcelable(read_payload(class, parcel)?)],
+                },
+                None => Value::Cond {
+                    present: false,
+                    values: Vec::new(),
+                },
+            }
+        }
         FieldOp::BoolCond(fields) => {
             let present = parcel.read_bool()?;
             let mut values = Vec::new();
@@ -3284,6 +3334,31 @@ fn write_field(field: FieldOp, parcel: &mut Parcel, value: &Value) -> Result<()>
             _ => return Err(bad(format!("expected parcelable list, got {value:?}"))),
         },
         FieldOp::Dynamic => write_dynamic(parcel, expect_dynamic(value)?)?,
+        FieldOp::ComponentUnion => {
+            let Value::Cond { present, values } = value else {
+                return Err(bad(format!("expected a component union, got {value:?}")));
+            };
+            if !*present {
+                parcel.write_int32(0);
+                return Ok(());
+            }
+            let [component] = values.as_slice() else {
+                return Err(bad("a component union carries exactly one component"));
+            };
+            let payload = expect_parcelable(component)?;
+            let marker = match payload.class() {
+                Some("android.content.pm.ActivityInfo") => 1,
+                Some("android.content.pm.ServiceInfo") => 2,
+                Some("android.content.pm.ProviderInfo") => 3,
+                other => {
+                    return Err(bad(format!(
+                        "ResolveInfo cannot carry component class {other:?}"
+                    )))
+                }
+            };
+            parcel.write_int32(marker);
+            write_payload(parcel, payload)?;
+        }
         FieldOp::BoolCond(fields) => {
             let Value::Cond { present, values } = value else {
                 return Err(bad(format!("expected boolean conditional, got {value:?}")));
@@ -5368,7 +5443,7 @@ fn field_matches(field: FieldOp, call: &str) -> bool {
         FieldOp::Interface => call == "writeStrongInterface",
         // The presence marker is a `writeInt`; the branch body is invisible to a
         // linear scanner, so only the marker can be verified.
-        FieldOp::Cond(_) => call == "writeInt",
+        FieldOp::Cond(_) | FieldOp::ComponentUnion => call == "writeInt",
         FieldOp::ByteCond(_) => call == "writeByte",
         FieldOp::BoolCond(_) => call == "writeBoolean",
         FieldOp::CountedTyped(_) => call == "writeInt",
@@ -5409,6 +5484,14 @@ impl Verify {
 fn field_consumes(field: FieldOp, calls: &[String]) -> usize {
     let Some(first) = calls.first() else {
         return 0;
+    };
+    // The DEX scan collapses `ResolveInfo`'s three component branches to one
+    // marker + nested write, the shape the former single-branch `Cond` had.
+    let field = match field {
+        FieldOp::ComponentUnion => {
+            FieldOp::Cond(&[FieldOp::Nested("android.content.pm.ActivityInfo")])
+        }
+        other => other,
     };
     match field {
         FieldOp::BoolCond(inner) => {
