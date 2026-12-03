@@ -21,7 +21,9 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use acos_parcel::Parcel;
-use acos_services::ams::{AmsState, Extra, IntentFacts, START_NOT_FOUND, START_SUCCESS};
+use acos_services::ams::{
+    captured_start_code, AmsState, Extra, IntentFacts, START_NOT_FOUND, START_SUCCESS,
+};
 use acos_services::intents::{IntentState, CAPTURE_PACKAGE};
 
 /// The exact ClipData payload the framework wrote in the guest.
@@ -63,8 +65,18 @@ fn state_with_capture() -> Arc<Mutex<IntentState>> {
     let code = ams
         .start_activity(&send_facts(), 0, 0, -1)
         .expect("a SEND with no installed target is accepted by the capture target");
-    assert_eq!(code, START_SUCCESS);
+    assert_eq!(code, captured_start_code(1), "the reply names its capture");
     intents
+}
+
+#[test]
+fn a_host_originated_capture_gets_the_framework_success_code() {
+    let mut ams = AmsState::new();
+    ams.intents = Some(Arc::new(Mutex::new(IntentState::new())));
+    let code = ams
+        .start_activity_from_host(&send_facts(), 0, 0, -1)
+        .expect("captured");
+    assert_eq!(code, START_SUCCESS);
 }
 
 #[test]

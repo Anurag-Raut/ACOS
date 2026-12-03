@@ -72,6 +72,7 @@ pub struct Entry {
     pub stream_socket: Option<String>,
     pub has_home: Option<bool>,
     pub launch_token: Option<String>,
+    pub artifacts_dir: Option<String>,
 }
 
 impl Entry {
@@ -120,6 +121,11 @@ impl Entry {
         let has_home = doc.get("has_home").and_then(Value::as_bool);
         let launch_token = doc
             .get("launch_token")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let artifacts_dir = doc
+            .get("artifacts_dir")
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
             .map(str::to_string);
@@ -177,6 +183,7 @@ impl Entry {
                 .map(str::to_string),
             has_home,
             launch_token,
+            artifacts_dir,
         })
     }
 
@@ -250,6 +257,62 @@ pub enum OpenInputError {
     Replaced,
 }
 
+/// Failure reason when invoking a session control op (`open_url`, `pick_file`)
+/// from the `acos view` HTTP API.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServiceCtlError {
+    /// No live session exists in the registry for this `session_id`.
+    NotFound,
+    /// A newer guest replaced the watched `guest_gen` for this `session_id`.
+    Replaced,
+    /// Session is watch-only (e.g. `acos verify`) or has no interactive daemon socket.
+    WatchOnly,
+    /// Could not connect to or communicate with the session daemon.
+    Unavailable {
+        message: String,
+        /// The request reached the daemon but its outcome is unknown.
+        may_have_applied: bool,
+    },
+    /// The session daemon answered with a structured code/message.
+    Daemon {
+        code: String,
+        art_code: Option<String>,
+        message: String,
+        /// The error does not say whether the op ran (a timeout).
+        may_have_applied: bool,
+    },
+}
+
+impl ServiceCtlError {
+    /// `true` only when the op certainly did not run. A lost or timed-out
+    /// reply, and any error that can follow the op, answer `false`.
+    #[must_use]
+    pub fn is_definite_refusal(&self) -> bool {
+        match self {
+            Self::NotFound | Self::Replaced | Self::WatchOnly => true,
+            Self::Unavailable {
+                may_have_applied, ..
+            } => !may_have_applied,
+            Self::Daemon {
+                code,
+                may_have_applied,
+                ..
+            } => {
+                !may_have_applied
+                    && matches!(
+                        code.as_str(),
+                        "INVALID_ARGUMENT"
+                            | "BAD_REQUEST"
+                            | "UNSUPPORTED_ANDROID_API"
+                            | "UNSUPPORTED_BACKEND"
+                            | "INSUFFICIENT_HOST_EVIDENCE"
+                            | "PERMISSION_DENIED"
+                    )
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WatchError {
     /// No live session or stream socket exists for this `session_id`.
@@ -289,6 +352,8 @@ pub struct Hub {
     inner: Mutex<Inner>,
     #[cfg(test)]
     after_open_input_select: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    pub(super) after_ctl_guest_gen: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 struct Inner {
@@ -314,6 +379,8 @@ impl Hub {
             }),
             #[cfg(test)]
             after_open_input_select: Mutex::new(None),
+            #[cfg(test)]
+            after_ctl_guest_gen: Mutex::new(None),
         }
     }
 
@@ -594,6 +661,126 @@ impl Hub {
             inner.guest_gens.get(session_id).copied()?
         };
         self.open_input_checked(session_id, guest_gen).ok()
+    }
+
+    fn resolve_ctl_target(
+        &self,
+        session_id: &str,
+        expected_guest_gen: Option<u64>,
+    ) -> Result<(Entry, String, u64), ServiceCtlError> {
+        let mut inner = self.inner.lock().expect("hub");
+        self.refresh_locked(&mut inner);
+        let entry = inner
+            .entries
+            .get(session_id)
+            .ok_or(ServiceCtlError::NotFound)?
+            .clone();
+        let current = inner.guest_gens.get(session_id).copied().unwrap_or(0);
+        if let Some(expected) = expected_guest_gen {
+            if expected != current {
+                return Err(ServiceCtlError::Replaced);
+            }
+        }
+        if entry.watch_only {
+            return Err(ServiceCtlError::WatchOnly);
+        }
+        let Some(socket) = entry.serve_socket.clone() else {
+            return Err(ServiceCtlError::WatchOnly);
+        };
+        Ok((entry, socket, current))
+    }
+
+    /// The guest generation a control request without `g` is bound to: the one
+    /// live now. Refuses watch-only or stale sessions.
+    pub fn ctl_guest_gen(
+        &self,
+        session_id: &str,
+        expected_guest_gen: Option<u64>,
+    ) -> Result<u64, ServiceCtlError> {
+        let (_, _, guest_gen) = self.resolve_ctl_target(session_id, expected_guest_gen)?;
+        #[cfg(test)]
+        if let Some(hook) = self
+            .after_ctl_guest_gen
+            .lock()
+            .expect("test hook")
+            .take()
+        {
+            hook();
+        }
+        Ok(guest_gen)
+    }
+
+    /// Host-local directory where `acos view` stages files uploaded for
+    /// `/api/picker/<session_id>`. Refuses watch-only or stale sessions before
+    /// creating any files.
+    pub fn picker_upload_dir(
+        &self,
+        session_id: &str,
+        expected_guest_gen: Option<u64>,
+    ) -> Result<(PathBuf, u64), ServiceCtlError> {
+        let (entry, _, guest_gen) = self.resolve_ctl_target(session_id, expected_guest_gen)?;
+        let dir = if let Some(artifacts) = entry.artifacts_dir.as_deref() {
+            PathBuf::from(artifacts).join("picker")
+        } else {
+            let safe_sid: String = session_id
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let safe_sid = if safe_sid.is_empty() || safe_sid == "." || safe_sid == ".." {
+                "session".to_string()
+            } else {
+                safe_sid
+            };
+            self.dir.join("picker-uploads").join(safe_sid)
+        };
+        Ok((dir, guest_gen))
+    }
+
+    /// Invoke `acos_service_ctl` against the session's `acos serve` daemon
+    /// socket (checking `watch_only`, `guest_gen`, and peer UID).
+    pub fn service_ctl(
+        &self,
+        session_id: &str,
+        expected_guest_gen: Option<u64>,
+        module: &str,
+        op: &str,
+        args: Value,
+    ) -> Result<Value, ServiceCtlError> {
+        let (entry, socket, _) = self.resolve_ctl_target(session_id, expected_guest_gen)?;
+        let mut conn = DaemonConn::connect(&socket)
+            .map_err(|(_code, message)| ServiceCtlError::Unavailable {
+                message,
+                may_have_applied: false,
+            })?;
+        // Deep-link / picker operations may wait up to ~3s for guest ack or
+        // frame advance, so give the daemon read timeout ample headroom.
+        let _ = conn
+            .reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(15)));
+        let req_id = format!("view_ctl_{}", live_registry::now_ms());
+        let mut daemon_args = json!({
+            "base": {
+                "request_id": req_id,
+                "session_id": session_id,
+            },
+            "module": module,
+            "op": op,
+            "args": args,
+        });
+        // The daemon re-checks this before dispatch: the id may be replaced
+        // between the check above and the call.
+        if let Some(token) = entry.launch_token.as_deref() {
+            daemon_args["expected_launch_token"] = json!(token);
+        }
+        conn.call("acos_service_ctl", daemon_args)
+            .map_err(map_service_ctl_call_err)
     }
 
     /// Resolve a live session's registry entry and `serve_socket` while
@@ -1905,14 +2092,53 @@ enum DaemonCallErr {
     /// the input may already have fired.
     PostWriteAmbiguous(String, String),
     /// Daemon explicitly returned a structured error envelope (definite rejection).
-    DaemonRejected(String, String),
+    DaemonRejected {
+        code: String,
+        art_code: Option<String>,
+        message: String,
+    },
 }
 
 impl DaemonCallErr {
     fn into_outcome(self) -> (String, String, bool) {
         match self {
-            Self::WriteFailed(c, m) | Self::DaemonRejected(c, m) => (c, m, false),
+            Self::WriteFailed(c, m) => (c, m, false),
+            Self::DaemonRejected { code, message, .. } => (code, message, false),
             Self::PostWriteAmbiguous(c, m) => (c, m, true),
+        }
+    }
+}
+
+fn map_service_ctl_call_err(err: DaemonCallErr) -> ServiceCtlError {
+    match err {
+        DaemonCallErr::WriteFailed(_, message) => ServiceCtlError::Unavailable {
+            message,
+            may_have_applied: false,
+        },
+        other => {
+            let art_code = match &other {
+                DaemonCallErr::DaemonRejected { art_code, .. } => art_code.clone(),
+                _ => None,
+            };
+            let (code, message, may_have_applied) = other.into_outcome();
+            if code == "SESSION_REPLACED" {
+                ServiceCtlError::Replaced
+            } else if code == "SESSION_NOT_FOUND" {
+                ServiceCtlError::NotFound
+            } else if matches!(code.as_str(), "INPUT_UNAVAILABLE" | "IO_ERROR" | "EOF") {
+                let may_have_applied = may_have_applied || code != "INPUT_UNAVAILABLE";
+                ServiceCtlError::Unavailable {
+                    message,
+                    may_have_applied,
+                }
+            } else {
+                ServiceCtlError::Daemon {
+                    code,
+                    art_code,
+                    message,
+                    may_have_applied,
+                }
+            }
         }
     }
 }
@@ -2047,6 +2273,10 @@ impl DaemonConn {
                     .unwrap_or("INPUT_FAILED")
                     .to_string()
             };
+            let art_code = envelope
+                .pointer("/error/details/art_code")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             let message = envelope
                 .pointer("/error/message")
                 .and_then(Value::as_str)
@@ -2058,7 +2288,11 @@ impl DaemonConn {
             if code == "TIMEOUT" || code == "APP_NOT_RESPONDING" {
                 Err(DaemonCallErr::PostWriteAmbiguous(code, message))
             } else {
-                Err(DaemonCallErr::DaemonRejected(code, message))
+                Err(DaemonCallErr::DaemonRejected {
+                    code,
+                    art_code,
+                    message,
+                })
             }
         }
     }
@@ -3846,6 +4080,7 @@ mod tests {
             stream_socket: Some(socket.display().to_string()),
             has_home: Some(false),
             launch_token: None,
+            artifacts_dir: None,
         };
         crate::live_registry::LiveRegistry::at(dir.to_path_buf())
             .write(&entry)
@@ -4191,6 +4426,7 @@ mod tests {
             stream_socket: stream_socket.map(|p| p.display().to_string()),
             has_home: Some(false),
             launch_token: None,
+            artifacts_dir: None,
         };
         crate::live_registry::LiveRegistry::at(dir.to_path_buf())
             .write(&entry)
@@ -4521,6 +4757,7 @@ mod tests {
                 stream_socket: None,
                 has_home: Some(false),
                 launch_token: Some(token.to_string()),
+                artifacts_dir: None,
             };
             crate::live_registry::LiveRegistry::at(registry.clone())
                 .write(&entry)
@@ -7525,5 +7762,49 @@ mod tests {
         drop(client);
         drop(vclient);
         let _ = std::fs::remove_dir_all(&registry);
+    }
+
+    #[test]
+    fn service_ctl_preserves_write_failed_as_definite_refusal_and_keeps_post_write_ambiguous() {
+        let (client_end, peer_end) = UnixStream::pair().expect("unix pair");
+        drop(peer_end);
+        let writer = client_end.try_clone().expect("clone");
+        let mut conn = DaemonConn {
+            socket_path: String::new(),
+            writer,
+            reader: BufReader::new(client_end),
+            next_id: 1,
+        };
+        let err = conn
+            .call("acos_service_ctl", json!({"module": "intents", "op": "pick_file"}))
+            .expect_err("closed peer before write must fail");
+        assert!(matches!(err, DaemonCallErr::WriteFailed(ref c, _) if c == "IO_ERROR"));
+        let mapped = map_service_ctl_call_err(err);
+        assert!(
+            matches!(mapped, ServiceCtlError::Unavailable { may_have_applied: false, .. }),
+            "{mapped:?}"
+        );
+        assert!(mapped.is_definite_refusal());
+
+        let post_write = map_service_ctl_call_err(DaemonCallErr::PostWriteAmbiguous(
+            "EOF".to_string(),
+            "daemon closed socket".to_string(),
+        ));
+        assert!(
+            matches!(post_write, ServiceCtlError::Unavailable { may_have_applied: true, .. }),
+            "{post_write:?}"
+        );
+        assert!(!post_write.is_definite_refusal());
+
+        let daemon_io = map_service_ctl_call_err(DaemonCallErr::DaemonRejected {
+            code: "IO_ERROR".to_string(),
+            art_code: None,
+            message: "daemon reported io error".to_string(),
+        });
+        assert!(
+            matches!(daemon_io, ServiceCtlError::Unavailable { may_have_applied: true, .. }),
+            "{daemon_io:?}"
+        );
+        assert!(!daemon_io.is_definite_refusal());
     }
 }
