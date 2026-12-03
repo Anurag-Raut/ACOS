@@ -1262,9 +1262,12 @@ Two session-specific hints worth memorising:
   refused with the launch call in the message.
   `acos_capabilities {"session_id": "..."}` shows one session's attached set.
 
-* **Google Play services are absent, and ACOS says so like a phone without them.**
-  No session has `com.google.android.gms`, `com.android.vending` or
-  `com.google.android.gsf`, and nothing fakes them. The framework answers as stock
+* **Google Play services are absent by default, and ACOS says so like a phone without them.**
+  By default, sessions have no `com.google.android.gms`, `com.android.vending` or
+  `com.google.android.gsf`, and nothing fakes them (if a session installs a
+  GMS/microG package — for example via `--extra-apk` — queries for that
+  installed package are answered normally from the session package table and are
+  not counted as absent). When absent, the framework answers as stock
   Android does: `getPackageInfo`/`getApplicationInfo` throw `NameNotFoundException`,
   `resolveService` is `null`, `queryIntentServices`/`queryBroadcastReceivers` are
   empty, `checkSignatures` is `SIGNATURE_UNKNOWN_PACKAGE` (-4), `getInstalledPackages`
@@ -1276,8 +1279,10 @@ Two session-specific hints worth memorising:
   `PLAY_STORE_NOT_FOUND`, `FirebaseMessaging.getToken()` does not produce a token).
   Play Integrity, Billing and real FCM delivery are not available; an app that
   hard-requires GMS stays on its own error screen.
-  When an app probes any of those packages, or a GMS/Play action such as
-  `com.google.android.c2dm.intent.REGISTER`, ACOS counts it as **`gms_probed`**
+  When an app probes any of those packages while absent, or a GMS/Play action
+  such as `com.google.android.c2dm.intent.REGISTER` that resolves to nothing
+  (probes targeting an installed GMS/microG package are answered normally and are
+  not counted as absent probes), ACOS counts it as **`gms_probed`**
   (packages, actions and the Android API used): the first probe raises one
   `info_only` capability prompt ("app probed Google Play services; ACOS answered
   absent, as a phone without GMS would"; no option to turn on, because nothing is

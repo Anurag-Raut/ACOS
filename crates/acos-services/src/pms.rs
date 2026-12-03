@@ -36,6 +36,7 @@ use crate::value::{Bundle, Parcelable, Value};
 /// `generateActivityInfo`/`generateServiceInfo`/`generateProviderInfo` copy it
 /// into the reply only when this flag is set (`PackageParser.copyNeeded`).
 pub const GET_META_DATA: i64 = 0x0000_0080;
+pub const MATCH_DISABLED_COMPONENTS: i64 = 0x0000_0200;
 
 /// The typed PMS description most recently produced by the service.
 ///
@@ -496,6 +497,16 @@ impl ActivityInfo {
     /// `PackageParser.generateActivityInfo`.
     #[must_use]
     pub fn to_parcelable_with_flags(&self, app: &AppInfo, flags: i64) -> Parcelable {
+        self.to_parcelable_with_flags_and_enabled(app, flags, true)
+    }
+
+    #[must_use]
+    pub fn to_parcelable_with_flags_and_enabled(
+        &self,
+        app: &AppInfo,
+        flags: i64,
+        enabled: bool,
+    ) -> Parcelable {
         Parcelable::ordered(
             "android.content.pm.ActivityInfo",
             vec![
@@ -513,7 +524,7 @@ impl ActivityInfo {
                 Value::Str8(None),                                      // splitName
                 Value::StringArray(None),                               // attributionTags
                 Value::Int(0),                                          // descriptionRes
-                Value::Int(1),                                          // enabled
+                Value::Int(i32::from(enabled)),                         // enabled
                 Value::Int(i32::from(self.exported)),
                 Value::Int(0), // directBootAware
                 Value::Int(self.theme),
@@ -690,6 +701,16 @@ impl ServiceInfo {
     /// `PackageParser.generateServiceInfo`.
     #[must_use]
     pub fn to_parcelable_with_flags(&self, app: &AppInfo, flags: i64) -> Parcelable {
+        self.to_parcelable_with_flags_and_enabled(app, flags, true)
+    }
+
+    #[must_use]
+    pub fn to_parcelable_with_flags_and_enabled(
+        &self,
+        app: &AppInfo,
+        flags: i64,
+        enabled: bool,
+    ) -> Parcelable {
         Parcelable::ordered(
             "android.content.pm.ServiceInfo",
             vec![
@@ -708,7 +729,7 @@ impl ServiceInfo {
                 Value::Str8(None),        // splitName
                 Value::StringArray(None), // attributionTags
                 Value::Int(0),            // descriptionRes
-                Value::Int(1),            // enabled
+                Value::Int(i32::from(enabled)), // enabled
                 Value::Int(i32::from(self.exported)),
                 Value::Int(0), // directBootAware
                 // ServiceInfo
@@ -1963,6 +1984,16 @@ impl PmsState {
             .unwrap_or(Self::COMPONENT_ENABLED_STATE_DEFAULT)
     }
 
+    #[must_use]
+    pub fn is_component_enabled(&self, package: &str, class: &str) -> bool {
+        !matches!(
+            self.component_setting(package, class),
+            Self::COMPONENT_ENABLED_STATE_DISABLED
+                | Self::COMPONENT_ENABLED_STATE_DISABLED_USER
+                | Self::COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED
+        )
+    }
+
     /// Record a `setComponentEnabledSetting` override. Returns `false` (and
     /// changes nothing) when `new_state` is not one of the five stock values
     /// `PackageManagerService` accepts — the framework throws
@@ -2607,12 +2638,20 @@ impl ServiceObject for PmsService {
             // matching service is a `ResolveInfo` carrying its `ServiceInfo`
             // (component marker `2`), a receiver one carrying an `ActivityInfo`.
             "resolveService" | "queryIntentServices" | "queryIntentReceivers" => {
-                let intent = args
+                let mut intent = args
                     .first()
                     .and_then(Value::as_parcelable)
                     .map(crate::ams::IntentFacts::from_parcelable)
                     .unwrap_or_default();
+                if intent.component.is_none() && intent.mime_type.is_none() {
+                    intent.mime_type = args
+                        .get(1)
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
                 let flags = args.get(2).and_then(Value::as_long).unwrap_or(0);
+                let include_disabled = (flags & MATCH_DISABLED_COMPONENTS) != 0;
                 let db = crate::ams::ManifestDb {
                     packages: state.packages.iter().map(|r| r.manifest.clone()).collect(),
                 };
@@ -2624,6 +2663,10 @@ impl ServiceObject for PmsService {
                 };
                 let mut infos: Vec<Parcelable> = Vec::new();
                 for declared in declared {
+                    let enabled = state.is_component_enabled(&declared.package, &declared.class);
+                    if !enabled && !include_disabled {
+                        continue;
+                    }
                     let Some(record) = state.lookup(Some(&declared.package)) else {
                         continue;
                     };
@@ -2641,7 +2684,7 @@ impl ServiceObject for PmsService {
                             parent_activity_name: String::new(),
                             meta_data: Vec::new(),
                         }
-                        .to_parcelable_with_flags(&record.app, flags)
+                        .to_parcelable_with_flags_and_enabled(&record.app, flags, enabled)
                     } else {
                         let Some(service) = record
                             .services
@@ -2650,7 +2693,7 @@ impl ServiceObject for PmsService {
                         else {
                             continue;
                         };
-                        service.to_parcelable_with_flags(&record.app, flags)
+                        service.to_parcelable_with_flags_and_enabled(&record.app, flags, enabled)
                     };
                     infos.push(resolve_info_parcelable(component, system));
                 }
@@ -3034,5 +3077,363 @@ mod tests {
         let text = format!("{fields:?}");
         assert!(text.contains("dev.acos.fixtures.helloviews"), "missing hello-views: {text}");
         assert!(!text.contains("com.acos.launcher"), "HOME-only launcher must not match CATEGORY_LAUNCHER: {text}");
+    }
+
+    fn pms_method(name: &str) -> acos_aidl::MethodInfo {
+        acos_aidl::lookup_by_name("android.content.pm.IPackageManager", name)
+            .expect("IPackageManager method")
+            .clone()
+    }
+
+    fn service_receiver_test_state() -> PmsState {
+        let mut state = PmsState::new();
+        let pkg = state.primary().app.package_name.clone();
+        let process = state.primary().app.process_name.clone();
+        state.primary_mut().services = vec![
+            ServiceInfo {
+                name: format!("{pkg}.MimeService"),
+                package_name: pkg.clone(),
+                process_name: process.clone(),
+                permission: String::new(),
+                exported: true,
+                flags: 0,
+                foreground_service_type: 0,
+                meta_data: Vec::new(),
+            },
+            ServiceInfo {
+                name: format!("{pkg}.OtherService"),
+                package_name: pkg.clone(),
+                process_name: process,
+                permission: String::new(),
+                exported: true,
+                flags: 0,
+                foreground_service_type: 0,
+                meta_data: Vec::new(),
+            },
+        ];
+        state.primary_mut().manifest.services = vec![
+            crate::ams::DeclaredComponent {
+                package: pkg.clone(),
+                class: format!("{pkg}.MimeService"),
+                exported: true,
+                launch_mode: 0,
+                filters: vec![crate::ams::Filter {
+                    actions: vec![format!("{pkg}.HANDLE")],
+                    mime_types: vec!["text/plain".into()],
+                    ..crate::ams::Filter::default()
+                }],
+            },
+            crate::ams::DeclaredComponent {
+                package: pkg.clone(),
+                class: format!("{pkg}.OtherService"),
+                exported: true,
+                launch_mode: 0,
+                filters: vec![crate::ams::Filter {
+                    actions: vec![format!("{pkg}.OTHER")],
+                    ..crate::ams::Filter::default()
+                }],
+            },
+        ];
+        state.primary_mut().manifest.receivers = vec![crate::ams::DeclaredComponent {
+            package: pkg.clone(),
+            class: format!("{pkg}.MimeReceiver"),
+            exported: true,
+            launch_mode: 0,
+            filters: vec![crate::ams::Filter {
+                actions: vec![format!("{pkg}.HANDLE")],
+                mime_types: vec!["text/plain".into()],
+                ..crate::ams::Filter::default()
+            }],
+        }];
+        state
+    }
+
+    fn resolve_info_component(ri: &Parcelable) -> &Parcelable {
+        let Some(Value::Cond {
+            present: true,
+            values,
+        }) = ri.field(0)
+        else {
+            panic!("ResolveInfo missing component: {ri:?}");
+        };
+        let Some(Value::Parcelable(component)) = values.first() else {
+            panic!("ResolveInfo component missing payload: {values:?}");
+        };
+        component
+    }
+
+    #[test]
+    fn service_and_receiver_queries_use_resolved_type_arg_when_intent_type_absent() {
+        let state = service_receiver_test_state();
+        let pkg = state.primary().app.package_name.clone();
+        let mut svc = PmsService::new(Arc::new(Mutex::new(state)), crate::host::Wiring::default());
+
+        let content_intent = crate::ams::IntentFacts {
+            action: Some(format!("{pkg}.HANDLE")),
+            data: Some(format!("content://{pkg}.files/item/1")),
+            ..crate::ams::IntentFacts::default()
+        };
+        let args = vec![
+            Value::TypedObject(content_intent.to_parcelable()),
+            Value::Str(Some("text/plain".into())),
+            Value::Long(0),
+            Value::Int(0),
+        ];
+
+        let resolved = svc
+            .call(
+                "android.content.pm.IPackageManager",
+                &pms_method("resolveService"),
+                &args,
+            )
+            .expect("resolveService");
+        let Value::TypedObject(ri) = &resolved.reply[0] else {
+            panic!("expected ResolveInfo: {:?}", resolved.reply);
+        };
+        assert_eq!(
+            resolve_info_component(ri).field(0).and_then(Value::as_str),
+            Some(format!("{pkg}.MimeService").as_str())
+        );
+
+        let services = svc
+            .call(
+                "android.content.pm.IPackageManager",
+                &pms_method("queryIntentServices"),
+                &args,
+            )
+            .expect("queryIntentServices");
+        let Value::TypedObject(svc_slice) = &services.reply[0] else {
+            panic!("expected ParceledListSlice");
+        };
+        assert_eq!(
+            parcelable::parceled_list_items(svc_slice)
+                .expect("items")
+                .len(),
+            1
+        );
+
+        let receivers = svc
+            .call(
+                "android.content.pm.IPackageManager",
+                &pms_method("queryIntentReceivers"),
+                &args,
+            )
+            .expect("queryIntentReceivers");
+        let Value::TypedObject(rcv_slice) = &receivers.reply[0] else {
+            panic!("expected ParceledListSlice");
+        };
+        let rcv_items = parcelable::parceled_list_items(rcv_slice).expect("items");
+        assert_eq!(rcv_items.len(), 1);
+        let Value::Parcelable(rcv_ri) = &rcv_items[0] else {
+            panic!("ResolveInfo");
+        };
+        assert_eq!(
+            resolve_info_component(rcv_ri)
+                .field(0)
+                .and_then(Value::as_str),
+            Some(format!("{pkg}.MimeReceiver").as_str())
+        );
+
+        let explicit = crate::ams::IntentFacts::explicit(&pkg, format!("{pkg}.OtherService"));
+        let explicit_reply = svc
+            .call(
+                "android.content.pm.IPackageManager",
+                &pms_method("resolveService"),
+                &[
+                    Value::TypedObject(explicit.to_parcelable()),
+                    Value::Str(Some("image/png".into())),
+                    Value::Long(0),
+                    Value::Int(0),
+                ],
+            )
+            .expect("explicit resolveService");
+        let Value::TypedObject(exp_ri) = &explicit_reply.reply[0] else {
+            panic!("expected ResolveInfo");
+        };
+        assert_eq!(
+            resolve_info_component(exp_ri)
+                .field(0)
+                .and_then(Value::as_str),
+            Some(format!("{pkg}.OtherService").as_str())
+        );
+
+        let with_intent_mime = crate::ams::IntentFacts {
+            action: Some(format!("{pkg}.HANDLE")),
+            mime_type: Some("image/png".into()),
+            ..crate::ams::IntentFacts::default()
+        };
+        let no_override = svc
+            .call(
+                "android.content.pm.IPackageManager",
+                &pms_method("resolveService"),
+                &[
+                    Value::TypedObject(with_intent_mime.to_parcelable()),
+                    Value::Str(Some("text/plain".into())),
+                    Value::Long(0),
+                    Value::Int(0),
+                ],
+            )
+            .expect("intent mime_type preserved");
+        assert_eq!(no_override.reply[0], Value::TypedObject(Parcelable::Null));
+    }
+
+    #[test]
+    fn service_and_receiver_queries_honor_component_enabled_settings() {
+        let mut state = service_receiver_test_state();
+        let pkg = state.primary().app.package_name.clone();
+        let mime_svc = format!("{pkg}.MimeService");
+        let other_svc = format!("{pkg}.OtherService");
+        let mime_rcv = format!("{pkg}.MimeReceiver");
+        state.set_component_setting(&pkg, &mime_svc, PmsState::COMPONENT_ENABLED_STATE_DISABLED);
+        state.set_component_setting(
+            &pkg,
+            &mime_rcv,
+            PmsState::COMPONENT_ENABLED_STATE_DISABLED_USER,
+        );
+        let mut svc = PmsService::new(Arc::new(Mutex::new(state)), crate::host::Wiring::default());
+
+        let handle_intent = crate::ams::IntentFacts {
+            action: Some(format!("{pkg}.HANDLE")),
+            mime_type: Some("text/plain".into()),
+            ..crate::ams::IntentFacts::default()
+        };
+        let default_args = vec![
+            Value::TypedObject(handle_intent.to_parcelable()),
+            Value::Str(None),
+            Value::Long(0),
+            Value::Int(0),
+        ];
+        let with_disabled_args = vec![
+            Value::TypedObject(handle_intent.to_parcelable()),
+            Value::Str(None),
+            Value::Long(MATCH_DISABLED_COMPONENTS),
+            Value::Int(0),
+        ];
+
+        let resolved_default = svc
+            .call(
+                "android.content.pm.IPackageManager",
+                &pms_method("resolveService"),
+                &default_args,
+            )
+            .expect("resolveService default");
+        assert_eq!(
+            resolved_default.reply[0],
+            Value::TypedObject(Parcelable::Null)
+        );
+
+        let services_default = svc
+            .call(
+                "android.content.pm.IPackageManager",
+                &pms_method("queryIntentServices"),
+                &default_args,
+            )
+            .expect("queryIntentServices default");
+        let Value::TypedObject(svc_default_slice) = &services_default.reply[0] else {
+            panic!("slice");
+        };
+        assert!(parcelable::parceled_list_items(svc_default_slice)
+            .expect("items")
+            .is_empty());
+
+        let receivers_default = svc
+            .call(
+                "android.content.pm.IPackageManager",
+                &pms_method("queryIntentReceivers"),
+                &default_args,
+            )
+            .expect("queryIntentReceivers default");
+        let Value::TypedObject(rcv_default_slice) = &receivers_default.reply[0] else {
+            panic!("slice");
+        };
+        assert!(parcelable::parceled_list_items(rcv_default_slice)
+            .expect("items")
+            .is_empty());
+
+        let enabled_other = svc
+            .call(
+                "android.content.pm.IPackageManager",
+                &pms_method("resolveService"),
+                &[
+                    Value::TypedObject(
+                        crate::ams::IntentFacts::action(format!("{pkg}.OTHER")).to_parcelable(),
+                    ),
+                    Value::Str(None),
+                    Value::Long(0),
+                    Value::Int(0),
+                ],
+            )
+            .expect("enabled service preserved");
+        let Value::TypedObject(other_ri) = &enabled_other.reply[0] else {
+            panic!("ResolveInfo");
+        };
+        assert_eq!(
+            resolve_info_component(other_ri)
+                .field(0)
+                .and_then(Value::as_str),
+            Some(other_svc.as_str())
+        );
+        assert_eq!(
+            resolve_info_component(other_ri)
+                .field(14)
+                .and_then(Value::as_int),
+            Some(1)
+        );
+
+        let resolved_incl = svc
+            .call(
+                "android.content.pm.IPackageManager",
+                &pms_method("resolveService"),
+                &with_disabled_args,
+            )
+            .expect("resolveService MATCH_DISABLED_COMPONENTS");
+        let Value::TypedObject(ri) = &resolved_incl.reply[0] else {
+            panic!("ResolveInfo");
+        };
+        let svc_comp = resolve_info_component(ri);
+        assert_eq!(
+            svc_comp.field(0).and_then(Value::as_str),
+            Some(mime_svc.as_str())
+        );
+        assert_eq!(svc_comp.field(14).and_then(Value::as_int), Some(0));
+
+        let services_incl = svc
+            .call(
+                "android.content.pm.IPackageManager",
+                &pms_method("queryIntentServices"),
+                &with_disabled_args,
+            )
+            .expect("queryIntentServices MATCH_DISABLED_COMPONENTS");
+        let Value::TypedObject(svc_incl_slice) = &services_incl.reply[0] else {
+            panic!("slice");
+        };
+        assert_eq!(
+            parcelable::parceled_list_items(svc_incl_slice)
+                .expect("items")
+                .len(),
+            1
+        );
+
+        let receivers_incl = svc
+            .call(
+                "android.content.pm.IPackageManager",
+                &pms_method("queryIntentReceivers"),
+                &with_disabled_args,
+            )
+            .expect("queryIntentReceivers MATCH_DISABLED_COMPONENTS");
+        let Value::TypedObject(rcv_incl_slice) = &receivers_incl.reply[0] else {
+            panic!("slice");
+        };
+        let rcv_items = parcelable::parceled_list_items(rcv_incl_slice).expect("items");
+        assert_eq!(rcv_items.len(), 1);
+        let Value::Parcelable(rcv_ri) = &rcv_items[0] else {
+            panic!("ResolveInfo");
+        };
+        let rcv_comp = resolve_info_component(rcv_ri);
+        assert_eq!(
+            rcv_comp.field(0).and_then(Value::as_str),
+            Some(mime_rcv.as_str())
+        );
+        assert_eq!(rcv_comp.field(14).and_then(Value::as_int), Some(0));
     }
 }
