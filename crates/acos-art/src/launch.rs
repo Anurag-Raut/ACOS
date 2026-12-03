@@ -3776,7 +3776,7 @@ pub(crate) fn launch_session(
         } else {
             None
         };
-    write_gms_probed(&out, &live.prompts);
+    write_gms_probed(&out, &live.prompts)?;
     write_session_exit(
         &out,
         &result,
@@ -3804,7 +3804,7 @@ fn clear_stale_gms_probed(out: &Path) {
 fn write_gms_probed(
     out: &Path,
     prompts: &Arc<std::sync::Mutex<acos_services::capability_prompts::CapabilityPromptState>>,
-) {
+) -> Result<()> {
     let log = prompts
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -3812,16 +3812,21 @@ fn write_gms_probed(
         .clone();
     let Some(mut doc) = log.to_json() else {
         clear_stale_gms_probed(out);
-        return;
+        return Ok(());
     };
     if let (Some(object), Some(note)) = (doc.as_object_mut(), log.verdict_note()) {
         object.insert("note".into(), serde_json::json!(note));
     }
-    let _ = fs::create_dir_all(out);
-    let _ = fs::write(
-        out.join(GMS_PROBED_FILE),
-        serde_json::to_vec_pretty(&doc).unwrap_or_default(),
-    );
+    fs::create_dir_all(out)?;
+    let bytes = serde_json::to_vec_pretty(&doc)
+        .map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
+    let dest = out.join(GMS_PROBED_FILE);
+    let tmp = out.join(format!(".{GMS_PROBED_FILE}.tmp.{}", std::process::id()));
+    if let Err(e) = fs::write(&tmp, &bytes).and_then(|()| fs::rename(&tmp, &dest)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(Error::Io(e));
+    }
+    Ok(())
 }
 
 /// Write the native-crash record next to the session exit record.
@@ -15897,19 +15902,23 @@ public final class ConcurrentRecordDriver {
             "com.google.android.gms",
             1,
         );
-        write_gms_probed(&dir, &probed);
+        write_gms_probed(&dir, &probed).expect("write gms-probed");
         assert!(dir.join(GMS_PROBED_FILE).is_file());
 
         clear_stale_gms_probed(&dir);
         assert!(!dir.join(GMS_PROBED_FILE).exists());
 
-        write_gms_probed(&dir, &probed);
+        write_gms_probed(&dir, &probed).expect("rewrite gms-probed");
         assert!(dir.join(GMS_PROBED_FILE).is_file());
         let empty = Arc::new(std::sync::Mutex::new(
             acos_services::capability_prompts::CapabilityPromptState::new(),
         ));
-        write_gms_probed(&dir, &empty);
+        write_gms_probed(&dir, &empty).expect("clear gms-probed");
         assert!(!dir.join(GMS_PROBED_FILE).exists());
+
+        let blocked = dir.join("not-a-dir");
+        fs::write(&blocked, b"file").expect("create blocking file");
+        assert!(write_gms_probed(&blocked, &probed).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
