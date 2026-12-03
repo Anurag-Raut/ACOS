@@ -3776,7 +3776,7 @@ pub(crate) fn launch_session(
         } else {
             None
         };
-    write_gms_probed(&out, &live.prompts)?;
+    let probe_write = write_gms_probed(&out, &live.prompts);
     write_session_exit(
         &out,
         &result,
@@ -3785,6 +3785,7 @@ pub(crate) fn launch_session(
         crash_path.as_deref(),
         kept_run_dir.as_deref(),
     );
+    probe_write?;
     Ok(result)
 }
 
