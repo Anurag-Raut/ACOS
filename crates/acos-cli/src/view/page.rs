@@ -1591,10 +1591,10 @@ function showCapabilityPrompt(prompt) {
   }
   const opts = Array.isArray(prompt.options) ? prompt.options : [];
   const isPicker = opts.some((o) => o && (o.kind === "file_picker" || o.kind === "cancel_picker"));
-  const isInfo = prompt.trigger === "intent_captured";
+  const isInfo = prompt.trigger === "intent_captured" || prompt.trigger === "gms_probed";
   const card = el("div", "cap-card" + (isInfo ? " info" : ""));
   const head = el("div", "cap-head");
-  const badgeLabel = isPicker ? "file picker" : (isInfo ? "external intent" : "capability off");
+  const badgeLabel = prompt.trigger === "gms_probed" ? "gms absent" : isPicker ? "file picker" : (isInfo ? "external intent" : "capability off");
   head.appendChild(el("span", "cap-badge", badgeLabel));
   head.appendChild(el("div", "cap-title", prompt.title || "Capability needed"));
   const closeBtn = el("button", "cap-x", "×");

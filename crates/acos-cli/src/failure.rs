@@ -105,6 +105,18 @@ pub fn session_exit_path(artifacts: &Path) -> PathBuf {
     artifacts.join("art-frames").join(SESSION_EXIT_FILE)
 }
 
+/// Name of the Google Play services probe record the session controller writes
+/// next to `session-exit.json` when the app probed GMS (S3).
+pub const GMS_PROBED_FILE: &str = "gms-probed.json";
+
+/// Read `<artifacts>/art-frames/gms-probed.json`: the Google Play services
+/// probes ACOS answered "absent". `None` when the app never probed (the common
+/// case), so a normal verdict carries nothing extra.
+pub fn read_gms_probed(artifacts: &Path) -> Option<Value> {
+    let text = std::fs::read_to_string(artifacts.join("art-frames").join(GMS_PROBED_FILE)).ok()?;
+    serde_json::from_str::<Value>(&text).ok()
+}
+
 /// Read `<artifacts>/art-frames/session-exit.json`, if the session wrote one.
 pub fn read_session_exit(artifacts: &Path) -> Option<Value> {
     let path = session_exit_path(artifacts);
