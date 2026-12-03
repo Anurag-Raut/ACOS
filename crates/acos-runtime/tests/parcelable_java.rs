@@ -833,6 +833,7 @@ fn real_java_write_to_parcel_matches_the_rust_codec() {
         first_install_time: 0,
         last_update_time: 0,
         signatures: vec![cert],
+        signature_scheme: 0,
     };
     let pkg_bytes = encoded(&pkg.to_parcelable());
     // W155-A: the PackageInfo member arrays + intent resolution specs.
@@ -1095,6 +1096,7 @@ fn webview_provider_package_info_reads_back_in_the_framework_order() {
                 first_install_time: 0,
                 last_update_time: 0,
                 signatures: Vec::new(),
+                signature_scheme: 0,
             };
             (app, package)
         }

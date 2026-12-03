@@ -4020,6 +4020,157 @@ public final class LaunchMain {
     static Object sThread;
     /** W38: token of the activity on top of the guest stack (a real Binder). */
     static IBinder sCurrentToken;
+    /** The host keeps this many captures per session (`intents.rs`). */
+    static final int MAX_CAPTURES = 32;
+    /**
+     * Capture sequence number to the activity of this process that sent the
+     * captured request (and the `resultWho` it sent): where that capture's
+     * scripted result belongs. Guarded by `sResultRoutingLock`.
+     */
+    static final java.util.TreeMap<Long, ResultTarget> sResultRequesters =
+            new java.util.TreeMap<Long, ResultTarget>();
+    /**
+     * Guards `sResultRequesters` against racing with `acos-result-watcher`:
+     * the host records a capture before `startActivity` returns here, so an
+     * answer can arrive before the requester is stored.
+     */
+    static final Object sResultRoutingLock = new Object();
+    static int sPendingStarts = 0;
+    /** How long an answer waits for its requester to be recorded. */
+    static long sPendingStartWaitMs = 5000L;
+    /**
+     * The host's private reply to a captured start is this base plus the
+     * capture sequence number (`ams.rs`).
+     */
+    static final int START_CAPTURED_BASE = 0x40000000;
+
+    static IBinder extractRequester(java.lang.reflect.Method m, Object[] a) {
+        if (m == null || a == null) return null;
+        Class<?>[] types = m.getParameterTypes();
+        boolean afterIntent = false;
+        for (int i = 0; i + 2 < types.length && i + 2 < a.length; i++) {
+            if (types[i] == android.content.Intent.class) {
+                afterIntent = true;
+            } else if (afterIntent && types[i] == IBinder.class) {
+                return (a[i] instanceof IBinder) ? (IBinder) a[i] : null;
+            }
+        }
+        return null;
+    }
+
+    static int extractRequestCode(java.lang.reflect.Method m, Object[] a) {
+        if (m == null || a == null) return -1;
+        Class<?>[] types = m.getParameterTypes();
+        boolean afterIntent = false;
+        for (int i = 0; i + 2 < types.length && i + 2 < a.length; i++) {
+            if (types[i] == android.content.Intent.class) {
+                afterIntent = true;
+            } else if (afterIntent && types[i] == IBinder.class) {
+                return (a[i + 2] instanceof Integer) ? (Integer) a[i + 2] : -1;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * The `resultWho` argument, which follows `resultTo`: the framework's name
+     * for the platform `Fragment` awaiting the result, null for the activity.
+     */
+    static String extractResultWho(java.lang.reflect.Method m, Object[] a) {
+        if (m == null || a == null) return null;
+        Class<?>[] types = m.getParameterTypes();
+        boolean afterIntent = false;
+        for (int i = 0; i + 2 < types.length && i + 2 < a.length; i++) {
+            if (types[i] == android.content.Intent.class) {
+                afterIntent = true;
+            } else if (afterIntent && types[i] == IBinder.class) {
+                return (a[i + 1] instanceof String) ? (String) a[i + 1] : null;
+            }
+        }
+        return null;
+    }
+
+    static void beginPendingStart() {
+        synchronized (sResultRoutingLock) {
+            sPendingStarts++;
+        }
+    }
+
+    /** The capture sequence number in a start reply, or 0 when not captured. */
+    static long capturedSeq(Object startResult) {
+        if (!(startResult instanceof Integer)) return 0;
+        int code = (Integer) startResult;
+        return code > START_CAPTURED_BASE ? code - START_CAPTURED_BASE : 0;
+    }
+
+    /**
+     * Only a start the host captured records its requester, under its own
+     * capture: an accepted start of an installed activity, or a refused one,
+     * records nothing (`captureSeq` is 0).
+     */
+    static void finishPendingStart(long captureSeq, IBinder requester, String resultWho) {
+        synchronized (sResultRoutingLock) {
+            if (captureSeq > 0) {
+                sResultRequesters.put(captureSeq,
+                        new ResultTarget(requester, resultWho, null));
+                while (sResultRequesters.size() > MAX_CAPTURES) {
+                    sResultRequesters.pollFirstEntry();
+                }
+            }
+            sPendingStarts--;
+            sResultRoutingLock.notifyAll();
+        }
+    }
+
+    /** The activity a scripted result goes to, or why none may receive it. */
+    static final class ResultTarget {
+        final IBinder token;
+        /** `ResultInfo.mResultWho`; null for a request of the activity itself. */
+        final String resultWho;
+        final String refusal;
+
+        ResultTarget(IBinder token, String resultWho, String refusal) {
+            this.token = token;
+            this.resultWho = resultWho;
+            this.refusal = refusal;
+        }
+    }
+
+    /** Whether the same answer may still find its requester on a later poll. */
+    static boolean isTransientRefusal(String refusal) {
+        return "pending-start-timeout".equals(refusal) || "interrupted".equals(refusal);
+    }
+
+    /**
+     * The recorded requester of capture `captureSeq`, waiting while a start
+     * that may be that capture is still in flight. A timeout or an interrupt
+     * refuses: no other activity is guessed. A capture nobody awaits a result
+     * for (`requestCode < 0`) records no requester and goes to the current
+     * activity.
+     */
+    static ResultTarget resolveResultTarget(long captureSeq, int requestCode) {
+        synchronized (sResultRoutingLock) {
+            long deadline = System.currentTimeMillis() + sPendingStartWaitMs;
+            while (true) {
+                ResultTarget recorded = sResultRequesters.get(captureSeq);
+                if (recorded != null) return recorded;
+                if (requestCode < 0) return new ResultTarget(sCurrentToken, null, null);
+                if (sPendingStarts <= 0) {
+                    return new ResultTarget(null, null, "requester-not-recorded");
+                }
+                long remaining = deadline - System.currentTimeMillis();
+                if (remaining <= 0) {
+                    return new ResultTarget(null, null, "pending-start-timeout");
+                }
+                try {
+                    sResultRoutingLock.wait(remaining);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return new ResultTarget(null, null, "interrupted");
+                }
+            }
+        }
+    }
 
     /**
      * W27 item 3: replace the cached `IActivityTaskManager` service with a
@@ -4079,11 +4230,28 @@ public final class LaunchMain {
                                 // Record it host-side first (W35 decodes the
                                 // Intent and `AmsState` records the launch),
                                 // then deliver what AMS would deliver.
-                                Object result;
+                                IBinder requester = extractRequester(m, a);
+                                int requestCode = extractRequestCode(m, a);
+                                String resultWho = extractResultWho(m, a);
+                                boolean mayCapture = intent.getComponent() == null
+                                        && requester != null && requestCode >= 0;
+                                if (mayCapture) beginPendingStart();
+                                long captureSeq = 0;
+                                Object result = null;
                                 try {
-                                    result = m.invoke(delegate, a);
-                                } catch (java.lang.reflect.InvocationTargetException e) {
-                                    throw e.getCause() == null ? e : e.getCause();
+                                    try {
+                                        result = m.invoke(delegate, a);
+                                    } catch (java.lang.reflect.InvocationTargetException e) {
+                                        throw e.getCause() == null ? e : e.getCause();
+                                    }
+                                    captureSeq = capturedSeq(result);
+                                    // The app sees `START_SUCCESS`, as from a
+                                    // device's share sheet or picker.
+                                    if (captureSeq > 0) result = Integer.valueOf(0);
+                                } finally {
+                                    if (mayCapture) {
+                                        finishPendingStart(captureSeq, requester, resultWho);
+                                    }
                                 }
                                 int code = (result instanceof Integer) ? (Integer) result : 0;
                                 if (code != 0) {
@@ -6938,6 +7106,7 @@ public final class LaunchMain {
                 java.io.File file = new java.io.File(sOut, "activity-result.json");
                 java.io.File ack = new java.io.File(sOut, "activity-result.ack");
                 long lastSeq = -1;
+                long lastAttempt = -1;
                 while (true) {
                     try {
                         Thread.sleep(50);
@@ -6946,11 +7115,18 @@ public final class LaunchMain {
                         if (text.isEmpty()) continue;
                         org.json.JSONObject o = new org.json.JSONObject(text);
                         long seq = o.optLong("capture_seq", -1);
-                        if (seq <= 0 || seq == lastSeq) continue;
+                        long attempt = o.optLong("attempt", 0);
+                        if (seq <= 0 || (seq == lastSeq && attempt == lastAttempt)) continue;
                         int requestCode = o.optInt("request_code", 0);
                         int resultCode = o.optInt("result_code", 0);
+                        int flags = o.optInt("flags", 0);
+                        org.json.JSONObject extras = o.optJSONObject("extras");
                         android.content.Intent data = null;
-                        if (o.has("data") || o.has("action") || o.has("mime_type")) {
+                        if (!o.isNull("data")
+                                || !o.isNull("action")
+                                || !o.isNull("mime_type")
+                                || flags != 0
+                                || (extras != null && extras.length() > 0)) {
                             data = new android.content.Intent();
                             if (!o.isNull("action")) data.setAction(o.optString("action"));
                             // `setData` and `setType` each clear the other on
@@ -6966,7 +7142,9 @@ public final class LaunchMain {
                             } else if (!o.isNull("mime_type")) {
                                 data.setType(o.optString("mime_type"));
                             }
-                            org.json.JSONObject extras = o.optJSONObject("extras");
+                            if (flags != 0) {
+                                data.addFlags(flags);
+                            }
                             if (extras != null) {
                                 java.util.Iterator<String> keys = extras.keys();
                                 while (keys.hasNext()) {
@@ -6975,14 +7153,38 @@ public final class LaunchMain {
                                 }
                             }
                         }
-                        deliverScriptedResult(requestCode, resultCode, data);
+                        ResultOutcome outcome =
+                                answerResult(seq, attempt, requestCode, resultCode, data);
+                        if (outcome.refusal != null) {
+                            // No ack: the host reports `delivered:false`. A
+                            // transient refusal leaves the answer unconsumed,
+                            // so the next poll resolves the requester again.
+                            if (!isTransientRefusal(outcome.refusal)) {
+                                lastSeq = seq;
+                                lastAttempt = attempt;
+                            }
+                            System.out.println("ACOSLAUNCH MARK activity-result-refused"
+                                    + " seq=" + seq + " request_code=" + requestCode
+                                    + " reason=" + outcome.refusal);
+                            System.out.flush();
+                            continue;
+                        }
+                        // Consumed only once acknowledged: a failed write is
+                        // retried, and `answerResult` never delivers twice.
+                        write(ack, outcome.ack);
                         lastSeq = seq;
-                        write(ack, "{\"capture_seq\":" + seq
-                                + ",\"utc_ms\":" + System.currentTimeMillis() + "}");
-                        System.out.println("ACOSLAUNCH MARK activity-result-delivered seq=" + seq
-                                + " request_code=" + requestCode + " result_code=" + resultCode
-                                + " data=" + (data == null ? "null"
-                                        : String.valueOf(data.getDataString())));
+                        lastAttempt = attempt;
+                        if (outcome.deliveredAttempt != attempt) {
+                            System.out.println("ACOSLAUNCH MARK activity-result-already-delivered"
+                                    + " seq=" + seq + " attempt=" + attempt
+                                    + " delivered_attempt=" + outcome.deliveredAttempt);
+                        } else {
+                            System.out.println("ACOSLAUNCH MARK activity-result-delivered seq="
+                                    + seq + " request_code=" + requestCode
+                                    + " result_code=" + resultCode
+                                    + " data=" + (data == null ? "null"
+                                            : String.valueOf(data.getDataString())));
+                        }
                         System.out.flush();
                     } catch (Throwable e) {
                         System.out.println("ACOSLAUNCH MARK activity-result-delivery-error "
@@ -7003,14 +7205,92 @@ public final class LaunchMain {
         System.out.flush();
     }
 
+    /** How many captures' deliveries are remembered; the host keeps far fewer. */
+    static final int MAX_DELIVERED_RESULTS = 256;
     /**
-     * Deliver one `ActivityResultItem` for the current Activity through the real
-     * `IApplicationThread.scheduleTransaction` (the same path AMS uses).
+     * Capture sequence number to the answer attempt that was handed to the
+     * framework for it, oldest delivery first. Only `acos-result-watcher`
+     * touches it.
      */
-    static void deliverScriptedResult(int requestCode, int resultCode,
+    static final java.util.LinkedHashMap<Long, Long> sDeliveredResults =
+            new java.util.LinkedHashMap<Long, Long>();
+
+    /** What the watcher does with one answer: write `ack`, or report `refusal`. */
+    static final class ResultOutcome {
+        final String ack;
+        final String refusal;
+        /** The attempt the app received for this capture (0 on a refusal). */
+        final long deliveredAttempt;
+
+        ResultOutcome(String ack, String refusal, long deliveredAttempt) {
+            this.ack = ack;
+            this.refusal = refusal;
+            this.deliveredAttempt = deliveredAttempt;
+        }
+    }
+
+    /**
+     * Deliver answer `attempt` of capture `captureSeq`, unless an answer to that
+     * capture was already handed to the framework: a request gets at most one
+     * `ActivityResultItem`. The host may not have seen that delivery's ack in
+     * time, so a replacement attempt is acknowledged as `already-delivered`,
+     * naming the attempt the app received.
+     */
+    static ResultOutcome answerResult(long captureSeq, long attempt, int requestCode,
+            int resultCode, android.content.Intent data) throws Throwable {
+        Long delivered = sDeliveredResults.get(captureSeq);
+        if (delivered == null) {
+            String refusal = deliverScriptedResult(captureSeq, requestCode, resultCode, data);
+            if (refusal != null) return new ResultOutcome(null, refusal, 0);
+            delivered = attempt;
+            sDeliveredResults.put(captureSeq, delivered);
+            while (sDeliveredResults.size() > MAX_DELIVERED_RESULTS) {
+                sDeliveredResults.remove(sDeliveredResults.keySet().iterator().next());
+            }
+        }
+        String ack = "{\"capture_seq\":" + captureSeq + ",\"attempt\":" + attempt;
+        if (delivered != attempt) {
+            ack += ",\"outcome\":\"already-delivered\",\"delivered_attempt\":" + delivered;
+        }
+        ack += ",\"utc_ms\":" + System.currentTimeMillis() + "}";
+        return new ResultOutcome(ack, null, delivered);
+    }
+
+    /** Hands one result to the framework (the host-JVM driver test replaces it). */
+    interface ResultScheduler {
+        void schedule(IBinder token, String resultWho, int requestCode, int resultCode,
+                android.content.Intent data) throws Throwable;
+    }
+
+    static ResultScheduler sResultScheduler = new ResultScheduler() {
+        @Override
+        public void schedule(IBinder token, String resultWho, int requestCode, int resultCode,
+                android.content.Intent data) throws Throwable {
+            scheduleActivityResult(token, resultWho, requestCode, resultCode, data);
+        }
+    };
+
+    /**
+     * Deliver one `ActivityResultItem` to the Activity that made capture
+     * `captureSeq` (see {@link #resolveResultTarget}) through the real
+     * `IApplicationThread.scheduleTransaction` (the same path AMS uses).
+     * Returns null once scheduled, else why no activity may receive it.
+     */
+    static String deliverScriptedResult(long captureSeq, int requestCode, int resultCode,
             android.content.Intent data) throws Throwable {
-        IBinder token = sCurrentToken;
+        ResultTarget target = resolveResultTarget(captureSeq, requestCode);
+        if (target.refusal != null) return target.refusal;
+        IBinder token = target.token;
         if (token == null) throw new IllegalStateException("no current activity token");
+        // Never hand one activity another's result.
+        if (requestCode >= 0 && !activityIsLive(token)) return "requester-gone";
+        sResultScheduler.schedule(token, target.resultWho, requestCode, resultCode, data);
+        return null;
+    }
+
+    /** Schedule the framework's own `ActivityResultItem` for activity `token`. */
+    static void scheduleActivityResult(IBinder token, String resultWho, int requestCode,
+            int resultCode, android.content.Intent data) throws Throwable {
         // `ResultInfo` has no public constructor on this image (only a `Parcel`
         // one, which is package-private for AMS). Build it the way the wire does:
         // write the fields with the framework's own writers
@@ -7021,7 +7301,7 @@ public final class LaunchMain {
         android.os.Parcel rp = android.os.Parcel.obtain();
         Object resultInfo;
         try {
-            rp.writeString(null);
+            rp.writeString(resultWho);
             rp.writeInt(requestCode);
             rp.writeInt(resultCode);
             if (data != null) {
@@ -7062,6 +7342,13 @@ public final class LaunchMain {
         setPrivateField(ctxCls, tx, "mLifecycleStateRequest", null);
         setPrivateFieldIfPresent(ctxCls, tx, "mTransactionItems", callbacks);
         scheduleLocal(tx);
+    }
+
+    /** Whether `ActivityThread` still holds an activity record for `token`. */
+    static boolean activityIsLive(IBinder token) {
+        Object activities = get(sThread, "mActivities");
+        return !(activities instanceof java.util.Map)
+                || ((java.util.Map<?, ?>) activities).containsKey(token);
     }
 
     // ------------------------------------------------------------- helpers
