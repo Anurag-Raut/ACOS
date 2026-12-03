@@ -206,12 +206,15 @@ impl LiveRegistry {
         let path = self
             .dir
             .join(self.file_name(&entry.session_id, entry.daemon_pid));
-        let current = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
-        let token = current
-            .as_ref()
-            .and_then(|doc| doc.get("launch_token"))
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let doc: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let token = doc
+            .get("launch_token")
             .and_then(serde_json::Value::as_str);
         if token != Some(expected_launch_token) {
             return Ok(false);
@@ -953,5 +956,39 @@ mod tests {
         let long = "A".repeat(90);
         let capped = sanitize_device_name(&long).expect("capped");
         assert_eq!(capped.chars().count(), 64);
+    }
+
+    #[test]
+    fn replace_if_token_distinguishes_missing_or_mismatch_from_read_parse_errors() {
+        let dir = scratch("replace-errors");
+        let registry = LiveRegistry::at(dir.clone());
+        let mut initial = entry("s_rep");
+        initial.launch_token = Some("tok-1".to_string());
+        let mut replacement = entry("s_rep");
+        replacement.launch_token = Some("tok-2".to_string());
+
+        assert!(!registry
+            .replace_if_token(&replacement, "tok-1")
+            .expect("missing file is Ok(false)"));
+
+        let path = registry.write(&initial).expect("write");
+        assert!(!registry
+            .replace_if_token(&replacement, "tok-other")
+            .expect("token mismatch is Ok(false)"));
+
+        std::fs::write(&path, b"{not-valid-json").expect("corrupt json");
+        let parse_err = registry
+            .replace_if_token(&replacement, "tok-1")
+            .expect_err("malformed json must return Err");
+        assert_eq!(parse_err.kind(), io::ErrorKind::InvalidData);
+
+        std::fs::remove_file(&path).expect("rm");
+        std::fs::create_dir(&path).expect("dir in place of file");
+        let io_err = registry
+            .replace_if_token(&replacement, "tok-1")
+            .expect_err("unreadable entry must return Err");
+        assert_ne!(io_err.kind(), io::ErrorKind::NotFound);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

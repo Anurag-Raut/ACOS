@@ -1362,7 +1362,7 @@ fn parse_intent_data(data: &str) -> Option<IntentData<'_>> {
             .rsplit_once('@')
             .map_or(authority, |(_, hp)| hp);
         let (host, port) = match hostport.rsplit_once(':') {
-            Some((host, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+            Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) => {
                 (host, port.parse::<i32>().unwrap_or(-1))
             }
             _ => (hostport, -1),
@@ -4766,5 +4766,44 @@ mod tests {
                 Vec::new()
             ))]
         );
+    }
+
+    #[test]
+    fn parse_intent_data_preserves_host_with_empty_port() {
+        let parsed = parse_intent_data("https://shop.example:/promo").expect("parsed");
+        assert_eq!(parsed.scheme, "https");
+        assert_eq!(parsed.host, Some("shop.example"));
+        assert_eq!(parsed.port, -1);
+        assert_eq!(parsed.path.as_deref(), Some("/promo"));
+
+        let with_port = parse_intent_data("https://shop.example:8443/promo").expect("with port");
+        assert_eq!(with_port.host, Some("shop.example"));
+        assert_eq!(with_port.port, 8443);
+
+        let non_numeric = parse_intent_data("https://shop.example:abc/promo").expect("non numeric");
+        assert_eq!(non_numeric.host, Some("shop.example:abc"));
+        assert_eq!(non_numeric.port, -1);
+
+        let filter = Filter {
+            actions: vec!["android.intent.action.VIEW".into()],
+            categories: vec!["android.intent.category.DEFAULT".into()],
+            schemes: vec!["https".into()],
+            authorities: vec![DataAuthority {
+                host: Some("shop.example".into()),
+                port: -1,
+                wild: false,
+            }],
+            paths: vec![DataPattern {
+                pattern: Some("/promo".into()),
+                kind: 0,
+            }],
+            mime_types: Vec::new(),
+        };
+        let intent = IntentFacts {
+            action: Some("android.intent.action.VIEW".into()),
+            data: Some("https://shop.example:/promo".into()),
+            ..Default::default()
+        };
+        assert!(filter.matches(&intent));
     }
 }

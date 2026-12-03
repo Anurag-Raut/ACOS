@@ -6079,7 +6079,15 @@ fn session_ctl(
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_string)
             };
-            let capture_seq = args.get("capture_seq").and_then(serde_json::Value::as_u64);
+            let capture_seq = match parse_capture_seq(args.get("capture_seq")) {
+                Ok(seq) => seq,
+                Err(error) => {
+                    return serde_json::json!({
+                        "ok": false, "cmd": "ctl", "module": module, "op": op,
+                        "code": "BAD_REQUEST", "error": error,
+                    });
+                }
+            };
             let result_code = args
                 .get("result_code")
                 .and_then(serde_json::Value::as_i64)
@@ -6153,7 +6161,15 @@ fn session_ctl(
             })
         }
         "pick_file" => {
-            let capture_seq = args.get("capture_seq").and_then(serde_json::Value::as_u64);
+            let capture_seq = match parse_capture_seq(args.get("capture_seq")) {
+                Ok(seq) => seq,
+                Err(error) => {
+                    return serde_json::json!({
+                        "ok": false, "cmd": "ctl", "module": module, "op": op,
+                        "code": "BAD_REQUEST", "error": error,
+                    });
+                }
+            };
             let cancel = args
                 .get("cancel")
                 .and_then(serde_json::Value::as_bool)
@@ -6226,12 +6242,7 @@ fn session_ctl(
                     "error": write_error,
                 });
             }
-            let Some(host_path) = args
-                .get("path")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|p| !p.is_empty())
-            else {
+            let Some(host_path) = pick_file_host_path(&args) else {
                 return serde_json::json!({
                     "ok": false, "cmd": "ctl", "module": module, "op": op,
                     "code": "BAD_REQUEST",
@@ -6329,6 +6340,22 @@ fn session_ctl(
             ),
         }),
     }
+}
+
+fn parse_capture_seq(value: Option<&serde_json::Value>) -> std::result::Result<Option<u64>, String> {
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("intents `capture_seq` must be an unsigned integer, got {value}")),
+    }
+}
+
+fn pick_file_host_path(args: &serde_json::Value) -> Option<&str> {
+    args.get("path")
+        .and_then(serde_json::Value::as_str)
+        .filter(|p| !p.trim().is_empty())
 }
 
 fn protocol_write(value: &serde_json::Value) {
@@ -17133,5 +17160,42 @@ mod picker_routing_tests {
         for bad in [json!("0x10000000"), json!(1.5), json!(0x1_0000_0000_i64), json!([])] {
             assert!(open_url_flags(Some(&bad)).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn picker_capture_seq_rejects_invalid_non_null_values() {
+        use serde_json::json;
+        assert_eq!(parse_capture_seq(None), Ok(None));
+        assert_eq!(parse_capture_seq(Some(&json!(null))), Ok(None));
+        assert_eq!(parse_capture_seq(Some(&json!(41))), Ok(Some(41)));
+        for bad in [json!("41"), json!(-1), json!(41.5), json!(true), json!({})] {
+            assert!(parse_capture_seq(Some(&bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn pick_file_host_path_preserves_trailing_whitespace() {
+        use serde_json::json;
+        let (root, _cleanup) = staging_scratch("trailing-space");
+        let regular = root.join("scan.jpg");
+        let trailing = root.join("scan.jpg ");
+        std::fs::write(&regular, b"trimmed").unwrap();
+        std::fs::write(&trailing, b"untrimmed").unwrap();
+
+        assert_eq!(pick_file_host_path(&json!({})), None);
+        assert_eq!(pick_file_host_path(&json!({"path": ""})), None);
+        assert_eq!(pick_file_host_path(&json!({"path": "   \t\n "})), None);
+
+        let trailing_str = trailing.to_str().unwrap();
+        let trailing_args = json!({"path": trailing_str});
+        let selected = pick_file_host_path(&trailing_args).expect("selected");
+        assert_eq!(selected, trailing_str);
+
+        let mut picker = acos_services::picker_provider::PickerRegistry::default();
+        let entry = picker
+            .register_file(Path::new(selected), None, None, false)
+            .expect("register trailing-space file");
+        assert_eq!(entry.host_path, std::fs::canonicalize(&trailing).unwrap());
+        assert_eq!(std::fs::read(&entry.host_path).unwrap(), b"untrimmed");
     }
 }

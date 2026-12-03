@@ -390,8 +390,10 @@ acos view: http://127.0.0.1:54321/?t=<token>
   `GET`/`POST`/`DELETE /api/annotations/<session_id>[/<id>]` (the visual
   annotator), all of which enforce the same `127.0.0.1:<port>` `Host` header
   check and constant-time `t=` token check before acting. `open_url` and
-  `picker` are `POST`-only; every other route is `GET`-only. The token is printed once and
-  never logged again.
+  `picker` are `POST`-only, `POST /api/annotations/<session_id>` and
+  `DELETE /api/annotations/<session_id>/<id>` are also accepted on the
+  annotator route (`GET`/`POST`/`DELETE`), and every other route is
+  `GET`-only. The token is printed once and never logged again.
 * **Browsing.** The page polls `/api/sessions` every 2 s: a grid of live
   sessions from the registry (title from `device_name` or
   `<app_label or package> · <session_id>`, agent/client, project dir,
@@ -454,9 +456,10 @@ acos view: http://127.0.0.1:54321/?t=<token>
   and a control or picker request bound to the old guest is refused with
   `SESSION_REPLACED`.
 * **Picker uploads.** `/api/picker` stages the uploaded file under the session's
-  artifacts and removes it when `pick_file` was certainly refused. After a lost
-  or timed-out reply the file stays, because the app may already hold its
-  `content://com.acos.picker/...` URI.
+  artifacts and removes it when `pick_file` was certainly refused (including
+  when the initial daemon socket write fails before any request bytes are sent).
+  After a lost or timed-out reply the file stays, because the app may already
+  hold its `content://com.acos.picker/...` URI.
 * **Picker routing.** `intents.pick_file` and `intents.result` answer the guest
   process and activity that made the captured request. The captured start's reply
   carries the capture sequence number to the guest, which records the requester
@@ -468,23 +471,30 @@ acos view: http://127.0.0.1:54321/?t=<token>
   guest's 5 s wait on an in-flight start ends, the guest retries the answer.
   Both ops refuse, changing no answer, with `PICKER_REQUESTER_GONE`
   when that process is no longer running, and with `PICKER_ALREADY_ANSWERED`
-  once the app has acknowledged an answer. The acknowledgement names the answer
-  attempt, so one for an earlier answer never confirms a replacement.
-  `pick_file` answers only picker captures.
-* **One result per capture.** The guest remembers the last 256 captures whose
-  answer it handed to the framework and never schedules a second
-  `ActivityResultItem` for one. A replacement for such a capture, possible when
-  the first acknowledgement missed the Session Controller's 2 s wait, is
-  acknowledged as `already-delivered`: both ops reply
-  `PICKER_ALREADY_ANSWERED`, the capture records the answer the app received
-  rather than the replacement, and files registered for refused attempts are
-  unregistered. The capture stays answered even when the received answer's
-  payload is no longer among the 256 kept replaced answers. Known limit: a
-  replacement is registered before the guest answers, so with all 64 picker
-  entries in use it evicts the oldest one even if it is then refused.
-* **Picker confirmation.** `/api/picker` answers 200 only when the app
-  acknowledged the result. Otherwise it answers 504 `DELIVERY_UNCONFIRMED`,
-  keeps the staged upload and resends nothing.
+  once the guest watcher has acknowledged scheduling an answer via the
+  framework. The acknowledgement names the answer attempt, so one for an earlier
+  answer never confirms a replacement. `pick_file` answers only picker captures.
+* **One result per capture.** The guest watcher remembers the last 256 captures
+  whose answer it scheduled via `ActivityResultItem` in the framework and never
+  schedules a second `ActivityResultItem` for one. A replacement for such a
+  capture, possible when the first acknowledgement missed the Session
+  Controller's 2 s wait, is acknowledged as `already-delivered`: both ops reply
+  `PICKER_ALREADY_ANSWERED`, the capture records the answer whose scheduling
+  the watcher acknowledged rather than the replacement, and files registered
+  for refused attempts are unregistered. The capture stays answered even when
+  the scheduled answer's payload is no longer among the 256 kept replaced
+  answers. Known limit: a replacement is registered before the guest answers,
+  so with all 64 picker entries in use it evicts the oldest one even if it is
+  then refused.
+* **Picker confirmation.** `/api/picker` answers 200 only when the daemon
+  reports `delivered: true`, which confirms the guest watcher scheduled
+  `ActivityResultItem` via the framework — not that the activity or fragment
+  callback has already finished processing it. When the daemon sends a
+  successful RPC reply without `delivered: true`, the endpoint answers 504
+  `DELIVERY_UNCONFIRMED`, keeps the staged upload, and resends nothing. When the
+  daemon closes the socket after reading the picker request (or fails after
+  request bytes were sent), the endpoint returns 503 `UNAVAILABLE` and retains
+  the staged file, which does not prove the request did not run.
 * **Verify runs stay watch-only.** For sessions owned by `acos verify`
   (`watch_only: true`), the page shows a `watch-only: verify run` banner with
   disabled toolbar buttons, and `/api/input` refuses every valid message that
