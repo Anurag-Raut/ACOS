@@ -563,7 +563,7 @@ impl Filter {
                 return false;
             }
             if !self.authorities.is_empty() {
-                let Some(host) = data.host else {
+                let Some(host) = data.host.as_deref() else {
                     return false;
                 };
                 if !self
@@ -609,49 +609,37 @@ impl Filter {
     #[must_use]
     pub fn specificity(&self, intent: &IntentFacts) -> u32 {
         let data = intent.data.as_deref().and_then(parse_intent_data);
-        let host = data.as_ref().and_then(|d| d.host);
+        let host = data.as_ref().and_then(|d| d.host.as_deref());
         let port = data.as_ref().map_or(-1, |d| d.port);
         let path = data
             .as_ref()
             .and_then(|d| d.path.as_deref())
             .unwrap_or("");
-        let mut score = 0u32;
-        if !self.schemes.is_empty() {
-            score += 1;
-        }
-        if !self.mime_types.is_empty() {
-            score += 1;
-        }
-        let auth_score = self
+        let scheme_bit = u32::from(!self.schemes.is_empty());
+        let mime_bit = u32::from(!self.mime_types.is_empty());
+        let auth_rank = self
             .authorities
             .iter()
             .filter(|a| host.is_some_and(|h| a.matches(h, port)))
             .map(|a| {
-                let mut s = if a.wild { 2 } else { 4 };
-                if a.port != -1 {
-                    s += 1;
-                }
-                s
+                let base = if a.wild { 1u32 } else { 3u32 };
+                base + u32::from(a.port != -1)
             })
             .max()
             .unwrap_or(0);
-        score += auth_score;
-        let path_score = self
+        let path_rank = self
             .paths
             .iter()
-            // Paths only constrain a filter whose authority matched.
-            .filter(|p| auth_score > 0 && p.matches(path))
+            .filter(|p| auth_rank > 0 && p.matches(path))
             .map(|p| match p.kind {
-                0 => 8, // PATTERN_LITERAL
-                1 => 6, // PATTERN_PREFIX
-                2 => 4, // PATTERN_SIMPLE_GLOB
-                4 => 4, // PATTERN_SUFFIX
-                _ => 2,
+                0 => 4u32,
+                1 => 3,
+                2 | 4 => 2,
+                _ => 1,
             })
             .max()
             .unwrap_or(0);
-        score += path_score;
-        score
+        (path_rank << 5) | (auth_rank << 2) | (scheme_bit << 1) | mime_bit
     }
 }
 
@@ -1309,9 +1297,8 @@ pub struct ReceiverFilter {
 struct IntentData<'a> {
     scheme: &'a str,
     rest: &'a str,
-    host: Option<&'a str>,
+    host: Option<Cow<'a, str>>,
     port: i32,
-    /// `Uri.getPath()`: percent-decoded, which is what filter paths match.
     path: Option<Cow<'a, str>>,
 }
 
@@ -1367,7 +1354,7 @@ fn parse_intent_data(data: &str) -> Option<IntentData<'_>> {
             }
             _ => (hostport, -1),
         };
-        (Some(host), port, path)
+        (Some(uri_decode(host)), port, path)
     } else {
         (None, -1, None)
     };
@@ -1428,7 +1415,7 @@ impl ReceiverFilter {
                 return false;
             }
             if !self.authorities.is_empty() {
-                let Some(host) = data.host else {
+                let Some(host) = data.host.as_deref() else {
                     return false;
                 };
                 if !self
@@ -4772,17 +4759,20 @@ mod tests {
     fn parse_intent_data_preserves_host_with_empty_port() {
         let parsed = parse_intent_data("https://shop.example:/promo").expect("parsed");
         assert_eq!(parsed.scheme, "https");
-        assert_eq!(parsed.host, Some("shop.example"));
+        assert_eq!(parsed.host.as_deref(), Some("shop.example"));
         assert_eq!(parsed.port, -1);
         assert_eq!(parsed.path.as_deref(), Some("/promo"));
 
         let with_port = parse_intent_data("https://shop.example:8443/promo").expect("with port");
-        assert_eq!(with_port.host, Some("shop.example"));
+        assert_eq!(with_port.host.as_deref(), Some("shop.example"));
         assert_eq!(with_port.port, 8443);
 
         let non_numeric = parse_intent_data("https://shop.example:abc/promo").expect("non numeric");
-        assert_eq!(non_numeric.host, Some("shop.example:abc"));
+        assert_eq!(non_numeric.host.as_deref(), Some("shop.example:abc"));
         assert_eq!(non_numeric.port, -1);
+
+        let decoded = parse_intent_data("https://shop%2Eexample/promo").expect("decoded host");
+        assert_eq!(decoded.host.as_deref(), Some("shop.example"));
 
         let filter = Filter {
             actions: vec!["android.intent.action.VIEW".into()],
@@ -4805,5 +4795,53 @@ mod tests {
             ..Default::default()
         };
         assert!(filter.matches(&intent));
+
+        let encoded_intent = IntentFacts {
+            action: Some("android.intent.action.VIEW".into()),
+            data: Some("https://shop%2Eexample/promo".into()),
+            ..Default::default()
+        };
+        assert!(filter.matches(&encoded_intent));
+        assert_eq!(
+            encoded_intent.data.as_deref(),
+            Some("https://shop%2Eexample/promo")
+        );
+
+        let literal_wild = Filter {
+            actions: vec!["android.intent.action.VIEW".into()],
+            categories: vec!["android.intent.category.DEFAULT".into()],
+            schemes: vec!["https".into()],
+            authorities: vec![DataAuthority {
+                host: Some("example.com".into()),
+                port: -1,
+                wild: true,
+            }],
+            paths: vec![DataPattern {
+                pattern: Some("/promo".into()),
+                kind: 0,
+            }],
+            mime_types: Vec::new(),
+        };
+        let prefix_exact_port = Filter {
+            actions: vec!["android.intent.action.VIEW".into()],
+            categories: vec!["android.intent.category.DEFAULT".into()],
+            schemes: vec!["https".into()],
+            authorities: vec![DataAuthority {
+                host: Some("shop.example.com".into()),
+                port: 443,
+                wild: false,
+            }],
+            paths: vec![DataPattern {
+                pattern: Some("/".into()),
+                kind: 1,
+            }],
+            mime_types: Vec::new(),
+        };
+        let ranked_intent = IntentFacts {
+            action: Some("android.intent.action.VIEW".into()),
+            data: Some("https://shop.example.com:443/promo".into()),
+            ..Default::default()
+        };
+        assert!(literal_wild.specificity(&ranked_intent) > prefix_exact_port.specificity(&ranked_intent));
     }
 }

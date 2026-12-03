@@ -456,10 +456,12 @@ acos view: http://127.0.0.1:54321/?t=<token>
   and a control or picker request bound to the old guest is refused with
   `SESSION_REPLACED`.
 * **Picker uploads.** `/api/picker` stages the uploaded file under the session's
-  artifacts and removes it when `pick_file` was certainly refused (including
-  when the initial daemon socket write fails before any request bytes are sent).
-  After a lost or timed-out reply the file stays, because the app may already
-  hold its `content://com.acos.picker/...` URI.
+  `artifacts_dir` (`<artifacts_dir>/picker/`), or under the registry's
+  `picker-uploads/<sanitized-session-id>/` fallback directory when
+  `artifacts_dir` is absent. It removes the staged file when `pick_file` was
+  certainly refused (including when the initial daemon socket write fails before
+  any request bytes are sent). After a lost or timed-out reply the file stays,
+  because the app may already hold its `content://com.acos.picker/...` URI.
 * **Picker routing.** `intents.pick_file` and `intents.result` answer the guest
   process and activity that made the captured request. The captured start's reply
   carries the capture sequence number to the guest, which records the requester
@@ -494,7 +496,9 @@ acos view: http://127.0.0.1:54321/?t=<token>
   `DELIVERY_UNCONFIRMED`, keeps the staged upload, and resends nothing. When the
   daemon closes the socket after reading the picker request (or fails after
   request bytes were sent), the endpoint returns 503 `UNAVAILABLE` and retains
-  the staged file, which does not prove the request did not run.
+  the staged file; a post-send `TIMEOUT` returns 500 `TIMEOUT` and a malformed
+  daemon reply returns 500 `BAD_REPLY`, likewise retaining the staged file. None
+  of those ambiguous error outcomes proves the request did not run.
 * **Verify runs stay watch-only.** For sessions owned by `acos verify`
   (`watch_only: true`), the page shows a `watch-only: verify run` banner with
   disabled toolbar buttons, and `/api/input` refuses every valid message that
