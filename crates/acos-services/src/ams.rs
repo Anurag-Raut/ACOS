@@ -620,7 +620,7 @@ impl Filter {
         let auth_rank = self
             .authorities
             .iter()
-            .filter(|a| host.is_some_and(|h| a.matches(h, port)))
+            .filter(|a| !self.schemes.is_empty() && host.is_some_and(|h| a.matches(h, port)))
             .map(|a| {
                 let base = if a.wild { 1u32 } else { 3u32 };
                 base + u32::from(a.port != -1)
@@ -4843,5 +4843,47 @@ mod tests {
             ..Default::default()
         };
         assert!(literal_wild.specificity(&ranked_intent) > prefix_exact_port.specificity(&ranked_intent));
+
+        let mime_only_with_auth = Filter {
+            actions: vec!["android.intent.action.VIEW".into()],
+            categories: vec!["android.intent.category.DEFAULT".into()],
+            schemes: Vec::new(),
+            authorities: vec![DataAuthority {
+                host: Some("gallery".into()),
+                port: -1,
+                wild: false,
+            }],
+            paths: vec![DataPattern {
+                pattern: Some("/photo.png".into()),
+                kind: 0,
+            }],
+            mime_types: vec!["image/png".into()],
+        };
+        let scheme_with_prefix = Filter {
+            actions: vec!["android.intent.action.VIEW".into()],
+            categories: vec!["android.intent.category.DEFAULT".into()],
+            schemes: vec!["content".into()],
+            authorities: vec![DataAuthority {
+                host: Some("gallery".into()),
+                port: -1,
+                wild: false,
+            }],
+            paths: vec![DataPattern {
+                pattern: Some("/".into()),
+                kind: 1,
+            }],
+            mime_types: vec!["image/png".into()],
+        };
+        let content_intent = IntentFacts {
+            action: Some("android.intent.action.VIEW".into()),
+            data: Some("content://gallery/photo.png".into()),
+            mime_type: Some("image/png".into()),
+            ..Default::default()
+        };
+        assert_eq!(mime_only_with_auth.specificity(&content_intent), 1);
+        assert!(
+            scheme_with_prefix.specificity(&content_intent)
+                > mime_only_with_auth.specificity(&content_intent)
+        );
     }
 }
