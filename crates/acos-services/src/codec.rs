@@ -151,14 +151,15 @@ pub fn read_args_override(
                 Value::Int(user_id),
             ]))
         }
-        // K2: `schedule(pkg, JobInfo)`/`enqueue(pkg, JobInfo, JobWorkItem)`
-        // end with the job payload. ACOS records the schedule and answers
-        // `RESULT_SUCCESS`; decoding `JobInfo`'s 30+ fields is not needed for
-        // that answer, so the payload is consumed opaquely.
+        // J1a: `schedule(namespace, JobInfo)`/`enqueue(namespace, JobInfo,
+        // JobWorkItem)`: argument 0 is the **namespace** (API 34), not a
+        // package. The live service serves these raw (`job_scheduler.rs`, which
+        // decodes the `JobInfo` in the image's order); this opaque layout stays
+        // for callers that only need the namespace (the replay oracle).
         ("android.app.job.IJobScheduler", 1 | 2) => {
-            let package = parcel.read_string16()?;
+            let namespace = parcel.read_string16()?;
             skip_remaining(parcel);
-            Ok(Some(vec![Value::Str(package), Value::Skipped]))
+            Ok(Some(vec![Value::Str(namespace), Value::Skipped]))
         }
         // K3c: `publishContentProviders(IApplicationThread, List<ContentProviderHolder>)`
         // is how `ActivityThread.installContentProviders` reports the providers

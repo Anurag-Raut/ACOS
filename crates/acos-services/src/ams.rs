@@ -1885,6 +1885,7 @@ pub struct AmsState {
     /// processes, which the launcher states
     /// ([`crate::host::ServiceHost::set_host_side_services`]).
     pub host_services: crate::service_bind::HostServices,
+    pub alarm: Option<std::sync::Arc<std::sync::Mutex<crate::alarm_manager::AlarmState>>>,
 }
 
 /// Ceiling on queued spawn requests (a bounded queue, never unbounded growth).
@@ -3355,6 +3356,33 @@ impl AmsState {
         Ok(matched)
     }
 
+    fn notify_cancelled_intent_senders(&mut self) {
+        let cancelled = self.intent_senders.drain_cancelled();
+        if cancelled.is_empty() {
+            return;
+        }
+        let Some(alarm) = self.alarm.clone() else {
+            return;
+        };
+        let mut clock_changed = false;
+        {
+            let mut alarm = alarm
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for binder in cancelled {
+                if alarm.remove(Some(acos_parcel::BinderId(binder)), None) > 0
+                    && alarm.take_clock_change()
+                {
+                    clock_changed = true;
+                }
+            }
+        }
+        if clock_changed {
+            let intent = crate::alarm_manager::next_alarm_clock_intent();
+            let _ = self.broadcast(&intent, 0, 0, None);
+        }
+    }
+
     /// `getContentProvider`: the published provider holder for `authority`.
     #[must_use]
     pub fn get_content_provider(&self, authority: &str) -> Option<ProviderRecord> {
@@ -3816,6 +3844,7 @@ pub fn dispatch_with_caller(
                 resolved_types,
                 extras,
             )?;
+            state.notify_cancelled_intent_senders();
             vec![Value::Binder(binder.map(acos_parcel::BinderId))]
         }
         // `ActivityManagerService.isIntentSenderTargetedToPackage` (image dex
@@ -3843,8 +3872,9 @@ pub fn dispatch_with_caller(
                 .and_then(Value::as_binder)
                 .map(|b| b.0)
                 .unwrap_or(0);
-            let cancelled = state.intent_senders.cancel(binder);
-            vec![Value::Bool(cancelled)]
+            let _cancelled = state.intent_senders.cancel(binder);
+            state.notify_cancelled_intent_senders();
+            Vec::new()
         }
         "getInfoForIntentSender" => {
             let binder = value(0)

@@ -1,0 +1,32 @@
+# NEGATIVE: with no `system.jobs` module a scheduled job never starts, however
+# long the test waits. Asserting jobs_ran=1 after scheduling a job with no
+# constraints proves the runtime does not pretend a job ran. Must fail, never
+# pass.
+version: 1
+name: negative-jobs-ran-without-module-wrong
+description: >-
+  A job with no constraints is scheduled; the core never executes it, so the
+  jobs_ran=1 assertion must fail.
+app: fixtures/build/apps/jobs-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: fail
+steps:
+  - launch:
+      activity: dev.acos.fixtures.jobsprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: report}
+      timeout_ms: 20000
+  - tap: {selector: {id: sched_now}}
+  - assert_text:
+      selector: {id: report}
+      text: {exact: "schedule_now=1"}
+      timeout_ms: 5000
+  - assert_text:
+      selector: {id: counters}
+      text: {contains: "jobs_ran=1"}
+      timeout_ms: 4000

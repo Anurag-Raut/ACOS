@@ -128,16 +128,17 @@ PROTECTION_FLAGS = {
 
 def protection_level(text):
     """Parse `android:protectionLevel` into the `PermissionInfo` int."""
-    parts = text.split("|")
-    value = PROTECTION_BASE.get(parts[0])
-    if value is None:
-        raise SystemExit(f"unknown protectionLevel {text!r}")
-    for part in parts[1:]:
-        try:
-            value |= PROTECTION_FLAGS[part]
-        except KeyError:
-            raise SystemExit(f"unknown protectionLevel flag {part!r}") from None
-    return value
+    base = 0
+    flags = 0
+    for part in text.split("|"):
+        part = part.strip()
+        if part in PROTECTION_BASE:
+            base = PROTECTION_BASE[part]
+        elif part in PROTECTION_FLAGS:
+            flags |= PROTECTION_FLAGS[part]
+        else:
+            raise SystemExit(f"unknown protectionLevel flag {part!r}")
+    return base | flags
 
 
 def element_blocks(lines, tag):
@@ -259,10 +260,15 @@ def main():
     groups.sort(key=lambda group: group["name"])
 
     permissions = []
+    platform_levels = []
     for line, text in element_blocks(manifest, "permission"):
         name = attr(text, "name")
         protection = attr(text, "protectionLevel")
-        if name is None or protection is None or "dangerous" not in protection:
+        if name is None:
+            continue
+        level = protection_level(protection or "normal")
+        platform_levels.append((name, level))
+        if protection is None or "dangerous" not in protection:
             continue
         label, label_line = resolve(strings, attr(text, "label"), f"AndroidManifest.xml:{line}")
         description, description_line = resolve(
@@ -292,6 +298,7 @@ def main():
             }
         )
     permissions.sort(key=lambda permission: permission["name"])
+    platform_levels.sort(key=lambda item: item[0])
 
     known_groups = {group["name"].split(".")[-1] for group in groups}
     for permission in permissions:
@@ -394,6 +401,19 @@ def main():
         lines.append("    },")
     lines.append("];")
     lines.append("")
+    lines.append("pub const PLATFORM_PROTECTION_LEVELS: &[(&str, i32)] = &[")
+    for name, level in platform_levels:
+        lines.append(f'    ("{name}", 0x{level:x}),')
+    lines.append("];")
+    lines.append("")
+    lines.append("#[must_use]")
+    lines.append("pub fn platform_protection_level(name: &str) -> Option<i32> {")
+    lines.append("    PLATFORM_PROTECTION_LEVELS")
+    lines.append("        .binary_search_by_key(&name, |(perm, _)| perm)")
+    lines.append("        .ok()")
+    lines.append("        .map(|idx| PLATFORM_PROTECTION_LEVELS[idx].1)")
+    lines.append("}")
+    lines.append("")
     lines.append("/// The catalog row for `name`, when it is a standard dangerous permission.")
     lines.append("#[must_use]")
     lines.append("pub fn permission(name: &str) -> Option<&'static CatalogPermission> {")
@@ -440,7 +460,7 @@ def main():
     lines.append("    #[test]")
     lines.append("    fn the_dialog_permissions_have_aosp_labels_and_groups() {")
     lines.append('        let camera = permission("android.permission.CAMERA").expect("camera");')
-    lines.append('        assert_eq!(camera.label, "take pictures and videos");')
+    lines.append('        assert_eq!(camera.label, Some("take pictures and videos"));')
     lines.append('        assert_eq!(camera.group, "CAMERA");')
     lines.append("        assert_eq!(camera.protection_level, 0x1 | 0x1000);")
     lines.append("        let location =")
@@ -450,8 +470,8 @@ def main():
     lines.append("            location.background_permission,")
     lines.append('            Some("android.permission.ACCESS_BACKGROUND_LOCATION")')
     lines.append("        );")
-    lines.append('        assert_eq!(group("CAMERA").expect("camera group").label, "Camera");')
-    lines.append('        assert_eq!(group("LOCATION").expect("location group").label, "Location");')
+    lines.append('        assert_eq!(group("CAMERA").expect("camera group").label, Some("Camera"));')
+    lines.append('        assert_eq!(group("LOCATION").expect("location group").label, Some("Location"));')
     lines.append("    }")
     lines.append("")
     lines.append("    #[test]")

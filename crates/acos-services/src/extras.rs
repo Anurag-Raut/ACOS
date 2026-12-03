@@ -1,6 +1,6 @@
 //! Services every Android process is guaranteed to resolve, and which a real
 //! offline single-user device answers without asking anyone: storage, shortcuts,
-//! jobs, power and accounts.
+//! power and accounts.
 //!
 //! These exist because an app dereferences `getSystemService(...)` without a
 //! null check (Android never returns null for a published service). The ACOS
@@ -12,8 +12,7 @@
 //! * **shortcuts** — no dynamic shortcuts exist yet, the per-activity limit is
 //!   the platform's 5 for a normal app, and the mutators are accepted (the
 //!   service stores them; nothing is rendered because ACOS has no launcher).
-//! * **jobs** — no jobs are pending; `schedule` returns `RESULT_SUCCESS` and
-//!   `cancel` is a no-op, matching `JobSchedulerService` for a fresh app.
+//! * **jobs / alarms** — moved to `job_scheduler.rs` / `alarm_manager.rs`.
 //! * **power** — interactive, not in power save, no device-idle, wake locks are
 //!   recorded and acquired as no-ops (the host never suspends).
 //! * **accounts** — one user, no accounts installed, so every query is empty.
@@ -26,11 +25,6 @@ use acos_aidl::MethodInfo;
 use crate::error::{Result, ServiceError};
 use crate::host::{CallResult, ServiceObject};
 use crate::value::{Parcelable, Value};
-
-/// `JobScheduler.RESULT_SUCCESS`.
-pub const JOB_RESULT_SUCCESS: i32 = 1;
-/// `JobScheduler.RESULT_FAILURE`.
-pub const JOB_RESULT_FAILURE: i32 = 0;
 
 /// `ShortcutManager`'s platform cap for a normal application
 /// (`ShortcutService.getMaxShortcutCountPerActivity`).
@@ -50,10 +44,6 @@ fn str_arg(args: &[Value], i: usize) -> Option<String> {
 
 fn int_arg(args: &[Value], i: usize) -> i32 {
     args.get(i).and_then(Value::as_int).unwrap_or(0)
-}
-
-fn empty_list() -> Value {
-    Value::List(Some(Vec::new()))
 }
 
 fn empty_typed_array(class: &str) -> Value {
@@ -208,76 +198,6 @@ impl ServiceObject for ThermalService {
 }
 
 // ---------------------------------------------------------------------------
-// IAlarmManager ("alarm")
-// ---------------------------------------------------------------------------
-
-/// `IAlarmManager` handler: alarms are accepted and recorded, but nothing wakes
-/// the host (there is no suspend state). This is the same contract as a real
-/// device whose app alarm is queued: `set` succeeds, `setTime` is a system
-/// operation, and no alarm clock is currently displayed.
-#[derive(Debug, Default)]
-pub struct AlarmState {
-    /// Pending alarms: `(package, type)`.
-    pub alarms: Vec<(String, i32)>,
-}
-
-impl AlarmState {
-    /// New empty state.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-/// `IAlarmManager` handler.
-pub struct AlarmService {
-    state: std::sync::Arc<std::sync::Mutex<AlarmState>>,
-}
-
-impl AlarmService {
-    /// Wrap shared state.
-    #[must_use]
-    pub fn new(state: std::sync::Arc<std::sync::Mutex<AlarmState>>) -> Self {
-        Self { state }
-    }
-}
-
-impl ServiceObject for AlarmService {
-    fn call(&mut self, interface: &str, method: &MethodInfo, args: &[Value]) -> Result<CallResult> {
-        if interface != "android.app.IAlarmManager" {
-            return Err(unsupported(interface, method));
-        }
-        let reply = match method.name.as_str() {
-            "set" => {
-                let package = str_arg(args, 0).unwrap_or_default();
-                let kind = int_arg(args, 1);
-                self.state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .alarms
-                    .push((package, kind));
-                Vec::new()
-            }
-            "remove" | "removeAll" | "setTimeZone" => Vec::new(),
-            "setTime" => vec![Value::Bool(true)],
-            // No idle deadline is scheduled; `Long.MAX_VALUE` is the platform's
-            // "no next wake from idle" value.
-            "getNextWakeFromIdleTime" => vec![Value::Long(i64::MAX)],
-            "getNextAlarmClock" => vec![typed_null()],
-            // An app's own alarms (including exact alarms) are schedulable on a
-            // device with no battery-saver policy restricting them.
-            "canScheduleExactAlarms" | "hasScheduleExactAlarm" => vec![Value::Bool(true)],
-            "getConfigVersion" => vec![Value::Int(0)],
-            _ => return Err(unsupported(interface, method)),
-        };
-        Ok(CallResult {
-            reply,
-            deliveries: Vec::new(),
-        })
-    }
-}
-
-// ---------------------------------------------------------------------------
 // IShortcutService ("shortcut")
 // ---------------------------------------------------------------------------
 
@@ -388,110 +308,6 @@ impl ServiceObject for ShortcutService {
             "requestPinShortcut" | "createShortcutResultIntent" | "disableShortcuts" => {
                 return Err(unsupported(interface, method))
             }
-            _ => return Err(unsupported(interface, method)),
-        };
-        Ok(CallResult {
-            reply,
-            deliveries: Vec::new(),
-        })
-    }
-}
-
-// ---------------------------------------------------------------------------
-// IJobScheduler ("jobscheduler")
-// ---------------------------------------------------------------------------
-
-/// `IJobScheduler` state: accepted jobs this session.
-#[derive(Debug, Default)]
-pub struct JobState {
-    /// `(package, job id)` pairs the app scheduled and has not cancelled.
-    pub jobs: Vec<(String, i32)>,
-}
-
-impl JobState {
-    /// New empty state.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-/// `IJobScheduler` handler.
-pub struct JobSchedulerService {
-    state: std::sync::Arc<std::sync::Mutex<JobState>>,
-}
-
-impl JobSchedulerService {
-    /// Wrap shared state.
-    #[must_use]
-    pub fn new(state: std::sync::Arc<std::sync::Mutex<JobState>>) -> Self {
-        Self { state }
-    }
-}
-
-fn job_id(args: &[Value]) -> i32 {
-    args.get(1)
-        .and_then(Value::as_parcelable)
-        .and_then(|p| p.field(0))
-        .and_then(Value::as_int)
-        .unwrap_or(0)
-}
-
-impl ServiceObject for JobSchedulerService {
-    fn call(&mut self, interface: &str, method: &MethodInfo, args: &[Value]) -> Result<CallResult> {
-        if interface != "android.app.job.IJobScheduler" {
-            return Err(unsupported(interface, method));
-        }
-        let reply = match method.name.as_str() {
-            // `JobSchedulerService.schedule` answers `RESULT_SUCCESS` for an
-            // accepted job. ACOS has no job executor, so the job is recorded
-            // and never runs; that is the honest offline answer, not a pass.
-            "schedule" | "enqueue" | "scheduleAsPackage" => {
-                let package = str_arg(args, 0).unwrap_or_default();
-                let id = job_id(args);
-                self.state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .jobs
-                    .push((package, id));
-                vec![Value::Int(JOB_RESULT_SUCCESS)]
-            }
-            "cancel" => {
-                let package = str_arg(args, 0).unwrap_or_default();
-                let id = int_arg(args, 1);
-                self.state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .jobs
-                    .retain(|(pkg, job)| pkg != &package || *job != id);
-                Vec::new()
-            }
-            "cancelAll" => {
-                self.state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .jobs
-                    .clear();
-                Vec::new()
-            }
-            "cancelAllInNamespace" => Vec::new(),
-            // No pending job exists after a fresh start unless the app just
-            // scheduled one; ACOS does not fabricate a `JobInfo` payload it
-            // cannot round-trip, so an unknown id answers null exactly like a
-            // device after a reboot.
-            "getPendingJob" => vec![typed_null()],
-            "getPendingJobReason" => vec![Value::Int(0)],
-            "getAllPendingJobs" => vec![Value::Map(Some(Vec::new()))],
-            "getAllPendingJobsInNamespace" | "getAllJobSnapshots" => vec![Value::TypedObject(
-                crate::parcelable::parceled_list_of(Vec::new()),
-            )],
-            "getStartedJobs" => vec![empty_list()],
-            "canRunUserInitiatedJobs" | "hasRunUserInitiatedJobsPermission" => {
-                vec![Value::Bool(false)]
-            }
-            "registerUserVisibleJobObserver"
-            | "unregisterUserVisibleJobObserver"
-            | "notePendingUserRequestedAppStop" => Vec::new(),
             _ => return Err(unsupported(interface, method)),
         };
         Ok(CallResult {
@@ -998,7 +814,7 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_limits_and_job_schedule_are_the_platform_answers() {
+    fn shortcut_limits_are_the_platform_answers() {
         let mut shortcuts = ShortcutService::new(std::sync::Arc::new(std::sync::Mutex::new(
             ShortcutState::new(),
         )));
@@ -1010,18 +826,6 @@ mod tests {
                 &[Value::Str(Some("pkg".into())), Value::Int(0)],
             )[0],
             Value::Int(MAX_SHORTCUTS_PER_ACTIVITY)
-        );
-        let mut jobs =
-            JobSchedulerService::new(std::sync::Arc::new(std::sync::Mutex::new(JobState::new())));
-        let job = Parcelable::ordered("android.app.job.JobInfo", vec![Value::Int(42)]);
-        assert_eq!(
-            call(
-                &mut jobs,
-                "android.app.job.IJobScheduler",
-                "schedule",
-                &[Value::Str(Some("pkg".into())), Value::TypedObject(job),],
-            )[0],
-            Value::Int(JOB_RESULT_SUCCESS)
         );
     }
 
