@@ -145,6 +145,17 @@ pub const GROUP_PREFIX: &str = "android.permission-group.";
 /// app declares into the int `PermissionInfo.protectionLevel` carries.
 #[must_use]
 pub fn protection_bits(declared: &str) -> i32 {
+    let trimmed = declared.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        if let Ok(bits) = u32::from_str_radix(hex, 16) {
+            return bits as i32;
+        }
+    } else if let Ok(bits) = trimmed.parse::<i32>() {
+        return bits;
+    }
     let mut base = 0;
     let mut flags = 0;
     for part in declared.split('|') {
@@ -453,11 +464,11 @@ impl PermissionStore {
         declared: &[acos_apk::manifest::DeclaredPermission],
     ) -> bool {
         if let Some(level) = permission_catalog::platform_protection_level(permission) {
-            return (level & 0x1f) == 0;
+            return (level & 0x0f) == 0;
         }
         if let Some(row) = declared.iter().find(|row| row.name == permission) {
-            let base = protection_bits(row.protection_level.as_deref().unwrap_or("normal")) & 0x1f;
-            return base == 0 || base == 2;
+            let base = protection_bits(row.protection_level.as_deref().unwrap_or("normal")) & 0x0f;
+            return base == 0 || base == 2 || base == 3;
         }
         !Self::is_dangerous(permission)
     }
@@ -741,7 +752,8 @@ impl PermissionStore {
                     return PERMISSION_GRANTED;
                 }
             } else if grants.iter().any(|p| p == permission)
-                && Self::is_install_time_grantable(permission)
+                && (!crate::pms::is_application_uid(app_id)
+                    || Self::is_install_time_grantable(permission))
             {
                 return PERMISSION_GRANTED;
             }
@@ -1042,6 +1054,91 @@ mod tests {
         assert_eq!(store.check("com.example.DANGEROUS"), PERMISSION_DENIED);
         assert_eq!(
             store.check("android.permission.UPDATE_DEVICE_STATS"),
+            PERMISSION_DENIED
+        );
+
+        assert_eq!(protection_bits("1"), 0x1);
+        assert_eq!(protection_bits("0x1"), 0x1);
+        assert_eq!(protection_bits("0x12"), 0x12);
+        let numeric_declared = [
+            acos_apk::manifest::DeclaredPermission {
+                name: "com.example.NUM_DANGEROUS_DEC".into(),
+                label: None,
+                description: None,
+                group: None,
+                protection_level: Some("1".into()),
+                background_permission: None,
+            },
+            acos_apk::manifest::DeclaredPermission {
+                name: "com.example.NUM_DANGEROUS_HEX".into(),
+                label: None,
+                description: None,
+                group: None,
+                protection_level: Some("0x1".into()),
+                background_permission: None,
+            },
+            acos_apk::manifest::DeclaredPermission {
+                name: "com.example.NUM_SIG_HEX".into(),
+                label: None,
+                description: None,
+                group: None,
+                protection_level: Some("0x2".into()),
+                background_permission: None,
+            },
+            acos_apk::manifest::DeclaredPermission {
+                name: "com.example.NUM_SIG_PRIV_HEX".into(),
+                label: None,
+                description: None,
+                group: None,
+                protection_level: Some("0x12".into()),
+                background_permission: None,
+            },
+        ];
+        assert!(!PermissionStore::is_install_time_grantable_with_declared(
+            "com.example.NUM_DANGEROUS_DEC",
+            &numeric_declared
+        ));
+        assert!(!PermissionStore::is_install_time_grantable_with_declared(
+            "com.example.NUM_DANGEROUS_HEX",
+            &numeric_declared
+        ));
+        assert!(PermissionStore::is_install_time_grantable_with_declared(
+            "com.example.NUM_SIG_HEX",
+            &numeric_declared
+        ));
+        assert!(PermissionStore::is_install_time_grantable_with_declared(
+            "com.example.NUM_SIG_PRIV_HEX",
+            &numeric_declared
+        ));
+
+        let mut uid_store = PermissionStore::for_package("com.example", &[]);
+        uid_store.set_uid_grants(vec![
+            (
+                1001,
+                "com.android.phone".into(),
+                vec!["android.permission.UPDATE_DEVICE_STATS".into()],
+            ),
+            (
+                10_042,
+                "com.thirdparty.app".into(),
+                vec!["android.permission.UPDATE_DEVICE_STATS".into()],
+            ),
+            (
+                99_001,
+                "com.isolated.proc".into(),
+                vec!["android.permission.UPDATE_DEVICE_STATS".into()],
+            ),
+        ]);
+        assert_eq!(
+            uid_store.check_uid_permission(1001, "android.permission.UPDATE_DEVICE_STATS"),
+            PERMISSION_GRANTED
+        );
+        assert_eq!(
+            uid_store.check_uid_permission(10_042, "android.permission.UPDATE_DEVICE_STATS"),
+            PERMISSION_DENIED
+        );
+        assert_eq!(
+            uid_store.check_uid_permission(99_001, "android.permission.UPDATE_DEVICE_STATS"),
             PERMISSION_DENIED
         );
     }
