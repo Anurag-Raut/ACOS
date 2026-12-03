@@ -624,7 +624,7 @@ impl ProviderInfo {
                 Value::Str8(None),        // splitName
                 Value::StringArray(None), // attributionTags
                 Value::Int(0),            // descriptionRes
-                Value::Int(1),            // enabled
+                Value::Int(1),
                 Value::Int(i32::from(self.exported)),
                 Value::Int(0), // directBootAware
                 Value::Str8(Some(self.authority.clone())),
@@ -686,6 +686,7 @@ pub struct ServiceInfo {
     pub permission: String,
     /// `exported`.
     pub exported: bool,
+    pub enabled: bool,
     /// `flags`.
     pub flags: i32,
     /// `mForegroundServiceType`.
@@ -701,7 +702,7 @@ impl ServiceInfo {
     /// `PackageParser.generateServiceInfo`.
     #[must_use]
     pub fn to_parcelable_with_flags(&self, app: &AppInfo, flags: i64) -> Parcelable {
-        self.to_parcelable_with_flags_and_enabled(app, flags, true)
+        self.to_parcelable_with_flags_and_enabled(app, flags, self.enabled)
     }
 
     #[must_use]
@@ -729,7 +730,7 @@ impl ServiceInfo {
                 Value::Str8(None),        // splitName
                 Value::StringArray(None), // attributionTags
                 Value::Int(0),            // descriptionRes
-                Value::Int(i32::from(enabled)), // enabled
+                Value::Int(i32::from(enabled)),
                 Value::Int(i32::from(self.exported)),
                 Value::Int(0), // directBootAware
                 // ServiceInfo
@@ -750,6 +751,7 @@ impl ServiceInfo {
             process_name: f.get(10)?.as_str()?.to_string(),
             permission: f.get(17)?.as_str().unwrap_or_default().to_string(),
             exported: f.get(15)?.as_int()? != 0,
+            enabled: f.get(14)?.as_int()? != 0,
             flags: f.get(18)?.as_int()?,
             foreground_service_type: f.get(19)?.as_int()?,
             meta_data: Vec::new(),
@@ -1301,6 +1303,7 @@ pub struct InstalledPackage {
     pub providers: Vec<ProviderInfo>,
     /// Declared services (`<service>`).
     pub services: Vec<ServiceInfo>,
+    pub app_enabled: bool,
     /// Granted permissions (manifest + install `-g`).
     pub granted_permissions: Vec<String>,
     /// `<permission>` elements the package declares itself (SYSUI3B): the
@@ -1382,6 +1385,7 @@ impl InstalledPackage {
         // Android orders ContentProvider initialization by descending
         // `android:initOrder` (preserving manifest order on ties).
         providers.sort_by(|a, b| b.init_order.cmp(&a.init_order));
+        let app_enabled = manifest.application.enabled.unwrap_or(true);
         let services: Vec<ServiceInfo> = manifest
             .services
             .iter()
@@ -1397,12 +1401,27 @@ impl InstalledPackage {
                     process_name: process,
                     permission: c.permission.clone().unwrap_or_default(),
                     exported: c.exported.unwrap_or(false),
+                    enabled: c.enabled.unwrap_or(true),
                     flags: 0,
                     foreground_service_type: 0,
                     meta_data: c.meta_data.clone(),
                 }
             })
             .collect();
+        let granted_permissions: Vec<String> = if is_application_uid(uid as u32) {
+            requested_permissions
+                .iter()
+                .filter(|p| {
+                    crate::permissions::PermissionStore::is_install_time_grantable_with_declared(
+                        p,
+                        &manifest.permissions,
+                    )
+                })
+                .cloned()
+                .collect()
+        } else {
+            requested_permissions.clone()
+        };
         let version_code = manifest.version_code.unwrap_or(1) as i32;
         let version_name = manifest
             .version_name
@@ -1425,7 +1444,8 @@ impl InstalledPackage {
             package,
             providers,
             services,
-            granted_permissions: requested_permissions,
+            app_enabled,
+            granted_permissions,
             declared_permissions: manifest.permissions.clone(),
             installer_package: None,
             apk_path: path.to_path_buf(),
@@ -1545,6 +1565,7 @@ impl PmsState {
                 package,
                 providers: Vec::new(),
                 services: Vec::new(),
+                app_enabled: true,
                 granted_permissions: vec!["android.permission.INTERNET".into()],
                 declared_permissions: Vec::new(),
                 installer_package: None,
@@ -1790,6 +1811,23 @@ impl PmsState {
         }
     }
 
+    /// The installed record and the `<service>` declaration of `class` in
+    /// `package`, if both exist (read-only; the job scheduler validates the
+    /// component a `JobInfo` names against this).
+    #[must_use]
+    pub fn service_declaration(
+        &self,
+        package: &str,
+        class: &str,
+    ) -> Option<(&InstalledPackage, &ServiceInfo)> {
+        if package.is_empty() {
+            return None;
+        }
+        let record = self.lookup(Some(package))?;
+        let service = record.services.iter().find(|s| s.name == class)?;
+        Some((record, service))
+    }
+
     /// `PackageManager.hasSystemFeature(name)`.
     ///
     /// Almost every name is a constant of the device profile. One is not:
@@ -1889,7 +1927,16 @@ impl PmsState {
             // anything this session knows.
             return DENIED;
         };
-        if record.granted_permissions.iter().any(|p| p == permission) {
+        if !is_application_uid(record.app.uid as u32)
+            && record.granted_permissions.iter().any(|p| p == permission)
+        {
+            return GRANTED;
+        }
+        if crate::permissions::PermissionStore::is_install_time_grantable_with_declared(
+            permission,
+            &record.declared_permissions,
+        ) && record.granted_permissions.iter().any(|p| p == permission)
+        {
             GRANTED
         } else {
             DENIED
@@ -1999,6 +2046,23 @@ impl PmsState {
     /// `PackageManagerService` accepts — the framework throws
     /// `IllegalArgumentException` for those, so the host must not store
     /// something the getter could then report as a valid setting.
+    #[must_use]
+    pub fn is_service_enabled(&self, package: &str, class: &str) -> bool {
+        let Some((record, service)) = self.service_declaration(package, class) else {
+            return false;
+        };
+        if !record.app_enabled {
+            return false;
+        }
+        match self.component_setting(package, class) {
+            Self::COMPONENT_ENABLED_STATE_ENABLED => true,
+            Self::COMPONENT_ENABLED_STATE_DISABLED
+            | Self::COMPONENT_ENABLED_STATE_DISABLED_USER
+            | Self::COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED => false,
+            _ => service.enabled,
+        }
+    }
+
     pub fn set_component_setting(&mut self, package: &str, class: &str, new_state: i32) -> bool {
         if !(Self::COMPONENT_ENABLED_STATE_DEFAULT
             ..=Self::COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED)
@@ -2150,15 +2214,19 @@ impl PmsService {
         state.publish_uid_grants();
         if let Some(store) = state.runtime_permissions.clone() {
             let primary = state.primary();
-            let (package, granted, declared) = (
+            let declared_install_time = if primary.package.requested_permissions.is_empty() {
+                primary.granted_permissions.clone()
+            } else {
+                primary.package.requested_permissions.clone()
+            };
+            let (package, declared) = (
                 primary.package.package_name.clone(),
-                primary.granted_permissions.clone(),
                 primary.declared_permissions.clone(),
             );
             let mut store = store
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            store.set_install_time(&package, &granted);
+            store.set_install_time(&package, &declared_install_time);
             store.set_declared_permissions(&package, &declared);
             store.set_uid_grants(state.uid_grants());
         }
@@ -2905,6 +2973,7 @@ mod tests {
             process_name: "dev.acos.fixtures.svcprovider".into(),
             permission: "dev.acos.fixtures.ECHO".into(),
             exported: false,
+            enabled: true,
             flags: 0,
             foreground_service_type: 0,
             meta_data: Vec::new(),
@@ -3079,6 +3148,106 @@ mod tests {
         assert!(!text.contains("com.acos.launcher"), "HOME-only launcher must not match CATEGORY_LAUNCHER: {text}");
     }
 
+    #[test]
+    fn signature_permissions_are_denied_to_application_uids_without_explicit_grant() {
+        let mut pms = PmsState::new();
+        pms.packages[0]
+            .granted_permissions
+            .push("android.permission.UPDATE_DEVICE_STATS".into());
+        assert_eq!(
+            pms.check_permission_for(None, "android.permission.INTERNET"),
+            crate::permissions::PERMISSION_GRANTED
+        );
+        assert_eq!(
+            pms.check_permission_for(None, "android.permission.UPDATE_DEVICE_STATS"),
+            crate::permissions::PERMISSION_DENIED
+        );
+
+        let store = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::permissions::PermissionStore::for_package(
+                &pms.packages[0].package.package_name,
+                &[
+                    "android.permission.INTERNET".into(),
+                    "android.permission.UPDATE_DEVICE_STATS".into(),
+                ],
+            ),
+        ));
+        pms.runtime_permissions = Some(std::sync::Arc::clone(&store));
+        assert_eq!(
+            pms.check_permission_for(None, "android.permission.UPDATE_DEVICE_STATS"),
+            crate::permissions::PERMISSION_DENIED
+        );
+        store
+            .lock()
+            .unwrap()
+            .grant("android.permission.UPDATE_DEVICE_STATS");
+        assert_eq!(
+            pms.check_permission_for(None, "android.permission.UPDATE_DEVICE_STATS"),
+            crate::permissions::PERMISSION_GRANTED
+        );
+    }
+
+    #[test]
+    fn custom_protection_levels_and_app_disablement_apply_in_pms() {
+        let mut pms = PmsState::new();
+        let pkg = pms.packages[0].package.package_name.clone();
+        pms.packages[0].declared_permissions = vec![
+            DeclaredPermission {
+                name: format!("{pkg}.PRIVATE"),
+                label: None,
+                description: None,
+                group: None,
+                protection_level: Some("signature".into()),
+                background_permission: None,
+            },
+            DeclaredPermission {
+                name: format!("{pkg}.DANGEROUS"),
+                label: None,
+                description: None,
+                group: None,
+                protection_level: Some("dangerous".into()),
+                background_permission: None,
+            },
+        ];
+        pms.packages[0]
+            .granted_permissions
+            .push(format!("{pkg}.PRIVATE"));
+        pms.packages[0]
+            .granted_permissions
+            .push(format!("{pkg}.DANGEROUS"));
+
+        assert_eq!(
+            pms.check_permission_for(None, &format!("{pkg}.PRIVATE")),
+            crate::permissions::PERMISSION_GRANTED
+        );
+        assert_eq!(
+            pms.check_permission_for(None, &format!("{pkg}.DANGEROUS")),
+            crate::permissions::PERMISSION_DENIED
+        );
+
+        let svc_class = format!("{pkg}.DemoService");
+        pms.packages[0].services.push(ServiceInfo {
+            name: svc_class.clone(),
+            package_name: pkg.clone(),
+            process_name: pkg.clone(),
+            permission: String::new(),
+            exported: false,
+            enabled: true,
+            flags: 0,
+            foreground_service_type: 0,
+            meta_data: Vec::new(),
+        });
+        assert!(pms.is_service_enabled(&pkg, &svc_class));
+        pms.packages[0].app_enabled = false;
+        assert!(!pms.is_service_enabled(&pkg, &svc_class));
+        assert!(pms.set_component_setting(
+            &pkg,
+            &svc_class,
+            PmsState::COMPONENT_ENABLED_STATE_ENABLED
+        ));
+        assert!(!pms.is_service_enabled(&pkg, &svc_class));
+    }
+
     fn pms_method(name: &str) -> acos_aidl::MethodInfo {
         acos_aidl::lookup_by_name("android.content.pm.IPackageManager", name)
             .expect("IPackageManager method")
@@ -3096,6 +3265,7 @@ mod tests {
                 process_name: process.clone(),
                 permission: String::new(),
                 exported: true,
+                enabled: true,
                 flags: 0,
                 foreground_service_type: 0,
                 meta_data: Vec::new(),
@@ -3106,6 +3276,7 @@ mod tests {
                 process_name: process,
                 permission: String::new(),
                 exported: true,
+                enabled: true,
                 flags: 0,
                 foreground_service_type: 0,
                 meta_data: Vec::new(),
