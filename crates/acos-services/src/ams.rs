@@ -32,6 +32,7 @@
 //! * Any unsupported transaction (flag, launch mode, provider method) raises
 //!   `UNSUPPORTED_ANDROID_API`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use acos_aidl::MethodInfo;
@@ -488,12 +489,12 @@ pub struct Filter {
     pub categories: Vec<String>,
     /// `<data android:scheme>`.
     pub schemes: Vec<String>,
-    /// `<data android:mimeType>`.
-    pub mime_types: Vec<String>,
-    /// `<data android:host>` / `android:port`.
+    /// `<data android:host>` + optional `<data android:port>`.
     pub authorities: Vec<DataAuthority>,
     /// `<data android:path>` / `pathPrefix` / `pathPattern`.
     pub paths: Vec<DataPattern>,
+    /// `<data android:mimeType>`.
+    pub mime_types: Vec<String>,
 }
 
 impl Filter {
@@ -509,34 +510,46 @@ impl Filter {
             if let Some(mime_type) = &data.mime_type {
                 mime_types.push(mime_type.clone());
             }
-            if let Some(host) = &data.host {
+            if let Some(host) = data.host.as_deref().filter(|h| !h.is_empty()) {
                 let port = data
                     .port
                     .as_deref()
-                    .and_then(|p| p.parse::<i32>().ok())
+                    .and_then(|p| p.trim().parse::<i32>().ok())
                     .unwrap_or(-1);
                 authorities.push(DataAuthority {
                     wild: host.starts_with('*'),
-                    host: Some(host.clone()),
+                    host: Some(host.to_string()),
                     port,
                 });
             }
-            if let Some(path) = &data.path {
+            if let Some(path) = data.path.as_deref() {
                 paths.push(DataPattern {
-                    pattern: Some(path.clone()),
+                    pattern: Some(path.to_string()),
                     kind: 0,
                 });
             }
-            if let Some(path_prefix) = &data.path_prefix {
+            if let Some(path_prefix) = data.path_prefix.as_deref() {
                 paths.push(DataPattern {
-                    pattern: Some(path_prefix.clone()),
+                    pattern: Some(path_prefix.to_string()),
                     kind: 1,
                 });
             }
-            if let Some(path_pattern) = &data.path_pattern {
+            if let Some(path_pattern) = data.path_pattern.as_deref() {
                 paths.push(DataPattern {
-                    pattern: Some(path_pattern.clone()),
+                    pattern: Some(path_pattern.to_string()),
                     kind: 2,
+                });
+            }
+            if let Some(suffix) = data.path_suffix.as_deref() {
+                paths.push(DataPattern {
+                    pattern: Some(suffix.to_string()),
+                    kind: 4,
+                });
+            }
+            if let Some(pat) = data.path_advanced_pattern.as_deref() {
+                paths.push(DataPattern {
+                    pattern: Some(pat.to_string()),
+                    kind: 3,
                 });
             }
         }
@@ -554,21 +567,25 @@ impl Filter {
     /// require `CATEGORY_DEFAULT`.
     #[must_use]
     pub fn matches_receiver(&self, intent: &IntentFacts) -> bool {
-        matches_filter_parts(
-            &self.actions,
-            &self.categories,
-            &self.schemes,
-            &self.mime_types,
-            &[],
-            &self.authorities,
-            &self.paths,
-            intent,
-        )
+        if let Some(action) = &intent.action {
+            if !self.actions.iter().any(|a| a == action) {
+                return false;
+            }
+        }
+        if !intent
+            .categories
+            .iter()
+            .all(|c| self.categories.iter().any(|f| f == c))
+        {
+            return false;
+        }
+        self.matches_data(intent)
     }
 
-    /// Android's matching rule for the filter subset ACOS models: every intent
-    /// action/category/scheme must be present in the filter. An intent with no
-    /// categories only matches a filter that declares `DEFAULT`.
+    /// Android's matching rule (`IntentFilter.match`): every intent action,
+    /// category, and data constraint (`scheme`, `host`, `port`, `path`,
+    /// `pathPrefix`, `pathPattern`, `mimeType`) must match. An intent with no
+    /// categories only matches a filter that declares `CATEGORY_DEFAULT`.
     #[must_use]
     pub fn matches(&self, intent: &IntentFacts) -> bool {
         if let Some(action) = &intent.action {
@@ -587,20 +604,162 @@ impl Filter {
         {
             return false;
         }
+        self.matches_data(intent)
+    }
+
+    /// AOSP `IntentFilter.matchData` semantics for scheme, authority
+    /// (host + optional port), path (`path` / `pathPrefix` / `pathPattern`),
+    /// and MIME type.
+    fn matches_data(&self, intent: &IntentFacts) -> bool {
+        let parsed = intent.data.as_deref().and_then(parse_intent_data);
+        let type_ = intent.mime_type.as_deref();
+        if self.schemes.is_empty() && self.mime_types.is_empty() {
+            return type_.is_none() && intent.data.is_none();
+        }
         if !self.schemes.is_empty() {
-            let Some(scheme) = intent.data.as_deref().and_then(scheme_of) else {
+            let Some(data) = parsed.as_ref() else {
                 return false;
             };
-            if !self.schemes.iter().any(|s| s == scheme) {
+            if !self
+                .schemes
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(data.scheme))
+            {
                 return false;
             }
+            if !self.authorities.is_empty() {
+                let Some(host) = data.host.as_deref() else {
+                    return false;
+                };
+                if !self
+                    .authorities
+                    .iter()
+                    .any(|a| a.matches(host, data.port))
+                {
+                    return false;
+                }
+                // AOSP reads `mDataPaths` only after an authority matched: a
+                // filter without a host ignores its paths.
+                if !self.paths.is_empty() {
+                    // `Uri.getPath()` is empty string for `https://host` (no
+                    // slash) and `Some("/...")` when a path is present.
+                    let path = data.path.as_deref().unwrap_or("");
+                    if !self.paths.iter().any(|p| p.matches(path)) {
+                        return false;
+                    }
+                }
+            }
+        } else if let Some(data) = parsed.as_ref() {
+            // AOSP `IntentFilter.matchData`: when a filter specifies MIME types
+            // without schemes, only `""`, `"content"`, or `"file"` URIs match.
+            if !data.scheme.is_empty()
+                && !data.scheme.eq_ignore_ascii_case("content")
+                && !data.scheme.eq_ignore_ascii_case("file")
+            {
+                return false;
+            }
+        } else if intent.data.is_some() {
+            return false;
         }
-        true
+        if self.mime_types.is_empty() {
+            return type_.is_none();
+        }
+        type_.is_some_and(|t| self.mime_types.iter().any(|d| mime_matches(d, t)))
+    }
+
+    /// Specificity score used to rank competing `<intent-filter>` matches for a
+    /// deep link (higher = more specific: literal path > prefix > glob > host >
+    /// wildcard host > port > scheme > MIME type). Only the authority and path
+    /// alternatives that match `intent` count.
+    #[must_use]
+    pub fn specificity(&self, intent: &IntentFacts) -> u32 {
+        let data = intent.data.as_deref().and_then(parse_intent_data);
+        let host = data.as_ref().and_then(|d| d.host.as_deref());
+        let port = data.as_ref().map_or(-1, |d| d.port);
+        let path = data
+            .as_ref()
+            .and_then(|d| d.path.as_deref())
+            .unwrap_or("");
+        let scheme_bit = u32::from(!self.schemes.is_empty());
+        let mime_bit = u32::from(!self.mime_types.is_empty());
+        let auth_rank = self
+            .authorities
+            .iter()
+            .filter(|a| !self.schemes.is_empty() && host.is_some_and(|h| a.matches(h, port)))
+            .map(|a| {
+                let base = if a.wild { 1u32 } else { 3u32 };
+                base + u32::from(a.port != -1)
+            })
+            .max()
+            .unwrap_or(0);
+        let path_rank = self
+            .paths
+            .iter()
+            .filter(|p| auth_rank > 0 && p.matches(path))
+            .map(|p| match p.kind {
+                0 => 4u32,
+                1 => 3,
+                2 | 4 => 2,
+                _ => 1,
+            })
+            .max()
+            .unwrap_or(0);
+        (path_rank << 5) | (auth_rank << 2) | (scheme_bit << 1) | mime_bit
     }
 }
 
-fn scheme_of(data: &str) -> Option<&str> {
-    data.split_once(':').map(|(scheme, _)| scheme)
+/// How [`AmsState::open_url`] delivered a deep-link intent to the guest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenUrlDelivery {
+    /// Delivered to an existing activity instance via `onNewIntent`
+    /// (`NewIntentItem`).
+    NewIntent,
+    /// Queued a fresh `LaunchActivityItem` (`LaunchOrigin::Host`).
+    Launch,
+}
+
+impl OpenUrlDelivery {
+    /// Wire spelling for JSON replies.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NewIntent => "on_new_intent",
+            Self::Launch => "launch",
+        }
+    }
+}
+
+/// Structured outcome of [`AmsState::open_url`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenUrlOutcome {
+    /// Whether the intent went to `onNewIntent` or started a fresh Activity.
+    pub delivery: OpenUrlDelivery,
+    /// Resolved target package.
+    pub package: String,
+    /// Resolved target Activity class.
+    pub class: String,
+    /// Activity token (existing token for `NewIntent`, placeholder for `Launch`).
+    pub token: u64,
+    /// Task id owning the activity.
+    pub task_id: i32,
+    /// Normalized URI string delivered to the app.
+    pub url: String,
+}
+
+impl OpenUrlOutcome {
+    /// Wire JSON representation for `acos_service_ctl` / `acos view`.
+    #[must_use]
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "ok": true,
+            "delivery": self.delivery.as_str(),
+            "package": self.package,
+            "class": self.class,
+            "component": format!("{}/{}", self.package, self.class),
+            "task_id": self.task_id,
+            "url": self.url,
+        })
+    }
 }
 
 /// A declared activity/service/receiver.
@@ -624,7 +783,9 @@ impl DeclaredComponent {
         Self {
             package: package.to_string(),
             class: acos_apk::manifest::fq_name(package, &c.name),
-            exported: c.exported.unwrap_or(false),
+            // `PackageParser`: an omitted `android:exported` is true exactly
+            // when the component declares an intent filter.
+            exported: c.exported.unwrap_or(!c.intent_filters.is_empty()),
             launch_mode: launch_mode_code(c.launch_mode.as_deref()),
             filters: c.intent_filters.iter().map(Filter::from_apk).collect(),
         }
@@ -1043,18 +1204,26 @@ pub const START_CANCELED: i32 = 2;
 /// `Instrumentation.checkStartActivityResult` throws `ActivityNotFoundException`.
 pub const START_NOT_FOUND: i32 = -91;
 
-/// The start code for a captured intent.
+/// Base of the start code for a captured intent a **guest** started: the code
+/// is this plus the capture sequence number ([`captured_start_code`]).
 ///
-/// `START_SUCCESS` is what the framework would return for
-/// `startActivityForResult`; `START_RETURN_INTENT_TO_CALLER` would tell the
-/// caller nobody handled it, which is wrong here — the capture target *did*
-/// accept the intent (and will answer if a result was scripted), so the app
-/// gets the normal "it was handled" path and the reply says `captured`.
-const START_SUCCESS_CAPTURED: i32 = 0;
+/// Private to ACOS and not a fatal start result
+/// (`ActivityManager.isStartResultFatalError`). The guest harness
+/// (`LaunchMain.START_CAPTURED_BASE`) records the requesting activity under
+/// that capture, so its scripted result can go to no other, and hands the app
+/// `START_SUCCESS`: the capture target accepted the intent and the control
+/// reply says `captured`. Host-originated starts get plain [`START_SUCCESS`].
+pub const START_CAPTURED_BASE: i32 = 0x4000_0000;
 
-fn capture_start_success(record: &crate::intents::CapturedIntent) -> i32 {
-    let _ = record;
-    START_SUCCESS_CAPTURED
+/// [`START_CAPTURED_BASE`] carrying capture `seq`. A sequence number that does
+/// not fit carries none, so the guest records no requester.
+#[must_use]
+pub fn captured_start_code(seq: u64) -> i32 {
+    let seq = i32::try_from(seq)
+        .ok()
+        .filter(|&s| s < START_CAPTURED_BASE)
+        .unwrap_or(0);
+    START_CAPTURED_BASE + seq
 }
 /// `Service.START_NOT_STICKY`.
 pub const START_NOT_STICKY: i32 = 2;
@@ -1118,7 +1287,8 @@ pub struct DataPattern {
     /// `PatternMatcher.mPattern`.
     pub pattern: Option<String>,
     /// `PatternMatcher.mType` (`PATTERN_LITERAL` = 0, `PATTERN_PREFIX` = 1,
-    /// `PATTERN_SIMPLE_GLOB` = 2, `PATTERN_ADVANCED_GLOB` = 3).
+    /// `PATTERN_SIMPLE_GLOB` = 2, `PATTERN_ADVANCED_GLOB` = 3,
+    /// `PATTERN_SUFFIX` = 4).
     pub kind: i32,
 }
 
@@ -1165,11 +1335,15 @@ impl DataAuthority {
         if self.wild {
             // `*.example.com` matches any sub-domain but not the domain itself
             // (`IntentFilter.AuthorityEntry.match` compares against
-            // `mHost` = `.example.com`).
+            // `mHost` = `.example.com`, case-insensitively).
             let suffix = declared.trim_start_matches('*');
-            return host.len() > suffix.len() && host.ends_with(suffix);
+            // Compare bytes: `host` comes from an untrusted URI, and slicing
+            // the `str` at this offset panics inside a multi-byte character.
+            let (host, suffix) = (host.as_bytes(), suffix.as_bytes());
+            return host.len() > suffix.len()
+                && host[host.len() - suffix.len()..].eq_ignore_ascii_case(suffix);
         }
-        declared == host
+        declared.eq_ignore_ascii_case(host)
     }
 }
 
@@ -1205,9 +1379,40 @@ pub struct ReceiverFilter {
 struct IntentData<'a> {
     scheme: &'a str,
     rest: &'a str,
-    host: Option<&'a str>,
+    host: Option<Cow<'a, str>>,
     port: i32,
-    path: Option<&'a str>,
+    path: Option<Cow<'a, str>>,
+}
+
+/// `android.net.Uri.decode` (`UriCodec`): `%XX` octets are UTF-8, `+` stays,
+/// and a bad escape or sequence becomes U+FFFD.
+fn uri_decode(encoded: &str) -> Cow<'_, str> {
+    if !encoded.contains('%') {
+        return Cow::Borrowed(encoded);
+    }
+    let mut out = Vec::with_capacity(encoded.len());
+    let mut chars = encoded.chars();
+    'chars: while let Some(c) = chars.next() {
+        if c != '%' {
+            out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+            continue;
+        }
+        let mut octet = 0u8;
+        for _ in 0..2 {
+            let Some(next) = chars.next() else {
+                out.extend_from_slice("\u{fffd}".as_bytes());
+                break 'chars;
+            };
+            let Some(digit) = next.to_digit(16) else {
+                // `UriCodec` also keeps the partly read octet.
+                out.extend_from_slice("\u{fffd}".as_bytes());
+                break;
+            };
+            octet = octet * 16 + digit as u8;
+        }
+        out.push(octet);
+    }
+    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
 }
 
 fn parse_intent_data(data: &str) -> Option<IntentData<'_>> {
@@ -1215,18 +1420,23 @@ fn parse_intent_data(data: &str) -> Option<IntentData<'_>> {
     let (host, port, path) = if let Some(after) = rest.strip_prefix("//") {
         let end = after.find(['/', '?', '#']).unwrap_or(after.len());
         let authority = &after[..end];
-        let path = if end < after.len() {
-            Some(&after[end..])
+        let tail = &after[end..];
+        let path = if tail.starts_with('/') {
+            let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
+            Some(uri_decode(&tail[..path_end]))
         } else {
             None
         };
-        let (host, port) = match authority.rsplit_once(':') {
+        let hostport = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, hp)| hp);
+        let (host, port) = match hostport.rsplit_once(':') {
             Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) => {
                 (host, port.parse::<i32>().unwrap_or(-1))
             }
-            _ => (authority, -1),
+            _ => (hostport, -1),
         };
-        (Some(host), port, path)
+        (Some(uri_decode(host)), port, path)
     } else {
         (None, -1, None)
     };
@@ -1308,7 +1518,7 @@ fn matches_data_parts(
         let Some(data) = parsed.as_ref() else {
             return false;
         };
-        if !schemes.iter().any(|s| s == data.scheme) {
+        if !schemes.iter().any(|s| s.eq_ignore_ascii_case(data.scheme)) {
             return false;
         }
         if !scheme_specific_parts.is_empty()
@@ -1317,7 +1527,7 @@ fn matches_data_parts(
             return false;
         }
         if !authorities.is_empty() {
-            let Some(host) = data.host else {
+            let Some(host) = data.host.as_deref() else {
                 return false;
             };
             if !authorities.iter().any(|a| a.matches(host, data.port)) {
@@ -1325,20 +1535,22 @@ fn matches_data_parts(
             }
         }
         if !paths.is_empty() {
-            let Some(path) = data.path else {
+            let Some(path) = data.path.as_deref() else {
                 return false;
             };
             if !paths.iter().any(|p| p.matches(path)) {
                 return false;
             }
         }
-    } else if intent.data.is_some() {
-        let allowed_scheme = parsed
-            .as_ref()
-            .is_some_and(|d| matches!(d.scheme, "" | "content" | "file"));
-        if !allowed_scheme {
+    } else if let Some(data) = parsed.as_ref() {
+        if !data.scheme.is_empty()
+            && !data.scheme.eq_ignore_ascii_case("content")
+            && !data.scheme.eq_ignore_ascii_case("file")
+        {
             return false;
         }
+    } else if intent.data.is_some() {
+        return false;
     }
     if data_types.is_empty() {
         return type_.is_none();
@@ -1832,6 +2044,224 @@ impl AmsState {
         )
     }
 
+    /// Deliver a host-initiated deep link (`ACTION_VIEW` + `CATEGORY_DEFAULT` +
+    /// `CATEGORY_BROWSABLE`) to a matching installed Activity in the guest.
+    ///
+    /// Resolves `url` (with optional explicit `package` and `mime_type`
+    /// overrides) against [`ManifestDb`]'s exported `<intent-filter>` entries.
+    ///
+    /// * If **no** installed exported activity matches, fails honestly with
+    ///   [`ServiceError::StartNotFound`] — never falls back to external intent
+    ///   capture or a synthetic success.
+    /// * If the matched activity is `singleTask`/`singleInstance` and already
+    ///   has a live instance, brings its task to front, clears activities above
+    ///   it, and queues a `NewIntentItem` (`onNewIntent`).
+    /// * If the matched activity is `singleTop` (or `FLAG_ACTIVITY_SINGLE_TOP`
+    ///   is set) and is already the foreground task's top unfinished activity,
+    ///   reuses it via `NewIntentItem` (`onNewIntent`).
+    /// * Otherwise launches a fresh instance with [`LaunchOrigin::Host`] and
+    ///   requests the target process if needed.
+    pub fn open_url(
+        &mut self,
+        url: &str,
+        package: Option<&str>,
+        mime_type: Option<&str>,
+        flags: i32,
+    ) -> Result<OpenUrlOutcome> {
+        const NEW_TASK: i32 = 0x1000_0000;
+        const SINGLE_TOP: i32 = 0x2000_0000;
+        if flags & !(NEW_TASK | SINGLE_TOP) != 0 {
+            return Err(ServiceError::UnsupportedAndroidApi {
+                interface: "acos.intents".into(),
+                code: 0,
+                method: format!(
+                    "open_url flags {flags:#x} (honoured: FLAG_ACTIVITY_NEW_TASK \
+                     {NEW_TASK:#x}, FLAG_ACTIVITY_SINGLE_TOP {SINGLE_TOP:#x})"
+                ),
+            });
+        }
+        let trimmed = url.trim();
+        if trimmed.is_empty() || parse_intent_data(trimmed).is_none() {
+            return Err(ServiceError::BadRequest {
+                interface: "acos.intents".into(),
+                method: "open_url".into(),
+                detail: format!("invalid URL {url:?}: expected a URI with a scheme (e.g. myapp://... or https://...)"),
+            });
+        }
+        let mut intent = IntentFacts {
+            action: Some("android.intent.action.VIEW".to_string()),
+            data: Some(trimmed.to_string()),
+            mime_type: mime_type
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            flags,
+            package: package
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            categories: vec![
+                "android.intent.category.DEFAULT".to_string(),
+                "android.intent.category.BROWSABLE".to_string(),
+            ],
+            ..IntentFacts::default()
+        };
+
+        // Match activities against the manifest `<intent-filter>` table. The
+        // host is an outside caller, so a non-exported activity is never a
+        // candidate (AOSP refuses that start: `ActivityTaskSupervisor`,
+        // "not exported from uid").
+        let mut candidates: Vec<(u32, DeclaredComponent)> = self
+            .manifests
+            .matching_activities(&intent)
+            .into_iter()
+            .filter(|c| c.exported)
+            .map(|c| {
+                let score = c
+                    .filters
+                    .iter()
+                    .filter(|f| f.matches(&intent))
+                    .map(|f| f.specificity(&intent))
+                    .max()
+                    .unwrap_or(0);
+                (score, c)
+            })
+            .collect();
+
+        if candidates.is_empty() {
+            let pkg_note = intent
+                .package
+                .as_deref()
+                .map(|p| format!(" in package {p:?}"))
+                .unwrap_or_default();
+            return Err(ServiceError::StartNotFound {
+                detail: format!(
+                    "no installed exported activity matches ACTION_VIEW for URI \
+                     {trimmed:?}{pkg_note}"
+                ),
+            });
+        }
+
+        // Stable sort descending by specificity so more specific path/authority
+        // filters win while preserving install order on ties.
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        let component = candidates.remove(0).1;
+
+        intent.component = Some((component.package.clone(), component.class.clone()));
+
+        // 1. `singleTask` (2) / `singleInstance` (3): reuse an existing live
+        //    instance anywhere in the task stack and deliver `onNewIntent`.
+        if matches!(component.launch_mode, 2 | 3) {
+            let found = self.tasks.iter().rev().find_map(|task| {
+                task.activities
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|tok| {
+                        self.activities.iter().any(|a| {
+                            a.token == *tok
+                                && !a.finished
+                                && a.package == component.package
+                                && a.class == component.class
+                        })
+                    })
+                    .map(|tok| (task.id, tok))
+            });
+            if let Some((existing_task_id, token)) = found {
+                self.bring_task_to_front(existing_task_id);
+                let above = self.clear_above(existing_task_id, token);
+                for finished in above {
+                    if let Some(a) = self.activities.iter_mut().find(|a| a.token == finished) {
+                        a.finished = true;
+                    }
+                }
+                self.new_intents.push((token, intent.clone()));
+                self.pending_new_intents.push((token, intent));
+                return Ok(OpenUrlOutcome {
+                    delivery: OpenUrlDelivery::NewIntent,
+                    package: component.package,
+                    class: component.class,
+                    token,
+                    task_id: existing_task_id,
+                    url: trimmed.to_string(),
+                });
+            }
+        }
+
+        // 2. `singleTop` (1) or `FLAG_ACTIVITY_SINGLE_TOP`: reuse when already
+        //    the foreground task's top unfinished activity.
+        if component.launch_mode == 1 || (flags & SINGLE_TOP) != 0 {
+            let top = self.tasks.last().and_then(|task| {
+                task.activities
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|tok| self.activities.iter().any(|a| a.token == *tok && !a.finished))
+                    .map(|tok| (task.id, tok))
+            });
+            if let Some((top_task_id, token)) = top {
+                let top_matches = self.activities.iter().any(|a| {
+                    a.token == token
+                        && !a.finished
+                        && a.package == component.package
+                        && a.class == component.class
+                });
+                if top_matches {
+                    self.new_intents.push((token, intent.clone()));
+                    self.pending_new_intents.push((token, intent));
+                    return Ok(OpenUrlOutcome {
+                        delivery: OpenUrlDelivery::NewIntent,
+                        package: component.package,
+                        class: component.class,
+                        token,
+                        task_id: top_task_id,
+                        url: trimmed.to_string(),
+                    });
+                }
+            }
+        }
+
+        // 3. Otherwise launch a new activity instance from the host.
+        let behaviour = if (flags & NEW_TASK) != 0 || component.launch_mode == 3 {
+            LaunchBehaviour::NewTask
+        } else {
+            LaunchBehaviour::NewInstance
+        };
+        let task_id = self.task_for(&component, behaviour);
+        let token = self.next_token;
+        self.next_token += 1;
+        self.activities.push(ActivityEntry {
+            token,
+            package: component.package.clone(),
+            class: component.class.clone(),
+            task_id,
+            finished: false,
+            reused: false,
+        });
+        self.task_mut(task_id).activities.push(token);
+        self.request_process(&component.package, &component.class, "open_url");
+        self.pending_launches.push(PendingLaunch {
+            token,
+            package: component.package.clone(),
+            class: component.class.clone(),
+            intent,
+            task_id,
+            result_to: 0,
+            request_code: 0,
+            result_who: None,
+            origin: LaunchOrigin::Host,
+            caller_tag: None,
+        });
+        Ok(OpenUrlOutcome {
+            delivery: OpenUrlDelivery::Launch,
+            package: component.package,
+            class: component.class,
+            token,
+            task_id,
+            url: trimmed.to_string(),
+        })
+    }
+
     /// Full activity-start implementation with explicit `origin` and `caller_tag`.
     #[allow(clippy::too_many_arguments)]
     pub fn start_activity_origin_tagged(
@@ -1885,7 +2315,12 @@ impl AmsState {
                 // target does not stand in for stays `START_NOT_FOUND`.
                 let captured = self.intents.as_ref().and_then(|state| {
                     state.lock().ok().and_then(|mut state| {
-                        state.capture(
+                        state.capture_from(
+                            crate::intents::CaptureOrigin {
+                                process_tag: caller_tag
+                                    .unwrap_or(crate::atms::PRIMARY_PROCESS_TAG),
+                                requester: result_to,
+                            },
                             intent,
                             flags,
                             request_code,
@@ -1907,7 +2342,10 @@ impl AmsState {
                                 prompts.record_captured_intent(&record);
                             }
                         }
-                        Ok(capture_start_success(&record))
+                        Ok(match origin {
+                            LaunchOrigin::Guest => captured_start_code(record.seq),
+                            LaunchOrigin::Host => START_SUCCESS,
+                        })
                     }
                     None => {
                         let action = intent.action.as_deref().unwrap_or("");
@@ -2300,18 +2738,7 @@ impl AmsState {
                     == crate::atms::PRIMARY_PROCESS_TAG
         })?;
         let pending = self.pending_launches.remove(index);
-        for activity in &mut self.activities {
-            if activity.token == pending.token {
-                activity.token = real;
-            }
-        }
-        for task in &mut self.tasks {
-            for token in &mut task.activities {
-                if *token == pending.token {
-                    *token = real;
-                }
-            }
-        }
+        self.rebind_activity_token(pending.token, real);
         Some((pending.token, pending.class))
     }
 
@@ -2405,11 +2832,14 @@ impl AmsState {
     /// (`singleTop` / `FLAG_ACTIVITY_SINGLE_TOP`). `new_intents` stays the
     /// evidence stream; this queue is what the peer drains into a
     /// `NewIntentItem`.
+    ///
+    /// An entry whose activity still waits for its launch stays queued: its
+    /// token is a placeholder that names no process yet.
     pub fn take_pending_new_intent(&mut self, tag: u32) -> Option<(u64, IntentFacts)> {
-        let index = self
-            .pending_new_intents
-            .iter()
-            .position(|(token, _)| crate::atms::process_tag_of(*token) == tag)?;
+        let index = self.pending_new_intents.iter().position(|(token, _)| {
+            crate::atms::process_tag_of(*token) == tag
+                && !self.pending_launches.iter().any(|l| l.token == *token)
+        })?;
         Some(self.pending_new_intents.remove(index))
     }
 
@@ -2423,6 +2853,20 @@ impl AmsState {
     /// `startActivityForResult` receiver (`result_to`, an activity token) still
     /// names the right activity.
     pub fn bind_launch_token(&mut self, old: u64, new: u64) {
+        self.rebind_activity_token(old, new);
+        for launch in &mut self.pending_launches {
+            if launch.token == old {
+                launch.token = new;
+            }
+            if launch.result_to == old {
+                launch.result_to = new;
+            }
+        }
+    }
+
+    /// Move everything keyed by an activity's token from `old` to `new`: its
+    /// record, its task slot and the `onNewIntent` deliveries queued for it.
+    fn rebind_activity_token(&mut self, old: u64, new: u64) {
         for activity in &mut self.activities {
             if activity.token == old {
                 activity.token = new;
@@ -2435,12 +2879,9 @@ impl AmsState {
                 }
             }
         }
-        for launch in &mut self.pending_launches {
-            if launch.token == old {
-                launch.token = new;
-            }
-            if launch.result_to == old {
-                launch.result_to = new;
+        for (token, _) in &mut self.pending_new_intents {
+            if *token == old {
+                *token = new;
             }
         }
     }
@@ -3553,6 +3994,88 @@ fn provider_from_holder(holder: &Parcelable) -> Option<ProviderRecord> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wildcard_authority_handles_non_ascii_hosts_without_panicking() {
+        let authority = DataAuthority {
+            host: Some("*.a".into()),
+            port: -1,
+            wild: true,
+        };
+        // `.a` starts inside `é`: byte 1 is not a character boundary.
+        assert!(!authority.matches("\u{e9}a", -1));
+        assert!(authority.matches("\u{e9}.A", -1));
+    }
+
+    #[test]
+    fn suffix_and_advanced_path_filters_do_not_accept_every_path() {
+        let data = |suffix: Option<&str>, advanced: Option<&str>| acos_apk::manifest::IntentData {
+            path_suffix: suffix.map(str::to_string),
+            path_advanced_pattern: advanced.map(str::to_string),
+            ..Default::default()
+        };
+        let component = acos_apk::manifest::Component {
+            kind: acos_apk::manifest::ComponentKind::Activity,
+            name: ".Main".into(),
+            authorities: Vec::new(),
+            exported: Some(true),
+            launch_mode: None,
+            process: None,
+            permission: None,
+            grant_uri_permissions: None,
+            init_order: None,
+            label: None,
+            label_ref: None,
+            intent_filters: vec![
+                acos_apk::manifest::IntentFilter {
+                    data: vec![data(Some(".pdf"), None)],
+                    ..Default::default()
+                },
+                acos_apk::manifest::IntentFilter {
+                    data: vec![data(None, Some("/item/[0-9]+"))],
+                    ..Default::default()
+                },
+            ],
+            target_activity: None,
+            enabled: None,
+            meta_data: Vec::new(),
+        };
+        let declared = DeclaredComponent::from_apk("pkg", &component);
+        let suffix = &declared.filters[0].paths;
+        assert_eq!(suffix.len(), 1);
+        assert!(suffix[0].matches("/docs/a.pdf"));
+        assert!(!suffix[0].matches("/admin"));
+        let advanced = &declared.filters[1].paths;
+        assert_eq!(advanced.len(), 1, "an empty list would match any path");
+        assert!(!advanced[0].matches("/admin"));
+    }
+
+    #[test]
+    fn an_omitted_exported_attribute_follows_the_presence_of_intent_filters() {
+        let component = |exported: Option<bool>, filters: usize| acos_apk::manifest::Component {
+            kind: acos_apk::manifest::ComponentKind::Activity,
+            name: ".Main".into(),
+            authorities: Vec::new(),
+            exported,
+            launch_mode: None,
+            process: None,
+            permission: None,
+            grant_uri_permissions: None,
+            init_order: None,
+            label: None,
+            label_ref: None,
+            intent_filters: vec![acos_apk::manifest::IntentFilter::default(); filters],
+            target_activity: None,
+            enabled: None,
+            meta_data: Vec::new(),
+        };
+        let exported =
+            |e, n| DeclaredComponent::from_apk("pkg", &component(e, n)).exported;
+        assert!(exported(None, 1));
+        assert!(!exported(None, 0));
+        assert!(!exported(Some(false), 1));
+        assert!(exported(Some(true), 0));
+    }
 
     fn db_with_fixture() -> ManifestDb {
         let path = crate::workspace_path("fixtures/apps/service-provider/AndroidManifest.xml");
@@ -4848,5 +5371,137 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(stopped.reply, vec![Value::Int(1)]);
+    }
+
+    #[test]
+    fn parse_intent_data_preserves_host_with_empty_port() {
+        let parsed = parse_intent_data("https://shop.example:/promo").expect("parsed");
+        assert_eq!(parsed.scheme, "https");
+        assert_eq!(parsed.host.as_deref(), Some("shop.example"));
+        assert_eq!(parsed.port, -1);
+        assert_eq!(parsed.path.as_deref(), Some("/promo"));
+
+        let with_port = parse_intent_data("https://shop.example:8443/promo").expect("with port");
+        assert_eq!(with_port.host.as_deref(), Some("shop.example"));
+        assert_eq!(with_port.port, 8443);
+
+        let non_numeric = parse_intent_data("https://shop.example:abc/promo").expect("non numeric");
+        assert_eq!(non_numeric.host.as_deref(), Some("shop.example:abc"));
+        assert_eq!(non_numeric.port, -1);
+
+        let decoded = parse_intent_data("https://shop%2Eexample/promo").expect("decoded host");
+        assert_eq!(decoded.host.as_deref(), Some("shop.example"));
+
+        let filter = Filter {
+            actions: vec!["android.intent.action.VIEW".into()],
+            categories: vec!["android.intent.category.DEFAULT".into()],
+            schemes: vec!["https".into()],
+            authorities: vec![DataAuthority {
+                host: Some("shop.example".into()),
+                port: -1,
+                wild: false,
+            }],
+            paths: vec![DataPattern {
+                pattern: Some("/promo".into()),
+                kind: 0,
+            }],
+            mime_types: Vec::new(),
+        };
+        let intent = IntentFacts {
+            action: Some("android.intent.action.VIEW".into()),
+            data: Some("https://shop.example:/promo".into()),
+            ..Default::default()
+        };
+        assert!(filter.matches(&intent));
+
+        let encoded_intent = IntentFacts {
+            action: Some("android.intent.action.VIEW".into()),
+            data: Some("https://shop%2Eexample/promo".into()),
+            ..Default::default()
+        };
+        assert!(filter.matches(&encoded_intent));
+        assert_eq!(
+            encoded_intent.data.as_deref(),
+            Some("https://shop%2Eexample/promo")
+        );
+
+        let literal_wild = Filter {
+            actions: vec!["android.intent.action.VIEW".into()],
+            categories: vec!["android.intent.category.DEFAULT".into()],
+            schemes: vec!["https".into()],
+            authorities: vec![DataAuthority {
+                host: Some("example.com".into()),
+                port: -1,
+                wild: true,
+            }],
+            paths: vec![DataPattern {
+                pattern: Some("/promo".into()),
+                kind: 0,
+            }],
+            mime_types: Vec::new(),
+        };
+        let prefix_exact_port = Filter {
+            actions: vec!["android.intent.action.VIEW".into()],
+            categories: vec!["android.intent.category.DEFAULT".into()],
+            schemes: vec!["https".into()],
+            authorities: vec![DataAuthority {
+                host: Some("shop.example.com".into()),
+                port: 443,
+                wild: false,
+            }],
+            paths: vec![DataPattern {
+                pattern: Some("/".into()),
+                kind: 1,
+            }],
+            mime_types: Vec::new(),
+        };
+        let ranked_intent = IntentFacts {
+            action: Some("android.intent.action.VIEW".into()),
+            data: Some("https://shop.example.com:443/promo".into()),
+            ..Default::default()
+        };
+        assert!(literal_wild.specificity(&ranked_intent) > prefix_exact_port.specificity(&ranked_intent));
+
+        let mime_only_with_auth = Filter {
+            actions: vec!["android.intent.action.VIEW".into()],
+            categories: vec!["android.intent.category.DEFAULT".into()],
+            schemes: Vec::new(),
+            authorities: vec![DataAuthority {
+                host: Some("gallery".into()),
+                port: -1,
+                wild: false,
+            }],
+            paths: vec![DataPattern {
+                pattern: Some("/photo.png".into()),
+                kind: 0,
+            }],
+            mime_types: vec!["image/png".into()],
+        };
+        let scheme_with_prefix = Filter {
+            actions: vec!["android.intent.action.VIEW".into()],
+            categories: vec!["android.intent.category.DEFAULT".into()],
+            schemes: vec!["content".into()],
+            authorities: vec![DataAuthority {
+                host: Some("gallery".into()),
+                port: -1,
+                wild: false,
+            }],
+            paths: vec![DataPattern {
+                pattern: Some("/".into()),
+                kind: 1,
+            }],
+            mime_types: vec!["image/png".into()],
+        };
+        let content_intent = IntentFacts {
+            action: Some("android.intent.action.VIEW".into()),
+            data: Some("content://gallery/photo.png".into()),
+            mime_type: Some("image/png".into()),
+            ..Default::default()
+        };
+        assert_eq!(mime_only_with_auth.specificity(&content_intent), 1);
+        assert!(
+            scheme_with_prefix.specificity(&content_intent)
+                > mime_only_with_auth.specificity(&content_intent)
+        );
     }
 }

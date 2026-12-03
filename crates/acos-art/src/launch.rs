@@ -675,6 +675,12 @@ struct SecondaryGuest {
     argv: Vec<String>,
 }
 
+/// Host path of a secondary guest's `/data/out/launch`: the only tree its
+/// result watcher reads.
+fn secondary_staging(run_root: &Path) -> PathBuf {
+    run_root.join("out").join("launch")
+}
+
 /// Everything a secondary guest needs from the session that is not in its
 /// [`SecondarySpec`]: the shared, read-only sandbox inputs and the shared
 /// sockets.
@@ -913,6 +919,9 @@ fn spawn_secondary(
         fs::create_dir_all(spec.run_root.join(sub))?;
     }
     fs::create_dir_all(spec.run_root.join("app-data").join(&spec.package))?;
+    // A respawn reuses the tag's tree: a result left for the dead instance must
+    // never reach the new one.
+    remove_stale_results(&secondary_staging(&spec.run_root))?;
     let mut cmd = shared.command(spec, app_meta, providers)?;
     let argv = format!("{cmd:?}");
     let scope_info = std::fs::canonicalize(&spec.run_root)
@@ -1020,6 +1029,9 @@ struct SecondaryPool {
     /// thread blocked in a service handler, a suppressed close, an immediate
     /// respawn under the same tag).
     atms: Arc<std::sync::Mutex<acos_services::atms::AtmsState>>,
+    /// The capture table: a new process instance cannot receive the answers its
+    /// predecessor asked for.
+    intents: Arc<std::sync::Mutex<acos_services::intents::IntentState>>,
     /// SYSUI2: the session's **primary** package (tag 0). A spawn request for it
     /// is a start into a process that already runs, not a package to start.
     primary_package: String,
@@ -1107,6 +1119,7 @@ impl SecondaryPool {
         specs: Vec<SecondarySpec>,
         shared: SecondaryShared,
         atms: Arc<std::sync::Mutex<acos_services::atms::AtmsState>>,
+        intents: Arc<std::sync::Mutex<acos_services::intents::IntentState>>,
         primary_package: String,
         run_root: PathBuf,
         out_dir: PathBuf,
@@ -1121,6 +1134,7 @@ impl SecondaryPool {
             failures: Vec::new(),
             kills: Vec::new(),
             atms,
+            intents,
             primary_package,
             started: Instant::now(),
             run_root,
@@ -1382,6 +1396,10 @@ impl SecondaryPool {
             state.by_process.remove(&spec.tag);
             state.last_raw_seq.remove(&spec.tag);
         }
+        self.intents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .orphan_process(spec.tag);
         let stderr = Arc::new(std::sync::Mutex::new(TailBuffer::with_cap(1 << 16)));
         match spawn_secondary(
             &self.shared,
@@ -1424,6 +1442,16 @@ impl SecondaryPool {
                 }));
             }
         }
+    }
+
+    /// The result directory of the secondary process `tag`; `None` when the
+    /// pool holds no process with that tag. Takes no lock, so it is safe under
+    /// the capture table's: [`Self::reap`] (which locks the activity manager)
+    /// runs before it.
+    fn result_staging(&self, tag: u32) -> Option<PathBuf> {
+        self.guests
+            .get(&tag)
+            .map(|guest| secondary_staging(&guest.spec.run_root))
     }
 
     /// MPROC5c: kill every lazily spawned process that has held nothing for
@@ -2696,6 +2724,7 @@ pub(crate) fn launch_session(
         secondary_specs,
         secondary_shared,
         Arc::clone(&live.atms),
+        Arc::clone(&live.intents),
         package.clone(),
         run.path().to_path_buf(),
         out.clone(),
@@ -3326,6 +3355,12 @@ pub(crate) fn launch_session(
             // MPROC5c: the idle kill's timeout (`0` disables it).
             Duration::from_secs(opts.idle_kill_secs),
         );
+        // The session is over however it ended: nothing serves the viewer's
+        // staged uploads any more.
+        live.picker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .release_staged();
         match dead {
             Ok(end) => {
                 interactive_clean = end.clean;
@@ -5708,19 +5743,325 @@ fn animations_state() -> Option<&'static str> {
     }
 }
 
+/// Where the answer to capture `seq` must be written: the result directory of
+/// the process that made the request. `Err` is a `(code, message)` refusal for
+/// an answer that cannot reach its requester; nothing has been written then.
+/// An unknown `seq` goes to `primary`, where scripting it reports the error.
+fn result_destination(
+    state: &acos_services::intents::IntentState,
+    seq: Option<u64>,
+    primary: &Path,
+    secondary_staging: impl FnOnce(u32) -> Option<PathBuf>,
+) -> std::result::Result<PathBuf, (&'static str, String)> {
+    use acos_services::intents::ReplyRefusal;
+    let target = match seq {
+        Some(seq) => state.by_seq(seq),
+        None => state.last(),
+    };
+    let Some(target) = target else {
+        return Ok(primary.to_path_buf());
+    };
+    let (seq, tag) = (target.seq, target.origin.process_tag);
+    let gone = || {
+        (
+            "PICKER_REQUESTER_GONE",
+            format!(
+                "capture {seq} was requested by process {tag}, which is no longer running; no \
+                 activity can receive its result"
+            ),
+        )
+    };
+    match state.reply_refusal(seq) {
+        Some(ReplyRefusal::AlreadyAnswered) => return Err(already_answered(seq)),
+        Some(ReplyRefusal::RequesterGone) => return Err(gone()),
+        None => {}
+    }
+    if tag == acos_services::atms::PRIMARY_PROCESS_TAG {
+        return Ok(primary.to_path_buf());
+    }
+    secondary_staging(tag).ok_or_else(gone)
+}
+
+/// The refusal for a capture whose answer the app already received.
+fn already_answered(seq: u64) -> (&'static str, String) {
+    (
+        "PICKER_ALREADY_ANSWERED",
+        format!(
+            "capture {seq} already has an answer the app acknowledged; no other answer was \
+             delivered (see `last` or `list`)"
+        ),
+    )
+}
+
+/// Open the result directory `staging` (`<run>/out/launch`) without following
+/// symlinks: the guest can write `<run>/out`, so it can plant a link there or
+/// inside `launch` to redirect a Session Controller write.
+fn open_staging_dir_no_follow(staging: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+    let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW;
+    let (Some(parent), Some(leaf)) = (staging.parent(), staging.file_name()) else {
+        return Err(invalid());
+    };
+    let leaf = std::ffi::CString::new(leaf.as_bytes()).map_err(|_| invalid())?;
+    let parent = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(parent)?;
+    openat_no_follow(&parent, &leaf, libc::O_RDONLY | flags | libc::O_CLOEXEC, 0)
+}
+
+fn openat_no_follow(
+    dir: &std::fs::File,
+    name: &std::ffi::CStr,
+    flags: libc::c_int,
+    mode: libc::mode_t,
+) -> std::io::Result<std::fs::File> {
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    // SAFETY: `dir` is an open directory fd and `name` is a single-component C string.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, mode) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is freshly opened and owned by the returned `File`.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+fn write_regular_file_at(
+    dir: &std::fs::File,
+    name: &std::ffi::CStr,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut file = openat_no_follow(
+        dir,
+        name,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        0o666,
+    )?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "destination is not a regular file",
+        ));
+    }
+    file.set_len(0)?;
+    file.write_all(bytes)?;
+    Ok(())
+}
+
+fn read_regular_file_at(
+    dir: &std::fs::File,
+    name: &std::ffi::CStr,
+    max_bytes: u64,
+) -> std::io::Result<String> {
+    use std::io::Read as _;
+    let file = openat_no_follow(
+        dir,
+        name,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        0,
+    )?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "source is not a regular file",
+        ));
+    }
+    let mut buf = String::new();
+    file.take(max_bytes).read_to_string(&mut buf)?;
+    Ok(buf)
+}
+
+fn unlink_at(dir: &std::fs::File, name: &std::ffi::CStr) {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: `dir` is an open directory fd and `name` is a single-component C string.
+    let _ = unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
+}
+
+/// Remove a dead instance's result files from `staging` without following a
+/// symlink the guest planted there; a `staging` that is not a real directory
+/// is an error.
+fn remove_stale_results(staging: &Path) -> std::io::Result<()> {
+    let dir = open_staging_dir_no_follow(staging)?;
+    for stale in [c"activity-result.json", c"activity-result.ack"] {
+        unlink_at(&dir, stale);
+    }
+    Ok(())
+}
+
+/// What the guest says it did with one answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResultAck {
+    /// This answer was handed to the framework.
+    Delivered,
+    /// Not delivered: the app had already received answer `attempt` of the same
+    /// capture.
+    AlreadyDelivered { attempt: u64 },
+}
+
+/// The acknowledgement in `<dir>/activity-result.ack` of answer `attempt` of
+/// capture `seq`. One naming an earlier answer to that capture is not it.
+fn read_result_ack(dir: &std::fs::File, seq: u64, attempt: u64) -> Option<ResultAck> {
+    let text = read_regular_file_at(dir, c"activity-result.ack", 16 * 1024).ok()?;
+    let ack = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+    let field = |name: &str| ack.get(name).and_then(serde_json::Value::as_u64);
+    if field("capture_seq") != Some(seq) || field("attempt") != Some(attempt) {
+        return None;
+    }
+    match ack.get("outcome") {
+        None => Some(ResultAck::Delivered),
+        Some(outcome) if outcome.as_str() == Some("already-delivered") => {
+            Some(ResultAck::AlreadyDelivered {
+                attempt: field("delivered_attempt")?,
+            })
+        }
+        Some(_) => None,
+    }
+}
+
+/// Record what an acknowledgement of capture `seq`'s current answer says. The
+/// app never got the URIs of answers it refused: their picker entries (and
+/// staged uploads) are dropped.
+fn record_ack(
+    state: &mut acos_services::intents::IntentState,
+    seq: u64,
+    ack: ResultAck,
+    picker: &Mutex<acos_services::picker_provider::PickerRegistry>,
+) {
+    let now = acos_services::intents::now_ms();
+    match ack {
+        ResultAck::Delivered => {
+            state.mark_delivered(seq, now);
+        }
+        ResultAck::AlreadyDelivered { attempt } => {
+            let refused = state.mark_already_delivered(seq, attempt, now);
+            let mut picker = picker.lock().unwrap_or_else(|e| e.into_inner());
+            for entry in refused {
+                picker.unregister(entry);
+            }
+        }
+    }
+}
+
+/// Record an acknowledgement that arrived after its delivery wait ended, before
+/// another answer to the same capture (`seq`, else the newest) can replace the
+/// answer the app received.
+fn record_late_ack(
+    state: &mut acos_services::intents::IntentState,
+    seq: Option<u64>,
+    primary: &Path,
+    picker: &Mutex<acos_services::picker_provider::PickerRegistry>,
+    secondary_staging: impl FnOnce(u32) -> Option<PathBuf>,
+) {
+    let Some(seq) = seq.or_else(|| state.last().map(|c| c.seq)) else {
+        return;
+    };
+    let Some(attempt) = state.undelivered_result(seq).map(|r| r.attempt) else {
+        return;
+    };
+    let Ok(staging) = result_destination(state, Some(seq), primary, secondary_staging) else {
+        return;
+    };
+    if let Some(ack) = open_staging_dir_no_follow(&staging)
+        .ok()
+        .and_then(|dir| read_result_ack(&dir, seq, attempt))
+    {
+        record_ack(state, seq, ack, picker);
+    }
+}
+
+/// Hand a scripted answer to the guest process whose result directory is
+/// `staging`: its watcher delivers `<staging>/activity-result.json` as the
+/// framework's own `ActivityResultItem` transaction to the requesting activity
+/// and acks in `<staging>/activity-result.ack`. `Err` is the refusal for an
+/// answer the guest did not deliver because the app already had one.
+fn deliver_scripted_result(
+    state: &mut acos_services::intents::IntentState,
+    scripted: acos_services::intents::ScriptedResult,
+    staging: &Path,
+    picker: &Mutex<acos_services::picker_provider::PickerRegistry>,
+) -> std::result::Result<
+    (serde_json::Value, bool, PathBuf, Option<String>),
+    (&'static str, String),
+> {
+    // Hand it to the guest: the result file is the session's control
+    // channel (the guest reads only this run's own tree).
+    let path = staging.join("activity-result.json");
+    let doc = serde_json::json!({
+        "capture_seq": scripted.capture_seq,
+        "attempt": scripted.attempt,
+        "request_code": scripted.request_code,
+        "result_code": scripted.result_code,
+        "action": scripted.action,
+        "data": scripted.data,
+        "mime_type": scripted.mime_type,
+        "flags": scripted.flags,
+        "extras": scripted.extras,
+    });
+    // Bound the wait for the guest's ack: a session whose guest is not
+    // running must say `delivered:false` instead of claiming a delivery.
+    let bytes = serde_json::to_vec(&doc).unwrap_or_default();
+    let dir_res = open_staging_dir_no_follow(staging);
+    let written = match &dir_res {
+        Ok(dir) => {
+            unlink_at(dir, c"activity-result.ack");
+            write_regular_file_at(dir, c"activity-result.json", &bytes)
+        }
+        Err(err) => Err(std::io::Error::new(err.kind(), err.to_string())),
+    };
+    let deadline = std::time::Instant::now() + Duration::from_millis(2000);
+    let mut delivered = false;
+    if let (Ok(dir), Ok(())) = (&dir_res, &written) {
+        let mut ack = None;
+        while ack.is_none() && std::time::Instant::now() < deadline {
+            ack = read_result_ack(dir, scripted.capture_seq, scripted.attempt);
+            if ack.is_none() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        if let Some(ack) = ack {
+            unlink_at(dir, c"activity-result.json");
+            record_ack(state, scripted.capture_seq, ack, picker);
+            if matches!(ack, ResultAck::AlreadyDelivered { .. }) {
+                return Err(already_answered(scripted.capture_seq));
+            }
+            delivered = true;
+        }
+    }
+    // The reply names the record *after* the delivery mark, so a caller
+    // that only reads this reply sees the same `delivered`/`delivered_utc_ms`
+    // as a later `op:"last"`.
+    let mut result = state
+        .list()
+        .into_iter()
+        .find(|capture| capture.seq == scripted.capture_seq)
+        .and_then(|capture| capture.scripted_result.as_ref().map(|r| r.to_json()))
+        .unwrap_or_else(|| scripted.to_json());
+    result["delivered"] = serde_json::json!(delivered);
+    Ok((result, delivered, path, written.err().map(|e| e.to_string())))
+}
+
 /// MPROC1: one session control op over a session service.
 ///
 /// Only the `intents` module exists today (the capture target); any other
 /// `module`/`op` is a structured `UNSUPPORTED_ANDROID_API`, never a silent
-/// no-op. `op:"result"` also writes the scripted answer to
-/// `<staging>/activity-result.json`, which the guest's result watcher delivers
-/// as the framework's own `ActivityResultItem` transaction; the guest's ack is
-/// `<staging>/activity-result.ack`.
+/// no-op. `op:"result"` and `op:"pick_file"` answer the process that made the
+/// captured request (see [`result_destination`]).
+#[allow(clippy::too_many_arguments)]
 fn session_ctl(
     request: &serde_json::Value,
-    intents: &Arc<std::sync::Mutex<acos_services::intents::IntentState>>,
+    live: &acos_services::registry::LiveHandles,
     staging: &Path,
     secondary: &mut SecondaryPool,
+    control: &ServiceControl,
+    pending_spawns: &Arc<
+        std::sync::Mutex<std::collections::VecDeque<acos_services::ams::ProcessSpawnRequest>>,
+    >,
+    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    frame_wait: Duration,
 ) -> serde_json::Value {
     let module = request.get("module").and_then(|v| v.as_str()).unwrap_or("");
     let op = request.get("op").and_then(|v| v.as_str()).unwrap_or("");
@@ -5760,7 +6101,90 @@ fn session_ctl(
         .get("args")
         .cloned()
         .unwrap_or(serde_json::Value::Null);
-    let mut state = intents.lock().unwrap_or_else(|e| e.into_inner());
+    if op == "open_url" {
+        let Some(url) = args
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        else {
+            return serde_json::json!({
+                "ok": false, "cmd": "ctl", "module": module, "op": op,
+                "code": "BAD_REQUEST",
+                "error": "intents.open_url requires a non-empty string `url`",
+            });
+        };
+        let mut forward = serde_json::json!({
+            "op": "open_url",
+            "url": url,
+        });
+        if let Some(pkg) = args.get("package").and_then(serde_json::Value::as_str) {
+            forward["package"] = serde_json::json!(pkg);
+        }
+        if let Some(mime) = args.get("mime_type").and_then(serde_json::Value::as_str) {
+            forward["mime_type"] = serde_json::json!(mime);
+        }
+        if let Some(flags) = args.get("flags") {
+            forward["flags"] = flags.clone();
+        }
+        let g0 = latest_generation(live);
+        return match control.submit(forward, Duration::from_secs(10)) {
+            Some(ServiceControlReply { mut reply, .. }) => {
+                let ok = reply
+                    .get("ok")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if ok {
+                    drain_pending_spawns(
+                        Some((pending_spawns, secondary)),
+                        probe_state,
+                        &live.compositor,
+                    );
+                    let deadline = Instant::now() + frame_wait.min(Duration::from_secs(3));
+                    let mut frame_advanced = false;
+                    while Instant::now() < deadline {
+                        drain_pending_spawns(
+                            Some((pending_spawns, secondary)),
+                            probe_state,
+                            &live.compositor,
+                        );
+                        if latest_generation(live) > g0 {
+                            frame_advanced = true;
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    if let Some(obj) = reply.as_object_mut() {
+                        obj.insert("cmd".into(), serde_json::json!("ctl"));
+                        obj.insert("module".into(), serde_json::json!(module));
+                        obj.insert("op".into(), serde_json::json!(op));
+                        obj.insert("frame_advanced".into(), serde_json::json!(frame_advanced));
+                    }
+                    reply
+                } else {
+                    if let Some(obj) = reply.as_object_mut() {
+                        obj.insert("cmd".into(), serde_json::json!("ctl"));
+                        obj.insert("module".into(), serde_json::json!(module));
+                        obj.insert("op".into(), serde_json::json!(op));
+                    }
+                    reply
+                }
+            }
+            None => serde_json::json!({
+                "ok": false, "cmd": "ctl", "module": module, "op": op,
+                "code": "TIMEOUT",
+                "error": "timed out waiting for the binder peer to resolve open_url",
+            }),
+        };
+    }
+
+    if matches!(op, "result" | "pick_file") {
+        // Forget exited processes first. The activity manager is locked before
+        // the capture table (a `startActivity` captures under it), never after.
+        let exited = secondary.reap();
+        secondary.records.extend(exited);
+    }
+    let mut state = live.intents.lock().unwrap_or_else(|e| e.into_inner());
     match op {
         "last" => serde_json::json!({
             "ok": true, "cmd": "ctl", "module": module, "op": op,
@@ -5782,11 +6206,24 @@ fn session_ctl(
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_string)
             };
-            let capture_seq = args.get("capture_seq").and_then(serde_json::Value::as_u64);
+            let capture_seq = match parse_capture_seq(args.get("capture_seq")) {
+                Ok(seq) => seq,
+                Err(error) => {
+                    return serde_json::json!({
+                        "ok": false, "cmd": "ctl", "module": module, "op": op,
+                        "code": "BAD_REQUEST", "error": error,
+                    });
+                }
+            };
             let result_code = args
                 .get("result_code")
                 .and_then(serde_json::Value::as_i64)
                 .and_then(|v| i32::try_from(v).ok());
+            let flags = args
+                .get("flags")
+                .and_then(serde_json::Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(0);
             let mut extras = std::collections::BTreeMap::new();
             if let Some(map) = args.get("extras").and_then(serde_json::Value::as_object) {
                 for (key, value) in map {
@@ -5801,12 +6238,27 @@ fn session_ctl(
                     }
                 }
             }
-            let scripted = match state.script_result(
+            record_late_ack(&mut state, capture_seq, staging, &live.picker, |tag| {
+                secondary.result_staging(tag)
+            });
+            let destination = match result_destination(&state, capture_seq, staging, |tag| {
+                secondary.result_staging(tag)
+            }) {
+                Ok(destination) => destination,
+                Err((code, error)) => {
+                    return serde_json::json!({
+                        "ok": false, "cmd": "ctl", "module": module, "op": op,
+                        "code": code, "error": error,
+                    })
+                }
+            };
+            let scripted = match state.script_result_with_flags(
                 capture_seq,
                 result_code,
                 str_arg("data"),
                 str_arg("mime_type"),
                 str_arg("action"),
+                flags,
                 extras,
             ) {
                 Ok(scripted) => scripted,
@@ -5817,70 +6269,220 @@ fn session_ctl(
                     })
                 }
             };
-            // Hand it to the guest: the result file is the session's control
-            // channel (the guest reads only this run's own tree).
-            let path = staging.join("activity-result.json");
-            let doc = serde_json::json!({
-                "capture_seq": scripted.capture_seq,
-                "request_code": scripted.request_code,
-                "result_code": scripted.result_code,
-                "action": scripted.action,
-                "data": scripted.data,
-                "mime_type": scripted.mime_type,
-                "extras": scripted.extras,
-            });
-            let written = std::fs::write(&path, serde_json::to_vec(&doc).unwrap_or_default());
-            // Bound the wait for the guest's ack: a session whose guest is not
-            // running must say `delivered:false` instead of claiming a delivery.
-            let ack_path = staging.join("activity-result.ack");
-            let _ = std::fs::remove_file(&ack_path);
-            let deadline = std::time::Instant::now() + Duration::from_millis(2000);
-            let mut delivered = false;
-            if written.is_ok() {
-                while std::time::Instant::now() < deadline {
-                    if let Ok(text) = std::fs::read_to_string(&ack_path) {
-                        if serde_json::from_str::<serde_json::Value>(&text)
-                            .ok()
-                            .and_then(|v| v.get("capture_seq").and_then(serde_json::Value::as_u64))
-                            == Some(scripted.capture_seq)
-                        {
-                            delivered = true;
-                            break;
-                        }
+            let (result, delivered, path, write_error) =
+                match deliver_scripted_result(&mut state, scripted, &destination, &live.picker) {
+                    Ok(sent) => sent,
+                    Err((code, error)) => {
+                        return serde_json::json!({
+                            "ok": false, "cmd": "ctl", "module": module, "op": op,
+                            "code": code, "error": error,
+                        })
                     }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-            }
-            if delivered {
-                let _ = std::fs::remove_file(&path);
-                state.mark_delivered(scripted.capture_seq, acos_services::intents::now_ms());
-            }
-            // The reply names the record *after* the delivery mark, so a caller
-            // that only reads this reply sees the same `delivered`/`delivered_utc_ms`
-            // as a later `op:"last"`.
-            let mut result = state
-                .list()
-                .into_iter()
-                .find(|capture| capture.seq == scripted.capture_seq)
-                .and_then(|capture| capture.scripted_result.as_ref().map(|r| r.to_json()))
-                .unwrap_or_else(|| scripted.to_json());
-            result["delivered"] = serde_json::json!(delivered);
+                };
             serde_json::json!({
                 "ok": true, "cmd": "ctl", "module": module, "op": op,
                 "result": result,
                 "delivered": delivered,
                 "control_file": path.display().to_string(),
-                "error": written.err().map(|e| e.to_string()),
+                "error": write_error,
+            })
+        }
+        "pick_file" => {
+            let capture_seq = match parse_capture_seq(args.get("capture_seq")) {
+                Ok(seq) => seq,
+                Err(error) => {
+                    return serde_json::json!({
+                        "ok": false, "cmd": "ctl", "module": module, "op": op,
+                        "code": "BAD_REQUEST", "error": error,
+                    });
+                }
+            };
+            let cancel = args
+                .get("cancel")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let target = match state.picker_target(capture_seq) {
+                Ok(target) => target.clone(),
+                Err(error) => {
+                    return serde_json::json!({
+                        "ok": false, "cmd": "ctl", "module": module, "op": op,
+                        "code": "BAD_REQUEST", "error": error,
+                    })
+                }
+            };
+            record_late_ack(&mut state, Some(target.seq), staging, &live.picker, |tag| {
+                secondary.result_staging(tag)
+            });
+            // Decided before anything is registered or scripted, so a refusal
+            // leaves the session untouched.
+            let destination = match result_destination(&state, Some(target.seq), staging, |tag| {
+                secondary.result_staging(tag)
+            }) {
+                Ok(destination) => destination,
+                Err((code, error)) => {
+                    return serde_json::json!({
+                        "ok": false, "cmd": "ctl", "module": module, "op": op,
+                        "code": code, "error": error,
+                    })
+                }
+            };
+            if cancel {
+                let scripted = match state.script_result_with_flags(
+                    Some(target.seq),
+                    Some(0), // Activity.RESULT_CANCELED
+                    None,
+                    None,
+                    None,
+                    0,
+                    std::collections::BTreeMap::new(),
+                ) {
+                    Ok(scripted) => scripted,
+                    Err(error) => {
+                        return serde_json::json!({
+                            "ok": false, "cmd": "ctl", "module": module, "op": op,
+                            "code": "BAD_REQUEST", "error": error.to_string(),
+                        })
+                    }
+                };
+                let (result, delivered, path, write_error) =
+                    match deliver_scripted_result(
+                        &mut state,
+                        scripted,
+                        &destination,
+                        &live.picker,
+                    ) {
+                        Ok(sent) => sent,
+                        Err((code, error)) => {
+                            return serde_json::json!({
+                                "ok": false, "cmd": "ctl", "module": module, "op": op,
+                                "code": code, "error": error,
+                            })
+                        }
+                    };
+                return serde_json::json!({
+                    "ok": true, "cmd": "ctl", "module": module, "op": op,
+                    "canceled": true,
+                    "capture_seq": target.seq,
+                    "result": result,
+                    "delivered": delivered,
+                    "control_file": path.display().to_string(),
+                    "error": write_error,
+                });
+            }
+            let Some(host_path) = pick_file_host_path(&args) else {
+                return serde_json::json!({
+                    "ok": false, "cmd": "ctl", "module": module, "op": op,
+                    "code": "BAD_REQUEST",
+                    "error": "intents.pick_file requires either `path` (host file path) or `cancel: true`",
+                });
+            };
+            let display_name = args
+                .get("display_name")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty());
+            let mime_type = args
+                .get("mime_type")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty());
+            let writable = args
+                .get("writable")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or_else(|| target.is_create_document());
+            let entry = {
+                let mut picker = live.picker.lock().unwrap_or_else(|e| e.into_inner());
+                match picker.register_file(
+                    Path::new(host_path),
+                    display_name,
+                    mime_type,
+                    writable,
+                ) {
+                    Ok(entry) => {
+                        // A browser upload `acos view` staged for this session.
+                        if args.get("staged").and_then(serde_json::Value::as_bool) == Some(true) {
+                            picker.mark_staged(entry.id);
+                        }
+                        entry
+                    }
+                    Err(error) => {
+                        return serde_json::json!({
+                            "ok": false, "cmd": "ctl", "module": module, "op": op,
+                            "code": "BAD_REQUEST", "error": error.to_string(),
+                        })
+                    }
+                }
+            };
+            let mut flags = acos_services::intents::FLAG_GRANT_READ_URI_PERMISSION;
+            if entry.writable {
+                flags |= acos_services::intents::FLAG_GRANT_WRITE_URI_PERMISSION;
+            }
+            let scripted = match state.script_result_with_flags(
+                Some(target.seq),
+                Some(-1), // Activity.RESULT_OK
+                Some(entry.uri.clone()),
+                Some(entry.mime_type.clone()),
+                None,
+                flags,
+                std::collections::BTreeMap::new(),
+            ) {
+                Ok(scripted) => scripted,
+                Err(error) => {
+                    return serde_json::json!({
+                        "ok": false, "cmd": "ctl", "module": module, "op": op,
+                        "code": "BAD_REQUEST", "error": error.to_string(),
+                    })
+                }
+            };
+            state.bind_picker_entry(target.seq, scripted.attempt, entry.id);
+            let (result, delivered, path, write_error) =
+                match deliver_scripted_result(&mut state, scripted, &destination, &live.picker) {
+                    Ok(sent) => sent,
+                    Err((code, error)) => {
+                        return serde_json::json!({
+                            "ok": false, "cmd": "ctl", "module": module, "op": op,
+                            "code": code, "error": error,
+                        });
+                    }
+                };
+            serde_json::json!({
+                "ok": true, "cmd": "ctl", "module": module, "op": op,
+                "canceled": false,
+                "capture_seq": target.seq,
+                "uri": entry.uri,
+                "display_name": entry.display_name,
+                "mime_type": entry.mime_type,
+                "size": entry.size_bytes(),
+                "writable": entry.writable,
+                "flags": flags,
+                "result": result,
+                "delivered": delivered,
+                "control_file": path.display().to_string(),
+                "error": write_error,
             })
         }
         other => serde_json::json!({
             "ok": false, "cmd": "ctl", "module": module, "op": other,
             "code": "BAD_REQUEST",
             "error": format!(
-                "intents control op {other:?} does not exist (ops: last, list, clear, result)"
+                "intents control op {other:?} does not exist (ops: last, list, clear, result, open_url, pick_file)"
             ),
         }),
     }
+}
+
+fn parse_capture_seq(value: Option<&serde_json::Value>) -> std::result::Result<Option<u64>, String> {
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("intents `capture_seq` must be an unsigned integer, got {value}")),
+    }
+}
+
+fn pick_file_host_path(args: &serde_json::Value) -> Option<&str> {
+    args.get("path")
+        .and_then(serde_json::Value::as_str)
+        .filter(|p| !p.trim().is_empty())
 }
 
 fn protocol_write(value: &serde_json::Value) {
@@ -11049,7 +11651,16 @@ fn interactive_serve(
             // "clear"|"result"}`. It never fabricates a handler: a capture says
             // `handled_by:"captured"`.
             "ctl" => {
-                let reply = session_ctl(&request, &live.intents, &staging, secondary);
+                let reply = session_ctl(
+                    &request,
+                    live,
+                    &staging,
+                    secondary,
+                    control,
+                    &pending_spawns,
+                    probe_state,
+                    frame_wait,
+                );
                 protocol_write(&reply);
                 evidence.push(reply);
             }
@@ -11992,6 +12603,39 @@ fn service_request(
                 Err(error) => Err(error),
             }
         }
+        "open_url" => {
+            let Some(url) = request.get("url").and_then(|v| v.as_str()) else {
+                return serde_json::json!({
+                    "ok": false, "cmd": "services", "op": "open_url", "code": "BAD_REQUEST",
+                    "error": "open_url needs a string `url`",
+                });
+            };
+            let package = request.get("package").and_then(|v| v.as_str());
+            let mime_type = request.get("mime_type").and_then(|v| v.as_str());
+            let flags = match open_url_flags(request.get("flags")) {
+                Ok(flags) => flags,
+                Err(error) => {
+                    return serde_json::json!({
+                        "ok": false, "cmd": "services", "op": "open_url", "code": "BAD_REQUEST",
+                        "error": error,
+                    });
+                }
+            };
+            match peer.host_mut().open_url(url, package, mime_type, flags) {
+                Ok(outcome) => Ok(outcome.to_json()),
+                Err(acos_services::ServiceError::StartNotFound { detail }) => {
+                    return serde_json::json!({
+                        "ok": false,
+                        "cmd": "services",
+                        "op": "open_url",
+                        "code": "START_NOT_FOUND",
+                        "start_result": acos_services::ams::START_NOT_FOUND,
+                        "error": detail,
+                    });
+                }
+                Err(error) => Err(error),
+            }
+        }
         // METRO5: React Native's reload receiver (`DevSupportManagerBase`
         // registers `<package>.RELOAD_APP_ACTION`), delivered as a broadcast
         // the session's own activity manager originates — what `adb shell am
@@ -12091,6 +12735,18 @@ fn service_request(
             "code": error.code(),
             "error": error.to_string(),
         }),
+    }
+}
+
+/// `open_url`'s optional `flags`: absent or null is none; anything that is not
+/// an Intent flags integer is refused, never read as zero.
+fn open_url_flags(value: Option<&serde_json::Value>) -> std::result::Result<i32, String> {
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(0),
+        Some(value) => value
+            .as_i64()
+            .and_then(|v| i32::try_from(v).ok())
+            .ok_or_else(|| format!("open_url `flags` must be a 32-bit integer, got {value}")),
     }
 }
 
@@ -16038,5 +16694,700 @@ public final class ConcurrentRecordDriver {
         fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700)).expect("chmod 700");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_main_routes_results_only_to_a_captured_requester() {
+        let src = include_str!("../guest/java/dev/acos/art/LaunchMain.java");
+        assert!(src.contains(&format!(
+            "static final int START_CAPTURED_BASE = 0x{:08x};",
+            acos_services::ams::START_CAPTURED_BASE
+        )));
+        assert!(src.contains(&format!(
+            "static final int MAX_CAPTURES = {};",
+            acos_services::intents::MAX_CAPTURES
+        )));
+        for needle in [
+            "captureSeq = capturedSeq(result);",
+            "finishPendingStart(captureSeq, requester, resultWho);",
+            "rp.writeString(resultWho);",
+            "ResultTarget target = resolveResultTarget(captureSeq, requestCode);",
+            "answerResult(seq, attempt, requestCode, resultCode, data);",
+            "deliverScriptedResult(captureSeq, requestCode, resultCode, data);",
+        ] {
+            assert!(src.contains(needle), "missing {needle:?} in LaunchMain.java");
+        }
+        let Some((run, stdout, stderr)) = run_launch_main_driver(
+            "ResultRoutingDriver",
+            r#"package dev.acos.art;
+import android.os.IBinder;
+import java.io.FileOutputStream;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+
+public final class ResultRoutingDriver {
+    static IBinder fakeBinder(final String tag) {
+        return (IBinder) Proxy.newProxyInstance(
+                IBinder.class.getClassLoader(),
+                new Class<?>[]{IBinder.class},
+                new InvocationHandler() {
+                    @Override
+                    public Object invoke(Object proxy, Method m, Object[] args) {
+                        if ("toString".equals(m.getName())) return tag;
+                        if ("equals".equals(m.getName())) return args != null && args.length > 0 && proxy == args[0];
+                        if ("hashCode".equals(m.getName())) return System.identityHashCode(proxy);
+                        return null;
+                    }
+                });
+    }
+
+    interface FakeAtm {
+        int startActivity(Object caller, String pkg, android.content.Intent intent,
+                String type, IBinder resultTo, String resultWho, int requestCode);
+    }
+
+    static void check(boolean ok, String what) {
+        if (!ok) throw new AssertionError(what);
+    }
+
+    static void expect(LaunchMain.ResultTarget got, IBinder token, String refusal, String what) {
+        check(got.token == token, what + ": token " + got.token);
+        check(refusal == null ? got.refusal == null : refusal.equals(got.refusal),
+                what + ": refusal " + got.refusal);
+    }
+
+    static void delivered(LaunchMain.ResultOutcome got, long seq, long attempt, long received,
+            String what) {
+        String head = "{\"capture_seq\":" + seq + ",\"attempt\":" + attempt;
+        String body = attempt == received ? ",\"utc_ms\":"
+                : ",\"outcome\":\"already-delivered\",\"delivered_attempt\":" + received
+                        + ",\"utc_ms\":";
+        check(got.refusal == null && got.deliveredAttempt == received, what + ": " + got.refusal);
+        check(got.ack.startsWith(head + body), what + ": ack " + got.ack);
+    }
+
+    static String refusalAfter(long seq, long waitMs) throws Exception {
+        LaunchMain.sPendingStartWaitMs = waitMs;
+        try {
+            return LaunchMain.deliverScriptedResult(seq, 7, -1, null);
+        } catch (Throwable e) {
+            throw new AssertionError("delivery threw " + e);
+        }
+    }
+
+    public static void main(String[] args) throws Throwable {
+        IBinder reqA = fakeBinder("A");
+        final IBinder reqB = fakeBinder("B");
+        IBinder current = fakeBinder("current");
+        LaunchMain.sCurrentToken = current;
+        int base = LaunchMain.START_CAPTURED_BASE;
+        check(LaunchMain.capturedSeq(Integer.valueOf(base + 41)) == 41, "captured reply");
+        for (Object other : new Object[]{0, 99, -91, base, null}) {
+            check(LaunchMain.capturedSeq(other) == 0, "not a capture: " + other);
+        }
+
+        // 1. Two pending starts with one request code: each capture keeps its
+        // own requester, whatever order the replies come back in.
+        LaunchMain.beginPendingStart();
+        LaunchMain.beginPendingStart();
+        LaunchMain.finishPendingStart(41, reqA, null);
+        // A recorded capture does not wait for the other start.
+        expect(LaunchMain.resolveResultTarget(41, 7), reqA, null, "first capture");
+        LaunchMain.finishPendingStart(42, reqB, null);
+        expect(LaunchMain.resolveResultTarget(41, 7), reqA, null, "first after second");
+        expect(LaunchMain.resolveResultTarget(42, 7), reqB, null, "second capture");
+
+        // 2. A start the host did not capture records nothing.
+        LaunchMain.beginPendingStart();
+        LaunchMain.finishPendingStart(0, reqB, null);
+        check(LaunchMain.sResultRequesters.size() == 2, "uncaptured start recorded");
+        expect(LaunchMain.resolveResultTarget(43, 7), null, "requester-not-recorded",
+                "unrecorded for-result capture");
+        // A capture nobody awaits goes to the current activity.
+        expect(LaunchMain.resolveResultTarget(44, -1), current, null, "no result awaited");
+
+        // 3. Delayed requester commit blocks resolution until committed.
+        LaunchMain.beginPendingStart();
+        final CountDownLatch entered = new CountDownLatch(1);
+        final AtomicReference<LaunchMain.ResultTarget> resolved =
+                new AtomicReference<LaunchMain.ResultTarget>();
+        Thread watcher = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                entered.countDown();
+                resolved.set(LaunchMain.resolveResultTarget(45, 7));
+            }
+        });
+        watcher.start();
+        check(entered.await(2, TimeUnit.SECONDS), "watcher did not enter");
+        Thread.sleep(80);
+        check(resolved.get() == null, "did not wait for the pending capture commit");
+        LaunchMain.finishPendingStart(45, reqB, null);
+        watcher.join(2000);
+        check(!watcher.isAlive(), "watcher remained blocked after commit");
+        expect(resolved.get(), reqB, null, "delayed commit");
+
+        // 4. A start still pending at the deadline refuses: no guessed activity.
+        LaunchMain.sPendingStartWaitMs = 100L;
+        LaunchMain.beginPendingStart();
+        expect(LaunchMain.resolveResultTarget(46, 7), null, "pending-start-timeout", "timeout");
+
+        // 5. So does an interrupted wait, which keeps the interrupt flag.
+        LaunchMain.sPendingStartWaitMs = 5000L;
+        Thread.currentThread().interrupt();
+        expect(LaunchMain.resolveResultTarget(46, 7), null, "interrupted", "interrupt");
+        check(Thread.interrupted(), "interrupt flag was lost");
+        check("pending-start-timeout".equals(refusalAfter(46, 100L)), "refusal reaches delivery");
+        LaunchMain.finishPendingStart(0, null, null);
+
+        // 6. The table is bounded like the host's capture list.
+        for (long seq = 100; seq < 100 + LaunchMain.MAX_CAPTURES + 1; seq++) {
+            LaunchMain.beginPendingStart();
+            LaunchMain.finishPendingStart(seq, reqA, null);
+        }
+        check(LaunchMain.sResultRequesters.size() == LaunchMain.MAX_CAPTURES, "unbounded");
+        expect(LaunchMain.resolveResultTarget(41, 7), null, "requester-not-recorded", "evicted");
+
+        // 7. A capture gets one result: after A was delivered and another
+        // capture B too, a replacement attempt for A reaches no activity.
+        final java.util.ArrayList<IBinder> scheduled = new java.util.ArrayList<IBinder>();
+        final java.util.ArrayList<String> whos = new java.util.ArrayList<String>();
+        LaunchMain.sResultScheduler = new LaunchMain.ResultScheduler() {
+            @Override
+            public void schedule(IBinder token, String resultWho, int requestCode,
+                    int resultCode, android.content.Intent data) {
+                scheduled.add(token);
+                whos.add(resultWho);
+            }
+        };
+        LaunchMain.beginPendingStart();
+        LaunchMain.finishPendingStart(200, reqA, "android:fragment:0");
+        LaunchMain.beginPendingStart();
+        LaunchMain.finishPendingStart(201, reqB, null);
+        delivered(LaunchMain.answerResult(200, 1, 7, -1, null), 200, 1, 1, "A");
+        delivered(LaunchMain.answerResult(201, 2, 7, -1, null), 201, 2, 2, "B");
+        delivered(LaunchMain.answerResult(200, 3, 7, -1, null), 200, 3, 1, "A again");
+        check(scheduled.size() == 2 && scheduled.get(0) == reqA && scheduled.get(1) == reqB,
+                "a second result was scheduled: " + scheduled);
+        // A platform Fragment's request keeps its `resultWho`; the activity's
+        // own has none.
+        check("android:fragment:0".equals(whos.get(0)) && whos.get(1) == null,
+                "resultWho: " + whos);
+        // It is the argument after `resultTo` in the start call.
+        Method start = FakeAtm.class.getDeclaredMethods()[0];
+        Object[] call = {null, "p", null, null, reqA, "android:fragment:1", 7};
+        check("android:fragment:1".equals(LaunchMain.extractResultWho(start, call)), "who");
+        call[5] = null;
+        check(LaunchMain.extractResultWho(start, call) == null, "activity request");
+        // The delivered attempt itself stays acknowledged as delivered.
+        delivered(LaunchMain.answerResult(200, 1, 7, -1, null), 200, 1, 1, "A same attempt");
+        // A refused answer is not remembered as delivered.
+        LaunchMain.ResultOutcome refused = LaunchMain.answerResult(999, 4, 7, -1, null);
+        check("requester-not-recorded".equals(refused.refusal) && refused.ack == null, "refusal");
+        check(!LaunchMain.sDeliveredResults.containsKey(999L), "refusal remembered");
+        check(scheduled.size() == 2, "scheduled after a repeat or refusal");
+        // The memory is bounded, dropping the oldest delivery first.
+        for (long seq = 1000; seq < 1000 + LaunchMain.MAX_DELIVERED_RESULTS; seq++) {
+            LaunchMain.answerResult(seq, seq, -1, -1, null);
+        }
+        check(LaunchMain.sDeliveredResults.size() == LaunchMain.MAX_DELIVERED_RESULTS, "unbounded");
+        check(!LaunchMain.sDeliveredResults.containsKey(200L), "oldest kept");
+
+        try (FileOutputStream fo = new FileOutputStream(args[0]);
+             FileOutputStream fe = new FileOutputStream(args[1])) {
+            fo.write("ok\n".getBytes(StandardCharsets.UTF_8));
+            fe.write(new byte[0]);
+        }
+    }
+}
+"#,
+        ) else {
+            return;
+        };
+        assert!(
+            run.status.success(),
+            "ResultRoutingDriver failed:\nstdout={stdout}\nstderr={stderr}\nproc_out={}\nproc_err={}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(stdout, "ok\n");
+    }
+}
+
+#[cfg(test)]
+mod picker_routing_tests {
+    use super::*;
+    use acos_services::ams::IntentFacts;
+    use acos_services::intents::{CaptureOrigin, IntentState, ACTION_OPEN_DOCUMENT};
+
+    fn ask(state: &mut IntentState, process_tag: u32, requester: u64) -> u64 {
+        let pick = IntentFacts {
+            action: Some(ACTION_OPEN_DOCUMENT.into()),
+            ..IntentFacts::default()
+        };
+        let origin = CaptureOrigin {
+            process_tag,
+            requester,
+        };
+        state
+            .capture_from(origin, &pick, 0, 7, true, 0)
+            .expect("captured")
+            .seq
+    }
+
+    #[test]
+    fn an_answer_goes_only_to_the_process_that_asked() {
+        let primary = Path::new("/session/out/launch");
+        let secondary = secondary_staging(Path::new("/session/secondary/tag-1"));
+        let running = |tag: u32| (tag == 1).then(|| secondary.clone());
+        let mut state = IntentState::new();
+        let from_primary = ask(&mut state, 0, 10);
+        let from_secondary = ask(&mut state, 1, 20);
+
+        let route = |state: &IntentState, seq| result_destination(state, seq, primary, running);
+        assert_eq!(route(&state, Some(from_primary)).unwrap(), primary);
+        assert_eq!(route(&state, Some(from_secondary)).unwrap(), secondary);
+        // No selector means the newest capture, and its process.
+        assert_eq!(route(&state, None).unwrap(), secondary);
+        // An unknown selector is left for scripting to refuse.
+        assert_eq!(route(&state, Some(99)).unwrap(), primary);
+
+        let (code, _) = result_destination(&state, Some(from_secondary), primary, |_| None)
+            .expect_err("no running process: never the primary's tree");
+        assert_eq!(code, "PICKER_REQUESTER_GONE");
+
+        // Another activity reusing the request code leaves the earlier capture
+        // answerable.
+        let newer = ask(&mut state, 1, 21);
+        assert_eq!(route(&state, Some(from_secondary)).unwrap(), secondary);
+        assert_eq!(route(&state, Some(newer)).unwrap(), secondary);
+
+        // A respawned process under the same tag is a different instance.
+        state.orphan_process(1);
+        let (code, _) = route(&state, Some(newer)).expect_err("instance replaced");
+        assert_eq!(code, "PICKER_REQUESTER_GONE");
+        assert_eq!(route(&state, Some(from_primary)).unwrap(), primary);
+    }
+
+    struct ScratchCleanup(PathBuf);
+    impl Drop for ScratchCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn staging_scratch(label: &str) -> (PathBuf, ScratchCleanup) {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.cache")
+            .join(format!("art-picker-test-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mkdir scratch");
+        (root.clone(), ScratchCleanup(root))
+    }
+
+    #[test]
+    fn deliver_scripted_result_rejects_symlinks_and_fifos_and_writes_regular_files() {
+        let (root, _cleanup) = staging_scratch("deliver-safe");
+        let picker = Mutex::default();
+
+        // 1. Symlink at activity-result.json must be refused without touching target.
+        let staging1 = root.join("case1/out/launch");
+        std::fs::create_dir_all(&staging1).unwrap();
+        let victim = root.join("victim.txt");
+        std::fs::write(&victim, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&victim, staging1.join("activity-result.json")).unwrap();
+        let mut state = IntentState::new();
+        let seq = ask(&mut state, 0, 1);
+        let scripted = state
+            .script_result_with_flags(Some(seq), None, None, None, None, 0, Default::default())
+            .unwrap();
+        let (_, delivered, _, err) = deliver_scripted_result(&mut state, scripted.clone(), &staging1, &picker).expect("no refusal");
+        assert!(!delivered);
+        assert!(err.is_some(), "symlink result path must fail");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+
+        // 2. Symlink at `launch` staging directory itself must be refused.
+        let outside = root.join("outside_dir");
+        std::fs::create_dir_all(&outside).unwrap();
+        let out2 = root.join("case2/out");
+        std::fs::create_dir_all(&out2).unwrap();
+        let staging2 = out2.join("launch");
+        std::os::unix::fs::symlink(&outside, &staging2).unwrap();
+        let (_, delivered, _, err) = deliver_scripted_result(&mut state, scripted.clone(), &staging2, &picker).expect("no refusal");
+        assert!(!delivered);
+        assert!(err.is_some(), "symlink staging dir must fail");
+        assert!(!outside.join("activity-result.json").exists());
+
+        // 3. FIFO (no reader) at activity-result.json must fail promptly without blocking.
+        let staging3 = root.join("case3/out/launch");
+        std::fs::create_dir_all(&staging3).unwrap();
+        let fifo = staging3.join("activity-result.json");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let started = std::time::Instant::now();
+        let (_, delivered, _, err) = deliver_scripted_result(&mut state, scripted.clone(), &staging3, &picker).expect("no refusal");
+        assert!(started.elapsed() < Duration::from_secs(1), "FIFO blocked");
+        assert!(!delivered);
+        assert!(err.is_some(), "FIFO result path must fail");
+
+        // 4. Regular file delivery + ack succeeds cleanly.
+        let staging4 = root.join("case4/out/launch");
+        std::fs::create_dir_all(&staging4).unwrap();
+        let ack_dir = staging4.clone();
+        let attempt = scripted.attempt;
+        let ack_thread = std::thread::spawn(move || {
+            let result_file = ack_dir.join("activity-result.json");
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < deadline {
+                if result_file.is_file() {
+                    std::fs::write(
+                        ack_dir.join("activity-result.ack"),
+                        format!("{{\"capture_seq\":{seq},\"attempt\":{attempt}}}"),
+                    )
+                    .unwrap();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let (res, delivered, _, err) =
+            deliver_scripted_result(&mut state, scripted, &staging4, &picker).expect("no refusal");
+        ack_thread.join().unwrap();
+        assert!(err.is_none(), "unexpected write error: {err:?}");
+        assert!(delivered, "regular file delivery should succeed: {res}");
+        assert!(!staging4.join("activity-result.json").exists());
+    }
+
+    fn answer(state: &mut IntentState, seq: u64, data: &str) -> u64 {
+        state
+            .script_result_with_flags(
+                Some(seq),
+                None,
+                Some(data.into()),
+                None,
+                None,
+                0,
+                Default::default(),
+            )
+            .unwrap()
+            .attempt
+    }
+
+    #[test]
+    fn an_acknowledged_answer_is_never_replaced() {
+        let (root, _cleanup) = staging_scratch("answered");
+        let picker = Mutex::default();
+        let staging = root.join("out/launch");
+        std::fs::create_dir_all(&staging).unwrap();
+        let none = |_: u32| None::<PathBuf>;
+        let mut state = IntentState::new();
+        let seq = ask(&mut state, 0, 1);
+
+        // An unacknowledged attempt can be repeated.
+        let earlier = answer(&mut state, seq, "content://zeroth");
+        let attempt = answer(&mut state, seq, "content://first");
+        let ack_for = |seq: u64, attempt: u64| {
+            format!("{{\"capture_seq\":{seq},\"attempt\":{attempt}}}")
+        };
+        record_late_ack(&mut state, Some(seq), &staging, &picker, none);
+        assert!(result_destination(&state, Some(seq), &staging, none).is_ok());
+
+        // An acknowledgement for another capture changes nothing.
+        let ack = staging.join("activity-result.ack");
+        std::fs::write(&ack, ack_for(seq + 1, attempt)).unwrap();
+        record_late_ack(&mut state, Some(seq), &staging, &picker, none);
+        assert!(state.undelivered_result(seq).is_some());
+
+        // Nor does one for the answer this one replaced.
+        std::fs::write(&ack, ack_for(seq, earlier)).unwrap();
+        record_late_ack(&mut state, Some(seq), &staging, &picker, none);
+        assert!(state.undelivered_result(seq).is_some());
+
+        // One that arrived after the delivery wait is recorded first.
+        std::fs::write(&ack, ack_for(seq, attempt)).unwrap();
+        record_late_ack(&mut state, None, &staging, &picker, none);
+        assert!(state.undelivered_result(seq).is_none());
+        for selector in [Some(seq), None] {
+            let (code, _) = result_destination(&state, selector, &staging, none)
+                .expect_err("already acknowledged");
+            assert_eq!(code, "PICKER_ALREADY_ANSWERED");
+        }
+        let record = state.by_seq(seq).and_then(|c| c.scripted_result.as_ref());
+        assert_eq!(
+            record.and_then(|r| r.data.as_deref()),
+            Some("content://first")
+        );
+    }
+
+    /// Plays the guest: once the answer is written, acknowledge it with `ack`.
+    fn ack_when_written(staging: &Path, ack: String) -> std::thread::JoinHandle<()> {
+        let staging = staging.to_path_buf();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < deadline {
+                if staging.join("activity-result.json").is_file() {
+                    std::fs::write(staging.join("activity-result.ack"), ack).unwrap();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })
+    }
+
+    #[test]
+    fn a_replacement_for_a_delivered_answer_is_reported_as_already_answered() {
+        let (root, _cleanup) = staging_scratch("already-delivered");
+        let picker = Mutex::default();
+        let staging = root.join("out/launch");
+        std::fs::create_dir_all(&staging).unwrap();
+        let none = |_: u32| None::<PathBuf>;
+        let already = |seq: u64, attempt: u64, delivered: u64| {
+            format!(
+                "{{\"capture_seq\":{seq},\"attempt\":{attempt},\
+                 \"outcome\":\"already-delivered\",\"delivered_attempt\":{delivered}}}"
+            )
+        };
+        let record = |state: &IntentState, seq| {
+            let result = state.by_seq(seq).and_then(|c| c.scripted_result.as_ref())?;
+            Some((result.data.clone()?, result.delivered_utc_ms.is_some()))
+        };
+        let mut state = IntentState::new();
+
+        // The guest answers within the wait: the reply is a refusal and the
+        // record is the answer the app received, not the replacement.
+        let seq = ask(&mut state, 0, 1);
+        let first = answer(&mut state, seq, "content://first");
+        answer(&mut state, seq, "content://second");
+        let data = Some("content://third".to_string());
+        let third = state
+            .script_result(Some(seq), None, data, None, None, Default::default())
+            .unwrap();
+        let guest = ack_when_written(&staging, already(seq, third.attempt, first));
+        let (code, _) = deliver_scripted_result(&mut state, third, &staging, &picker)
+            .expect_err("never delivered");
+        guest.join().unwrap();
+        assert_eq!(code, "PICKER_ALREADY_ANSWERED");
+        assert_eq!(
+            record(&state, seq),
+            Some(("content://first".to_string(), true))
+        );
+        assert!(!staging.join("activity-result.json").exists());
+        assert!(result_destination(&state, Some(seq), &staging, none).is_err());
+
+        // The same answer arriving after the wait is recorded the same way.
+        let seq = ask(&mut state, 0, 1);
+        let first = answer(&mut state, seq, "content://early");
+        let second = answer(&mut state, seq, "content://late");
+        std::fs::write(
+            staging.join("activity-result.ack"),
+            already(seq, second, first),
+        )
+        .unwrap();
+        record_late_ack(&mut state, Some(seq), &staging, &picker, none);
+        assert_eq!(
+            record(&state, seq),
+            Some(("content://early".to_string(), true))
+        );
+        let (code, _) = result_destination(&state, Some(seq), &staging, none)
+            .expect_err("already received");
+        assert_eq!(code, "PICKER_ALREADY_ANSWERED");
+
+        // A received answer that is no longer kept leaves no claim that the
+        // replacement is the capture's answer.
+        let seq = ask(&mut state, 0, 1);
+        let attempt = answer(&mut state, seq, "content://replacement");
+        std::fs::write(staging.join("activity-result.ack"), already(seq, attempt, 0)).unwrap();
+        record_late_ack(&mut state, Some(seq), &staging, &picker, none);
+        assert_eq!(record(&state, seq), None);
+        // The capture stays answered without that payload, so a further answer
+        // is refused before anything is registered or published.
+        for selector in [Some(seq), None] {
+            let (code, _) = result_destination(&state, selector, &staging, none)
+                .expect_err("answered, payload not kept");
+            assert_eq!(code, "PICKER_ALREADY_ANSWERED");
+        }
+
+        // An outcome the host does not know acknowledges nothing.
+        let seq = ask(&mut state, 0, 1);
+        let attempt = answer(&mut state, seq, "content://unknown");
+        std::fs::write(
+            staging.join("activity-result.ack"),
+            format!("{{\"capture_seq\":{seq},\"attempt\":{attempt},\"outcome\":\"other\"}}"),
+        )
+        .unwrap();
+        record_late_ack(&mut state, Some(seq), &staging, &picker, none);
+        assert!(state.undelivered_result(seq).is_some());
+    }
+
+    #[test]
+    fn a_late_ack_drops_the_refused_replacements_and_keeps_the_received_file() {
+        let (root, _cleanup) = staging_scratch("late-refused");
+        let staging = root.join("out/launch");
+        // Where `acos view` stages uploads.
+        let uploads = root.join("picker");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&uploads).unwrap();
+        let none = |_: u32| None::<PathBuf>;
+        let picker = Mutex::<acos_services::picker_provider::PickerRegistry>::default();
+        let mut state = IntentState::new();
+        let seq = ask(&mut state, 0, 1);
+        // One `pick_file` of a staged upload whose ack did not arrive in time.
+        let pick = |state: &mut IntentState, name: &str| {
+            let path = uploads.join(name);
+            std::fs::write(&path, name).unwrap();
+            let mut registry = picker.lock().unwrap();
+            let entry = registry.register_file(&path, None, None, false).unwrap();
+            assert!(registry.mark_staged(entry.id));
+            let attempt = answer(state, seq, &entry.uri);
+            state.bind_picker_entry(seq, attempt, entry.id);
+            (attempt, entry.uri, path)
+        };
+        let (first, uri_a, file_a) = pick(&mut state, "pick-a");
+        let (_, uri_b, file_b) = pick(&mut state, "pick-b");
+        let (third, uri_c, file_c) = pick(&mut state, "pick-c");
+
+        std::fs::write(
+            staging.join("activity-result.ack"),
+            format!(
+                "{{\"capture_seq\":{seq},\"attempt\":{third},\
+                 \"outcome\":\"already-delivered\",\"delivered_attempt\":{first}}}"
+            ),
+        )
+        .unwrap();
+        record_late_ack(&mut state, Some(seq), &staging, &picker, none);
+
+        let registry = picker.lock().unwrap();
+        assert!(registry.resolve_uri(&uri_a).is_ok() && file_a.exists());
+        for (uri, file) in [(uri_b, file_b), (uri_c, file_c)] {
+            assert!(registry.resolve_uri(&uri).is_err(), "{uri} still registered");
+            assert!(!file.exists(), "{file:?} still staged");
+        }
+        let record = state.by_seq(seq).and_then(|c| c.scripted_result.as_ref());
+        assert_eq!(record.and_then(|r| r.data.clone()), Some(uri_a));
+    }
+
+    #[test]
+    fn the_guest_retries_a_transient_refusal_and_echoes_the_answer_attempt() {
+        let guest = include_str!("../guest/java/dev/acos/art/LaunchMain.java");
+        assert!(
+            guest.contains("if (!isTransientRefusal(outcome.refusal)) {"),
+            "a transient refusal must not consume the answer"
+        );
+        assert!(
+            guest.contains(
+                "return \"pending-start-timeout\".equals(refusal) || \"interrupted\".equals(refusal);"
+            ),
+            "only refusals a later poll can resolve are transient"
+        );
+        assert!(
+            guest.contains("long attempt = o.optLong(\"attempt\", 0);")
+                && guest.contains(r#"+ ",\"attempt\":" + attempt;"#),
+            "the acknowledgement must name the answer it confirms"
+        );
+    }
+
+    #[test]
+    fn a_file_answer_goes_only_to_a_picker_capture() {
+        let mut state = IntentState::new();
+        let share = IntentFacts {
+            action: Some("android.intent.action.SEND".into()),
+            mime_type: Some("text/plain".into()),
+            ..IntentFacts::default()
+        };
+        let share_seq = state
+            .capture(&share, 0, 7, true, 0)
+            .expect("captured")
+            .seq;
+        assert!(state.picker_target(None).is_err(), "no fallback to a share");
+        let refusal = state.picker_target(Some(share_seq)).expect_err("a share");
+        assert!(refusal.contains("android.intent.action.SEND"), "{refusal}");
+        assert!(state.picker_target(Some(99)).is_err());
+
+        let pick = ask(&mut state, 0, 1);
+        state.capture(&share, 0, 7, true, 0).expect("captured");
+        assert_eq!(state.picker_target(None).map(|c| c.seq), Ok(pick));
+        assert_eq!(state.picker_target(Some(pick)).map(|c| c.seq), Ok(pick));
+    }
+
+    #[test]
+    fn respawn_cleanup_never_follows_a_staging_symlink() {
+        let (root, _cleanup) = staging_scratch("respawn");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(root.join("run/out")).unwrap();
+        let names = ["activity-result.json", "activity-result.ack"];
+        for name in names {
+            std::fs::write(outside.join(name), b"keep").unwrap();
+        }
+        let staging = root.join("run/out/launch");
+        std::os::unix::fs::symlink(&outside, &staging).unwrap();
+        assert!(remove_stale_results(&staging).is_err());
+        for name in names {
+            assert!(outside.join(name).exists(), "{name} removed through a link");
+        }
+
+        // A real directory is cleaned, and a linked entry loses only the link.
+        std::fs::remove_file(&staging).unwrap();
+        std::fs::create_dir(&staging).unwrap();
+        std::os::unix::fs::symlink(outside.join(names[0]), staging.join(names[0])).unwrap();
+        std::fs::write(staging.join(names[1]), b"stale").unwrap();
+        remove_stale_results(&staging).expect("clean");
+        for name in names {
+            assert!(staging.join(name).symlink_metadata().is_err(), "{name} left");
+        }
+        assert!(outside.join(names[0]).exists());
+    }
+
+    #[test]
+    fn open_url_flags_are_never_silently_dropped() {
+        use serde_json::json;
+        assert_eq!(open_url_flags(None), Ok(0));
+        assert_eq!(open_url_flags(Some(&json!(null))), Ok(0));
+        assert_eq!(open_url_flags(Some(&json!(0x2000_0000))), Ok(0x2000_0000));
+        for bad in [json!("0x10000000"), json!(1.5), json!(0x1_0000_0000_i64), json!([])] {
+            assert!(open_url_flags(Some(&bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn picker_capture_seq_rejects_invalid_non_null_values() {
+        use serde_json::json;
+        assert_eq!(parse_capture_seq(None), Ok(None));
+        assert_eq!(parse_capture_seq(Some(&json!(null))), Ok(None));
+        assert_eq!(parse_capture_seq(Some(&json!(41))), Ok(Some(41)));
+        for bad in [json!("41"), json!(-1), json!(41.5), json!(true), json!({})] {
+            assert!(parse_capture_seq(Some(&bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn pick_file_host_path_preserves_trailing_whitespace() {
+        use serde_json::json;
+        let (root, _cleanup) = staging_scratch("trailing-space");
+        let regular = root.join("scan.jpg");
+        let trailing = root.join("scan.jpg ");
+        std::fs::write(&regular, b"trimmed").unwrap();
+        std::fs::write(&trailing, b"untrimmed").unwrap();
+
+        assert_eq!(pick_file_host_path(&json!({})), None);
+        assert_eq!(pick_file_host_path(&json!({"path": ""})), None);
+        assert_eq!(pick_file_host_path(&json!({"path": "   \t\n "})), None);
+
+        let trailing_str = trailing.to_str().unwrap();
+        let trailing_args = json!({"path": trailing_str});
+        let selected = pick_file_host_path(&trailing_args).expect("selected");
+        assert_eq!(selected, trailing_str);
+
+        let mut picker = acos_services::picker_provider::PickerRegistry::default();
+        let entry = picker
+            .register_file(Path::new(selected), None, None, false)
+            .expect("register trailing-space file");
+        assert_eq!(entry.host_path, std::fs::canonicalize(&trailing).unwrap());
+        assert_eq!(std::fs::read(&entry.host_path).unwrap(), b"untrimmed");
     }
 }
