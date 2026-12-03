@@ -1067,13 +1067,30 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
             }),
         ),
         "acos_service_ctl" => (
-            "ADR-0029 item 4: drive a scripted module's state on a live session (`acos_service_ctl`). \
-             `module` is the id (`net.telephony`), `op` is the module's own control operation \
-             (`calls`, `reset`, `sms`, `call_state`, `scan`, `auth`, ...) and `args` is that op's \
-             object. The module answers with the op's own value plus compact `modules_summary` \
-             (use `acos_services` for the full 28-module catalog): a refused or unknown op is a \
-             structured error, never a silent success. Only an attached module answers; a detached \
-             one says so (`attach` it first with `acos_services`). METRO5: `module: react_native` \
+            "ADR-0029 item 4: drive a scripted module's state or the `intents` router on a live \
+             session (`acos_service_ctl`). `module` is the id (`intents`, `net.telephony`, \
+             `hw.biometric`, ...), `op` is the module's own control operation (`open_url`, \
+             `pick_file`, `last`, `list`, `result`, `clear`, `calls`, `reset`, `sms`, \
+             `call_state`, `scan`, `auth`, ...) and `args` is that op's object. For `intents`: \
+             `open_url` (`{url, package?, mime_type?, flags?}`) resolves and delivers an \
+             `ACTION_VIEW` deep link / App Link (when unmatched, `error.code` is \
+             `INVALID_ARGUMENT` and clients should check `error.details.art_code` for \
+             `START_NOT_FOUND`; `flags` may hold only `FLAG_ACTIVITY_NEW_TASK` `0x10000000` and \
+             `FLAG_ACTIVITY_SINGLE_TOP` `0x20000000`, else `UNSUPPORTED_ANDROID_API`); \
+             `pick_file` (`{path?, cancel?, display_name?, mime_type?, writable?, capture_seq?}`) \
+             fulfills a captured file/photo picker via `content://com.acos.picker/...` or cancels \
+             it with `RESULT_CANCELED`; it answers only picker captures. `pick_file` and \
+             `result` answer the activity that made the captured request, in whichever app \
+             process (when a reply cannot reach it or the capture already has an acknowledged \
+             answer — even if that acknowledgement came after an earlier reply said \
+             `delivered:false` — `error.code` is `INVALID_ARGUMENT` and clients should check \
+             `error.details.art_code` for `PICKER_REQUESTER_GONE` or `PICKER_ALREADY_ANSWERED`); \
+             `delivered:false` means unconfirmed. \
+             The module answers with the op's own value plus compact \
+             `modules_summary` (use `acos_services` for the full 28-module catalog): a refused or \
+             unknown op is a structured error, never a silent success. `intents` is a core service \
+             and answers without attaching. A detached scripted module says so (`attach` it \
+             first with `acos_services`). METRO5: `module: react_native` \
              is the session's React Native dev-loop control (no attach): `op: reload` broadcasts \
              `<package>.RELOAD_APP_ACTION` (zero receivers is `UNSUPPORTED_RN`), `op: dev_menu` \
              sends `KEYCODE_MENU` (the dev menu without a shake); `args: {metro_port}` also sends \
@@ -1083,8 +1100,8 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                 "additionalProperties": false,
                 "required": ["module", "op"],
                 "properties": {
-                    "module": {"type": "string", "minLength": 1, "description": "Module id (`net.telephony`, `hw.biometric`, `hw.bluetooth`, `feedback.vibrator`)."},
-                    "op": {"type": "string", "minLength": 1, "description": "The module's control operation name (`calls`, `sms`, `auth`, `scan`, ...)."},
+                    "module": {"type": "string", "minLength": 1, "description": "Module id (`intents`, `net.telephony`, `hw.biometric`, `hw.bluetooth`, `feedback.vibrator`)."},
+                    "op": {"type": "string", "minLength": 1, "description": "The module's control operation name (`open_url`, `pick_file`, `last`, `calls`, `sms`, `auth`, `scan`, ...)."},
                     "args": {"type": "object", "description": "Op arguments (op-specific; see `acos_capabilities` modules[].controls)."},
                     "base": base.clone()
                 }

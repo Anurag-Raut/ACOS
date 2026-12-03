@@ -75,6 +75,9 @@ pub struct LiveEntry {
     pub stream_socket: Option<String>,
     /// Whether this session has an installed `CATEGORY_HOME` activity.
     pub has_home: Option<bool>,
+    /// Host-local session artifacts directory (`None` for watch-only verify runs).
+    /// Stays internal to `acos view` (never exposed to browser JSON).
+    pub artifacts_dir: Option<String>,
 }
 
 impl LiveEntry {
@@ -102,6 +105,9 @@ impl LiveEntry {
         });
         if let Some(token) = &self.launch_token {
             doc["launch_token"] = serde_json::json!(token);
+        }
+        if let Some(dir) = &self.artifacts_dir {
+            doc["artifacts_dir"] = serde_json::json!(dir);
         }
         doc
     }
@@ -185,6 +191,36 @@ impl LiveRegistry {
             .join(self.file_name(&entry.session_id, entry.daemon_pid));
         write_atomic(&path, &entry.to_json().to_string())?;
         Ok(path)
+    }
+
+    /// Replace the session's entry only while it still carries
+    /// `expected_launch_token`, serialized with `write`/`remove_if_token`: a
+    /// late republish cannot recreate a destroyed entry or overwrite a
+    /// replacement session's.
+    pub fn replace_if_token(
+        &self,
+        entry: &LiveEntry,
+        expected_launch_token: &str,
+    ) -> io::Result<bool> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let path = self
+            .dir
+            .join(self.file_name(&entry.session_id, entry.daemon_pid));
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let doc: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let token = doc
+            .get("launch_token")
+            .and_then(serde_json::Value::as_str);
+        if token != Some(expected_launch_token) {
+            return Ok(false);
+        }
+        write_atomic(&path, &entry.to_json().to_string())?;
+        Ok(true)
     }
 
     /// Update `activity` in an existing entry (no-op when the file is gone).
@@ -291,29 +327,35 @@ impl LiveRegistry {
 
     /// Remove one session's entry (destroy/close). Missing is success.
     pub fn remove(&self, session_id: &str) {
-        self.remove_if_token(session_id, None);
+        let _ = self.remove_if_token(session_id, None);
     }
 
-    /// Remove one session's entry only if `expected_launch_token` matches (when
-    /// provided), serialized with `write`/`update_display` so a late rotate
-    /// cannot recreate a destroyed entry and a late destroy cannot remove a
-    /// replacement session's entry.
-    pub fn remove_if_token(&self, session_id: &str, expected_launch_token: Option<&str>) {
+    pub fn remove_if_token(
+        &self,
+        session_id: &str,
+        expected_launch_token: Option<&str>,
+    ) -> io::Result<bool> {
         let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let path = self
             .dir
             .join(self.file_name(session_id, std::process::id()));
         if let Some(expected) = expected_launch_token {
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                return;
+            let text = match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(error),
             };
-            if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) {
-                if doc.get("launch_token").and_then(serde_json::Value::as_str) != Some(expected) {
-                    return;
-                }
+            let doc: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            if doc.get("launch_token").and_then(serde_json::Value::as_str) != Some(expected) {
+                return Ok(false);
             }
         }
-        let _ = std::fs::remove_file(path);
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Remove every entry this daemon published (daemon exit).
@@ -726,6 +768,7 @@ mod tests {
             stream_socket: Some("/run/user/1000/acos-art-1-0/view.sock".to_string()),
             has_home: Some(false),
             launch_token: None,
+            artifacts_dir: None,
         }
     }
 
@@ -919,5 +962,39 @@ mod tests {
         let long = "A".repeat(90);
         let capped = sanitize_device_name(&long).expect("capped");
         assert_eq!(capped.chars().count(), 64);
+    }
+
+    #[test]
+    fn replace_if_token_distinguishes_missing_or_mismatch_from_read_parse_errors() {
+        let dir = scratch("replace-errors");
+        let registry = LiveRegistry::at(dir.clone());
+        let mut initial = entry("s_rep");
+        initial.launch_token = Some("tok-1".to_string());
+        let mut replacement = entry("s_rep");
+        replacement.launch_token = Some("tok-2".to_string());
+
+        assert!(!registry
+            .replace_if_token(&replacement, "tok-1")
+            .expect("missing file is Ok(false)"));
+
+        let path = registry.write(&initial).expect("write");
+        assert!(!registry
+            .replace_if_token(&replacement, "tok-other")
+            .expect("token mismatch is Ok(false)"));
+
+        std::fs::write(&path, b"{not-valid-json").expect("corrupt json");
+        let parse_err = registry
+            .replace_if_token(&replacement, "tok-1")
+            .expect_err("malformed json must return Err");
+        assert_eq!(parse_err.kind(), io::ErrorKind::InvalidData);
+
+        std::fs::remove_file(&path).expect("rm");
+        std::fs::create_dir(&path).expect("dir in place of file");
+        let io_err = registry
+            .replace_if_token(&replacement, "tok-1")
+            .expect_err("unreadable entry must return Err");
+        assert_ne!(io_err.kind(), io::ErrorKind::NotFound);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

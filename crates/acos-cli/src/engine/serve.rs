@@ -83,15 +83,18 @@ struct HeldArtSession {
     /// replaced by another one can tell that the session is no longer its guest
     /// (and must not destroy it on exit).
     launch_token: Mutex<String>,
-    /// Per-guest-instance token published in `LiveEntry.launch_token`.
-    /// Unlike `launch_token` (which renews on idempotent relaunch of the same
-    /// live guest), `guest_token` stays unchanged across idempotent relaunches
-    /// and rotates whenever a fresh guest process replaces the session (e.g.
-    /// `acos_reset` or dead-guest relaunch), letting `acos view` reject
-    /// commands targeted at a replaced guest (`SESSION_REPLACED`). Mutated and
-    /// checked under `self.session` lock to serialize with `reset` and verb
-    /// dispatch.
+    /// Per-guest-instance token published in `LiveEntry.launch_token`. Unlike
+    /// `launch_token` (which renews on idempotent relaunch of the same live
+    /// guest), `guest_token` changes only when a brand-new guest process takes
+    /// over the session id (a replacement launch or `acos_reset`), letting
+    /// interactive `acos view` sockets reject commands targeted at a replaced
+    /// guest (`SESSION_REPLACED`) without breaking live viewers on idempotent
+    /// relaunch. Read and rotated only under `session`.
     guest_token: Mutex<String>,
+    /// Last `guest_token` successfully persisted to the live-view registry
+    /// (distinct from `guest_token`, which stays rotated even when a registry
+    /// write fails so stale requests are never re-enabled).
+    published_guest_token: Mutex<PublishedGuestToken>,
     /// Default verb settle inherited by `observe*`/input verbs when `settle`
     /// is omitted (`"content"` if launched with `settle: "content"`, else `"strict"`).
     default_settle: Mutex<&'static str>,
@@ -103,6 +106,14 @@ struct HeldArtSession {
     rn_symbols: Mutex<acos_verify::symbolicate::SymbolicationMemo>,
     /// Per-session host-side visual annotation store (`acos_annotations`).
     annotations: Mutex<super::annotations::AnnotationStore>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum PublishedGuestToken {
+    #[default]
+    Unpublished,
+    Published(String),
+    Gone,
 }
 
 impl HeldArtSession {
@@ -137,19 +148,6 @@ impl HeldArtSession {
             .unwrap_or_else(|e| e.into_inner())
     }
 
-    fn guest_token(&self) -> String {
-        self.guest_token
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    fn rotate_guest_token(&self) -> String {
-        let next = new_launch_token();
-        *self.guest_token.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
-        next
-    }
-
     fn device_name(&self) -> Option<String> {
         self.device_name
             .lock()
@@ -164,6 +162,42 @@ impl HeldArtSession {
     fn age_s(&self) -> u64 {
         let started = *self.started_ms.lock().unwrap_or_else(|e| e.into_inner());
         crate::live_registry::now_ms().saturating_sub(started) / 1000
+    }
+
+    fn guest_token(&self) -> String {
+        self.guest_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Give the next guest instance a new identity; returns the old one.
+    fn rotate_guest_token(&self) -> String {
+        std::mem::replace(
+            &mut self.guest_token.lock().unwrap_or_else(|e| e.into_inner()),
+            new_launch_token(),
+        )
+    }
+
+    fn published_guest_token_state(&self) -> PublishedGuestToken {
+        self.published_guest_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn published_guest_token(&self) -> Option<String> {
+        match self.published_guest_token_state() {
+            PublishedGuestToken::Published(token) => Some(token),
+            PublishedGuestToken::Unpublished | PublishedGuestToken::Gone => None,
+        }
+    }
+
+    fn set_published_guest_token(&self, state: PublishedGuestToken) {
+        *self
+            .published_guest_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = state;
     }
 
     /// Renew and return this session's launch token (SERVELEAK2/F3).
@@ -333,8 +367,32 @@ impl ServeEngine {
 
     /// VIEW1a: publish one ready session to the live-view registry.
     fn publish_live(&self, id: &str, held: &HeldArtSession, session: &ArtSession) {
+        let entry = self.live_entry(id, held, session);
+        let token = entry.launch_token.clone();
+        match self.live.write(&entry) {
+            Ok(_) => {
+                if let Some(token) = token {
+                    held.set_published_guest_token(PublishedGuestToken::Published(token));
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "acos serve: live view: cannot publish session {id} to {}: {error}",
+                    self.live.dir().display()
+                );
+            }
+        }
+    }
+
+    /// The registry entry describing `session` as it is now.
+    fn live_entry(
+        &self,
+        id: &str,
+        held: &HeldArtSession,
+        session: &ArtSession,
+    ) -> crate::live_registry::LiveEntry {
         let (client_name, client_version) = self.live.client();
-        let entry = crate::live_registry::LiveEntry {
+        crate::live_registry::LiveEntry {
             session_id: id.to_string(),
             daemon_pid: std::process::id(),
             launcher_pid: session.launcher_pid(),
@@ -358,21 +416,86 @@ impl ServeEngine {
                 .map(|path| path.display().to_string()),
             has_home: session.has_home(),
             launch_token: Some(held.guest_token()),
+            // `acos view` runs in its own working directory, so a relative
+            // `ACOS_SERVE_ARTIFACTS` must be resolved here.
+            artifacts_dir: Some(
+                std::path::absolute(&held.artifacts)
+                    .unwrap_or_else(|_| held.artifacts.clone())
+                    .display()
+                    .to_string(),
+            ),
+        }
+    }
+
+    /// `acos_reset`: the guest process is replaced in place, so it gets a new
+    /// identity and a new registry entry (its pid and stream socket changed).
+    /// The caller holds `held.session`, so a control op validated against the
+    /// old guest is refused once it gets the lock.
+    fn reset_guest(
+        &self,
+        id: &str,
+        held: &HeldArtSession,
+        session: &mut ArtSession,
+        args: &Value,
+    ) -> Result<Value, BackendError> {
+        // A refused request never touches the guest, so it keeps its identity.
+        reset_bind(args)?;
+        let _ = held.rotate_guest_token();
+        let mut republished = false;
+        let outcome = reset(session, &held.artifacts, args, |fresh| {
+            republished = true;
+            self.republish_reset_guest(id, held, fresh);
+        });
+        if !republished {
+            if let Some(published) = held.published_guest_token() {
+                match self.live.remove_if_token(id, Some(&published)) {
+                    Ok(_) => held.set_published_guest_token(PublishedGuestToken::Gone),
+                    Err(error) => {
+                        eprintln!("acos serve: live view: cannot remove session {id}: {error}");
+                    }
+                }
+            }
+        }
+        outcome
+    }
+
+    /// Replace the live-view registry entry of a session whose guest was just
+    /// replaced (`reset_guest`), tracking what is actually persisted.
+    fn republish_reset_guest(&self, id: &str, held: &HeldArtSession, session: &ArtSession) {
+        let entry = self.live_entry(id, held, session);
+        let new_token = entry.launch_token.clone();
+        let publish_result = match held.published_guest_token_state() {
+            PublishedGuestToken::Unpublished => self.live.write(&entry).map(|_| true),
+            PublishedGuestToken::Published(ref expected) => {
+                self.live.replace_if_token(&entry, expected)
+            }
+            PublishedGuestToken::Gone => return,
         };
-        if let Err(error) = self.live.write(&entry) {
-            eprintln!(
-                "acos serve: live view: cannot publish session {id} to {}: {error}",
-                self.live.dir().display()
-            );
+        match publish_result {
+            Ok(true) => {
+                if let Some(token) = new_token {
+                    held.set_published_guest_token(PublishedGuestToken::Published(token));
+                }
+            }
+            Ok(false) => {
+                // Entry on disk is already removed or owned by a replacement
+                // session; stop trying to replace or remove it.
+                held.set_published_guest_token(PublishedGuestToken::Gone);
+            }
+            Err(error) => {
+                eprintln!("acos serve: live view: cannot republish session {id}: {error}");
+            }
         }
     }
 
     /// VIEW1a: refresh a session's `activity` in the registry.
     fn refresh_live_activity(&self, id: &str, held: &HeldArtSession, session: &ArtSession) {
-        let token = held.guest_token();
+        let Some(published) = held.published_guest_token() else {
+            return;
+        };
         if let Err(error) =
             self.live
-                .update_activity_if_token(id, Some(&token), session.activity())
+                .update_activity_if_token(id, Some(&published), session.activity())
         {
             eprintln!("acos serve: live view: cannot update session {id} activity: {error}");
         }
@@ -1142,6 +1265,7 @@ impl ServeEngine {
                     started_ms: Mutex::new(0),
                     launch_token: Mutex::new(String::new()),
                     guest_token: Mutex::new(new_launch_token()),
+                    published_guest_token: Mutex::new(PublishedGuestToken::default()),
                     default_settle: Mutex::new(default_settle),
                     session: Mutex::new(session),
                     rn_symbols: Mutex::default(),
@@ -1202,11 +1326,15 @@ impl ServeEngine {
                 .remove(id);
             // Lock the session before removing its registry entry so an
             // in-flight `call_art`/`panel_rotate` finishes its registry update
-            // first, and gate removal by `guest_token` so a concurrent
-            // replacement session's registry entry is never deleted.
+            // first, and gate removal by the published guest token so failed
+            // reset writes still clean up cleanly without touching replacements.
             let mut session = held.session.lock().unwrap_or_else(|e| e.into_inner());
-            let token = held.guest_token();
-            self.live.remove_if_token(id, Some(&token));
+            if let Some(published) = held.published_guest_token() {
+                let _ = self.live.remove_if_token(id, Some(&published));
+            }
+            // Also when nothing was ever published: a late reset on this held
+            // session must not create an entry now.
+            held.set_published_guest_token(PublishedGuestToken::Gone);
             let report = session.teardown();
             // GL1: name the destruction path and prove the *session*, not just
             // the spawned process group, is gone. `lifecycle` = the guest ended
@@ -1411,10 +1539,7 @@ impl ServeEngine {
             // MPROC1: session control ops (`acos_service_ctl`). The module and
             // op are the session's own vocabulary; nothing is translated here.
             "acos_service_ctl" => service_ctl(&mut session, args),
-            "acos_reset" => reset(&mut session, &held.artifacts, args, |fresh| {
-                held.rotate_guest_token();
-                self.publish_live(id, held, fresh);
-            }),
+            "acos_reset" => self.reset_guest(id, held, &mut session, args),
             "acos_swipe" => swipe(&mut session, args),
             "acos_action" => action(&mut session, args),
             // NET2/NET4: the session's own network controls (the module wraps
@@ -1794,12 +1919,13 @@ impl ServeEngine {
             Ok(result) => {
                 self.refresh_live_activity(id, held, &session);
                 if tool == "panel_rotate" {
-                    let token = held.guest_token();
-                    let _ = self.live.update_display_if_token(
-                        id,
-                        Some(&token),
-                        session.display_size(),
-                    );
+                    if let Some(published) = held.published_guest_token() {
+                        let _ = self.live.update_display_if_token(
+                            id,
+                            Some(&published),
+                            session.display_size(),
+                        );
+                    }
                 }
                 Envelope::pass(
                     request_id,
@@ -5856,8 +5982,20 @@ mod tests {
     }
 
     use super::*;
+
     use acos_protocol::ui::Bounds;
 
+    #[test]
+    fn a_stale_launch_token_is_refused_as_session_replaced() {
+        let refusal = |args: Value| {
+            check_expected_launch_token("r", "s1", Trust::Trusted, "new", "acos_service_ctl", &args)
+        };
+        assert!(refusal(json!({})).is_none());
+        assert!(refusal(json!({"expected_launch_token": "new"})).is_none());
+        let envelope = refusal(json!({"expected_launch_token": "old"})).expect("refused");
+        let wire = serde_json::to_string(&envelope).expect("serialize");
+        assert!(wire.contains("SESSION_REPLACED"), "{wire}");
+    }
     fn node(id: &str, text: &str, children: Vec<UiNode>) -> UiNode {
         let mut node = UiNode::new("n0", "android.widget.TextView", Bounds::new(0, 0, 10, 10))
             .with_resource_id(id)
@@ -7285,6 +7423,375 @@ mod tests {
             acos_runtime::session::SessionOptions::default(),
         ));
         ServeEngine::new(legacy, Engine::Art, 4, artifacts_root)
+    }
+
+    /// `acos_reset` replaces the guest, so a control op validated against the
+    /// old one (`expected_launch_token`) is refused, including one that was
+    /// already waiting for the session when the reset ran.
+    #[test]
+    fn a_reset_refuses_control_ops_bound_to_the_replaced_guest() {
+        use crate::engine::art::tests::{art_bin_env_lock, fake_art_binary};
+
+        let dir = fb2_scratch("serve-reset-token");
+        let script = fake_art_binary(&dir);
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        let _art_bin = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let mut engine = test_serve_engine(dir.join("art-sessions"));
+        engine.live = crate::live_registry::LiveRegistry::at(dir.join("live"));
+        let session = ArtSession::start(&apk, &dir).expect("fake session starts");
+        let held = Arc::new(HeldArtSession {
+            apk: apk.clone(),
+            artifacts: dir.clone(),
+            trust: Trust::Trusted,
+            label: Mutex::new(String::new()),
+            device_name: Mutex::new(None),
+            started_ms: Mutex::new(0),
+            launch_token: Mutex::new(String::new()),
+            guest_token: Mutex::new(new_launch_token()),
+            published_guest_token: Mutex::new(PublishedGuestToken::default()),
+            default_settle: Mutex::new("strict"),
+            session: Mutex::new(session),
+            rn_symbols: Mutex::default(),
+            annotations: Mutex::new(crate::engine::annotations::AnnotationStore::new()),
+        });
+        engine.publish_live("s_reset", &held, &held.session.lock().unwrap());
+        let published = || -> String {
+            let reads = crate::live_registry::read_entries(&dir.join("live"));
+            assert_eq!(reads.len(), 1);
+            reads[0].doc["launch_token"].as_str().unwrap().to_string()
+        };
+        let ctl_env = |token: &str| {
+            engine.call_art(
+                "r",
+                "s_reset",
+                &held,
+                "acos_service_ctl",
+                &json!({"module": "intents", "op": "list", "expected_launch_token": token}),
+                &[],
+            )
+        };
+        let ctl = |token: &str| serde_json::to_string(&ctl_env(token)).unwrap();
+        let first = published();
+        let first_reply = ctl_env(&first);
+        assert!(first_reply.ok(), "{first_reply:?}");
+
+        // A refused reset leaves the guest, and its identity, alone.
+        let refused = engine.call_art(
+            "r",
+            "s_reset",
+            &held,
+            "acos_reset",
+            &json!({"settle": "content"}),
+            &[],
+        );
+        assert!(!refused.ok());
+        assert_eq!(published(), first);
+
+        let reset = engine.call_art("r", "s_reset", &held, "acos_reset", &json!({}), &[]);
+        assert!(reset.ok(), "{reset:?}");
+        let second = published();
+        assert_ne!(second, first);
+        assert_eq!(second, held.guest_token());
+        assert!(ctl(&first).contains("SESSION_REPLACED"));
+        let second_reply = ctl_env(&second);
+        assert!(second_reply.ok(), "{second_reply:?}");
+
+        // An op that arrives while the session is busy resetting.
+        std::thread::scope(|scope| {
+            let mut session = held.session.lock().unwrap();
+            let waiting = scope.spawn(|| ctl(&second));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            engine
+                .reset_guest("s_reset", &held, &mut session, &json!({}))
+                .expect("reset");
+            drop(session);
+            assert!(waiting.join().unwrap().contains("SESSION_REPLACED"));
+        });
+
+        // A destroyed entry is not recreated by a late republish.
+        let _ = engine
+            .live
+            .remove_if_token("s_reset", held.published_guest_token().as_deref());
+        engine
+            .reset_guest(
+                "s_reset",
+                &held,
+                &mut held.session.lock().unwrap(),
+                &json!({}),
+            )
+            .expect("reset");
+        assert!(crate::live_registry::read_entries(&dir.join("live")).is_empty());
+
+        held.session.lock().unwrap().close().expect("close");
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_recovers_live_registry_after_failed_publication() {
+        use crate::engine::art::tests::{art_bin_env_lock, fake_art_binary};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = fb2_scratch("serve-reset-recover");
+        let script = fake_art_binary(&dir);
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        let _art_bin = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let live_dir = dir.join("live");
+        let mut engine = test_serve_engine(dir.join("art-sessions"));
+        engine.live = crate::live_registry::LiveRegistry::at(live_dir.clone());
+        let session = ArtSession::start(&apk, &dir).expect("fake session starts");
+        let held = Arc::new(HeldArtSession {
+            apk: apk.clone(),
+            artifacts: dir.clone(),
+            trust: Trust::Trusted,
+            label: Mutex::new(String::new()),
+            device_name: Mutex::new(None),
+            started_ms: Mutex::new(0),
+            launch_token: Mutex::new(String::new()),
+            guest_token: Mutex::new(new_launch_token()),
+            published_guest_token: Mutex::new(PublishedGuestToken::default()),
+            default_settle: Mutex::new("strict"),
+            session: Mutex::new(session),
+            rn_symbols: Mutex::default(),
+            annotations: Mutex::new(crate::engine::annotations::AnnotationStore::new()),
+        });
+        engine.publish_live("s_rec", &held, &held.session.lock().unwrap());
+        let published = || -> String {
+            let reads = crate::live_registry::read_entries(&live_dir);
+            assert_eq!(reads.len(), 1);
+            reads[0].doc["launch_token"].as_str().unwrap().to_string()
+        };
+        let first = published();
+
+        // Fail registry writes during reset: active guest_token must still
+        // rotate (refusing `first`), while `published_guest_token` stays `first`.
+        std::fs::set_permissions(&live_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let reset1 = engine.call_art("r", "s_rec", &held, "acos_reset", &json!({}), &[]);
+        std::fs::set_permissions(&live_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(reset1.ok(), "{reset1:?}");
+        let second_active = held.guest_token();
+        assert_ne!(second_active, first);
+        assert_eq!(published(), first);
+        let stale_reply = engine.call_art(
+            "r",
+            "s_rec",
+            &held,
+            "acos_service_ctl",
+            &json!({"module": "intents", "op": "list", "expected_launch_token": first}),
+            &[],
+        );
+        assert!(serde_json::to_string(&stale_reply)
+            .unwrap()
+            .contains("SESSION_REPLACED"));
+
+        // Once writes recover, a subsequent reset compares against `first` and
+        // replaces the stale entry on disk.
+        let reset2 = engine.call_art("r", "s_rec", &held, "acos_reset", &json!({}), &[]);
+        assert!(reset2.ok(), "{reset2:?}");
+        let third = published();
+        assert_ne!(third, first);
+        assert_ne!(third, second_active);
+        assert_eq!(third, held.guest_token());
+
+        // A failed reset immediately before destroy must still remove the disk entry.
+        std::fs::set_permissions(&live_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let reset3 = engine.call_art("r", "s_rec", &held, "acos_reset", &json!({}), &[]);
+        std::fs::set_permissions(&live_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(reset3.ok(), "{reset3:?}");
+        assert_eq!(published(), third);
+        engine
+            .art
+            .lock()
+            .unwrap()
+            .insert("s_rec".into(), Arc::clone(&held));
+        let destroy = engine.call_destroy("r", "s_rec", &json!({}), &test_call_ctx(&dir));
+        assert!(destroy.ok(), "{destroy:?}");
+        assert!(crate::live_registry::read_entries(&live_dir).is_empty());
+
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_reset_removes_old_live_entry_without_publishing_closed_session() {
+        use crate::engine::art::tests::{art_bin_env_lock, fake_art_binary};
+
+        let dir = fb2_scratch("serve-reset-fail");
+        let script = fake_art_binary(&dir);
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        let _art_bin = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let live_dir = dir.join("live");
+        let mut engine = test_serve_engine(dir.join("art-sessions"));
+        engine.live = crate::live_registry::LiveRegistry::at(live_dir.clone());
+        let session = ArtSession::start(&apk, &dir).expect("fake session starts");
+        let held = Arc::new(HeldArtSession {
+            apk: apk.clone(),
+            artifacts: dir.clone(),
+            trust: Trust::Trusted,
+            label: Mutex::new(String::new()),
+            device_name: Mutex::new(None),
+            started_ms: Mutex::new(0),
+            launch_token: Mutex::new(String::new()),
+            guest_token: Mutex::new(new_launch_token()),
+            published_guest_token: Mutex::new(PublishedGuestToken::default()),
+            default_settle: Mutex::new("strict"),
+            session: Mutex::new(session),
+            rn_symbols: Mutex::default(),
+            annotations: Mutex::new(crate::engine::annotations::AnnotationStore::new()),
+        });
+        engine.publish_live("s_fail_reset", &held, &held.session.lock().unwrap());
+        let initial_token = held.guest_token();
+        assert_eq!(crate::live_registry::read_entries(&live_dir).len(), 1);
+
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho '{\"ok\":false,\"code\":\"ART_CRASH\",\"error\":\"relaunch failed\"}'\nexit 1\n",
+        )
+        .unwrap();
+
+        let reset = engine.call_art("r", "s_fail_reset", &held, "acos_reset", &json!({}), &[]);
+        assert!(!reset.ok(), "relaunch failure must fail acos_reset");
+        assert_ne!(held.guest_token(), initial_token);
+        assert_eq!(held.published_guest_token_state(), PublishedGuestToken::Gone);
+        assert!(crate::live_registry::read_entries(&live_dir).is_empty());
+
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_reset_retains_published_token_when_registry_removal_fails() {
+        use crate::engine::art::tests::{art_bin_env_lock, fake_art_binary};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = fb2_scratch("serve-reset-rm-err");
+        let script = fake_art_binary(&dir);
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        let _art_bin = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let live_dir = dir.join("live");
+        let mut engine = test_serve_engine(dir.join("art-sessions"));
+        engine.live = crate::live_registry::LiveRegistry::at(live_dir.clone());
+        let session = ArtSession::start(&apk, &dir).expect("fake session starts");
+        let held = Arc::new(HeldArtSession {
+            apk: apk.clone(),
+            artifacts: dir.clone(),
+            trust: Trust::Trusted,
+            label: Mutex::new(String::new()),
+            device_name: Mutex::new(None),
+            started_ms: Mutex::new(0),
+            launch_token: Mutex::new(String::new()),
+            guest_token: Mutex::new(new_launch_token()),
+            published_guest_token: Mutex::new(PublishedGuestToken::default()),
+            default_settle: Mutex::new("strict"),
+            session: Mutex::new(session),
+            rn_symbols: Mutex::default(),
+            annotations: Mutex::new(crate::engine::annotations::AnnotationStore::new()),
+        });
+        engine.publish_live("s_rm_err", &held, &held.session.lock().unwrap());
+        let initial_token = held.guest_token();
+
+        let bad_script = dir.join("bad-art");
+        std::fs::write(&bad_script, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&bad_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("ACOS_ART_BIN", &bad_script);
+        std::fs::set_permissions(&live_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let reset = engine.call_art("r", "s_rm_err", &held, "acos_reset", &json!({}), &[]);
+        std::fs::set_permissions(&live_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!reset.ok(), "relaunch failure must fail acos_reset");
+        assert_eq!(
+            held.published_guest_token_state(),
+            PublishedGuestToken::Published(initial_token)
+        );
+        assert_eq!(crate::live_registry::read_entries(&live_dir).len(), 1);
+
+        engine
+            .art
+            .lock()
+            .unwrap()
+            .insert("s_rm_err".into(), Arc::clone(&held));
+        let destroy = engine.call_destroy("r", "s_rm_err", &json!({}), &test_call_ctx(&dir));
+        assert!(destroy.ok(), "{destroy:?}");
+        assert!(crate::live_registry::read_entries(&live_dir).is_empty());
+
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_retains_published_token_on_registry_read_parse_error() {
+        use crate::engine::art::tests::{art_bin_env_lock, fake_art_binary};
+
+        let dir = fb2_scratch("serve-reset-parse-err");
+        let script = fake_art_binary(&dir);
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        let _art_bin = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let live_dir = dir.join("live");
+        let mut engine = test_serve_engine(dir.join("art-sessions"));
+        engine.live = crate::live_registry::LiveRegistry::at(live_dir.clone());
+        let session = ArtSession::start(&apk, &dir).expect("fake session starts");
+        let held = Arc::new(HeldArtSession {
+            apk: apk.clone(),
+            artifacts: dir.clone(),
+            trust: Trust::Trusted,
+            label: Mutex::new(String::new()),
+            device_name: Mutex::new(None),
+            started_ms: Mutex::new(0),
+            launch_token: Mutex::new(String::new()),
+            guest_token: Mutex::new(new_launch_token()),
+            published_guest_token: Mutex::new(PublishedGuestToken::default()),
+            default_settle: Mutex::new("strict"),
+            session: Mutex::new(session),
+            rn_symbols: Mutex::default(),
+            annotations: Mutex::new(crate::engine::annotations::AnnotationStore::new()),
+        });
+        engine.publish_live("s_parse_err", &held, &held.session.lock().unwrap());
+        let entry_path = live_dir.join(engine.live.file_name("s_parse_err", std::process::id()));
+        let original_text = std::fs::read_to_string(&entry_path).unwrap();
+        let first_token = held.guest_token();
+
+        std::fs::write(&entry_path, b"{truncated").unwrap();
+        let reset1 = engine.call_art("r", "s_parse_err", &held, "acos_reset", &json!({}), &[]);
+        assert!(reset1.ok(), "{reset1:?}");
+        assert_eq!(
+            held.published_guest_token_state(),
+            PublishedGuestToken::Published(first_token.clone())
+        );
+
+        std::fs::write(&entry_path, &original_text).unwrap();
+        let reset2 = engine.call_art("r", "s_parse_err", &held, "acos_reset", &json!({}), &[]);
+        assert!(reset2.ok(), "{reset2:?}");
+        let second_token = held.guest_token();
+        assert_ne!(second_token, first_token);
+        assert_eq!(
+            held.published_guest_token_state(),
+            PublishedGuestToken::Published(second_token.clone())
+        );
+        let reads = crate::live_registry::read_entries(&live_dir);
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads[0].doc["launch_token"].as_str(), Some(second_token.as_str()));
+
+        engine
+            .art
+            .lock()
+            .unwrap()
+            .insert("s_parse_err".into(), Arc::clone(&held));
+        let destroy = engine.call_destroy("r", "s_parse_err", &json!({}), &test_call_ctx(&dir));
+        assert!(destroy.ok(), "{destroy:?}");
+        assert!(crate::live_registry::read_entries(&live_dir).is_empty());
+
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn test_call_ctx(dir: &Path) -> CallContext {
