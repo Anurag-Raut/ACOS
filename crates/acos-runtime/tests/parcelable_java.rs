@@ -112,6 +112,7 @@ fn service_info_value(app: &acos_services::pms::AppInfo) -> Parcelable {
         process_name: "dev.acos.fixtures.svcprovider".into(),
         permission: "dev.acos.fixtures.ECHO".into(),
         exported: false,
+        enabled: true,
         flags: 0,
         foreground_service_type: 0,
         meta_data: Vec::new(),

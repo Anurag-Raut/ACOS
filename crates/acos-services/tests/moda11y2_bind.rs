@@ -53,6 +53,7 @@ fn install_probe(host: &mut ServiceHost) {
         process_name: PACKAGE.to_string(),
         permission: "android.permission.BIND_ACCESSIBILITY_SERVICE".to_string(),
         exported: true,
+        enabled: true,
         flags: 0,
         foreground_service_type: 0,
         meta_data: Vec::new(),

@@ -21,7 +21,11 @@ steps:
   - wait_for:
       selector: {id: report}
       timeout_ms: 20000
-  - tap: {selector: {id: sched_a}}
+  - tap: {selector: {id: sched_now}}
+  - assert_text:
+      selector: {id: report}
+      text: {exact: "schedule_now=1"}
+      timeout_ms: 5000
   - assert_text:
       selector: {id: counters}
       text: {contains: "jobs_ran=1"}

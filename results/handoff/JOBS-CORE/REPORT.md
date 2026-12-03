@@ -22,18 +22,18 @@ Plan: [`docs/BACKGROUND_JOBS_PLAN.md`](../../../docs/BACKGROUND_JOBS_PLAN.md) (Â
 
 ### Real Android 14 ART (`acos verify --engine art`)
 
-Built `jobs-probe.apk` (`16852` bytes, sha `0df4eb540f43`) with `ACOS_APP_ONLY=jobs-probe bash tools/build/build-apps.sh`:
+Built `jobs-probe.apk` (`16852` bytes, sha `d102ad26e44a`) with `ACOS_APP_ONLY=jobs-probe bash tools/build/build-apps.sh`:
 
 | Scenario | Outcome | Steps | Detail |
 |---|---|---|---|
 | `scenarios/jobs-pending-roundtrip.yaml` | **pass** (`ok=true`, `art-reference`) | 28 | Pending list, cancel, namespaces, `IllegalArgumentException` validation, `setAlarmClock`/`getNextAlarmClock`, `ACTION_NEXT_ALARM_CLOCK_CHANGED`, `jobs_ran=0 alarms_fired=0` |
 | `scenarios/negative/jobs-pending-wrong-count.yaml` | **fail** (`ok=false`, expected) | 6 | `ASSERTION_FAILED: expected text containing "pending=0", got text "pending=2\njob1=present latency=3600000 service=ProbeJobService\njob2=present network=true\nreason1=0 reason99=-2"` |
-| `scenarios/negative/jobs-ran-without-module-wrong.yaml` | **fail** (`ok=false`, expected) | 4 | `ASSERTION_FAILED: expected text containing "jobs_ran=1", got text "jobs_ran=0 alarms_fired=0 next_alarm_changed=0"` |
+| `scenarios/negative/jobs-ran-without-module-wrong.yaml` | **fail** (`ok=false`, expected) | 5 | Immediate job (`sched_now`, 0 latency, no constraints) scheduled (`schedule_now=1`), then `ASSERTION_FAILED: expected text containing "jobs_ran=1", got text "jobs_ran=0 alarms_fired=0 next_alarm_changed=0"` |
 
 ### Unit, Contract, Doc & Clippy Checks
 
-- `cargo test -j 4 -p acos-services --lib`: **221 passed, 0 failed** (including real image-captured `JobInfo` bytes with `NetworkRequest`, `AlarmClockInfo` codec, PMS validation, 150-job cap, namespace isolation, and `AlarmService` tests)
-- `cargo test -j 4 -p acos-services --test net1_connectivity --test parcelable`: **11 passed** (`net1_connectivity`), **14 passed** (`parcelable`, including boot-DEX `codec_field_orders_match_the_framework_dex` and `every_spec_round_trips_through_a_parcel`)
-- `cargo test -j 4 -p acos-services --test modules_doc`: **2 passed, 0 failed**
-- `cargo test -j 4 -p acos-mcp --test docs --test guide --test documentation_args`: **19 passed, 0 failed** (`1 + 4 + 14`)
-- `cargo clippy --no-deps -p acos-services --all-targets`: **0 errors**, **0 warnings** in `job_info.rs`, `job_scheduler.rs`, `alarm_manager.rs`, and `extras.rs`
+- `cargo test -j 4 -p acos-services --lib`: **228 passed, 0 failed** (including process-death listener alarm & `GuestRefs` cleanup, `cancelIntentSender` alarm removal & clock-change broadcast, positive-length undecodable transient `Bundle` offset recovery, disabled job service rejection, signature permission `UPDATE_DEVICE_STATS` denial, real image-captured `JobInfo` bytes, `AlarmClockInfo` codec, PMS validation, 150-job cap, namespace isolation, and `AlarmService` tests)
+- `cargo test -j 4 -p acos-services --test modules_doc --test parcelable --test binder_refs --test binderpid_identity --test sysui3b_permission_info --test modnotif2_permissions --test net1_connectivity`: **2 + 14 + 15 + 7 + 5 + 4 + 11 passed, 0 failed**
+- `cargo test -j 4 -p acos-mcp --test docs --test guide --test documentation_args`: **19 passed, 0 failed** (`1 + 14 + 4`)
+- `cargo test -j 4 -p acos-binder-peer`: **all passed, 0 failed**
+- `cargo clippy -j 4 --no-deps -p acos-services --all-targets`: **0 errors**, **0 warnings** in modified files
