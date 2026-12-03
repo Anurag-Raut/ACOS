@@ -1647,6 +1647,9 @@ pub(crate) fn launch_session(
         Some(d) => root.run_dir_at(&d.join("run"), "launch")?,
         None => root.new_run_dir("launch")?,
     };
+    let staging = run.dir("out").join("launch");
+    let out = opts.out.clone().unwrap_or_else(|| staging.clone());
+    clear_stale_gms_probed(&out);
     // ADR-0029: the attached module set decides what this session installs and
     // which host endpoints it owns, so the specs are parsed **before** anything
     // is staged or bound. `opts.services` is the launch's `services:` block; a
@@ -1841,10 +1844,6 @@ pub(crate) fn launch_session(
             // before the image, the props, logd or any guest process exists.
             eprintln!("acos-art: launch: UNSUPPORTED_ABI available={available:?}: {message}");
             let result = abi_gate_result(opts, &package, available, sample);
-            let out = opts
-                .out
-                .clone()
-                .unwrap_or_else(|| run.dir("out").join("launch"));
             write_session_exit(&out, &result, None, None, None, None);
             // An interactive caller waits for a *ready line*: refusing without
             // one would look like a dead session (`INTERNAL`) to it, and the
@@ -1895,10 +1894,6 @@ pub(crate) fn launch_session(
                     extra.package
                 );
                 let result = abi_gate_result(opts, &extra.package, &available, &sample);
-                let out = opts
-                    .out
-                    .clone()
-                    .unwrap_or_else(|| run.dir("out").join("launch"));
                 write_session_exit(&out, &result, None, None, None, None);
                 if std::env::var_os("ACOSLAUNCH_INTERACTIVE").is_some() {
                     protocol_write(&serde_json::json!({
@@ -1951,7 +1946,6 @@ pub(crate) fn launch_session(
         eprintln!("acos-art: launch: {d}");
     }
 
-    let staging = run.dir("out").join("launch");
     fs::create_dir_all(&staging)?;
     for stale in [
         "launch.json",
@@ -1979,7 +1973,6 @@ pub(crate) fn launch_session(
     for extra in &extras {
         fs::create_dir_all(run.dir("app-data").join(&extra.package))?;
     }
-    let out = opts.out.clone().unwrap_or_else(|| staging.clone());
     fs::create_dir_all(&out)?;
     // W43: a full scratch disk is a host condition and a structured, retryable
     // refusal *before* any guest starts (the 2026-11-12 03:23Z ENOSPC window
@@ -3801,6 +3794,10 @@ pub(crate) fn launch_session(
 /// probed leaves no file, so the verdict carries no extra field.
 pub const GMS_PROBED_FILE: &str = "gms-probed.json";
 
+fn clear_stale_gms_probed(out: &Path) {
+    let _ = fs::remove_file(out.join(GMS_PROBED_FILE));
+}
+
 /// Write [`GMS_PROBED_FILE`] from the session's probe counters (a no-op when
 /// nothing probed). The verifier reads it into the verdict's `gms_probed`
 /// block and notes.
@@ -3814,6 +3811,7 @@ fn write_gms_probed(
         .gms_probes()
         .clone();
     let Some(mut doc) = log.to_json() else {
+        clear_stale_gms_probed(out);
         return;
     };
     if let (Some(object), Some(note)) = (doc.as_object_mut(), log.verdict_note()) {
@@ -15880,5 +15878,39 @@ public final class ConcurrentRecordDriver {
             parsed.commit_text_results.contains_key(&0),
             "commit-text acknowledgment after a partial app write must parse"
         );
+    }
+
+    #[test]
+    fn reused_output_dir_without_probes_clears_stale_gms_probed() {
+        let dir = std::env::temp_dir().join(format!(
+            "acos-art-gms-probed-reuse-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp out dir");
+
+        let probed = Arc::new(std::sync::Mutex::new(
+            acos_services::capability_prompts::CapabilityPromptState::new(),
+        ));
+        probed.lock().unwrap().record_gms_package_probe(
+            "getPackageInfo",
+            "com.google.android.gms",
+            1,
+        );
+        write_gms_probed(&dir, &probed);
+        assert!(dir.join(GMS_PROBED_FILE).is_file());
+
+        clear_stale_gms_probed(&dir);
+        assert!(!dir.join(GMS_PROBED_FILE).exists());
+
+        write_gms_probed(&dir, &probed);
+        assert!(dir.join(GMS_PROBED_FILE).is_file());
+        let empty = Arc::new(std::sync::Mutex::new(
+            acos_services::capability_prompts::CapabilityPromptState::new(),
+        ));
+        write_gms_probed(&dir, &empty);
+        assert!(!dir.join(GMS_PROBED_FILE).exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

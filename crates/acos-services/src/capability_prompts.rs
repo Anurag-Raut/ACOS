@@ -400,6 +400,7 @@ pub struct CapabilityPromptState {
     prompts: VecDeque<CapabilityPrompt>,
     saved_intents: VecDeque<SavedIntent>,
     gms: GmsProbeLog,
+    gms_prompted: bool,
 }
 
 impl CapabilityPromptState {
@@ -525,13 +526,10 @@ impl CapabilityPromptState {
         request: &str,
         now_ms: u64,
     ) -> Option<CapabilityPrompt> {
-        if self
-            .prompts
-            .iter()
-            .any(|p| p.trigger == PromptTrigger::GmsProbed)
-        {
+        if self.gms_prompted {
             return None;
         }
+        self.gms_prompted = true;
         self.next_seq += 1;
         let prompt = CapabilityPrompt {
             seq: self.next_seq,
@@ -1001,5 +999,36 @@ mod tests {
             prompt.options[0].url.as_deref(),
             Some("https://play.google.com/store/apps/details?id=com.ichi2.anki")
         );
+    }
+
+    #[test]
+    fn gms_prompt_stays_once_per_session_after_ring_buffer_eviction() {
+        let mut state = CapabilityPromptState::new();
+        let first = state
+            .record_gms_package_probe("getPackageInfo", "com.google.android.gms", 10)
+            .expect("first GMS probe emits a prompt");
+        assert_eq!(first.trigger, PromptTrigger::GmsProbed);
+
+        for i in 0..40u64 {
+            let service = format!("svc_{i}");
+            let module = format!("mod_{i}");
+            state.record_tombstone_hit(
+                &service,
+                &module,
+                AttachMode::Hot,
+                Profile::Scripted,
+                1_000 + i,
+            );
+        }
+        assert!(!state
+            .recent(MAX_PROMPTS)
+            .iter()
+            .any(|p| p.trigger == PromptTrigger::GmsProbed));
+
+        let second = state.record_gms_package_probe("checkSignatures", "com.android.vending", 2_000);
+        assert!(second.is_none());
+        assert_eq!(state.gms_probes().total, 2);
+        assert_eq!(state.gms_probes().packages.get("com.android.vending"), Some(&1));
+        assert_eq!(state.gms_probes().apis.get("checkSignatures"), Some(&1));
     }
 }

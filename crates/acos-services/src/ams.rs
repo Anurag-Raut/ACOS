@@ -490,34 +490,80 @@ pub struct Filter {
     pub schemes: Vec<String>,
     /// `<data android:mimeType>`.
     pub mime_types: Vec<String>,
+    /// `<data android:host>` / `android:port`.
+    pub authorities: Vec<DataAuthority>,
+    /// `<data android:path>` / `pathPrefix` / `pathPattern`.
+    pub paths: Vec<DataPattern>,
 }
 
 impl Filter {
+    fn from_apk(filter: &acos_apk::manifest::IntentFilter) -> Self {
+        let mut schemes = Vec::new();
+        let mut mime_types = Vec::new();
+        let mut authorities = Vec::new();
+        let mut paths = Vec::new();
+        for data in &filter.data {
+            if let Some(scheme) = &data.scheme {
+                schemes.push(scheme.clone());
+            }
+            if let Some(mime_type) = &data.mime_type {
+                mime_types.push(mime_type.clone());
+            }
+            if let Some(host) = &data.host {
+                let port = data
+                    .port
+                    .as_deref()
+                    .and_then(|p| p.parse::<i32>().ok())
+                    .unwrap_or(-1);
+                authorities.push(DataAuthority {
+                    wild: host.starts_with('*'),
+                    host: Some(host.clone()),
+                    port,
+                });
+            }
+            if let Some(path) = &data.path {
+                paths.push(DataPattern {
+                    pattern: Some(path.clone()),
+                    kind: 0,
+                });
+            }
+            if let Some(path_prefix) = &data.path_prefix {
+                paths.push(DataPattern {
+                    pattern: Some(path_prefix.clone()),
+                    kind: 1,
+                });
+            }
+            if let Some(path_pattern) = &data.path_pattern {
+                paths.push(DataPattern {
+                    pattern: Some(path_pattern.clone()),
+                    kind: 2,
+                });
+            }
+        }
+        Self {
+            actions: filter.actions.clone(),
+            categories: filter.categories.clone(),
+            schemes,
+            mime_types,
+            authorities,
+            paths,
+        }
+    }
+
     /// Receiver matching: unlike activities, an implicit broadcast does not
     /// require `CATEGORY_DEFAULT`.
     #[must_use]
     pub fn matches_receiver(&self, intent: &IntentFacts) -> bool {
-        if let Some(action) = &intent.action {
-            if !self.actions.iter().any(|a| a == action) {
-                return false;
-            }
-        }
-        if !intent
-            .categories
-            .iter()
-            .all(|c| self.categories.iter().any(|f| f == c))
-        {
-            return false;
-        }
-        if !self.schemes.is_empty() {
-            let Some(scheme) = intent.data.as_deref().and_then(scheme_of) else {
-                return false;
-            };
-            if !self.schemes.iter().any(|s| s == scheme) {
-                return false;
-            }
-        }
-        true
+        matches_filter_parts(
+            &self.actions,
+            &self.categories,
+            &self.schemes,
+            &self.mime_types,
+            &[],
+            &self.authorities,
+            &self.paths,
+            intent,
+        )
     }
 
     /// Android's matching rule for the filter subset ACOS models: every intent
@@ -580,16 +626,7 @@ impl DeclaredComponent {
             class: acos_apk::manifest::fq_name(package, &c.name),
             exported: c.exported.unwrap_or(false),
             launch_mode: launch_mode_code(c.launch_mode.as_deref()),
-            filters: c
-                .intent_filters
-                .iter()
-                .map(|f| Filter {
-                    actions: f.actions.clone(),
-                    categories: f.categories.clone(),
-                    schemes: f.data.iter().filter_map(|d| d.scheme.clone()).collect(),
-                    mime_types: f.data.iter().filter_map(|d| d.mime_type.clone()).collect(),
-                })
-                .collect(),
+            filters: c.intent_filters.iter().map(Filter::from_apk).collect(),
         }
     }
 }
@@ -1207,80 +1244,106 @@ impl ReceiverFilter {
     /// boolean. Categories are the caller's subset rule (`matchCategories`).
     #[must_use]
     pub fn matches(&self, intent: &IntentFacts) -> bool {
-        // `IntentFilter.match`: `if (action != null && !matchAction(action))`.
-        // An intent with no action matches any filter.
-        if let Some(action) = &intent.action {
-            if !self.actions.iter().any(|a| a == action) {
-                return false;
-            }
+        matches_filter_parts(
+            &self.actions,
+            &self.categories,
+            &self.schemes,
+            &self.data_types,
+            &self.scheme_specific_parts,
+            &self.authorities,
+            &self.paths,
+            intent,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn matches_filter_parts(
+    actions: &[String],
+    categories: &[String],
+    schemes: &[String],
+    data_types: &[String],
+    scheme_specific_parts: &[DataPattern],
+    authorities: &[DataAuthority],
+    paths: &[DataPattern],
+    intent: &IntentFacts,
+) -> bool {
+    if let Some(action) = &intent.action {
+        if !actions.iter().any(|a| a == action) {
+            return false;
         }
-        // `matchCategories`: every intent category must be declared.
-        if !intent
-            .categories
-            .iter()
-            .all(|c| self.categories.iter().any(|f| f == c))
+    }
+    if !intent
+        .categories
+        .iter()
+        .all(|c| categories.iter().any(|f| f == c))
+    {
+        return false;
+    }
+    matches_data_parts(
+        schemes,
+        data_types,
+        scheme_specific_parts,
+        authorities,
+        paths,
+        intent,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn matches_data_parts(
+    schemes: &[String],
+    data_types: &[String],
+    scheme_specific_parts: &[DataPattern],
+    authorities: &[DataAuthority],
+    paths: &[DataPattern],
+    intent: &IntentFacts,
+) -> bool {
+    let parsed = intent.data.as_deref().and_then(parse_intent_data);
+    let type_ = intent.mime_type.as_deref();
+    if schemes.is_empty() && data_types.is_empty() {
+        return type_.is_none() && intent.data.is_none();
+    }
+    if !schemes.is_empty() {
+        let Some(data) = parsed.as_ref() else {
+            return false;
+        };
+        if !schemes.iter().any(|s| s == data.scheme) {
+            return false;
+        }
+        if !scheme_specific_parts.is_empty()
+            && !scheme_specific_parts.iter().any(|p| p.matches(data.rest))
         {
             return false;
         }
-        self.matches_data(intent)
-    }
-
-    /// `IntentFilter.matchData`. The filter has no data constraints only when
-    /// it declares no schemes and no types; then it matches an intent that
-    /// carries neither a type nor a data URI.
-    fn matches_data(&self, intent: &IntentFacts) -> bool {
-        let parsed = intent.data.as_deref().and_then(parse_intent_data);
-        let type_ = intent.mime_type.as_deref();
-        if self.schemes.is_empty() && self.data_types.is_empty() {
-            return type_.is_none() && parsed.is_none();
-        }
-        if !self.schemes.is_empty() {
-            let Some(data) = parsed.as_ref() else {
+        if !authorities.is_empty() {
+            let Some(host) = data.host else {
                 return false;
             };
-            if !self.schemes.iter().any(|s| s == data.scheme) {
+            if !authorities.iter().any(|a| a.matches(host, data.port)) {
                 return false;
             }
-            if !self.scheme_specific_parts.is_empty()
-                && !self
-                    .scheme_specific_parts
-                    .iter()
-                    .any(|p| p.matches(data.rest))
-            {
+        }
+        if !paths.is_empty() {
+            let Some(path) = data.path else {
+                return false;
+            };
+            if !paths.iter().any(|p| p.matches(path)) {
                 return false;
             }
-            if !self.authorities.is_empty() {
-                let Some(host) = data.host else {
-                    return false;
-                };
-                if !self
-                    .authorities
-                    .iter()
-                    .any(|a| a.matches(host, data.port))
-                {
-                    return false;
-                }
-            }
-            if !self.paths.is_empty() {
-                let Some(path) = data.path else {
-                    return false;
-                };
-                if !self.paths.iter().any(|p| p.matches(path)) {
-                    return false;
-                }
-            }
-        } else if parsed.is_some() {
-            // A filter that declares types but no scheme does not match a
-            // `data:` URI (`IntentFilter`'s "types without schemes" case).
+        }
+    } else if intent.data.is_some() {
+        let allowed_scheme = parsed
+            .as_ref()
+            .is_some_and(|d| matches!(d.scheme, "" | "content" | "file"));
+        if !allowed_scheme {
             return false;
         }
-        if self.data_types.is_empty() {
-            // `IntentFilter`: with no types declared, an intent that carries a
-            // type is a data mismatch.
-            return type_.is_none();
-        }
-        type_.is_some_and(|t| self.data_types.iter().any(|d| mime_matches(d, t)))
     }
+    if data_types.is_empty() {
+        return type_.is_none();
+    }
+    type_.is_some_and(|t| data_types.iter().any(|d| mime_matches(d, t)))
 }
 
 /// `IntentFilter.findMatchingType` for one filter type: `*/*` matches
@@ -4321,7 +4384,7 @@ mod tests {
             actions: vec!["android.settings.APPLICATION_DETAILS_SETTINGS".into()],
             categories: vec!["android.intent.category.DEFAULT".into()],
             schemes: vec!["package".into()],
-            mime_types: Vec::new(),
+            ..Filter::default()
         };
         let missing_data = IntentFacts {
             action: Some("android.settings.APPLICATION_DETAILS_SETTINGS".into()),
@@ -4360,8 +4423,7 @@ mod tests {
                 filters: vec![Filter {
                     actions: vec!["android.intent.action.MAIN".into()],
                     categories: vec!["android.intent.category.LAUNCHER".into()],
-                    schemes: Vec::new(),
-                    mime_types: Vec::new(),
+                    ..Filter::default()
                 }],
             }],
             ..Default::default()
@@ -4380,8 +4442,7 @@ mod tests {
                         "android.intent.category.HOME".into(),
                         "android.intent.category.DEFAULT".into(),
                     ],
-                    schemes: Vec::new(),
-                    mime_types: Vec::new(),
+                    ..Filter::default()
                 }],
             }],
             ..Default::default()
@@ -4467,5 +4528,193 @@ mod tests {
                 Vec::new()
             ))]
         );
+    }
+
+    #[test]
+    fn shared_service_and_receiver_queries_enforce_mime_and_uri_constraints() {
+        let mut state = AmsState::new();
+        let mut db = ManifestDb::new();
+        db.packages.push(PackageRecord {
+            package: "dev.acos.filtertest".into(),
+            uid: 10_250,
+            activities: vec![],
+            services: vec![
+                DeclaredComponent {
+                    package: "dev.acos.filtertest".into(),
+                    class: "dev.acos.filtertest.TextService".into(),
+                    exported: true,
+                    launch_mode: 0,
+                    filters: vec![Filter {
+                        actions: vec!["dev.acos.filtertest.PROCESS".into()],
+                        mime_types: vec!["text/plain".into()],
+                        ..Filter::default()
+                    }],
+                },
+                DeclaredComponent {
+                    package: "dev.acos.filtertest".into(),
+                    class: "dev.acos.filtertest.PlainService".into(),
+                    exported: true,
+                    launch_mode: 0,
+                    filters: vec![Filter {
+                        actions: vec!["dev.acos.filtertest.PLAIN".into()],
+                        ..Filter::default()
+                    }],
+                },
+                DeclaredComponent {
+                    package: "dev.acos.filtertest".into(),
+                    class: "dev.acos.filtertest.PathService".into(),
+                    exported: true,
+                    launch_mode: 0,
+                    filters: vec![Filter {
+                        actions: vec!["dev.acos.filtertest.OPEN".into()],
+                        schemes: vec!["https".into()],
+                        authorities: vec![DataAuthority {
+                            host: Some("api.example.com".into()),
+                            port: -1,
+                            wild: false,
+                        }],
+                        paths: vec![DataPattern {
+                            pattern: Some("/v1/".into()),
+                            kind: 1,
+                        }],
+                        ..Filter::default()
+                    }],
+                },
+            ],
+            receivers: vec![
+                DeclaredComponent {
+                    package: "dev.acos.filtertest".into(),
+                    class: "dev.acos.filtertest.TextReceiver".into(),
+                    exported: true,
+                    launch_mode: 0,
+                    filters: vec![Filter {
+                        actions: vec!["dev.acos.filtertest.PROCESS".into()],
+                        mime_types: vec!["text/plain".into()],
+                        ..Filter::default()
+                    }],
+                },
+                DeclaredComponent {
+                    package: "dev.acos.filtertest".into(),
+                    class: "dev.acos.filtertest.PlainReceiver".into(),
+                    exported: true,
+                    launch_mode: 0,
+                    filters: vec![Filter {
+                        actions: vec!["dev.acos.filtertest.PLAIN".into()],
+                        ..Filter::default()
+                    }],
+                },
+            ],
+            providers: vec![],
+        });
+        state.manifests = db;
+
+        let matching_mime = IntentFacts {
+            action: Some("dev.acos.filtertest.PROCESS".into()),
+            mime_type: Some("text/plain".into()),
+            ..IntentFacts::default()
+        };
+        assert_eq!(
+            state
+                .manifests
+                .find_service(&matching_mime)
+                .map(|c| c.class),
+            Some("dev.acos.filtertest.TextService".into())
+        );
+        assert_eq!(state.manifests.matching_services(&matching_mime).len(), 1);
+        assert_eq!(
+            state
+                .manifests
+                .matching_receivers(&matching_mime)
+                .into_iter()
+                .map(|c| c.class)
+                .collect::<Vec<_>>(),
+            vec!["dev.acos.filtertest.TextReceiver".to_string()]
+        );
+        assert_eq!(state.manifests.resolve_receivers(&matching_mime).len(), 1);
+
+        let mismatched_mime = IntentFacts {
+            action: Some("dev.acos.filtertest.PROCESS".into()),
+            mime_type: Some("image/png".into()),
+            ..IntentFacts::default()
+        };
+        assert!(state.manifests.find_service(&mismatched_mime).is_none());
+        assert!(state
+            .manifests
+            .matching_services(&mismatched_mime)
+            .is_empty());
+        assert!(state
+            .manifests
+            .matching_receivers(&mismatched_mime)
+            .is_empty());
+        assert!(state
+            .manifests
+            .resolve_receivers(&mismatched_mime)
+            .is_empty());
+        assert_eq!(state.start_service(&mismatched_mime).unwrap(), None);
+        assert!(state.take_spawn_requests().is_empty());
+
+        let uri_without_scheme_filter = IntentFacts {
+            action: Some("dev.acos.filtertest.PLAIN".into()),
+            data: Some("https://example.com/item".into()),
+            ..IntentFacts::default()
+        };
+        assert!(state
+            .manifests
+            .find_service(&uri_without_scheme_filter)
+            .is_none());
+        assert!(state
+            .manifests
+            .matching_services(&uri_without_scheme_filter)
+            .is_empty());
+        assert!(state
+            .manifests
+            .matching_receivers(&uri_without_scheme_filter)
+            .is_empty());
+
+        let https_against_mime_only = IntentFacts {
+            action: Some("dev.acos.filtertest.PROCESS".into()),
+            data: Some("https://example.com/item.txt".into()),
+            mime_type: Some("text/plain".into()),
+            ..IntentFacts::default()
+        };
+        assert!(state
+            .manifests
+            .find_service(&https_against_mime_only)
+            .is_none());
+        assert!(state
+            .manifests
+            .matching_receivers(&https_against_mime_only)
+            .is_empty());
+
+        let content_against_mime_only = IntentFacts {
+            action: Some("dev.acos.filtertest.PROCESS".into()),
+            data: Some("content://dev.acos.provider/doc/1".into()),
+            mime_type: Some("text/plain".into()),
+            ..IntentFacts::default()
+        };
+        assert!(state
+            .manifests
+            .find_service(&content_against_mime_only)
+            .is_some());
+        assert_eq!(
+            state
+                .manifests
+                .matching_receivers(&content_against_mime_only)
+                .len(),
+            1
+        );
+
+        let path_ok = IntentFacts {
+            action: Some("dev.acos.filtertest.OPEN".into()),
+            data: Some("https://api.example.com/v1/items".into()),
+            ..IntentFacts::default()
+        };
+        assert!(state.manifests.find_service(&path_ok).is_some());
+        let path_bad = IntentFacts {
+            action: Some("dev.acos.filtertest.OPEN".into()),
+            data: Some("https://api.example.com/v2/items".into()),
+            ..IntentFacts::default()
+        };
+        assert!(state.manifests.find_service(&path_bad).is_none());
     }
 }

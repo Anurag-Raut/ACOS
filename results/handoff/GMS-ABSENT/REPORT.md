@@ -79,7 +79,8 @@ process, no boot cost; nothing about GMS is faked.
 ## Known limits (honest)
 
 * Package visibility (`<queries>` filtering of other apps) is not modelled; a lookup of an installed package is
-  never hidden. Irrelevant for GMS (never installed), noted for completeness.
+  never hidden. Irrelevant when GMS is absent (the default; if a GMS/microG APK is installed via
+  `--extra-apk`, queries for it are answered normally and not counted as absent probes), noted for completeness.
 * `PackageInfo.signatures` is still filled without `GET_SIGNATURES` (AOSP gates it); not changed here to avoid
   surprising existing apps. `checkUidSignatures` stays `UNSUPPORTED_ANDROID_API`.
 * `SigningDetails.mPublicKeys` and the key-rotation lineage (`mPastSigningCertificates`) are sent as null.
