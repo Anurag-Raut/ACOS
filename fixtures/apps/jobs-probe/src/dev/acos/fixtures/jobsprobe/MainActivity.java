@@ -26,6 +26,14 @@ public class MainActivity extends Activity {
     static volatile int jobsRan;
     static volatile int alarmsFired;
     static volatile int nextAlarmChanged;
+    private static volatile MainActivity active;
+
+    static void notifyCountersChanged() {
+        MainActivity a = active;
+        if (a != null) {
+            a.runOnUiThread(a::refreshCounters);
+        }
+    }
 
     private JobScheduler js;
     private AlarmManager am;
@@ -52,8 +60,22 @@ public class MainActivity extends Activity {
 
     private static String name(Throwable t) { return t.getClass().getSimpleName(); }
 
+    @Override protected void onResume() {
+        super.onResume();
+        active = this;
+        refreshCounters();
+    }
+
+    @Override protected void onDestroy() {
+        if (active == this) {
+            active = null;
+        }
+        super.onDestroy();
+    }
+
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
+        active = this;
         setContentView(R.layout.main);
         js = (JobScheduler) getSystemService(Context.JOB_SCHEDULER_SERVICE);
         am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);

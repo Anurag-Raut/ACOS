@@ -444,22 +444,26 @@ impl PermissionStore {
 
     #[must_use]
     pub fn is_install_time_grantable(permission: &str) -> bool {
+        Self::is_install_time_grantable_with_declared(permission, &[])
+    }
+
+    #[must_use]
+    pub fn is_install_time_grantable_with_declared(
+        permission: &str,
+        declared: &[acos_apk::manifest::DeclaredPermission],
+    ) -> bool {
         if let Some(level) = permission_catalog::platform_protection_level(permission) {
             return (level & 0x1f) == 0;
+        }
+        if let Some(row) = declared.iter().find(|row| row.name == permission) {
+            let base = protection_bits(row.protection_level.as_deref().unwrap_or("normal")) & 0x1f;
+            return base == 0 || base == 2;
         }
         !Self::is_dangerous(permission)
     }
 
     fn can_install_time_grant(&self, permission: &str) -> bool {
-        if !Self::is_install_time_grantable(permission) {
-            return false;
-        }
-        if let Some(declared) = self.declared.iter().find(|row| row.name == permission) {
-            let level =
-                protection_bits(declared.protection_level.as_deref().unwrap_or("normal"));
-            return (level & 0x1f) == 0;
-        }
-        true
+        Self::is_install_time_grantable_with_declared(permission, &self.declared)
     }
 
     /// Publish the installed package's own `<permission>` declarations
@@ -1000,6 +1004,45 @@ mod tests {
         assert_eq!(
             store.check("android.permission.INTERNET"),
             PERMISSION_GRANTED
+        );
+    }
+
+    #[test]
+    fn own_declared_signature_permission_is_granted_while_custom_dangerous_is_denied() {
+        let mut store = PermissionStore::for_package(
+            "com.example",
+            &[
+                "com.example.PRIVATE".to_string(),
+                "com.example.DANGEROUS".to_string(),
+                "android.permission.UPDATE_DEVICE_STATS".to_string(),
+            ],
+        );
+        store.set_declared_permissions(
+            "com.example",
+            &[
+                acos_apk::manifest::DeclaredPermission {
+                    name: "com.example.PRIVATE".into(),
+                    label: None,
+                    description: None,
+                    group: None,
+                    protection_level: Some("signature".into()),
+                    background_permission: None,
+                },
+                acos_apk::manifest::DeclaredPermission {
+                    name: "com.example.DANGEROUS".into(),
+                    label: None,
+                    description: None,
+                    group: None,
+                    protection_level: Some("dangerous".into()),
+                    background_permission: None,
+                },
+            ],
+        );
+        assert_eq!(store.check("com.example.PRIVATE"), PERMISSION_GRANTED);
+        assert_eq!(store.check("com.example.DANGEROUS"), PERMISSION_DENIED);
+        assert_eq!(
+            store.check("android.permission.UPDATE_DEVICE_STATS"),
+            PERMISSION_DENIED
         );
     }
 }
