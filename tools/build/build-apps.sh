@@ -28,6 +28,7 @@
 #   fixtures/build/apps/launcher.apk   (LAUNCHER2: minimal HOME launcher system app)
 #   fixtures/build/apps/settings.apk   (LAUNCHER2: minimal Settings stub system app)
 #   fixtures/build/apps/settings-probe.apk (LAUNCHER2: Settings intent probe)
+#   fixtures/build/apps/jobs-probe.apk (JOBS: JobScheduler/AlarmManager state, framework-only)
 #
 #
 # `tools/verify/run-matrix.sh` calls this script with ACOS_APP_ONLY for any scenario
@@ -285,11 +286,11 @@ build_apk native-hostile "$HOSTILE_JNI_WORK:lib"
 # scenario can prove the main looper is woken by the post itself.
 # sensor-probe (MODSENS), notif-perm-probe (MODNOTIF5),
 # permissioncontroller + perm-probe (SYSUI1), systemui (SYSUI2),
-# launch-extras-probe (LAUNCHEXTRAS).
+# launch-extras-probe (LAUNCHEXTRAS), jobs-probe (JOBS: JobScheduler/AlarmManager).
 for app in counter todo-list multi-activity two-activity finish-start form-validation settle-lab \
            thread-heavy svg-viewbox offscreen-pager looper-wake sensor-probe \
            notif-perm-probe permissioncontroller perm-probe systemui \
-           launcher settings settings-probe launch-extras-probe; do
+           launcher settings settings-probe launch-extras-probe jobs-probe; do
     build_apk "$app"
 done
 

@@ -1,0 +1,128 @@
+# jobs-pending-roundtrip: the honest core state of JobScheduler / AlarmManager
+# (no module attached; docs/BACKGROUND_JOBS_PLAN.md slices J1a-J1c).
+#
+# What this proves: what the app schedules is what the system reads back
+# (pending list, per-id lookup, cancel, namespaces), a job for a service that
+# does not require BIND_JOB_SERVICE or does not exist is refused with
+# IllegalArgumentException like AOSP, and setAlarmClock no longer throws:
+# getNextAlarmClock returns it and ACTION_NEXT_ALARM_CLOCK_CHANGED is sent.
+#
+# What this does NOT prove, on purpose: that anything RUNS. Jobs are accepted
+# and listed but never executed, alarms are accepted and never delivered; the
+# counters on screen stay jobs_ran=0 alarms_fired=0. Executing a job or firing
+# an alarm on request needs the upcoming `system.jobs` module.
+version: 1
+name: jobs-pending-roundtrip
+description: >-
+  JobScheduler pending list round trip (schedule, getPendingJob, cancel,
+  namespaces), schedule validation (BIND_JOB_SERVICE, missing service),
+  AlarmManager alarm clock (setAlarmClock, getNextAlarmClock, the changed
+  broadcast). Jobs and alarms are listed, never executed.
+app: fixtures/build/apps/jobs-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+expectation: pass
+budgets:
+  memory_mib: 512
+  wall_ms: 90000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.jobsprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: report}
+      timeout_ms: 20000
+
+  # ---- the pending list follows schedule / cancel ----
+  - tap: {selector: {id: sched_a}}
+  - assert_text:
+      selector: {id: report}
+      text: {exact: "schedule_a=1"}
+      timeout_ms: 5000
+  - tap: {selector: {id: sched_b}}
+  - assert_text:
+      selector: {id: report}
+      text: {exact: "schedule_b=1"}
+      timeout_ms: 5000
+  - tap: {selector: {id: pending}}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "pending=2"}
+      timeout_ms: 5000
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "job1=present latency=3600000 service=ProbeJobService"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "job2=present network=true"}
+  # an unknown id reports PENDING_JOB_REASON_INVALID_JOB_ID (-2)
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "reason99=-2"}
+  - tap: {selector: {id: cancel_b}}
+  - assert_text:
+      selector: {id: report}
+      text: {exact: "cancel_b=done pending=1 job2=null"}
+      timeout_ms: 5000
+
+  # ---- namespaces are argument 0 of every call ----
+  - tap: {selector: {id: sched_ns}}
+  - assert_text:
+      selector: {id: report}
+      text: {exact: "ns_schedule=1 ns_pending=1 default_pending=1 ns_job10=true default_job10=false all_namespaces=2"}
+      timeout_ms: 5000
+
+  # ---- validation like JobSchedulerService.enforceValidJobRequest ----
+  - tap: {selector: {id: sched_bad}}
+  - assert_text:
+      selector: {id: report}
+      text: {exact: "bad_perm=IllegalArgumentException"}
+      timeout_ms: 5000
+  - tap: {selector: {id: sched_missing}}
+  - assert_text:
+      selector: {id: report}
+      text: {exact: "missing=IllegalArgumentException"}
+      timeout_ms: 5000
+
+  # ---- alarms: set/cancel, then the alarm clock ----
+  - tap: {selector: {id: alarm_set}}
+  - assert_text:
+      selector: {id: report}
+      text: {exact: "alarm_set=ok sender_exists=true alarm_cancel=ok"}
+      timeout_ms: 5000
+  - tap: {selector: {id: alarm_clock}}
+  - assert_text:
+      selector: {id: report}
+      text: {exact: "alarm_clock=set next_present=true next_matches=true show_intent=true"}
+      timeout_ms: 5000
+  # ACTION_NEXT_ALARM_CLOCK_CHANGED reached the app's receiver
+  - assert_text:
+      selector: {id: counters}
+      text: {contains: "next_alarm_changed=1"}
+      timeout_ms: 8000
+  - tap: {selector: {id: alarm_clock_cancel}}
+  - assert_text:
+      selector: {id: report}
+      text: {exact: "alarm_clock_cancel=done next=null"}
+      timeout_ms: 5000
+  - assert_text:
+      selector: {id: counters}
+      text: {contains: "next_alarm_changed=2"}
+      timeout_ms: 8000
+
+  # ---- honesty: nothing ran and nothing fired ----
+  - assert_text:
+      selector: {id: counters}
+      text: {contains: "jobs_ran=0 alarms_fired=0"}

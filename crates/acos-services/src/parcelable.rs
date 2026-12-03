@@ -1953,6 +1953,11 @@ pub static SPECS: &[ParcelableSpec] = &[
     // class-name prefix), the legacy type, the request id and the `Type` name
     // (`Type.valueOf(readString())` in the creator).
     ParcelableSpec {
+        class: "android.net.UidRange",
+        fields: &[FieldOp::Int, FieldOp::Int],
+        verification: Verification::Full,
+    },
+    ParcelableSpec {
         class: "android.net.NetworkRequest",
         fields: &[
             FieldOp::Nested("android.net.NetworkCapabilities"),
@@ -2367,6 +2372,15 @@ pub static SPECS: &[ParcelableSpec] = &[
     ParcelableSpec {
         class: "android.app.PendingIntent",
         fields: &[FieldOp::Binder],
+        verification: Verification::Full,
+    },
+    // `AlarmManager$AlarmClockInfo.writeToParcel` (image dex): the trigger time,
+    // then `writeParcelable(mShowIntent)` (class name or null, then the
+    // `PendingIntent` binder). `setAlarmClock` sends it as `IAlarmManager.set`'s
+    // last argument and `getNextAlarmClock` answers with it.
+    ParcelableSpec {
+        class: "android.app.AlarmManager$AlarmClockInfo",
+        fields: &[FieldOp::Long, FieldOp::Named("android.app.PendingIntent")],
         verification: Verification::Full,
     },
     // `Icon.writeToParcel` switches on `mType`, so it has no single field list:

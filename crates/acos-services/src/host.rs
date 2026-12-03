@@ -3037,6 +3037,9 @@ impl ServiceHost {
         // is decoded or hand-rolled.
         let mut retained = object.drain_retained();
         let mut released = object.drain_released();
+        // A decoded-path service may also ask the host to originate a broadcast
+        // (`AlarmManagerService` sends ACTION_NEXT_ALARM_CLOCK_CHANGED).
+        let call_broadcasts = object.drain_broadcasts();
         self.deliveries.append(&mut call.deliveries);
         for id in retained.drain(..) {
             self.retain_binder(id);
@@ -3106,6 +3109,11 @@ impl ServiceHost {
         reply.reset();
         write_no_exception(reply);
         codec::write_reply(reply, &method.reply, &call.reply, &descriptor, &method.name)?;
+        // Delivered after the reply is written; a broadcast nobody registered
+        // for is not an error.
+        for intent in call_broadcasts {
+            let _ = self.broadcast_intent(&intent);
+        }
 
         Ok(CallInfo {
             interface: descriptor,
