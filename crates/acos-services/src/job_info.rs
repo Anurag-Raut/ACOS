@@ -149,9 +149,7 @@ pub fn read_job_info(parcel: &mut Parcel, last_arg: bool) -> Result<ParsedJobInf
         ..JobInfoFacts::default()
     };
 
-    // PersistableBundle extras. Decode when possible (WorkManager's work spec id
-    // lives here); otherwise skip by the bundle's own length prefix.
-    if let Some(bundle) = read_bundle_or_skip(parcel)? {
+    if let DecodedBundle::Decoded(bundle) = read_bundle_or_skip(parcel)? {
         for (key, value) in &bundle.entries {
             facts.extras_keys.push(key.clone());
             if let Some(text) = value.as_str() {
@@ -159,10 +157,11 @@ pub fn read_job_info(parcel: &mut Parcel, last_arg: bool) -> Result<ParsedJobInf
             }
         }
     }
-    // Bundle transientExtras.
-    if let Some(bundle) = read_bundle_or_skip(parcel)? {
-        facts.has_transient_extras = !bundle.entries.is_empty();
-    }
+    facts.has_transient_extras = match read_bundle_or_skip(parcel)? {
+        DecodedBundle::Null => false,
+        DecodedBundle::Decoded(bundle) => !bundle.entries.is_empty(),
+        DecodedBundle::OpaqueNonEmpty => true,
+    };
 
     // ClipData grant.
     if parcel.read_int32()? != 0 {
@@ -259,17 +258,25 @@ pub fn read_job_info(parcel: &mut Parcel, last_arg: bool) -> Result<ParsedJobInf
     Ok(ParsedJobInfo { facts, raw })
 }
 
-/// Read a `(Persistable)Bundle` as `Some(bundle)`/`None` (null); if its entries
-/// cannot be decoded, skip it by its length prefix and report it as empty.
-fn read_bundle_or_skip(parcel: &mut Parcel) -> Result<Option<crate::value::Bundle>> {
+enum DecodedBundle {
+    Null,
+    Decoded(crate::value::Bundle),
+    OpaqueNonEmpty,
+}
+
+fn read_bundle_or_skip(parcel: &mut Parcel) -> Result<DecodedBundle> {
     let start = parcel.data_position();
     let length = parcel.read_int32()?;
     parcel.set_data_position(start);
     let mut probe = parcel.clone();
     match parcelable::read_bundle(&mut probe) {
-        Ok(bundle) => {
+        Ok(Some(bundle)) => {
             parcel.set_data_position(probe.data_position());
-            Ok(bundle)
+            Ok(DecodedBundle::Decoded(bundle))
+        }
+        Ok(None) => {
+            parcel.set_data_position(probe.data_position());
+            Ok(DecodedBundle::Null)
         }
         Err(_) if length > 0 => {
             let skip = usize::try_from(length).map_err(|_| bad("bundle length is negative"))?;
@@ -279,7 +286,7 @@ fn read_bundle_or_skip(parcel: &mut Parcel) -> Result<Option<crate::value::Bundl
                 .filter(|end| *end <= parcel.data_size())
                 .ok_or_else(|| bad("bundle length runs past the parcel"))?;
             parcel.set_data_position(end);
-            Ok(Some(crate::value::Bundle::new()))
+            Ok(DecodedBundle::OpaqueNonEmpty)
         }
         Err(error) => Err(error),
     }
@@ -593,7 +600,7 @@ mod tests {
         read_back.unmarshall(&bytes);
         let parsed = read_job_info(&mut read_back, true).expect("recovers past transient bundle");
         assert_eq!(parsed.facts.id, 42);
-        assert!(!parsed.facts.has_transient_extras);
+        assert!(parsed.facts.has_transient_extras);
         assert_eq!(parsed.facts.service_package, "dev.acos.app");
         assert_eq!(parsed.facts.service_class, "dev.acos.app.FallbackJob");
         assert_eq!(parsed.facts.constraint_flags, CONSTRAINT_CHARGING);

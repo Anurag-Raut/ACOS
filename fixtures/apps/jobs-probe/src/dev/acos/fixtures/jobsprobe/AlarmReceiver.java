@@ -9,6 +9,7 @@ import android.util.Log;
 public class AlarmReceiver extends BroadcastReceiver {
     @Override public void onReceive(Context c, Intent i) {
         MainActivity.alarmsFired++;
+        MainActivity.notifyCountersChanged();
         Log.i(MainActivity.TAG, "ALARM-FIRED " + i.getStringExtra("tag"));
     }
 }

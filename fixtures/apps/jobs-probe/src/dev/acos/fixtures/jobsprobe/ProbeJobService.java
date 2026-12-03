@@ -8,6 +8,7 @@ import android.util.Log;
 public class ProbeJobService extends JobService {
     @Override public boolean onStartJob(JobParameters p) {
         MainActivity.jobsRan++;
+        MainActivity.notifyCountersChanged();
         Log.i(MainActivity.TAG, "JOB-STARTED id=" + p.getJobId());
         return false; // finished synchronously
     }
