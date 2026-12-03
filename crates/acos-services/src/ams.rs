@@ -3141,15 +3141,26 @@ pub fn dispatch_with_caller(
             vec![Value::Int(code)]
         }
         "startService" => {
-            let intent = intent(1)?;
-            // `null` `ComponentName` when the service does not resolve.
+            let mut intent = intent(1)?;
+            if intent.component.is_none() && intent.mime_type.is_none() {
+                intent.mime_type = value(2)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
             vec![Value::TypedObject(match state.start_service(&intent)? {
                 Some((package, class)) => component_name_parcelable(&package, &class),
                 None => Parcelable::Null,
             })]
         }
         "stopService" => {
-            let intent = intent(1)?;
+            let mut intent = intent(1)?;
+            if intent.component.is_none() && intent.mime_type.is_none() {
+                intent.mime_type = value(2)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
             vec![Value::Int(i32::from(state.stop_service(&intent)?))]
         }
         "bindService" | "bindServiceInstance" => {
@@ -3157,11 +3168,14 @@ pub fn dispatch_with_caller(
                 .and_then(Value::as_binder)
                 .map(|b| b.0)
                 .unwrap_or(0);
-            let intent = intent(2)?;
+            let mut intent = intent(2)?;
+            if intent.component.is_none() && intent.mime_type.is_none() {
+                intent.mime_type = value(3)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
             let flags = value(5).and_then(Value::as_long).unwrap_or(0);
-            // `bindServiceLocked` returns `1` once the bind is set up and `0`
-            // when the service does not resolve; `ContextImpl.bindServiceCommon`
-            // turns the int into `res != 0`.
             let result = i32::from(
                 state
                     .bind_service(connection, &intent, flags)?
@@ -4716,5 +4730,123 @@ mod tests {
             ..IntentFacts::default()
         };
         assert!(state.manifests.find_service(&path_bad).is_none());
+    }
+
+    #[test]
+    fn service_lifecycle_dispatch_uses_resolved_type_when_intent_type_absent() {
+        let mut state = AmsState::new();
+        let mut db = ManifestDb::new();
+        db.packages.push(PackageRecord {
+            package: "dev.acos.resolved".into(),
+            uid: 10_251,
+            activities: vec![],
+            services: vec![DeclaredComponent {
+                package: "dev.acos.resolved".into(),
+                class: "dev.acos.resolved.DocService".into(),
+                exported: true,
+                launch_mode: 0,
+                filters: vec![Filter {
+                    actions: vec!["dev.acos.resolved.PROCESS".into()],
+                    categories: vec![],
+                    schemes: vec![],
+                    authorities: vec![],
+                    paths: vec![],
+                    mime_types: vec!["text/plain".into()],
+                }],
+            }],
+            receivers: vec![],
+            providers: vec![],
+        });
+        state.manifests = db;
+
+        let make_intent = |mime: Option<&str>| IntentFacts {
+            action: Some("dev.acos.resolved.PROCESS".into()),
+            data: Some("content://dev.acos.provider/doc/1".into()),
+            mime_type: mime.map(str::to_string),
+            package: Some("dev.acos.resolved".into()),
+            ..IntentFacts::default()
+        };
+
+        let start_method =
+            acos_aidl::lookup_by_name("android.app.IActivityManager", "startService").unwrap();
+        let started = dispatch(
+            &mut state,
+            "android.app.IActivityManager",
+            start_method,
+            &[
+                Value::Binder(None),
+                Value::TypedObject(make_intent(None).to_parcelable()),
+                Value::Str(Some("text/plain".into())),
+                Value::Bool(false),
+                Value::Str(Some("dev.acos.resolved".into())),
+                Value::Str(None),
+                Value::Int(0),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!matches!(
+            started.reply.first(),
+            Some(Value::TypedObject(Parcelable::Null))
+        ));
+
+        let explicit_mismatch = dispatch(
+            &mut state,
+            "android.app.IActivityManager",
+            start_method,
+            &[
+                Value::Binder(None),
+                Value::TypedObject(make_intent(Some("image/png")).to_parcelable()),
+                Value::Str(Some("text/plain".into())),
+                Value::Bool(false),
+                Value::Str(Some("dev.acos.resolved".into())),
+                Value::Str(None),
+                Value::Int(0),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            explicit_mismatch.reply.first(),
+            Some(Value::TypedObject(Parcelable::Null))
+        ));
+
+        let bind_method =
+            acos_aidl::lookup_by_name("android.app.IActivityManager", "bindService").unwrap();
+        let bound = dispatch(
+            &mut state,
+            "android.app.IActivityManager",
+            bind_method,
+            &[
+                Value::Binder(None),
+                Value::Binder(None),
+                Value::TypedObject(make_intent(None).to_parcelable()),
+                Value::Str(Some("text/plain".into())),
+                Value::Binder(Some(acos_parcel::BinderId(99))),
+                Value::Long(1),
+                Value::Str(Some("dev.acos.resolved".into())),
+                Value::Int(0),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(bound.reply, vec![Value::Int(1)]);
+
+        let stop_method =
+            acos_aidl::lookup_by_name("android.app.IActivityManager", "stopService").unwrap();
+        let stopped = dispatch(
+            &mut state,
+            "android.app.IActivityManager",
+            stop_method,
+            &[
+                Value::Binder(None),
+                Value::TypedObject(make_intent(None).to_parcelable()),
+                Value::Str(Some("text/plain".into())),
+                Value::Int(0),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(stopped.reply, vec![Value::Int(1)]);
     }
 }
