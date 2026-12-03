@@ -1,20 +1,27 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    android:layout_width="match_parent" android:layout_height="match_parent"
-    android:orientation="vertical" android:padding="16dp">
-    <TextView android:id="@+id/counters" android:layout_width="match_parent"
-        android:layout_height="wrap_content" android:text="jobs_ran=0 alarms_fired=0 next_alarm_changed=0"
-        android:textSize="14sp" />
-    <TextView android:id="@+id/report" android:layout_width="match_parent"
-        android:layout_height="wrap_content" android:text="ready" android:textSize="14sp" />
-    <Button android:id="@+id/sched_a" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="schedule A (id 1, latency 1h)" />
-    <Button android:id="@+id/sched_b" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="schedule B (id 2, network any)" />
-    <Button android:id="@+id/cancel_b" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="cancel B" />
-    <Button android:id="@+id/pending" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="list pending" />
-    <Button android:id="@+id/sched_bad" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="schedule without BIND_JOB_SERVICE" />
-    <Button android:id="@+id/sched_missing" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="schedule missing service" />
-    <Button android:id="@+id/sched_ns" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="schedule in namespace" />
-    <Button android:id="@+id/alarm_set" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="set + cancel alarm" />
-    <Button android:id="@+id/alarm_clock" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="set alarm clock" />
-    <Button android:id="@+id/alarm_clock_cancel" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="cancel alarm clock" />
-</LinearLayout>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="16dp">
+        <TextView android:id="@+id/counters" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:text="jobs_ran=0 alarms_fired=0 next_alarm_changed=0"
+            android:textSize="14sp" />
+        <TextView android:id="@+id/report" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:text="ready" android:textSize="14sp" />
+        <Button android:id="@+id/sched_a" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="schedule A (id 1, latency 1h)" />
+        <Button android:id="@+id/sched_now" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="schedule immediate (id 5, latency 0)" />
+        <Button android:id="@+id/sched_b" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="schedule B (id 2, network any)" />
+        <Button android:id="@+id/cancel_b" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="cancel B" />
+        <Button android:id="@+id/pending" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="list pending" />
+        <Button android:id="@+id/sched_bad" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="schedule without BIND_JOB_SERVICE" />
+        <Button android:id="@+id/sched_missing" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="schedule missing service" />
+        <Button android:id="@+id/sched_ns" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="schedule in namespace" />
+        <Button android:id="@+id/alarm_set" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="set + cancel alarm" />
+        <Button android:id="@+id/alarm_clock" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="set alarm clock" />
+        <Button android:id="@+id/alarm_clock_cancel" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="cancel alarm clock" />
+    </LinearLayout>
+</ScrollView>

@@ -485,6 +485,11 @@ pub fn install_with_handles_and_insets(
     let jobs = Arc::new(Mutex::new(crate::job_scheduler::JobState::new()));
     let power = Arc::new(Mutex::new(crate::extras::PowerState::new()));
     let alarm = Arc::new(Mutex::new(crate::alarm_manager::AlarmState::new()));
+    atms.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .ams
+        .alarm = Some(Arc::clone(&alarm));
+    host.set_alarm_state(Arc::clone(&alarm));
 
     // ATMS shares one state across the three interfaces.
     let atms_am = Arc::clone(&atms);
@@ -532,9 +537,14 @@ pub fn install_with_handles_and_insets(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if store.package.is_empty() {
+                    let declared = if state.primary().package.requested_permissions.is_empty() {
+                        state.primary().granted_permissions.clone()
+                    } else {
+                        state.primary().package.requested_permissions.clone()
+                    };
                     store.set_install_time(
                         &state.primary().package.package_name.clone(),
-                        &state.primary().granted_permissions.clone(),
+                        &declared,
                     );
                 }
                 // SYSUI3B: the same moment publishes the package's own
@@ -834,10 +844,11 @@ pub fn install_with_handles_and_insets(
         Box::new(crate::extras::ThermalService::new()) as Box<dyn ServiceObject>
     });
     let alarm_pms = Arc::clone(&pms_shared);
-    host.register("alarm", "android.app.IAlarmManager", move |_w| {
-        Box::new(crate::alarm_manager::AlarmService::with_pms(
+    host.register("alarm", "android.app.IAlarmManager", move |w| {
+        Box::new(crate::alarm_manager::AlarmService::with_pms_and_nodes(
             Arc::clone(&alarm),
             Arc::clone(&alarm_pms),
+            w.nodes,
         )) as Box<dyn ServiceObject>
     });
     // TrafficStats only needs the binder to resolve; a real network manager is

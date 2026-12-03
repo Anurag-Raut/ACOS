@@ -611,6 +611,7 @@ mod tests {
                 process_name: "dev.acos.fixtures.procb".into(),
                 permission: String::new(),
                 exported: true,
+                enabled: true,
                 flags: 0,
                 foreground_service_type: 0,
                 meta_data: Vec::new(),

@@ -264,6 +264,12 @@ impl JobSchedulerService {
                 ),
             ));
         }
+        if !pms.is_service_enabled(&facts.service_package, &facts.service_class) {
+            return Err(android(
+                EX_ILLEGAL_ARGUMENT,
+                format!("Scheduled service {} is disabled", component_text(facts)),
+            ));
+        }
         Ok(())
     }
 
@@ -579,6 +585,7 @@ mod tests {
                 process_name: pkg_a.clone(),
                 permission: PERMISSION_BIND_JOB_SERVICE.to_string(),
                 exported: false,
+                enabled: true,
                 flags: 0,
                 foreground_service_type: 0,
                 meta_data: Vec::new(),
@@ -589,6 +596,7 @@ mod tests {
                 process_name: pkg_a.clone(),
                 permission: String::new(),
                 exported: false,
+                enabled: true,
                 flags: 0,
                 foreground_service_type: 0,
                 meta_data: Vec::new(),
@@ -610,6 +618,7 @@ mod tests {
             process_name: "dev.acos.other".to_string(),
             permission: PERMISSION_BIND_JOB_SERVICE.to_string(),
             exported: false,
+            enabled: true,
             flags: 0,
             foreground_service_type: 0,
             meta_data: Vec::new(),
@@ -841,5 +850,51 @@ mod tests {
         let cap_err =
             transact_schedule(&mut svc, "schedule", None, 999, &pkg_a, &good_class).unwrap_err();
         assert_eq!(cap_err.exception_code(), EX_ILLEGAL_STATE);
+    }
+
+    #[test]
+    fn disabled_job_service_is_rejected_and_signature_permission_is_not_auto_granted() {
+        let state = Arc::new(Mutex::new(JobState::new()));
+        let pms = pms_with_two_apps();
+        let pkg_a = pms.lock().unwrap().packages[0].app.package_name.clone();
+        let good_class = format!("{pkg_a}.GoodJobService");
+        pms.lock()
+            .unwrap()
+            .packages[0]
+            .granted_permissions
+            .push("android.permission.UPDATE_DEVICE_STATS".to_string());
+        let mut svc = JobSchedulerService::with_pms(Arc::clone(&state), Arc::clone(&pms));
+        let _uid = CallingUidGuard::set(10001);
+
+        let sec_err = transact_schedule(
+            &mut svc,
+            "scheduleAsPackage",
+            None,
+            10,
+            &pkg_a,
+            &good_class,
+        )
+        .unwrap_err();
+        assert_eq!(sec_err.exception_code(), EX_SECURITY);
+
+        assert!(pms
+            .lock()
+            .unwrap()
+            .set_component_setting(&pkg_a, &good_class, PmsState::COMPONENT_ENABLED_STATE_DISABLED));
+        let disabled_err =
+            transact_schedule(&mut svc, "schedule", None, 11, &pkg_a, &good_class).unwrap_err();
+        assert_eq!(disabled_err.exception_code(), EX_ILLEGAL_ARGUMENT);
+        let disabled_enqueue =
+            transact_schedule(&mut svc, "enqueue", None, 12, &pkg_a, &good_class).unwrap_err();
+        assert_eq!(disabled_enqueue.exception_code(), EX_ILLEGAL_ARGUMENT);
+
+        assert!(pms
+            .lock()
+            .unwrap()
+            .set_component_setting(&pkg_a, &good_class, PmsState::COMPONENT_ENABLED_STATE_ENABLED));
+        assert_eq!(
+            transact_schedule(&mut svc, "schedule", None, 11, &pkg_a, &good_class).unwrap(),
+            JOB_RESULT_SUCCESS
+        );
     }
 }

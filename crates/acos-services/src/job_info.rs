@@ -274,7 +274,7 @@ fn read_bundle_or_skip(parcel: &mut Parcel) -> Result<Option<crate::value::Bundl
         Err(_) if length > 0 => {
             let skip = usize::try_from(length).map_err(|_| bad("bundle length is negative"))?;
             let end = start
-                .checked_add(4)
+                .checked_add(8)
                 .and_then(|p| p.checked_add(skip))
                 .filter(|end| *end <= parcel.data_size())
                 .ok_or_else(|| bad("bundle length runs past the parcel"))?;
@@ -539,5 +539,68 @@ mod tests {
             read_job_info(&mut with_trigger, true),
             Err(ServiceError::UnsupportedParcelable { .. })
         ));
+    }
+
+    #[test]
+    fn skips_undecodable_positive_length_transient_bundle_including_magic_header() {
+        let mut parcel = Parcel::new();
+        parcel.write_int32(42);
+        parcel.write_int32(-1);
+        let len_at = parcel.data_size();
+        parcel.write_int32(0);
+        parcel.write_int32(parcelable::BUNDLE_MAGIC as i32);
+        let payload_start = parcel.data_size();
+        parcel.write_int32(1);
+        parcel.write_string16("unreadable").unwrap();
+        parcel.write_int32(parcelable::val::PARCELABLE);
+        parcel.write_int32(0);
+        parcel.write_string16("dev.acos.UnknownParcelable").unwrap();
+        let payload_end = parcel.data_size();
+        let payload_len = i32::try_from(payload_end - payload_start).unwrap();
+        parcel.set_data_position(len_at);
+        parcel.write_int32(payload_len);
+        parcel.set_data_position(payload_end);
+
+        parcel.write_int32(0);
+        parcel.write_string16("android.content.ComponentName").unwrap();
+        parcel.write_string16("dev.acos.app").unwrap();
+        parcel.write_string16("dev.acos.app.FallbackJob").unwrap();
+        parcel.write_int32(CONSTRAINT_CHARGING);
+        parcel.write_int32(0);
+        parcel.write_int32(-1);
+        parcel.write_int64(0);
+        parcel.write_int64(0);
+        parcel.write_int32(0);
+        parcel.write_int64(-1);
+        parcel.write_int64(-1);
+        parcel.write_int64(-1);
+        parcel.write_int64(5_000);
+        parcel.write_int64(10_000);
+        parcel.write_int32(0);
+        parcel.write_int32(1);
+        parcel.write_int64(0);
+        parcel.write_int64(0);
+        parcel.write_int64(30_000);
+        parcel.write_int32(1);
+        parcel.write_int32(0);
+        parcel.write_int32(1);
+        parcel.write_int32(0);
+        parcel.write_int32(7);
+        parcel.write_int32(0);
+
+        let bytes = parcel.marshall();
+        let mut read_back = Parcel::new();
+        read_back.unmarshall(&bytes);
+        let parsed = read_job_info(&mut read_back, true).expect("recovers past transient bundle");
+        assert_eq!(parsed.facts.id, 42);
+        assert!(!parsed.facts.has_transient_extras);
+        assert_eq!(parsed.facts.service_package, "dev.acos.app");
+        assert_eq!(parsed.facts.service_class, "dev.acos.app.FallbackJob");
+        assert_eq!(parsed.facts.constraint_flags, CONSTRAINT_CHARGING);
+        assert_eq!(parsed.facts.min_latency_ms, 5_000);
+        assert_eq!(parsed.facts.max_execution_delay_ms, 10_000);
+        assert!(parsed.facts.persisted);
+        assert_eq!(parsed.facts.priority, 7);
+        assert_eq!(parsed.raw, bytes);
     }
 }

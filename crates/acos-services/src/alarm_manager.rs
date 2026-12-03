@@ -90,6 +90,7 @@ pub struct AlarmRecord {
     pub sender: Option<BinderId>,
     /// The `IAlarmListener` binder, for a listener alarm.
     pub listener: Option<BinderId>,
+    pub listener_process_tag: Option<u32>,
     /// The listener's tag.
     pub listener_tag: Option<String>,
     /// The `AlarmClockInfo` of an `setAlarmClock`.
@@ -161,24 +162,35 @@ impl AlarmState {
         }
     }
 
-    /// `removeLocked`: delete every alarm with this operation or listener.
-    pub fn remove(&mut self, operation: Option<BinderId>, listener: Option<BinderId>) -> usize {
+    fn remove_matching(&mut self, mut predicate: impl FnMut(&AlarmRecord) -> bool) -> usize {
         let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.alarms)
             .into_iter()
-            .partition(|a| a.matches(operation, listener));
+            .partition(|a| predicate(a));
         self.alarms = kept;
         self.drop_listener_refs(&removed);
         removed.len()
     }
 
+    /// `removeLocked`: delete every alarm with this operation or listener.
+    pub fn remove(&mut self, operation: Option<BinderId>, listener: Option<BinderId>) -> usize {
+        self.remove_matching(|a| a.matches(operation, listener))
+    }
+
     /// `removeAll(package)`: delete the alarms `uid` set for `package`.
     pub fn remove_all(&mut self, package: &str, uid: i32) -> usize {
-        let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.alarms)
-            .into_iter()
-            .partition(|a| a.package == package && a.uid == uid);
-        self.alarms = kept;
-        self.drop_listener_refs(&removed);
-        removed.len()
+        self.remove_matching(|a| a.package == package && a.uid == uid)
+    }
+
+    pub fn remove_for_process(&mut self, tag: u32, owned_binders: &[BinderId]) -> usize {
+        self.remove_matching(|a| {
+            let Some(listener) = a.listener else {
+                return false;
+            };
+            a.listener_process_tag == Some(tag)
+                || (listener.0 & crate::host::GUEST_BINDER_TAG != 0
+                    && crate::atms::process_tag_of(listener.0) == tag)
+                || owned_binders.contains(&listener)
+        })
     }
 
     /// Add an alarm, replacing one with the same operation/listener.
@@ -187,6 +199,11 @@ impl AlarmState {
         self.next_seq += 1;
         alarm.seq = self.next_seq;
         if let Some(listener) = alarm.listener {
+            if alarm.listener_process_tag.is_none()
+                && listener.0 & crate::host::GUEST_BINDER_TAG != 0
+            {
+                alarm.listener_process_tag = Some(crate::atms::process_tag_of(listener.0));
+            }
             self.refs.hold(listener);
         }
         self.alarms.push(alarm);
@@ -204,10 +221,20 @@ impl AlarmState {
     }
 }
 
+#[must_use]
+pub fn next_alarm_clock_intent() -> IntentFacts {
+    IntentFacts {
+        action: Some(ACTION_NEXT_ALARM_CLOCK_CHANGED.to_string()),
+        flags: NEXT_ALARM_CLOCK_INTENT_FLAGS,
+        ..IntentFacts::default()
+    }
+}
+
 /// `IAlarmManager` handler.
 pub struct AlarmService {
     state: Arc<Mutex<AlarmState>>,
     pms: Option<Arc<Mutex<PmsState>>>,
+    nodes: Option<crate::host::NodeRegistrar>,
     broadcasts: Vec<IntentFacts>,
 }
 
@@ -281,6 +308,7 @@ impl AlarmService {
         Self {
             state,
             pms: None,
+            nodes: None,
             broadcasts: Vec::new(),
         }
     }
@@ -291,6 +319,21 @@ impl AlarmService {
         Self {
             state,
             pms: Some(pms),
+            nodes: None,
+            broadcasts: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_pms_and_nodes(
+        state: Arc<Mutex<AlarmState>>,
+        pms: Arc<Mutex<PmsState>>,
+        nodes: crate::host::NodeRegistrar,
+    ) -> Self {
+        Self {
+            state,
+            pms: Some(pms),
+            nodes: Some(nodes),
             broadcasts: Vec::new(),
         }
     }
@@ -301,12 +344,7 @@ impl AlarmService {
 
     fn announce_if_changed(&mut self, state: &mut AlarmState) {
         if state.take_clock_change() {
-            let intent = IntentFacts {
-                action: Some(ACTION_NEXT_ALARM_CLOCK_CHANGED.to_string()),
-                flags: NEXT_ALARM_CLOCK_INTENT_FLAGS,
-                ..IntentFacts::default()
-            };
-            self.broadcasts.push(intent);
+            self.broadcasts.push(next_alarm_clock_intent());
         }
     }
 
@@ -421,6 +459,15 @@ impl AlarmService {
                 ),
             ));
         }
+        let listener_process_tag = listener.and_then(|id| {
+            self.nodes
+                .as_ref()
+                .and_then(|nodes| nodes.binder_owner(id))
+                .or_else(|| {
+                    (id.0 & crate::host::GUEST_BINDER_TAG != 0)
+                        .then(|| crate::atms::process_tag_of(id.0))
+                })
+        });
         state.set(AlarmRecord {
             package,
             uid,
@@ -431,6 +478,7 @@ impl AlarmService {
             flags,
             sender,
             listener,
+            listener_process_tag,
             listener_tag: tag,
             alarm_clock,
             has_work_source,
@@ -830,5 +878,292 @@ mod tests {
             )
             .unwrap();
         assert_eq!(exact.reply, vec![Value::Bool(true)]);
+    }
+
+    #[test]
+    fn work_source_is_rejected_when_ordinary_app_declares_update_device_stats() {
+        let state = Arc::new(Mutex::new(AlarmState::new()));
+        let pms = pms_for("dev.acos.app", 10001);
+        pms.lock()
+            .unwrap()
+            .packages[0]
+            .granted_permissions
+            .push("android.permission.UPDATE_DEVICE_STATS".to_string());
+        let mut svc = AlarmService::with_pms(state, pms);
+        let _uid = CallingUidGuard::set(10001);
+
+        let mut args = set_args(SetArgs {
+            package: "dev.acos.app",
+            kind: RTC_WAKEUP,
+            trigger: 1_000,
+            window: 0,
+            interval: 0,
+            sender: Some(BinderId(1)),
+            listener: None,
+            tag: None,
+            clock: None,
+        });
+        args[9] = Value::TypedObject(Parcelable::ordered(
+            "android.os.WorkSource",
+            vec![Value::Int(0)],
+        ));
+        let err = svc.call(DESCRIPTOR, method("set"), &args).unwrap_err();
+        assert_eq!(err.exception_code(), EX_SECURITY);
+    }
+
+    #[test]
+    fn process_death_cleans_up_listener_alarms_and_refs_without_touching_pending_intents() {
+        let mut host = crate::host::ServiceHost::standard();
+        let alarm_state = host.alarm_state().expect("alarm state");
+        let pms_binder = host.check_service("package").unwrap().unwrap();
+        let _ = pms_binder;
+        let pms = host
+            .ensure("android.content.pm.IPackageManager")
+            .unwrap()
+            .as_any_mut()
+            .and_then(|a| a.downcast_mut::<crate::pms::PmsService>())
+            .unwrap()
+            .shared_state();
+        let pkg = pms.lock().unwrap().primary().package.package_name.clone();
+        let uid = pms.lock().unwrap().primary().app.uid;
+
+        let listener_proc2 = BinderId(crate::host::GUEST_BINDER_TAG | (2u64 << 34) | 0x55);
+        let listener_proc0 = BinderId(crate::host::GUEST_BINDER_TAG | 0x66);
+        let sender_proc2 = BinderId(0x9001);
+
+        let alarm_binder = host.check_service("alarm").unwrap().unwrap();
+        let set_method = method("set");
+        let _uid = CallingUidGuard::set(uid as u32);
+
+        let transact_set = |host: &mut crate::host::ServiceHost, args: Vec<Value>| {
+            let mut data = crate::codec::build_request(DESCRIPTOR, set_method, &args).unwrap();
+            data.set_data_position(0);
+            let mut reply = Parcel::new();
+            host.transact(alarm_binder, set_method.code, &mut data, &mut reply, 0)
+                .unwrap();
+        };
+
+        transact_set(
+            &mut host,
+            set_args(SetArgs {
+                package: &pkg,
+                kind: ELAPSED_REALTIME,
+                trigger: 2_000,
+                window: 0,
+                interval: 0,
+                sender: None,
+                listener: Some(listener_proc2),
+                tag: Some("proc2-listener"),
+                clock: None,
+            }),
+        );
+        transact_set(
+            &mut host,
+            set_args(SetArgs {
+                package: &pkg,
+                kind: ELAPSED_REALTIME,
+                trigger: 3_000,
+                window: 0,
+                interval: 0,
+                sender: None,
+                listener: Some(listener_proc0),
+                tag: Some("proc0-listener"),
+                clock: None,
+            }),
+        );
+        transact_set(
+            &mut host,
+            set_args(SetArgs {
+                package: &pkg,
+                kind: RTC_WAKEUP,
+                trigger: 4_000,
+                window: 0,
+                interval: 0,
+                sender: Some(sender_proc2),
+                listener: None,
+                tag: None,
+                clock: None,
+            }),
+        );
+
+        assert_eq!(alarm_state.lock().unwrap().count_for_uid(uid), 3);
+        assert!(alarm_state.lock().unwrap().refs.holds(listener_proc2));
+        assert_eq!(host.held_refs(listener_proc2), 1);
+        assert_eq!(host.held_refs(listener_proc0), 1);
+        let _ = host.take_released_binders();
+
+        host.service_process_died(2);
+
+        let guard = alarm_state.lock().unwrap();
+        assert_eq!(guard.count_for_uid(uid), 2);
+        assert!(!guard.refs.holds(listener_proc2));
+        assert!(guard.refs.holds(listener_proc0));
+        assert!(guard
+            .alarms
+            .iter()
+            .all(|a| a.listener != Some(listener_proc2)));
+        assert!(guard.alarms.iter().any(|a| a.sender == Some(sender_proc2)));
+        drop(guard);
+
+        assert_eq!(host.held_refs(listener_proc2), 0);
+        assert_eq!(host.held_refs(listener_proc0), 1);
+        assert!(host.take_released_binders().contains(&listener_proc2));
+    }
+
+    #[test]
+    fn cancelling_pending_intent_sender_removes_alarm_clock_and_broadcasts_next() {
+        let mut host = crate::host::ServiceHost::standard();
+        let alarm_state = host.alarm_state().expect("alarm state");
+        let pms = host
+            .ensure("android.content.pm.IPackageManager")
+            .unwrap()
+            .as_any_mut()
+            .and_then(|a| a.downcast_mut::<crate::pms::PmsService>())
+            .unwrap()
+            .shared_state();
+        let pkg = pms.lock().unwrap().primary().package.package_name.clone();
+        let uid = pms.lock().unwrap().primary().app.uid;
+
+        let am_binder = host.check_service("activity").unwrap().unwrap();
+        let alarm_binder = host.check_service("alarm").unwrap().unwrap();
+        let _uid = CallingUidGuard::set(uid as u32);
+
+        let receiver_binder = BinderId(crate::host::GUEST_BINDER_TAG | 0x77);
+        host.ensure("android.app.IActivityManager")
+            .unwrap()
+            .as_any_mut()
+            .and_then(|a| a.downcast_mut::<crate::atms::AtmsService>())
+            .unwrap()
+            .register_receiver(
+                receiver_binder.0,
+                &pkg,
+                vec![ACTION_NEXT_ALARM_CLOCK_CHANGED.to_string()],
+                Vec::new(),
+                0,
+            );
+
+        fn make_sender(
+            host: &mut crate::host::ServiceHost,
+            am_binder: BinderId,
+            pkg: &str,
+            code: i32,
+            flags: i32,
+        ) -> BinderId {
+            let get_method =
+                acos_aidl::lookup_by_name("android.app.IActivityManager", "getIntentSender")
+                    .unwrap();
+            let intent = IntentFacts::action("dev.acos.ALARM_CLOCK").to_parcelable();
+            let args = vec![
+                Value::Int(crate::pending_intent::TYPE_BROADCAST),
+                Value::Str(Some(pkg.to_string())),
+                Value::Binder(None),
+                Value::Str(None),
+                Value::Int(code),
+                Value::List(Some(vec![Value::Parcelable(intent)])),
+                Value::StringArray(None),
+                Value::Int(flags),
+                Value::Bundle(None),
+                Value::Int(0),
+            ];
+            let mut data =
+                crate::codec::build_request("android.app.IActivityManager", get_method, &args)
+                    .unwrap();
+            data.set_data_position(0);
+            let mut reply = Parcel::new();
+            host.transact(am_binder, get_method.code, &mut data, &mut reply, 0)
+                .unwrap();
+            reply.set_data_position(0);
+            assert_eq!(reply.read_int32().unwrap(), 0);
+            reply.read_strong_binder().unwrap().unwrap()
+        }
+
+        let sender_p = make_sender(
+            &mut host,
+            am_binder,
+            &pkg,
+            1,
+            crate::pending_intent::FLAG_IMMUTABLE,
+        );
+        let sender_q = make_sender(
+            &mut host,
+            am_binder,
+            &pkg,
+            2,
+            crate::pending_intent::FLAG_IMMUTABLE,
+        );
+
+        let set_method = method("set");
+        for (sender, trigger) in [(sender_p, 5_000), (sender_q, 9_000)] {
+            let args = set_args(SetArgs {
+                package: &pkg,
+                kind: RTC_WAKEUP,
+                trigger,
+                window: 0,
+                interval: 0,
+                sender: Some(sender),
+                listener: None,
+                tag: None,
+                clock: Some((trigger, None)),
+            });
+            let mut data = crate::codec::build_request(DESCRIPTOR, set_method, &args).unwrap();
+            data.set_data_position(0);
+            let mut reply = Parcel::new();
+            host.transact(alarm_binder, set_method.code, &mut data, &mut reply, 0)
+                .unwrap();
+        }
+        let _ = host.take_deliveries();
+
+        let sender_p_updated = make_sender(
+            &mut host,
+            am_binder,
+            &pkg,
+            1,
+            crate::pending_intent::FLAG_IMMUTABLE | crate::pending_intent::FLAG_UPDATE_CURRENT,
+        );
+        assert_eq!(sender_p_updated, sender_p);
+        assert_eq!(alarm_state.lock().unwrap().alarms.len(), 2);
+
+        let cancel_method =
+            acos_aidl::lookup_by_name("android.app.IActivityManager", "cancelIntentSender")
+                .unwrap();
+        let mut cancel_data = crate::codec::build_request(
+            "android.app.IActivityManager",
+            cancel_method,
+            &[Value::Binder(Some(sender_p))],
+        )
+        .unwrap();
+        cancel_data.set_data_position(0);
+        let mut cancel_reply = Parcel::new();
+        host.transact(
+            am_binder,
+            cancel_method.code,
+            &mut cancel_data,
+            &mut cancel_reply,
+            0,
+        )
+        .unwrap();
+
+        let deliveries = host.take_deliveries();
+        assert!(
+            deliveries
+                .iter()
+                .any(|d| d.target == receiver_binder && d.method == "performReceive"),
+            "expected ACTION_NEXT_ALARM_CLOCK_CHANGED broadcast, got {deliveries:?}"
+        );
+
+        let get_next = method("getNextAlarmClock");
+        let mut next_data =
+            crate::codec::build_request(DESCRIPTOR, get_next, &[Value::Int(0)]).unwrap();
+        next_data.set_data_position(0);
+        let mut next_reply = Parcel::new();
+        host.transact(alarm_binder, get_next.code, &mut next_data, &mut next_reply, 0)
+            .unwrap();
+        next_reply.set_data_position(0);
+        assert_eq!(next_reply.read_int32().unwrap(), 0);
+        assert_eq!(next_reply.read_int32().unwrap(), 1);
+        let decoded = parcelable::read_payload(ALARM_CLOCK_INFO_CLASS, &mut next_reply).unwrap();
+        let parsed = alarm_clock_arg(Some(&Value::TypedObject(decoded))).unwrap();
+        assert_eq!(parsed.trigger_at_ms, 9_000);
+        assert_eq!(alarm_state.lock().unwrap().alarms.len(), 1);
     }
 }

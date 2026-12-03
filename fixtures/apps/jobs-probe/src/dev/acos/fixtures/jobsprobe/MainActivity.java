@@ -68,6 +68,8 @@ public class MainActivity extends Activity {
 
         findViewById(R.id.sched_a).setOnClickListener(v -> show("schedule_a=" + js.schedule(
                 new JobInfo.Builder(1, jobService).setMinimumLatency(3_600_000L).build())));
+        findViewById(R.id.sched_now).setOnClickListener(v -> show("schedule_now=" + js.schedule(
+                new JobInfo.Builder(5, jobService).build())));
         findViewById(R.id.sched_b).setOnClickListener(v -> show("schedule_b=" + js.schedule(
                 new JobInfo.Builder(2, jobService)
                         .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).build())));

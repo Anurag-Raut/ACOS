@@ -732,6 +732,7 @@ pub struct ServiceHost {
     /// tombstone or unhandled settings/external intent.
     prompts:
         Option<std::sync::Arc<std::sync::Mutex<crate::capability_prompts::CapabilityPromptState>>>,
+    alarm: Option<std::sync::Arc<std::sync::Mutex<crate::alarm_manager::AlarmState>>>,
 }
 
 /// One typed host → guest command queued via [`ServiceHost::push_guest_command`]
@@ -843,6 +844,7 @@ impl ServiceHost {
             compositor: None,
             guest_commands: Vec::new(),
             prompts: None,
+            alarm: None,
         }
     }
 
@@ -1778,6 +1780,7 @@ impl ServiceHost {
     /// a caller waiting for a callback that will not come.
     pub fn service_process_died(&mut self, tag: u32) {
         self.release_process_compositor_buffers(tag, &[]);
+        self.cleanup_process_alarms(tag, &[]);
         if !self.host_side_services {
             return;
         }
@@ -1805,6 +1808,61 @@ impl ServiceHost {
             Err(error) => {
                 eprintln!("acos-services: process {tag} died: service disconnect failed: {error}");
             }
+        }
+    }
+
+    pub fn set_alarm_state(
+        &mut self,
+        alarm: std::sync::Arc<std::sync::Mutex<crate::alarm_manager::AlarmState>>,
+    ) {
+        self.alarm = Some(alarm);
+    }
+
+    #[must_use]
+    pub fn alarm_state(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::alarm_manager::AlarmState>>> {
+        self.alarm.clone()
+    }
+
+    pub fn cleanup_process_alarms(&mut self, tag: u32, owned_binders: &[BinderId]) -> usize {
+        let Some(alarm) = &self.alarm else {
+            return 0;
+        };
+        let (removed, released, clock_changed) = {
+            let mut state = alarm
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let removed = state.remove_for_process(tag, owned_binders);
+            let released = if removed > 0 {
+                state.refs.drain_released()
+            } else {
+                Vec::new()
+            };
+            let clock_changed = removed > 0 && state.take_clock_change();
+            (removed, released, clock_changed)
+        };
+        for id in released {
+            self.release_binder(id);
+        }
+        if clock_changed {
+            let _ = self.broadcast_intent(&crate::alarm_manager::next_alarm_clock_intent());
+        }
+        removed
+    }
+
+    fn drain_alarm_released_refs(&mut self) {
+        let released = {
+            let Some(alarm) = &self.alarm else {
+                return;
+            };
+            let mut state = alarm
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.refs.drain_released()
+        };
+        for id in released {
+            self.release_binder(id);
         }
     }
 
@@ -3093,6 +3151,14 @@ impl ServiceHost {
         // `system -> app` deliveries the peer routes (create/bind to the
         // service's own process, `connected` to the caller's
         // `IServiceConnection`).
+        if descriptor == "android.app.IActivityManager"
+            && matches!(
+                method.name.as_str(),
+                "cancelIntentSender" | "getIntentSender" | "getIntentSenderWithFeature"
+            )
+        {
+            self.drain_alarm_released_refs();
+        }
         if descriptor == "android.app.IActivityManager" && self.host_side_services {
             self.host_service_hook(&method.name, &args);
         }

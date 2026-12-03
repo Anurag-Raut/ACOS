@@ -272,6 +272,7 @@ fn filter_equals(a: &IntentFacts, b: &IntentFacts) -> bool {
 pub struct SenderTable {
     nodes: Vec<u64>,
     records: Vec<Option<PendingIntentRecord>>,
+    cancelled_senders: Vec<u64>,
 }
 
 impl SenderTable {
@@ -378,6 +379,7 @@ impl SenderTable {
             // one takes its place.
             if let Some(record) = self.records[slot].as_mut() {
                 record.cancelled = true;
+                self.cancelled_senders.push(self.nodes[slot]);
             }
         } else if flags & FLAG_NO_CREATE != 0 {
             return Ok(None);
@@ -430,6 +432,7 @@ impl SenderTable {
         {
             Some(record) if !record.cancelled => {
                 record.cancelled = true;
+                self.cancelled_senders.push(binder);
                 true
             }
             _ => false,
@@ -451,6 +454,10 @@ impl SenderTable {
     #[must_use]
     pub fn record_cloned(&self, binder: u64) -> Option<PendingIntentRecord> {
         self.record(binder).cloned()
+    }
+
+    pub fn drain_cancelled(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.cancelled_senders)
     }
 }
 

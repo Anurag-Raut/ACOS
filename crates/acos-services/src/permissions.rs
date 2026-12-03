@@ -145,48 +145,43 @@ pub const GROUP_PREFIX: &str = "android.permission-group.";
 /// app declares into the int `PermissionInfo.protectionLevel` carries.
 #[must_use]
 pub fn protection_bits(declared: &str) -> i32 {
-    let mut parts = declared.split('|');
-    let mut bits = match parts.next().unwrap_or("normal").trim() {
-        "normal" => 0x0,
-        "dangerous" => 0x1,
-        "signature" => 0x2,
-        "signatureOrSystem" => 0x3,
-        "internal" => 0x4,
-        // `PackageParser.parsePermission`: an unknown base level is an install
-        // error; the store refuses rather than inventing one, so it keeps
-        // `normal` and records nothing else.
-        _ => 0x0,
-    };
-    for flag in parts {
-        bits |= match flag.trim() {
-            "privileged" | "system" => 0x10,
-            "development" => 0x20,
-            "appop" => 0x40,
-            "pre23" => 0x80,
-            "installer" => 0x100,
-            "verifier" => 0x200,
-            "preinstalled" => 0x400,
-            "setup" => 0x800,
-            "instant" => 0x1000,
-            "runtime" => 0x2000,
-            "oem" => 0x4000,
-            "vendorPrivileged" => 0x8000,
-            "textClassifier" => 0x1_0000,
-            "wellbeing" => 0x2_0000,
-            "documenter" => 0x4_0000,
-            "configurator" => 0x8_0000,
-            "incidentReportApprover" => 0x10_0000,
-            "appPredictor" => 0x20_0000,
-            "module" => 0x40_0000,
-            "companion" => 0x80_0000,
-            "retailDemo" => 0x100_0000,
-            "recents" => 0x200_0000,
-            "role" => 0x400_0000,
-            "knownSigner" => 0x800_0000,
-            _ => 0,
-        };
+    let mut base = 0;
+    let mut flags = 0;
+    for part in declared.split('|') {
+        match part.trim() {
+            "normal" => base = 0x0,
+            "dangerous" => base = 0x1,
+            "signature" => base = 0x2,
+            "signatureOrSystem" => base = 0x3,
+            "internal" => base = 0x4,
+            "privileged" | "system" => flags |= 0x10,
+            "development" => flags |= 0x20,
+            "appop" => flags |= 0x40,
+            "pre23" => flags |= 0x80,
+            "installer" => flags |= 0x100,
+            "verifier" => flags |= 0x200,
+            "preinstalled" => flags |= 0x400,
+            "setup" => flags |= 0x800,
+            "instant" => flags |= 0x1000,
+            "runtime" => flags |= 0x2000,
+            "oem" => flags |= 0x4000,
+            "vendorPrivileged" => flags |= 0x8000,
+            "textClassifier" => flags |= 0x1_0000,
+            "wellbeing" => flags |= 0x2_0000,
+            "documenter" => flags |= 0x4_0000,
+            "configurator" => flags |= 0x8_0000,
+            "incidentReportApprover" => flags |= 0x10_0000,
+            "appPredictor" => flags |= 0x20_0000,
+            "module" => flags |= 0x40_0000,
+            "companion" => flags |= 0x80_0000,
+            "retailDemo" => flags |= 0x100_0000,
+            "recents" => flags |= 0x200_0000,
+            "role" => flags |= 0x400_0000,
+            "knownSigner" => flags |= 0x800_0000,
+            _ => {}
+        }
     }
-    bits
+    base | flags
 }
 
 /// One permission's `PermissionInfo` facts, as `IPermissionManager` answers
@@ -445,6 +440,26 @@ impl PermissionStore {
     #[must_use]
     pub fn is_dangerous(permission: &str) -> bool {
         permission_catalog::permission(permission).is_some()
+    }
+
+    #[must_use]
+    pub fn is_install_time_grantable(permission: &str) -> bool {
+        if let Some(level) = permission_catalog::platform_protection_level(permission) {
+            return (level & 0x1f) == 0;
+        }
+        !Self::is_dangerous(permission)
+    }
+
+    fn can_install_time_grant(&self, permission: &str) -> bool {
+        if !Self::is_install_time_grantable(permission) {
+            return false;
+        }
+        if let Some(declared) = self.declared.iter().find(|row| row.name == permission) {
+            let level =
+                protection_bits(declared.protection_level.as_deref().unwrap_or("normal"));
+            return (level & 0x1f) == 0;
+        }
+        true
     }
 
     /// Publish the installed package's own `<permission>` declarations
@@ -721,7 +736,9 @@ impl PermissionStore {
                 if self.check(permission) == PERMISSION_GRANTED {
                     return PERMISSION_GRANTED;
                 }
-            } else if grants.iter().any(|p| p == permission) {
+            } else if grants.iter().any(|p| p == permission)
+                && Self::is_install_time_grantable(permission)
+            {
                 return PERMISSION_GRANTED;
             }
         }
@@ -746,7 +763,7 @@ impl PermissionStore {
         // dialog, a pre-grant config) flips it — which is the entry branch
         // above. `permission_catalog::PERMISSIONS` is exactly the dangerous set
         // (`protectionLevel` 0x1) the image's core manifest declares.
-        if Self::is_dangerous(permission) {
+        if !self.can_install_time_grant(permission) {
             return PERMISSION_DENIED;
         }
         if self.is_declared(permission) {
@@ -771,7 +788,8 @@ impl PermissionStore {
     /// `getPermissionFlags`.
     #[must_use]
     pub fn flags(&self, permission: &str) -> i32 {
-        let install_time_granted = self.is_declared(permission);
+        let install_time_granted =
+            self.is_declared(permission) && self.can_install_time_grant(permission);
         match self.entries.get(permission) {
             Some(entry) => entry.flags(install_time_granted),
             None => {
@@ -817,7 +835,7 @@ impl PermissionStore {
         // Manifest permissions that were never touched are part of the state
         // too: an agent asking "what does this app have?" must see them.
         for declared in &self.install_time {
-            if self.entries.contains_key(declared) {
+            if self.entries.contains_key(declared) || !self.can_install_time_grant(declared) {
                 continue;
             }
             permissions.push(json!({
@@ -959,5 +977,29 @@ mod tests {
         let store = store();
         assert!(store.all_granted(&["android.permission.INTERNET".to_string()]));
         assert!(!store.all_granted(&["android.permission.CAMERA".to_string()]));
+    }
+
+    #[test]
+    fn a_declared_signature_permission_is_not_an_install_time_grant() {
+        let store = PermissionStore::for_package(
+            "com.acos.probe",
+            &[
+                "android.permission.UPDATE_DEVICE_STATS".to_string(),
+                "android.permission.INTERNET".to_string(),
+            ],
+        );
+        assert!(store.is_declared("android.permission.UPDATE_DEVICE_STATS"));
+        assert_eq!(
+            store.check("android.permission.UPDATE_DEVICE_STATS"),
+            PERMISSION_DENIED
+        );
+        assert_eq!(
+            store.flags("android.permission.UPDATE_DEVICE_STATS"),
+            0
+        );
+        assert_eq!(
+            store.check("android.permission.INTERNET"),
+            PERMISSION_GRANTED
+        );
     }
 }
