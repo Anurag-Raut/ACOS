@@ -327,29 +327,35 @@ impl LiveRegistry {
 
     /// Remove one session's entry (destroy/close). Missing is success.
     pub fn remove(&self, session_id: &str) {
-        self.remove_if_token(session_id, None);
+        let _ = self.remove_if_token(session_id, None);
     }
 
-    /// Remove one session's entry only if `expected_launch_token` matches (when
-    /// provided), serialized with `write`/`update_display` so a late rotate
-    /// cannot recreate a destroyed entry and a late destroy cannot remove a
-    /// replacement session's entry.
-    pub fn remove_if_token(&self, session_id: &str, expected_launch_token: Option<&str>) {
+    pub fn remove_if_token(
+        &self,
+        session_id: &str,
+        expected_launch_token: Option<&str>,
+    ) -> io::Result<bool> {
         let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let path = self
             .dir
             .join(self.file_name(session_id, std::process::id()));
         if let Some(expected) = expected_launch_token {
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                return;
+            let text = match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(error),
             };
-            if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) {
-                if doc.get("launch_token").and_then(serde_json::Value::as_str) != Some(expected) {
-                    return;
-                }
+            let doc: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            if doc.get("launch_token").and_then(serde_json::Value::as_str) != Some(expected) {
+                return Ok(false);
             }
         }
-        let _ = std::fs::remove_file(path);
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Remove every entry this daemon published (daemon exit).
