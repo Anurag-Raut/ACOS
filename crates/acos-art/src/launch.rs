@@ -1675,6 +1675,9 @@ pub(crate) fn launch_session(
         Some(d) => root.run_dir_at(&d.join("run"), "launch")?,
         None => root.new_run_dir("launch")?,
     };
+    let staging = run.dir("out").join("launch");
+    let out = opts.out.clone().unwrap_or_else(|| staging.clone());
+    clear_stale_gms_probed(&out)?;
     // ADR-0029: the attached module set decides what this session installs and
     // which host endpoints it owns, so the specs are parsed **before** anything
     // is staged or bound. `opts.services` is the launch's `services:` block; a
@@ -1869,10 +1872,6 @@ pub(crate) fn launch_session(
             // before the image, the props, logd or any guest process exists.
             eprintln!("acos-art: launch: UNSUPPORTED_ABI available={available:?}: {message}");
             let result = abi_gate_result(opts, &package, available, sample);
-            let out = opts
-                .out
-                .clone()
-                .unwrap_or_else(|| run.dir("out").join("launch"));
             write_session_exit(&out, &result, None, None, None, None);
             // An interactive caller waits for a *ready line*: refusing without
             // one would look like a dead session (`INTERNAL`) to it, and the
@@ -1923,10 +1922,6 @@ pub(crate) fn launch_session(
                     extra.package
                 );
                 let result = abi_gate_result(opts, &extra.package, &available, &sample);
-                let out = opts
-                    .out
-                    .clone()
-                    .unwrap_or_else(|| run.dir("out").join("launch"));
                 write_session_exit(&out, &result, None, None, None, None);
                 if std::env::var_os("ACOSLAUNCH_INTERACTIVE").is_some() {
                     protocol_write(&serde_json::json!({
@@ -1979,7 +1974,6 @@ pub(crate) fn launch_session(
         eprintln!("acos-art: launch: {d}");
     }
 
-    let staging = run.dir("out").join("launch");
     fs::create_dir_all(&staging)?;
     for stale in [
         "launch.json",
@@ -2007,8 +2001,8 @@ pub(crate) fn launch_session(
     for extra in &extras {
         fs::create_dir_all(run.dir("app-data").join(&extra.package))?;
     }
-    let out = opts.out.clone().unwrap_or_else(|| staging.clone());
     fs::create_dir_all(&out)?;
+    let out_dir = open_out_dir_nofollow(&out)?;
     // W43: a full scratch disk is a host condition and a structured, retryable
     // refusal *before* any guest starts (the 2026-11-12 03:23Z ENOSPC window
     // produced `exit status: 1` guests, `INTERNAL: cannot write the C1 capture`
@@ -3818,6 +3812,7 @@ pub(crate) fn launch_session(
         } else {
             None
         };
+    let probe_write = write_gms_probed_at(&out_dir, &live.prompts);
     write_session_exit(
         &out,
         &result,
@@ -3826,7 +3821,139 @@ pub(crate) fn launch_session(
         crash_path.as_deref(),
         kept_run_dir.as_deref(),
     );
+    probe_write?;
     Ok(result)
+}
+
+/// Name of the Google Play services probe record next to `session-exit.json`.
+/// Written only when the app probed GMS / the Play Store / the GSF and ACOS
+/// answered "absent" (`docs/PLAY_SERVICES_PLAN.md` S3); a run that never
+/// probed leaves no file, so the verdict carries no extra field.
+pub const GMS_PROBED_FILE: &str = "gms-probed.json";
+
+fn open_out_dir_nofollow(out: &Path) -> Result<std::os::fd::OwnedFd> {
+    use std::ffi::CString;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(out.as_os_str().as_bytes())
+        .map_err(|_| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in out path")))?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(Error::Io(std::io::Error::last_os_error()));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn unlink_at_ignore_missing(dir: &std::os::fd::OwnedFd, name: &str) -> Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+
+    let c_name = CString::new(name)
+        .map_err(|_| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in file name")))?;
+    let rc = unsafe { libc::unlinkat(dir.as_raw_fd(), c_name.as_ptr(), 0) };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::NotFound {
+            return Err(Error::Io(err));
+        }
+    }
+    Ok(())
+}
+
+fn clear_stale_gms_probed(out: &Path) -> Result<()> {
+    let dir = match open_out_dir_nofollow(out) {
+        Ok(dir) => dir,
+        Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    unlink_at_ignore_missing(&dir, GMS_PROBED_FILE)
+}
+
+fn write_gms_probed_at(
+    dir: &std::os::fd::OwnedFd,
+    prompts: &Arc<std::sync::Mutex<acos_services::capability_prompts::CapabilityPromptState>>,
+) -> Result<()> {
+    use std::ffi::CString;
+    use std::io::Write as _;
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    let log = prompts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .gms_probes()
+        .clone();
+    let Some(mut doc) = log.to_json() else {
+        return unlink_at_ignore_missing(dir, GMS_PROBED_FILE);
+    };
+    if let (Some(object), Some(note)) = (doc.as_object_mut(), log.verdict_note()) {
+        object.insert("note".into(), serde_json::json!(note));
+    }
+    let bytes = serde_json::to_vec_pretty(&doc)
+        .map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
+    let dest_c = CString::new(GMS_PROBED_FILE)
+        .map_err(|_| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in file name")))?;
+    let pid = std::process::id();
+    let mut created: Option<(String, CString, fs::File)> = None;
+    for attempt in 0u32..64 {
+        let tmp_name = format!(".{GMS_PROBED_FILE}.tmp.{pid}.{attempt}");
+        let tmp_c = CString::new(tmp_name.as_str()).map_err(|_| {
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "nul in tmp name",
+            ))
+        })?;
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                tmp_c.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd >= 0 {
+            created = Some((tmp_name, tmp_c, unsafe { fs::File::from_raw_fd(fd) }));
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            continue;
+        }
+        return Err(Error::Io(err));
+    }
+    let Some((tmp_name, tmp_c, mut file)) = created else {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "exhausted temporary names for gms-probed.json",
+        )));
+    };
+    if let Err(err) = file.write_all(&bytes) {
+        drop(file);
+        let _ = unlink_at_ignore_missing(dir, &tmp_name);
+        return Err(Error::Io(err));
+    }
+    drop(file);
+    let rc = unsafe { libc::renameat(dir.as_raw_fd(), tmp_c.as_ptr(), dir.as_raw_fd(), dest_c.as_ptr()) };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        let _ = unlink_at_ignore_missing(dir, &tmp_name);
+        return Err(Error::Io(err));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn write_gms_probed(
+    out: &Path,
+    prompts: &Arc<std::sync::Mutex<acos_services::capability_prompts::CapabilityPromptState>>,
+) -> Result<()> {
+    let dir = open_out_dir_nofollow(out)?;
+    write_gms_probed_at(&dir, prompts)
 }
 
 /// Write the native-crash record next to the session exit record.
@@ -12309,16 +12436,18 @@ fn service_request(
                 "modules": modules.verdict_modules(),
             });
             if let Some(prompts_arc) = peer.host_mut().capability_prompts() {
-                let prompts: Vec<serde_json::Value> = prompts_arc
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .recent(16)
-                    .into_iter()
-                    .map(|p| p.to_json())
-                    .collect();
-                if !prompts.is_empty() {
-                    if let Some(obj) = body.as_object_mut() {
+                let guard = prompts_arc.lock().unwrap_or_else(|e| e.into_inner());
+                let prompts: Vec<serde_json::Value> =
+                    guard.recent(16).into_iter().map(|p| p.to_json()).collect();
+                // S3: the Google Play services probes ACOS answered "absent".
+                let gms_probed = guard.gms_probes().to_json();
+                drop(guard);
+                if let Some(obj) = body.as_object_mut() {
+                    if !prompts.is_empty() {
                         obj.insert("capability_prompts".into(), serde_json::json!(prompts));
+                    }
+                    if let Some(gms_probed) = gms_probed {
+                        obj.insert("gms_probed".into(), gms_probed);
                     }
                 }
             }
@@ -16502,6 +16631,69 @@ public final class ConcurrentRecordDriver {
             parsed.commit_text_results.contains_key(&0),
             "commit-text acknowledgment after a partial app write must parse"
         );
+    }
+
+    #[test]
+    fn reused_output_dir_without_probes_clears_stale_gms_probed() {
+        let dir = std::env::temp_dir().join(format!(
+            "acos-art-gms-probed-reuse-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp out dir");
+
+        let probed = Arc::new(std::sync::Mutex::new(
+            acos_services::capability_prompts::CapabilityPromptState::new(),
+        ));
+        probed.lock().unwrap().record_gms_package_probe(
+            "getPackageInfo",
+            "com.google.android.gms",
+            1,
+        );
+        write_gms_probed(&dir, &probed).expect("write gms-probed");
+        assert!(dir.join(GMS_PROBED_FILE).is_file());
+
+        clear_stale_gms_probed(&dir).expect("clear stale gms-probed");
+        assert!(!dir.join(GMS_PROBED_FILE).exists());
+
+        write_gms_probed(&dir, &probed).expect("rewrite gms-probed");
+        assert!(dir.join(GMS_PROBED_FILE).is_file());
+        let empty = Arc::new(std::sync::Mutex::new(
+            acos_services::capability_prompts::CapabilityPromptState::new(),
+        ));
+        write_gms_probed(&dir, &empty).expect("clear gms-probed");
+        assert!(!dir.join(GMS_PROBED_FILE).exists());
+
+        let blocked = dir.join("not-a-dir");
+        fs::write(&blocked, b"file").expect("create blocking file");
+        assert!(write_gms_probed(&blocked, &probed).is_err());
+
+        let victim = dir.join("victim");
+        fs::create_dir_all(&victim).expect("create victim dir");
+        let symlink_out = dir.join("symlink-out");
+        std::os::unix::fs::symlink(&victim, &symlink_out).expect("create symlink");
+        assert!(write_gms_probed(&symlink_out, &probed).is_err());
+        assert!(!victim.join(GMS_PROBED_FILE).exists());
+
+        let pinned_path = dir.join("pinned-out");
+        let moved_path = dir.join("pinned-moved");
+        fs::create_dir_all(&pinned_path).expect("create pinned dir");
+        let pinned_fd = open_out_dir_nofollow(&pinned_path).expect("pin out dir");
+        fs::rename(&pinned_path, &moved_path).expect("rename out dir");
+        std::os::unix::fs::symlink(&victim, &pinned_path).expect("replace with symlink");
+        write_gms_probed_at(&pinned_fd, &probed).expect("write through pinned fd");
+        assert!(!victim.join(GMS_PROBED_FILE).exists());
+        assert!(moved_path.join(GMS_PROBED_FILE).is_file());
+
+        use std::os::unix::fs::PermissionsExt;
+        let ro_dir = dir.join("ro-out");
+        fs::create_dir_all(&ro_dir).expect("create ro dir");
+        write_gms_probed(&ro_dir, &probed).expect("seed ro dir");
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500)).expect("chmod 500");
+        assert!(clear_stale_gms_probed(&ro_dir).is_err());
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700)).expect("chmod 700");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

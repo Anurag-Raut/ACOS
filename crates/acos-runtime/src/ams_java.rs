@@ -1061,26 +1061,51 @@ pub fn transact(
             Ok(Vec::new())
         }
         "startService" => {
-            let intent = intent_at(&args, 1)?;
-            let (package, class) = state.start_service(&intent).map_err(err)?;
-            let cn = component_name(vm, &package, &class)?;
-            crate::pms_java::typed_object(vm, Some(cn), reply)?;
+            let mut intent = intent_at(&args, 1)?;
+            if intent.component.is_none() && intent.mime_type.is_none() {
+                intent.mime_type = args
+                    .get(2)
+                    .and_then(Arg::string)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+            match state.start_service(&intent).map_err(err)? {
+                Some((package, class)) => {
+                    let cn = component_name(vm, &package, &class)?;
+                    crate::pms_java::typed_object(vm, Some(cn), reply)?;
+                }
+                None => crate::pms_java::typed_object(vm, None, reply)?,
+            }
             Ok(Vec::new())
         }
         "stopService" => {
-            let intent = intent_at(&args, 1)?;
+            let mut intent = intent_at(&args, 1)?;
+            if intent.component.is_none() && intent.mime_type.is_none() {
+                intent.mime_type = args
+                    .get(2)
+                    .and_then(Arg::string)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
             let stopped = state.stop_service(&intent).map_err(err)?;
             reply.write_int32(i32::from(stopped));
             Ok(Vec::new())
         }
         "bindService" | "bindServiceInstance" => {
             let connection = args.get(4).map(Arg::binder).unwrap_or(0);
-            let intent = intent_at(&args, 2)?;
+            let mut intent = intent_at(&args, 2)?;
+            if intent.component.is_none() && intent.mime_type.is_none() {
+                intent.mime_type = args
+                    .get(3)
+                    .and_then(Arg::string)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
             let flags = args.get(5).map(Arg::long).unwrap_or(0);
-            let binder = state
+            let bound = state
                 .bind_service(connection, &intent, flags)
                 .map_err(err)?;
-            reply.write_int32(i32::try_from(binder & 0x7fff_ffff).unwrap_or(0));
+            reply.write_int32(i32::from(bound.is_some()));
             Ok(Vec::new())
         }
         "unbindService" => {

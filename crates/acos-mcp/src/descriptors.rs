@@ -1036,8 +1036,9 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
         ),
         "acos_services" => (
             "ADR-0029 item 4: the service modules of a live session. `op: \"list\"` (default) \
-             returns `attached`, honest per-module `modules` rows, and any `capability_prompts` \
-             recorded during the session; `status` is the same set with allow/refuse detail; \
+             returns `attached`, honest per-module `modules` rows, any `capability_prompts` \
+             recorded during the session, and `gms_probed` (counts of the Google Play services \
+             probes ACOS answered \"absent\", present only when the app probed them); `status` is the same set with allow/refuse detail; \
              `attach`/`detach` change the session and answer with the new set. Only `hot` modules \
              can change on a live session (including `system.settings` and `accessibility`): an \
              `at-launch` module (e.g. `core`) is refused with the launch call in the message, \

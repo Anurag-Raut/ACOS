@@ -1148,6 +1148,24 @@ pub(crate) fn annotate(
                 }
             }
         }
+        // S3: the Google Play services probes ACOS answered "absent" are
+        // evidence too: a flow that failed because the app wanted GMS is
+        // explained here, and a flow that passed is not a claim GMS was there.
+        if let Some(mut gms) = crate::failure::read_gms_probed(artifacts) {
+            let note = gms
+                .as_object_mut()
+                .and_then(|block| block.remove("note"))
+                .and_then(|note| note.as_str().map(str::to_string));
+            object.insert("gms_probed".to_string(), gms);
+            if let Some(note) = note {
+                let notes = object
+                    .entry("notes".to_string())
+                    .or_insert_with(|| serde_json::json!([]));
+                if let Some(list) = notes.as_array_mut() {
+                    list.push(serde_json::json!(note));
+                }
+            }
+        }
         object.insert("engine".to_string(), engine_block["engine"].clone());
         object.insert("mode".to_string(), engine_block["mode"].clone());
         object.insert(

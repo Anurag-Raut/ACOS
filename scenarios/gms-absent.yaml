@@ -1,0 +1,145 @@
+# GMS-absent path (docs/PLAY_SERVICES_PLAN.md, slices S1-S3): the framework calls a
+# Google Play services client library makes on a device WITHOUT Google Play services,
+# answered exactly as stock Android answers them.
+#
+# Fixture `gms-probe` (framework calls only, no GMS jar; the gms module does not
+# exist and nothing is attached) prints one `name => result` line per call:
+#   * GMS / Play Store / GSF packages: getPackageInfo / getApplicationInfo throw
+#     NameNotFoundException; resolveService is null; queryIntentServices and
+#     queryBroadcastReceivers are empty; checkSignatures is SIGNATURE_UNKNOWN_PACKAGE
+#     (-4); getInstalledPackages lists none of them; bindService returns false;
+#     startService returns null; market:// has no handler (ActivityNotFoundException);
+#   * controls on the probe's OWN service, receiver and signing certificate, which must
+#     resolve, so the absent answers are not an everything-is-null stub.
+# `bindService`/`startService` on an implicit, package-less intent throws
+# IllegalArgumentException("Service Intent must be explicit") on targetSdk >= 21; that
+# is `ContextImpl.validateServiceIntent` in the guest framework, i.e. AOSP's own throw.
+# The negative twin is scenarios/negative/gms-absent-wrong.yaml.
+version: 1
+name: gms-absent
+description: >-
+  gms-probe on ART with Google Play services absent: package probes throw
+  NameNotFoundException, resolveService is null, service/receiver queries are
+  empty, checkSignatures is -4, bindService is false, startService is null;
+  the probe's own service/receiver/signing info still resolve.
+app: fixtures/build/apps/gms-probe.apk
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 640
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.gmsprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "DONE"}}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "pm.getPackageInfo(gms) => THROW:android.content.pm.PackageManager$NameNotFoundException"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "pm.getPackageInfo(gms,SIGNATURES) => THROW:android.content.pm.PackageManager$NameNotFoundException"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "pm.getPackageInfo(gms,SIGNING_CERTIFICATES) => THROW:android.content.pm.PackageManager$NameNotFoundException"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "pm.getApplicationInfo(gms) => THROW:android.content.pm.PackageManager$NameNotFoundException"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "pm.getPackageInfo(vending) => THROW:android.content.pm.PackageManager$NameNotFoundException"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "pm.getPackageInfo(gsf) => THROW:android.content.pm.PackageManager$NameNotFoundException"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "pm.resolveService(c2dm.REGISTER@gms) => ok:null"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "pm.queryIntentServices(c2dm.REGISTER@gms) => ok:[]"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "pm.queryBroadcastReceivers(iid.TOKEN_REQUEST@gms) => ok:[]"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "pm.checkSignatures(own, gms) => ok:-4"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "pm.checkPermission(c2dm.SEND, gms) => ok:-1"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "pm.getInstalledPackages(0) has gms => ok:false"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "pm.getInstalledPackages(0) has vending => ok:false"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "pm.getInstalledPackages(0) has gsf => ok:false"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "pm.resolveContentProvider(gservices) => ok:null"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "AccountManager.getAccountsByType(com.google) => ok:0"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "startActivity(market://gms) => THROW:android.content.ActivityNotFoundException"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "bindService(gms action) => ok:false"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "bindService(gms explicit) => ok:false"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "startService(c2dm.REGISTER@gms) => ok:null"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "stopService(c2dm.REGISTER@gms) => ok:false"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "startService(implicit, no package) => THROW:java.lang.IllegalArgumentException:Service Intent must be explicit"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "own.getInstalledPackages(0) has own => ok:true"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "own.queryIntentServices(ECHO) => ok:[service:dev.acos.fixtures.gmsprobe.EchoService ]"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "own.resolveService(ECHO) => ok:service:dev.acos.fixtures.gmsprobe.EchoService"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "own.queryBroadcastReceivers(PING) => ok:[activity:dev.acos.fixtures.gmsprobe.PingReceiver ]"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "own.startService(ECHO) => ok:ComponentInfo{dev.acos.fixtures.gmsprobe/dev.acos.fixtures.gmsprobe.EchoService}"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "own.stopService(ECHO) => ok:true"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "own.checkSignatures(own, own) => ok:0"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "own.checkSignatures(own, missing) => ok:-4"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "own.signingInfo => ok:signers=1 multiple=false matchesSignatures=true"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "own.signingInfo without flag => ok:null"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "own.bindService(ECHO) => ok:true"}
