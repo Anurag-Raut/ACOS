@@ -276,6 +276,7 @@ pub enum ServiceCtlError {
     /// The session daemon answered with a structured code/message.
     Daemon {
         code: String,
+        art_code: Option<String>,
         message: String,
         /// The error does not say whether the op ran (a timeout).
         may_have_applied: bool,
@@ -778,28 +779,8 @@ impl Hub {
         if let Some(token) = entry.launch_token.as_deref() {
             daemon_args["expected_launch_token"] = json!(token);
         }
-        conn.call("acos_service_ctl", daemon_args).map_err(|err| {
-            let (code, message, may_have_applied) = err.into_outcome();
-            if code == "SESSION_REPLACED" {
-                ServiceCtlError::Replaced
-            } else if code == "SESSION_NOT_FOUND" {
-                ServiceCtlError::NotFound
-            } else if matches!(code.as_str(), "INPUT_UNAVAILABLE" | "IO_ERROR" | "EOF") {
-                // An I/O error or EOF the daemon itself reports can follow
-                // the op, like a lost reply.
-                let may_have_applied = may_have_applied || code != "INPUT_UNAVAILABLE";
-                ServiceCtlError::Unavailable {
-                    message,
-                    may_have_applied,
-                }
-            } else {
-                ServiceCtlError::Daemon {
-                    code,
-                    message,
-                    may_have_applied,
-                }
-            }
-        })
+        conn.call("acos_service_ctl", daemon_args)
+            .map_err(map_service_ctl_call_err)
     }
 
     /// Resolve a live session's registry entry and `serve_socket` while
@@ -2111,14 +2092,53 @@ enum DaemonCallErr {
     /// the input may already have fired.
     PostWriteAmbiguous(String, String),
     /// Daemon explicitly returned a structured error envelope (definite rejection).
-    DaemonRejected(String, String),
+    DaemonRejected {
+        code: String,
+        art_code: Option<String>,
+        message: String,
+    },
 }
 
 impl DaemonCallErr {
     fn into_outcome(self) -> (String, String, bool) {
         match self {
-            Self::WriteFailed(c, m) | Self::DaemonRejected(c, m) => (c, m, false),
+            Self::WriteFailed(c, m) => (c, m, false),
+            Self::DaemonRejected { code, message, .. } => (code, message, false),
             Self::PostWriteAmbiguous(c, m) => (c, m, true),
+        }
+    }
+}
+
+fn map_service_ctl_call_err(err: DaemonCallErr) -> ServiceCtlError {
+    match err {
+        DaemonCallErr::WriteFailed(_, message) => ServiceCtlError::Unavailable {
+            message,
+            may_have_applied: false,
+        },
+        other => {
+            let art_code = match &other {
+                DaemonCallErr::DaemonRejected { art_code, .. } => art_code.clone(),
+                _ => None,
+            };
+            let (code, message, may_have_applied) = other.into_outcome();
+            if code == "SESSION_REPLACED" {
+                ServiceCtlError::Replaced
+            } else if code == "SESSION_NOT_FOUND" {
+                ServiceCtlError::NotFound
+            } else if matches!(code.as_str(), "INPUT_UNAVAILABLE" | "IO_ERROR" | "EOF") {
+                let may_have_applied = may_have_applied || code != "INPUT_UNAVAILABLE";
+                ServiceCtlError::Unavailable {
+                    message,
+                    may_have_applied,
+                }
+            } else {
+                ServiceCtlError::Daemon {
+                    code,
+                    art_code,
+                    message,
+                    may_have_applied,
+                }
+            }
         }
     }
 }
@@ -2253,6 +2273,10 @@ impl DaemonConn {
                     .unwrap_or("INPUT_FAILED")
                     .to_string()
             };
+            let art_code = envelope
+                .pointer("/error/details/art_code")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             let message = envelope
                 .pointer("/error/message")
                 .and_then(Value::as_str)
@@ -2264,7 +2288,11 @@ impl DaemonConn {
             if code == "TIMEOUT" || code == "APP_NOT_RESPONDING" {
                 Err(DaemonCallErr::PostWriteAmbiguous(code, message))
             } else {
-                Err(DaemonCallErr::DaemonRejected(code, message))
+                Err(DaemonCallErr::DaemonRejected {
+                    code,
+                    art_code,
+                    message,
+                })
             }
         }
     }
@@ -7734,5 +7762,49 @@ mod tests {
         drop(client);
         drop(vclient);
         let _ = std::fs::remove_dir_all(&registry);
+    }
+
+    #[test]
+    fn service_ctl_preserves_write_failed_as_definite_refusal_and_keeps_post_write_ambiguous() {
+        let (client_end, peer_end) = UnixStream::pair().expect("unix pair");
+        drop(peer_end);
+        let writer = client_end.try_clone().expect("clone");
+        let mut conn = DaemonConn {
+            socket_path: String::new(),
+            writer,
+            reader: BufReader::new(client_end),
+            next_id: 1,
+        };
+        let err = conn
+            .call("acos_service_ctl", json!({"module": "intents", "op": "pick_file"}))
+            .expect_err("closed peer before write must fail");
+        assert!(matches!(err, DaemonCallErr::WriteFailed(ref c, _) if c == "IO_ERROR"));
+        let mapped = map_service_ctl_call_err(err);
+        assert!(
+            matches!(mapped, ServiceCtlError::Unavailable { may_have_applied: false, .. }),
+            "{mapped:?}"
+        );
+        assert!(mapped.is_definite_refusal());
+
+        let post_write = map_service_ctl_call_err(DaemonCallErr::PostWriteAmbiguous(
+            "EOF".to_string(),
+            "daemon closed socket".to_string(),
+        ));
+        assert!(
+            matches!(post_write, ServiceCtlError::Unavailable { may_have_applied: true, .. }),
+            "{post_write:?}"
+        );
+        assert!(!post_write.is_definite_refusal());
+
+        let daemon_io = map_service_ctl_call_err(DaemonCallErr::DaemonRejected {
+            code: "IO_ERROR".to_string(),
+            art_code: None,
+            message: "daemon reported io error".to_string(),
+        });
+        assert!(
+            matches!(daemon_io, ServiceCtlError::Unavailable { may_have_applied: true, .. }),
+            "{daemon_io:?}"
+        );
+        assert!(!daemon_io.is_definite_refusal());
     }
 }

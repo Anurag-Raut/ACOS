@@ -441,17 +441,16 @@ impl ServeEngine {
         // A refused request never touches the guest, so it keeps its identity.
         reset_bind(args)?;
         let _ = held.rotate_guest_token();
-        // Republish as soon as the fresh guest process replaces the old one
-        // (`reset`'s callback), so stale viewers fail closed early; and also
-        // after a failed relaunch, where the callback never runs: the old guest
-        // is gone either way.
         let mut republished = false;
         let outcome = reset(session, &held.artifacts, args, |fresh| {
             republished = true;
             self.republish_reset_guest(id, held, fresh);
         });
         if !republished {
-            self.republish_reset_guest(id, held, session);
+            if let Some(published) = held.published_guest_token() {
+                self.live.remove_if_token(id, Some(&published));
+            }
+            held.set_published_guest_token(PublishedGuestToken::Gone);
         }
         outcome
     }
@@ -7606,6 +7605,123 @@ mod tests {
             .unwrap()
             .insert("s_rec".into(), Arc::clone(&held));
         let destroy = engine.call_destroy("r", "s_rec", &json!({}), &test_call_ctx(&dir));
+        assert!(destroy.ok(), "{destroy:?}");
+        assert!(crate::live_registry::read_entries(&live_dir).is_empty());
+
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_reset_removes_old_live_entry_without_publishing_closed_session() {
+        use crate::engine::art::tests::{art_bin_env_lock, fake_art_binary};
+
+        let dir = fb2_scratch("serve-reset-fail");
+        let script = fake_art_binary(&dir);
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        let _art_bin = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let live_dir = dir.join("live");
+        let mut engine = test_serve_engine(dir.join("art-sessions"));
+        engine.live = crate::live_registry::LiveRegistry::at(live_dir.clone());
+        let session = ArtSession::start(&apk, &dir).expect("fake session starts");
+        let held = Arc::new(HeldArtSession {
+            apk: apk.clone(),
+            artifacts: dir.clone(),
+            trust: Trust::Trusted,
+            label: Mutex::new(String::new()),
+            device_name: Mutex::new(None),
+            started_ms: Mutex::new(0),
+            launch_token: Mutex::new(String::new()),
+            guest_token: Mutex::new(new_launch_token()),
+            published_guest_token: Mutex::new(PublishedGuestToken::default()),
+            default_settle: Mutex::new("strict"),
+            session: Mutex::new(session),
+            rn_symbols: Mutex::default(),
+            annotations: Mutex::new(crate::engine::annotations::AnnotationStore::new()),
+        });
+        engine.publish_live("s_fail_reset", &held, &held.session.lock().unwrap());
+        let initial_token = held.guest_token();
+        assert_eq!(crate::live_registry::read_entries(&live_dir).len(), 1);
+
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho '{\"ok\":false,\"code\":\"ART_CRASH\",\"error\":\"relaunch failed\"}'\nexit 1\n",
+        )
+        .unwrap();
+
+        let reset = engine.call_art("r", "s_fail_reset", &held, "acos_reset", &json!({}), &[]);
+        assert!(!reset.ok(), "relaunch failure must fail acos_reset");
+        assert_ne!(held.guest_token(), initial_token);
+        assert_eq!(held.published_guest_token_state(), PublishedGuestToken::Gone);
+        assert!(crate::live_registry::read_entries(&live_dir).is_empty());
+
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_retains_published_token_on_registry_read_parse_error() {
+        use crate::engine::art::tests::{art_bin_env_lock, fake_art_binary};
+
+        let dir = fb2_scratch("serve-reset-parse-err");
+        let script = fake_art_binary(&dir);
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        let _art_bin = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let live_dir = dir.join("live");
+        let mut engine = test_serve_engine(dir.join("art-sessions"));
+        engine.live = crate::live_registry::LiveRegistry::at(live_dir.clone());
+        let session = ArtSession::start(&apk, &dir).expect("fake session starts");
+        let held = Arc::new(HeldArtSession {
+            apk: apk.clone(),
+            artifacts: dir.clone(),
+            trust: Trust::Trusted,
+            label: Mutex::new(String::new()),
+            device_name: Mutex::new(None),
+            started_ms: Mutex::new(0),
+            launch_token: Mutex::new(String::new()),
+            guest_token: Mutex::new(new_launch_token()),
+            published_guest_token: Mutex::new(PublishedGuestToken::default()),
+            default_settle: Mutex::new("strict"),
+            session: Mutex::new(session),
+            rn_symbols: Mutex::default(),
+            annotations: Mutex::new(crate::engine::annotations::AnnotationStore::new()),
+        });
+        engine.publish_live("s_parse_err", &held, &held.session.lock().unwrap());
+        let entry_path = live_dir.join(engine.live.file_name("s_parse_err", std::process::id()));
+        let original_text = std::fs::read_to_string(&entry_path).unwrap();
+        let first_token = held.guest_token();
+
+        std::fs::write(&entry_path, b"{truncated").unwrap();
+        let reset1 = engine.call_art("r", "s_parse_err", &held, "acos_reset", &json!({}), &[]);
+        assert!(reset1.ok(), "{reset1:?}");
+        assert_eq!(
+            held.published_guest_token_state(),
+            PublishedGuestToken::Published(first_token.clone())
+        );
+
+        std::fs::write(&entry_path, &original_text).unwrap();
+        let reset2 = engine.call_art("r", "s_parse_err", &held, "acos_reset", &json!({}), &[]);
+        assert!(reset2.ok(), "{reset2:?}");
+        let second_token = held.guest_token();
+        assert_ne!(second_token, first_token);
+        assert_eq!(
+            held.published_guest_token_state(),
+            PublishedGuestToken::Published(second_token.clone())
+        );
+        let reads = crate::live_registry::read_entries(&live_dir);
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads[0].doc["launch_token"].as_str(), Some(second_token.as_str()));
+
+        engine
+            .art
+            .lock()
+            .unwrap()
+            .insert("s_parse_err".into(), Arc::clone(&held));
+        let destroy = engine.call_destroy("r", "s_parse_err", &json!({}), &test_call_ctx(&dir));
         assert!(destroy.ok(), "{destroy:?}");
         assert!(crate::live_registry::read_entries(&live_dir).is_empty());
 

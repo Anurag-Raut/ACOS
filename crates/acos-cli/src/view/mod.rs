@@ -413,8 +413,13 @@ fn respond_ctl_error(connection: &mut TcpStream, error: hub::ServiceCtlError) {
                 "error": msg,
             }),
         ),
-        hub::ServiceCtlError::Daemon { code, message, .. } => {
-            if message.contains("START_NOT_FOUND") {
+        hub::ServiceCtlError::Daemon {
+            code,
+            art_code,
+            message,
+            ..
+        } => {
+            if art_code.as_deref() == Some("START_NOT_FOUND") {
                 respond_json(
                     connection,
                     404,
@@ -3040,14 +3045,32 @@ mod tests {
                     .pointer("/args/args/url")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
-                let reply = if url.contains("missing") {
+                let flags = req.pointer("/args/args/flags").and_then(serde_json::Value::as_str);
+                let reply = if flags == Some("START_NOT_FOUND") {
                     json!({
                         "id": req["id"],
                         "envelope": {
                             "ok": false,
                             "error": {
                                 "code": "INVALID_ARGUMENT",
-                                "message": "START_NOT_FOUND: no installed activity matches intent"
+                                "message": "open_url `flags` must be a 32-bit integer, got \"START_NOT_FOUND\"",
+                                "details": {
+                                    "art_code": "BAD_REQUEST"
+                                }
+                            }
+                        }
+                    })
+                } else if url.contains("missing") {
+                    json!({
+                        "id": req["id"],
+                        "envelope": {
+                            "ok": false,
+                            "error": {
+                                "code": "INVALID_ARGUMENT",
+                                "message": "START_NOT_FOUND: no installed activity matches intent",
+                                "details": {
+                                    "art_code": "START_NOT_FOUND"
+                                }
                             }
                         }
                     })
@@ -3190,8 +3213,25 @@ mod tests {
             serde_json::from_slice(body_of(&miss_resp)).expect("miss json");
         assert_eq!(miss_json["code"], "START_NOT_FOUND");
 
+        let bad_flags_body = br#"{"url":"myapp://item/42","flags":"START_NOT_FOUND"}"#;
+        let bad_flags_len = bad_flags_body.len().to_string();
+        let bad_flags_resp = post_raw(
+            server.port,
+            &format!("/api/open_url/s_dl?t={}", server.token),
+            None,
+            &[
+                ("Content-Type", "application/json"),
+                ("Content-Length", &bad_flags_len),
+            ],
+            bad_flags_body,
+        );
+        assert_eq!(status_of(&bad_flags_resp), 400);
+        let bad_flags_json: serde_json::Value =
+            serde_json::from_slice(body_of(&bad_flags_resp)).expect("bad flags json");
+        assert_eq!(bad_flags_json["code"], "INVALID_ARGUMENT");
+
         let log = received.lock().unwrap();
-        assert_eq!(log.len(), 2);
+        assert_eq!(log.len(), 3);
         assert_eq!(log[0]["tool"], "acos_service_ctl");
         assert_eq!(log[0]["args"]["module"], "intents");
         assert_eq!(log[0]["args"]["op"], "open_url");
