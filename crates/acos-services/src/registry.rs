@@ -482,9 +482,9 @@ pub fn install_with_handles_and_insets(
     let connectivity = Arc::new(Mutex::new(crate::connectivity::ConnectivityState::new()));
     host.set_connectivity_state(Some(Arc::clone(&connectivity)));
     let shortcuts = Arc::new(Mutex::new(crate::extras::ShortcutState::new()));
-    let jobs = Arc::new(Mutex::new(crate::extras::JobState::new()));
+    let jobs = Arc::new(Mutex::new(crate::job_scheduler::JobState::new()));
     let power = Arc::new(Mutex::new(crate::extras::PowerState::new()));
-    let alarm = Arc::new(Mutex::new(crate::extras::AlarmState::new()));
+    let alarm = Arc::new(Mutex::new(crate::alarm_manager::AlarmState::new()));
 
     // ATMS shares one state across the three interfaces.
     let atms_am = Arc::clone(&atms);
@@ -817,9 +817,12 @@ pub fn install_with_handles_and_insets(
                 as Box<dyn ServiceObject>
         },
     );
+    let jobs_pms = Arc::clone(&pms_shared);
     host.register("jobscheduler", "android.app.job.IJobScheduler", move |_w| {
-        Box::new(crate::extras::JobSchedulerService::new(Arc::clone(&jobs)))
-            as Box<dyn ServiceObject>
+        Box::new(crate::job_scheduler::JobSchedulerService::with_pms(
+            Arc::clone(&jobs),
+            Arc::clone(&jobs_pms),
+        )) as Box<dyn ServiceObject>
     });
     host.register("power", "android.os.IPowerManager", move |_w| {
         Box::new(crate::extras::PowerService::new(Arc::clone(&power))) as Box<dyn ServiceObject>
@@ -830,8 +833,12 @@ pub fn install_with_handles_and_insets(
     host.register("thermalservice", "android.os.IThermalService", move |_w| {
         Box::new(crate::extras::ThermalService::new()) as Box<dyn ServiceObject>
     });
+    let alarm_pms = Arc::clone(&pms_shared);
     host.register("alarm", "android.app.IAlarmManager", move |_w| {
-        Box::new(crate::extras::AlarmService::new(Arc::clone(&alarm))) as Box<dyn ServiceObject>
+        Box::new(crate::alarm_manager::AlarmService::with_pms(
+            Arc::clone(&alarm),
+            Arc::clone(&alarm_pms),
+        )) as Box<dyn ServiceObject>
     });
     // TrafficStats only needs the binder to resolve; a real network manager is
     // out of scope on a device with no network.

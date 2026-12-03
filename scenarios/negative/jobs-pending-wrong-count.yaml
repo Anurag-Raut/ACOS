@@ -1,0 +1,32 @@
+# NEGATIVE: the job service really lists the jobs the app scheduled (pending=2
+# after two schedules, proven by scenarios/jobs-pending-roundtrip.yaml). Here
+# the scenario asserts the pre-fix, wrong answer (an always-empty pending list)
+# and, separately, that a scheduled job already RAN. Both are false: the
+# assertion must fail (ASSERTION_FAILED), never pass.
+version: 1
+name: negative-jobs-pending-wrong-count
+description: >-
+  Two jobs are scheduled; asserting the pending list is empty (the old
+  behaviour) must fail. jobs are never executed by the core, so asserting
+  jobs_ran=1 would also be a false pass.
+app: fixtures/build/apps/jobs-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: fail
+steps:
+  - launch:
+      activity: dev.acos.fixtures.jobsprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: report}
+      timeout_ms: 20000
+  - tap: {selector: {id: sched_a}}
+  - tap: {selector: {id: sched_b}}
+  - tap: {selector: {id: pending}}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "pending=0"}
+      timeout_ms: 3000

@@ -39,6 +39,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod alarm_manager; // J1c: IAlarmManager honest core state (records, AlarmClockInfo)
 pub mod a11y_bind; // MODA11Y2: system -> app AccessibilityService bind
 pub mod a11y_config; // MODA11Y6: <accessibility-service> meta-data -> capabilities
 pub mod a11y_native; // MODA11YNATIVE: gesture steps + HardwareBuffer payloads
@@ -67,6 +68,8 @@ pub mod ime_wire;
 pub mod input;
 pub mod input_channel;
 pub mod intents;
+pub mod job_info; // J1a: JobInfo wire codec (image order, raw bytes kept)
+pub mod job_scheduler; // J1a/J1b: IJobScheduler pending list + schedule validation
 pub mod keychars; // W16: stock KeyCharacterMap (KCM) -> native parcel
 pub mod manifest_resolve; // W27: MAIN/LAUNCHER resolution incl. <activity-alias>
 pub mod misc;

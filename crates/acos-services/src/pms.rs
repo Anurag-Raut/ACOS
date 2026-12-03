@@ -1588,6 +1588,23 @@ impl PmsState {
         }
     }
 
+    /// The installed record and the `<service>` declaration of `class` in
+    /// `package`, if both exist (read-only; the job scheduler validates the
+    /// component a `JobInfo` names against this).
+    #[must_use]
+    pub fn service_declaration(
+        &self,
+        package: &str,
+        class: &str,
+    ) -> Option<(&InstalledPackage, &ServiceInfo)> {
+        if package.is_empty() {
+            return None;
+        }
+        let record = self.lookup(Some(package))?;
+        let service = record.services.iter().find(|s| s.name == class)?;
+        Some((record, service))
+    }
+
     /// `PackageManager.hasSystemFeature(name)`.
     ///
     /// Almost every name is a constant of the device profile. One is not:
