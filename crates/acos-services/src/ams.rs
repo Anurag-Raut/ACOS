@@ -1142,10 +1142,11 @@ impl ManifestDb {
         kind: ComponentKind,
     ) -> Option<DeclaredComponent> {
         let record = self.package(package)?;
+        let fqcn = acos_apk::manifest::fq_name(package, class);
         record
             .components(kind)
             .iter()
-            .find(|c| c.class == class || c.class == format!("{package}.{class}"))
+            .find(|c| c.class == class || c.class == fqcn || c.class == format!("{package}.{class}"))
             .cloned()
     }
 }
