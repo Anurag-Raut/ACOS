@@ -122,6 +122,19 @@ fn intent_from_perform_receive_delivery(delivery: &acos_services::PendingDeliver
     IntentFacts::from_parcelable(&parcelable)
 }
 
+fn sticky_word_of_perform_receive_delivery(delivery: &acos_services::PendingDelivery) -> i32 {
+    let mut p = delivery.data.clone();
+    p.set_data_position(0);
+    p.enforce_interface("android.content.IIntentReceiver").expect("token");
+    assert_eq!(p.read_int32().expect("intent marker"), 1);
+    read_payload("android.content.Intent", &mut p).expect("intent");
+    p.read_int32().expect("resultCode");
+    p.read_string16().expect("data");
+    p.read_int32().expect("extras");
+    p.read_int32().expect("ordered");
+    p.read_int32().expect("sticky")
+}
+
 #[test]
 fn sticky_store_replaces_by_filter_equals_matches_and_removes() {
     let mut ams = acos_services::ams::AmsState::new();
@@ -283,6 +296,7 @@ fn scripted_battery_publishes_sticky_intent_properties_and_transitions() {
             .as_deref(),
         Some(ACTION_BATTERY_CHANGED)
     );
+    assert_eq!(sticky_word_of_perform_receive_delivery(&initial_deliveries[0]), 1);
 
     let set_charging = registry
         .control(
@@ -321,6 +335,9 @@ fn scripted_battery_publishes_sticky_intent_properties_and_transitions() {
             Some(ACTION_POWER_CONNECTED.to_string()),
         ]
     );
+    assert!(deliveries
+        .iter()
+        .all(|d| sticky_word_of_perform_receive_delivery(d) == 0));
 
     let set_low = registry
         .control(

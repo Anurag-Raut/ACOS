@@ -1639,7 +1639,7 @@ fn matches_data_parts(
                 return false;
             }
         }
-        if !paths.is_empty() {
+        if !authorities.is_empty() && !paths.is_empty() {
             let Some(path) = data.path.as_deref() else {
                 return false;
             };
@@ -1670,7 +1670,12 @@ fn mime_matches(filter: &str, intent: &str) -> bool {
         return true;
     }
     let Some((filter_major, filter_minor)) = filter.split_once('/') else {
-        return false;
+        if filter == "*" {
+            return true;
+        }
+        return intent
+            .split_once('/')
+            .is_some_and(|(intent_major, _)| intent_major == filter);
     };
     if filter_major == "*" && filter_minor == "*" {
         return true;
@@ -1852,6 +1857,8 @@ pub struct PendingReceiver {
     pub result_data: Option<String>,
     /// `true` when this receiver's delivery is ordered.
     pub ordered: bool,
+    /// `true` for the cached sticky intent replayed at registration time.
+    pub initial_sticky: bool,
 }
 
 impl PendingReceiver {
@@ -1878,7 +1885,7 @@ impl PendingReceiver {
             .map_err(ServiceError::Parcel)?;
         data.write_int32(0); // extras: writeTypedObject(null)
         data.write_int32(i32::from(self.ordered));
-        data.write_int32(0); // sticky
+        data.write_int32(i32::from(self.initial_sticky));
         data.write_int32(0); // sendingUser (Process.SYSTEM_UID)
         Ok(crate::host::PendingDelivery {
             target: acos_parcel::BinderId(self.receiver),
@@ -3527,6 +3534,7 @@ impl AmsState {
                 result_code,
                 result_data: result_data.clone(),
                 ordered: false,
+                initial_sticky: false,
             });
             matched += 1;
         }
@@ -3715,6 +3723,42 @@ pub fn dispatch(
 /// Dispatch an `IActivityManager`/`IActivityTaskManager` transaction with an
 /// explicit `caller_tag` (used by `AtmsService::call` so cross-process calls
 /// into tag 0 record the caller rather than pretending tag 0 asked itself).
+const PROTECTED_BROADCAST_ACTIONS: &[&str] = &[
+    "android.intent.action.BATTERY_CHANGED",
+    "android.intent.action.BATTERY_LOW",
+    "android.intent.action.BATTERY_OKAY",
+    "android.intent.action.ACTION_POWER_CONNECTED",
+    "android.intent.action.ACTION_POWER_DISCONNECTED",
+    "android.intent.action.DEVICE_STORAGE_LOW",
+    "android.intent.action.DEVICE_STORAGE_OK",
+    "android.intent.action.DEVICE_STORAGE_FULL",
+    "android.intent.action.DEVICE_STORAGE_NOT_FULL",
+];
+
+fn caller_is_system(uid: u32) -> bool {
+    uid == 0 || uid == crate::permissions::SYSTEM_UID
+}
+
+fn enforce_protected_broadcast(intent: &IntentFacts) -> Result<()> {
+    let Some(action) = intent.action.as_deref() else {
+        return Ok(());
+    };
+    if !PROTECTED_BROADCAST_ACTIONS.contains(&action) {
+        return Ok(());
+    }
+    let uid = acos_parcel::calling_uid();
+    if caller_is_system(uid) {
+        return Ok(());
+    }
+    Err(ServiceError::Android {
+        code: crate::exception::EX_SECURITY,
+        message: format!(
+            "Permission Denial: not allowed to send broadcast {action} from pid={}, uid={uid}",
+            acos_parcel::calling_pid()
+        ),
+    })
+}
+
 pub fn dispatch_with_caller(
     state: &mut AmsState,
     interface: &str,
@@ -3873,6 +3917,7 @@ pub fn dispatch_with_caller(
                         result_code: 0,
                         result_data: None,
                         ordered: false,
+                        initial_sticky: true,
                     });
                 }
             }
@@ -3903,6 +3948,7 @@ pub fn dispatch_with_caller(
                 .and_then(Value::as_str)
                 .map(str::to_string);
             let sticky = matches!(value(sticky_index), Some(Value::Bool(true)));
+            enforce_protected_broadcast(&intent)?;
             if sticky {
                 state.set_sticky_broadcast(intent.clone());
             }
@@ -3911,6 +3957,7 @@ pub fn dispatch_with_caller(
         }
         "unbroadcastIntent" => {
             let intent = intent(1)?;
+            enforce_protected_broadcast(&intent)?;
             state.remove_sticky_broadcast_intent(&intent);
             Vec::new()
         }
@@ -4805,7 +4852,11 @@ mod tests {
         intent.data = Some("https://example.org/anything".into());
         assert!(!filter.matches(&intent), "the bare domain is not a sub-domain");
         // `PATTERN_SIMPLE_GLOB`: `X*` repeats the previous character.
-        filter.authorities.clear();
+        filter.authorities = vec![DataAuthority {
+            host: Some("api.example.com".into()),
+            port: -1,
+            wild: false,
+        }];
         filter.paths = vec![DataPattern {
             pattern: Some("/items/1*".into()),
             kind: 2,
@@ -5256,6 +5307,163 @@ mod tests {
             ams.tasks.last().and_then(|t| t.activities.last().copied()),
             Some(primary_token)
         );
+    }
+
+    fn ams_method(name: &str) -> MethodInfo {
+        MethodInfo {
+            code: 0,
+            name: name.to_string(),
+            signature: String::new(),
+            return_type: "V".to_string(),
+            oneway: false,
+            args: Vec::new(),
+            reply: Vec::new(),
+            incomplete: None,
+        }
+    }
+
+    #[test]
+    fn partial_parcelled_mime_types_match_like_intent_filter() {
+        assert!(mime_matches("image", "image/png"));
+        assert!(!mime_matches("image", "video/mp4"));
+        assert!(mime_matches("*", "video/mp4"));
+        assert!(mime_matches("image/*", "image/png"));
+        assert!(mime_matches("image/png", "image/png"));
+        assert!(!mime_matches("image/png", "image/jpeg"));
+        let filter = ReceiverFilter {
+            actions: vec!["dev.acos.SHARE".into()],
+            data_types: vec!["image".into()],
+            ..ReceiverFilter::default()
+        };
+        let png = IntentFacts {
+            action: Some("dev.acos.SHARE".into()),
+            mime_type: Some("image/png".into()),
+            ..IntentFacts::default()
+        };
+        let mp4 = IntentFacts {
+            mime_type: Some("video/mp4".into()),
+            ..png.clone()
+        };
+        assert!(filter.matches(&png));
+        assert!(!filter.matches(&mp4));
+        let mut state = AmsState::new();
+        state.set_sticky_broadcast(png.clone());
+        assert_eq!(state.matching_sticky_broadcasts(&filter), vec![png]);
+    }
+
+    #[test]
+    fn filter_paths_are_ignored_without_an_authority() {
+        let wanted = DataPattern {
+            pattern: Some("/wanted".into()),
+            kind: 0,
+        };
+        let no_authority = ReceiverFilter {
+            actions: vec!["dev.acos.VIEW".into()],
+            schemes: vec!["https".into()],
+            paths: vec![wanted.clone()],
+            ..ReceiverFilter::default()
+        };
+        let other_path = IntentFacts {
+            action: Some("dev.acos.VIEW".into()),
+            data: Some("https://example.com/other".into()),
+            ..IntentFacts::default()
+        };
+        assert!(no_authority.matches(&other_path));
+        let with_authority = ReceiverFilter {
+            authorities: vec![DataAuthority {
+                host: Some("example.com".into()),
+                port: -1,
+                wild: false,
+            }],
+            ..no_authority
+        };
+        assert!(!with_authority.matches(&other_path));
+        let wanted_path = IntentFacts {
+            data: Some("https://example.com/wanted".into()),
+            ..other_path
+        };
+        assert!(with_authority.matches(&wanted_path));
+    }
+
+    #[test]
+    fn performreceive_sticky_argument_follows_initial_sticky() {
+        let mut receiver = PendingReceiver {
+            receiver: 7,
+            intent: IntentFacts::action("android.intent.action.BATTERY_CHANGED"),
+            result_code: 0,
+            result_data: None,
+            ordered: false,
+            initial_sticky: true,
+        };
+        let sticky_word = |receiver: &PendingReceiver| {
+            let mut p = receiver.receiver_delivery().expect("delivery").data;
+            p.set_data_position(0);
+            p.enforce_interface("android.content.IIntentReceiver").expect("token");
+            assert_eq!(p.read_int32().expect("intent marker"), 1);
+            crate::parcelable::read_payload("android.content.Intent", &mut p).expect("intent");
+            assert_eq!(p.read_int32().expect("resultCode"), 0);
+            assert_eq!(p.read_string16().expect("data"), None);
+            assert_eq!(p.read_int32().expect("extras"), 0);
+            assert_eq!(p.read_int32().expect("ordered"), 0);
+            let sticky = p.read_int32().expect("sticky");
+            assert_eq!(p.read_int32().expect("sendingUser"), 0);
+            sticky
+        };
+        assert_eq!(sticky_word(&receiver), 1);
+        receiver.initial_sticky = false;
+        assert_eq!(sticky_word(&receiver), 0);
+    }
+
+    #[test]
+    fn guest_cannot_send_or_remove_protected_sticky_broadcasts() {
+        let mut state = AmsState::new();
+        let mut battery = IntentFacts::action("android.intent.action.BATTERY_CHANGED");
+        battery.extras.insert("level".into(), Extra::Int(80));
+        state.set_sticky_broadcast(battery.clone());
+        let mut forged = IntentFacts::action("android.intent.action.BATTERY_CHANGED");
+        forged.extras.insert("level".into(), Extra::Int(1));
+        let mut broadcast_args = vec![Value::Int(0); 13];
+        broadcast_args[1] = Value::TypedObject(forged.to_parcelable());
+        broadcast_args[11] = Value::Bool(true);
+        let unbroadcast_args = vec![
+            Value::Int(0),
+            Value::TypedObject(battery.to_parcelable()),
+            Value::Int(0),
+        ];
+        acos_parcel::registry::push_calling_identity(10_123, 4242);
+        let sent = dispatch(
+            &mut state,
+            "android.app.IActivityManager",
+            &ams_method("broadcastIntent"),
+            &broadcast_args,
+        );
+        let removed = dispatch(
+            &mut state,
+            "android.app.IActivityManager",
+            &ams_method("unbroadcastIntent"),
+            &unbroadcast_args,
+        );
+        let _ = acos_parcel::registry::pop_calling_identity();
+        for result in [sent, removed] {
+            let err = result.expect_err("protected broadcast must be refused");
+            assert_eq!(err.exception_code(), crate::exception::EX_SECURITY);
+        }
+        let filter = ReceiverFilter {
+            actions: vec!["android.intent.action.BATTERY_CHANGED".into()],
+            ..ReceiverFilter::default()
+        };
+        assert_eq!(state.matching_sticky_broadcasts(&filter), vec![battery.clone()]);
+        assert!(state.pending_receivers.is_empty());
+        acos_parcel::registry::push_calling_identity(crate::permissions::SYSTEM_UID, 1);
+        let system = dispatch(
+            &mut state,
+            "android.app.IActivityManager",
+            &ams_method("unbroadcastIntent"),
+            &unbroadcast_args,
+        );
+        let _ = acos_parcel::registry::pop_calling_identity();
+        system.expect("system uid may remove the sticky");
+        assert!(state.matching_sticky_broadcasts(&filter).is_empty());
     }
 
     #[test]

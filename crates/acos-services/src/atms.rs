@@ -2830,6 +2830,7 @@ impl ServiceObject for AtmsService {
                             result_code: 0,
                             result_data: None,
                             ordered: false,
+                            initial_sticky: true,
                         });
                     }
                     deliveries.extend(take_receiver_deliveries(&mut state));
