@@ -407,6 +407,111 @@ fn string_list(value: &Value) -> Vec<String> {
     }
 }
 
+fn cond_string_list(value: Option<&Value>) -> Vec<String> {
+    match value {
+        Some(Value::Cond {
+            present: true,
+            values,
+        }) => values.first().map_or_else(Vec::new, string_list),
+        _ => Vec::new(),
+    }
+}
+
+fn cond_parcel_list(value: Option<&Value>) -> Vec<&Value> {
+    match value {
+        Some(Value::Cond {
+            present: true,
+            values,
+        }) => match values.first() {
+            Some(Value::List(Some(items))) => items.iter().collect(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+fn parse_data_patterns(value: Option<&Value>) -> Vec<DataPattern> {
+    cond_parcel_list(value)
+        .into_iter()
+        .map(|item| {
+            let p = item.as_parcelable();
+            DataPattern {
+                pattern: p
+                    .and_then(|p| p.field(0))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                kind: p
+                    .and_then(|p| p.field(1))
+                    .and_then(Value::as_int)
+                    .unwrap_or(0),
+            }
+        })
+        .collect()
+}
+
+fn parse_data_authorities(value: Option<&Value>) -> Vec<DataAuthority> {
+    cond_parcel_list(value)
+        .into_iter()
+        .map(|item| {
+            let p = item.as_parcelable();
+            DataAuthority {
+                host: p
+                    .and_then(|p| p.field(0))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                wild: p
+                    .and_then(|p| p.field(2))
+                    .and_then(Value::as_int)
+                    .unwrap_or(0)
+                    != 0,
+                port: p
+                    .and_then(|p| p.field(3))
+                    .and_then(Value::as_int)
+                    .unwrap_or(0),
+            }
+        })
+        .collect()
+}
+
+#[must_use]
+pub fn receiver_filter_from_parcelable(filter: Option<&Parcelable>) -> ReceiverFilter {
+    let Some(filter) = filter else {
+        return ReceiverFilter::default();
+    };
+    let mut data_types = cond_string_list(filter.field(3));
+    for data_type in cond_string_list(filter.field(4)) {
+        if !data_types.contains(&data_type) {
+            data_types.push(data_type);
+        }
+    }
+    ReceiverFilter {
+        actions: filter.field(0).map(string_list).unwrap_or_default(),
+        categories: cond_string_list(filter.field(1)),
+        schemes: cond_string_list(filter.field(2)),
+        data_types,
+        scheme_specific_parts: parse_data_patterns(filter.field(6)),
+        authorities: parse_data_authorities(filter.field(7)),
+        paths: parse_data_patterns(filter.field(8)),
+        priority: filter.field(9).and_then(Value::as_int).unwrap_or(0),
+    }
+}
+
+fn categories_equal(a: &[String], b: &[String]) -> bool {
+    let set_a: BTreeSet<&str> = a.iter().map(String::as_str).collect();
+    let set_b: BTreeSet<&str> = b.iter().map(String::as_str).collect();
+    set_a == set_b
+}
+
+fn intent_filter_equals(a: &IntentFacts, b: &IntentFacts) -> bool {
+    a.action == b.action
+        && a.data == b.data
+        && a.mime_type == b.mime_type
+        && a.identifier == b.identifier
+        && a.package == b.package
+        && a.component == b.component
+        && categories_equal(&a.categories, &b.categories)
+}
+
 fn reduce_extras(bundle: &Bundle) -> BTreeMap<String, Extra> {
     let mut out = BTreeMap::new();
     for (key, value) in &bundle.entries {
@@ -1823,6 +1928,7 @@ pub struct AmsState {
     pub services: BTreeMap<String, ServiceRecord>,
     /// Dynamically registered receivers.
     pub receivers: Vec<ReceiverRecord>,
+    pub sticky_broadcasts: BTreeMap<Option<String>, Vec<IntentFacts>>,
     /// Published providers, keyed by authority.
     pub providers: BTreeMap<String, ProviderRecord>,
     /// Pending launches for the runtime to materialise.
@@ -3232,7 +3338,6 @@ impl AmsState {
         );
     }
 
-    /// `registerReceiver` with the full `IntentFilter` facts.
     pub fn register_receiver_with_filter(
         &mut self,
         receiver: u64,
@@ -3240,11 +3345,9 @@ impl AmsState {
         filter: ReceiverFilter,
         flags: i32,
     ) {
-        // `RECEIVER_EXPORTED`/`RECEIVER_NOT_EXPORTED` (`0x2`/`0x4`) are the
-        // API-34 requirement; the permission checks that apply to an exported
-        // registration are enforced by the caller (AMS `registerReceiver`
-        // reads the filter's `mRequiredPermission`), and this host has no
-        // per-receiver permission grant to consult yet.
+        if receiver == 0 {
+            return;
+        }
         let _ = flags;
         self.receivers.retain(|r| r.receiver != receiver);
         self.receivers.push(ReceiverRecord {
@@ -3253,6 +3356,82 @@ impl AmsState {
             filter,
             flags,
         });
+    }
+
+    pub fn set_sticky_broadcast(&mut self, intent: IntentFacts) {
+        let bucket = self
+            .sticky_broadcasts
+            .entry(intent.action.clone())
+            .or_default();
+        if let Some(existing) = bucket.iter_mut().find(|item| intent_filter_equals(item, &intent)) {
+            *existing = intent;
+        } else {
+            bucket.push(intent);
+        }
+    }
+
+    pub fn remove_sticky_broadcast(&mut self, action: &str) -> bool {
+        self.sticky_broadcasts.remove(&Some(action.to_string())).is_some()
+    }
+
+    pub fn remove_sticky_broadcast_intent(&mut self, intent: &IntentFacts) -> bool {
+        let Some(bucket) = self.sticky_broadcasts.get_mut(&intent.action) else {
+            return false;
+        };
+        let before = bucket.len();
+        bucket.retain(|item| !intent_filter_equals(item, intent));
+        let removed = bucket.len() != before;
+        if bucket.is_empty() {
+            self.sticky_broadcasts.remove(&intent.action);
+        }
+        removed
+    }
+
+    #[must_use]
+    pub fn matching_sticky_broadcasts(&self, filter: &ReceiverFilter) -> Vec<IntentFacts> {
+        let mut matched = Vec::new();
+        if filter.actions.is_empty() {
+            if let Some(bucket) = self.sticky_broadcasts.get(&None) {
+                for intent in bucket {
+                    if filter.matches(intent) {
+                        matched.push(intent.clone());
+                    }
+                }
+            }
+            return matched;
+        }
+        let mut seen = BTreeSet::new();
+        for action in &filter.actions {
+            if !seen.insert(action.as_str()) {
+                continue;
+            }
+            if let Some(bucket) = self.sticky_broadcasts.get(&Some(action.clone())) {
+                for intent in bucket {
+                    if filter.matches(intent) {
+                        matched.push(intent.clone());
+                    }
+                }
+            }
+        }
+        matched
+    }
+
+    #[must_use]
+    pub fn matching_sticky_broadcast(&self, filter: &ReceiverFilter) -> Option<IntentFacts> {
+        self.matching_sticky_broadcasts(filter).into_iter().next()
+    }
+
+    #[must_use]
+    pub fn sticky_actions(&self) -> Vec<String> {
+        self.sticky_broadcasts
+            .iter()
+            .filter(|(_, entries)| !entries.is_empty())
+            .filter_map(|(action, _)| action.clone())
+            .collect()
+    }
+
+    pub fn broadcast_to_receivers(&mut self, intent: &IntentFacts) -> Result<i32> {
+        self.broadcast(intent, 0, 0, None)
     }
 
     /// `unregisterReceiver`: drop a dynamic receiver.
@@ -3678,19 +3857,26 @@ pub fn dispatch_with_caller(
                 .and_then(Value::as_binder)
                 .map(|b| b.0)
                 .unwrap_or(0);
-            let actions = value(filter_index)
-                .and_then(Value::as_parcelable)
-                .and_then(|p| p.field(0))
-                .map(string_list)
-                .unwrap_or_default();
-            let categories = value(filter_index)
-                .and_then(Value::as_parcelable)
-                .and_then(|p| p.field(1))
-                .map(string_list)
-                .unwrap_or_default();
+            let filter = receiver_filter_from_parcelable(value(filter_index).and_then(Value::as_parcelable));
             let flags = value(filter_index + 3).and_then(Value::as_int).unwrap_or(0);
-            state.register_receiver(receiver, "", actions, categories, flags);
-            vec![Value::TypedObject(Parcelable::Null)]
+            let stickies = state.matching_sticky_broadcasts(&filter);
+            let reply_intent = stickies
+                .first()
+                .map(IntentFacts::to_parcelable)
+                .unwrap_or(Parcelable::Null);
+            if receiver != 0 {
+                state.register_receiver_with_filter(receiver, "", filter, flags);
+                for sticky in stickies {
+                    state.pending_receivers.push(PendingReceiver {
+                        receiver,
+                        intent: sticky,
+                        result_code: 0,
+                        result_data: None,
+                        ordered: false,
+                    });
+                }
+            }
+            vec![Value::TypedObject(reply_intent)]
         }
         "unregisterReceiver" => {
             let receiver = value(0)
@@ -3701,11 +3887,11 @@ pub fn dispatch_with_caller(
             Vec::new()
         }
         "broadcastIntent" | "broadcastIntentWithFeature" => {
-            let (intent_index, result_index, code_index, data_index) =
+            let (intent_index, result_index, code_index, data_index, sticky_index) =
                 if method.name == "broadcastIntent" {
-                    (1, 3, 4, 5)
+                    (1, 3, 4, 5, 11)
                 } else {
-                    (2, 4, 5, 6)
+                    (2, 4, 5, 6, 14)
                 };
             let intent = intent(intent_index)?;
             let result_to = value(result_index)
@@ -3716,8 +3902,17 @@ pub fn dispatch_with_caller(
             let result_data = value(data_index)
                 .and_then(Value::as_str)
                 .map(str::to_string);
+            let sticky = matches!(value(sticky_index), Some(Value::Bool(true)));
+            if sticky {
+                state.set_sticky_broadcast(intent.clone());
+            }
             let count = state.broadcast(&intent, result_to, result_code, result_data)?;
             vec![Value::Int(count)]
+        }
+        "unbroadcastIntent" => {
+            let intent = intent(1)?;
+            state.remove_sticky_broadcast_intent(&intent);
+            Vec::new()
         }
         "getContentProvider" | "getContentProviderExternal" => {
             // `getContentProvider(IApplicationThread, String callingPackage,

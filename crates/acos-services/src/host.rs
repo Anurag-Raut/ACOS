@@ -563,6 +563,7 @@ pub struct RegistrationScope {
     notification: Option<std::sync::Arc<std::sync::Mutex<crate::declared::NotificationState>>>,
     permission_store: Option<std::sync::Arc<std::sync::Mutex<crate::permissions::PermissionStore>>>,
     pending_intent_fire: Option<FireSender>,
+    battery: Option<std::sync::Arc<std::sync::Mutex<crate::modules::battery::BatteryState>>>,
     /// Index of this scope's overwrite log in [`ServiceHost::overwrites`].
     ///
     /// A module that replaces a `core` name registers the same descriptor, so
@@ -734,6 +735,7 @@ pub struct ServiceHost {
         Option<std::sync::Arc<std::sync::Mutex<crate::capability_prompts::CapabilityPromptState>>>,
     alarm: Option<std::sync::Arc<std::sync::Mutex<crate::alarm_manager::AlarmState>>>,
     picker: Option<std::sync::Arc<std::sync::Mutex<crate::picker_provider::PickerRegistry>>>,
+    battery: Option<std::sync::Arc<std::sync::Mutex<crate::modules::battery::BatteryState>>>,
 }
 
 /// One typed host → guest command queued via [`ServiceHost::push_guest_command`]
@@ -847,6 +849,7 @@ impl ServiceHost {
             prompts: None,
             alarm: None,
             picker: None,
+            battery: None,
         }
     }
 
@@ -1350,6 +1353,7 @@ impl ServiceHost {
             notification: self.notification.as_ref().map(std::sync::Arc::clone),
             permission_store: self.permission_store.as_ref().map(std::sync::Arc::clone),
             pending_intent_fire: self.pending_intent_fire.as_ref().map(std::sync::Arc::clone),
+            battery: self.battery.as_ref().map(std::sync::Arc::clone),
             depth: self.overwrites.len() - 1,
         }
     }
@@ -1499,6 +1503,14 @@ impl ServiceHost {
                 .is_some_and(|now| std::sync::Arc::ptr_eq(before, now))
         }) {
             self.pending_intent_fire = scope.pending_intent_fire.clone();
+        }
+        let battery_unchanged = match (&scope.battery, &self.battery) {
+            (None, None) => true,
+            (Some(before), Some(now)) => std::sync::Arc::ptr_eq(before, now),
+            _ => false,
+        };
+        if !battery_unchanged {
+            self.battery = scope.battery.clone();
         }
         for binder in &freed {
             self.registry.remove(*binder);
@@ -1938,6 +1950,20 @@ impl ServiceHost {
         >,
     ) {
         self.connectivity = state;
+    }
+
+    pub fn set_battery_state(
+        &mut self,
+        state: Option<std::sync::Arc<std::sync::Mutex<crate::modules::battery::BatteryState>>>,
+    ) {
+        self.battery = state;
+    }
+
+    #[must_use]
+    pub fn battery_state(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::modules::battery::BatteryState>>> {
+        self.battery.clone()
     }
 
     /// The state behind the `connectivity` service that is answering right now.
@@ -2587,6 +2613,52 @@ impl ServiceHost {
         let (matched, deliveries) = service.inject_broadcast(intent)?;
         self.deliveries.extend(deliveries);
         Ok(matched)
+    }
+
+    #[must_use]
+    pub fn has_activity_manager(&self) -> bool {
+        self.atms.is_some() || self.entries.contains_key("android.app.IActivityManager")
+    }
+
+    pub fn set_sticky_broadcast(&mut self, intent: crate::ams::IntentFacts) -> Result<()> {
+        let atms = if let Some(atms) = self.atms.clone() {
+            atms
+        } else {
+            let object = self.ensure("android.app.IActivityManager")?;
+            let service = object
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<crate::atms::AtmsService>())
+                .ok_or_else(|| {
+                    ServiceError::Internal("activity service is not an AtmsService".into())
+                })?;
+            service.shared_state()
+        };
+        atms.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ams
+            .set_sticky_broadcast(intent);
+        Ok(())
+    }
+
+    pub fn remove_sticky_broadcast(&mut self, action: &str) -> Result<bool> {
+        let atms = if let Some(atms) = self.atms.clone() {
+            atms
+        } else {
+            let object = self.ensure("android.app.IActivityManager")?;
+            let service = object
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<crate::atms::AtmsService>())
+                .ok_or_else(|| {
+                    ServiceError::Internal("activity service is not an AtmsService".into())
+                })?;
+            service.shared_state()
+        };
+        let removed = atms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ams
+            .remove_sticky_broadcast(action);
+        Ok(removed)
     }
 
     /// Re-point the in-process package manager at `apk_path`.    ///
