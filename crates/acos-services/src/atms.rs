@@ -673,6 +673,9 @@ impl AtmsState {
     /// `AMS.unregisterReceiver` + register would.
     pub fn register_receiver(&mut self, registration: ReceiverRegistration) {
         let receiver = registration.receiver;
+        if receiver == 0 {
+            return;
+        }
         let detail = describe_receiver(&registration);
         if std::env::var_os("ACOS_ATMS_TRACE").is_some() {
             eprintln!("ACOSATMS receiver-registered {detail}");
@@ -2805,14 +2808,34 @@ impl ServiceObject for AtmsService {
                     .unwrap_or(0);
                 let filter = args.get(filter_index).and_then(Value::as_parcelable);
                 let flags = args.get(flags_index).and_then(Value::as_int).unwrap_or(0);
-                state.register_receiver(receiver_registration(
+                let registration = receiver_registration(
                     receiver,
                     package,
                     receiver_id.to_string(),
                     flags,
                     filter,
-                ));
-                vec![Value::TypedObject(Parcelable::Null)]
+                );
+                let parsed_filter = filter_facts(&registration);
+                let stickies = state.ams.matching_sticky_broadcasts(&parsed_filter);
+                let reply_intent = stickies
+                    .first()
+                    .map(crate::ams::IntentFacts::to_parcelable)
+                    .unwrap_or(Parcelable::Null);
+                if receiver != 0 {
+                    state.register_receiver(registration);
+                    for sticky in stickies {
+                        state.ams.pending_receivers.push(crate::ams::PendingReceiver {
+                            receiver,
+                            intent: sticky,
+                            result_code: 0,
+                            result_data: None,
+                            ordered: false,
+                            initial_sticky: true,
+                        });
+                    }
+                    deliveries.extend(take_receiver_deliveries(&mut state));
+                }
+                vec![Value::TypedObject(reply_intent)]
             }
             (AtmsInterface::ActivityManager, "unregisterReceiver") => {
                 // `unregisterReceiver(IIntentReceiver receiver)`: void. Drop the

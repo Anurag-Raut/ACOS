@@ -10,6 +10,7 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.os.BatteryManager;
 import android.os.Bundle;
 import android.util.Log;
 import android.widget.TextView;
@@ -167,6 +168,21 @@ public class MainActivity extends Activity {
         findViewById(R.id.alarm_clock_cancel).setOnClickListener(v -> {
             am.cancel(pi(7, "clock"));
             show("alarm_clock_cancel=done next=" + (am.getNextAlarmClock() == null ? "null" : "present"));
+        });
+        findViewById(R.id.check_battery).setOnClickListener(v -> {
+            Intent sticky = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (sticky == null) {
+                show("battery_sticky=null");
+                return;
+            }
+            int level = sticky.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+            int status = sticky.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+            int plugged = sticky.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1);
+            boolean low = sticky.getBooleanExtra(BatteryManager.EXTRA_BATTERY_LOW, false);
+            BatteryManager bm = getSystemService(BatteryManager.class);
+            int propCap = bm != null ? bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) : -1;
+            boolean bmChg = bm != null && bm.isCharging();
+            show("battery_sticky=present level=" + level + " status=" + status + " plugged=" + plugged + " low=" + low + " prop_cap=" + propCap + " bm_chg=" + bmChg);
         });
     }
 }
