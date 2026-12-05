@@ -7,7 +7,7 @@ use crate::alarm_manager::{
     next_alarm_clock_intent, AlarmRecord, AlarmService, AlarmState, ELAPSED_REALTIME, RTC_WAKEUP,
 };
 use crate::error::{Result, ServiceError};
-use crate::host::{FireSender, ServiceHost, ServiceObject};
+use crate::host::{ServiceHost, ServiceObject};
 use crate::job_info::{
     CONSTRAINT_BATTERY_NOT_LOW, CONSTRAINT_CHARGING, CONSTRAINT_DEVICE_IDLE,
     CONSTRAINT_STORAGE_NOT_LOW,
@@ -178,7 +178,6 @@ impl JobsModuleState {
 pub struct JobsModule {
     profile: Profile,
     state: Option<JobsModuleState>,
-    fire: Option<FireSender>,
 }
 
 impl JobsModule {
@@ -187,7 +186,6 @@ impl JobsModule {
         Self {
             profile: Profile::Off,
             state: None,
-            fire: None,
         }
     }
 
@@ -433,7 +431,6 @@ impl Module for JobsModule {
                     as Box<dyn ServiceObject>,
             },
         );
-        self.fire = host.pending_intent_fire();
         self.state = Some(JobsModuleState {
             jobs,
             alarms,
@@ -447,7 +444,6 @@ impl Module for JobsModule {
 
     fn detach(&mut self, _host: &mut ServiceHost) -> Result<()> {
         self.state = None;
-        self.fire = None;
         self.profile = Profile::Off;
         Ok(())
     }
@@ -558,7 +554,7 @@ impl Module for JobsModule {
                             .to_string(),
                     });
                 };
-                let fire_fn = self.fire.clone().ok_or_else(|| {
+                let atms = host.atms().ok_or_else(|| {
                     rejected("no PendingIntent sender delivery is published on this host")
                 })?;
                 let now_ms = clock_now_ms(target.kind);
@@ -579,19 +575,23 @@ impl Module for JobsModule {
                 } else {
                     None
                 };
-                let sender_kind = host.atms().and_then(|atms| {
-                    atms.lock()
-                        .unwrap_or_else(PoisonError::into_inner)
+                let mut system_extras = std::collections::BTreeMap::new();
+                system_extras.insert(EXTRA_ALARM_COUNT.to_string(), crate::ams::Extra::Int(1));
+                let (sender_kind, evidence) = {
+                    let mut guard = atms.lock().unwrap_or_else(PoisonError::into_inner);
+                    let sender_kind = guard
                         .ams
                         .intent_senders
                         .record(sender.0)
-                        .map(|record| record.kind)
-                });
-                let mut fill_in = crate::ams::IntentFacts::default();
-                fill_in
-                    .extras
-                    .insert(EXTRA_ALARM_COUNT.to_string(), crate::ams::Extra::Int(1));
-                let evidence = fire_fn(sender.0, 0, Some(fill_in))?;
+                        .map(|record| record.kind);
+                    let evidence = guard.ams.send_pending_intent_with_system_extras(
+                        sender.0,
+                        0,
+                        crate::pending_intent::FillIn::None,
+                        &system_extras,
+                    )?;
+                    (sender_kind, evidence)
+                };
                 let matched_receivers = match (sender_kind, &evidence.outcome) {
                     (Some(TYPE_BROADCAST), Ok(count)) => Some(*count),
                     _ => None,
@@ -1161,7 +1161,7 @@ mod tests {
         assert_eq!(fired_clock["delivered"], true);
         assert_eq!(fired_clock["repeating"], false);
         assert!(fired_clock["next_trigger_at_ms"].is_null());
-        assert_eq!(fired_clock["fill_in_ignored"], true);
+        assert_eq!(fired_clock["fill_in_ignored"], false);
         assert!(host
             .alarm_state()
             .unwrap()
@@ -1634,6 +1634,124 @@ mod tests {
             bounded_event_string(&format!("a{}", "é".repeat(MAX_EVENT_STRING_BYTES))).len(),
             MAX_EVENT_STRING_BYTES - 1
         );
+    }
+
+    #[test]
+    fn immutable_alarm_sender_receives_alarm_count_system_extra() {
+        let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
+        let _uid = CallingUidGuard::set(uid as u32);
+        registry
+            .attach(
+                &mut host,
+                MODULE_ID,
+                Profile::Scripted,
+                &ModuleConfig::default(),
+            )
+            .expect("attach");
+        let recv = register_dynamic_receiver(&mut host, &pkg, "dev.acos.IMMUTABLE_ALARM", 0x8a);
+        let sender = make_broadcast_sender(
+            &mut host,
+            &pkg,
+            61,
+            FLAG_IMMUTABLE,
+            "dev.acos.IMMUTABLE_ALARM",
+        );
+        let now = i64::try_from(crate::intents::now_ms()).unwrap();
+        transact_set_alarm(
+            &mut host,
+            &pkg,
+            RTC_WAKEUP,
+            now + 120_000,
+            0,
+            Some(sender),
+            None,
+            None,
+            None,
+        );
+        let _ = host.take_deliveries();
+        let atms = host.atms().unwrap();
+        atms.lock().unwrap().ams.pending_receivers.clear();
+
+        let fired = registry
+            .control(&mut host, MODULE_ID, "fire", &json!({ "package": pkg }))
+            .expect("fire immutable alarm");
+        assert_eq!(fired["delivered"], true);
+        assert_eq!(fired["fill_in_ignored"], false);
+
+        {
+            let guard = atms.lock().unwrap();
+            let delivered = guard
+                .ams
+                .pending_receivers
+                .iter()
+                .find(|r| r.receiver == recv.0)
+                .expect("immutable alarm broadcast reaches the receiver");
+            assert_eq!(
+                delivered.intent.extras.get(EXTRA_ALARM_COUNT),
+                Some(&crate::ams::Extra::Int(1))
+            );
+            assert_eq!(
+                delivered.intent.action.as_deref(),
+                Some("dev.acos.IMMUTABLE_ALARM")
+            );
+            let rec = guard.ams.intent_senders.record_cloned(sender.0).unwrap();
+            let send = rec.sends.last().unwrap();
+            assert!(!send.fill_in_ignored);
+            assert_eq!(
+                send.intent.extras.get(EXTRA_ALARM_COUNT),
+                Some(&crate::ams::Extra::Int(1))
+            );
+        }
+        let deliveries = host.take_deliveries();
+        assert!(deliveries.iter().any(|d| d.target == recv));
+    }
+
+    #[test]
+    fn detach_then_teardown_releases_surviving_listener_ref_once() {
+        let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
+        let _uid = CallingUidGuard::set(uid as u32);
+        registry
+            .attach_live(
+                &mut host,
+                MODULE_ID,
+                Profile::Scripted,
+                &ModuleConfig::default(),
+            )
+            .expect("hot attach");
+        let listener = BinderId(crate::host::GUEST_BINDER_TAG | 0x93);
+        transact_set_alarm(
+            &mut host,
+            &pkg,
+            ELAPSED_REALTIME,
+            90_000,
+            0,
+            None,
+            Some(listener),
+            Some("teardown-listener"),
+            None,
+        );
+        assert_eq!(host.held_refs(listener), 1);
+        registry
+            .detach_live(&mut host, MODULE_ID)
+            .expect("hot detach");
+        assert_eq!(host.held_refs(listener), 1);
+        let _ = host.take_released_binders();
+
+        let released = host.release_all_refs();
+        assert_eq!(released.iter().filter(|id| **id == listener).count(), 1);
+        assert_eq!(host.held_refs(listener), 0);
+        let freed = host.take_released_binders();
+        assert_eq!(freed.iter().filter(|id| **id == listener).count(), 1);
+        let alarms = host.alarm_state().unwrap();
+        {
+            let mut guard = alarms.lock().unwrap();
+            assert!(!guard.refs.holds(listener));
+            assert!(guard.refs.drain_released().is_empty());
+        }
+
+        assert!(host.release_all_refs().is_empty());
+        host.drain_alarm_released_refs();
+        assert!(host.take_released_binders().is_empty());
     }
 
     #[test]
