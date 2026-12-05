@@ -445,6 +445,7 @@ pub enum FinalizedRun {
         job_id: i32,
         component: String,
         is_stop: bool,
+        constraints: RunConstraintContext,
     },
     Aborted {
         job_id: i32,
@@ -1277,6 +1278,7 @@ pub fn finalize_exec(
                         job_id: exec.job_key.job_id,
                         component: component.clone(),
                         is_stop: ctl_op == "stop",
+                        constraints: exec.constraints.clone(),
                     };
                     match (&exec.phase, shared, service_binder) {
                         (ExecPhase::Starting, true, Some(service_binder)) => {
@@ -1529,14 +1531,12 @@ impl JobCallbackNode {
         Some(exec)
     }
 
-    fn record_async_completion(
+    fn apply_exec_outcome(
         &self,
-        exec: JobExecution,
+        exec: &JobExecution,
         wants_reschedule: bool,
-        stopped: bool,
-    ) {
-        let now_ms = crate::intents::now_ms();
-        let (reschedule, rearm) = match &self.jobs {
+    ) -> (Option<RescheduleOutcome>, Option<RearmOutcome>) {
+        match &self.jobs {
             Some(jobs) => apply_generation_outcome(
                 jobs,
                 exec.job_key.uid,
@@ -1545,10 +1545,19 @@ impl JobCallbackNode {
                 exec.seq,
                 wants_reschedule,
                 exec.periodic,
-                now_ms,
+                crate::intents::now_ms(),
             ),
             None => (None, None),
-        };
+        }
+    }
+
+    fn record_async_completion(
+        &self,
+        exec: JobExecution,
+        wants_reschedule: bool,
+        stopped: bool,
+    ) {
+        let (reschedule, rearm) = self.apply_exec_outcome(&exec, wants_reschedule);
         let completion = AsyncCompletion {
             uid: exec.job_key.uid,
             namespace: exec.job_key.namespace,
@@ -1640,6 +1649,10 @@ impl JobCallbackNode {
             == ExecPhase::Stopping {
                 origin: StopOrigin::ExplicitStop,
             };
+        let start_timeout = exec.phase
+            == ExecPhase::Stopping {
+                origin: StopOrigin::StartTimeout,
+            };
         if !matches!(exec.phase, ExecPhase::Finished { .. }) {
             exec.phase = ExecPhase::Stopped {
                 wants_reschedule: reschedule,
@@ -1653,10 +1666,11 @@ impl JobCallbackNode {
             return Ok(());
         };
         drop(guard);
-        if !explicit {
-            return Ok(());
+        if explicit {
+            self.record_async_completion(exec, reschedule, true);
+        } else if start_timeout && reschedule {
+            self.apply_exec_outcome(&exec, true);
         }
-        self.record_async_completion(exec, reschedule, true);
         Ok(())
     }
 

@@ -78,6 +78,7 @@ pub struct JobInfoFacts {
     pub required_network_capabilities: i64,
     pub forbidden_network_capabilities: i64,
     pub required_network_transports: i64,
+    pub network_request_opaque: bool,
     /// `getEstimatedNetworkDownloadBytes()`.
     pub network_download_bytes: i64,
     /// `getEstimatedNetworkUploadBytes()`.
@@ -231,9 +232,7 @@ pub fn read_job_info(parcel: &mut Parcel, last_arg: bool) -> Result<ParsedJobInf
                 match resume {
                     Some(position) => {
                         parcel.set_data_position(position);
-                        facts.required_network_capabilities =
-                            (1i64 << crate::connectivity::CAP_INTERNET)
-                            | (1i64 << crate::connectivity::CAP_VALIDATED);
+                        facts.network_request_opaque = true;
                     }
                     None => return Err(error),
                 }
@@ -416,6 +415,62 @@ mod tests {
     }
 
     #[test]
+    fn undecodable_network_request_is_marked_opaque_instead_of_unconstrained() {
+        let mut parcel = Parcel::new();
+        parcel.write_int32(9);
+        parcel.write_int32(-1);
+        parcel.write_int32(-1);
+        parcel.write_int32(0);
+        parcel.write_string16("android.content.ComponentName").unwrap();
+        parcel.write_string16("dev.acos.app").unwrap();
+        parcel.write_string16("dev.acos.app.CellJob").unwrap();
+        parcel.write_int32(0);
+        parcel.write_int32(0);
+        parcel.write_int32(-1);
+        parcel.write_int64(0);
+        parcel.write_int64(0);
+        parcel.write_int32(1);
+        parcel.write_int64(1i64 << crate::connectivity::CAP_INTERNET);
+        parcel.write_int64(0);
+        parcel.write_int64(1);
+        parcel.write_int32(0);
+        parcel.write_int32(0);
+        parcel.write_string16("android.net.TelephonyNetworkSpecifier").unwrap();
+        parcel.write_int32(3);
+        parcel.write_int64(-1);
+        parcel.write_int64(-1);
+        parcel.write_int64(-1);
+        parcel.write_int64(0);
+        parcel.write_int64(0);
+        parcel.write_int32(0);
+        parcel.write_int32(0);
+        parcel.write_int64(0);
+        parcel.write_int64(0);
+        parcel.write_int64(30_000);
+        parcel.write_int32(1);
+        parcel.write_int32(0);
+        parcel.write_int32(0);
+        parcel.write_int32(0);
+        parcel.write_int32(0);
+        parcel.write_int32(0);
+
+        let bytes = parcel.marshall();
+        let mut forward = Parcel::new();
+        forward.unmarshall(&bytes);
+        assert!(read_job_info(&mut forward, false).is_err());
+
+        let mut read_back = Parcel::new();
+        read_back.unmarshall(&bytes);
+        let parsed = read_job_info(&mut read_back, true).expect("recovers past the request");
+        assert!(parsed.facts.has_network_request);
+        assert!(parsed.facts.network_request_opaque);
+        assert_eq!(parsed.facts.required_network_capabilities, 0);
+        assert_eq!(parsed.facts.required_network_transports, 0);
+        assert_eq!(parsed.facts.initial_backoff_ms, 30_000);
+        assert_eq!(parsed.raw, bytes);
+    }
+
+    #[test]
     fn a_truncated_payload_is_a_structured_error() {
         let mut parcel = Parcel::new();
         write_job_info(&mut parcel, 1, ("p", "p.J"), false);
@@ -512,6 +567,7 @@ mod tests {
                     "dev.acos.fixtures.jobsprobe.ProbeJobService"
                 );
                 assert_eq!(parsed.facts.has_network_request, expected_net);
+                assert!(!parsed.facts.network_request_opaque);
                 assert_eq!(parsed.facts.min_latency_ms, expected_latency);
                 assert_eq!(parsed.raw, bytes);
                 assert_eq!(parcel.data_position(), parcel.data_size());
