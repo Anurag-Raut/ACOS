@@ -939,21 +939,20 @@ pub fn plan_stop(
                 module: "system.jobs",
                 detail: format!("job {job_id} is not currently running"),
             })?;
-        let (key, params) = {
+        let key = {
             let exec = guard
                 .execs
-                .get_mut(&exec_id)
+                .get(&exec_id)
                 .ok_or_else(|| ServiceError::Internal("job execution vanished".into()))?;
-            exec.phase = ExecPhase::Stopping {
-                origin: StopOrigin::ExplicitStop,
-            };
-            exec.async_running = false;
-            exec.stop_reason = stop_reason;
-            exec.internal_stop_reason = internal_stop_reason;
-            exec.debug_stop_reason = Some(debug_reason.to_string());
-            exec.waiter = JobExecWait::new();
-            let params = build_job_parameters(exec)?;
-            ((exec.package.clone(), exec.class.clone()), params)
+            if exec.phase != ExecPhase::Running {
+                return Err(ServiceError::ModuleRejected {
+                    module: "system.jobs",
+                    detail: format!(
+                        "job {job_id} is still starting; wait for its `run` to settle before calling `stop`"
+                    ),
+                });
+            }
+            (exec.package.clone(), exec.class.clone())
         };
         let service_binder = guard
             .bindings
@@ -963,6 +962,35 @@ pub fn plan_stop(
                 module: "system.jobs",
                 detail: format!("job {job_id} is still binding and has no IJobService binder yet"),
             })?;
+        let params = {
+            let exec = guard
+                .execs
+                .get_mut(&exec_id)
+                .ok_or_else(|| ServiceError::Internal("job execution vanished".into()))?;
+            let previous = (
+                exec.stop_reason,
+                exec.internal_stop_reason,
+                exec.debug_stop_reason.take(),
+            );
+            exec.stop_reason = stop_reason;
+            exec.internal_stop_reason = internal_stop_reason;
+            exec.debug_stop_reason = Some(debug_reason.to_string());
+            let params = match build_job_parameters(exec) {
+                Ok(params) => params,
+                Err(err) => {
+                    exec.stop_reason = previous.0;
+                    exec.internal_stop_reason = previous.1;
+                    exec.debug_stop_reason = previous.2;
+                    return Err(err);
+                }
+            };
+            exec.phase = ExecPhase::Stopping {
+                origin: StopOrigin::ExplicitStop,
+            };
+            exec.async_running = false;
+            exec.waiter = JobExecWait::new();
+            params
+        };
         let waiter = guard
             .execs
             .get(&exec_id)

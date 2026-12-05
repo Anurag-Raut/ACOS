@@ -2544,6 +2544,64 @@ mod tests {
     }
 
     #[test]
+    fn stop_while_starting_is_rejected_and_run_still_settles() {
+        let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
+        let _app_thread = setup_job_exec_fixture(&mut host, &mut registry, &pkg, uid, 20);
+
+        let plan = registry
+            .control(&mut host, MODULE_ID, "run", &json!({"job_id": 20}))
+            .unwrap();
+        let exec_id = plan["_pending_exec_id"].as_u64().unwrap();
+        let d = host.take_deliveries();
+        let mut bind_parcel = d[1].data.clone();
+        bind_parcel.set_data_position(0);
+        bind_parcel
+            .enforce_interface(crate::service_bind::APP_THREAD)
+            .unwrap();
+        let token = bind_parcel.read_strong_binder().unwrap().unwrap();
+        let job_service = BinderId(crate::host::GUEST_BINDER_TAG | 0x77);
+        publish_job_service(&mut host, token, job_service);
+        let start = host.take_deliveries();
+        assert_eq!(start.len(), 1);
+        assert_eq!(start[0].method, "startJob");
+        let cb = read_start_or_stop_params(&start[0])
+            .field(5)
+            .and_then(crate::value::Value::as_binder)
+            .unwrap();
+
+        let run_waiter = host.job_exec_wait(exec_id).unwrap();
+        assert!(!run_waiter.status().settled);
+
+        let err = registry
+            .control(&mut host, MODULE_ID, "stop", &json!({"job_id": 20}))
+            .expect_err("stop while starting must be rejected");
+        match err {
+            ServiceError::ModuleRejected { module, detail } => {
+                assert_eq!(module, "system.jobs");
+                assert!(detail.contains("still starting"), "{detail}");
+            }
+            other => panic!("unexpected error {other:?}"),
+        }
+        assert!(host.take_deliveries().is_empty());
+        {
+            let bind = host.job_bind_state().unwrap();
+            let guard = bind.lock().unwrap();
+            assert_eq!(
+                guard.execs[&exec_id].phase,
+                crate::job_bind::ExecPhase::Starting
+            );
+        }
+        let waiter_after = host.job_exec_wait(exec_id).unwrap();
+        assert!(!waiter_after.status().settled);
+
+        call_job_callback_bool(&mut host, cb, crate::job_bind::CODE_CB_ACK_START, 20, false);
+        assert!(run_waiter.status().settled);
+        let out = finalize_exec(&mut host, exec_id, "run", false, false).unwrap();
+        assert_eq!(out["ran"], true);
+        assert_eq!(out["outcome"], "finished");
+    }
+
+    #[test]
     fn timeout_unsupported_callback_unknown_args_and_detach_cleanup() {
         let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
         let _app_thread = setup_job_exec_fixture(&mut host, &mut registry, &pkg, uid, 20);
