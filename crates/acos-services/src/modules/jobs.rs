@@ -2544,6 +2544,84 @@ mod tests {
     }
 
     #[test]
+    fn stop_after_ack_start_before_run_finalizes_is_rejected_then_succeeds() {
+        let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
+        let _app_thread = setup_job_exec_fixture(&mut host, &mut registry, &pkg, uid, 21);
+
+        let plan = registry
+            .control(&mut host, MODULE_ID, "run", &json!({"job_id": 21}))
+            .unwrap();
+        let exec_id = plan["_pending_exec_id"].as_u64().unwrap();
+        let d = host.take_deliveries();
+        let mut bind_parcel = d[1].data.clone();
+        bind_parcel.set_data_position(0);
+        bind_parcel
+            .enforce_interface(crate::service_bind::APP_THREAD)
+            .unwrap();
+        let token = bind_parcel.read_strong_binder().unwrap().unwrap();
+        let job_service = BinderId(crate::host::GUEST_BINDER_TAG | 0x78);
+        publish_job_service(&mut host, token, job_service);
+        let start = host.take_deliveries();
+        assert_eq!(start.len(), 1);
+        let cb = read_start_or_stop_params(&start[0])
+            .field(5)
+            .and_then(crate::value::Value::as_binder)
+            .unwrap();
+
+        let run_waiter = host.job_exec_wait(exec_id).unwrap();
+        call_job_callback_bool(&mut host, cb, crate::job_bind::CODE_CB_ACK_START, 21, true);
+        assert!(run_waiter.status().settled);
+        {
+            let bind = host.job_bind_state().unwrap();
+            let guard = bind.lock().unwrap();
+            assert_eq!(
+                guard.execs[&exec_id].phase,
+                crate::job_bind::ExecPhase::Running
+            );
+        }
+
+        let err = registry
+            .control(&mut host, MODULE_ID, "stop", &json!({"job_id": 21}))
+            .expect_err("stop before run finalizes must be rejected");
+        match err {
+            ServiceError::ModuleRejected { module, detail } => {
+                assert_eq!(module, "system.jobs");
+                assert!(detail.contains("has not finalized"), "{detail}");
+            }
+            other => panic!("unexpected error {other:?}"),
+        }
+        assert!(host.take_deliveries().is_empty());
+        {
+            let bind = host.job_bind_state().unwrap();
+            let guard = bind.lock().unwrap();
+            let exec = &guard.execs[&exec_id];
+            assert_eq!(exec.phase, crate::job_bind::ExecPhase::Running);
+            assert!(!exec.async_running);
+        }
+        assert_eq!(host.held_refs(job_service), 1);
+
+        let out = finalize_exec(&mut host, exec_id, "run", false, false).unwrap();
+        assert_eq!(out["ran"], true);
+        assert_eq!(out["outcome"], "running");
+        assert_eq!(out["ongoing"], true);
+        assert!(host.take_deliveries().is_empty());
+
+        let stop_plan = registry
+            .control(&mut host, MODULE_ID, "stop", &json!({"job_id": 21, "reason": "user"}))
+            .unwrap();
+        let stop_exec = stop_plan["_pending_exec_id"].as_u64().unwrap();
+        assert_eq!(stop_exec, exec_id);
+        let stop_d = host.take_deliveries();
+        assert_eq!(stop_d.len(), 1);
+        assert_eq!(stop_d[0].method, "stopJob");
+        call_job_callback_bool(&mut host, cb, crate::job_bind::CODE_CB_ACK_STOP, 21, false);
+        let stop_res = finalize_exec(&mut host, stop_exec, "stop", false, false).unwrap();
+        assert_eq!(stop_res["stopped"], true);
+        assert_eq!(stop_res["outcome"], "stopped");
+        assert_eq!(host.held_refs(job_service), 0);
+    }
+
+    #[test]
     fn stop_while_starting_is_rejected_and_run_still_settles() {
         let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
         let _app_thread = setup_job_exec_fixture(&mut host, &mut registry, &pkg, uid, 20);
