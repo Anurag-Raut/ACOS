@@ -3,18 +3,18 @@
 `docs/explorer/explorer.html` is ONE hand-maintained, self-contained offline file (zero external CDNs/scripts, no generator, no build step, no server).
 Structure: header comment, `<style>`, 3-pane Obsidian-style Architecture Explorer markup, `<script type="application/json" id="app-data">` (DATA), and one `<script>` containing the `<canvas>` 2D hierarchical Tree + optional Force graph engine, flow animator, and reading-pane renderer. Opens directly via `file://`.
 
-## Current Snapshot (ACOS `v0.6.2` / `f33c86aae`)
+## Current Snapshot (ACOS `v0.6.3` / `d5a7138f7`)
 - **Zero file/crate/symbol bloat:** Keeps lightweight, non-drillable `repo_refs` (`Where it lives in code`) only as quiet monospace pointers inside Component/Concept notes and Flow stages — no raw `.rs` file trees or symbol dumps.
 - **3-level conceptual hierarchy (`Tree` default, `Force` optional):**
   - `L0 · System`: 8 active Domains across 4 labeled architectural layers (`Layer 1 · Entry & Contract` → `Layer 2 · Prepare & Verify` → `Layer 3 · Session & Guest` → `Layer 4 · OS Bridge & Host-Shared`) with optional `Flat Components`, `Show Frozen (Rust VM)`, and `Show Deferred` toggles in `⚙`.
   - `L1 · Domain`: In **Tree** mode, a dashed `"Inside: <Domain>"` boundary holding its Components top-to-bottom, with external 1-hop Upstream/Downstream context outside the boundary; scoped **Force** views show the internal Components and omit external neighbors.
   - `L2 · Component`: In **Tree** mode, a dashed `"Inside: <Component>"` boundary holding its 3–5 internal Sub-Concepts arranged as a topological mini-flow with `leads to` edges, clickable ADR pills along the bottom, and external 1-hop Upstream/Downstream Components outside; scoped **Force** views show the internal Sub-Concepts and ADRs and omit external neighbors.
 - **Minimalist Obsidian-style workspace:** Dark-first theme (default) + Light theme toggle (`localStorage`), collapsible & drag-resizable left Concepts sidebar (`▸ Architecture`, `▸ Guided Flows`, `▸ Decisions (ADRs)`, `▸ Glossary` — all collapsed by default, `Hide Frozen (Rust VM)` checked by default), and structured Markdown reading pane with collapsed `<details>` drawers by default + `Expand all / Collapse all`.
-- **Verified knowledge base (`v0.6.2` / `f33c86aae`):**
+- **Verified knowledge base (`v0.6.3` / `d5a7138f7`):**
   - 10 domains (8 active + 1 frozen + 1 deferred), 21 components (19 active + 1 frozen + 1 planned), 79 sub-concepts (`concepts[]`, 3–5 per component), 32 directional relationships
   - 23 real ADRs (`DECISIONS.md`, `docs/internals/decisions.md`, and `legacy/docs/DECISION_ART_RUNTIME.md`)
   - 7 interactive Guided Flows (`agent-path`, `agent-loop`, `host-shared-services`, `capability-prompts-hot-attach`, `scenario-verifier`, `binder-ipc`, `apk-ingest`) with animated data pulses & bottom step bar
-  - 78 canonical Glossary terms aligned with `docs/internals/glossary.md`, backed by 176 YAML scenarios in `scenarios/`
+  - 81 canonical Glossary terms aligned with `docs/internals/glossary.md`, backed by 246 YAML scenarios in `scenarios/` (including `intents.open_url`, host-backed `PickerProvider`, Play Services honest-absent `gms_probed` diagnostics, and `JobScheduler` / `AlarmManager` core)
 
 ## Maintenance Rules for Future Agents
 1. Keep `docs/explorer/explorer.html` completely self-contained (zero external CDNs/scripts, zero build tools or generator scripts left in the repo).
