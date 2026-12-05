@@ -183,16 +183,10 @@ pub const CALLBACK_BLK_CHANGED: i32 = 11;
 /// `android.os.IMessenger`'s only transaction (`send`, `oneway`).
 pub const IMESSENGER_SEND: u32 = 1;
 
-/// The capabilities bitfield of the emulated default network.
 #[must_use]
-pub fn default_capabilities_bits() -> i64 {
+pub fn capabilities_bits_for(validated: bool) -> i64 {
     let mut bits = 0i64;
-    // SPIKE-NET (ADR-0030 gate): with pasta attached the session has a real,
-    // NATed interface, so the network is reported as validated and apps'
-    // `isInternetReachable` / ConnectivityManager checks pass. Off by default:
-    // the sandbox has no sockets at all, and claiming VALIDATED there would be
-    // a lie.
-    let mut caps: Vec<u32> = vec![
+    let mut caps = vec![
         CAP_NOT_METERED,
         CAP_INTERNET,
         CAP_NOT_RESTRICTED,
@@ -203,16 +197,19 @@ pub fn default_capabilities_bits() -> i64 {
         CAP_NOT_CONGESTED,
         CAP_NOT_SUSPENDED,
         CAP_NOT_VCN_MANAGED,
-    ]
-    .into_iter()
-    .collect();
-    if spike_net_enabled() {
+    ];
+    if validated {
         caps.push(CAP_VALIDATED);
     }
     for cap in caps {
         bits |= 1i64 << cap;
     }
     bits
+}
+
+#[must_use]
+pub fn default_capabilities_bits() -> i64 {
+    capabilities_bits_for(spike_net_enabled())
 }
 
 /// Does this session have a real network?
@@ -310,14 +307,56 @@ pub struct RequestRecord {
 }
 
 /// `IConnectivityManager` state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectivitySource {
+    None,
+    CoreDefault,
+    NetworkModule,
+}
+
+impl ConnectivitySource {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::CoreDefault => "core",
+            Self::NetworkModule => "network",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectivitySnapshot {
+    pub source: ConnectivitySource,
+    pub connected: bool,
+    pub offline: bool,
+    pub capabilities_bits: i64,
+    pub internet: bool,
+    pub validated: bool,
+    pub not_metered: bool,
+    pub not_roaming: bool,
+}
+
+impl ConnectivitySnapshot {
+    #[must_use]
+    pub const fn none() -> Self {
+        Self {
+            source: ConnectivitySource::None,
+            connected: false,
+            offline: false,
+            capabilities_bits: 0,
+            internet: false,
+            validated: false,
+            not_metered: false,
+            not_roaming: false,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct ConnectivityState {
-    /// Is there a default network at all? `false` while the `network` module's
-    /// `offline` control is in effect (NET6): `getActiveNetwork()` answers
-    /// `null`, every registered callback got `onLost`, and a new registration
-    /// gets no `onAvailable` until `online` restores it — exactly the state
-    /// Android presents when the only network is lost.
     pub default_up: bool,
+    pub network_module: bool,
     /// Recorded proxy lookups (`Network` presence marker).
     pub proxy_lookups: u32,
     /// Live requests, in registration order.
@@ -342,6 +381,43 @@ impl ConnectivityState {
             next_request_id: 1,
             default_up: true,
             ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub fn new_network_module() -> Self {
+        Self {
+            next_request_id: 1,
+            default_up: true,
+            network_module: true,
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> ConnectivitySnapshot {
+        let has_network_module = self.network_module || spike_net_enabled();
+        let source = if has_network_module {
+            ConnectivitySource::NetworkModule
+        } else {
+            ConnectivitySource::CoreDefault
+        };
+        let connected = self.default_up;
+        let capabilities_bits = if connected {
+            capabilities_bits_for(has_network_module)
+        } else {
+            0
+        };
+        let has_cap = |bit: u32| connected && (capabilities_bits & (1i64 << bit)) != 0;
+        ConnectivitySnapshot {
+            source,
+            connected,
+            offline: !connected,
+            capabilities_bits,
+            internet: has_cap(CAP_INTERNET),
+            validated: has_cap(CAP_VALIDATED),
+            not_metered: has_cap(CAP_NOT_METERED),
+            not_roaming: has_cap(CAP_NOT_ROAMING),
         }
     }
 

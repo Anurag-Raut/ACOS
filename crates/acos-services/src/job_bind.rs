@@ -8,7 +8,9 @@ use crate::a11y_bind::default_compat_info;
 use crate::error::{Result, ServiceError};
 use crate::host::{CallResult, PendingDelivery, ServiceHost, ServiceObject};
 use crate::job_info::extract_bundles;
-use crate::job_scheduler::{JobRecord, JobState, PERMISSION_BIND_JOB_SERVICE};
+use crate::job_scheduler::{
+    JobRecord, JobState, RearmOutcome, RescheduleOutcome, PERMISSION_BIND_JOB_SERVICE,
+};
 use crate::parcelable;
 use crate::pms::{AppInfo, ServiceInfo};
 use crate::service_bind::{
@@ -80,9 +82,22 @@ pub enum ExecPhase {
     Stopped { wants_reschedule: bool },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RunConstraintContext {
+    pub satisfied: Vec<String>,
+    pub unsatisfied: Vec<String>,
+    pub unknown: Vec<String>,
+    pub forced: Vec<String>,
+    pub deadline_overridden: bool,
+    pub battery_source: String,
+    pub connectivity_source: String,
+    pub provide_network: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct JobExecStatus {
     pub settled: bool,
+    pub terminal: bool,
     pub aborted: bool,
     pub guest_exited: bool,
 }
@@ -107,10 +122,19 @@ impl JobExecWait {
         cv.notify_all();
     }
 
+    pub fn mark_terminal(&self) {
+        let (lock, cv) = &*self.inner;
+        let mut status = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        status.settled = true;
+        status.terminal = true;
+        cv.notify_all();
+    }
+
     pub fn mark_aborted(&self, guest_exited: bool) {
         let (lock, cv) = &*self.inner;
         let mut status = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         status.aborted = true;
+        status.terminal = true;
         status.guest_exited |= guest_exited;
         status.settled = true;
         cv.notify_all();
@@ -133,6 +157,19 @@ impl JobExecWait {
         }
         let (guard, _) = cv
             .wait_timeout_while(guard, timeout, |s| !s.settled)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clone()
+    }
+
+    #[must_use]
+    pub fn wait_terminal_timeout(&self, timeout: Duration) -> JobExecStatus {
+        let (lock, cv) = &*self.inner;
+        let guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.terminal {
+            return guard.clone();
+        }
+        let (guard, _) = cv
+            .wait_timeout_while(guard, timeout, |s| !s.terminal)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.clone()
     }
@@ -174,6 +211,7 @@ pub struct JobExecution {
     pub stop_reason: i32,
     pub internal_stop_reason: i32,
     pub debug_stop_reason: Option<String>,
+    pub constraints: RunConstraintContext,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,6 +225,9 @@ pub struct AsyncCompletion {
     pub wants_reschedule: bool,
     pub periodic: bool,
     pub stopped: bool,
+    pub reschedule: Option<RescheduleOutcome>,
+    pub rearm: Option<RearmOutcome>,
+    pub constraints: RunConstraintContext,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -375,6 +416,9 @@ pub enum FinalizedRun {
         component: String,
         wants_reschedule: bool,
         periodic: bool,
+        reschedule: Option<RescheduleOutcome>,
+        rearm: Option<RearmOutcome>,
+        constraints: RunConstraintContext,
     },
     Running {
         uid: i32,
@@ -382,6 +426,7 @@ pub enum FinalizedRun {
         job_id: i32,
         package: String,
         component: String,
+        constraints: RunConstraintContext,
     },
     Stopped {
         uid: i32,
@@ -392,6 +437,9 @@ pub enum FinalizedRun {
         component: String,
         wants_reschedule: bool,
         periodic: bool,
+        reschedule: Option<RescheduleOutcome>,
+        rearm: Option<RearmOutcome>,
+        constraints: RunConstraintContext,
     },
     TimedOut {
         job_id: i32,
@@ -457,6 +505,17 @@ pub fn build_job_parameters(exec: &JobExecution) -> Result<Parcelable> {
     let (extras, transient_extras) = extract_bundles(&exec.raw_job)?;
     let is_expedited = (exec.flags & FLAG_EXPEDITED) != 0;
     let is_user_initiated = (exec.flags & FLAG_USER_INITIATED) != 0;
+    let network_field = if exec.constraints.provide_network {
+        Value::Cond {
+            present: true,
+            values: vec![Value::Parcelable(crate::connectivity::network_parcelable())],
+        }
+    } else {
+        Value::Cond {
+            present: false,
+            values: vec![],
+        }
+    };
     Ok(Parcelable::ordered(
         "android.app.job.JobParameters",
         vec![
@@ -469,15 +528,12 @@ pub fn build_job_parameters(exec: &JobExecution) -> Result<Parcelable> {
                 values: vec![],
             },
             Value::Binder(Some(BinderId(exec.callback_binder))),
-            Value::Int(0),
+            Value::Int(i32::from(exec.constraints.deadline_overridden)),
             Value::Bool(is_expedited),
             Value::Bool(is_user_initiated),
             Value::List(None),
             Value::StringArray(None),
-            Value::Cond {
-                present: false,
-                values: vec![],
-            },
+            network_field,
             Value::Int(exec.stop_reason),
             Value::Int(exec.internal_stop_reason),
             Value::Str(exec.debug_stop_reason.clone()),
@@ -618,6 +674,15 @@ pub fn plan_run(
     bind: &Arc<Mutex<JobBindState>>,
     record: &JobRecord,
 ) -> Result<(u64, JobExecWait)> {
+    plan_run_with_constraints(host, bind, record, RunConstraintContext::default())
+}
+
+pub fn plan_run_with_constraints(
+    host: &mut ServiceHost,
+    bind: &Arc<Mutex<JobBindState>>,
+    record: &JobRecord,
+    constraints: RunConstraintContext,
+) -> Result<(u64, JobExecWait)> {
     let package = record.facts.service_package.clone();
     let class = record.facts.service_class.clone();
     check_dispatchable(record)?;
@@ -704,6 +769,7 @@ pub fn plan_run(
         stop_reason: STOP_REASON_UNDEFINED,
         internal_stop_reason: INTERNAL_STOP_REASON_UNKNOWN,
         debug_stop_reason: None,
+        constraints,
     };
 
     let plan_result: Result<Vec<PendingDelivery>> = (|| {
@@ -1055,6 +1121,35 @@ fn retire_exec_by_id(
     }
 }
 
+fn apply_generation_outcome(
+    jobs: &Arc<Mutex<JobState>>,
+    uid: i32,
+    namespace: Option<&str>,
+    job_id: i32,
+    seq: u64,
+    wants_reschedule: bool,
+    periodic: bool,
+    now_ms: u64,
+) -> (Option<RescheduleOutcome>, Option<RearmOutcome>) {
+    let mut guard = jobs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if wants_reschedule {
+        (
+            guard.record_reschedule(uid, namespace, job_id, seq, now_ms),
+            None,
+        )
+    } else if periodic {
+        (
+            None,
+            guard.rearm_periodic(uid, namespace, job_id, seq, now_ms),
+        )
+    } else {
+        guard.cancel_if_seq(uid, namespace, job_id, seq);
+        (None, None)
+    }
+}
+
 fn terminal_run(exec: &JobExecution, component: String) -> Option<FinalizedRun> {
     match exec.phase {
         ExecPhase::Finished { wants_reschedule } => Some(FinalizedRun::Finished {
@@ -1066,6 +1161,9 @@ fn terminal_run(exec: &JobExecution, component: String) -> Option<FinalizedRun> 
             component,
             wants_reschedule,
             periodic: exec.periodic,
+            reschedule: None,
+            rearm: None,
+            constraints: exec.constraints.clone(),
         }),
         ExecPhase::Stopped { wants_reschedule } => Some(FinalizedRun::Stopped {
             uid: exec.job_key.uid,
@@ -1076,6 +1174,9 @@ fn terminal_run(exec: &JobExecution, component: String) -> Option<FinalizedRun> 
             component,
             wants_reschedule,
             periodic: exec.periodic,
+            reschedule: None,
+            rearm: None,
+            constraints: exec.constraints.clone(),
         }),
         ExecPhase::Binding
         | ExecPhase::Starting
@@ -1092,6 +1193,7 @@ fn keep_running(exec: &mut JobExecution, component: String) -> FinalizedRun {
         job_id: exec.job_key.job_id,
         package: exec.package.clone(),
         component,
+        constraints: exec.constraints.clone(),
     }
 }
 
@@ -1232,9 +1334,10 @@ pub fn finalize_exec(
             host.queue_delivery(delivery);
             Ok(result)
         }
-        Action::Retire(result, emit_unbind) => {
+        Action::Retire(mut result, emit_unbind) => {
             retire_exec_by_id(host, bind, exec_id, emit_unbind);
-            match &result {
+            let now_ms = crate::intents::now_ms();
+            match &mut result {
                 FinalizedRun::Finished {
                     uid,
                     namespace,
@@ -1242,6 +1345,8 @@ pub fn finalize_exec(
                     seq,
                     wants_reschedule,
                     periodic,
+                    reschedule,
+                    rearm,
                     ..
                 }
                 | FinalizedRun::Stopped {
@@ -1251,13 +1356,22 @@ pub fn finalize_exec(
                     seq,
                     wants_reschedule,
                     periodic,
+                    reschedule,
+                    rearm,
                     ..
                 } => {
-                    if !*wants_reschedule && !*periodic {
-                        jobs.lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .cancel_if_seq(*uid, namespace.as_deref(), *job_id, *seq);
-                    }
+                    let (resched, rearmed) = apply_generation_outcome(
+                        jobs,
+                        *uid,
+                        namespace.as_deref(),
+                        *job_id,
+                        *seq,
+                        *wants_reschedule,
+                        *periodic,
+                        now_ms,
+                    );
+                    *reschedule = resched;
+                    *rearm = rearmed;
                 }
                 FinalizedRun::Running { .. }
                 | FinalizedRun::TimedOut { .. }
@@ -1415,13 +1529,26 @@ impl JobCallbackNode {
         Some(exec)
     }
 
-    fn record_completion(
+    fn record_async_completion(
         &self,
-        guard: &mut JobBindState,
         exec: JobExecution,
         wants_reschedule: bool,
         stopped: bool,
-    ) -> Option<(i32, Option<String>, i32, u64)> {
+    ) {
+        let now_ms = crate::intents::now_ms();
+        let (reschedule, rearm) = match &self.jobs {
+            Some(jobs) => apply_generation_outcome(
+                jobs,
+                exec.job_key.uid,
+                exec.job_key.namespace.as_deref(),
+                exec.job_key.job_id,
+                exec.seq,
+                wants_reschedule,
+                exec.periodic,
+                now_ms,
+            ),
+            None => (None, None),
+        };
         let completion = AsyncCompletion {
             uid: exec.job_key.uid,
             namespace: exec.job_key.namespace,
@@ -1432,26 +1559,15 @@ impl JobCallbackNode {
             wants_reschedule,
             periodic: exec.periodic,
             stopped,
+            reschedule,
+            rearm,
+            constraints: exec.constraints,
         };
-        let remove = (!completion.wants_reschedule && !completion.periodic).then(|| {
-            (
-                completion.uid,
-                completion.namespace.clone(),
-                completion.job_id,
-                completion.seq,
-            )
-        });
+        let mut guard = self
+            .bind
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.async_completions.push(completion);
-        remove
-    }
-
-    fn cancel_generation(&self, key: Option<(i32, Option<String>, i32, u64)>) {
-        let (Some((uid, namespace, job_id, seq)), Some(jobs)) = (key, &self.jobs) else {
-            return;
-        };
-        jobs.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .cancel_if_seq(uid, namespace.as_deref(), job_id, seq);
     }
 
     fn handle_ack_start(&mut self, job_id: i32, ongoing: bool) -> Result<()> {
@@ -1484,14 +1600,16 @@ impl JobCallbackNode {
             exec.phase = ExecPhase::Finished {
                 wants_reschedule: reschedule,
             };
+            exec.waiter.mark_terminal();
         } else if !ongoing {
             exec.phase = ExecPhase::Finished {
                 wants_reschedule: false,
             };
+            exec.waiter.mark_terminal();
         } else {
             exec.phase = ExecPhase::Running;
+            exec.waiter.mark_settled();
         }
-        exec.waiter.mark_settled();
         Ok(())
     }
 
@@ -1527,19 +1645,18 @@ impl JobCallbackNode {
                 wants_reschedule: reschedule,
             };
         }
-        exec.waiter.mark_settled();
+        exec.waiter.mark_terminal();
         if !exec.async_running {
             return Ok(());
         }
         let Some(exec) = self.detach_exec(&mut guard) else {
             return Ok(());
         };
+        drop(guard);
         if !explicit {
             return Ok(());
         }
-        let remove = self.record_completion(&mut guard, exec, reschedule, true);
-        drop(guard);
-        self.cancel_generation(remove);
+        self.record_async_completion(exec, reschedule, true);
         Ok(())
     }
 
@@ -1576,7 +1693,7 @@ impl JobCallbackNode {
                 exec.phase = ExecPhase::Finished {
                     wants_reschedule: reschedule,
                 };
-                exec.waiter.mark_settled();
+                exec.waiter.mark_terminal();
             }
             async_running
         };
@@ -1586,9 +1703,8 @@ impl JobCallbackNode {
         let Some(exec) = self.detach_exec(&mut guard) else {
             return Ok(());
         };
-        let remove = self.record_completion(&mut guard, exec, reschedule, false);
         drop(guard);
-        self.cancel_generation(remove);
+        self.record_async_completion(exec, reschedule, false);
         Ok(())
     }
 }
