@@ -21,6 +21,7 @@
         <Button android:id="@+id/sched_missing" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="schedule missing service" />
         <Button android:id="@+id/sched_ns" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="schedule in namespace" />
         <Button android:id="@+id/alarm_set" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="set + cancel alarm" />
+        <Button android:id="@+id/alarm_d" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="schedule alarm D (RTC +1h)" />
         <Button android:id="@+id/alarm_clock" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="set alarm clock" />
         <Button android:id="@+id/alarm_clock_cancel" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="cancel alarm clock" />
     </LinearLayout>

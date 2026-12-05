@@ -1056,6 +1056,12 @@ impl ManifestDb {
     /// All manifest receivers matching `intent`.
     #[must_use]
     pub fn resolve_receivers(&self, intent: &IntentFacts) -> Vec<DeclaredComponent> {
+        if let Some((package, class)) = &intent.component {
+            return self
+                .component_by_class(package, class, ComponentKind::Receiver)
+                .into_iter()
+                .collect();
+        }
         let mut out = Vec::new();
         for package in &self.packages {
             for receiver in &package.receivers {
@@ -3328,17 +3334,16 @@ impl AmsState {
         }
 
         let mut dynamic: Vec<u64> = Vec::new();
-        for receiver in &self.receivers {
-            // An empty `package` is a registration whose caller did not name
-            // its package (the runtime-side `registerReceiver` mirror); a
-            // package-targeted broadcast cannot exclude what it cannot name.
-            if let Some(target) = target {
-                if !receiver.package.is_empty() && receiver.package != target {
-                    continue;
+        if intent.component.is_none() {
+            for receiver in &self.receivers {
+                if let Some(target) = target {
+                    if !receiver.package.is_empty() && receiver.package != target {
+                        continue;
+                    }
                 }
-            }
-            if receiver.filter.matches(intent) {
-                dynamic.push(receiver.receiver);
+                if receiver.filter.matches(intent) {
+                    dynamic.push(receiver.receiver);
+                }
             }
         }
         for receiver in dynamic {
@@ -5533,5 +5538,40 @@ mod tests {
             scheme_with_prefix.specificity(&content_intent)
                 > mime_only_with_auth.specificity(&content_intent)
         );
+    }
+
+    #[test]
+    fn explicit_component_broadcast_targets_manifest_receiver_only() {
+        let mut state = AmsState::new();
+        let mut db = ManifestDb::default();
+        db.packages.push(PackageRecord {
+            package: "dev.acos.probe".into(),
+            uid: 10001,
+            activities: vec![],
+            services: vec![],
+            receivers: vec![DeclaredComponent {
+                package: "dev.acos.probe".into(),
+                class: "dev.acos.probe.AlarmReceiver".into(),
+                exported: false,
+                launch_mode: 0,
+                filters: vec![],
+            }],
+            providers: vec![],
+        });
+        state.manifests = db;
+        state.register_receiver(
+            0x77,
+            "dev.acos.probe",
+            vec!["android.app.action.NEXT_ALARM_CLOCK_CHANGED".into()],
+            vec![],
+            0,
+        );
+        let explicit = IntentFacts::explicit("dev.acos.probe", "dev.acos.probe.AlarmReceiver");
+        let count = state.broadcast(&explicit, 0, 0, None).unwrap();
+        assert_eq!(count, 1);
+        assert!(state.take_pending_receivers().is_empty());
+        let manifest = state.take_pending_manifest_receivers();
+        assert_eq!(manifest.len(), 1);
+        assert_eq!(manifest[0].class, "dev.acos.probe.AlarmReceiver");
     }
 }

@@ -503,6 +503,7 @@ pub fn install_with_handles_and_insets(
         .ams
         .alarm = Some(Arc::clone(&alarm));
     host.set_alarm_state(Arc::clone(&alarm));
+    host.set_job_state(Arc::clone(&jobs));
 
     // ATMS shares one state across the three interfaces.
     let atms_am = Arc::clone(&atms);
