@@ -147,13 +147,14 @@ impl JobEvent {
                     "delivered": delivered,
                 });
                 if let Some(comp) = completion {
+                    let snapshot = comp.delivery_snapshot();
                     obj["queued"] = json!(true);
-                    obj["delivered"] = json!(comp.is_delivered());
-                    obj["dropped"] = json!(comp.is_dropped());
-                    if let Some(reason) = comp.drop_reason() {
+                    obj["delivered"] = json!(snapshot.delivered);
+                    obj["dropped"] = json!(snapshot.dropped);
+                    if let Some(reason) = snapshot.drop_reason {
                         obj["drop_reason"] = json!(bounded_event_string(&reason));
                     }
-                    obj["completed"] = json!(comp.is_completed());
+                    obj["completed"] = json!(snapshot.completed);
                 }
                 obj
             }
@@ -746,12 +747,13 @@ impl Module for JobsModule {
                         delivered: false,
                         completion: Some(Arc::clone(&completion)),
                     });
+                    let snapshot = completion.delivery_snapshot();
                     Ok(json!({
                         "queued": true,
-                        "delivered": completion.is_delivered(),
-                        "dropped": completion.is_dropped(),
+                        "delivered": snapshot.delivered,
+                        "dropped": snapshot.dropped,
                         "via": "listener",
-                        "completed": completion.is_completed(),
+                        "completed": snapshot.completed,
                         "alarm_id": target.seq,
                         "package": target.package,
                         "type": alarm_type,

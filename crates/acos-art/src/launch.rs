@@ -10681,24 +10681,28 @@ fn interactive_serve(
                             .map(|u| u as i32);
                         if reply_ok {
                             if let Some(completion) = alarm_completion.as_ref() {
-                                let completed = wait_for_alarm_completion(
+                                let _ = wait_for_alarm_completion(
                                     completion,
                                     child,
                                     frame_wait.min(Duration::from_secs(5)),
                                 );
+                                let snapshot = completion.delivery_snapshot();
                                 if let Some(value) =
                                     reply.get_mut("value").and_then(|v| v.as_object_mut())
                                 {
-                                    value.insert("completed".into(), serde_json::json!(completed));
+                                    value.insert(
+                                        "completed".into(),
+                                        serde_json::json!(snapshot.completed),
+                                    );
                                     value.insert(
                                         "delivered".into(),
-                                        serde_json::json!(completion.is_delivered()),
+                                        serde_json::json!(snapshot.delivered),
                                     );
                                     value.insert(
                                         "dropped".into(),
-                                        serde_json::json!(completion.is_dropped()),
+                                        serde_json::json!(snapshot.dropped),
                                     );
-                                    if let Some(reason) = completion.drop_reason() {
+                                    if let Some(reason) = snapshot.drop_reason {
                                         value.insert(
                                             "delivery_error".into(),
                                             serde_json::json!(reason),
