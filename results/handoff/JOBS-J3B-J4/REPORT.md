@@ -10,11 +10,11 @@
    - Manifest: `id = "system.jobs"`, default `Profile::Off`, supported `off` and `scripted`, `AttachMode::Hot`, `ram_mib = 2`, `startup_ms = 5`, `replaces = ["jobscheduler", "alarm"]`.
    - Shares the live core `JobState` and `AlarmState` handles exposed on `ServiceHost` (`crates/acos-services/src/host.rs`, wired in `crates/acos-services/src/registry.rs`).
    - Implements closed-schema control ops (rejecting unknown keys with `ServiceError::ModuleRejected`):
-     - `status` (`{profile, pending_jobs, pending_alarms, events_count}`)
-     - `list` (`{jobs, alarms}` filtered by optional `package`, `job_id`, `alarm_id`)
-     - `fire` (`{kind: "alarm", id, force?}` firing PendingIntent alarms through the live `FireSender` with `android.intent.extra.ALARM_COUNT = 1`, computing `early_by_ms` against RTC wall clock or `CLOCK_BOOTTIME` depending on alarm type, removing one-shot alarms and emitting `android.app.action.NEXT_ALARM_CLOCK_CHANGED` when the next alarm clock changes, re-arming repeating alarms, and rejecting listener alarms or `force: false` early triggers honestly)
+     - `status` (no args; `{profile, pending_jobs, pending_alarms, events, can_schedule_exact_alarms, auto_run}`)
+     - `list` (`{package?, kind?}` where `kind` is `all` (default), `jobs`, or `alarms`; returns `{package, kind, jobs, alarms}`)
+     - `fire` (`{alarm_id?, package?, tag?}` selecting exactly one pending alarm, firing its PendingIntent through the live `FireSender` with `android.intent.extra.ALARM_COUNT = 1`, reporting `early_by_ms`/`due`/`early` against RTC wall clock or `CLOCK_BOOTTIME` depending on alarm type, removing one-shot alarms and emitting `android.app.action.NEXT_ALARM_CLOCK_CHANGED` when the next alarm clock changes, re-arming repeating alarms (rejecting an unrepresentable next trigger before sending), reporting `delivered` from real evidence (`matched_receivers > 0` for broadcast senders), and rejecting missing, ambiguous, or listener alarms honestly)
      - `cancel_all` (optional `package`, removing matching pending jobs and alarms plus releasing alarm refs)
-     - `events` / `reset` (recording and resetting scheduler/module events without resetting app core clock or guest state beyond module records)
+     - `events` (`{limit?}`; history of alarm fires and bulk cancels, retaining the latest 256 events with bounded strings) / `reset` (clearing module event history without wiping scheduled jobs or alarms)
 
 2. **Core state helpers & AMS explicit manifest broadcast routing**
    - `crates/acos-services/src/job_scheduler.rs`: added `JobState::cancel_matching_package`.

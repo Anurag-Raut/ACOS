@@ -137,7 +137,7 @@ A module is a set of Android system pieces attached to a session. `off` is alway
 | `system.settings` | `status` | none — whether com.android.settings is staged for settings intents |
 | `security.keystore` | `status` | none — whether software AndroidKeyStore is active, its per-session storage path, and its software security-level limits |
 | `system.jobs` | `status` | none — profile, pending job & alarm counts, exact-alarm policy, and auto_run=false |
-| `system.jobs` | `list` | {package?, kind?: "all"|"jobs"|"alarms"} — pending jobs and alarms |
+| `system.jobs` | `list` | {package?, kind?: all, jobs, or alarms (default all)} — pending jobs and alarms |
 | `system.jobs` | `fire` | {alarm_id?, package?, tag?} — fire one PendingIntent alarm with EXTRA_ALARM_COUNT=1 |
 | `system.jobs` | `cancel_all` | {package?} — cancel matching pending jobs and alarms |
 | `system.jobs` | `events` | {limit?} — history of alarm fires and bulk cancels |

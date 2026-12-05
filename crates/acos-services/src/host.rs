@@ -346,6 +346,10 @@ pub trait ServiceObject: Send {
     fn release_all_refs(&mut self) -> Vec<BinderId> {
         Vec::new()
     }
+
+    fn release_scope_refs(&mut self) -> Vec<BinderId> {
+        self.release_all_refs()
+    }
 }
 
 /// A node a service created while answering a transaction, waiting for the
@@ -1407,7 +1411,7 @@ impl ServiceHost {
             let mut dropped_refs: Vec<BinderId> = Vec::new();
             if let Some(entry) = self.entries.get_mut(descriptor) {
                 if let Some(mut object) = entry.object.take() {
-                    dropped_refs = object.release_all_refs();
+                    dropped_refs = object.release_scope_refs();
                 }
                 freed.push(entry.binder);
                 self.registry.remove(entry.binder);

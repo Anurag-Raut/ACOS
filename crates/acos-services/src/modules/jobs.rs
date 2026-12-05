@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::{json, Value};
@@ -16,6 +17,7 @@ use crate::module::{
     AttachMode, Budget, ControlOp, Module, ModuleConfig, ModuleManifest, ModuleReport, Profile,
     SecurityClass, ServiceProvide,
 };
+use crate::pending_intent::TYPE_BROADCAST;
 
 pub const MODULE_ID: &str = "system.jobs";
 pub const JOB_SERVICE_NAME: &str = "jobscheduler";
@@ -23,6 +25,8 @@ pub const JOB_DESCRIPTOR: &str = "android.app.job.IJobScheduler";
 pub const ALARM_SERVICE_NAME: &str = "alarm";
 pub const ALARM_DESCRIPTOR: &str = "android.app.IAlarmManager";
 pub const EXTRA_ALARM_COUNT: &str = "android.intent.extra.ALARM_COUNT";
+pub const MAX_RETAINED_EVENTS: usize = 256;
+pub const MAX_EVENT_STRING_BYTES: usize = 256;
 
 pub const SERVICES: &[ServiceProvide] = &[
     ServiceProvide {
@@ -42,7 +46,7 @@ const CONTROL_OPS: [ControlOp; 6] = [
     },
     ControlOp {
         name: "list",
-        args: "{package?, kind?: \"all\"|\"jobs\"|\"alarms\"} — pending jobs and alarms",
+        args: "{package?, kind?: all, jobs, or alarms (default all)} — pending jobs and alarms",
     },
     ControlOp {
         name: "fire",
@@ -151,13 +155,18 @@ impl JobEvent {
 struct JobsModuleState {
     jobs: Arc<Mutex<JobState>>,
     alarms: Arc<Mutex<AlarmState>>,
-    events: Vec<JobEvent>,
+    events: VecDeque<JobEvent>,
+    dropped_events: u64,
     next_event_seq: u64,
 }
 
 impl JobsModuleState {
     fn push_event(&mut self, event: JobEvent) {
-        self.events.push(event);
+        while self.events.len() >= MAX_RETAINED_EVENTS {
+            self.events.pop_front();
+            self.dropped_events += 1;
+        }
+        self.events.push_back(event);
     }
 
     fn next_seq(&mut self) -> u64 {
@@ -192,6 +201,17 @@ impl Default for JobsModule {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn bounded_event_string(value: &str) -> String {
+    if value.len() <= MAX_EVENT_STRING_BYTES {
+        return value.to_string();
+    }
+    let mut end = MAX_EVENT_STRING_BYTES;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_string()
 }
 
 fn rejected(detail: impl Into<String>) -> ServiceError {
@@ -250,7 +270,11 @@ fn optional_usize(args: &Value, key: &str) -> Result<Option<usize>> {
             .as_u64()
             .and_then(|n| usize::try_from(n).ok())
             .map(Some)
-            .ok_or_else(|| rejected(format!("`{key}` must be a non-negative integer, got {value}"))),
+            .ok_or_else(|| {
+                rejected(format!(
+                    "`{key}` must be a non-negative integer, got {value}"
+                ))
+            }),
     }
 }
 
@@ -332,12 +356,15 @@ fn alarm_to_json(alarm: &AlarmRecord) -> Value {
     })
 }
 
-fn next_repeating_trigger_ms(trigger_at_ms: i64, interval_ms: i64, now_ms: i64) -> i64 {
+fn next_repeating_trigger_ms(trigger_at_ms: i64, interval_ms: i64, now_ms: i64) -> Option<i64> {
+    if interval_ms <= 0 {
+        return None;
+    }
     if trigger_at_ms > now_ms {
-        trigger_at_ms.saturating_add(interval_ms)
+        trigger_at_ms.checked_add(interval_ms)
     } else {
-        let missed = (now_ms - trigger_at_ms) / interval_ms + 1;
-        trigger_at_ms.saturating_add(missed.saturating_mul(interval_ms))
+        let missed = now_ms.checked_sub(trigger_at_ms)? / interval_ms + 1;
+        trigger_at_ms.checked_add(missed.checked_mul(interval_ms)?)
     }
 }
 
@@ -376,34 +403,42 @@ impl Module for JobsModule {
         let pms = host.pms_state();
         let reg_jobs = Arc::clone(&jobs);
         let reg_jobs_pms = pms.clone();
-        host.register(JOB_SERVICE_NAME, JOB_DESCRIPTOR, move |_wiring| {
-            match &reg_jobs_pms {
+        host.register(
+            JOB_SERVICE_NAME,
+            JOB_DESCRIPTOR,
+            move |_wiring| match &reg_jobs_pms {
                 Some(pms) => Box::new(JobSchedulerService::with_pms(
                     Arc::clone(&reg_jobs),
                     Arc::clone(pms),
                 )) as Box<dyn ServiceObject>,
                 None => Box::new(JobSchedulerService::new(Arc::clone(&reg_jobs)))
                     as Box<dyn ServiceObject>,
-            }
-        });
+            },
+        );
         let reg_alarms = Arc::clone(&alarms);
         let reg_alarms_pms = pms;
-        host.register(ALARM_SERVICE_NAME, ALARM_DESCRIPTOR, move |wiring| {
-            match &reg_alarms_pms {
-                Some(pms) => Box::new(AlarmService::with_pms_and_nodes(
-                    Arc::clone(&reg_alarms),
-                    Arc::clone(pms),
-                    wiring.nodes,
-                )) as Box<dyn ServiceObject>,
-                None => Box::new(AlarmService::new(Arc::clone(&reg_alarms)))
+        host.register(
+            ALARM_SERVICE_NAME,
+            ALARM_DESCRIPTOR,
+            move |wiring| match &reg_alarms_pms {
+                Some(pms) => Box::new(
+                    AlarmService::with_pms_and_nodes(
+                        Arc::clone(&reg_alarms),
+                        Arc::clone(pms),
+                        wiring.nodes,
+                    )
+                    .scoped_over_core(),
+                ) as Box<dyn ServiceObject>,
+                None => Box::new(AlarmService::new(Arc::clone(&reg_alarms)).scoped_over_core())
                     as Box<dyn ServiceObject>,
-            }
-        });
+            },
+        );
         self.fire = host.pending_intent_fire();
         self.state = Some(JobsModuleState {
             jobs,
             alarms,
-            events: Vec::new(),
+            events: VecDeque::new(),
+            dropped_events: 0,
             next_event_seq: 0,
         });
         self.profile = profile;
@@ -530,31 +565,50 @@ impl Module for JobsModule {
                 let early_by_ms = target.trigger_at_ms.saturating_sub(now_ms).max(0);
                 let due = now_ms >= target.trigger_at_ms;
                 let early = early_by_ms > 0;
+                let repeating = target.interval_ms > 0;
+                let next_trigger_at_ms = if repeating {
+                    Some(
+                        next_repeating_trigger_ms(target.trigger_at_ms, target.interval_ms, now_ms)
+                            .ok_or_else(|| {
+                                rejected(format!(
+                                    "repeating alarm {} cannot re-arm: trigger_at_ms {} plus interval_ms {} is not representable, so the PendingIntent was not sent",
+                                    target.seq, target.trigger_at_ms, target.interval_ms
+                                ))
+                            })?,
+                    )
+                } else {
+                    None
+                };
+                let sender_kind = host.atms().and_then(|atms| {
+                    atms.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .ams
+                        .intent_senders
+                        .record(sender.0)
+                        .map(|record| record.kind)
+                });
                 let mut fill_in = crate::ams::IntentFacts::default();
                 fill_in
                     .extras
                     .insert(EXTRA_ALARM_COUNT.to_string(), crate::ams::Extra::Int(1));
                 let evidence = fire_fn(sender.0, 0, Some(fill_in))?;
-                let delivered = evidence.outcome.is_ok();
-                let repeating = target.interval_ms > 0;
-                let mut next_trigger_at_ms: Option<i64> = None;
+                let matched_receivers = match (sender_kind, &evidence.outcome) {
+                    (Some(TYPE_BROADCAST), Ok(count)) => Some(*count),
+                    _ => None,
+                };
+                let delivered = match matched_receivers {
+                    Some(count) => count > 0,
+                    None => evidence.outcome.is_ok(),
+                };
                 let clock_changed = {
                     let mut guard = state.alarms.lock().unwrap_or_else(PoisonError::into_inner);
-                    if repeating {
-                        let next_trigger = next_repeating_trigger_ms(
-                            target.trigger_at_ms,
-                            target.interval_ms,
-                            now_ms,
-                        );
-                        if let Some(entry) =
-                            guard.alarms.iter_mut().find(|a| a.seq == target.seq)
-                        {
+                    if let Some(next_trigger) = next_trigger_at_ms {
+                        if let Some(entry) = guard.alarms.iter_mut().find(|a| a.seq == target.seq) {
                             entry.trigger_at_ms = next_trigger;
                             if let Some(clock) = &mut entry.alarm_clock {
                                 clock.trigger_at_ms = next_trigger;
                             }
                         }
-                        next_trigger_at_ms = Some(next_trigger);
                     } else {
                         guard.remove_by_seq(target.seq);
                     }
@@ -568,7 +622,7 @@ impl Module for JobsModule {
                 state.push_event(JobEvent::AlarmFired {
                     seq,
                     alarm_id: target.seq,
-                    package: target.package.clone(),
+                    package: bounded_event_string(&target.package),
                     alarm_type,
                     early_by_ms,
                     due,
@@ -577,6 +631,7 @@ impl Module for JobsModule {
                 });
                 let mut out = json!({
                     "delivered": delivered,
+                    "matched_receivers": matched_receivers,
                     "via": "pending_intent",
                     "alarm_id": target.seq,
                     "package": target.package,
@@ -621,7 +676,7 @@ impl Module for JobsModule {
                 let seq = state.next_seq();
                 state.push_event(JobEvent::CancelledAll {
                     seq,
-                    package: package.clone(),
+                    package: package.as_deref().map(bounded_event_string),
                     jobs_cancelled,
                     alarms_cancelled,
                 });
@@ -636,9 +691,16 @@ impl Module for JobsModule {
                 let limit = optional_usize(args, "limit")?;
                 let total = state.events.len();
                 let start = limit.map_or(0, |n| total.saturating_sub(n));
-                let events: Vec<Value> = state.events[start..].iter().map(JobEvent::to_json).collect();
+                let events: Vec<Value> = state
+                    .events
+                    .iter()
+                    .skip(start)
+                    .map(JobEvent::to_json)
+                    .collect();
                 Ok(json!({
                     "total": total,
+                    "dropped": state.dropped_events,
+                    "max_retained": MAX_RETAINED_EVENTS,
                     "events": events,
                 }))
             }
@@ -646,6 +708,7 @@ impl Module for JobsModule {
                 validate_args_object(op, args, &[])?;
                 let cleared_events = state.events.len();
                 state.events.clear();
+                state.dropped_events = 0;
                 Ok(json!({
                     "reset": true,
                     "cleared_events": cleared_events,
@@ -702,7 +765,7 @@ mod tests {
     use crate::ams::IntentFacts;
     use crate::job_info::JobInfoFacts;
     use crate::module::ModuleRegistry;
-    use crate::pending_intent::{FLAG_IMMUTABLE, FLAG_MUTABLE, TYPE_BROADCAST};
+    use crate::pending_intent::{FLAG_IMMUTABLE, FLAG_MUTABLE};
     use crate::value::Parcelable;
     use acos_parcel::{BinderId, Parcel};
 
@@ -784,8 +847,7 @@ mod tests {
         clock_trigger: Option<i64>,
     ) {
         let alarm_binder = host.check_service("alarm").unwrap().unwrap();
-        let set_method =
-            acos_aidl::lookup_by_name("android.app.IAlarmManager", "set").unwrap();
+        let set_method = acos_aidl::lookup_by_name("android.app.IAlarmManager", "set").unwrap();
         let sender_val = match sender {
             Some(id) => crate::value::Value::TypedObject(Parcelable::ordered(
                 "android.app.PendingIntent",
@@ -858,7 +920,13 @@ mod tests {
                 .control(&mut host, MODULE_ID, op, &json!({}))
                 .expect_err("off module must reject control ops");
             assert!(
-                matches!(err, ServiceError::ModuleRejected { module: MODULE_ID, .. }),
+                matches!(
+                    err,
+                    ServiceError::ModuleRejected {
+                        module: MODULE_ID,
+                        ..
+                    }
+                ),
                 "unexpected error for {op}: {err:?}"
             );
         }
@@ -869,33 +937,29 @@ mod tests {
         let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
         let _uid = CallingUidGuard::set(uid as u32);
 
-        host.job_state()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .schedule(
-                JobRecord {
-                    namespace: None,
-                    uid,
-                    package: pkg.clone(),
-                    facts: JobInfoFacts {
-                        id: 41,
-                        service_package: pkg.clone(),
-                        service_class: format!("{pkg}.ProbeJobService"),
-                        constraint_flags: CONSTRAINT_CHARGING,
-                        has_network_request: true,
-                        min_latency_ms: 60_000,
-                        initial_backoff_ms: 10_000,
-                        backoff_policy: 0,
-                        ..JobInfoFacts::default()
-                    },
-                    raw: Vec::new(),
-                    work_items: 0,
-                    scheduled_at_ms: 1_000,
-                    seq: 0,
+        host.job_state().unwrap().lock().unwrap().schedule(
+            JobRecord {
+                namespace: None,
+                uid,
+                package: pkg.clone(),
+                facts: JobInfoFacts {
+                    id: 41,
+                    service_package: pkg.clone(),
+                    service_class: format!("{pkg}.ProbeJobService"),
+                    constraint_flags: CONSTRAINT_CHARGING,
+                    has_network_request: true,
+                    min_latency_ms: 60_000,
+                    initial_backoff_ms: 10_000,
+                    backoff_policy: 0,
+                    ..JobInfoFacts::default()
                 },
-                false,
-            );
+                raw: Vec::new(),
+                work_items: 0,
+                scheduled_at_ms: 1_000,
+                seq: 0,
+            },
+            false,
+        );
         let sender = make_broadcast_sender(&mut host, &pkg, 1, FLAG_IMMUTABLE, "dev.acos.PRE");
         transact_set_alarm(
             &mut host,
@@ -910,7 +974,12 @@ mod tests {
         );
 
         registry
-            .attach_live(&mut host, MODULE_ID, Profile::Scripted, &ModuleConfig::default())
+            .attach_live(
+                &mut host,
+                MODULE_ID,
+                Profile::Scripted,
+                &ModuleConfig::default(),
+            )
             .expect("hot attach succeeds");
 
         let status = registry
@@ -947,7 +1016,13 @@ mod tests {
             .expect("hot detach succeeds");
         assert_eq!(registry.profile(MODULE_ID), Some(Profile::Off));
         assert_eq!(host.job_state().unwrap().lock().unwrap().jobs.len(), 1);
-        assert!(host.alarm_state().unwrap().lock().unwrap().alarms.is_empty());
+        assert!(host
+            .alarm_state()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .alarms
+            .is_empty());
 
         let js_binder = host.check_service("jobscheduler").unwrap().unwrap();
         let reason_method =
@@ -967,7 +1042,12 @@ mod tests {
         assert_eq!(reply.read_int32().unwrap(), 0);
 
         registry
-            .attach_live(&mut host, MODULE_ID, Profile::Scripted, &ModuleConfig::default())
+            .attach_live(
+                &mut host,
+                MODULE_ID,
+                Profile::Scripted,
+                &ModuleConfig::default(),
+            )
             .expect("re-attach succeeds");
         let events_after = registry
             .control(&mut host, MODULE_ID, "events", &json!({}))
@@ -980,7 +1060,12 @@ mod tests {
         let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
         let _uid = CallingUidGuard::set(uid as u32);
         registry
-            .attach(&mut host, MODULE_ID, Profile::Scripted, &ModuleConfig::default())
+            .attach(
+                &mut host,
+                MODULE_ID,
+                Profile::Scripted,
+                &ModuleConfig::default(),
+            )
             .expect("attach");
 
         let recv_alarm = register_dynamic_receiver(&mut host, &pkg, "dev.acos.ALARM_FIRE", 0x88);
@@ -1030,7 +1115,12 @@ mod tests {
         assert_eq!(alarms[1]["is_alarm_clock"], true);
 
         let fired_repeat = registry
-            .control(&mut host, MODULE_ID, "fire", &json!({ "alarm_id": repeat_id }))
+            .control(
+                &mut host,
+                MODULE_ID,
+                "fire",
+                &json!({ "alarm_id": repeat_id }),
+            )
             .expect("fire repeating");
         assert_eq!(fired_repeat["delivered"], true);
         assert_eq!(fired_repeat["via"], "pending_intent");
@@ -1061,13 +1151,24 @@ mod tests {
         assert!(deliveries.iter().any(|d| d.target == recv_alarm));
 
         let fired_clock = registry
-            .control(&mut host, MODULE_ID, "fire", &json!({ "alarm_id": clock_id }))
+            .control(
+                &mut host,
+                MODULE_ID,
+                "fire",
+                &json!({ "alarm_id": clock_id }),
+            )
             .expect("fire alarm clock");
         assert_eq!(fired_clock["delivered"], true);
         assert_eq!(fired_clock["repeating"], false);
         assert!(fired_clock["next_trigger_at_ms"].is_null());
         assert_eq!(fired_clock["fill_in_ignored"], true);
-        assert!(host.alarm_state().unwrap().lock().unwrap().next_alarm_clock().is_none());
+        assert!(host
+            .alarm_state()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .next_alarm_clock()
+            .is_none());
         let clock_deliveries = host.take_deliveries();
         assert!(
             clock_deliveries.len() >= 2,
@@ -1101,7 +1202,12 @@ mod tests {
             .as_u64()
             .unwrap();
         let fired_past = registry
-            .control(&mut host, MODULE_ID, "fire", &json!({ "alarm_id": past_id }))
+            .control(
+                &mut host,
+                MODULE_ID,
+                "fire",
+                &json!({ "alarm_id": past_id }),
+            )
             .unwrap();
         assert_eq!(fired_past["early_by_ms"], 0);
         assert_eq!(fired_past["due"], true);
@@ -1113,7 +1219,12 @@ mod tests {
         let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
         let _uid = CallingUidGuard::set(uid as u32);
         registry
-            .attach(&mut host, MODULE_ID, Profile::Scripted, &ModuleConfig::default())
+            .attach(
+                &mut host,
+                MODULE_ID,
+                Profile::Scripted,
+                &ModuleConfig::default(),
+            )
             .expect("attach");
 
         let missing = registry
@@ -1124,8 +1235,28 @@ mod tests {
         let s1 = make_broadcast_sender(&mut host, &pkg, 21, FLAG_IMMUTABLE, "dev.acos.A1");
         let s2 = make_broadcast_sender(&mut host, &pkg, 22, FLAG_IMMUTABLE, "dev.acos.A2");
         let now = i64::try_from(crate::intents::now_ms()).unwrap();
-        transact_set_alarm(&mut host, &pkg, RTC_WAKEUP, now + 10_000, 0, Some(s1), None, None, None);
-        transact_set_alarm(&mut host, &pkg, RTC_WAKEUP, now + 20_000, 0, Some(s2), None, None, None);
+        transact_set_alarm(
+            &mut host,
+            &pkg,
+            RTC_WAKEUP,
+            now + 10_000,
+            0,
+            Some(s1),
+            None,
+            None,
+            None,
+        );
+        transact_set_alarm(
+            &mut host,
+            &pkg,
+            RTC_WAKEUP,
+            now + 20_000,
+            0,
+            Some(s2),
+            None,
+            None,
+            None,
+        );
 
         let ambiguous = registry
             .control(&mut host, MODULE_ID, "fire", &json!({ "package": pkg }))
@@ -1145,7 +1276,12 @@ mod tests {
             None,
         );
         let listener_err = registry
-            .control(&mut host, MODULE_ID, "fire", &json!({ "tag": "listener-e" }))
+            .control(
+                &mut host,
+                MODULE_ID,
+                "fire",
+                &json!({ "tag": "listener-e" }),
+            )
             .expect_err("listener alarm must fail until J8");
         assert_eq!(listener_err.code(), "UNSUPPORTED_ANDROID_API");
     }
@@ -1155,31 +1291,32 @@ mod tests {
         let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
         let _uid = CallingUidGuard::set(uid as u32);
         registry
-            .attach(&mut host, MODULE_ID, Profile::Scripted, &ModuleConfig::default())
+            .attach(
+                &mut host,
+                MODULE_ID,
+                Profile::Scripted,
+                &ModuleConfig::default(),
+            )
             .expect("attach");
 
-        host.job_state()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .schedule(
-                JobRecord {
-                    namespace: None,
-                    uid,
-                    package: pkg.clone(),
-                    facts: JobInfoFacts {
-                        id: 7,
-                        service_package: pkg.clone(),
-                        service_class: format!("{pkg}.ProbeJobService"),
-                        ..JobInfoFacts::default()
-                    },
-                    raw: Vec::new(),
-                    work_items: 0,
-                    scheduled_at_ms: 1_000,
-                    seq: 0,
+        host.job_state().unwrap().lock().unwrap().schedule(
+            JobRecord {
+                namespace: None,
+                uid,
+                package: pkg.clone(),
+                facts: JobInfoFacts {
+                    id: 7,
+                    service_package: pkg.clone(),
+                    service_class: format!("{pkg}.ProbeJobService"),
+                    ..JobInfoFacts::default()
                 },
-                false,
-            );
+                raw: Vec::new(),
+                work_items: 0,
+                scheduled_at_ms: 1_000,
+                seq: 0,
+            },
+            false,
+        );
         let sender = make_broadcast_sender(&mut host, &pkg, 31, FLAG_IMMUTABLE, "dev.acos.C");
         let now = i64::try_from(crate::intents::now_ms()).unwrap();
         transact_set_alarm(
@@ -1208,17 +1345,34 @@ mod tests {
                 .control(&mut host, MODULE_ID, op, &bad_args)
                 .expect_err("unknown arg must be rejected");
             assert!(
-                matches!(err, ServiceError::ModuleRejected { module: MODULE_ID, .. }),
+                matches!(
+                    err,
+                    ServiceError::ModuleRejected {
+                        module: MODULE_ID,
+                        ..
+                    }
+                ),
                 "expected ModuleRejected for {op} {bad_args}, got {err:?}"
             );
         }
 
         let cancelled = registry
-            .control(&mut host, MODULE_ID, "cancel_all", &json!({ "package": pkg }))
+            .control(
+                &mut host,
+                MODULE_ID,
+                "cancel_all",
+                &json!({ "package": pkg }),
+            )
             .expect("cancel_all");
         assert_eq!(cancelled["jobs_cancelled"], 1);
         assert_eq!(cancelled["alarms_cancelled"], 1);
-        assert!(host.alarm_state().unwrap().lock().unwrap().next_alarm_clock().is_none());
+        assert!(host
+            .alarm_state()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .next_alarm_clock()
+            .is_none());
 
         let events = registry
             .control(&mut host, MODULE_ID, "events", &json!({ "limit": 5 }))
@@ -1226,28 +1380,24 @@ mod tests {
         assert_eq!(events["total"], 1);
         assert_eq!(events["events"][0]["kind"], "cancelled_all");
 
-        host.job_state()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .schedule(
-                JobRecord {
-                    namespace: None,
-                    uid,
-                    package: pkg.clone(),
-                    facts: JobInfoFacts {
-                        id: 8,
-                        service_package: pkg.clone(),
-                        service_class: format!("{pkg}.ProbeJobService"),
-                        ..JobInfoFacts::default()
-                    },
-                    raw: Vec::new(),
-                    work_items: 0,
-                    scheduled_at_ms: 2_000,
-                    seq: 0,
+        host.job_state().unwrap().lock().unwrap().schedule(
+            JobRecord {
+                namespace: None,
+                uid,
+                package: pkg.clone(),
+                facts: JobInfoFacts {
+                    id: 8,
+                    service_package: pkg.clone(),
+                    service_class: format!("{pkg}.ProbeJobService"),
+                    ..JobInfoFacts::default()
                 },
-                false,
-            );
+                raw: Vec::new(),
+                work_items: 0,
+                scheduled_at_ms: 2_000,
+                seq: 0,
+            },
+            false,
+        );
         let reset = registry
             .control(&mut host, MODULE_ID, "reset", &json!({}))
             .expect("reset");
@@ -1264,5 +1414,295 @@ mod tests {
             1,
             "reset must not wipe scheduled jobs"
         );
+    }
+
+    #[test]
+    fn next_repeating_trigger_uses_checked_arithmetic() {
+        assert_eq!(next_repeating_trigger_ms(1_000, 500, 0), Some(1_500));
+        assert_eq!(next_repeating_trigger_ms(1_000, 500, 2_200), Some(2_500));
+        assert_eq!(next_repeating_trigger_ms(i64::MAX, 1_000, 0), None);
+        assert_eq!(
+            next_repeating_trigger_ms(i64::MAX - 10, 1_000, i64::MAX),
+            None
+        );
+        assert_eq!(next_repeating_trigger_ms(1_000, 0, 0), None);
+    }
+
+    #[test]
+    fn fire_rejects_unrepresentable_repeat_before_sending() {
+        let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
+        let _uid = CallingUidGuard::set(uid as u32);
+        registry
+            .attach(
+                &mut host,
+                MODULE_ID,
+                Profile::Scripted,
+                &ModuleConfig::default(),
+            )
+            .expect("attach");
+        let _recv = register_dynamic_receiver(&mut host, &pkg, "dev.acos.OVERFLOW", 0x90);
+        let sender =
+            make_broadcast_sender(&mut host, &pkg, 41, FLAG_IMMUTABLE, "dev.acos.OVERFLOW");
+        transact_set_alarm(
+            &mut host,
+            &pkg,
+            RTC_WAKEUP,
+            i64::MAX,
+            MIN_INTERVAL_MS,
+            Some(sender),
+            None,
+            None,
+            None,
+        );
+        let _ = host.take_deliveries();
+        let listed = registry
+            .control(&mut host, MODULE_ID, "list", &json!({ "kind": "alarms" }))
+            .expect("list");
+        let alarm_id = listed["alarms"][0]["alarm_id"].as_u64().unwrap();
+        let trigger = listed["alarms"][0]["trigger_at_ms"].as_i64().unwrap();
+        assert_eq!(trigger, i64::MAX);
+
+        let err = registry
+            .control(
+                &mut host,
+                MODULE_ID,
+                "fire",
+                &json!({ "alarm_id": alarm_id }),
+            )
+            .expect_err("overflowing repeat must be rejected");
+        assert!(matches!(
+            err,
+            ServiceError::ModuleRejected {
+                module: MODULE_ID,
+                ..
+            }
+        ));
+
+        let atms = host.atms().unwrap();
+        let sends = atms
+            .lock()
+            .unwrap()
+            .ams
+            .intent_senders
+            .record_cloned(sender.0)
+            .unwrap()
+            .sends
+            .len();
+        assert_eq!(sends, 0, "the PendingIntent must not be sent");
+        assert!(host.take_deliveries().is_empty());
+        let after = registry
+            .control(&mut host, MODULE_ID, "list", &json!({ "kind": "alarms" }))
+            .expect("list after");
+        assert_eq!(
+            after["alarms"][0]["trigger_at_ms"].as_i64().unwrap(),
+            i64::MAX
+        );
+        let events = registry
+            .control(&mut host, MODULE_ID, "events", &json!({}))
+            .expect("events");
+        assert_eq!(events["total"], 0);
+    }
+
+    #[test]
+    fn broadcast_fire_reports_delivery_only_when_a_receiver_matched() {
+        let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
+        let _uid = CallingUidGuard::set(uid as u32);
+        registry
+            .attach(
+                &mut host,
+                MODULE_ID,
+                Profile::Scripted,
+                &ModuleConfig::default(),
+            )
+            .expect("attach");
+
+        let lonely = make_broadcast_sender(&mut host, &pkg, 51, FLAG_IMMUTABLE, "dev.acos.NOBODY");
+        let heard = make_broadcast_sender(&mut host, &pkg, 52, FLAG_IMMUTABLE, "dev.acos.HEARD");
+        let receiver = register_dynamic_receiver(&mut host, &pkg, "dev.acos.HEARD", 0x91);
+        let now = i64::try_from(crate::intents::now_ms()).unwrap();
+        transact_set_alarm(
+            &mut host,
+            &pkg,
+            RTC_WAKEUP,
+            now + 10_000,
+            0,
+            Some(lonely),
+            None,
+            None,
+            None,
+        );
+        transact_set_alarm(
+            &mut host,
+            &pkg,
+            RTC_WAKEUP,
+            now + 20_000,
+            0,
+            Some(heard),
+            None,
+            None,
+            None,
+        );
+        let _ = host.take_deliveries();
+        let listed = registry
+            .control(&mut host, MODULE_ID, "list", &json!({ "kind": "alarms" }))
+            .expect("list");
+        let lonely_id = listed["alarms"][0]["alarm_id"].as_u64().unwrap();
+        let heard_id = listed["alarms"][1]["alarm_id"].as_u64().unwrap();
+
+        let missed = registry
+            .control(
+                &mut host,
+                MODULE_ID,
+                "fire",
+                &json!({ "alarm_id": lonely_id }),
+            )
+            .expect("fire with no receiver");
+        assert_eq!(missed["delivered"], false);
+        assert_eq!(missed["matched_receivers"], 0);
+        assert!(host.take_deliveries().is_empty());
+
+        let reached = registry
+            .control(
+                &mut host,
+                MODULE_ID,
+                "fire",
+                &json!({ "alarm_id": heard_id }),
+            )
+            .expect("fire with receiver");
+        assert_eq!(reached["delivered"], true);
+        assert_eq!(reached["matched_receivers"], 1);
+        assert!(host.take_deliveries().iter().any(|d| d.target == receiver));
+
+        let events = registry
+            .control(&mut host, MODULE_ID, "events", &json!({}))
+            .expect("events");
+        assert_eq!(events["events"][0]["delivered"], false);
+        assert_eq!(events["events"][1]["delivered"], true);
+    }
+
+    #[test]
+    fn event_history_is_bounded_and_keeps_latest_in_order() {
+        let (mut host, mut registry, _pkg, uid) = installed_host_and_registry();
+        let _uid = CallingUidGuard::set(uid as u32);
+        registry
+            .attach(
+                &mut host,
+                MODULE_ID,
+                Profile::Scripted,
+                &ModuleConfig::default(),
+            )
+            .expect("attach");
+        let long_package = "p".repeat(4 * MAX_EVENT_STRING_BYTES);
+        let extra = 44;
+        for _ in 0..MAX_RETAINED_EVENTS + extra {
+            registry
+                .control(
+                    &mut host,
+                    MODULE_ID,
+                    "cancel_all",
+                    &json!({ "package": long_package }),
+                )
+                .expect("cancel_all");
+        }
+        let events = registry
+            .control(&mut host, MODULE_ID, "events", &json!({}))
+            .expect("events");
+        assert_eq!(events["total"], MAX_RETAINED_EVENTS);
+        assert_eq!(events["dropped"], extra);
+        let list = events["events"].as_array().unwrap();
+        assert_eq!(list.len(), MAX_RETAINED_EVENTS);
+        assert_eq!(list[0]["seq"], extra + 1);
+        assert_eq!(
+            list[MAX_RETAINED_EVENTS - 1]["seq"],
+            MAX_RETAINED_EVENTS + extra
+        );
+        assert!(list
+            .windows(2)
+            .all(|w| w[0]["seq"].as_u64() < w[1]["seq"].as_u64()));
+        assert!(list
+            .iter()
+            .all(|e| e["package"].as_str().unwrap().len() == MAX_EVENT_STRING_BYTES));
+        let limited = registry
+            .control(&mut host, MODULE_ID, "events", &json!({ "limit": 3 }))
+            .expect("events limit");
+        assert_eq!(limited["events"][2]["seq"], MAX_RETAINED_EVENTS + extra);
+        assert_eq!(
+            bounded_event_string(&"é".repeat(MAX_EVENT_STRING_BYTES)).len(),
+            MAX_EVENT_STRING_BYTES
+        );
+        assert_eq!(
+            bounded_event_string(&format!("a{}", "é".repeat(MAX_EVENT_STRING_BYTES))).len(),
+            MAX_EVENT_STRING_BYTES - 1
+        );
+    }
+
+    #[test]
+    fn detach_keeps_listener_refs_owned_by_core_alarm_state() {
+        let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
+        let _uid = CallingUidGuard::set(uid as u32);
+        registry
+            .attach_live(
+                &mut host,
+                MODULE_ID,
+                Profile::Scripted,
+                &ModuleConfig::default(),
+            )
+            .expect("hot attach");
+        let listener = BinderId(crate::host::GUEST_BINDER_TAG | 0x92);
+        transact_set_alarm(
+            &mut host,
+            &pkg,
+            ELAPSED_REALTIME,
+            90_000,
+            0,
+            None,
+            Some(listener),
+            Some("kept-listener"),
+            None,
+        );
+        assert!(host
+            .alarm_state()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .refs
+            .holds(listener));
+        assert_eq!(host.held_refs(listener), 1);
+
+        registry
+            .detach_live(&mut host, MODULE_ID)
+            .expect("hot detach");
+
+        let alarms = host.alarm_state().unwrap();
+        {
+            let guard = alarms.lock().unwrap();
+            assert_eq!(guard.alarms.len(), 1);
+            assert_eq!(guard.alarms[0].listener, Some(listener));
+            assert!(
+                guard.refs.holds(listener),
+                "core must still own the listener ref"
+            );
+        }
+        assert_eq!(host.held_refs(listener), 1);
+
+        let alarm_binder = host.check_service("alarm").unwrap().unwrap();
+        let remove_method =
+            acos_aidl::lookup_by_name("android.app.IAlarmManager", "remove").unwrap();
+        let mut data = crate::codec::build_request(
+            "android.app.IAlarmManager",
+            remove_method,
+            &[
+                crate::value::Value::TypedObject(Parcelable::Null),
+                crate::value::Value::Binder(Some(listener)),
+            ],
+        )
+        .unwrap();
+        data.set_data_position(0);
+        let mut reply = Parcel::new();
+        host.transact(alarm_binder, remove_method.code, &mut data, &mut reply, 0)
+            .expect("core removes the listener alarm");
+        assert!(alarms.lock().unwrap().alarms.is_empty());
+        assert!(!alarms.lock().unwrap().refs.holds(listener));
+        assert_eq!(host.held_refs(listener), 0);
     }
 }
