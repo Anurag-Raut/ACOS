@@ -952,6 +952,14 @@ pub fn plan_stop(
                     ),
                 });
             }
+            if !exec.async_running {
+                return Err(ServiceError::ModuleRejected {
+                    module: "system.jobs",
+                    detail: format!(
+                        "job {job_id} has acknowledged its start but its `run` has not finalized yet; wait for `run` to return before calling `stop`"
+                    ),
+                });
+            }
             (exec.package.clone(), exec.class.clone())
         };
         let service_binder = guard
