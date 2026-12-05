@@ -258,6 +258,29 @@ pub fn read_job_info(parcel: &mut Parcel, last_arg: bool) -> Result<ParsedJobInf
     Ok(ParsedJobInfo { facts, raw })
 }
 
+pub fn extract_bundles(raw: &[u8]) -> Result<(crate::value::Bundle, crate::value::Bundle)> {
+    let mut parcel = Parcel::new();
+    parcel.unmarshall(raw);
+    parcel.read_int32()?;
+    let extras = bundle_for_dispatch(read_bundle_or_skip(&mut parcel)?, "getExtras")?;
+    let transient = bundle_for_dispatch(read_bundle_or_skip(&mut parcel)?, "getTransientExtras")?;
+    Ok((extras, transient))
+}
+
+fn bundle_for_dispatch(decoded: DecodedBundle, getter: &str) -> Result<crate::value::Bundle> {
+    match decoded {
+        DecodedBundle::Decoded(bundle) => Ok(bundle),
+        DecodedBundle::Null => Ok(crate::value::Bundle::new()),
+        DecodedBundle::OpaqueNonEmpty => Err(ServiceError::UnsupportedAndroidApi {
+            interface: "android.app.job.JobParameters".into(),
+            code: 0,
+            method: format!(
+                "{getter} (the job's non-empty extras hold a value ACOS cannot decode, such as a nested PersistableBundle, so it is not dispatched with cleared extras)"
+            ),
+        }),
+    }
+}
+
 enum DecodedBundle {
     Null,
     Decoded(crate::value::Bundle),
@@ -609,5 +632,54 @@ mod tests {
         assert!(parsed.facts.persisted);
         assert_eq!(parsed.facts.priority, 7);
         assert_eq!(parsed.raw, bytes);
+    }
+
+    fn write_opaque_bundle(parcel: &mut Parcel) {
+        let len_at = parcel.data_size();
+        parcel.write_int32(0);
+        parcel.write_int32(parcelable::BUNDLE_MAGIC as i32);
+        let payload_start = parcel.data_size();
+        parcel.write_int32(1);
+        parcel.write_string16("nested").unwrap();
+        parcel.write_int32(25);
+        parcel.write_int32(0);
+        parcel.write_int32(parcelable::BUNDLE_MAGIC as i32);
+        let payload_end = parcel.data_size();
+        let payload_len = i32::try_from(payload_end - payload_start).unwrap();
+        parcel.set_data_position(len_at);
+        parcel.write_int32(payload_len);
+        parcel.set_data_position(payload_end);
+    }
+
+    #[test]
+    fn extract_bundles_rejects_opaque_non_empty_extras_instead_of_clearing_them() {
+        let mut opaque_extras = Parcel::new();
+        opaque_extras.write_int32(5);
+        write_opaque_bundle(&mut opaque_extras);
+        opaque_extras.write_int32(-1);
+        let err = extract_bundles(&opaque_extras.marshall()).unwrap_err();
+        assert!(
+            matches!(err, ServiceError::UnsupportedAndroidApi { ref method, .. } if method.starts_with("getExtras"))
+        );
+        assert_eq!(err.code(), crate::error::codes::UNSUPPORTED_ANDROID_API);
+
+        let mut opaque_transient = Parcel::new();
+        opaque_transient.write_int32(6);
+        opaque_transient.write_int32(-1);
+        write_opaque_bundle(&mut opaque_transient);
+        let err = extract_bundles(&opaque_transient.marshall()).unwrap_err();
+        assert!(
+            matches!(err, ServiceError::UnsupportedAndroidApi { ref method, .. } if method.starts_with("getTransientExtras"))
+        );
+
+        let mut extras = crate::value::Bundle::new();
+        extras.put("k", crate::value::Value::Str(Some("v".into())));
+        let mut plain = Parcel::new();
+        plain.write_int32(7);
+        parcelable::write_bundle(&mut plain, Some(&extras)).unwrap();
+        plain.write_int32(-1);
+        let (got_extras, got_transient) = extract_bundles(&plain.marshall()).unwrap();
+        assert_eq!(got_extras, extras);
+        assert!(got_transient.entries.is_empty());
     }
 }

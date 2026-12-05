@@ -133,6 +133,14 @@ impl JobState {
         self.jobs.len() != before
     }
 
+    pub fn cancel_if_seq(&mut self, uid: i32, namespace: Option<&str>, id: i32, seq: u64) -> bool {
+        let before = self.jobs.len();
+        self.jobs.retain(|j| {
+            !(j.uid == uid && j.namespace.as_deref() == namespace && j.id() == id && j.seq == seq)
+        });
+        self.jobs.len() != before
+    }
+
     /// `cancelAll` / `cancelAllInNamespace`: remove every job of `uid`, or only
     /// those of one namespace.
     pub fn cancel_all(&mut self, uid: i32, only_namespace: Option<Option<&str>>) -> usize {

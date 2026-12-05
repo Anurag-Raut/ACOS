@@ -12,6 +12,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.os.BatteryManager;
 import android.os.Bundle;
+import android.os.PersistableBundle;
 import android.os.SystemClock;
 import android.util.Log;
 import android.widget.TextView;
@@ -26,6 +27,7 @@ import android.widget.TextView;
 public class MainActivity extends Activity {
     static final String TAG = "AcosJobsProbe";
     static volatile int jobsRan;
+    static volatile int jobsStopped;
     static volatile int alarmsFired;
     static volatile int listenerFired;
     static volatile int nextAlarmChanged;
@@ -53,7 +55,8 @@ public class MainActivity extends Activity {
         ((TextView) findViewById(R.id.counters)).setText(
                 "jobs_ran=" + jobsRan + " alarms_fired=" + alarmsFired
                         + " listener_fired=" + listenerFired
-                        + " next_alarm_changed=" + nextAlarmChanged);
+                        + " next_alarm_changed=" + nextAlarmChanged
+                        + (jobsStopped > 0 ? " jobs_stopped=" + jobsStopped : ""));
     }
 
     private PendingIntent pi(int code, String tag) {
@@ -96,6 +99,16 @@ public class MainActivity extends Activity {
                 new JobInfo.Builder(1, jobService).setMinimumLatency(3_600_000L).build())));
         findViewById(R.id.sched_now).setOnClickListener(v -> show("schedule_now=" + js.schedule(
                 new JobInfo.Builder(5, jobService).build())));
+        findViewById(R.id.sched_ongoing).setOnClickListener(v -> {
+            PersistableBundle extras = new PersistableBundle();
+            extras.putInt("ongoing", 1);
+            extras.putInt("reschedule", 1);
+            show("schedule_ongoing=" + js.schedule(
+                    new JobInfo.Builder(6, jobService)
+                            .setExtras(extras)
+                            .setMinimumLatency(3_600_000L)
+                            .build()));
+        });
         findViewById(R.id.sched_b).setOnClickListener(v -> show("schedule_b=" + js.schedule(
                 new JobInfo.Builder(2, jobService)
                         .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).build())));

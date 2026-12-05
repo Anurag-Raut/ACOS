@@ -740,6 +740,8 @@ pub struct ServiceHost {
     prompts:
         Option<std::sync::Arc<std::sync::Mutex<crate::capability_prompts::CapabilityPromptState>>>,
     jobs: Option<std::sync::Arc<std::sync::Mutex<crate::job_scheduler::JobState>>>,
+    job_bind: Option<std::sync::Weak<std::sync::Mutex<crate::job_bind::JobBindState>>>,
+    job_history: Option<std::sync::Weak<std::sync::Mutex<crate::modules::jobs::JobHistory>>>,
     alarm: Option<std::sync::Arc<std::sync::Mutex<crate::alarm_manager::AlarmState>>>,
     picker: Option<std::sync::Arc<std::sync::Mutex<crate::picker_provider::PickerRegistry>>>,
     battery: Option<std::sync::Arc<std::sync::Mutex<crate::modules::battery::BatteryState>>>,
@@ -857,6 +859,8 @@ impl ServiceHost {
             guest_commands: Vec::new(),
             prompts: None,
             jobs: None,
+            job_bind: None,
+            job_history: None,
             alarm: None,
             picker: None,
             battery: None,
@@ -1348,6 +1352,12 @@ impl ServiceHost {
                 }
             }
         }
+        if let Some(job_bind) = self.job_bind.as_ref().and_then(std::sync::Weak::upgrade) {
+            let state = job_bind
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            held.extend(state.held_service_binders());
+        }
         for entry in self.entries.values_mut() {
             if let Some(object) = entry.object.as_mut() {
                 held.extend(object.release_all_refs());
@@ -1828,6 +1838,16 @@ impl ServiceHost {
     pub fn service_process_died(&mut self, tag: u32) {
         self.release_process_compositor_buffers(tag, &[]);
         self.cleanup_process_alarms(tag, &[]);
+        if let Some(job_bind) = self.job_bind.as_ref().and_then(std::sync::Weak::upgrade) {
+            let (drop_nodes, release_binders) =
+                crate::job_bind::cleanup_process(&job_bind, tag);
+            for node in drop_nodes {
+                self.drop_dynamic_node(node);
+            }
+            for binder in release_binders {
+                self.release_binder(binder);
+            }
+        }
         if !self.host_side_services {
             return;
         }
@@ -1870,6 +1890,43 @@ impl ServiceHost {
         &self,
     ) -> Option<std::sync::Arc<std::sync::Mutex<crate::job_scheduler::JobState>>> {
         self.jobs.clone()
+    }
+
+    pub fn set_job_bind_state(
+        &mut self,
+        state: Option<std::sync::Arc<std::sync::Mutex<crate::job_bind::JobBindState>>>,
+    ) {
+        self.job_bind = state.as_ref().map(std::sync::Arc::downgrade);
+    }
+
+    #[must_use]
+    pub fn job_bind_state(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::job_bind::JobBindState>>> {
+        self.job_bind.as_ref().and_then(std::sync::Weak::upgrade)
+    }
+
+    #[must_use]
+    pub fn job_exec_wait(&self, exec_id: u64) -> Option<crate::job_bind::JobExecWait> {
+        self.job_bind_state().and_then(|bind| {
+            bind.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .exec_waiter_or_exited(exec_id)
+        })
+    }
+
+    pub fn set_job_history(
+        &mut self,
+        history: Option<std::sync::Arc<std::sync::Mutex<crate::modules::jobs::JobHistory>>>,
+    ) {
+        self.job_history = history.as_ref().map(std::sync::Arc::downgrade);
+    }
+
+    #[must_use]
+    pub fn job_history(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::modules::jobs::JobHistory>>> {
+        self.job_history.as_ref().and_then(std::sync::Weak::upgrade)
     }
 
     #[must_use]
@@ -3118,6 +3175,17 @@ impl ServiceHost {
             if finished {
                 self.drop_dynamic_node(binder);
             }
+            if let Some(job_bind) = self.job_bind.as_ref().and_then(std::sync::Weak::upgrade) {
+                let stale = {
+                    let mut guard = job_bind
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.drain_stale_tokens()
+                };
+                for token in stale {
+                    self.drop_dynamic_node(token);
+                }
+            }
             self.deliveries.append(&mut raw_deliveries);
             for id in raw_retained.drain(..) {
                 self.retain_binder(id);
@@ -3193,20 +3261,62 @@ impl ServiceHost {
             // flight: a token that is not that one is *its* refusal ("does not
             // match the pending bind"), so the check runs before the general
             // table can claim the call.
-            let a11y_pending = self
-                .a11y
+            let job_owns = self
+                .job_bind
                 .as_ref()
                 .and_then(std::sync::Weak::upgrade)
-                .and_then(|state| {
-                    state
-                        .lock()
+                .is_some_and(|bind| {
+                    bind.lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .pending_bind
-                        .as_ref()
-                        .map(|pending| pending.token)
+                        .owns_token(token)
                 });
+            let a11y_pending = if job_owns {
+                None
+            } else {
+                self.a11y
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade)
+                    .and_then(|state| {
+                        state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .pending_bind
+                            .as_ref()
+                            .map(|pending| pending.token)
+                    })
+            };
             let mut reply_note = "<guest bind>";
-            if a11y_pending.is_some() {
+            if job_owns {
+                let (result, stale_tokens, stale_binders) = {
+                    let bind = self
+                        .job_bind
+                        .as_ref()
+                        .and_then(std::sync::Weak::upgrade)
+                        .expect("checked above");
+                    let mut guard = bind
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let res = crate::job_bind::on_publish_service(&mut guard, &args);
+                    let stale = guard.drain_stale_tokens();
+                    let stale_binders = guard.drain_stale_service_binders();
+                    (res, stale, stale_binders)
+                };
+                for tok in stale_tokens {
+                    self.drop_dynamic_node(tok);
+                }
+                for binder in stale_binders {
+                    self.release_binder(binder);
+                }
+                let outcome = result?;
+                if let Some(binder) = outcome.retain {
+                    self.retain_binder(binder);
+                }
+                if let Some(binder) = outcome.release {
+                    self.release_binder(binder);
+                }
+                self.deliveries.extend(outcome.deliveries);
+                reply_note = "<job bind>";
+            } else if a11y_pending.is_some() {
                 let connection = self.accessibility_connection_node();
                 let window_token = self.accessibility_window_token();
                 let a11y = self

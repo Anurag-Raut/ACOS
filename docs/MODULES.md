@@ -28,7 +28,7 @@ A module is a set of Android system pieces attached to a session. `off` is alway
 | `system.launcher` | `off`, `real` | `at-launch` | `in-process` | 1 | 1 | guest Launcher system app (`com.acos.launcher`) answering ACTION_MAIN / CATEGORY_HOME and listing MAIN/LAUNCHER apps from PackageManager | app `com.acos.launcher` | `status` |
 | `system.settings` | `off`, `real` | `hot` | `in-process` | 1 | 1 | guest Settings system app (`com.android.settings`) answering SETTINGS, APPLICATION_DETAILS_SETTINGS, WIFI_SETTINGS, ACCESSIBILITY_SETTINGS, MANAGE_OVERLAY_PERMISSION, and APP_NOTIFICATION_SETTINGS | app `com.android.settings` | `status` |
 | `security.keystore` | `off`, `real` | `at-launch` | `in-process` | 1 | 2 | software-backed AndroidKeyStore JCA provider (SECURITY_LEVEL_SOFTWARE, non-hardware-backed): AES-256-GCM/CBC/CTR/ECB, HmacSHA256/SHA1, RSA/EC keys and self-signed X.509 chains with 0600/0700 session-private storage under /data/app-data/<pkg>/acos-keystore; no TEE/StrongBox, no attestation, no user-auth/biometric-bound keys (`off` fails honestly with AndroidKeyStore not found + diagnostic log breadcrumb) | provider `AndroidKeyStore` | `status` |
-| `system.jobs` | `off`, `scripted` | `hot` | `in-process` | 2 | 5 | scripted JobScheduler and AlarmManager control surface: lists pending jobs/alarms, fires PendingIntent, alarm-clock, and listener alarms on demand with early_by_ms and repeating re-arm; never auto-runs or shifts the guest clock | `jobscheduler`, `alarm` | `status`, `list`, `fire`, `cancel_all`, `events`, `reset` |
+| `system.jobs` | `off`, `scripted` | `hot` | `in-process` | 2 | 5 | scripted JobScheduler and AlarmManager control surface: lists pending jobs/alarms, binds and runs/stops JobService jobs on demand via IJobService/IJobCallback, fires PendingIntent, alarm-clock, and listener alarms on demand with early_by_ms and repeating re-arm; never auto-runs or shifts the guest clock | `jobscheduler`, `alarm` | `status`, `list`, `run`, `stop`, `fire`, `cancel_all`, `events`, `reset` |
 | `system.battery` | `off`, `scripted` | `hot` | `in-process` | 1 | 5 | scripted battery, charging, device-idle and storage-low state with sticky ACTION_BATTERY_CHANGED, transition broadcasts, batteryproperties and batterystats; no real hardware | `batteryproperties`, `batterystats`, broadcast `android.intent.action.BATTERY_CHANGED`, broadcast `android.intent.action.ACTION_POWER_CONNECTED`, broadcast `android.intent.action.ACTION_POWER_DISCONNECTED`, broadcast `android.intent.action.BATTERY_LOW`, broadcast `android.intent.action.BATTERY_OKAY`, broadcast `android.intent.action.DEVICE_STORAGE_LOW`, broadcast `android.intent.action.DEVICE_STORAGE_OK` | `status`, `set`, `reset` |
 | `hw.usb` | `off`, `stub` | `hot` | `in-process` | 1 | 2 | USB host: stub (no USB hardware), empty device list and no configured functions | `usb` | — |
 | `system.dropbox` | `off`, `stub` | `hot` | `in-process` | 1 | 2 | DropBox: stub (no system DropBox), no entries and no enabled tags | `dropbox` | — |
@@ -137,11 +137,13 @@ A module is a set of Android system pieces attached to a session. `off` is alway
 | `system.launcher` | `status` | none — whether com.acos.launcher is staged for HOME and app launching |
 | `system.settings` | `status` | none — whether com.android.settings is staged for settings intents |
 | `security.keystore` | `status` | none — whether software AndroidKeyStore is active, its per-session storage path, and its software security-level limits |
-| `system.jobs` | `status` | none — profile, pending job & alarm counts, exact-alarm policy, and auto_run=false |
+| `system.jobs` | `status` | none — profile, pending & running job counts, alarm counts, exact-alarm policy, and auto_run=false |
 | `system.jobs` | `list` | {package?, kind?: all, jobs, or alarms (default all)} — pending jobs and alarms |
+| `system.jobs` | `run` | {job_id, namespace?, package?, timeout_ms?} — bind and run one pending job via IJobService.startJob |
+| `system.jobs` | `stop` | {job_id, namespace?, package?, reason?, timeout_ms?} — send IJobService.stopJob to a running job |
 | `system.jobs` | `fire` | {alarm_id?, package?, tag?} — fire one PendingIntent, alarm-clock, or listener alarm (EXTRA_ALARM_COUNT=1 or IAlarmListener.doAlarm) |
 | `system.jobs` | `cancel_all` | {package?} — cancel matching pending jobs and alarms |
-| `system.jobs` | `events` | {limit?} — history of alarm fires and bulk cancels |
+| `system.jobs` | `events` | {limit?} — history of job runs, alarm fires, and bulk cancels |
 | `system.jobs` | `reset` | none — clear module event history without wiping scheduled jobs or alarms |
 | `system.battery` | `status` | none — current charging, level, idle, storage_low state and sticky broadcast status |
 | `system.battery` | `set` | {charging?: bool, level?: 0..=100, idle?: bool, storage_low?: bool} — update scripted battery/idle/storage state, refresh sticky ACTION_BATTERY_CHANGED and dispatch transition broadcasts |

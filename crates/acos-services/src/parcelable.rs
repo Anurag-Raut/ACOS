@@ -1934,6 +1934,27 @@ pub static SPECS: &[ParcelableSpec] = &[
         fields: &[FieldOp::Binder],
         verification: Verification::Full,
     },
+    ParcelableSpec {
+        class: "android.app.job.JobParameters",
+        fields: &[
+            FieldOp::Int,
+            FieldOp::Str16,
+            FieldOp::PersistableBundle,
+            FieldOp::Bundle,
+            FieldOp::Cond(&[FieldOp::Nested("android.content.ClipData"), FieldOp::Int]),
+            FieldOp::Binder,
+            FieldOp::Int,
+            FieldOp::Bool,
+            FieldOp::Bool,
+            FieldOp::TypedArray("android.net.Uri"),
+            FieldOp::StringArray,
+            FieldOp::Cond(&[FieldOp::Nested("android.net.Network")]),
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Str16,
+        ],
+        verification: Verification::Full,
+    },
     // ---- NET1: connectivity (API-34 `ConnectivityManager` wire) ------------
     //
     // `NetworkCapabilities.writeToParcel` (packages/modules/Connectivity,
