@@ -1626,24 +1626,24 @@ fn matches_data_parts(
         if !schemes.iter().any(|s| s.eq_ignore_ascii_case(data.scheme)) {
             return false;
         }
-        if !scheme_specific_parts.is_empty()
-            && !scheme_specific_parts.iter().any(|p| p.matches(data.rest))
-        {
-            return false;
-        }
-        if !authorities.is_empty() {
-            let Some(host) = data.host.as_deref() else {
-                return false;
-            };
-            if !authorities.iter().any(|a| a.matches(host, data.port)) {
-                return false;
-            }
-        }
-        if !authorities.is_empty() && !paths.is_empty() {
-            let Some(path) = data.path.as_deref() else {
-                return false;
-            };
-            if !paths.iter().any(|p| p.matches(path)) {
+        let ssp_matched = scheme_specific_parts.iter().any(|p| p.matches(data.rest));
+        if !ssp_matched {
+            if !authorities.is_empty() {
+                let Some(host) = data.host.as_deref() else {
+                    return false;
+                };
+                if !authorities.iter().any(|a| a.matches(host, data.port)) {
+                    return false;
+                }
+                if !paths.is_empty() {
+                    let Some(path) = data.path.as_deref() else {
+                        return false;
+                    };
+                    if !paths.iter().any(|p| p.matches(path)) {
+                        return false;
+                    }
+                }
+            } else if !scheme_specific_parts.is_empty() {
                 return false;
             }
         }
@@ -5863,6 +5863,41 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(stopped.reply, vec![Value::Int(1)]);
+    }
+
+    #[test]
+    fn scheme_specific_part_is_an_alternative_to_authority() {
+        let view = |data: &str| IntentFacts {
+            action: Some("android.intent.action.VIEW".into()),
+            data: Some(data.into()),
+            ..Default::default()
+        };
+        let schemes = vec!["https".to_string()];
+        let ssp = vec![DataPattern {
+            pattern: Some("//example.com/".into()),
+            kind: 1,
+        }];
+        let authorities = vec![DataAuthority {
+            host: Some("other.test".into()),
+            port: -1,
+            wild: false,
+        }];
+        let check =
+            |data: &str| matches_data_parts(&schemes, &[], &ssp, &authorities, &[], &view(data));
+        assert!(check("https://example.com/item"));
+        assert!(check("https://other.test/foo"));
+        assert!(!check("https://nope.test/foo"));
+
+        let package_schemes = vec!["package".to_string()];
+        let package_ssp = vec![DataPattern {
+            pattern: Some("com.example".into()),
+            kind: 0,
+        }];
+        let check_package = |data: &str| {
+            matches_data_parts(&package_schemes, &[], &package_ssp, &[], &[], &view(data))
+        };
+        assert!(check_package("package:com.example"));
+        assert!(!check_package("package:com.other"));
     }
 
     #[test]
