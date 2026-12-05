@@ -147,6 +147,15 @@ impl JobState {
         before - self.jobs.len()
     }
 
+    pub fn cancel_matching_package(&mut self, package: Option<&str>) -> usize {
+        let before = self.jobs.len();
+        match package {
+            Some(pkg) => self.jobs.retain(|j| j.package != pkg),
+            None => self.jobs.clear(),
+        }
+        before - self.jobs.len()
+    }
+
     /// The namespaces `uid` has jobs in, in first-seen order.
     #[must_use]
     pub fn namespaces_for(&self, uid: i32) -> Vec<Option<String>> {

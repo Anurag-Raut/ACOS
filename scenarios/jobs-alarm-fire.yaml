@@ -1,0 +1,101 @@
+version: 1
+name: jobs-alarm-fire
+description: >-
+  With system.jobs:scripted attached, alarm D (RTC +1h) does not fire on its
+  own after waiting 2.5s; listing shows it, and service_ctl fire delivers it
+  with early_by_ms > 0 and alarms_fired=1 on screen.
+app: fixtures/build/apps/jobs-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: system.jobs
+    profile: scripted
+expectation: pass
+budgets:
+  memory_mib: 512
+  wall_ms: 90000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.jobsprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: report}
+      timeout_ms: 20000
+  - tap: {selector: {id: alarm_d}}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "alarm_d=set"}
+      timeout_ms: 5000
+  - wait: {ms: 2500}
+  - assert_text:
+      selector: {id: counters}
+      text: {contains: "alarms_fired=0"}
+  - service_ctl:
+      module: system.jobs
+      op: list
+      args: {kind: "alarms"}
+      expect:
+        ok: true
+        op: list
+        value:
+          kind: "alarms"
+          alarms:
+            - package: "dev.acos.fixtures.jobsprobe"
+              type: "RTC"
+              kind: "pending_intent"
+              is_alarm_clock: false
+  - service_ctl:
+      module: system.jobs
+      op: fire
+      args: {package: "dev.acos.fixtures.jobsprobe"}
+      expect:
+        ok: true
+        op: fire
+        value:
+          delivered: true
+          via: "pending_intent"
+          package: "dev.acos.fixtures.jobsprobe"
+          type: "RTC"
+          due: false
+          early: true
+          repeating: false
+  - wait_for:
+      selector: {id: counters, text: {contains: "alarms_fired=1"}}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: counters}
+      text: {contains: "alarms_fired=1"}
+  - service_ctl:
+      module: system.jobs
+      op: list
+      args: {kind: "alarms"}
+      expect:
+        ok: true
+        op: list
+        value:
+          alarms: []
+  - service_ctl:
+      module: system.jobs
+      op: events
+      expect:
+        ok: true
+        op: events
+        value:
+          total: 1
+          events:
+            - kind: "alarm_fired"
+              package: "dev.acos.fixtures.jobsprobe"
+              due: false
+              delivered: true

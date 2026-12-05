@@ -181,6 +181,20 @@ impl AlarmState {
         self.remove_matching(|a| a.package == package && a.uid == uid)
     }
 
+    pub fn remove_by_seq(&mut self, seq: u64) -> Option<AlarmRecord> {
+        let index = self.alarms.iter().position(|a| a.seq == seq)?;
+        let removed = self.alarms.remove(index);
+        self.drop_listener_refs(std::slice::from_ref(&removed));
+        Some(removed)
+    }
+
+    pub fn remove_matching_package(&mut self, package: Option<&str>) -> usize {
+        match package {
+            Some(pkg) => self.remove_matching(|a| a.package == pkg),
+            None => self.remove_matching(|_| true),
+        }
+    }
+
     pub fn remove_for_process(&mut self, tag: u32, owned_binders: &[BinderId]) -> usize {
         self.remove_matching(|a| {
             let Some(listener) = a.listener else {

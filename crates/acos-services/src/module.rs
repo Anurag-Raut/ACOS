@@ -1332,6 +1332,7 @@ impl ModuleRegistry {
             Box::new(crate::modules::launcher::LauncherModule::new()),
             Box::new(crate::modules::settings::SettingsModule::new()),
             Box::new(crate::modules::keystore::KeystoreModule::new()),
+            Box::new(crate::modules::jobs::JobsModule::new()),
         ]
         .into_iter()
         .chain(crate::modules::tail_stubs::modules())

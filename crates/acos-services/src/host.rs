@@ -563,6 +563,8 @@ pub struct RegistrationScope {
     notification: Option<std::sync::Arc<std::sync::Mutex<crate::declared::NotificationState>>>,
     permission_store: Option<std::sync::Arc<std::sync::Mutex<crate::permissions::PermissionStore>>>,
     pending_intent_fire: Option<FireSender>,
+    jobs: Option<std::sync::Arc<std::sync::Mutex<crate::job_scheduler::JobState>>>,
+    alarm: Option<std::sync::Arc<std::sync::Mutex<crate::alarm_manager::AlarmState>>>,
     /// Index of this scope's overwrite log in [`ServiceHost::overwrites`].
     ///
     /// A module that replaces a `core` name registers the same descriptor, so
@@ -732,6 +734,7 @@ pub struct ServiceHost {
     /// tombstone or unhandled settings/external intent.
     prompts:
         Option<std::sync::Arc<std::sync::Mutex<crate::capability_prompts::CapabilityPromptState>>>,
+    jobs: Option<std::sync::Arc<std::sync::Mutex<crate::job_scheduler::JobState>>>,
     alarm: Option<std::sync::Arc<std::sync::Mutex<crate::alarm_manager::AlarmState>>>,
     picker: Option<std::sync::Arc<std::sync::Mutex<crate::picker_provider::PickerRegistry>>>,
 }
@@ -845,6 +848,7 @@ impl ServiceHost {
             compositor: None,
             guest_commands: Vec::new(),
             prompts: None,
+            jobs: None,
             alarm: None,
             picker: None,
         }
@@ -1350,6 +1354,8 @@ impl ServiceHost {
             notification: self.notification.as_ref().map(std::sync::Arc::clone),
             permission_store: self.permission_store.as_ref().map(std::sync::Arc::clone),
             pending_intent_fire: self.pending_intent_fire.as_ref().map(std::sync::Arc::clone),
+            jobs: self.jobs.as_ref().map(std::sync::Arc::clone),
+            alarm: self.alarm.as_ref().map(std::sync::Arc::clone),
             depth: self.overwrites.len() - 1,
         }
     }
@@ -1499,6 +1505,20 @@ impl ServiceHost {
                 .is_some_and(|now| std::sync::Arc::ptr_eq(before, now))
         }) {
             self.pending_intent_fire = scope.pending_intent_fire.clone();
+        }
+        if !scope.jobs.as_ref().is_some_and(|before| {
+            self.jobs
+                .as_ref()
+                .is_some_and(|now| std::sync::Arc::ptr_eq(before, now))
+        }) {
+            self.jobs = scope.jobs.clone();
+        }
+        if !scope.alarm.as_ref().is_some_and(|before| {
+            self.alarm
+                .as_ref()
+                .is_some_and(|now| std::sync::Arc::ptr_eq(before, now))
+        }) {
+            self.alarm = scope.alarm.clone();
         }
         for binder in &freed {
             self.registry.remove(*binder);
@@ -1813,6 +1833,31 @@ impl ServiceHost {
         }
     }
 
+    pub fn set_job_state(
+        &mut self,
+        jobs: std::sync::Arc<std::sync::Mutex<crate::job_scheduler::JobState>>,
+    ) {
+        self.jobs = Some(jobs);
+    }
+
+    #[must_use]
+    pub fn job_state(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::job_scheduler::JobState>>> {
+        self.jobs.clone()
+    }
+
+    #[must_use]
+    pub fn pms_state(
+        &mut self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::pms::PmsState>>> {
+        let object = self.ensure("android.content.pm.IPackageManager").ok()?;
+        object
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<crate::pms::PmsService>())
+            .map(|service| service.shared_state())
+    }
+
     pub fn set_alarm_state(
         &mut self,
         alarm: std::sync::Arc<std::sync::Mutex<crate::alarm_manager::AlarmState>>,
@@ -1853,7 +1898,7 @@ impl ServiceHost {
         removed
     }
 
-    fn drain_alarm_released_refs(&mut self) {
+    pub fn drain_alarm_released_refs(&mut self) {
         let released = {
             let Some(alarm) = &self.alarm else {
                 return;
