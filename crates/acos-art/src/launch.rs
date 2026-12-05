@@ -10697,6 +10697,7 @@ fn interactive_serve(
                                 .unwrap_or(acos_services::job_bind::DEFAULT_START_TIMEOUT_MS);
                             let mut timed_out = true;
                             let mut guest_exited = false;
+                            let mut terminal = false;
                             let deadline = Instant::now() + Duration::from_millis(timeout_ms);
                             loop {
                                 let remaining =
@@ -10709,12 +10710,35 @@ fn interactive_serve(
                                 if status.settled {
                                     timed_out = false;
                                     guest_exited = status.guest_exited;
+                                    terminal = status.terminal;
                                     break;
                                 }
                                 if child.try_wait().ok().flatten().is_some() {
                                     timed_out = false;
                                     guest_exited = true;
+                                    terminal = true;
                                     break;
+                                }
+                            }
+                            if !timed_out && !guest_exited && !terminal && job_ctl_op == "run" {
+                                let grace_deadline = deadline
+                                    .min(Instant::now() + Duration::from_millis(100));
+                                loop {
+                                    let remaining = grace_deadline
+                                        .saturating_duration_since(Instant::now());
+                                    if remaining.is_zero() {
+                                        break;
+                                    }
+                                    let slice = remaining.min(Duration::from_millis(25));
+                                    let status = waiter.wait_terminal_timeout(slice);
+                                    if status.terminal {
+                                        guest_exited = status.guest_exited;
+                                        break;
+                                    }
+                                    if child.try_wait().ok().flatten().is_some() {
+                                        guest_exited = true;
+                                        break;
+                                    }
                                 }
                             }
                             let finalize_req = serde_json::json!({
@@ -12883,13 +12907,7 @@ fn service_request(
                     "modules": modules.verdict_modules(),
                 })),
                 Err(error) => {
-                    return serde_json::json!({
-                        "ok": false,
-                        "cmd": "services",
-                        "op": ctl_op,
-                        "code": error.code(),
-                        "error": error.to_string(),
-                    });
+                    return service_error_reply(ctl_op, &error);
                 }
             }
         }
@@ -12913,12 +12931,27 @@ fn service_request(
             }
             reply
         }
-        Err(error) => serde_json::json!({
-            "ok": false, "cmd": "services", "op": op,
-            "code": error.code(),
-            "error": error.to_string(),
-        }),
+        Err(error) => service_error_reply(op, &error),
     }
+}
+
+fn service_error_reply(op: &str, error: &acos_services::ServiceError) -> serde_json::Value {
+    let mut out = serde_json::json!({
+        "ok": false,
+        "cmd": "services",
+        "op": op,
+        "code": error.code(),
+        "error": error.to_string(),
+    });
+    if let Some((unsatisfied, unknown)) = error.constraint_unsatisfied_fields() {
+        out["unsatisfied"] = serde_json::json!(unsatisfied);
+        out["unknown"] = serde_json::json!(unknown);
+        out["constraints"] = serde_json::json!({
+            "unsatisfied": unsatisfied,
+            "unknown": unknown,
+        });
+    }
+    out
 }
 
 /// `open_url`'s optional `flags`: absent or null is none; anything that is not

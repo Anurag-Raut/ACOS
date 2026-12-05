@@ -2140,6 +2140,17 @@ impl ServiceHost {
         self.connectivity.clone()
     }
 
+    #[must_use]
+    pub fn connectivity_snapshot(&self) -> crate::connectivity::ConnectivitySnapshot {
+        match &self.connectivity {
+            Some(state) => state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .snapshot(),
+            None => crate::connectivity::ConnectivitySnapshot::none(),
+        }
+    }
+
     /// The accessibility state, when the session installed it.
     #[must_use]
     pub fn accessibility_state(

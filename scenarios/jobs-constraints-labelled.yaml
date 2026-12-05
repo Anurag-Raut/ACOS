@@ -1,0 +1,170 @@
+version: 1
+name: jobs-constraints-labelled
+description: >-
+  With system.jobs:scripted attached, unmet connectivity and unknown battery
+  constraints fail run with CONSTRAINT_UNSATISFIED without binding JobService,
+  forced runs succeed with forced labels and getNetwork()==null, and attaching
+  system.battery with charging=true makes a charging job runnable unforced.
+app: fixtures/build/apps/jobs-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: system.jobs
+    profile: scripted
+expectation: pass
+budgets:
+  memory_mib: 512
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.jobsprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: report}
+      timeout_ms: 20000
+  - tap: {selector: {id: sched_b}}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "schedule_b=1"}
+      timeout_ms: 5000
+  - tap: {selector: {id: sched_charging}}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "schedule_charging=1"}
+      timeout_ms: 5000
+  - wait: {ms: 1500}
+  - assert_text:
+      selector: {id: counters}
+      text: {contains: "jobs_ran=0"}
+  - service_ctl:
+      module: system.jobs
+      op: status
+      expect:
+        ok: true
+        op: status
+        value:
+          module: "system.jobs"
+          profile: "scripted"
+          battery_source: "none"
+          connectivity_source: "core"
+  - service_ctl:
+      module: system.jobs
+      op: list
+      args: {kind: "jobs"}
+      expect:
+        ok: true
+        op: list
+        value:
+          kind: "jobs"
+          jobs:
+            - id: 2
+              package: "dev.acos.fixtures.jobsprobe"
+              blocked_by: ["connectivity"]
+              constraints:
+                network_required: true
+                unsatisfied: ["connectivity"]
+            - id: 8
+              package: "dev.acos.fixtures.jobsprobe"
+              blocked_by: ["charging"]
+              constraints:
+                charging: true
+                unknown: ["charging"]
+  - service_ctl:
+      module: system.jobs
+      op: run
+      args: {job_id: 2}
+      expect:
+        ok: false
+        code: "CONSTRAINT_UNSATISFIED"
+        unsatisfied: ["connectivity"]
+  - service_ctl:
+      module: system.jobs
+      op: run
+      args: {job_id: 8}
+      expect:
+        ok: false
+        code: "CONSTRAINT_UNSATISFIED"
+        unknown: ["charging"]
+  - assert_text:
+      selector: {id: counters}
+      text: {contains: "jobs_ran=0"}
+  - service_ctl:
+      module: system.jobs
+      op: run
+      args: {job_id: 2, force: ["connectivity"]}
+      expect:
+        ok: true
+        op: run
+        value:
+          ran: true
+          job_id: 2
+          outcome: "finished"
+          forced: ["connectivity"]
+          connectivity_source: "core"
+          battery_source: "none"
+          constraints:
+            forced: ["connectivity"]
+            unsatisfied: ["connectivity"]
+  - wait_for:
+      selector: {id: counters, text: {contains: "jobs_ran=1"}}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: job_status}
+      text: {contains: "job_id=2 network=null"}
+  - service_ctl:
+      module: system.battery
+      op: attach
+      profile: scripted
+      expect:
+        ok: true
+  - service_ctl:
+      module: system.battery
+      op: set
+      args: {charging: true}
+      expect:
+        ok: true
+  - service_ctl:
+      module: system.jobs
+      op: run
+      args: {job_id: 8}
+      expect:
+        ok: true
+        op: run
+        value:
+          ran: true
+          job_id: 8
+          outcome: "finished"
+          forced: []
+          battery_source: "system.battery"
+          constraints:
+            satisfied: ["charging"]
+            forced: []
+  - wait_for:
+      selector: {id: counters, text: {contains: "jobs_ran=2"}}
+      timeout_ms: 8000
+  - service_ctl:
+      module: system.jobs
+      op: events
+      expect:
+        ok: true
+        op: events
+        value:
+          events:
+            - job_id: 2
+              outcome: "finished"
+              forced: ["connectivity"]
+            - job_id: 8
+              outcome: "finished"
+              forced: []

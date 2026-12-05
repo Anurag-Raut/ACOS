@@ -46,6 +46,63 @@ pub const PENDING_JOB_REASON_INVALID_JOB_ID: i32 = -2;
 /// `JobScheduler.PENDING_JOB_REASON_UNDEFINED`.
 pub const PENDING_JOB_REASON_UNDEFINED: i32 = 0;
 
+pub const MIN_BACKOFF_MILLIS: i64 = 10_000;
+pub const MAX_BACKOFF_DELAY_MILLIS: i64 = 5 * 60 * 60 * 1000;
+pub const DEFAULT_INITIAL_BACKOFF_MILLIS: i64 = 30_000;
+pub const BACKOFF_POLICY_LINEAR: i32 = 0;
+pub const BACKOFF_POLICY_EXPONENTIAL: i32 = 1;
+pub const MIN_PERIOD_MILLIS: i64 = 15 * 60 * 1000;
+pub const MIN_FLEX_MILLIS: i64 = 5 * 60 * 1000;
+pub const MAX_ALLOWED_PERIOD_MS: i64 = 365 * 24 * 60 * 60 * 1000;
+
+#[must_use]
+pub fn compute_backoff_delay_ms(
+    initial_backoff_ms: i64,
+    backoff_policy: i32,
+    attempts: u32,
+) -> i64 {
+    if attempts == 0 {
+        return 0;
+    }
+    let base = initial_backoff_ms.max(MIN_BACKOFF_MILLIS);
+    let raw = match backoff_policy {
+        BACKOFF_POLICY_LINEAR => base.saturating_mul(i64::from(attempts)),
+        _ => {
+            let shift = attempts.saturating_sub(1);
+            if shift >= 62 {
+                MAX_BACKOFF_DELAY_MILLIS
+            } else {
+                base.saturating_mul(1i64 << shift)
+            }
+        }
+    };
+    raw.clamp(MIN_BACKOFF_MILLIS, MAX_BACKOFF_DELAY_MILLIS)
+}
+
+#[must_use]
+pub fn compute_periodic_rearm_offset_ms(interval_ms: i64, flex_ms: i64) -> i64 {
+    let period = interval_ms.clamp(MIN_PERIOD_MILLIS, MAX_ALLOWED_PERIOD_MS);
+    if flex_ms > 0 && flex_ms < period {
+        let flex = flex_ms.clamp(MIN_FLEX_MILLIS, period);
+        period.saturating_sub(flex).max(1)
+    } else {
+        period
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RescheduleOutcome {
+    pub attempt: u32,
+    pub reschedule_in_ms: i64,
+    pub eligible_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RearmOutcome {
+    pub next_eligible_at_ms: u64,
+    pub interval_ms: i64,
+}
+
 const DESCRIPTOR: &str = "android.app.job.IJobScheduler";
 
 /// One job the app scheduled and has not cancelled.
@@ -67,6 +124,9 @@ pub struct JobRecord {
     pub scheduled_at_ms: u64,
     /// Schedule order (a replaced job takes a new sequence number).
     pub seq: u64,
+    pub attempt: u32,
+    pub reschedule_in_ms: Option<i64>,
+    pub eligible_at_ms: Option<u64>,
 }
 
 impl JobRecord {
@@ -139,6 +199,60 @@ impl JobState {
             !(j.uid == uid && j.namespace.as_deref() == namespace && j.id() == id && j.seq == seq)
         });
         self.jobs.len() != before
+    }
+
+    pub fn record_reschedule(
+        &mut self,
+        uid: i32,
+        namespace: Option<&str>,
+        id: i32,
+        seq: u64,
+        now_ms: u64,
+    ) -> Option<RescheduleOutcome> {
+        let job = self.jobs.iter_mut().find(|j| {
+            j.uid == uid && j.namespace.as_deref() == namespace && j.id() == id && j.seq == seq
+        })?;
+        let next_attempt = job.attempt.saturating_add(1);
+        let delay_ms = compute_backoff_delay_ms(
+            job.facts.initial_backoff_ms,
+            job.facts.backoff_policy,
+            next_attempt,
+        );
+        let eligible_at_ms = now_ms.saturating_add(u64::try_from(delay_ms).unwrap_or(0));
+        job.attempt = next_attempt;
+        job.reschedule_in_ms = Some(delay_ms);
+        job.eligible_at_ms = Some(eligible_at_ms);
+        job.facts.has_late_constraint = false;
+        Some(RescheduleOutcome {
+            attempt: next_attempt,
+            reschedule_in_ms: delay_ms,
+            eligible_at_ms,
+        })
+    }
+
+    pub fn rearm_periodic(
+        &mut self,
+        uid: i32,
+        namespace: Option<&str>,
+        id: i32,
+        seq: u64,
+        now_ms: u64,
+    ) -> Option<RearmOutcome> {
+        let job = self.jobs.iter_mut().find(|j| {
+            j.uid == uid && j.namespace.as_deref() == namespace && j.id() == id && j.seq == seq
+        })?;
+        if !job.facts.periodic {
+            return None;
+        }
+        let offset_ms = compute_periodic_rearm_offset_ms(job.facts.interval_ms, job.facts.flex_ms);
+        let next_eligible_at_ms = now_ms.saturating_add(u64::try_from(offset_ms).unwrap_or(0));
+        job.attempt = 0;
+        job.reschedule_in_ms = None;
+        job.eligible_at_ms = Some(next_eligible_at_ms);
+        Some(RearmOutcome {
+            next_eligible_at_ms,
+            interval_ms: offset_ms,
+        })
     }
 
     /// `cancelAll` / `cancelAllInNamespace`: remove every job of `uid`, or only
@@ -362,6 +476,9 @@ impl JobSchedulerService {
             ));
         }
         let package = facts.service_package.clone();
+        let scheduled_at_ms = crate::intents::now_ms();
+        let eligible_at_ms = (facts.min_latency_ms > 0 && !facts.periodic)
+            .then(|| scheduled_at_ms.saturating_add(u64::try_from(facts.min_latency_ms).unwrap_or(0)));
         state.schedule(
             JobRecord {
                 namespace,
@@ -370,8 +487,11 @@ impl JobSchedulerService {
                 facts,
                 raw,
                 work_items: 0,
-                scheduled_at_ms: crate::intents::now_ms(),
+                scheduled_at_ms,
                 seq: 0,
+                attempt: 0,
+                reschedule_in_ms: None,
+                eligible_at_ms,
             },
             work,
         );
@@ -913,5 +1033,136 @@ mod tests {
             transact_schedule(&mut svc, "schedule", None, 11, &pkg_a, &good_class).unwrap(),
             JOB_RESULT_SUCCESS
         );
+    }
+
+    #[test]
+    fn backoff_formula_table_matches_aosp_get_reschedule_job_for_failure_locked() {
+        assert_eq!(compute_backoff_delay_ms(10_000, BACKOFF_POLICY_LINEAR, 0), 0);
+        assert_eq!(compute_backoff_delay_ms(10_000, BACKOFF_POLICY_LINEAR, 1), 10_000);
+        assert_eq!(compute_backoff_delay_ms(10_000, BACKOFF_POLICY_LINEAR, 2), 20_000);
+        assert_eq!(compute_backoff_delay_ms(10_000, BACKOFF_POLICY_LINEAR, 3), 30_000);
+
+        assert_eq!(
+            compute_backoff_delay_ms(DEFAULT_INITIAL_BACKOFF_MILLIS, BACKOFF_POLICY_EXPONENTIAL, 1),
+            30_000
+        );
+        assert_eq!(
+            compute_backoff_delay_ms(DEFAULT_INITIAL_BACKOFF_MILLIS, BACKOFF_POLICY_EXPONENTIAL, 2),
+            60_000
+        );
+        assert_eq!(
+            compute_backoff_delay_ms(DEFAULT_INITIAL_BACKOFF_MILLIS, BACKOFF_POLICY_EXPONENTIAL, 3),
+            120_000
+        );
+        assert_eq!(
+            compute_backoff_delay_ms(DEFAULT_INITIAL_BACKOFF_MILLIS, 99, 2),
+            60_000
+        );
+
+        assert_eq!(compute_backoff_delay_ms(0, BACKOFF_POLICY_LINEAR, 1), MIN_BACKOFF_MILLIS);
+        assert_eq!(compute_backoff_delay_ms(5_000, BACKOFF_POLICY_LINEAR, 1), MIN_BACKOFF_MILLIS);
+        assert_eq!(compute_backoff_delay_ms(5_000, BACKOFF_POLICY_LINEAR, 2), 20_000);
+        assert_eq!(compute_backoff_delay_ms(1_000, BACKOFF_POLICY_EXPONENTIAL, 1), MIN_BACKOFF_MILLIS);
+        assert_eq!(compute_backoff_delay_ms(1_000, BACKOFF_POLICY_EXPONENTIAL, 2), 20_000);
+
+        assert_eq!(
+            compute_backoff_delay_ms(DEFAULT_INITIAL_BACKOFF_MILLIS, BACKOFF_POLICY_EXPONENTIAL, 10),
+            15_360_000
+        );
+        assert_eq!(
+            compute_backoff_delay_ms(DEFAULT_INITIAL_BACKOFF_MILLIS, BACKOFF_POLICY_EXPONENTIAL, 11),
+            MAX_BACKOFF_DELAY_MILLIS
+        );
+        assert_eq!(
+            compute_backoff_delay_ms(DEFAULT_INITIAL_BACKOFF_MILLIS, BACKOFF_POLICY_EXPONENTIAL, 100),
+            MAX_BACKOFF_DELAY_MILLIS
+        );
+        assert_eq!(
+            compute_backoff_delay_ms(20_000_000, BACKOFF_POLICY_LINEAR, 1),
+            MAX_BACKOFF_DELAY_MILLIS
+        );
+        assert_eq!(
+            compute_backoff_delay_ms(10_000_000, BACKOFF_POLICY_LINEAR, u32::MAX),
+            MAX_BACKOFF_DELAY_MILLIS
+        );
+    }
+
+    #[test]
+    fn record_reschedule_and_periodic_rearm_respect_generation_seq() {
+        let mut state = JobState::new();
+        state.schedule(
+            JobRecord {
+                namespace: None,
+                uid: 10001,
+                package: "dev.acos.app".into(),
+                facts: JobInfoFacts {
+                    id: 1,
+                    service_package: "dev.acos.app".into(),
+                    service_class: "dev.acos.app.Job".into(),
+                    initial_backoff_ms: 10_000,
+                    backoff_policy: BACKOFF_POLICY_LINEAR,
+                    ..JobInfoFacts::default()
+                },
+                raw: Vec::new(),
+                work_items: 0,
+                scheduled_at_ms: 1_000,
+                seq: 0,
+                attempt: 0,
+                reschedule_in_ms: None,
+                eligible_at_ms: None,
+            },
+            false,
+        );
+        let seq1 = state.get(10001, None, 1).unwrap().seq;
+        let first = state.record_reschedule(10001, None, 1, seq1, 50_000).unwrap();
+        assert_eq!(first.attempt, 1);
+        assert_eq!(first.reschedule_in_ms, 10_000);
+        assert_eq!(first.eligible_at_ms, 60_000);
+
+        let second = state.record_reschedule(10001, None, 1, seq1, 61_000).unwrap();
+        assert_eq!(second.attempt, 2);
+        assert_eq!(second.reschedule_in_ms, 20_000);
+        assert_eq!(second.eligible_at_ms, 81_000);
+
+        assert!(state.record_reschedule(10001, None, 1, seq1 + 1, 90_000).is_none());
+
+        state.schedule(
+            JobRecord {
+                namespace: None,
+                uid: 10001,
+                package: "dev.acos.app".into(),
+                facts: JobInfoFacts {
+                    id: 2,
+                    service_package: "dev.acos.app".into(),
+                    service_class: "dev.acos.app.Job".into(),
+                    periodic: true,
+                    interval_ms: 900_000,
+                    flex_ms: 900_000,
+                    initial_backoff_ms: 10_000,
+                    backoff_policy: BACKOFF_POLICY_LINEAR,
+                    ..JobInfoFacts::default()
+                },
+                raw: Vec::new(),
+                work_items: 0,
+                scheduled_at_ms: 1_000,
+                seq: 0,
+                attempt: 0,
+                reschedule_in_ms: None,
+                eligible_at_ms: None,
+            },
+            false,
+        );
+        let seq2 = state.get(10001, None, 2).unwrap().seq;
+        let fail_periodic = state.record_reschedule(10001, None, 2, seq2, 10_000).unwrap();
+        assert_eq!(fail_periodic.attempt, 1);
+        assert_eq!(fail_periodic.reschedule_in_ms, 10_000);
+
+        let rearm = state.rearm_periodic(10001, None, 2, seq2, 25_000).unwrap();
+        assert_eq!(rearm.interval_ms, 900_000);
+        assert_eq!(rearm.next_eligible_at_ms, 925_000);
+        let stored = state.get(10001, None, 2).unwrap();
+        assert_eq!(stored.attempt, 0);
+        assert_eq!(stored.reschedule_in_ms, None);
+        assert_eq!(stored.eligible_at_ms, Some(925_000));
     }
 }

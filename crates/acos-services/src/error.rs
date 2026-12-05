@@ -58,6 +58,7 @@ pub mod codes {
     pub const START_NOT_FOUND: &str = "START_NOT_FOUND";
     pub const JOB_START_TIMEOUT: &str = "JOB_START_TIMEOUT";
     pub const JOB_STOP_TIMEOUT: &str = "JOB_STOP_TIMEOUT";
+    pub const CONSTRAINT_UNSATISFIED: &str = "CONSTRAINT_UNSATISFIED";
 }
 
 /// Errors returned by [`crate::ServiceHost`] and the service state machines.
@@ -224,6 +225,12 @@ pub enum ServiceError {
     JobStartTimeout { detail: String },
     #[error("job stop timed out: {detail}")]
     JobStopTimeout { detail: String },
+    #[error("job constraints unsatisfied: {detail}")]
+    ConstraintUnsatisfied {
+        detail: String,
+        unsatisfied: Vec<String>,
+        unknown: Vec<String>,
+    },
     /// Internal failure.
     #[error("internal service error: {0}")]
     Internal(String),
@@ -255,6 +262,7 @@ impl ServiceError {
             Self::StartNotFound { .. } => codes::START_NOT_FOUND,
             Self::JobStartTimeout { .. } => codes::JOB_START_TIMEOUT,
             Self::JobStopTimeout { .. } => codes::JOB_STOP_TIMEOUT,
+            Self::ConstraintUnsatisfied { .. } => codes::CONSTRAINT_UNSATISFIED,
             Self::Internal(_) => codes::SERVICE_INTERNAL,
             Self::ResourceLimit { .. } => codes::ART_RESOURCE_LIMIT,
         }
@@ -282,9 +290,23 @@ impl ServiceError {
             Self::UnknownBinder { .. } | Self::UnknownService { .. } => EX_ILLEGAL_ARGUMENT,
             Self::BadRequest { .. } | Self::BadReply { .. } => EX_ILLEGAL_ARGUMENT,
             Self::ResourceLimit { .. } => EX_UNSUPPORTED_OPERATION,
-            Self::IllegalState { .. } | Self::StartNotFound { .. } => EX_ILLEGAL_STATE,
+            Self::IllegalState { .. }
+            | Self::StartNotFound { .. }
+            | Self::ConstraintUnsatisfied { .. } => EX_ILLEGAL_STATE,
             Self::Android { code, .. } => *code,
             Self::Parcel(_) | Self::Internal(_) => EX_ILLEGAL_ARGUMENT,
+        }
+    }
+
+    #[must_use]
+    pub fn constraint_unsatisfied_fields(&self) -> Option<(&[String], &[String])> {
+        match self {
+            Self::ConstraintUnsatisfied {
+                unsatisfied,
+                unknown,
+                ..
+            } => Some((unsatisfied.as_slice(), unknown.as_slice())),
+            _ => None,
         }
     }
 

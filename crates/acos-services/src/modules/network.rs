@@ -365,7 +365,7 @@ impl Module for NetworkModule {
         // The name this module owns: registered inside the attach scope, so a
         // failed attach registers nothing and a detach restores `core`'s.
         let state = std::sync::Arc::new(std::sync::Mutex::new(
-            crate::connectivity::ConnectivityState::new(),
+            crate::connectivity::ConnectivityState::new_network_module(),
         ));
         let factory_state = std::sync::Arc::clone(&state);
         _host.register(CONNECTIVITY_NAME, CONNECTIVITY_DESCRIPTOR, move |_wiring| {
