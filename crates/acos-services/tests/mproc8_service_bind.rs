@@ -565,3 +565,316 @@ fn a_bind_to_a_process_that_is_still_attaching_is_delivered_to_it() {
         "the bind resolution records the need (the launcher dedups it): {requests:?}"
     );
 }
+
+const GMS_PROBE_PKG: &str = "dev.acos.fixtures.gmsprobe";
+const GMS_PROBE_ECHO_CLASS: &str = "dev.acos.fixtures.gmsprobe.EchoService";
+const GMS_PROBE_ECHO_ACTION: &str = "dev.acos.fixtures.gmsprobe.ECHO";
+
+fn same_package_gms_probe_host() -> (ServiceHost, BinderId) {
+    let mut host = ServiceHost::standard();
+    host.set_host_side_services(true);
+    let apk = fixture("gms-probe.apk");
+    host.install_package_from_apk_as(&apk, Some("/data/app/gms-probe.apk"))
+        .expect("install gms-probe");
+    let app_thread = java_binder(TAG_A, 2);
+    assert!(host.seed_primary_package(GMS_PROBE_PKG));
+    {
+        let object = host.ensure("android.app.IActivityTaskManager").unwrap();
+        let atms = object
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<AtmsService>())
+            .expect("atms");
+        atms.seed_manifest_from_apk(&apk)
+            .expect("seed gms-probe manifest");
+        let state = atms.shared_state();
+        state
+            .lock()
+            .unwrap()
+            .attach_application_for(TAG_A, app_thread.0, 1, "");
+    }
+    let _ = transact(
+        &mut host,
+        "activity",
+        "attachApplication",
+        vec![Value::Binder(Some(app_thread)), Value::Long(1)],
+    );
+    let _ = host.take_deliveries();
+    (host, app_thread)
+}
+
+fn implicit_own_echo_intent() -> Value {
+    Value::NamedParcelable(acos_services::client_transaction::intent_payload(
+        Some(GMS_PROBE_ECHO_ACTION),
+        None,
+        0,
+        Some(GMS_PROBE_PKG),
+        None,
+        &[],
+        None,
+    ))
+}
+
+fn explicit_own_echo_intent() -> Value {
+    Value::NamedParcelable(acos_services::client_transaction::intent_payload(
+        None,
+        None,
+        0,
+        Some(GMS_PROBE_PKG),
+        Some((GMS_PROBE_PKG, GMS_PROBE_ECHO_CLASS)),
+        &[],
+        None,
+    ))
+}
+
+#[test]
+fn same_package_implicit_bind_service_delivers_connected_and_unbinds() {
+    let (mut host, app_thread) = same_package_gms_probe_host();
+    let connection = java_binder(TAG_A, 6);
+
+    let reply = transact(
+        &mut host,
+        "activity",
+        "bindService",
+        vec![
+            Value::Binder(Some(app_thread)),
+            Value::Binder(None),
+            implicit_own_echo_intent(),
+            Value::Str(None),
+            Value::Binder(Some(connection)),
+            Value::Long(1),
+            Value::Str(Some(GMS_PROBE_PKG.into())),
+            Value::Int(0),
+        ],
+    );
+    assert_eq!(reply, vec![Value::Int(1)]);
+
+    let deliveries = host.take_deliveries();
+    let created = deliveries
+        .iter()
+        .find(|d| d.method == "scheduleCreateService")
+        .expect("scheduleCreateService to primary process");
+    let bound = deliveries
+        .iter()
+        .find(|d| d.method == "scheduleBindService")
+        .expect("scheduleBindService to primary process");
+    assert_eq!(created.target, app_thread);
+    assert_eq!(bound.target, app_thread);
+
+    let mut token_parcel = created.data.clone();
+    token_parcel.set_data_position(0);
+    token_parcel
+        .enforce_interface("android.app.IApplicationThread")
+        .expect("interface token");
+    let token = token_parcel
+        .read_strong_binder()
+        .expect("token binder")
+        .expect("non-null token");
+
+    let service_binder = java_binder(TAG_A, 9);
+    let _ = transact(
+        &mut host,
+        "activity",
+        "publishService",
+        vec![
+            Value::Binder(Some(token)),
+            explicit_own_echo_intent(),
+            Value::Binder(Some(service_binder)),
+        ],
+    );
+    let deliveries = host.take_deliveries();
+    let connected = deliveries
+        .iter()
+        .find(|d| d.method == "connected")
+        .expect("connected to same-package IServiceConnection");
+    assert_eq!(connected.target, connection);
+    let mut parcel = connected.data.clone();
+    parcel.set_data_position(0);
+    parcel
+        .enforce_interface("android.app.IServiceConnection")
+        .expect("interface token");
+    assert_eq!(parcel.read_int32().expect("presence marker"), 1);
+    assert_eq!(
+        parcel.read_string16().expect("pkg").as_deref(),
+        Some(GMS_PROBE_PKG)
+    );
+    assert_eq!(
+        parcel.read_string16().expect("cls").as_deref(),
+        Some(GMS_PROBE_ECHO_CLASS)
+    );
+    assert_eq!(
+        parcel.read_strong_binder().expect("service binder"),
+        Some(service_binder)
+    );
+    assert_eq!(parcel.read_int32().expect("dead"), 0);
+    assert_eq!(host.held_refs(connection), 1);
+
+    let reply = transact(
+        &mut host,
+        "activity",
+        "unbindService",
+        vec![Value::Binder(Some(connection))],
+    );
+    assert_eq!(reply, vec![Value::Bool(true)]);
+    let deliveries = host.take_deliveries();
+    assert!(deliveries
+        .iter()
+        .any(|d| d.method == "scheduleUnbindService" && d.target == app_thread));
+    assert!(deliveries
+        .iter()
+        .any(|d| d.method == "scheduleStopService" && d.target == app_thread));
+    assert_eq!(host.held_refs(connection), 0);
+    assert_eq!(host.take_released_binders(), vec![connection]);
+}
+
+#[test]
+fn same_package_explicit_bind_service_delivers_connected() {
+    let (mut host, app_thread) = same_package_gms_probe_host();
+    let connection = java_binder(TAG_A, 7);
+
+    let reply = transact(
+        &mut host,
+        "activity",
+        "bindService",
+        vec![
+            Value::Binder(Some(app_thread)),
+            Value::Binder(None),
+            explicit_own_echo_intent(),
+            Value::Str(None),
+            Value::Binder(Some(connection)),
+            Value::Long(1),
+            Value::Str(Some(GMS_PROBE_PKG.into())),
+            Value::Int(0),
+        ],
+    );
+    assert_eq!(reply, vec![Value::Int(1)]);
+
+    let deliveries = host.take_deliveries();
+    let created = deliveries
+        .iter()
+        .find(|d| d.method == "scheduleCreateService")
+        .expect("scheduleCreateService");
+    assert_eq!(created.target, app_thread);
+    let mut token_parcel = created.data.clone();
+    token_parcel.set_data_position(0);
+    token_parcel
+        .enforce_interface("android.app.IApplicationThread")
+        .expect("interface token");
+    let token = token_parcel
+        .read_strong_binder()
+        .expect("token")
+        .expect("non-null");
+
+    let service_binder = java_binder(TAG_A, 11);
+    let _ = transact(
+        &mut host,
+        "activity",
+        "publishService",
+        vec![
+            Value::Binder(Some(token)),
+            explicit_own_echo_intent(),
+            Value::Binder(Some(service_binder)),
+        ],
+    );
+    let deliveries = host.take_deliveries();
+    assert!(deliveries
+        .iter()
+        .any(|d| d.method == "connected" && d.target == connection));
+}
+
+#[test]
+fn multi_connection_unbind_releases_each_connection_ref_cleanly() {
+    let (mut host, app_thread) = same_package_gms_probe_host();
+    let conn1 = java_binder(TAG_A, 6);
+    let conn2 = java_binder(TAG_A, 8);
+
+    let _ = transact(
+        &mut host,
+        "activity",
+        "bindService",
+        vec![
+            Value::Binder(Some(app_thread)),
+            Value::Binder(None),
+            implicit_own_echo_intent(),
+            Value::Str(None),
+            Value::Binder(Some(conn1)),
+            Value::Long(1),
+            Value::Str(Some(GMS_PROBE_PKG.into())),
+            Value::Int(0),
+        ],
+    );
+    let deliveries = host.take_deliveries();
+    let created = deliveries
+        .iter()
+        .find(|d| d.method == "scheduleCreateService")
+        .expect("scheduleCreateService");
+    let mut token_parcel = created.data.clone();
+    token_parcel.set_data_position(0);
+    token_parcel
+        .enforce_interface("android.app.IApplicationThread")
+        .expect("interface token");
+    let token = token_parcel
+        .read_strong_binder()
+        .expect("token")
+        .expect("non-null");
+
+    let service_binder = java_binder(TAG_A, 12);
+    let _ = transact(
+        &mut host,
+        "activity",
+        "publishService",
+        vec![
+            Value::Binder(Some(token)),
+            explicit_own_echo_intent(),
+            Value::Binder(Some(service_binder)),
+        ],
+    );
+    let _ = host.take_deliveries();
+
+    let reply = transact(
+        &mut host,
+        "activity",
+        "bindService",
+        vec![
+            Value::Binder(Some(app_thread)),
+            Value::Binder(None),
+            implicit_own_echo_intent(),
+            Value::Str(None),
+            Value::Binder(Some(conn2)),
+            Value::Long(1),
+            Value::Str(Some(GMS_PROBE_PKG.into())),
+            Value::Int(0),
+        ],
+    );
+    assert_eq!(reply, vec![Value::Int(1)]);
+    let deliveries = host.take_deliveries();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].method, "connected");
+    assert_eq!(deliveries[0].target, conn2);
+    assert_eq!(host.held_refs(conn1), 1);
+    assert_eq!(host.held_refs(conn2), 1);
+
+    let _ = transact(
+        &mut host,
+        "activity",
+        "unbindService",
+        vec![Value::Binder(Some(conn1))],
+    );
+    assert!(host.take_deliveries().is_empty());
+    assert_eq!(host.held_refs(conn1), 0);
+    assert_eq!(host.held_refs(conn2), 1);
+    assert_eq!(host.take_released_binders(), vec![conn1]);
+
+    let _ = transact(
+        &mut host,
+        "activity",
+        "unbindService",
+        vec![Value::Binder(Some(conn2))],
+    );
+    let deliveries = host.take_deliveries();
+    assert!(deliveries
+        .iter()
+        .any(|d| d.method == "scheduleUnbindService"));
+    assert!(deliveries.iter().any(|d| d.method == "scheduleStopService"));
+    assert_eq!(host.held_refs(conn2), 0);
+    assert_eq!(host.take_released_binders(), vec![conn2]);
+}

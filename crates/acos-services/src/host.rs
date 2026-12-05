@@ -1570,52 +1570,40 @@ impl ServiceHost {
     fn host_service_hook(&mut self, method: &str, args: &[crate::value::Value]) {
         match method {
             "bindService" | "bindServiceInstance" => {
-                // `bindService(caller, token, Intent, resolvedType,
-                // IServiceConnection, flags, instanceName, callingPackage,
-                // userId)`.
-                let Some(intent) = args
+                let Some(mut intent) = args
                     .get(2)
                     .and_then(crate::value::Value::as_parcelable)
                     .map(crate::ams::IntentFacts::from_parcelable)
                 else {
                     return;
                 };
+                if intent.component.is_none() && intent.mime_type.is_none() {
+                    intent.mime_type = args
+                        .get(3)
+                        .and_then(crate::value::Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
                 let connection = args
                     .get(4)
                     .and_then(crate::value::Value::as_binder)
                     .map(|b| b.0)
                     .unwrap_or(0);
-                // A host-side bind only performs work for a **resolved**
-                // component: an implicit service intent is resolved by the
-                // decoded dispatch (`AmsState::bind_service`), which is where
-                // the rule lives.
-                let Some((package, class)) = intent.component.clone() else {
-                    return;
-                };
-                let Some((service_info, app_info)) = self.service_record(&package, &class) else {
-                    return;
-                };
-                let token = self.node_registrar().register(
-                    "android.app.ServiceToken",
-                    Box::new(crate::service_bind::ServiceToken),
-                );
                 let Some(state) = self.ams_state() else {
                     return;
                 };
-                // The target process, when its `IApplicationThread` is known: the
-                // same `ProcessRecord` the activity launch path uses. `None` means
-                // the launcher must spawn it first, exactly like a launch. It does
-                // not have to have *finished* attaching (AOSP records the service
-                // in `mServices` and starts it at the process's attach — a bind
-                // that lands while the process is attaching is queued behind its
-                // `bindApplication`).
-                let target = {
+                let (resolved, target) = {
                     let state = state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let Some(resolved) = state.ams.manifests.find_service(&intent) else {
+                        return;
+                    };
                     if std::env::var_os("ACOS_SERVICE_BIND_TRACE").is_some() {
                         eprintln!(
-                            "acos-services: bind {package}/{class}: processes={:?}",
+                            "acos-services: bind {}/{}: processes={:?}",
+                            resolved.package,
+                            resolved.class,
                             state
                                 .processes
                                 .iter()
@@ -1623,23 +1611,28 @@ impl ServiceHost {
                                 .collect::<Vec<_>>()
                         );
                     }
-                    state
+                    let target = state
                         .processes
                         .iter()
-                        .find(|p| p.package_name == package && p.app_thread.is_some())
-                        .and_then(|p| p.app_thread.map(|thread| (p.tag, thread)))
+                        .find(|p| p.package_name == resolved.package && p.app_thread.is_some())
+                        .and_then(|p| p.app_thread.map(|thread| (p.tag, thread)));
+                    (resolved, target)
                 };
-                let resolved = crate::ams::DeclaredComponent {
-                    package: package.clone(),
-                    class: class.clone(),
-                    exported: service_info.exported,
-                    launch_mode: 0,
-                    filters: Vec::new(),
+                let Some((service_info, app_info)) =
+                    self.service_record(&resolved.package, &resolved.class)
+                else {
+                    return;
                 };
-                let bound = {
+                let token = self.node_registrar().register(
+                    "android.app.ServiceToken",
+                    Box::new(crate::service_bind::ServiceToken),
+                );
+                let (already_held, bound, now_held) = {
                     let mut state = state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let already_held =
+                        connection != 0 && state.ams.host_services.holds_connection(connection);
                     let result = state.ams.host_services.bind(
                         &resolved,
                         token,
@@ -1650,24 +1643,25 @@ impl ServiceHost {
                         target,
                     );
                     if target.is_none() && result.is_ok() {
-                        state.ams.request_process(&package, &class, "bindService");
+                        state
+                            .ams
+                            .request_process(&resolved.package, &resolved.class, "bindService");
                     }
-                    result
+                    let now_held =
+                        connection != 0 && state.ams.host_services.holds_connection(connection);
+                    (already_held, result, now_held)
                 };
                 match bound {
                     Ok(deliveries) => {
-                        // The caller's `IServiceConnection` is a binder the host
-                        // now stores: one strong reference (BINDERREF2), which is
-                        // what keeps the caller's node rooted until the unbind.
-                        if connection != 0 {
+                        if !already_held && now_held {
                             self.retain_binder(BinderId(connection));
                         }
                         self.deliveries.extend(deliveries);
                     }
                     Err(error) => {
                         eprintln!(
-                            "acos-services: bindService({package}/{class}) could not be \
-                             recorded: {error}"
+                            "acos-services: bindService({}/{}) could not be recorded: {error}",
+                            resolved.package, resolved.class
                         );
                     }
                 }
@@ -1684,16 +1678,16 @@ impl ServiceHost {
                 let Some(state) = self.ams_state() else {
                     return;
                 };
-                let (deliveries, gone) = {
+                let (was_held, deliveries, still_held) = {
                     let mut state = state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    state.ams.host_services.unbind(connection)
+                    let was_held = state.ams.host_services.holds_connection(connection);
+                    let (deliveries, _gone) = state.ams.host_services.unbind(connection);
+                    let still_held = state.ams.host_services.holds_connection(connection);
+                    (was_held, deliveries, still_held)
                 };
-                if !gone.is_empty() {
-                    // The host no longer stores the caller's connection: drop
-                    // the reference it held (the driver gets the `F_REF`
-                    // release, so the caller's node may be freed).
+                if was_held && !still_held {
                     self.release_binder(BinderId(connection));
                 }
                 self.deliveries.extend(deliveries);
