@@ -39,14 +39,22 @@ pub const SERVICES: &[ServiceProvide] = &[
     },
 ];
 
-const CONTROL_OPS: [ControlOp; 6] = [
+const CONTROL_OPS: [ControlOp; 8] = [
     ControlOp {
         name: "status",
-        args: "none — profile, pending job & alarm counts, exact-alarm policy, and auto_run=false",
+        args: "none — profile, pending & running job counts, alarm counts, exact-alarm policy, and auto_run=false",
     },
     ControlOp {
         name: "list",
         args: "{package?, kind?: all, jobs, or alarms (default all)} — pending jobs and alarms",
+    },
+    ControlOp {
+        name: "run",
+        args: "{job_id, namespace?, package?, timeout_ms?} — bind and run one pending job via IJobService.startJob",
+    },
+    ControlOp {
+        name: "stop",
+        args: "{job_id, namespace?, package?, reason?, timeout_ms?} — send IJobService.stopJob to a running job",
     },
     ControlOp {
         name: "fire",
@@ -58,7 +66,7 @@ const CONTROL_OPS: [ControlOp; 6] = [
     },
     ControlOp {
         name: "events",
-        args: "{limit?} — history of alarm fires and bulk cancels",
+        args: "{limit?} — history of job runs, alarm fires, and bulk cancels",
     },
     ControlOp {
         name: "reset",
@@ -70,7 +78,7 @@ fn manifest_ref() -> &'static ModuleManifest {
     static MANIFEST: ModuleManifest = ModuleManifest {
         id: MODULE_ID,
         version: "1.0.0",
-        summary: "scripted JobScheduler and AlarmManager control surface: lists pending jobs/alarms, fires PendingIntent alarms on demand with early_by_ms and repeating re-arm; never auto-runs or shifts the guest clock",
+        summary: "scripted JobScheduler and AlarmManager control surface: lists pending jobs/alarms, binds and runs/stops JobService jobs on demand via IJobService/IJobCallback, fires PendingIntent alarms with early_by_ms and repeating re-arm; never auto-runs or shifts the guest clock",
         services: SERVICES,
         replaces: &[JOB_SERVICE_NAME, ALARM_SERVICE_NAME],
         process_initializers: &[],
@@ -111,6 +119,22 @@ enum JobEvent {
         jobs_cancelled: usize,
         alarms_cancelled: usize,
     },
+    JobExecuted {
+        seq: u64,
+        job_id: i32,
+        package: String,
+        component: String,
+        outcome: &'static str,
+        wants_reschedule: bool,
+    },
+    JobStopped {
+        seq: u64,
+        job_id: i32,
+        package: String,
+        component: String,
+        outcome: &'static str,
+        wants_reschedule: bool,
+    },
 }
 
 impl JobEvent {
@@ -148,20 +172,51 @@ impl JobEvent {
                 "jobs_cancelled": jobs_cancelled,
                 "alarms_cancelled": alarms_cancelled,
             }),
+            Self::JobExecuted {
+                seq,
+                job_id,
+                package,
+                component,
+                outcome,
+                wants_reschedule,
+            } => json!({
+                "seq": seq,
+                "kind": "job_executed",
+                "job_id": job_id,
+                "package": package,
+                "service": component,
+                "outcome": outcome,
+                "wants_reschedule": wants_reschedule,
+            }),
+            Self::JobStopped {
+                seq,
+                job_id,
+                package,
+                component,
+                outcome,
+                wants_reschedule,
+            } => json!({
+                "seq": seq,
+                "kind": "job_stopped",
+                "job_id": job_id,
+                "package": package,
+                "service": component,
+                "outcome": outcome,
+                "wants_reschedule": wants_reschedule,
+            }),
         }
     }
 }
 
-struct JobsModuleState {
-    jobs: Arc<Mutex<JobState>>,
-    alarms: Arc<Mutex<AlarmState>>,
+#[derive(Debug, Default)]
+pub struct JobHistory {
     events: VecDeque<JobEvent>,
     dropped_events: u64,
     next_event_seq: u64,
 }
 
-impl JobsModuleState {
-    fn push_event(&mut self, event: JobEvent) {
+impl JobHistory {
+    fn push(&mut self, event: JobEvent) {
         while self.events.len() >= MAX_RETAINED_EVENTS {
             self.events.pop_front();
             self.dropped_events += 1;
@@ -173,6 +228,13 @@ impl JobsModuleState {
         self.next_event_seq += 1;
         self.next_event_seq
     }
+}
+
+struct JobsModuleState {
+    jobs: Arc<Mutex<JobState>>,
+    alarms: Arc<Mutex<AlarmState>>,
+    bind: Arc<Mutex<crate::job_bind::JobBindState>>,
+    history: Arc<Mutex<JobHistory>>,
 }
 
 pub struct JobsModule {
@@ -276,6 +338,223 @@ fn optional_usize(args: &Value, key: &str) -> Result<Option<usize>> {
     }
 }
 
+fn required_i32(args: &Value, key: &str) -> Result<i32> {
+    match args.get(key) {
+        Some(value) => value
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| rejected(format!("`{key}` must be a 32-bit integer, got {value}"))),
+        None => Err(rejected(format!("missing required `{key}`"))),
+    }
+}
+
+fn drain_async_completions(
+    jobs: &Arc<Mutex<JobState>>,
+    bind: &Arc<Mutex<crate::job_bind::JobBindState>>,
+    history: &Arc<Mutex<JobHistory>>,
+) {
+    let completions = {
+        let mut guard = bind
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.drain_async_completions()
+    };
+    if completions.is_empty() {
+        return;
+    }
+    let mut job_guard = jobs.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut hist_guard = history.lock().unwrap_or_else(PoisonError::into_inner);
+    for c in completions {
+        if !c.wants_reschedule && !c.periodic {
+            job_guard.cancel(c.uid, c.namespace.as_deref(), c.job_id);
+        }
+        let seq = hist_guard.next_seq();
+        let outcome = if c.wants_reschedule {
+            "rescheduled"
+        } else {
+            "finished"
+        };
+        hist_guard.push(JobEvent::JobExecuted {
+            seq,
+            job_id: c.job_id,
+            package: bounded_event_string(&c.package),
+            component: bounded_event_string(&c.component),
+            outcome,
+            wants_reschedule: c.wants_reschedule,
+        });
+    }
+}
+
+pub fn finalize_exec(
+    host: &mut ServiceHost,
+    exec_id: u64,
+    ctl_op: &str,
+    timed_out: bool,
+    guest_exited: bool,
+) -> Result<Value> {
+    let jobs = host
+        .job_state()
+        .ok_or_else(|| rejected("system.jobs is not attached"))?;
+    let bind = host
+        .job_bind_state()
+        .ok_or_else(|| rejected("system.jobs is not attached"))?;
+    let history = host
+        .job_history()
+        .ok_or_else(|| rejected("system.jobs is not attached"))?;
+
+    drain_async_completions(&jobs, &bind, &history);
+
+    let finalized = crate::job_bind::finalize_exec(
+        host,
+        &jobs,
+        &bind,
+        exec_id,
+        ctl_op,
+        timed_out,
+        guest_exited,
+    )?;
+
+    match finalized {
+        crate::job_bind::FinalizedRun::Finished {
+            job_id,
+            package,
+            component,
+            wants_reschedule,
+            ..
+        } => {
+            let outcome = if wants_reschedule {
+                "rescheduled"
+            } else {
+                "finished"
+            };
+            {
+                let mut h = history.lock().unwrap_or_else(PoisonError::into_inner);
+                let seq = h.next_seq();
+                h.push(JobEvent::JobExecuted {
+                    seq,
+                    job_id,
+                    package: bounded_event_string(&package),
+                    component: bounded_event_string(&component),
+                    outcome,
+                    wants_reschedule,
+                });
+            }
+            Ok(json!({
+                "ran": true,
+                "job_id": job_id,
+                "package": package,
+                "service": component,
+                "outcome": outcome,
+                "ongoing": false,
+                "wants_reschedule": wants_reschedule,
+            }))
+        }
+        crate::job_bind::FinalizedRun::Running {
+            job_id,
+            package,
+            component,
+            ..
+        } => {
+            {
+                let mut h = history.lock().unwrap_or_else(PoisonError::into_inner);
+                let seq = h.next_seq();
+                h.push(JobEvent::JobExecuted {
+                    seq,
+                    job_id,
+                    package: bounded_event_string(&package),
+                    component: bounded_event_string(&component),
+                    outcome: "running",
+                    wants_reschedule: false,
+                });
+            }
+            Ok(json!({
+                "ran": true,
+                "job_id": job_id,
+                "package": package,
+                "service": component,
+                "outcome": "running",
+                "ongoing": true,
+                "wants_reschedule": false,
+            }))
+        }
+        crate::job_bind::FinalizedRun::Stopped {
+            job_id,
+            package,
+            component,
+            wants_reschedule,
+            ..
+        } => {
+            {
+                let mut h = history.lock().unwrap_or_else(PoisonError::into_inner);
+                let seq = h.next_seq();
+                h.push(JobEvent::JobStopped {
+                    seq,
+                    job_id,
+                    package: bounded_event_string(&package),
+                    component: bounded_event_string(&component),
+                    outcome: "stopped",
+                    wants_reschedule,
+                });
+            }
+            Ok(json!({
+                "stopped": true,
+                "job_id": job_id,
+                "package": package,
+                "service": component,
+                "outcome": "stopped",
+                "wants_reschedule": wants_reschedule,
+            }))
+        }
+        crate::job_bind::FinalizedRun::TimedOut {
+            job_id,
+            component,
+            is_stop,
+        } => {
+            let pkg = component.split('/').next().unwrap_or("").to_string();
+            {
+                let mut h = history.lock().unwrap_or_else(PoisonError::into_inner);
+                let seq = h.next_seq();
+                if is_stop {
+                    h.push(JobEvent::JobStopped {
+                        seq,
+                        job_id,
+                        package: bounded_event_string(&pkg),
+                        component: bounded_event_string(&component),
+                        outcome: "timeout",
+                        wants_reschedule: false,
+                    });
+                } else {
+                    h.push(JobEvent::JobExecuted {
+                        seq,
+                        job_id,
+                        package: bounded_event_string(&pkg),
+                        component: bounded_event_string(&component),
+                        outcome: "timeout",
+                        wants_reschedule: false,
+                    });
+                }
+            }
+            if is_stop {
+                Err(ServiceError::JobStopTimeout {
+                    detail: format!("job {job_id} ({component}) did not acknowledge stopJob within timeout"),
+                })
+            } else {
+                Err(ServiceError::JobStartTimeout {
+                    detail: format!("job {job_id} ({component}) did not acknowledge startJob within timeout"),
+                })
+            }
+        }
+        crate::job_bind::FinalizedRun::Aborted {
+            job_id,
+            component,
+            guest_exited,
+        } => Err(ServiceError::IllegalState {
+            component: MODULE_ID,
+            detail: format!("job {job_id} ({component}) aborted (guest_exited={guest_exited})"),
+        }),
+    }
+}
+
 fn alarm_type_name(kind: i32) -> &'static str {
     match kind {
         RTC_WAKEUP => "RTC_WAKEUP",
@@ -294,7 +573,7 @@ fn clock_now_ms(alarm_kind: i32) -> i64 {
     }
 }
 
-fn job_to_json(job: &JobRecord) -> Value {
+fn job_to_json(job: &JobRecord, running: bool) -> Value {
     let f = &job.facts;
     let work_spec_id = f
         .extras_strings
@@ -330,6 +609,7 @@ fn job_to_json(job: &JobRecord) -> Value {
         "backoff_policy": if f.backoff_policy == 0 { "linear" } else { "exponential" },
         "scheduled_at_ms": job.scheduled_at_ms,
         "work_items": job.work_items,
+        "running": running,
         "seq": job.seq,
     })
 }
@@ -431,19 +711,26 @@ impl Module for JobsModule {
                     as Box<dyn ServiceObject>,
             },
         );
+        let bind = Arc::new(Mutex::new(crate::job_bind::JobBindState::new()));
+        let history = Arc::new(Mutex::new(JobHistory::default()));
+        host.set_job_bind_state(Some(Arc::clone(&bind)));
+        host.set_job_history(Some(Arc::clone(&history)));
         self.state = Some(JobsModuleState {
             jobs,
             alarms,
-            events: VecDeque::new(),
-            dropped_events: 0,
-            next_event_seq: 0,
+            bind,
+            history,
         });
         self.profile = profile;
         Ok(())
     }
 
-    fn detach(&mut self, _host: &mut ServiceHost) -> Result<()> {
-        self.state = None;
+    fn detach(&mut self, host: &mut ServiceHost) -> Result<()> {
+        if let Some(state) = self.state.take() {
+            crate::job_bind::cleanup_all(host, &state.bind);
+        }
+        host.set_job_bind_state(None);
+        host.set_job_history(None);
         self.profile = Profile::Off;
         Ok(())
     }
@@ -454,6 +741,7 @@ impl Module for JobsModule {
                 "module is off, so {op:?} was not applied"
             )));
         };
+        drain_async_completions(&state.jobs, &state.bind, &state.history);
         match op {
             "status" => {
                 validate_args_object(op, args, &[])?;
@@ -463,19 +751,31 @@ impl Module for JobsModule {
                     .unwrap_or_else(PoisonError::into_inner)
                     .jobs
                     .len();
+                let running_jobs = state
+                    .bind
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .running_count();
                 let pending_alarms = state
                     .alarms
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .alarms
                     .len();
+                let events = state
+                    .history
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .events
+                    .len();
                 Ok(json!({
                     "module": MODULE_ID,
                     "profile": self.profile.as_str(),
                     "attached": true,
                     "pending_jobs": pending_jobs,
+                    "running_jobs": running_jobs,
                     "pending_alarms": pending_alarms,
-                    "events": state.events.len(),
+                    "events": events,
                     "can_schedule_exact_alarms": true,
                     "auto_run": false,
                 }))
@@ -491,11 +791,19 @@ impl Module for JobsModule {
                 }
                 let jobs = if matches!(kind, "all" | "jobs") {
                     let guard = state.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+                    let bind_guard = state.bind.lock().unwrap_or_else(PoisonError::into_inner);
                     guard
                         .jobs
                         .iter()
                         .filter(|j| package.is_none_or(|p| j.package == p))
-                        .map(job_to_json)
+                        .map(|j| {
+                            let running = bind_guard.is_job_running(
+                                j.uid,
+                                j.namespace.as_deref(),
+                                j.id(),
+                            );
+                            job_to_json(j, running)
+                        })
                         .collect::<Vec<_>>()
                 } else {
                     Vec::new()
@@ -516,6 +824,67 @@ impl Module for JobsModule {
                     "kind": kind,
                     "jobs": jobs,
                     "alarms": alarms,
+                }))
+            }
+            "run" => {
+                validate_args_object(op, args, &["job_id", "namespace", "package", "timeout_ms"])?;
+                let job_id = required_i32(args, "job_id")?;
+                let namespace = optional_str(args, "namespace")?;
+                let package = optional_str(args, "package")?;
+                let timeout_ms = optional_u64(args, "timeout_ms")?
+                    .unwrap_or(crate::job_bind::DEFAULT_START_TIMEOUT_MS)
+                    .clamp(1, crate::job_bind::MAX_EXEC_TIMEOUT_MS);
+                let record = {
+                    let guard = state.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+                    let matches: Vec<&JobRecord> = guard
+                        .jobs
+                        .iter()
+                        .filter(|j| j.id() == job_id)
+                        .filter(|j| namespace.is_none_or(|ns| j.namespace.as_deref() == Some(ns)))
+                        .filter(|j| package.is_none_or(|p| j.package == p))
+                        .collect();
+                    match matches.len() {
+                        0 => return Err(rejected(format!("no pending job matches job_id={job_id}"))),
+                        1 => matches[0].clone(),
+                        _ => {
+                            return Err(rejected(format!(
+                                "job_id={job_id} is ambiguous across packages or namespaces; pass `package` or `namespace`"
+                            )));
+                        }
+                    }
+                };
+                let (exec_id, _waiter) = crate::job_bind::plan_run(host, &state.bind, &record)?;
+                Ok(json!({
+                    "_pending_exec_id": exec_id,
+                    "_kind": "run",
+                    "_wait_timeout_ms": timeout_ms,
+                }))
+            }
+            "stop" => {
+                validate_args_object(
+                    op,
+                    args,
+                    &["job_id", "namespace", "package", "reason", "timeout_ms"],
+                )?;
+                let job_id = required_i32(args, "job_id")?;
+                let namespace = optional_str(args, "namespace")?;
+                let package = optional_str(args, "package")?;
+                let reason = optional_str(args, "reason")?;
+                let timeout_ms = optional_u64(args, "timeout_ms")?
+                    .unwrap_or(crate::job_bind::DEFAULT_STOP_TIMEOUT_MS)
+                    .clamp(1, crate::job_bind::MAX_EXEC_TIMEOUT_MS);
+                let (exec_id, _waiter) = crate::job_bind::plan_stop(
+                    host,
+                    &state.bind,
+                    job_id,
+                    namespace,
+                    package,
+                    reason,
+                )?;
+                Ok(json!({
+                    "_pending_exec_id": exec_id,
+                    "_kind": "stop",
+                    "_wait_timeout_ms": timeout_ms,
                 }))
             }
             "fire" => {
@@ -618,17 +987,20 @@ impl Module for JobsModule {
                     let _ = host.broadcast_intent(&next_alarm_clock_intent());
                 }
                 let alarm_type = alarm_type_name(target.kind);
-                let seq = state.next_seq();
-                state.push_event(JobEvent::AlarmFired {
-                    seq,
-                    alarm_id: target.seq,
-                    package: bounded_event_string(&target.package),
-                    alarm_type,
-                    early_by_ms,
-                    due,
-                    repeating,
-                    delivered,
-                });
+                {
+                    let mut hist = state.history.lock().unwrap_or_else(PoisonError::into_inner);
+                    let seq = hist.next_seq();
+                    hist.push(JobEvent::AlarmFired {
+                        seq,
+                        alarm_id: target.seq,
+                        package: bounded_event_string(&target.package),
+                        alarm_type,
+                        early_by_ms,
+                        due,
+                        repeating,
+                        delivered,
+                    });
+                }
                 let mut out = json!({
                     "delivered": delivered,
                     "matched_receivers": matched_receivers,
@@ -673,13 +1045,16 @@ impl Module for JobsModule {
                 if clock_changed {
                     let _ = host.broadcast_intent(&next_alarm_clock_intent());
                 }
-                let seq = state.next_seq();
-                state.push_event(JobEvent::CancelledAll {
-                    seq,
-                    package: package.as_deref().map(bounded_event_string),
-                    jobs_cancelled,
-                    alarms_cancelled,
-                });
+                {
+                    let mut hist = state.history.lock().unwrap_or_else(PoisonError::into_inner);
+                    let seq = hist.next_seq();
+                    hist.push(JobEvent::CancelledAll {
+                        seq,
+                        package: package.as_deref().map(bounded_event_string),
+                        jobs_cancelled,
+                        alarms_cancelled,
+                    });
+                }
                 Ok(json!({
                     "package": package,
                     "jobs_cancelled": jobs_cancelled,
@@ -689,9 +1064,10 @@ impl Module for JobsModule {
             "events" => {
                 validate_args_object(op, args, &["limit"])?;
                 let limit = optional_usize(args, "limit")?;
-                let total = state.events.len();
+                let hist = state.history.lock().unwrap_or_else(PoisonError::into_inner);
+                let total = hist.events.len();
                 let start = limit.map_or(0, |n| total.saturating_sub(n));
-                let events: Vec<Value> = state
+                let events: Vec<Value> = hist
                     .events
                     .iter()
                     .skip(start)
@@ -699,16 +1075,17 @@ impl Module for JobsModule {
                     .collect();
                 Ok(json!({
                     "total": total,
-                    "dropped": state.dropped_events,
+                    "dropped": hist.dropped_events,
                     "max_retained": MAX_RETAINED_EVENTS,
                     "events": events,
                 }))
             }
             "reset" => {
                 validate_args_object(op, args, &[])?;
-                let cleared_events = state.events.len();
-                state.events.clear();
-                state.dropped_events = 0;
+                let mut hist = state.history.lock().unwrap_or_else(PoisonError::into_inner);
+                let cleared_events = hist.events.len();
+                hist.events.clear();
+                hist.dropped_events = 0;
                 Ok(json!({
                     "reset": true,
                     "cleared_events": cleared_events,
@@ -741,12 +1118,23 @@ impl Module for JobsModule {
                     .unwrap_or_else(PoisonError::into_inner)
                     .alarms
                     .len();
-                let events = state.events.len();
+                let events = state
+                    .history
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .events
+                    .len();
+                let running_jobs = state
+                    .bind
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .running_count();
                 report.reason = Some(format!(
-                    "scripted jobscheduler/alarm controls (auto_run=false, can_schedule_exact_alarms=true): {pending_jobs} pending job(s), {pending_alarms} pending alarm(s), {events} event(s)"
+                    "scripted jobscheduler/alarm controls (auto_run=false, can_schedule_exact_alarms=true): {pending_jobs} pending job(s), {running_jobs} running job(s), {pending_alarms} pending alarm(s), {events} event(s)"
                 ));
                 report.details = Some(json!({
                     "pending_jobs": pending_jobs,
+                    "running_jobs": running_jobs,
                     "pending_alarms": pending_alarms,
                     "events": events,
                     "can_schedule_exact_alarms": true,
@@ -1822,5 +2210,388 @@ mod tests {
         assert!(alarms.lock().unwrap().alarms.is_empty());
         assert!(!alarms.lock().unwrap().refs.holds(listener));
         assert_eq!(host.held_refs(listener), 0);
+    }
+
+    fn setup_job_exec_fixture(
+        host: &mut ServiceHost,
+        registry: &mut ModuleRegistry,
+        pkg: &str,
+        uid: i32,
+        job_id: i32,
+    ) -> BinderId {
+        let service_class = format!("{pkg}.ProbeJobService");
+        if let Some(pms) = host.pms_state() {
+            let mut guard = pms.lock().unwrap();
+            if let Some(inst) = guard
+                .packages
+                .iter_mut()
+                .find(|p| p.package.package_name == pkg)
+            {
+                inst.services.push(crate::pms::ServiceInfo {
+                    name: service_class.clone(),
+                    package_name: pkg.to_string(),
+                    process_name: pkg.to_string(),
+                    permission: crate::job_scheduler::PERMISSION_BIND_JOB_SERVICE.to_string(),
+                    exported: false,
+                    enabled: true,
+                    flags: 0,
+                    foreground_service_type: 0,
+                    meta_data: Vec::new(),
+                });
+            }
+        }
+        let _ = host.check_service("activity_task");
+        let _ = host.check_service("activity");
+        let app_thread = BinderId(crate::host::GUEST_BINDER_TAG | 0x44);
+        if let Some(atms) = host.atms() {
+            let mut guard = atms.lock().unwrap();
+            guard.attach_application(app_thread.0, 1, pkg);
+            let _ = guard.finish_attach_application(1);
+        }
+        registry
+            .attach_live(
+                host,
+                MODULE_ID,
+                Profile::Scripted,
+                &ModuleConfig::default(),
+            )
+            .expect("attach scripted jobs");
+
+        let mut raw_parcel = Parcel::new();
+        raw_parcel.write_int32(job_id);
+        let mut extras = crate::value::Bundle::new();
+        extras.put("extra_key", crate::value::Value::Str(Some("hello".into())));
+        crate::parcelable::write_bundle(&mut raw_parcel, Some(&extras)).unwrap();
+        crate::parcelable::write_bundle(&mut raw_parcel, Some(&crate::value::Bundle::new()))
+            .unwrap();
+        raw_parcel.write_int32(0);
+        raw_parcel.write_string16("android.content.ComponentName").unwrap();
+        raw_parcel.write_string16(pkg).unwrap();
+        raw_parcel.write_string16(&service_class).unwrap();
+        raw_parcel.write_int32(0);
+        raw_parcel.write_int32(0);
+        raw_parcel.write_int32(-1);
+        raw_parcel.write_int64(0);
+        raw_parcel.write_int64(0);
+        raw_parcel.write_int32(0);
+        raw_parcel.write_int64(-1);
+        raw_parcel.write_int64(-1);
+        raw_parcel.write_int64(-1);
+        raw_parcel.write_int64(3_600_000);
+        raw_parcel.write_int64(-1);
+        raw_parcel.write_int32(0);
+        raw_parcel.write_int32(0);
+        raw_parcel.write_int64(0);
+        raw_parcel.write_int64(0);
+        raw_parcel.write_int64(30_000);
+        raw_parcel.write_int32(1);
+        raw_parcel.write_int32(1);
+        raw_parcel.write_int32(0);
+        raw_parcel.write_int32(0);
+        raw_parcel.write_int32(0);
+        raw_parcel.write_int32(0);
+        let raw = raw_parcel.marshall();
+
+        let jobs = host.job_state().unwrap();
+        jobs.lock().unwrap().schedule(
+            JobRecord {
+                namespace: None,
+                uid,
+                package: pkg.to_string(),
+                facts: JobInfoFacts {
+                    id: job_id,
+                    service_package: pkg.to_string(),
+                    service_class,
+                    min_latency_ms: 3_600_000,
+                    has_early_constraint: true,
+                    ..JobInfoFacts::default()
+                },
+                raw,
+                work_items: 0,
+                scheduled_at_ms: 1_000,
+                seq: 0,
+            },
+            false,
+        );
+        app_thread
+    }
+
+    fn publish_job_service(host: &mut ServiceHost, token: BinderId, job_service: BinderId) {
+        let am = host.check_service("activity").unwrap().unwrap();
+        let method = acos_aidl::lookup_by_name("android.app.IActivityManager", "publishService")
+            .unwrap();
+        let mut data = crate::codec::build_request(
+            "android.app.IActivityManager",
+            method,
+            &[
+                crate::value::Value::Binder(Some(token)),
+                crate::value::Value::Parcelable(Parcelable::Null),
+                crate::value::Value::Binder(Some(job_service)),
+            ],
+        )
+        .unwrap();
+        data.set_data_position(0);
+        let mut reply = Parcel::new();
+        host.transact(am, method.code, &mut data, &mut reply, 0)
+            .expect("publishService succeeds");
+    }
+
+    fn call_job_callback_bool(
+        host: &mut ServiceHost,
+        cb: BinderId,
+        code: u32,
+        job_id: i32,
+        flag: bool,
+    ) {
+        let mut data = Parcel::new();
+        data.write_interface_token(crate::job_bind::JOB_CALLBACK_DESCRIPTOR)
+            .unwrap();
+        data.write_int32(job_id);
+        data.write_bool(flag);
+        data.set_data_position(0);
+        let mut reply = Parcel::new();
+        host.transact(cb, code, &mut data, &mut reply, 0)
+            .expect("IJobCallback call succeeds");
+        reply.set_data_position(0);
+        assert_eq!(reply.read_int32().unwrap(), crate::exception::NO_EXCEPTION);
+    }
+
+    fn read_start_or_stop_params(delivery: &crate::host::PendingDelivery) -> Parcelable {
+        let mut parcel = delivery.data.clone();
+        parcel.set_data_position(0);
+        parcel
+            .enforce_interface(crate::job_bind::JOB_SERVICE_DESCRIPTOR)
+            .unwrap();
+        assert_eq!(parcel.read_int32().unwrap(), 1);
+        crate::parcelable::read_payload("android.app.job.JobParameters", &mut parcel).unwrap()
+    }
+
+    #[test]
+    fn run_binds_starts_and_finishes_on_ack_start_false() {
+        let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
+        let app_thread = setup_job_exec_fixture(&mut host, &mut registry, &pkg, uid, 1);
+
+        let plan = registry
+            .control(&mut host, MODULE_ID, "run", &json!({"job_id": 1}))
+            .expect("plan run");
+        let exec_id = plan["_pending_exec_id"].as_u64().unwrap();
+        assert_eq!(plan["_kind"], "run");
+
+        let deliveries = host.take_deliveries();
+        assert_eq!(deliveries.len(), 2);
+        assert_eq!(deliveries[0].target, app_thread);
+        assert_eq!(deliveries[0].method, "scheduleCreateService");
+        assert_eq!(deliveries[1].target, app_thread);
+        assert_eq!(deliveries[1].method, "scheduleBindService");
+
+        let mut bind_parcel = deliveries[1].data.clone();
+        bind_parcel.set_data_position(0);
+        bind_parcel
+            .enforce_interface(crate::service_bind::APP_THREAD)
+            .unwrap();
+        let token = bind_parcel.read_strong_binder().unwrap().unwrap();
+
+        let job_service_binder = BinderId(crate::host::GUEST_BINDER_TAG | 0x55);
+        publish_job_service(&mut host, token, job_service_binder);
+        assert_eq!(host.held_refs(job_service_binder), 1);
+
+        let start_deliveries = host.take_deliveries();
+        assert_eq!(start_deliveries.len(), 1);
+        assert_eq!(start_deliveries[0].target, job_service_binder);
+        assert_eq!(start_deliveries[0].method, "startJob");
+        let params = read_start_or_stop_params(&start_deliveries[0]);
+        assert_eq!(params.field(0), Some(&crate::value::Value::Int(1)));
+        let cb = params.field(5).and_then(crate::value::Value::as_binder).unwrap();
+        let Some(crate::value::Value::Bundle(Some(extras))) = params.field(2) else {
+            panic!("expected extras bundle");
+        };
+        assert_eq!(
+            extras.entries.iter().find(|(k, _)| k == "extra_key").map(|(_, v)| v.as_str()),
+            Some(Some("hello"))
+        );
+
+        let waiter = host.job_exec_wait(exec_id).unwrap();
+        assert!(!waiter.status().settled);
+        call_job_callback_bool(&mut host, cb, crate::job_bind::CODE_CB_ACK_START, 1, false);
+        assert!(waiter.status().settled);
+
+        let out = finalize_exec(&mut host, exec_id, "run", false, false).expect("finalize");
+        assert_eq!(out["ran"], true);
+        assert_eq!(out["outcome"], "finished");
+        assert_eq!(out["wants_reschedule"], false);
+        assert_eq!(out["ongoing"], false);
+
+        let unbind = host.take_deliveries();
+        assert_eq!(unbind.len(), 2);
+        assert_eq!(unbind[0].method, "scheduleUnbindService");
+        assert_eq!(unbind[1].method, "scheduleStopService");
+        assert_eq!(host.held_refs(job_service_binder), 0);
+
+        let list = registry
+            .control(&mut host, MODULE_ID, "list", &json!({}))
+            .unwrap();
+        assert!(list["jobs"].as_array().unwrap().is_empty());
+        let events = registry
+            .control(&mut host, MODULE_ID, "events", &json!({}))
+            .unwrap();
+        assert_eq!(events["total"], 1);
+        assert_eq!(events["events"][0]["kind"], "job_executed");
+        assert_eq!(events["events"][0]["outcome"], "finished");
+    }
+
+    #[test]
+    fn ongoing_job_stays_running_reuses_bind_and_handles_stop_and_async_finish() {
+        let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
+        let _app_thread = setup_job_exec_fixture(&mut host, &mut registry, &pkg, uid, 10);
+        let jobs = host.job_state().unwrap();
+        let job2 = jobs.lock().unwrap().jobs[0].clone();
+        let mut job2_rec = job2.clone();
+        job2_rec.facts.id = 11;
+        jobs.lock().unwrap().schedule(job2_rec, false);
+
+        let plan1 = registry
+            .control(&mut host, MODULE_ID, "run", &json!({"job_id": 10}))
+            .unwrap();
+        let exec1 = plan1["_pending_exec_id"].as_u64().unwrap();
+        let d1 = host.take_deliveries();
+        let mut p1 = d1[1].data.clone();
+        p1.set_data_position(0);
+        p1.enforce_interface(crate::service_bind::APP_THREAD).unwrap();
+        let token = p1.read_strong_binder().unwrap().unwrap();
+        let job_service = BinderId(crate::host::GUEST_BINDER_TAG | 0x66);
+        publish_job_service(&mut host, token, job_service);
+        let s1 = host.take_deliveries();
+        let cb1 = read_start_or_stop_params(&s1[0])
+            .field(5)
+            .and_then(crate::value::Value::as_binder)
+            .unwrap();
+        call_job_callback_bool(&mut host, cb1, crate::job_bind::CODE_CB_ACK_START, 10, true);
+        let res1 = finalize_exec(&mut host, exec1, "run", false, false).unwrap();
+        assert_eq!(res1["outcome"], "running");
+        assert_eq!(res1["ongoing"], true);
+
+        let plan2 = registry
+            .control(&mut host, MODULE_ID, "run", &json!({"job_id": 11}))
+            .unwrap();
+        let exec2 = plan2["_pending_exec_id"].as_u64().unwrap();
+        let s2 = host.take_deliveries();
+        assert_eq!(s2.len(), 1);
+        assert_eq!(s2[0].method, "startJob");
+        let cb2 = read_start_or_stop_params(&s2[0])
+            .field(5)
+            .and_then(crate::value::Value::as_binder)
+            .unwrap();
+        call_job_callback_bool(&mut host, cb2, crate::job_bind::CODE_CB_ACK_START, 11, true);
+        let res2 = finalize_exec(&mut host, exec2, "run", false, false).unwrap();
+        assert_eq!(res2["outcome"], "running");
+
+        let status = registry
+            .control(&mut host, MODULE_ID, "status", &json!({}))
+            .unwrap();
+        assert_eq!(status["running_jobs"], 2);
+
+        call_job_callback_bool(&mut host, cb2, crate::job_bind::CODE_CB_JOB_FINISHED, 11, false);
+        assert!(host.take_deliveries().is_empty());
+        assert_eq!(host.held_refs(job_service), 1);
+
+        let stop_plan = registry
+            .control(&mut host, MODULE_ID, "stop", &json!({"job_id": 10, "reason": "user"}))
+            .unwrap();
+        let stop_exec = stop_plan["_pending_exec_id"].as_u64().unwrap();
+        let stop_d = host.take_deliveries();
+        assert_eq!(stop_d.len(), 1);
+        assert_eq!(stop_d[0].method, "stopJob");
+        let stop_params = read_start_or_stop_params(&stop_d[0]);
+        assert_eq!(
+            stop_params.field(12),
+            Some(&crate::value::Value::Int(crate::job_bind::STOP_REASON_USER))
+        );
+        call_job_callback_bool(&mut host, cb1, crate::job_bind::CODE_CB_ACK_STOP, 10, true);
+        let stop_res = finalize_exec(&mut host, stop_exec, "stop", false, false).unwrap();
+        assert_eq!(stop_res["stopped"], true);
+        assert_eq!(stop_res["outcome"], "stopped");
+        assert_eq!(stop_res["wants_reschedule"], true);
+        assert_eq!(host.held_refs(job_service), 0);
+
+        let list = registry
+            .control(&mut host, MODULE_ID, "list", &json!({}))
+            .unwrap();
+        assert_eq!(list["jobs"].as_array().unwrap().len(), 1);
+        assert_eq!(list["jobs"][0]["id"], 10);
+        assert_eq!(list["jobs"][0]["running"], false);
+    }
+
+    #[test]
+    fn timeout_unsupported_callback_unknown_args_and_detach_cleanup() {
+        let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
+        let _app_thread = setup_job_exec_fixture(&mut host, &mut registry, &pkg, uid, 20);
+
+        let unknown_run = registry
+            .control(
+                &mut host,
+                MODULE_ID,
+                "run",
+                &json!({"job_id": 20, "bogus": true}),
+            )
+            .unwrap_err();
+        assert!(matches!(unknown_run, ServiceError::ModuleRejected { .. }));
+
+        let plan = registry
+            .control(&mut host, MODULE_ID, "run", &json!({"job_id": 20}))
+            .unwrap();
+        let exec_id = plan["_pending_exec_id"].as_u64().unwrap();
+        let d = host.take_deliveries();
+        let mut p = d[1].data.clone();
+        p.set_data_position(0);
+        p.enforce_interface(crate::service_bind::APP_THREAD).unwrap();
+        let token = p.read_strong_binder().unwrap().unwrap();
+        let job_service = BinderId(crate::host::GUEST_BINDER_TAG | 0x77);
+        publish_job_service(&mut host, token, job_service);
+        let s = host.take_deliveries();
+        let cb = read_start_or_stop_params(&s[0])
+            .field(5)
+            .and_then(crate::value::Value::as_binder)
+            .unwrap();
+
+        let mut bad_cb = Parcel::new();
+        bad_cb
+            .write_interface_token(crate::job_bind::JOB_CALLBACK_DESCRIPTOR)
+            .unwrap();
+        bad_cb.write_int32(20);
+        bad_cb.set_data_position(0);
+        let mut reply = Parcel::new();
+        let err = host.transact(cb, 5, &mut bad_cb, &mut reply, 0).unwrap_err();
+        assert!(
+            matches!(err, ServiceError::UnsupportedAndroidApi { ref method, .. } if method == "dequeueWork")
+        );
+
+        let timeout_err = finalize_exec(&mut host, exec_id, "run", true, false).unwrap_err();
+        assert_eq!(timeout_err.code(), crate::error::codes::JOB_START_TIMEOUT);
+        assert_eq!(host.held_refs(job_service), 0);
+        let _ = host.take_deliveries();
+
+        let plan2 = registry
+            .control(&mut host, MODULE_ID, "run", &json!({"job_id": 20}))
+            .unwrap();
+        let _exec2 = plan2["_pending_exec_id"].as_u64().unwrap();
+        let d2 = host.take_deliveries();
+        let mut p2 = d2[1].data.clone();
+        p2.set_data_position(0);
+        p2.enforce_interface(crate::service_bind::APP_THREAD).unwrap();
+        let token2 = p2.read_strong_binder().unwrap().unwrap();
+        let job_service2 = BinderId(crate::host::GUEST_BINDER_TAG | 0x78);
+        publish_job_service(&mut host, token2, job_service2);
+        assert_eq!(host.held_refs(job_service2), 1);
+
+        registry.detach_live(&mut host, MODULE_ID).expect("detach");
+        assert_eq!(host.held_refs(job_service2), 0);
+        assert!(host.job_bind_state().is_none());
+        assert_eq!(
+            host.take_released_binders()
+                .iter()
+                .filter(|b| **b == job_service2)
+                .count(),
+            1
+        );
     }
 }

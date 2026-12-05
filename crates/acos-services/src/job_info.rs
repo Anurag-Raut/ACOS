@@ -258,6 +258,24 @@ pub fn read_job_info(parcel: &mut Parcel, last_arg: bool) -> Result<ParsedJobInf
     Ok(ParsedJobInfo { facts, raw })
 }
 
+#[must_use]
+pub fn extract_bundles(raw: &[u8]) -> (crate::value::Bundle, crate::value::Bundle) {
+    let mut parcel = Parcel::new();
+    parcel.unmarshall(raw);
+    if parcel.read_int32().is_err() {
+        return (crate::value::Bundle::new(), crate::value::Bundle::new());
+    }
+    let extras = match read_bundle_or_skip(&mut parcel) {
+        Ok(DecodedBundle::Decoded(bundle)) => bundle,
+        _ => crate::value::Bundle::new(),
+    };
+    let transient = match read_bundle_or_skip(&mut parcel) {
+        Ok(DecodedBundle::Decoded(bundle)) => bundle,
+        _ => crate::value::Bundle::new(),
+    };
+    (extras, transient)
+}
+
 enum DecodedBundle {
     Null,
     Decoded(crate::value::Bundle),

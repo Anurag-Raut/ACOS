@@ -68,6 +68,7 @@ pub mod ime_wire;
 pub mod input;
 pub mod input_channel;
 pub mod intents;
+pub mod job_bind;
 pub mod job_info; // J1a: JobInfo wire codec (image order, raw bytes kept)
 pub mod job_scheduler; // J1a/J1b: IJobScheduler pending list + schedule validation
 pub mod keychars; // W16: stock KeyCharacterMap (KCM) -> native parcel
