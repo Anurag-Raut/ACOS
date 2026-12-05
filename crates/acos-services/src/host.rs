@@ -1352,11 +1352,7 @@ impl ServiceHost {
             let state = job_bind
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for id in state.held_service_binders() {
-                if !held.contains(&id) {
-                    held.push(id);
-                }
-            }
+            held.extend(state.held_service_binders());
         }
         for entry in self.entries.values_mut() {
             if let Some(object) = entry.object.as_mut() {
@@ -1911,7 +1907,7 @@ impl ServiceHost {
         self.job_bind_state().and_then(|bind| {
             bind.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .exec_waiter(exec_id)
+                .exec_waiter_or_exited(exec_id)
         })
     }
 
@@ -3238,15 +3234,7 @@ impl ServiceHost {
             };
             let mut reply_note = "<guest bind>";
             if job_owns {
-                let service_binder = args
-                    .get(2)
-                    .and_then(crate::value::Value::as_binder)
-                    .map(|b| b.0)
-                    .unwrap_or(0);
-                if service_binder != 0 {
-                    self.retain_binder(BinderId(service_binder));
-                }
-                let (result, stale_tokens) = {
+                let (result, stale_tokens, stale_binders) = {
                     let bind = self
                         .job_bind
                         .as_ref()
@@ -3257,13 +3245,23 @@ impl ServiceHost {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let res = crate::job_bind::on_publish_service(&mut guard, &args);
                     let stale = guard.drain_stale_tokens();
-                    (res, stale)
+                    let stale_binders = guard.drain_stale_service_binders();
+                    (res, stale, stale_binders)
                 };
                 for tok in stale_tokens {
                     self.drop_dynamic_node(tok);
                 }
-                let deliveries = result?;
-                self.deliveries.extend(deliveries);
+                for binder in stale_binders {
+                    self.release_binder(binder);
+                }
+                let outcome = result?;
+                if let Some(binder) = outcome.retain {
+                    self.retain_binder(binder);
+                }
+                if let Some(binder) = outcome.release {
+                    self.release_binder(binder);
+                }
+                self.deliveries.extend(outcome.deliveries);
                 reply_note = "<job bind>";
             } else if a11y_pending.is_some() {
                 let connection = self.accessibility_connection_node();
