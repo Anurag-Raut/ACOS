@@ -181,6 +181,20 @@ impl AlarmState {
         self.remove_matching(|a| a.package == package && a.uid == uid)
     }
 
+    pub fn remove_by_seq(&mut self, seq: u64) -> Option<AlarmRecord> {
+        let index = self.alarms.iter().position(|a| a.seq == seq)?;
+        let removed = self.alarms.remove(index);
+        self.drop_listener_refs(std::slice::from_ref(&removed));
+        Some(removed)
+    }
+
+    pub fn remove_matching_package(&mut self, package: Option<&str>) -> usize {
+        match package {
+            Some(pkg) => self.remove_matching(|a| a.package == pkg),
+            None => self.remove_matching(|_| true),
+        }
+    }
+
     pub fn remove_for_process(&mut self, tag: u32, owned_binders: &[BinderId]) -> usize {
         self.remove_matching(|a| {
             let Some(listener) = a.listener else {
@@ -195,7 +209,10 @@ impl AlarmState {
 
     /// Add an alarm, replacing one with the same operation/listener.
     pub fn set(&mut self, mut alarm: AlarmRecord) {
-        self.remove(alarm.sender, alarm.listener.filter(|_| alarm.sender.is_none()));
+        self.remove(
+            alarm.sender,
+            alarm.listener.filter(|_| alarm.sender.is_none()),
+        );
         self.next_seq += 1;
         alarm.seq = self.next_seq;
         if let Some(listener) = alarm.listener {
@@ -236,6 +253,7 @@ pub struct AlarmService {
     pms: Option<Arc<Mutex<PmsState>>>,
     nodes: Option<crate::host::NodeRegistrar>,
     broadcasts: Vec<IntentFacts>,
+    scoped_over_core: bool,
 }
 
 fn android(code: i32, message: impl Into<String>) -> ServiceError {
@@ -310,6 +328,7 @@ impl AlarmService {
             pms: None,
             nodes: None,
             broadcasts: Vec::new(),
+            scoped_over_core: false,
         }
     }
 
@@ -321,7 +340,14 @@ impl AlarmService {
             pms: Some(pms),
             nodes: None,
             broadcasts: Vec::new(),
+            scoped_over_core: false,
         }
+    }
+
+    #[must_use]
+    pub fn scoped_over_core(mut self) -> Self {
+        self.scoped_over_core = true;
+        self
     }
 
     #[must_use]
@@ -335,6 +361,7 @@ impl AlarmService {
             pms: Some(pms),
             nodes: Some(nodes),
             broadcasts: Vec::new(),
+            scoped_over_core: false,
         }
     }
 
@@ -445,7 +472,10 @@ impl AlarmService {
             interval = MAX_INTERVAL_MS;
         }
         if !(RTC_WAKEUP..=ELAPSED_REALTIME).contains(&kind) {
-            return Err(android(EX_ILLEGAL_ARGUMENT, format!("Invalid alarm type {kind}")));
+            return Err(android(
+                EX_ILLEGAL_ARGUMENT,
+                format!("Invalid alarm type {kind}"),
+            ));
         }
         let trigger = trigger.max(0);
 
@@ -501,6 +531,14 @@ impl ServiceObject for AlarmService {
 
     fn release_all_refs(&mut self) -> Vec<BinderId> {
         self.lock().refs.release_all()
+    }
+
+    fn release_scope_refs(&mut self) -> Vec<BinderId> {
+        if self.scoped_over_core {
+            Vec::new()
+        } else {
+            self.release_all_refs()
+        }
     }
 
     fn drain_broadcasts(&mut self) -> Vec<IntentFacts> {
@@ -884,9 +922,7 @@ mod tests {
     fn work_source_is_rejected_when_ordinary_app_declares_update_device_stats() {
         let state = Arc::new(Mutex::new(AlarmState::new()));
         let pms = pms_for("dev.acos.app", 10001);
-        pms.lock()
-            .unwrap()
-            .packages[0]
+        pms.lock().unwrap().packages[0]
             .granted_permissions
             .push("android.permission.UPDATE_DEVICE_STATS".to_string());
         let mut svc = AlarmService::with_pms(state, pms);
@@ -1156,8 +1192,14 @@ mod tests {
             crate::codec::build_request(DESCRIPTOR, get_next, &[Value::Int(0)]).unwrap();
         next_data.set_data_position(0);
         let mut next_reply = Parcel::new();
-        host.transact(alarm_binder, get_next.code, &mut next_data, &mut next_reply, 0)
-            .unwrap();
+        host.transact(
+            alarm_binder,
+            get_next.code,
+            &mut next_data,
+            &mut next_reply,
+            0,
+        )
+        .unwrap();
         next_reply.set_data_position(0);
         assert_eq!(next_reply.read_int32().unwrap(), 0);
         assert_eq!(next_reply.read_int32().unwrap(), 1);

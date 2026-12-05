@@ -182,6 +182,11 @@ fn the_keystore_module_passes_the_conformance_kit() {
 }
 
 #[test]
+fn the_jobs_module_passes_the_conformance_kit() {
+    run_in_quiet_process("system.jobs");
+}
+
+#[test]
 fn the_battery_module_passes_the_conformance_kit() {
     run_in_quiet_process("system.battery");
 }

@@ -346,6 +346,10 @@ pub trait ServiceObject: Send {
     fn release_all_refs(&mut self) -> Vec<BinderId> {
         Vec::new()
     }
+
+    fn release_scope_refs(&mut self) -> Vec<BinderId> {
+        self.release_all_refs()
+    }
 }
 
 /// A node a service created while answering a transaction, waiting for the
@@ -563,6 +567,8 @@ pub struct RegistrationScope {
     notification: Option<std::sync::Arc<std::sync::Mutex<crate::declared::NotificationState>>>,
     permission_store: Option<std::sync::Arc<std::sync::Mutex<crate::permissions::PermissionStore>>>,
     pending_intent_fire: Option<FireSender>,
+    jobs: Option<std::sync::Arc<std::sync::Mutex<crate::job_scheduler::JobState>>>,
+    alarm: Option<std::sync::Arc<std::sync::Mutex<crate::alarm_manager::AlarmState>>>,
     battery: Option<std::sync::Arc<std::sync::Mutex<crate::modules::battery::BatteryState>>>,
     /// Index of this scope's overwrite log in [`ServiceHost::overwrites`].
     ///
@@ -733,6 +739,7 @@ pub struct ServiceHost {
     /// tombstone or unhandled settings/external intent.
     prompts:
         Option<std::sync::Arc<std::sync::Mutex<crate::capability_prompts::CapabilityPromptState>>>,
+    jobs: Option<std::sync::Arc<std::sync::Mutex<crate::job_scheduler::JobState>>>,
     alarm: Option<std::sync::Arc<std::sync::Mutex<crate::alarm_manager::AlarmState>>>,
     picker: Option<std::sync::Arc<std::sync::Mutex<crate::picker_provider::PickerRegistry>>>,
     battery: Option<std::sync::Arc<std::sync::Mutex<crate::modules::battery::BatteryState>>>,
@@ -847,6 +854,7 @@ impl ServiceHost {
             compositor: None,
             guest_commands: Vec::new(),
             prompts: None,
+            jobs: None,
             alarm: None,
             picker: None,
             battery: None,
@@ -1325,6 +1333,17 @@ impl ServiceHost {
     /// long-lived peer).
     pub fn release_all_refs(&mut self) -> Vec<BinderId> {
         let mut held: Vec<BinderId> = Vec::new();
+        if let Some(alarm) = &self.alarm {
+            let mut state = alarm
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = state.refs.release_all();
+            for id in state.refs.drain_released() {
+                if !held.contains(&id) {
+                    held.push(id);
+                }
+            }
+        }
         for entry in self.entries.values_mut() {
             if let Some(object) = entry.object.as_mut() {
                 held.extend(object.release_all_refs());
@@ -1353,6 +1372,8 @@ impl ServiceHost {
             notification: self.notification.as_ref().map(std::sync::Arc::clone),
             permission_store: self.permission_store.as_ref().map(std::sync::Arc::clone),
             pending_intent_fire: self.pending_intent_fire.as_ref().map(std::sync::Arc::clone),
+            jobs: self.jobs.as_ref().map(std::sync::Arc::clone),
+            alarm: self.alarm.as_ref().map(std::sync::Arc::clone),
             battery: self.battery.as_ref().map(std::sync::Arc::clone),
             depth: self.overwrites.len() - 1,
         }
@@ -1405,7 +1426,7 @@ impl ServiceHost {
             let mut dropped_refs: Vec<BinderId> = Vec::new();
             if let Some(entry) = self.entries.get_mut(descriptor) {
                 if let Some(mut object) = entry.object.take() {
-                    dropped_refs = object.release_all_refs();
+                    dropped_refs = object.release_scope_refs();
                 }
                 freed.push(entry.binder);
                 self.registry.remove(entry.binder);
@@ -1503,6 +1524,20 @@ impl ServiceHost {
                 .is_some_and(|now| std::sync::Arc::ptr_eq(before, now))
         }) {
             self.pending_intent_fire = scope.pending_intent_fire.clone();
+        }
+        if !scope.jobs.as_ref().is_some_and(|before| {
+            self.jobs
+                .as_ref()
+                .is_some_and(|now| std::sync::Arc::ptr_eq(before, now))
+        }) {
+            self.jobs = scope.jobs.clone();
+        }
+        if !scope.alarm.as_ref().is_some_and(|before| {
+            self.alarm
+                .as_ref()
+                .is_some_and(|now| std::sync::Arc::ptr_eq(before, now))
+        }) {
+            self.alarm = scope.alarm.clone();
         }
         let battery_unchanged = match (&scope.battery, &self.battery) {
             (None, None) => true,
@@ -1819,6 +1854,31 @@ impl ServiceHost {
         }
     }
 
+    pub fn set_job_state(
+        &mut self,
+        jobs: std::sync::Arc<std::sync::Mutex<crate::job_scheduler::JobState>>,
+    ) {
+        self.jobs = Some(jobs);
+    }
+
+    #[must_use]
+    pub fn job_state(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::job_scheduler::JobState>>> {
+        self.jobs.clone()
+    }
+
+    #[must_use]
+    pub fn pms_state(
+        &mut self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::pms::PmsState>>> {
+        let object = self.ensure("android.content.pm.IPackageManager").ok()?;
+        object
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<crate::pms::PmsService>())
+            .map(|service| service.shared_state())
+    }
+
     pub fn set_alarm_state(
         &mut self,
         alarm: std::sync::Arc<std::sync::Mutex<crate::alarm_manager::AlarmState>>,
@@ -1859,7 +1919,7 @@ impl ServiceHost {
         removed
     }
 
-    fn drain_alarm_released_refs(&mut self) {
+    pub fn drain_alarm_released_refs(&mut self) {
         let released = {
             let Some(alarm) = &self.alarm else {
                 return;

@@ -148,6 +148,11 @@ public class MainActivity extends Activity {
             am.cancel(pi(1, "set"));
             show("alarm_set=ok sender_exists=" + created + " alarm_cancel=ok");
         });
+        findViewById(R.id.alarm_d).setOnClickListener(v -> {
+            long trigger = System.currentTimeMillis() + 3_600_000L;
+            am.set(AlarmManager.RTC, trigger, pi(8, "alarm-d"));
+            show("alarm_d=set trigger=" + trigger);
+        });
         findViewById(R.id.alarm_clock).setOnClickListener(v -> {
             clockTrigger = System.currentTimeMillis() + 3_600_000L;
             try {

@@ -732,6 +732,69 @@ fn an_ime_client_and_its_remote_connection_are_referenced_until_teardown() {
 }
 
 #[test]
+fn overlapping_alarm_and_ime_holds_release_once_each_on_teardown() {
+    let mut host = ServiceHost::standard();
+    let _registry = registry_with(&mut host, "core", Profile::Real);
+    let state = Arc::new(std::sync::Mutex::new(acos_services::ime::ImeState::new()));
+    let _ = host.register_dynamic_named(
+        "input_method",
+        IME,
+        Box::new(acos_services::ime_wire::ImeWireService::new(state)),
+    );
+    let shared = guest(0x96);
+    let pending = guest(0x97);
+    let _ = decoded(
+        &mut host,
+        "input_method",
+        IME,
+        1,
+        vec![
+            Value::Binder(Some(shared)),
+            Value::Binder(Some(pending)),
+            Value::Int(0),
+        ],
+    );
+    let _ = host.take_deliveries();
+    let alarm = host.alarm_state().expect("core attaches the alarm state");
+    let retained = {
+        let mut state = alarm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(state.refs.hold(shared));
+        assert!(state.refs.hold(pending));
+        state.refs.drain_retained()
+    };
+    for id in retained {
+        let _ = host.retain_binder(id);
+    }
+    {
+        let mut state = alarm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(state.refs.release(pending));
+    }
+    assert_eq!(host.retain_binder(shared), 3);
+    assert_eq!(host.retain_binder(pending), 3);
+
+    let released = host.release_all_refs();
+    assert!(released.contains(&shared), "released: {released:?}");
+    assert!(released.contains(&pending), "released: {released:?}");
+    assert_eq!(
+        host.held_refs(shared),
+        1,
+        "the alarm and IME holds each drop exactly one reference"
+    );
+    assert_eq!(
+        host.held_refs(pending),
+        1,
+        "the pending alarm release and the IME hold each drop exactly one reference"
+    );
+    assert_eq!(host.release_binder(shared), 0);
+    assert_eq!(host.release_binder(pending), 0);
+    assert!(host.release_all_refs().is_empty(), "a second pass is empty");
+}
+
+#[test]
 fn a_hundred_attach_detach_cycles_return_the_ledger_to_baseline() {
     let mut host = ServiceHost::standard();
     let mut registry = registry_with(&mut host, "core", Profile::Real);
