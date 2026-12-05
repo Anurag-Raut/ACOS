@@ -8,7 +8,7 @@
         android:orientation="vertical"
         android:padding="16dp">
         <TextView android:id="@+id/counters" android:layout_width="match_parent"
-            android:layout_height="wrap_content" android:text="jobs_ran=0 alarms_fired=0 next_alarm_changed=0"
+            android:layout_height="wrap_content" android:text="jobs_ran=0 alarms_fired=0 listener_fired=0 next_alarm_changed=0"
             android:textSize="14sp" />
         <TextView android:id="@+id/report" android:layout_width="match_parent"
             android:layout_height="wrap_content" android:text="ready" android:textSize="14sp" />
@@ -23,6 +23,7 @@
         <Button android:id="@+id/sched_ns" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="schedule in namespace" />
         <Button android:id="@+id/alarm_set" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="set + cancel alarm" />
         <Button android:id="@+id/alarm_d" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="schedule alarm D (RTC +1h)" />
+        <Button android:id="@+id/alarm_e" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="schedule alarm E (listener +1h)" />
         <Button android:id="@+id/alarm_clock" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="set alarm clock" />
         <Button android:id="@+id/alarm_clock_cancel" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="cancel alarm clock" />
         <Button android:id="@+id/check_battery" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="check battery" />

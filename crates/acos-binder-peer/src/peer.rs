@@ -2522,6 +2522,10 @@ impl Peer {
                 "acos-binder-peer: ART_RESOURCE_LIMIT: {dropped} reverse deliveries dropped \
                  (cap {MAX_PENDING_DELIVERIES} per turn)"
             );
+            for d in &pending[MAX_PENDING_DELIVERIES..] {
+                self.host
+                    .report_delivery_outcome(d, Err("ART_RESOURCE_LIMIT: per-turn delivery cap"));
+            }
             pending.truncate(MAX_PENDING_DELIVERIES);
         }
         if std::env::var_os("ACOS_SERVICE_CTL_LOG").is_some() && !pending.is_empty() {
@@ -2555,6 +2559,8 @@ impl Peer {
                         d.target.0
                     ),
                 };
+                self.host
+                    .report_delivery_outcome(&d, Err(record.message.as_str()));
                 self.log_unsupported(&record);
                 continue;
             };
@@ -2570,6 +2576,8 @@ impl Peer {
                         d.target.0
                     ),
                 };
+                self.host
+                    .report_delivery_outcome(&d, Err(record.message.as_str()));
                 self.log_unsupported(&record);
                 continue;
             }
@@ -2587,6 +2595,7 @@ impl Peer {
             frame.target = u64::from(wire);
             frame.code = d.code;
             frame.flags = crate::protocol::TF_ACOS_ORDERED;
+            self.host.report_delivery_outcome(&d, Ok(()));
             out.push((tag, frame));
         }
         out
