@@ -744,6 +744,7 @@ pub struct ServiceHost {
     picker: Option<std::sync::Arc<std::sync::Mutex<crate::picker_provider::PickerRegistry>>>,
     battery: Option<std::sync::Arc<std::sync::Mutex<crate::modules::battery::BatteryState>>>,
     pending_alarm_completion: Option<std::sync::Arc<crate::alarm_manager::AlarmCompletion>>,
+    alarm_delivery_watch: Vec<(BinderId, std::sync::Arc<crate::alarm_manager::AlarmCompletion>)>,
 }
 
 /// One typed host → guest command queued via [`ServiceHost::push_guest_command`]
@@ -860,6 +861,7 @@ impl ServiceHost {
             picker: None,
             battery: None,
             pending_alarm_completion: None,
+            alarm_delivery_watch: Vec::new(),
         }
     }
 
@@ -1947,6 +1949,44 @@ impl ServiceHost {
         &mut self,
     ) -> Option<std::sync::Arc<crate::alarm_manager::AlarmCompletion>> {
         self.pending_alarm_completion.take()
+    }
+
+    pub fn watch_alarm_delivery(
+        &mut self,
+        complete_binder: BinderId,
+        completion: std::sync::Arc<crate::alarm_manager::AlarmCompletion>,
+    ) {
+        self.alarm_delivery_watch
+            .retain(|(_, comp)| !comp.is_delivered() && !comp.is_settled());
+        self.alarm_delivery_watch.push((complete_binder, completion));
+    }
+
+    pub fn clear_alarm_delivery_watch(&mut self) {
+        self.alarm_delivery_watch.clear();
+    }
+
+    pub fn report_delivery_outcome(
+        &mut self,
+        delivery: &PendingDelivery,
+        outcome: std::result::Result<(), &str>,
+    ) {
+        if self.alarm_delivery_watch.is_empty()
+            || delivery.interface != crate::alarm_manager::ALARM_LISTENER_DESCRIPTOR
+            || delivery.code != crate::alarm_manager::ALARM_LISTENER_DO_ALARM
+        {
+            return;
+        }
+        let ids = delivery.data.binder_ids();
+        let Some(pos) = self.alarm_delivery_watch.iter().position(|(binder, comp)| {
+            comp.expected_listener() == delivery.target && ids.contains(binder)
+        }) else {
+            return;
+        };
+        let (_, completion) = self.alarm_delivery_watch.remove(pos);
+        match outcome {
+            Ok(()) => completion.mark_delivered(),
+            Err(reason) => completion.mark_dropped(reason),
+        }
     }
 
     /// Publish the compositor-client state so process teardown drops the dead

@@ -147,6 +147,12 @@ impl JobEvent {
                     "delivered": delivered,
                 });
                 if let Some(comp) = completion {
+                    obj["queued"] = json!(true);
+                    obj["delivered"] = json!(comp.is_delivered());
+                    obj["dropped"] = json!(comp.is_dropped());
+                    if let Some(reason) = comp.drop_reason() {
+                        obj["drop_reason"] = json!(bounded_event_string(&reason));
+                    }
                     obj["completed"] = json!(comp.is_completed());
                 }
                 obj
@@ -467,6 +473,7 @@ impl Module for JobsModule {
             }
         }
         host.set_pending_alarm_completion(None);
+        host.clear_alarm_delivery_watch();
         self.profile = Profile::Off;
         Ok(())
     }
@@ -716,6 +723,7 @@ impl Module for JobsModule {
                         }
                         guard.take_clock_change()
                     };
+                    host.watch_alarm_delivery(complete_binder, Arc::clone(&completion));
                     host.queue_delivery(delivery);
                     host.drain_alarm_released_refs();
                     if clock_changed {
@@ -735,11 +743,13 @@ impl Module for JobsModule {
                         early_by_ms,
                         due,
                         repeating,
-                        delivered: true,
+                        delivered: false,
                         completion: Some(Arc::clone(&completion)),
                     });
                     Ok(json!({
-                        "delivered": true,
+                        "queued": true,
+                        "delivered": completion.is_delivered(),
+                        "dropped": completion.is_dropped(),
                         "via": "listener",
                         "completed": completion.is_completed(),
                         "alarm_id": target.seq,
@@ -1419,7 +1429,9 @@ mod tests {
                 &json!({ "tag": "listener-e" }),
             )
             .expect("fire listener alarm");
-        assert_eq!(fired["delivered"], true);
+        assert_eq!(fired["queued"], true);
+        assert_eq!(fired["delivered"], false);
+        assert_eq!(fired["dropped"], false);
         assert_eq!(fired["via"], "listener");
         assert_eq!(fired["completed"], false);
         assert_eq!(fired["tag"], "listener-e");
@@ -1465,6 +1477,41 @@ mod tests {
             .take_pending_alarm_completion()
             .expect("pending completion handle");
         assert!(!completion.is_completed());
+        assert!(!completion.is_delivered());
+
+        let queued = registry
+            .control(&mut host, MODULE_ID, "events", &json!({}))
+            .expect("events");
+        assert_eq!(queued["events"][0]["queued"], true);
+        assert_eq!(queued["events"][0]["delivered"], false);
+
+        host.report_delivery_outcome(do_alarm, Ok(()));
+        assert!(completion.is_delivered());
+        assert!(!completion.is_dropped());
+        let written = registry
+            .control(&mut host, MODULE_ID, "events", &json!({}))
+            .expect("events");
+        assert_eq!(written["events"][0]["delivered"], true);
+        assert_eq!(written["events"][0]["dropped"], false);
+        assert_eq!(written["events"][0]["completed"], false);
+
+        let mut stranger_req = Parcel::new();
+        stranger_req
+            .write_interface_token(crate::alarm_manager::ALARM_COMPLETE_LISTENER_DESCRIPTOR)
+            .unwrap();
+        stranger_req.write_strong_binder(BinderId(crate::host::GUEST_BINDER_TAG | 0x42));
+        stranger_req.set_data_position(0);
+        let mut stranger_reply = Parcel::new();
+        host.transact(
+            complete_binder,
+            crate::alarm_manager::ALARM_COMPLETE_LISTENER_ALARM_COMPLETE,
+            &mut stranger_req,
+            &mut stranger_reply,
+            0,
+        )
+        .expect("mismatched who returns cleanly");
+        assert!(!completion.is_completed());
+        assert_eq!(host.dynamic_objects(), dynamic_before + 1);
 
         let mut complete_req = Parcel::new();
         complete_req
@@ -1585,6 +1632,72 @@ mod tests {
         assert_eq!(host.dynamic_objects(), dynamic_before);
         assert!(host.descriptor_of(complete_binder).is_none());
         assert!(host.take_pending_alarm_completion().is_none());
+    }
+
+    #[test]
+    fn fire_listener_alarm_peer_drop_keeps_undelivered_and_wakes_completion() {
+        let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
+        let _uid = CallingUidGuard::set(uid as u32);
+        registry
+            .attach_live(
+                &mut host,
+                MODULE_ID,
+                Profile::Scripted,
+                &ModuleConfig::default(),
+            )
+            .expect("attach");
+
+        let listener = BinderId(crate::host::GUEST_BINDER_TAG | 0x9c);
+        transact_set_alarm(
+            &mut host,
+            &pkg,
+            ELAPSED_REALTIME,
+            clock_now_ms(ELAPSED_REALTIME) + 30_000,
+            0,
+            None,
+            Some(listener),
+            Some("dropped-listener"),
+            None,
+        );
+        let fired = registry
+            .control(
+                &mut host,
+                MODULE_ID,
+                "fire",
+                &json!({ "tag": "dropped-listener" }),
+            )
+            .expect("fire");
+        assert_eq!(fired["queued"], true);
+        assert_eq!(fired["delivered"], false);
+        let completion = host.take_pending_alarm_completion().unwrap();
+        let deliveries = host.take_deliveries();
+        let do_alarm = deliveries.iter().find(|d| d.target == listener).unwrap();
+
+        host.report_delivery_outcome(do_alarm, Err("process 1 has no connection"));
+        assert!(completion.is_dropped());
+        assert!(!completion.is_delivered());
+        assert!(!completion.is_completed());
+        assert_eq!(
+            completion.drop_reason().as_deref(),
+            Some("process 1 has no connection")
+        );
+        let start = std::time::Instant::now();
+        assert!(!completion.wait_bounded(std::time::Duration::from_secs(5)));
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+
+        host.report_delivery_outcome(do_alarm, Ok(()));
+        assert!(!completion.is_delivered());
+
+        let events = registry
+            .control(&mut host, MODULE_ID, "events", &json!({}))
+            .expect("events");
+        let event = &events["events"][0];
+        assert_eq!(event["via"], "listener");
+        assert_eq!(event["queued"], true);
+        assert_eq!(event["delivered"], false);
+        assert_eq!(event["dropped"], true);
+        assert_eq!(event["drop_reason"], "process 1 has no connection");
+        assert_eq!(event["completed"], false);
     }
 
     #[test]
