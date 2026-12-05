@@ -2923,7 +2923,35 @@ fn service_ctl_step(backend: &mut dyn Backend, ctl: &ServiceCtlStep) -> StepExec
                 });
             exec
         }
-        Err(error) => StepExec::backend_error(&error, backend.id(), request.kind()),
+        Err(error) => {
+            if let Some(expected) = ctl.expect.as_ref().filter(|expected| {
+                expected.get("ok").and_then(serde_json::Value::as_bool) == Some(false)
+            }) {
+                let protocol = error.to_protocol_error();
+                if let Some(reply) = protocol.details.as_ref().and_then(|d| d.get("reply")) {
+                    if json_subset(expected, reply).is_none() {
+                        let mut exec = StepExec::pass();
+                        let summary = summarize_reply(reply);
+                        exec.assertions
+                            .push(acos_protocol::assertion::AssertionResult {
+                                kind: "service_ctl".to_string(),
+                                passed: true,
+                                expected: Some(serde_json::json!({
+                                    "module": request.module,
+                                    "op": request.kind(),
+                                    "expect": expected,
+                                })),
+                                actual: Some(reply.clone()),
+                                diff: None,
+                                matched_node_ids: Vec::new(),
+                                message: Some(summary),
+                            });
+                        return exec;
+                    }
+                }
+            }
+            StepExec::backend_error(&error, backend.id(), request.kind())
+        }
     }
 }
 

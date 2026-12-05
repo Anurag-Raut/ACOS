@@ -1,0 +1,51 @@
+version: 1
+name: jobs-forced-not-labelled-wrong
+description: >-
+  Negative scenario proving forced execution is always explicitly labelled in
+  forced[] and claiming forced=[] must fail verification.
+app: fixtures/build/apps/jobs-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: system.jobs
+    profile: scripted
+expectation: fail
+expect_error:
+  code: ASSERTION_FAILED
+budgets:
+  memory_mib: 512
+  wall_ms: 90000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.jobsprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: report}
+      timeout_ms: 20000
+  - tap: {selector: {id: sched_b}}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "schedule_b=1"}
+      timeout_ms: 5000
+  - service_ctl:
+      module: system.jobs
+      op: run
+      args: {job_id: 2, force: ["connectivity"]}
+      expect:
+        ok: true
+        op: run
+        value:
+          ran: true
+          forced: []

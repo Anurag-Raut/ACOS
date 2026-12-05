@@ -75,6 +75,9 @@ pub struct JobInfoFacts {
     pub trigger_uri_count: i32,
     /// `getRequiredNetwork() != null`.
     pub has_network_request: bool,
+    pub required_network_capabilities: i64,
+    pub forbidden_network_capabilities: i64,
+    pub required_network_transports: i64,
     /// `getEstimatedNetworkDownloadBytes()`.
     pub network_download_bytes: i64,
     /// `getEstimatedNetworkUploadBytes()`.
@@ -199,21 +202,39 @@ pub fn read_job_info(parcel: &mut Parcel, last_arg: bool) -> Result<ParsedJobInf
     let _trigger_update_delay = parcel.read_int64()?;
     let _trigger_max_delay = parcel.read_int64()?;
 
-    // NetworkRequest.
     let has_network = parcel.read_int32()? != 0;
     facts.has_network_request = has_network;
     if has_network {
         let before = parcel.data_position();
         let mut probe = parcel.clone();
         match parcelable::read_payload("android.net.NetworkRequest", &mut probe) {
-            Ok(_) => parcel.set_data_position(probe.data_position()),
+            Ok(val) => {
+                parcel.set_data_position(probe.data_position());
+                if let Some(fields) = val.fields() {
+                    if let Some(caps) = fields.first().and_then(|v| match v {
+                        crate::value::Value::Parcelable(p)
+                        | crate::value::Value::TypedObject(p) => p.fields(),
+                        _ => None,
+                    }) {
+                        facts.required_network_capabilities =
+                            caps.first().and_then(crate::value::Value::as_long).unwrap_or(0);
+                        facts.forbidden_network_capabilities =
+                            caps.get(1).and_then(crate::value::Value::as_long).unwrap_or(0);
+                        facts.required_network_transports =
+                            caps.get(2).and_then(crate::value::Value::as_long).unwrap_or(0);
+                    }
+                }
+            }
             Err(error) if last_arg => {
-                // The request is not modelled but the tail is fixed-size: count
-                // back from the end of the parcel.
                 let end = parcel.data_size();
                 let resume = end.checked_sub(FIXED_TAIL_BYTES).filter(|p| *p >= before);
                 match resume {
-                    Some(position) => parcel.set_data_position(position),
+                    Some(position) => {
+                        parcel.set_data_position(position);
+                        facts.required_network_capabilities =
+                            (1i64 << crate::connectivity::CAP_INTERNET)
+                            | (1i64 << crate::connectivity::CAP_VALIDATED);
+                    }
                     None => return Err(error),
                 }
             }
