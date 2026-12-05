@@ -222,6 +222,7 @@ impl JobState {
         job.attempt = next_attempt;
         job.reschedule_in_ms = Some(delay_ms);
         job.eligible_at_ms = Some(eligible_at_ms);
+        job.facts.has_late_constraint = false;
         Some(RescheduleOutcome {
             attempt: next_attempt,
             reschedule_in_ms: delay_ms,

@@ -139,7 +139,7 @@ A module is a set of Android system pieces attached to a session. `off` is alway
 | `security.keystore` | `status` | none — whether software AndroidKeyStore is active, its per-session storage path, and its software security-level limits |
 | `system.jobs` | `status` | none — profile, pending & running job counts, alarm counts, battery & connectivity sources, constraint readiness, exact-alarm policy, and auto_run=false |
 | `system.jobs` | `list` | {package?, kind?: all, jobs, or alarms (default all)} — pending jobs (with constraints, blocked_by, attempt, eligible_at_ms, reschedule_in_ms, work_spec_id) and alarms |
-| `system.jobs` | `run` | {job_id, namespace?, package?, force?: bool | [constraints], timeout_ms?} — evaluate constraints (CONSTRAINT_UNSATISFIED unless satisfied, deadline-overridden, or covered by force) and bind/run via IJobService.startJob |
+| `system.jobs` | `run` | {job_id, namespace?, package?, force?: bool or [constraints], timeout_ms?} — evaluate constraints (CONSTRAINT_UNSATISFIED unless satisfied, deadline-overridden, or covered by force) and bind/run via IJobService.startJob |
 | `system.jobs` | `stop` | {job_id, namespace?, package?, reason?, timeout_ms?} — send IJobService.stopJob to a running job and record backoff if rescheduled |
 | `system.jobs` | `fire` | {alarm_id?, package?, tag?} — fire one PendingIntent, alarm-clock, or listener alarm (EXTRA_ALARM_COUNT=1 or IAlarmListener.doAlarm) |
 | `system.jobs` | `cancel_all` | {package?} — cancel matching pending jobs and alarms |

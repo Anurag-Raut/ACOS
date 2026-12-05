@@ -11,7 +11,7 @@ use crate::alarm_manager::{
 };
 use crate::connectivity::{
     ConnectivitySnapshot, ConnectivitySource, CAP_INTERNET, CAP_NOT_METERED, CAP_NOT_ROAMING,
-    CAP_VALIDATED, TRANSPORT_WIFI,
+    CAP_VALIDATED,
 };
 use crate::error::{Result, ServiceError};
 use crate::host::{ServiceHost, ServiceObject};
@@ -62,7 +62,7 @@ const CONTROL_OPS: [ControlOp; 8] = [
     },
     ControlOp {
         name: "run",
-        args: "{job_id, namespace?, package?, force?: bool | [constraints], timeout_ms?} — evaluate constraints (CONSTRAINT_UNSATISFIED unless satisfied, deadline-overridden, or covered by force) and bind/run via IJobService.startJob",
+        args: "{job_id, namespace?, package?, force?: bool or [constraints], timeout_ms?} — evaluate constraints (CONSTRAINT_UNSATISFIED unless satisfied, deadline-overridden, or covered by force) and bind/run via IJobService.startJob",
     },
     ControlOp {
         name: "stop",
@@ -650,17 +650,20 @@ fn evaluate_job_constraints(
         let req_caps = f.required_network_capabilities;
         let forb_caps = f.forbidden_network_capabilities;
         let req_transports = f.required_network_transports;
-        let conn_status = if conn.source == ConnectivitySource::None {
+        let conn_status = if conn.source == ConnectivitySource::None || f.network_request_opaque {
             ConstraintStatus::Unknown
         } else {
             let needs_internet = req_caps == 0 || (req_caps & (1i64 << CAP_INTERNET)) != 0;
             let needs_validated = req_caps == 0 || (req_caps & (1i64 << CAP_VALIDATED)) != 0;
-            let transport_ok =
-                req_transports == 0 || (req_transports & (1i64 << TRANSPORT_WIFI)) != 0;
+            let separately_reported = (1i64 << CAP_NOT_METERED) | (1i64 << CAP_NOT_ROAMING);
+            let other_required = req_caps & !separately_reported;
+            let other_caps_ok = (other_required & !conn.capabilities_bits) == 0;
+            let transport_ok = req_transports == 0 || (req_transports & conn.transport_bits) != 0;
             let forbidden_hit = (forb_caps & conn.capabilities_bits) != 0;
             if conn.connected
                 && (!needs_internet || conn.internet)
                 && (!needs_validated || conn.validated)
+                && other_caps_ok
                 && transport_ok
                 && !forbidden_hit
             {
@@ -732,7 +735,7 @@ fn evaluate_job_constraints(
             .then(|| job.scheduled_at_ms.saturating_add(u64::try_from(f.min_latency_ms).unwrap_or(0)))
     });
     let min_latency_satisfied = earliest_at_ms.is_none_or(|e| now_ms >= e);
-    let deadline_at_ms = (f.has_late_constraint && f.max_execution_delay_ms > 0 && !f.periodic)
+    let deadline_at_ms = (f.has_late_constraint && f.max_execution_delay_ms >= 0 && !f.periodic)
         .then(|| {
             job.scheduled_at_ms
                 .saturating_add(u64::try_from(f.max_execution_delay_ms).unwrap_or(0))
@@ -992,6 +995,7 @@ pub fn finalize_exec(
             job_id,
             component,
             is_stop,
+            constraints,
         } => {
             let pkg = component.split('/').next().unwrap_or("").to_string();
             {
@@ -1018,7 +1022,7 @@ pub fn finalize_exec(
                         wants_reschedule: false,
                         reschedule: None,
                         rearm: None,
-                        constraints: RunConstraintContext::default(),
+                        constraints,
                     });
                 }
             }
@@ -1098,6 +1102,8 @@ fn job_to_json(
             "deadline_overridden": eval.context.deadline_overridden,
         },
         "blocked_by": eval.blocked_by,
+        "battery_source": eval.context.battery_source,
+        "connectivity_source": eval.context.connectivity_source,
         "earliest_at_ms": eval.earliest_at_ms,
         "deadline_at_ms": eval.deadline_at_ms,
         "min_latency_satisfied": eval.min_latency_satisfied,
@@ -1810,6 +1816,7 @@ mod tests {
     use super::*;
     use crate::alarm_manager::{ACTION_NEXT_ALARM_CLOCK_CHANGED, MIN_INTERVAL_MS};
     use crate::ams::IntentFacts;
+    use crate::connectivity::{CAP_NOT_CONGESTED, TRANSPORT_WIFI};
     use crate::job_info::JobInfoFacts;
     use crate::module::ModuleRegistry;
     use crate::pending_intent::{FLAG_IMMUTABLE, FLAG_MUTABLE};
@@ -3979,6 +3986,105 @@ mod tests {
     }
 
     #[test]
+    fn late_start_timeout_stop_ack_with_reschedule_records_backoff_once() {
+        let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
+        setup_job_exec_fixture(&mut host, &mut registry, &pkg, uid, 62);
+        reschedule_copy(&host, 62, 63, None);
+        let jobs = host.job_state().unwrap();
+        {
+            let mut guard = jobs.lock().unwrap();
+            let job = guard.jobs.iter_mut().find(|j| j.id() == 63).unwrap();
+            job.facts.initial_backoff_ms = 10_000;
+            job.facts.backoff_policy = crate::job_scheduler::BACKOFF_POLICY_LINEAR;
+        }
+        let (exec_a, _token, _job_service, cb_a) =
+            plan_and_bind(&mut host, &mut registry, json!({"job_id": 62}), 0x95);
+        call_job_callback_bool(&mut host, cb_a, crate::job_bind::CODE_CB_ACK_START, 62, true);
+        assert_eq!(
+            finalize_exec(&mut host, exec_a, "run", false, false).unwrap()["outcome"],
+            "running"
+        );
+
+        let plan_b = registry
+            .control(&mut host, MODULE_ID, "run", &json!({"job_id": 63}))
+            .unwrap();
+        let exec_b = plan_b["_pending_exec_id"].as_u64().unwrap();
+        let start_b = host.take_deliveries();
+        let cb_b = read_start_or_stop_params(&start_b[0])
+            .field(5)
+            .and_then(crate::value::Value::as_binder)
+            .unwrap();
+        let err = finalize_exec(&mut host, exec_b, "run", true, false).unwrap_err();
+        assert_eq!(err.code(), crate::error::codes::JOB_START_TIMEOUT);
+        let _ = host.take_deliveries();
+        {
+            let guard = jobs.lock().unwrap();
+            let pending = guard.get(uid, None, 63).unwrap();
+            assert_eq!(pending.attempt, 0);
+            assert_eq!(pending.reschedule_in_ms, None);
+        }
+
+        let before = crate::intents::now_ms();
+        call_job_callback_bool(&mut host, cb_b, crate::job_bind::CODE_CB_ACK_STOP, 63, true);
+        {
+            let guard = jobs.lock().unwrap();
+            let pending = guard.get(uid, None, 63).unwrap();
+            assert_eq!(pending.attempt, 1);
+            assert_eq!(pending.reschedule_in_ms, Some(10_000));
+            assert!(pending.eligible_at_ms.unwrap() >= before + 10_000);
+        }
+
+        let events = registry
+            .control(&mut host, MODULE_ID, "events", &json!({}))
+            .unwrap();
+        let for_63: Vec<_> = events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["job_id"] == 63)
+            .collect();
+        assert_eq!(for_63.len(), 1);
+        assert_eq!(for_63[0]["outcome"], "timeout");
+    }
+
+    #[test]
+    fn forced_run_that_times_out_keeps_its_constraint_context() {
+        let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
+        setup_job_exec_fixture(&mut host, &mut registry, &pkg, uid, 210);
+        {
+            let jobs = host.job_state().unwrap();
+            let mut guard = jobs.lock().unwrap();
+            let job = guard.jobs.iter_mut().find(|j| j.id() == 210).unwrap();
+            job.facts.has_network_request = true;
+            job.facts.required_network_capabilities =
+                (1i64 << CAP_INTERNET) | (1i64 << CAP_VALIDATED);
+        }
+        let (exec_id, _token, _js, _cb) = plan_and_bind(
+            &mut host,
+            &mut registry,
+            json!({"job_id": 210, "force": ["connectivity"]}),
+            0x96,
+        );
+        let err = finalize_exec(&mut host, exec_id, "run", true, false).unwrap_err();
+        assert_eq!(err.code(), crate::error::codes::JOB_START_TIMEOUT);
+
+        let events = registry
+            .control(&mut host, MODULE_ID, "events", &json!({}))
+            .unwrap();
+        let timeout = events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["job_id"] == 210 && e["outcome"] == "timeout")
+            .unwrap();
+        assert_eq!(timeout["forced"], json!(["connectivity"]));
+        assert_eq!(timeout["constraints"]["forced"], json!(["connectivity"]));
+        assert_eq!(timeout["constraints"]["unsatisfied"], json!(["connectivity"]));
+        assert_eq!(timeout["battery_source"], "none");
+        assert_eq!(timeout["connectivity_source"], "core");
+    }
+
+    #[test]
     fn completion_only_removes_the_schedule_generation_that_ran() {
         let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
         setup_job_exec_fixture(&mut host, &mut registry, &pkg, uid, 70);
@@ -4369,6 +4475,7 @@ mod tests {
             connected: true,
             offline: false,
             capabilities_bits: crate::connectivity::capabilities_bits_for(false),
+            transport_bits: 1i64 << TRANSPORT_WIFI,
             internet: true,
             validated: false,
             not_metered: true,
@@ -4379,6 +4486,7 @@ mod tests {
             connected: true,
             offline: false,
             capabilities_bits: crate::connectivity::capabilities_bits_for(true),
+            transport_bits: 1i64 << TRANSPORT_WIFI,
             internet: true,
             validated: true,
             not_metered: true,
@@ -4389,6 +4497,7 @@ mod tests {
             connected: false,
             offline: true,
             capabilities_bits: 0,
+            transport_bits: 0,
             internet: false,
             validated: false,
             not_metered: false,
@@ -4549,6 +4658,174 @@ mod tests {
         assert!(e_after_deadline.unforced_unknown.is_empty());
     }
 
+    fn online_snapshot() -> ConnectivitySnapshot {
+        ConnectivitySnapshot {
+            source: ConnectivitySource::NetworkModule,
+            connected: true,
+            offline: false,
+            capabilities_bits: crate::connectivity::capabilities_bits_for(true),
+            transport_bits: 1i64 << TRANSPORT_WIFI,
+            internet: true,
+            validated: true,
+            not_metered: true,
+            not_roaming: true,
+        }
+    }
+
+    fn network_job(id: i32, required: i64, forbidden: i64, transports: i64) -> JobRecord {
+        make_record(
+            "dev.acos.app",
+            10001,
+            id,
+            JobInfoFacts {
+                id,
+                service_package: "dev.acos.app".into(),
+                service_class: "dev.acos.app.Job".into(),
+                has_network_request: true,
+                required_network_capabilities: required,
+                forbidden_network_capabilities: forbidden,
+                required_network_transports: transports,
+                ..JobInfoFacts::default()
+            },
+        )
+    }
+
+    #[test]
+    fn connectivity_checks_every_required_forbidden_and_transport_bit() {
+        let online = online_snapshot();
+        let base = (1i64 << CAP_INTERNET) | (1i64 << CAP_VALIDATED);
+
+        let congested = ConnectivitySnapshot {
+            capabilities_bits: online.capabilities_bits & !(1i64 << CAP_NOT_CONGESTED),
+            ..online
+        };
+        let wants_uncongested = network_job(1, base | (1i64 << CAP_NOT_CONGESTED), 0, 0);
+        let e = evaluate_job_constraints(online, None, &wants_uncongested, 2_000, &ForceSelection::None);
+        assert_eq!(e.context.satisfied, vec!["connectivity"]);
+        assert!(e.context.provide_network);
+        let e = evaluate_job_constraints(congested, None, &wants_uncongested, 2_000, &ForceSelection::None);
+        assert_eq!(e.context.unsatisfied, vec!["connectivity"]);
+        assert_eq!(e.unforced_unsatisfied, vec!["connectivity"]);
+        assert!(!e.context.provide_network);
+
+        let wants_mms = network_job(2, base | 1i64, 0, 0);
+        let e = evaluate_job_constraints(online, None, &wants_mms, 2_000, &ForceSelection::None);
+        assert_eq!(e.context.unsatisfied, vec!["connectivity"]);
+
+        let forbids_not_vpn = network_job(3, base, 1i64 << crate::connectivity::CAP_NOT_VPN, 0);
+        let e = evaluate_job_constraints(online, None, &forbids_not_vpn, 2_000, &ForceSelection::None);
+        assert_eq!(e.context.unsatisfied, vec!["connectivity"]);
+
+        let cellular_only = network_job(4, base, 0, 1i64);
+        let e = evaluate_job_constraints(online, None, &cellular_only, 2_000, &ForceSelection::None);
+        assert_eq!(e.context.unsatisfied, vec!["connectivity"]);
+        assert!(!e.context.provide_network);
+
+        let cellular_or_wifi = network_job(5, base, 0, 1i64 | (1i64 << TRANSPORT_WIFI));
+        let e = evaluate_job_constraints(online, None, &cellular_or_wifi, 2_000, &ForceSelection::None);
+        assert_eq!(e.context.satisfied, vec!["connectivity"]);
+    }
+
+    #[test]
+    fn opaque_network_request_is_unknown_and_needs_force() {
+        let online = online_snapshot();
+        let mut job = network_job(1, 0, 0, 0);
+        job.facts.network_request_opaque = true;
+        let e = evaluate_job_constraints(online, None, &job, 2_000, &ForceSelection::None);
+        assert_eq!(e.context.unknown, vec!["connectivity"]);
+        assert!(e.context.satisfied.is_empty());
+        assert_eq!(e.unforced_unknown, vec!["connectivity"]);
+        assert!(!e.context.provide_network);
+
+        let forced = evaluate_job_constraints(
+            online,
+            None,
+            &job,
+            2_000,
+            &ForceSelection::Named(vec!["connectivity".into()]),
+        );
+        assert!(forced.unforced_unknown.is_empty());
+        assert_eq!(forced.context.forced, vec!["connectivity"]);
+        assert!(!forced.context.provide_network);
+    }
+
+    #[test]
+    fn zero_override_deadline_overrides_blockers() {
+        let online = online_snapshot();
+        let job = make_record(
+            "dev.acos.app",
+            10001,
+            1,
+            JobInfoFacts {
+                id: 1,
+                service_package: "dev.acos.app".into(),
+                service_class: "dev.acos.app.Job".into(),
+                constraint_flags: CONSTRAINT_CHARGING,
+                has_late_constraint: true,
+                max_execution_delay_ms: 0,
+                ..JobInfoFacts::default()
+            },
+        );
+        let unplugged = BatteryState {
+            charging: false,
+            level: 90,
+            ..BatteryState::default()
+        };
+        let e = evaluate_job_constraints(online, Some(&unplugged), &job, 1_000, &ForceSelection::None);
+        assert_eq!(e.deadline_at_ms, Some(1_000));
+        assert!(e.context.deadline_overridden);
+        assert_eq!(e.context.unsatisfied, vec!["charging"]);
+        assert!(e.blocked_by.is_empty());
+        assert!(e.unforced_unsatisfied.is_empty());
+        assert!(e.context.forced.is_empty());
+    }
+
+    #[test]
+    fn failure_retry_drops_the_original_deadline_override() {
+        let online = online_snapshot();
+        let unplugged = BatteryState {
+            charging: false,
+            level: 90,
+            ..BatteryState::default()
+        };
+        let mut state = JobState::new();
+        state.schedule(
+            make_record(
+                "dev.acos.app",
+                10001,
+                1,
+                JobInfoFacts {
+                    id: 1,
+                    service_package: "dev.acos.app".into(),
+                    service_class: "dev.acos.app.Job".into(),
+                    constraint_flags: CONSTRAINT_CHARGING,
+                    has_late_constraint: true,
+                    max_execution_delay_ms: 500,
+                    initial_backoff_ms: 10_000,
+                    ..JobInfoFacts::default()
+                },
+            ),
+            false,
+        );
+        let first = state.get(10001, None, 1).unwrap().clone();
+        assert_eq!(first.attempt, 0);
+        let e = evaluate_job_constraints(online, Some(&unplugged), &first, 2_000, &ForceSelection::None);
+        assert!(e.context.deadline_overridden);
+        assert!(e.unforced_unsatisfied.is_empty());
+
+        let outcome = state
+            .record_reschedule(10001, None, 1, first.seq, 2_000)
+            .unwrap();
+        assert_eq!(outcome.attempt, 1);
+        let retry = state.get(10001, None, 1).unwrap().clone();
+        let later = outcome.eligible_at_ms + 1;
+        let e = evaluate_job_constraints(online, Some(&unplugged), &retry, later, &ForceSelection::None);
+        assert!(!e.context.deadline_overridden);
+        assert_eq!(e.deadline_at_ms, None);
+        assert_eq!(e.blocked_by, vec!["charging"]);
+        assert_eq!(e.unforced_unsatisfied, vec!["charging"]);
+    }
+
     #[test]
     fn run_rejects_unsatisfied_without_binding_and_honors_force_labels_and_unknown_force_rejection() {
         let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
@@ -4581,6 +4858,8 @@ mod tests {
             json!(["connectivity"])
         );
         assert_eq!(listed["jobs"][0]["work_spec_id"], "wm-spec-abc");
+        assert_eq!(listed["jobs"][0]["battery_source"], "none");
+        assert_eq!(listed["jobs"][0]["connectivity_source"], "core");
 
         let bad_force = registry
             .control(
