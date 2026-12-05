@@ -253,6 +253,14 @@ struct AlarmCompletionInner {
     drop_reason: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AlarmDeliverySnapshot {
+    pub completed: bool,
+    pub delivered: bool,
+    pub dropped: bool,
+    pub drop_reason: Option<String>,
+}
+
 #[derive(Debug)]
 pub struct AlarmCompletion {
     alarm_id: u64,
@@ -337,6 +345,17 @@ impl AlarmCompletion {
             .unwrap_or_else(PoisonError::into_inner)
             .drop_reason
             .clone()
+    }
+
+    #[must_use]
+    pub fn delivery_snapshot(&self) -> AlarmDeliverySnapshot {
+        let inner = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        AlarmDeliverySnapshot {
+            completed: inner.completed,
+            delivered: inner.delivered,
+            dropped: inner.dropped,
+            drop_reason: inner.drop_reason.clone(),
+        }
     }
 
     #[must_use]
@@ -1496,5 +1515,38 @@ mod tests {
         let start = Instant::now();
         assert!(!dropped.wait_bounded(Duration::from_secs(5)));
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn delivery_snapshot_reports_consistent_fields() {
+        let listener = BinderId(0x4000_0000_0000_0099);
+        let fresh = AlarmCompletion::new(1, listener);
+        assert_eq!(fresh.delivery_snapshot(), AlarmDeliverySnapshot::default());
+
+        let dropped = AlarmCompletion::new(2, listener);
+        dropped.mark_dropped("no connection");
+        dropped.mark_delivered();
+        assert_eq!(
+            dropped.delivery_snapshot(),
+            AlarmDeliverySnapshot {
+                completed: false,
+                delivered: false,
+                dropped: true,
+                drop_reason: Some("no connection".into()),
+            }
+        );
+
+        let completed = AlarmCompletion::new(3, listener);
+        assert!(completed.mark_completed(Some(listener)));
+        completed.mark_dropped("late");
+        assert_eq!(
+            completed.delivery_snapshot(),
+            AlarmDeliverySnapshot {
+                completed: true,
+                delivered: true,
+                dropped: false,
+                drop_reason: None,
+            }
+        );
     }
 }
