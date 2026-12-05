@@ -78,6 +78,25 @@ pub struct ServiceConnection {
     pub binder: u64,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BoundIntentFilter {
+    pub action: Option<String>,
+    pub data: Option<String>,
+    pub mime_type: Option<String>,
+    pub categories: Vec<String>,
+}
+
+impl BoundIntentFilter {
+    fn from_facts(facts: &IntentFacts) -> Self {
+        Self {
+            action: facts.action.clone(),
+            data: facts.data.clone(),
+            mime_type: facts.mime_type.clone(),
+            categories: facts.categories.clone(),
+        }
+    }
+}
+
 /// One bound service (AOSP `ServiceRecord`, reduced to what a session needs).
 ///
 /// The record lives from the first `bindService` until the last connection
@@ -109,6 +128,7 @@ pub struct BoundService {
     pub app_thread: u64,
     /// The `bindSeq` the last `scheduleBindService` carried.
     pub bind_seq: i64,
+    pub intent_filter: BoundIntentFilter,
 }
 
 impl BoundService {
@@ -169,6 +189,13 @@ impl HostServices {
             .collect()
     }
 
+    #[must_use]
+    pub fn holds_connection(&self, connection: u64) -> bool {
+        self.services
+            .iter()
+            .any(|s| s.connections.iter().any(|c| c.binder == connection))
+    }
+
     /// Register a caller's bind and return the deliveries that bring the
     /// service up.
     ///
@@ -204,22 +231,31 @@ impl HostServices {
         }
         let key = format!("{}/{}", resolved.package, resolved.class);
         if let Some(record) = self.services.iter_mut().find(|s| s.key() == key) {
-            if !record.connections.iter().any(|c| c.binder == connection) {
+            let is_new = !record.connections.iter().any(|c| c.binder == connection);
+            if is_new {
                 record
                     .connections
                     .push(ServiceConnection { binder: connection });
             }
             let mut out = Vec::new();
+            let existing_token = BinderId(record.token);
             if let Some((tag, thread)) = app_thread {
                 out.extend(ensure_running(
                     record,
-                    token_binder,
+                    existing_token,
                     tag,
                     thread,
-                    intent,
                     service_info,
                     app_info,
                     &mut self.next_bind_seq,
+                )?);
+            }
+            if is_new && record.binder != 0 {
+                out.push(connected_delivery_for(
+                    record,
+                    connection,
+                    record.binder,
+                    false,
                 )?);
             }
             return Ok(out);
@@ -235,6 +271,7 @@ impl HostServices {
             owner_tag: None,
             app_thread: 0,
             bind_seq: 0,
+            intent_filter: BoundIntentFilter::from_facts(intent),
         };
         let mut out = Vec::new();
         if let Some((tag, thread)) = app_thread {
@@ -243,7 +280,6 @@ impl HostServices {
                 token_binder,
                 tag,
                 thread,
-                intent,
                 service_info,
                 app_info,
                 &mut self.next_bind_seq,
@@ -289,14 +325,12 @@ impl HostServices {
         else {
             return Ok(Vec::new());
         };
-        let intent = bind_intent(package, class);
         let token = BinderId(record.token);
         ensure_running(
             record,
             token,
             tag,
             app_thread,
-            &intent_facts(package, class),
             service_info,
             app_info,
             &mut self.next_bind_seq,
@@ -350,7 +384,7 @@ impl HostServices {
         let mut out = Vec::new();
         let thread = record.app_thread;
         if thread != 0 {
-            let intent = bind_intent(&record.package, &record.class);
+            let intent = bind_intent_for(&record.package, &record.class, &record.intent_filter);
             if record.created {
                 if let Ok(data) = request(
                     SCHEDULE_UNBIND_SERVICE,
@@ -426,7 +460,6 @@ fn ensure_running(
     token_binder: BinderId,
     tag: u32,
     thread: u64,
-    intent: &IntentFacts,
     service_info: &ServiceInfo,
     app_info: &AppInfo,
     next_bind_seq: &mut i64,
@@ -463,9 +496,11 @@ fn ensure_running(
             SCHEDULE_BIND_SERVICE,
             vec![
                 Value::Binder(Some(token_binder)),
-                Value::Parcelable(bind_intent(&record.package, &record.class)),
-                // `rebind = false`: the framework runs `Service.onBind` and
-                // reports the binder through `publishService`.
+                Value::Parcelable(bind_intent_for(
+                    &record.package,
+                    &record.class,
+                    &record.intent_filter,
+                )),
                 Value::Bool(false),
                 Value::Int(PROCESS_STATE_TOP),
                 Value::Long(seq),
@@ -480,13 +515,36 @@ fn ensure_running(
         });
         record.bound = true;
         record.bind_seq = seq;
-        let _ = intent;
     }
     Ok(out)
 }
 
-/// `IServiceConnection.connected(ComponentName, IBinder, boolean dead)` to every
-/// caller of `record`.
+fn connected_delivery_for(
+    record: &BoundService,
+    connection_binder: u64,
+    binder: u64,
+    dead: bool,
+) -> Result<PendingDelivery> {
+    let mut data = Parcel::new();
+    data.write_interface_token(SERVICE_CONNECTION)
+        .map_err(|e| ServiceError::Internal(format!("connected: token: {e}")))?;
+    data.write_int32(1);
+    crate::parcelable::write_payload(
+        &mut data,
+        &component_name(&record.package, &record.class),
+    )
+    .map_err(|e| ServiceError::Internal(format!("connected: component: {e}")))?;
+    data.write_strong_binder(BinderId(binder));
+    data.write_int32(i32::from(dead));
+    Ok(PendingDelivery {
+        target: BinderId(connection_binder),
+        interface: SERVICE_CONNECTION.to_string(),
+        code: CONNECTED,
+        method: "connected".into(),
+        data,
+    })
+}
+
 fn connected_deliveries(
     record: &BoundService,
     binder: u64,
@@ -494,48 +552,25 @@ fn connected_deliveries(
 ) -> Result<Vec<PendingDelivery>> {
     let mut out = Vec::with_capacity(record.connections.len());
     for connection in &record.connections {
-        let mut data = Parcel::new();
-        data.write_interface_token(SERVICE_CONNECTION)
-            .map_err(|e| ServiceError::Internal(format!("connected: token: {e}")))?;
-        // AIDL `in ComponentName` is a `writeTypedObject`: presence marker then
-        // the parcelable body.
-        data.write_int32(1);
-        crate::parcelable::write_payload(
-            &mut data,
-            &component_name(&record.package, &record.class),
-        )
-        .map_err(|e| ServiceError::Internal(format!("connected: component: {e}")))?;
-        data.write_strong_binder(BinderId(binder));
-        data.write_int32(i32::from(dead));
-        out.push(PendingDelivery {
-            target: BinderId(connection.binder),
-            interface: SERVICE_CONNECTION.to_string(),
-            code: CONNECTED,
-            method: "connected".into(),
-            data,
-        });
+        out.push(connected_delivery_for(
+            record,
+            connection.binder,
+            binder,
+            dead,
+        )?);
     }
     Ok(out)
 }
 
-/// `IntentFacts` naming the explicit service component.
-fn intent_facts(package: &str, class: &str) -> IntentFacts {
-    let mut facts = IntentFacts::default();
-    facts.component = Some((package.to_string(), class.to_string()));
-    facts
-}
-
-/// The bind `Intent` AOSP hands the service: the caller's action/data plus the
-/// explicit component (`ActiveServices` sets it before `scheduleBindService`).
-fn bind_intent(package: &str, class: &str) -> Parcelable {
-    client_transaction::intent_payload(
-        None,
-        None,
-        // `Context.BIND_AUTO_CREATE` lives in the *argument*, not the Intent.
+fn bind_intent_for(package: &str, class: &str, filter: &BoundIntentFilter) -> Parcelable {
+    client_transaction::intent_payload_with_data(
+        filter.action.as_deref(),
+        filter.data.as_deref(),
+        filter.mime_type.as_deref(),
         0,
         Some(package),
         Some((package, class)),
-        &[],
+        &filter.categories,
         None,
     )
 }
@@ -819,5 +854,165 @@ mod tests {
             .expect("bind");
         assert!(out.is_empty(), "the VM runtime owns its own binds");
         assert!(services.services.is_empty());
+    }
+
+    #[test]
+    fn same_process_implicit_bind_preserves_action_and_delivers_connected_and_unbind() {
+        let mut services = HostServices::new();
+        services.enabled = true;
+        let (info, app) = service_info();
+        let resolved = DeclaredComponent {
+            package: "dev.acos.fixtures.procb".into(),
+            class: "dev.acos.fixtures.procb.EchoService".into(),
+            exported: true,
+            launch_mode: 0,
+            filters: Vec::new(),
+        };
+        let mut implicit = IntentFacts::default();
+        implicit.action = Some("dev.acos.fixtures.procb.ECHO".into());
+        implicit.package = Some("dev.acos.fixtures.procb".into());
+        let app_thread = 0x0000_0001_0000_0002;
+        let connection = 0x0000_0001_0000_0007;
+        let token = BinderId(0x0000_0200_0000_0010);
+        let out = services
+            .bind(
+                &resolved,
+                token,
+                connection,
+                &implicit,
+                &info,
+                &app,
+                Some((0, app_thread)),
+            )
+            .expect("bind");
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].code, SCHEDULE_CREATE_SERVICE);
+        assert_eq!(out[1].code, SCHEDULE_BIND_SERVICE);
+        assert_eq!(out[0].target.0, app_thread);
+        assert_eq!(out[1].target.0, app_thread);
+        let action_bytes = "dev.acos.fixtures.procb.ECHO".as_bytes();
+        assert!(out[1]
+            .data
+            .marshall()
+            .windows(action_bytes.len())
+            .any(|w| w == action_bytes));
+        let service_binder = 0x0000_0001_0000_0009;
+        let connected = services
+            .publish_service(token.0, service_binder)
+            .expect("publish")
+            .expect("owned");
+        assert_eq!(connected.len(), 1);
+        assert_eq!(connected[0].target.0, connection);
+        let (unbind_deliveries, gone) = services.unbind(connection);
+        assert_eq!(unbind_deliveries.len(), 2);
+        assert_eq!(unbind_deliveries[0].code, SCHEDULE_UNBIND_SERVICE);
+        assert_eq!(unbind_deliveries[1].code, SCHEDULE_STOP_SERVICE);
+        assert_eq!(gone.len(), 1);
+        assert!(services.services.is_empty());
+    }
+
+    #[test]
+    fn second_caller_on_published_service_gets_connected_immediately() {
+        let mut services = HostServices::new();
+        services.enabled = true;
+        let (info, app) = service_info();
+        let resolved = DeclaredComponent {
+            package: "dev.acos.fixtures.procb".into(),
+            class: "dev.acos.fixtures.procb.EchoService".into(),
+            exported: true,
+            launch_mode: 0,
+            filters: Vec::new(),
+        };
+        let app_thread = 0x0000_0001_0000_0002;
+        let conn1 = 0x0000_0001_0000_0007;
+        let conn2 = 0x0000_0001_0000_0008;
+        let token1 = BinderId(0x0000_0200_0000_0011);
+        let token2 = BinderId(0x0000_0200_0000_0012);
+        let first = services
+            .bind(
+                &resolved,
+                token1,
+                conn1,
+                &facts(),
+                &info,
+                &app,
+                Some((0, app_thread)),
+            )
+            .expect("bind 1");
+        assert_eq!(first.len(), 2);
+        let service_binder = 0x0000_0001_0000_0009;
+        let _ = services
+            .publish_service(token1.0, service_binder)
+            .expect("publish")
+            .expect("owned");
+        let second = services
+            .bind(
+                &resolved,
+                token2,
+                conn2,
+                &facts(),
+                &info,
+                &app,
+                Some((0, app_thread)),
+            )
+            .expect("bind 2");
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].method, "connected");
+        assert_eq!(second[0].target.0, conn2);
+        assert!(services.holds_connection(conn1));
+        assert!(services.holds_connection(conn2));
+        let (d1, g1) = services.unbind(conn1);
+        assert!(d1.is_empty());
+        assert!(g1.is_empty());
+        assert!(!services.holds_connection(conn1));
+        assert!(services.holds_connection(conn2));
+        let (d2, g2) = services.unbind(conn2);
+        assert_eq!(d2.len(), 2);
+        assert_eq!(g2.len(), 1);
+        assert!(!services.holds_connection(conn2));
+    }
+
+    #[test]
+    fn second_bind_when_attaching_reuses_original_service_token() {
+        let mut services = HostServices::new();
+        services.enabled = true;
+        let (info, app) = service_info();
+        let resolved = DeclaredComponent {
+            package: "dev.acos.fixtures.procb".into(),
+            class: "dev.acos.fixtures.procb.EchoService".into(),
+            exported: true,
+            launch_mode: 0,
+            filters: Vec::new(),
+        };
+        let token1 = BinderId(0x0000_0200_0000_0021);
+        let token2 = BinderId(0x0000_0200_0000_0022);
+        let conn1 = 0x0000_0001_0000_0007;
+        let conn2 = 0x0000_0001_0000_0008;
+        assert!(services
+            .bind(&resolved, token1, conn1, &facts(), &info, &app, None)
+            .expect("bind 1")
+            .is_empty());
+        let app_thread = 0x0000_0002_0000_0002;
+        let out = services
+            .bind(
+                &resolved,
+                token2,
+                conn2,
+                &facts(),
+                &info,
+                &app,
+                Some((1, app_thread)),
+            )
+            .expect("bind 2");
+        assert_eq!(out.len(), 2);
+        let mut parcel = out[0].data.clone();
+        parcel.set_data_position(0);
+        parcel.enforce_interface(APP_THREAD).expect("interface");
+        assert_eq!(parcel.read_strong_binder().expect("token"), Some(token1));
+        let connected = services
+            .publish_service(token1.0, 0x0000_0002_0000_0009)
+            .expect("publish")
+            .expect("owned");
+        assert_eq!(connected.len(), 2);
     }
 }
