@@ -1,0 +1,63 @@
+version: 1
+name: battery-sticky
+description: >-
+  system.battery scripted: ACTION_BATTERY_CHANGED sticky intent extras,
+  BatteryManager properties, and live state updates via service_ctl.
+app: ../fixtures/build/apps/jobs-probe.apk
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+expectation: pass
+budgets:
+  memory_mib: 512
+  wall_ms: 240000
+services:
+  - id: system.battery
+    profile: scripted
+steps:
+  - launch:
+      activity: dev.acos.fixtures.jobsprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: report}
+      timeout_ms: 20000
+  - tap:
+      selector: {id: check_battery}
+  - assert_text:
+      selector: {id: report}
+      text: {exact: "battery_sticky=present level=80 status=3 plugged=0 low=false prop_cap=80 bm_chg=false"}
+  - service_ctl:
+      module: system.battery
+      op: set
+      args: {charging: true, level: 92}
+  - tap:
+      selector: {id: check_battery}
+  - assert_text:
+      selector: {id: report}
+      text: {exact: "battery_sticky=present level=92 status=2 plugged=1 low=false prop_cap=92 bm_chg=true"}
+  - service_ctl:
+      module: system.battery
+      op: set
+      args: {charging: false, level: 12}
+  - tap:
+      selector: {id: check_battery}
+  - assert_text:
+      selector: {id: report}
+      text: {exact: "battery_sticky=present level=12 status=3 plugged=0 low=true prop_cap=12 bm_chg=false"}
+  - service_ctl:
+      module: system.battery
+      op: reset
+      args: {}
+  - tap:
+      selector: {id: check_battery}
+  - assert_text:
+      selector: {id: report}
+      text: {exact: "battery_sticky=present level=80 status=3 plugged=0 low=false prop_cap=80 bm_chg=false"}

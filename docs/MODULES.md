@@ -28,6 +28,7 @@ A module is a set of Android system pieces attached to a session. `off` is alway
 | `system.launcher` | `off`, `real` | `at-launch` | `in-process` | 1 | 1 | guest Launcher system app (`com.acos.launcher`) answering ACTION_MAIN / CATEGORY_HOME and listing MAIN/LAUNCHER apps from PackageManager | app `com.acos.launcher` | `status` |
 | `system.settings` | `off`, `real` | `hot` | `in-process` | 1 | 1 | guest Settings system app (`com.android.settings`) answering SETTINGS, APPLICATION_DETAILS_SETTINGS, WIFI_SETTINGS, ACCESSIBILITY_SETTINGS, MANAGE_OVERLAY_PERMISSION, and APP_NOTIFICATION_SETTINGS | app `com.android.settings` | `status` |
 | `security.keystore` | `off`, `real` | `at-launch` | `in-process` | 1 | 2 | software-backed AndroidKeyStore JCA provider (SECURITY_LEVEL_SOFTWARE, non-hardware-backed): AES-256-GCM/CBC/CTR/ECB, HmacSHA256/SHA1, RSA/EC keys and self-signed X.509 chains with 0600/0700 session-private storage under /data/app-data/<pkg>/acos-keystore; no TEE/StrongBox, no attestation, no user-auth/biometric-bound keys (`off` fails honestly with AndroidKeyStore not found + diagnostic log breadcrumb) | provider `AndroidKeyStore` | `status` |
+| `system.battery` | `off`, `scripted` | `hot` | `in-process` | 1 | 5 | scripted battery, charging, device-idle and storage-low state with sticky ACTION_BATTERY_CHANGED, transition broadcasts, batteryproperties and batterystats; no real hardware | `batteryproperties`, `batterystats`, broadcast `android.intent.action.BATTERY_CHANGED`, broadcast `android.intent.action.ACTION_POWER_CONNECTED`, broadcast `android.intent.action.ACTION_POWER_DISCONNECTED`, broadcast `android.intent.action.BATTERY_LOW`, broadcast `android.intent.action.BATTERY_OKAY`, broadcast `android.intent.action.DEVICE_STORAGE_LOW`, broadcast `android.intent.action.DEVICE_STORAGE_OK` | `status`, `set`, `reset` |
 | `hw.usb` | `off`, `stub` | `hot` | `in-process` | 1 | 2 | USB host: stub (no USB hardware), empty device list and no configured functions | `usb` | — |
 | `system.dropbox` | `off`, `stub` | `hot` | `in-process` | 1 | 2 | DropBox: stub (no system DropBox), no entries and no enabled tags | `dropbox` | — |
 | `hw.nfc` | `off` | `hot` | `in-process` | 1 | 1 | NFC: off (no NFC hardware) | `nfc` | — |
@@ -135,6 +136,9 @@ A module is a set of Android system pieces attached to a session. `off` is alway
 | `system.launcher` | `status` | none — whether com.acos.launcher is staged for HOME and app launching |
 | `system.settings` | `status` | none — whether com.android.settings is staged for settings intents |
 | `security.keystore` | `status` | none — whether software AndroidKeyStore is active, its per-session storage path, and its software security-level limits |
+| `system.battery` | `status` | none — current charging, level, idle, storage_low state and sticky broadcast status |
+| `system.battery` | `set` | {charging?: bool, level?: 0..=100, idle?: bool, storage_low?: bool} — update scripted battery/idle/storage state, refresh sticky ACTION_BATTERY_CHANGED and dispatch transition broadcasts |
+| `system.battery` | `reset` | none — reset to scripted defaults (charging=false, level=80, idle=false, storage_low=false) and update sticky broadcast |
 
 ## Names with no module attached
 

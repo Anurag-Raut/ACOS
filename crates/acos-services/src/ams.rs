@@ -407,6 +407,111 @@ fn string_list(value: &Value) -> Vec<String> {
     }
 }
 
+fn cond_string_list(value: Option<&Value>) -> Vec<String> {
+    match value {
+        Some(Value::Cond {
+            present: true,
+            values,
+        }) => values.first().map_or_else(Vec::new, string_list),
+        _ => Vec::new(),
+    }
+}
+
+fn cond_parcel_list(value: Option<&Value>) -> Vec<&Value> {
+    match value {
+        Some(Value::Cond {
+            present: true,
+            values,
+        }) => match values.first() {
+            Some(Value::List(Some(items))) => items.iter().collect(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+fn parse_data_patterns(value: Option<&Value>) -> Vec<DataPattern> {
+    cond_parcel_list(value)
+        .into_iter()
+        .map(|item| {
+            let p = item.as_parcelable();
+            DataPattern {
+                pattern: p
+                    .and_then(|p| p.field(0))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                kind: p
+                    .and_then(|p| p.field(1))
+                    .and_then(Value::as_int)
+                    .unwrap_or(0),
+            }
+        })
+        .collect()
+}
+
+fn parse_data_authorities(value: Option<&Value>) -> Vec<DataAuthority> {
+    cond_parcel_list(value)
+        .into_iter()
+        .map(|item| {
+            let p = item.as_parcelable();
+            DataAuthority {
+                host: p
+                    .and_then(|p| p.field(0))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                wild: p
+                    .and_then(|p| p.field(2))
+                    .and_then(Value::as_int)
+                    .unwrap_or(0)
+                    != 0,
+                port: p
+                    .and_then(|p| p.field(3))
+                    .and_then(Value::as_int)
+                    .unwrap_or(0),
+            }
+        })
+        .collect()
+}
+
+#[must_use]
+pub fn receiver_filter_from_parcelable(filter: Option<&Parcelable>) -> ReceiverFilter {
+    let Some(filter) = filter else {
+        return ReceiverFilter::default();
+    };
+    let mut data_types = cond_string_list(filter.field(3));
+    for data_type in cond_string_list(filter.field(4)) {
+        if !data_types.contains(&data_type) {
+            data_types.push(data_type);
+        }
+    }
+    ReceiverFilter {
+        actions: filter.field(0).map(string_list).unwrap_or_default(),
+        categories: cond_string_list(filter.field(1)),
+        schemes: cond_string_list(filter.field(2)),
+        data_types,
+        scheme_specific_parts: parse_data_patterns(filter.field(6)),
+        authorities: parse_data_authorities(filter.field(7)),
+        paths: parse_data_patterns(filter.field(8)),
+        priority: filter.field(9).and_then(Value::as_int).unwrap_or(0),
+    }
+}
+
+fn categories_equal(a: &[String], b: &[String]) -> bool {
+    let set_a: BTreeSet<&str> = a.iter().map(String::as_str).collect();
+    let set_b: BTreeSet<&str> = b.iter().map(String::as_str).collect();
+    set_a == set_b
+}
+
+fn intent_filter_equals(a: &IntentFacts, b: &IntentFacts) -> bool {
+    a.action == b.action
+        && a.data == b.data
+        && a.mime_type == b.mime_type
+        && a.identifier == b.identifier
+        && a.package == b.package
+        && a.component == b.component
+        && categories_equal(&a.categories, &b.categories)
+}
+
 fn reduce_extras(bundle: &Bundle) -> BTreeMap<String, Extra> {
     let mut out = BTreeMap::new();
     for (key, value) in &bundle.entries {
@@ -1522,24 +1627,23 @@ fn matches_data_parts(
         if !schemes.iter().any(|s| s.eq_ignore_ascii_case(data.scheme)) {
             return false;
         }
-        if !scheme_specific_parts.is_empty()
-            && !scheme_specific_parts.iter().any(|p| p.matches(data.rest))
-        {
-            return false;
-        }
-        if !authorities.is_empty() {
-            let Some(host) = data.host.as_deref() else {
-                return false;
-            };
-            if !authorities.iter().any(|a| a.matches(host, data.port)) {
-                return false;
-            }
-        }
-        if !paths.is_empty() {
-            let Some(path) = data.path.as_deref() else {
-                return false;
-            };
-            if !paths.iter().any(|p| p.matches(path)) {
+        let ssp = uri_decode(data.rest.split_once('#').map_or(data.rest, |(ssp, _)| ssp));
+        let ssp_matched = scheme_specific_parts.iter().any(|p| p.matches(&ssp));
+        if !ssp_matched {
+            if !authorities.is_empty() {
+                let Some(host) = data.host.as_deref() else {
+                    return false;
+                };
+                if !authorities.iter().any(|a| a.matches(host, data.port)) {
+                    return false;
+                }
+                if !paths.is_empty() {
+                    let path = data.path.as_deref().unwrap_or("");
+                    if !paths.iter().any(|p| p.matches(path)) {
+                        return false;
+                    }
+                }
+            } else if !scheme_specific_parts.is_empty() {
                 return false;
             }
         }
@@ -1562,19 +1666,30 @@ fn matches_data_parts(
 /// `IntentFilter.findMatchingType` for one filter type: `*/*` matches
 /// anything, `x/*` matches every subtype of `x`.
 fn mime_matches(filter: &str, intent: &str) -> bool {
-    if filter == intent {
+    if filter == intent || intent == "*/*" || filter == "*" || filter == "*/*" {
         return true;
     }
-    let Some((filter_major, filter_minor)) = filter.split_once('/') else {
+    let Some((intent_major, intent_minor)) = intent.split_once('/') else {
         return false;
     };
-    if filter_major == "*" && filter_minor == "*" {
+    if intent_major.is_empty() {
+        return false;
+    }
+    if filter == intent_major {
         return true;
     }
-    let Some((intent_major, _)) = intent.split_once('/') else {
-        return false;
-    };
-    filter_minor == "*" && filter_major == intent_major
+    if intent_minor == "*"
+        && filter
+            .split_once('/')
+            .is_some_and(|(filter_major, _)| filter_major == intent_major)
+    {
+        return true;
+    }
+    filter
+        .split_once('/')
+        .is_some_and(|(filter_major, filter_minor)| {
+            filter_minor == "*" && filter_major == intent_major
+        })
 }
 
 /// `PatternMatcher.PATTERN_SIMPLE_GLOB`, exactly as
@@ -1748,6 +1863,8 @@ pub struct PendingReceiver {
     pub result_data: Option<String>,
     /// `true` when this receiver's delivery is ordered.
     pub ordered: bool,
+    /// `true` for the cached sticky intent replayed at registration time.
+    pub initial_sticky: bool,
 }
 
 impl PendingReceiver {
@@ -1774,7 +1891,7 @@ impl PendingReceiver {
             .map_err(ServiceError::Parcel)?;
         data.write_int32(0); // extras: writeTypedObject(null)
         data.write_int32(i32::from(self.ordered));
-        data.write_int32(0); // sticky
+        data.write_int32(i32::from(self.initial_sticky));
         data.write_int32(0); // sendingUser (Process.SYSTEM_UID)
         Ok(crate::host::PendingDelivery {
             target: acos_parcel::BinderId(self.receiver),
@@ -1824,6 +1941,7 @@ pub struct AmsState {
     pub services: BTreeMap<String, ServiceRecord>,
     /// Dynamically registered receivers.
     pub receivers: Vec<ReceiverRecord>,
+    pub sticky_broadcasts: BTreeMap<Option<String>, Vec<IntentFacts>>,
     /// Published providers, keyed by authority.
     pub providers: BTreeMap<String, ProviderRecord>,
     /// Pending launches for the runtime to materialise.
@@ -3233,7 +3351,6 @@ impl AmsState {
         );
     }
 
-    /// `registerReceiver` with the full `IntentFilter` facts.
     pub fn register_receiver_with_filter(
         &mut self,
         receiver: u64,
@@ -3241,11 +3358,9 @@ impl AmsState {
         filter: ReceiverFilter,
         flags: i32,
     ) {
-        // `RECEIVER_EXPORTED`/`RECEIVER_NOT_EXPORTED` (`0x2`/`0x4`) are the
-        // API-34 requirement; the permission checks that apply to an exported
-        // registration are enforced by the caller (AMS `registerReceiver`
-        // reads the filter's `mRequiredPermission`), and this host has no
-        // per-receiver permission grant to consult yet.
+        if receiver == 0 {
+            return;
+        }
         let _ = flags;
         self.receivers.retain(|r| r.receiver != receiver);
         self.receivers.push(ReceiverRecord {
@@ -3254,6 +3369,82 @@ impl AmsState {
             filter,
             flags,
         });
+    }
+
+    pub fn set_sticky_broadcast(&mut self, intent: IntentFacts) {
+        let bucket = self
+            .sticky_broadcasts
+            .entry(intent.action.clone())
+            .or_default();
+        if let Some(existing) = bucket.iter_mut().find(|item| intent_filter_equals(item, &intent)) {
+            *existing = intent;
+        } else {
+            bucket.push(intent);
+        }
+    }
+
+    pub fn remove_sticky_broadcast(&mut self, action: &str) -> bool {
+        self.sticky_broadcasts.remove(&Some(action.to_string())).is_some()
+    }
+
+    pub fn remove_sticky_broadcast_intent(&mut self, intent: &IntentFacts) -> bool {
+        let Some(bucket) = self.sticky_broadcasts.get_mut(&intent.action) else {
+            return false;
+        };
+        let before = bucket.len();
+        bucket.retain(|item| !intent_filter_equals(item, intent));
+        let removed = bucket.len() != before;
+        if bucket.is_empty() {
+            self.sticky_broadcasts.remove(&intent.action);
+        }
+        removed
+    }
+
+    #[must_use]
+    pub fn matching_sticky_broadcasts(&self, filter: &ReceiverFilter) -> Vec<IntentFacts> {
+        let mut matched = Vec::new();
+        if filter.actions.is_empty() {
+            if let Some(bucket) = self.sticky_broadcasts.get(&None) {
+                for intent in bucket {
+                    if filter.matches(intent) {
+                        matched.push(intent.clone());
+                    }
+                }
+            }
+            return matched;
+        }
+        let mut seen = BTreeSet::new();
+        for action in &filter.actions {
+            if !seen.insert(action.as_str()) {
+                continue;
+            }
+            if let Some(bucket) = self.sticky_broadcasts.get(&Some(action.clone())) {
+                for intent in bucket {
+                    if filter.matches(intent) {
+                        matched.push(intent.clone());
+                    }
+                }
+            }
+        }
+        matched
+    }
+
+    #[must_use]
+    pub fn matching_sticky_broadcast(&self, filter: &ReceiverFilter) -> Option<IntentFacts> {
+        self.matching_sticky_broadcasts(filter).into_iter().next()
+    }
+
+    #[must_use]
+    pub fn sticky_actions(&self) -> Vec<String> {
+        self.sticky_broadcasts
+            .iter()
+            .filter(|(_, entries)| !entries.is_empty())
+            .filter_map(|(action, _)| action.clone())
+            .collect()
+    }
+
+    pub fn broadcast_to_receivers(&mut self, intent: &IntentFacts) -> Result<i32> {
+        self.broadcast(intent, 0, 0, None)
     }
 
     /// `unregisterReceiver`: drop a dynamic receiver.
@@ -3295,12 +3486,7 @@ impl AmsState {
         result_data: Option<String>,
     ) -> Result<i32> {
         if result_to != 0 {
-            return Err(ServiceError::UnsupportedAndroidApi {
-                interface: "android.app.IActivityManager".into(),
-                code: 14,
-                method: "sendOrderedBroadcast (ordered delivery needs sequential receivers,                          getResultCode/getResultData and abortBroadcast; this host delivers                          broadcast receivers in parallel)"
-                    .into(),
-            });
+            return Err(ordered_broadcast_unsupported());
         }
         // A sticky broadcast is `broadcastIntent(..., sticky = true)`, which
         // arrives with `FLAG_RECEIVER_STICKY`-style semantics only through the
@@ -3349,6 +3535,7 @@ impl AmsState {
                 result_code,
                 result_data: result_data.clone(),
                 ordered: false,
+                initial_sticky: false,
             });
             matched += 1;
         }
@@ -3537,6 +3724,51 @@ pub fn dispatch(
 /// Dispatch an `IActivityManager`/`IActivityTaskManager` transaction with an
 /// explicit `caller_tag` (used by `AtmsService::call` so cross-process calls
 /// into tag 0 record the caller rather than pretending tag 0 asked itself).
+const PROTECTED_BROADCAST_ACTIONS: &[&str] = &[
+    "android.intent.action.BATTERY_CHANGED",
+    "android.intent.action.BATTERY_LOW",
+    "android.intent.action.BATTERY_OKAY",
+    "android.intent.action.ACTION_POWER_CONNECTED",
+    "android.intent.action.ACTION_POWER_DISCONNECTED",
+    "android.intent.action.DEVICE_STORAGE_LOW",
+    "android.intent.action.DEVICE_STORAGE_OK",
+    "android.intent.action.DEVICE_STORAGE_FULL",
+    "android.intent.action.DEVICE_STORAGE_NOT_FULL",
+];
+
+fn caller_is_system(uid: u32) -> bool {
+    uid == 0 || uid == crate::permissions::SYSTEM_UID
+}
+
+fn enforce_protected_broadcast(intent: &IntentFacts) -> Result<()> {
+    let Some(action) = intent.action.as_deref() else {
+        return Ok(());
+    };
+    if !PROTECTED_BROADCAST_ACTIONS.contains(&action) {
+        return Ok(());
+    }
+    let uid = acos_parcel::calling_uid();
+    if caller_is_system(uid) {
+        return Ok(());
+    }
+    Err(ServiceError::Android {
+        code: crate::exception::EX_SECURITY,
+        message: format!(
+            "Permission Denial: not allowed to send broadcast {action} from pid={}, uid={uid}",
+            acos_parcel::calling_pid()
+        ),
+    })
+}
+
+fn ordered_broadcast_unsupported() -> ServiceError {
+    ServiceError::UnsupportedAndroidApi {
+        interface: "android.app.IActivityManager".into(),
+        code: 14,
+        method: "sendOrderedBroadcast (ordered delivery needs sequential receivers,                          getResultCode/getResultData and abortBroadcast; this host delivers                          broadcast receivers in parallel)"
+            .into(),
+    }
+}
+
 pub fn dispatch_with_caller(
     state: &mut AmsState,
     interface: &str,
@@ -3679,19 +3911,27 @@ pub fn dispatch_with_caller(
                 .and_then(Value::as_binder)
                 .map(|b| b.0)
                 .unwrap_or(0);
-            let actions = value(filter_index)
-                .and_then(Value::as_parcelable)
-                .and_then(|p| p.field(0))
-                .map(string_list)
-                .unwrap_or_default();
-            let categories = value(filter_index)
-                .and_then(Value::as_parcelable)
-                .and_then(|p| p.field(1))
-                .map(string_list)
-                .unwrap_or_default();
+            let filter = receiver_filter_from_parcelable(value(filter_index).and_then(Value::as_parcelable));
             let flags = value(filter_index + 3).and_then(Value::as_int).unwrap_or(0);
-            state.register_receiver(receiver, "", actions, categories, flags);
-            vec![Value::TypedObject(Parcelable::Null)]
+            let stickies = state.matching_sticky_broadcasts(&filter);
+            let reply_intent = stickies
+                .first()
+                .map(IntentFacts::to_parcelable)
+                .unwrap_or(Parcelable::Null);
+            if receiver != 0 {
+                state.register_receiver_with_filter(receiver, "", filter, flags);
+                for sticky in stickies {
+                    state.pending_receivers.push(PendingReceiver {
+                        receiver,
+                        intent: sticky,
+                        result_code: 0,
+                        result_data: None,
+                        ordered: false,
+                        initial_sticky: true,
+                    });
+                }
+            }
+            vec![Value::TypedObject(reply_intent)]
         }
         "unregisterReceiver" => {
             let receiver = value(0)
@@ -3702,11 +3942,11 @@ pub fn dispatch_with_caller(
             Vec::new()
         }
         "broadcastIntent" | "broadcastIntentWithFeature" => {
-            let (intent_index, result_index, code_index, data_index) =
+            let (intent_index, result_index, code_index, data_index, sticky_index) =
                 if method.name == "broadcastIntent" {
-                    (1, 3, 4, 5)
+                    (1, 3, 4, 5, 11)
                 } else {
-                    (2, 4, 5, 6)
+                    (2, 4, 5, 6, 14)
                 };
             let intent = intent(intent_index)?;
             let result_to = value(result_index)
@@ -3717,8 +3957,22 @@ pub fn dispatch_with_caller(
             let result_data = value(data_index)
                 .and_then(Value::as_str)
                 .map(str::to_string);
+            let sticky = matches!(value(sticky_index), Some(Value::Bool(true)));
+            enforce_protected_broadcast(&intent)?;
+            if sticky {
+                if result_to != 0 {
+                    return Err(ordered_broadcast_unsupported());
+                }
+                state.set_sticky_broadcast(intent.clone());
+            }
             let count = state.broadcast(&intent, result_to, result_code, result_data)?;
             vec![Value::Int(count)]
+        }
+        "unbroadcastIntent" => {
+            let intent = intent(1)?;
+            enforce_protected_broadcast(&intent)?;
+            state.remove_sticky_broadcast_intent(&intent);
+            Vec::new()
         }
         "getContentProvider" | "getContentProviderExternal" => {
             // `getContentProvider(IApplicationThread, String callingPackage,
@@ -4611,7 +4865,11 @@ mod tests {
         intent.data = Some("https://example.org/anything".into());
         assert!(!filter.matches(&intent), "the bare domain is not a sub-domain");
         // `PATTERN_SIMPLE_GLOB`: `X*` repeats the previous character.
-        filter.authorities.clear();
+        filter.authorities = vec![DataAuthority {
+            host: Some("api.example.com".into()),
+            port: -1,
+            wild: false,
+        }];
         filter.paths = vec![DataPattern {
             pattern: Some("/items/1*".into()),
             kind: 2,
@@ -5064,6 +5322,209 @@ mod tests {
         );
     }
 
+    fn ams_method(name: &str) -> MethodInfo {
+        MethodInfo {
+            code: 0,
+            name: name.to_string(),
+            signature: String::new(),
+            return_type: "V".to_string(),
+            oneway: false,
+            args: Vec::new(),
+            reply: Vec::new(),
+            incomplete: None,
+        }
+    }
+
+    #[test]
+    fn partial_parcelled_mime_types_match_like_intent_filter() {
+        assert!(mime_matches("image", "image/png"));
+        assert!(!mime_matches("image", "video/mp4"));
+        assert!(mime_matches("*", "video/mp4"));
+        assert!(mime_matches("image/*", "image/png"));
+        assert!(mime_matches("image/png", "image/png"));
+        assert!(!mime_matches("image/png", "image/jpeg"));
+        assert!(mime_matches("image", "*/*"));
+        assert!(mime_matches("image/png", "*/*"));
+        assert!(mime_matches("image", "image/*"));
+        assert!(mime_matches("image/png", "image/*"));
+        assert!(!mime_matches("video/mp4", "image/*"));
+        assert!(!mime_matches("image", "video/*"));
+        assert!(!mime_matches("image", "video/mp4"));
+        let filter = ReceiverFilter {
+            actions: vec!["dev.acos.SHARE".into()],
+            data_types: vec!["image".into()],
+            ..ReceiverFilter::default()
+        };
+        let png = IntentFacts {
+            action: Some("dev.acos.SHARE".into()),
+            mime_type: Some("image/png".into()),
+            ..IntentFacts::default()
+        };
+        let mp4 = IntentFacts {
+            mime_type: Some("video/mp4".into()),
+            ..png.clone()
+        };
+        assert!(filter.matches(&png));
+        assert!(!filter.matches(&mp4));
+        let mut state = AmsState::new();
+        state.set_sticky_broadcast(png.clone());
+        assert_eq!(state.matching_sticky_broadcasts(&filter), vec![png]);
+    }
+
+    #[test]
+    fn filter_paths_are_ignored_without_an_authority() {
+        let wanted = DataPattern {
+            pattern: Some("/wanted".into()),
+            kind: 0,
+        };
+        let no_authority = ReceiverFilter {
+            actions: vec!["dev.acos.VIEW".into()],
+            schemes: vec!["https".into()],
+            paths: vec![wanted.clone()],
+            ..ReceiverFilter::default()
+        };
+        let other_path = IntentFacts {
+            action: Some("dev.acos.VIEW".into()),
+            data: Some("https://example.com/other".into()),
+            ..IntentFacts::default()
+        };
+        assert!(no_authority.matches(&other_path));
+        let with_authority = ReceiverFilter {
+            authorities: vec![DataAuthority {
+                host: Some("example.com".into()),
+                port: -1,
+                wild: false,
+            }],
+            ..no_authority
+        };
+        assert!(!with_authority.matches(&other_path));
+        let wanted_path = IntentFacts {
+            data: Some("https://example.com/wanted".into()),
+            ..other_path
+        };
+        assert!(with_authority.matches(&wanted_path));
+    }
+
+    #[test]
+    fn performreceive_sticky_argument_follows_initial_sticky() {
+        let mut receiver = PendingReceiver {
+            receiver: 7,
+            intent: IntentFacts::action("android.intent.action.BATTERY_CHANGED"),
+            result_code: 0,
+            result_data: None,
+            ordered: false,
+            initial_sticky: true,
+        };
+        let sticky_word = |receiver: &PendingReceiver| {
+            let mut p = receiver.receiver_delivery().expect("delivery").data;
+            p.set_data_position(0);
+            p.enforce_interface("android.content.IIntentReceiver").expect("token");
+            assert_eq!(p.read_int32().expect("intent marker"), 1);
+            crate::parcelable::read_payload("android.content.Intent", &mut p).expect("intent");
+            assert_eq!(p.read_int32().expect("resultCode"), 0);
+            assert_eq!(p.read_string16().expect("data"), None);
+            assert_eq!(p.read_int32().expect("extras"), 0);
+            assert_eq!(p.read_int32().expect("ordered"), 0);
+            let sticky = p.read_int32().expect("sticky");
+            assert_eq!(p.read_int32().expect("sendingUser"), 0);
+            sticky
+        };
+        assert_eq!(sticky_word(&receiver), 1);
+        receiver.initial_sticky = false;
+        assert_eq!(sticky_word(&receiver), 0);
+    }
+
+    #[test]
+    fn ordered_sticky_broadcast_is_refused_without_touching_sticky_store() {
+        let mut state = AmsState::new();
+        let mut stored = IntentFacts::action("dev.acos.STICKY");
+        stored.extras.insert("v".into(), Extra::Int(1));
+        state.set_sticky_broadcast(stored.clone());
+        let mut ordered = IntentFacts::action("dev.acos.STICKY");
+        ordered.extras.insert("v".into(), Extra::Int(2));
+        let mut args = vec![Value::Int(0); 13];
+        args[1] = Value::TypedObject(ordered.to_parcelable());
+        args[3] = Value::Binder(Some(acos_parcel::BinderId(77)));
+        args[11] = Value::Bool(true);
+        let err = dispatch(
+            &mut state,
+            "android.app.IActivityManager",
+            &ams_method("broadcastIntent"),
+            &args,
+        )
+        .expect_err("ordered sticky broadcast must be refused");
+        assert!(matches!(err, ServiceError::UnsupportedAndroidApi { .. }));
+        let filter = ReceiverFilter {
+            actions: vec!["dev.acos.STICKY".into()],
+            ..ReceiverFilter::default()
+        };
+        assert_eq!(state.matching_sticky_broadcasts(&filter), vec![stored]);
+        let mut unordered = IntentFacts::action("dev.acos.STICKY");
+        unordered.extras.insert("v".into(), Extra::Int(3));
+        args[1] = Value::TypedObject(unordered.to_parcelable());
+        args[3] = Value::Int(0);
+        dispatch(
+            &mut state,
+            "android.app.IActivityManager",
+            &ams_method("broadcastIntent"),
+            &args,
+        )
+        .expect("unordered sticky broadcast is stored");
+        assert_eq!(state.matching_sticky_broadcasts(&filter), vec![unordered]);
+    }
+
+    #[test]
+    fn guest_cannot_send_or_remove_protected_sticky_broadcasts() {
+        let mut state = AmsState::new();
+        let mut battery = IntentFacts::action("android.intent.action.BATTERY_CHANGED");
+        battery.extras.insert("level".into(), Extra::Int(80));
+        state.set_sticky_broadcast(battery.clone());
+        let mut forged = IntentFacts::action("android.intent.action.BATTERY_CHANGED");
+        forged.extras.insert("level".into(), Extra::Int(1));
+        let mut broadcast_args = vec![Value::Int(0); 13];
+        broadcast_args[1] = Value::TypedObject(forged.to_parcelable());
+        broadcast_args[11] = Value::Bool(true);
+        let unbroadcast_args = vec![
+            Value::Int(0),
+            Value::TypedObject(battery.to_parcelable()),
+            Value::Int(0),
+        ];
+        acos_parcel::registry::push_calling_identity(10_123, 4242);
+        let sent = dispatch(
+            &mut state,
+            "android.app.IActivityManager",
+            &ams_method("broadcastIntent"),
+            &broadcast_args,
+        );
+        let removed = dispatch(
+            &mut state,
+            "android.app.IActivityManager",
+            &ams_method("unbroadcastIntent"),
+            &unbroadcast_args,
+        );
+        let _ = acos_parcel::registry::pop_calling_identity();
+        for result in [sent, removed] {
+            let err = result.expect_err("protected broadcast must be refused");
+            assert_eq!(err.exception_code(), crate::exception::EX_SECURITY);
+        }
+        let filter = ReceiverFilter {
+            actions: vec!["android.intent.action.BATTERY_CHANGED".into()],
+            ..ReceiverFilter::default()
+        };
+        assert_eq!(state.matching_sticky_broadcasts(&filter), vec![battery.clone()]);
+        assert!(state.pending_receivers.is_empty());
+        acos_parcel::registry::push_calling_identity(crate::permissions::SYSTEM_UID, 1);
+        let system = dispatch(
+            &mut state,
+            "android.app.IActivityManager",
+            &ams_method("unbroadcastIntent"),
+            &unbroadcast_args,
+        );
+        let _ = acos_parcel::registry::pop_calling_identity();
+        system.expect("system uid may remove the sticky");
+        assert!(state.matching_sticky_broadcasts(&filter).is_empty());
+    }
+
     #[test]
     fn get_historical_process_exit_reasons_returns_empty_parceled_list() {
         let mut state = AmsState::new();
@@ -5402,6 +5863,73 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(stopped.reply, vec![Value::Int(1)]);
+    }
+
+    #[test]
+    fn scheme_specific_part_is_an_alternative_to_authority() {
+        let view = |data: &str| IntentFacts {
+            action: Some("android.intent.action.VIEW".into()),
+            data: Some(data.into()),
+            ..Default::default()
+        };
+        let schemes = vec!["https".to_string()];
+        let ssp = vec![DataPattern {
+            pattern: Some("//example.com/".into()),
+            kind: 1,
+        }];
+        let authorities = vec![DataAuthority {
+            host: Some("other.test".into()),
+            port: -1,
+            wild: false,
+        }];
+        let check =
+            |data: &str| matches_data_parts(&schemes, &[], &ssp, &authorities, &[], &view(data));
+        assert!(check("https://example.com/item"));
+        assert!(check("https://other.test/foo"));
+        assert!(!check("https://nope.test/foo"));
+
+        let package_schemes = vec!["package".to_string()];
+        let package_ssp = vec![DataPattern {
+            pattern: Some("com.example".into()),
+            kind: 0,
+        }];
+        let check_package = |data: &str| {
+            matches_data_parts(&package_schemes, &[], &package_ssp, &[], &[], &view(data))
+        };
+        assert!(check_package("package:com.example"));
+        assert!(!check_package("package:com.other"));
+        assert!(check_package("package:com.example#section"));
+        assert!(check_package("package:com%2Eexample"));
+    }
+
+    #[test]
+    fn missing_path_matches_empty_literal_path_only() {
+        let view = |data: &str| IntentFacts {
+            action: Some("android.intent.action.VIEW".into()),
+            data: Some(data.into()),
+            ..Default::default()
+        };
+        let schemes = vec!["https".to_string()];
+        let authorities = vec![DataAuthority {
+            host: Some("example.com".into()),
+            port: -1,
+            wild: false,
+        }];
+        let literal = |path: &str| {
+            vec![DataPattern {
+                pattern: Some(path.into()),
+                kind: 0,
+            }]
+        };
+        let empty = literal("");
+        let slash = literal("/");
+        let check = |paths: &[DataPattern], data: &str| {
+            matches_data_parts(&schemes, &[], &[], &authorities, paths, &view(data))
+        };
+        assert!(check(&empty, "https://example.com"));
+        assert!(!check(&slash, "https://example.com"));
+        assert!(check(&slash, "https://example.com/"));
+        assert!(!check(&empty, "https://example.com/"));
     }
 
     #[test]

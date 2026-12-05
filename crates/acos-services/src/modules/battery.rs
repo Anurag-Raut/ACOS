@@ -1,0 +1,728 @@
+use std::sync::{Arc, Mutex};
+
+use acos_aidl::MethodInfo;
+use acos_parcel::Parcel;
+use serde_json::{json, Value};
+
+use crate::ams::{Extra, IntentFacts, FLAG_RECEIVER_REGISTERED_ONLY};
+use crate::error::{Result, ServiceError};
+use crate::exception::write_no_exception;
+use crate::host::{CallResult, ServiceHost, ServiceObject};
+use crate::module::{
+    AttachMode, Budget, ControlOp, Module, ModuleConfig, ModuleManifest, ModuleReport, Profile,
+    SecurityClass, ServiceProvide,
+};
+use crate::value::Value as WireValue;
+
+pub const MODULE_ID: &str = "system.battery";
+pub const BATTERY_PROPERTIES_SERVICE: &str = "batteryproperties";
+pub const BATTERY_PROPERTIES_DESCRIPTOR: &str = "android.os.IBatteryPropertiesRegistrar";
+pub const BATTERY_STATS_SERVICE: &str = "batterystats";
+pub const BATTERY_STATS_DESCRIPTOR: &str = "com.android.internal.app.IBatteryStats";
+
+pub const ACTION_BATTERY_CHANGED: &str = "android.intent.action.BATTERY_CHANGED";
+pub const ACTION_BATTERY_LOW: &str = "android.intent.action.BATTERY_LOW";
+pub const ACTION_BATTERY_OKAY: &str = "android.intent.action.BATTERY_OKAY";
+pub const ACTION_POWER_CONNECTED: &str = "android.intent.action.ACTION_POWER_CONNECTED";
+pub const ACTION_POWER_DISCONNECTED: &str = "android.intent.action.ACTION_POWER_DISCONNECTED";
+pub const ACTION_DEVICE_STORAGE_LOW: &str = "android.intent.action.DEVICE_STORAGE_LOW";
+pub const ACTION_DEVICE_STORAGE_OK: &str = "android.intent.action.DEVICE_STORAGE_OK";
+
+pub const EXTRA_STATUS: &str = "status";
+pub const EXTRA_HEALTH: &str = "health";
+pub const EXTRA_PRESENT: &str = "present";
+pub const EXTRA_LEVEL: &str = "level";
+pub const EXTRA_BATTERY_LOW: &str = "battery_low";
+pub const EXTRA_SCALE: &str = "scale";
+pub const EXTRA_ICON_SMALL: &str = "icon-small";
+pub const EXTRA_PLUGGED: &str = "plugged";
+pub const EXTRA_VOLTAGE: &str = "voltage";
+pub const EXTRA_TEMPERATURE: &str = "temperature";
+pub const EXTRA_TECHNOLOGY: &str = "technology";
+pub const EXTRA_SEQUENCE: &str = "seq";
+
+pub const BATTERY_STATUS_CHARGING: i32 = 2;
+pub const BATTERY_STATUS_DISCHARGING: i32 = 3;
+pub const BATTERY_STATUS_FULL: i32 = 5;
+
+pub const BATTERY_HEALTH_GOOD: i32 = 2;
+
+pub const BATTERY_PLUGGED_NONE: i32 = 0;
+pub const BATTERY_PLUGGED_AC: i32 = 1;
+
+pub const BATTERY_PROPERTY_CHARGE_COUNTER: i32 = 1;
+pub const BATTERY_PROPERTY_CURRENT_NOW: i32 = 2;
+pub const BATTERY_PROPERTY_CURRENT_AVERAGE: i32 = 3;
+pub const BATTERY_PROPERTY_CAPACITY: i32 = 4;
+pub const BATTERY_PROPERTY_ENERGY_COUNTER: i32 = 5;
+pub const BATTERY_PROPERTY_STATUS: i32 = 6;
+
+pub const BATTERY_LOW_THRESHOLD: i32 = 15;
+pub const DEFAULT_BATTERY_LEVEL: i32 = 80;
+const FLAG_RECEIVER_REPLACE_PENDING: i32 = 0x2000_0000;
+const FLAG_RECEIVER_REGISTERED_ONLY_BEFORE_BOOT: i32 = 0x0400_0000;
+const FLAG_RECEIVER_INCLUDE_BACKGROUND: i32 = 0x0100_0000;
+const FLAG_RECEIVER_VISIBLE_TO_INSTANT_APPS: i32 = 0x0020_0000;
+
+const TX_GET_PROPERTY: u32 = 1;
+const TX_SCHEDULE_UPDATE: u32 = 2;
+
+const SERVICES: &[ServiceProvide] = &[
+    ServiceProvide {
+        name: BATTERY_PROPERTIES_SERVICE,
+        descriptor: BATTERY_PROPERTIES_DESCRIPTOR,
+    },
+    ServiceProvide {
+        name: BATTERY_STATS_SERVICE,
+        descriptor: BATTERY_STATS_DESCRIPTOR,
+    },
+];
+
+const BROADCASTS: &[&str] = &[
+    ACTION_BATTERY_CHANGED,
+    ACTION_POWER_CONNECTED,
+    ACTION_POWER_DISCONNECTED,
+    ACTION_BATTERY_LOW,
+    ACTION_BATTERY_OKAY,
+    ACTION_DEVICE_STORAGE_LOW,
+    ACTION_DEVICE_STORAGE_OK,
+];
+
+const CONTROL_OPS: [ControlOp; 3] = [
+    ControlOp {
+        name: "status",
+        args: "none — current charging, level, idle, storage_low state and sticky broadcast status",
+    },
+    ControlOp {
+        name: "set",
+        args: "{charging?: bool, level?: 0..=100, idle?: bool, storage_low?: bool} — update scripted battery/idle/storage state, refresh sticky ACTION_BATTERY_CHANGED and dispatch transition broadcasts",
+    },
+    ControlOp {
+        name: "reset",
+        args: "none — reset to scripted defaults (charging=false, level=80, idle=false, storage_low=false) and update sticky broadcast",
+    },
+];
+
+fn manifest_ref() -> &'static ModuleManifest {
+    static MANIFEST: ModuleManifest = ModuleManifest {
+        id: MODULE_ID,
+        version: "1.0.0",
+        summary: "scripted battery, charging, device-idle and storage-low state with sticky \
+                  ACTION_BATTERY_CHANGED, transition broadcasts, batteryproperties and \
+                  batterystats; no real hardware",
+        services: SERVICES,
+        replaces: &[],
+        process_initializers: &[],
+        features: &[],
+        providers: &[],
+        broadcasts: BROADCASTS,
+        windows: &[],
+        system_apps: &[],
+        requires: &[],
+        requires_host_tools: &[],
+        profiles: &[Profile::Scripted],
+        budget: Budget {
+            ram_mib: 1,
+            startup_ms: 5,
+        },
+        attach: AttachMode::Hot,
+        controls: &CONTROL_OPS,
+        security: SecurityClass::InProcess,
+    };
+    &MANIFEST
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatteryState {
+    pub charging: bool,
+    pub level: i32,
+    pub idle: bool,
+    pub storage_low: bool,
+    pub sticky_published: bool,
+    pub sequence: i32,
+}
+
+impl Default for BatteryState {
+    fn default() -> Self {
+        Self {
+            charging: false,
+            level: DEFAULT_BATTERY_LEVEL,
+            idle: false,
+            storage_low: false,
+            sticky_published: false,
+            sequence: 1,
+        }
+    }
+}
+
+impl BatteryState {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn battery_low(&self) -> bool {
+        !self.charging && self.level <= BATTERY_LOW_THRESHOLD
+    }
+
+    #[must_use]
+    pub fn battery_status(&self) -> i32 {
+        if self.charging {
+            if self.level >= 100 {
+                BATTERY_STATUS_FULL
+            } else {
+                BATTERY_STATUS_CHARGING
+            }
+        } else {
+            BATTERY_STATUS_DISCHARGING
+        }
+    }
+
+    #[must_use]
+    pub fn plugged(&self) -> i32 {
+        if self.charging {
+            BATTERY_PLUGGED_AC
+        } else {
+            BATTERY_PLUGGED_NONE
+        }
+    }
+
+    #[must_use]
+    pub fn voltage_mv(&self) -> i32 {
+        3700 + (self.level.clamp(0, 100) * 5)
+    }
+
+    #[must_use]
+    pub fn temperature_tenths_c(&self) -> i32 {
+        250
+    }
+
+    #[must_use]
+    pub fn property_value(&self, id: i32) -> Option<i64> {
+        match id {
+            BATTERY_PROPERTY_CHARGE_COUNTER => Some(i64::from(self.level.clamp(0, 100)) * 40_000),
+            BATTERY_PROPERTY_CURRENT_NOW => Some(if self.charging { 1_500_000 } else { -500_000 }),
+            BATTERY_PROPERTY_CURRENT_AVERAGE => {
+                Some(if self.charging { 1_200_000 } else { -450_000 })
+            }
+            BATTERY_PROPERTY_CAPACITY => Some(i64::from(self.level.clamp(0, 100))),
+            BATTERY_PROPERTY_ENERGY_COUNTER => {
+                Some(i64::from(self.level.clamp(0, 100)) * 150_000_000)
+            }
+            BATTERY_PROPERTY_STATUS => Some(i64::from(self.battery_status())),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn to_battery_changed_intent(&self) -> IntentFacts {
+        let mut intent = IntentFacts::action(ACTION_BATTERY_CHANGED);
+        intent.flags = FLAG_RECEIVER_REGISTERED_ONLY | FLAG_RECEIVER_REPLACE_PENDING;
+        intent
+            .extras
+            .insert(EXTRA_SEQUENCE.to_string(), Extra::Int(self.sequence));
+        intent
+            .extras
+            .insert(EXTRA_STATUS.to_string(), Extra::Int(self.battery_status()));
+        intent
+            .extras
+            .insert(EXTRA_HEALTH.to_string(), Extra::Int(BATTERY_HEALTH_GOOD));
+        intent
+            .extras
+            .insert(EXTRA_PRESENT.to_string(), Extra::Bool(true));
+        intent
+            .extras
+            .insert(EXTRA_LEVEL.to_string(), Extra::Int(self.level));
+        intent
+            .extras
+            .insert(EXTRA_BATTERY_LOW.to_string(), Extra::Bool(self.battery_low()));
+        intent
+            .extras
+            .insert(EXTRA_SCALE.to_string(), Extra::Int(100));
+        intent
+            .extras
+            .insert(EXTRA_ICON_SMALL.to_string(), Extra::Int(0));
+        intent
+            .extras
+            .insert(EXTRA_PLUGGED.to_string(), Extra::Int(self.plugged()));
+        intent
+            .extras
+            .insert(EXTRA_VOLTAGE.to_string(), Extra::Int(self.voltage_mv()));
+        intent.extras.insert(
+            EXTRA_TEMPERATURE.to_string(),
+            Extra::Int(self.temperature_tenths_c()),
+        );
+        intent.extras.insert(
+            EXTRA_TECHNOLOGY.to_string(),
+            Extra::String("Li-ion".to_string()),
+        );
+        intent
+    }
+
+    #[must_use]
+    pub fn to_storage_low_intent(&self) -> IntentFacts {
+        let mut intent = IntentFacts::action(ACTION_DEVICE_STORAGE_LOW);
+        intent.flags = FLAG_RECEIVER_REGISTERED_ONLY_BEFORE_BOOT
+            | FLAG_RECEIVER_INCLUDE_BACKGROUND
+            | FLAG_RECEIVER_VISIBLE_TO_INSTANT_APPS;
+        intent
+            .extras
+            .insert(EXTRA_SEQUENCE.to_string(), Extra::Int(self.sequence));
+        intent
+    }
+
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        json!({
+            "module": MODULE_ID,
+            "profile": Profile::Scripted.as_str(),
+            "charging": self.charging,
+            "level": self.level,
+            "battery_low": self.battery_low(),
+            "idle": self.idle,
+            "storage_low": self.storage_low,
+            "status": self.battery_status(),
+            "plugged": self.plugged(),
+            "voltage_mv": self.voltage_mv(),
+            "temperature_tenths_c": self.temperature_tenths_c(),
+            "sticky_published": self.sticky_published,
+            "sequence": self.sequence,
+        })
+    }
+}
+
+fn rejected(detail: impl Into<String>) -> ServiceError {
+    ServiceError::ModuleRejected {
+        module: MODULE_ID,
+        detail: detail.into(),
+    }
+}
+
+fn state_of(shared: &Arc<Mutex<BatteryState>>) -> std::sync::MutexGuard<'_, BatteryState> {
+    shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn ensure_empty_args(op: &str, args: &Value) -> Result<()> {
+    match args {
+        Value::Null => Ok(()),
+        Value::Object(map) if map.is_empty() => Ok(()),
+        Value::Object(map) => {
+            let keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            Err(rejected(format!(
+                "{op} takes no arguments, got unexpected keys: {keys:?}"
+            )))
+        }
+        other => Err(rejected(format!("{op} takes no arguments, got {other}"))),
+    }
+}
+
+fn apply_fields(state: &mut BatteryState, map: &serde_json::Map<String, Value>) -> Result<()> {
+    let mut charging = state.charging;
+    let mut level = state.level;
+    let mut idle = state.idle;
+    let mut storage_low = state.storage_low;
+
+    for (key, value) in map {
+        match key.as_str() {
+            "charging" => {
+                charging = value
+                    .as_bool()
+                    .ok_or_else(|| rejected(format!("charging must be a bool, got {value}")))?;
+            }
+            "level" => {
+                let raw = value
+                    .as_i64()
+                    .and_then(|v| i32::try_from(v).ok())
+                    .ok_or_else(|| {
+                        rejected(format!("level must be an integer in 0..=100, got {value}"))
+                    })?;
+                if !(0..=100).contains(&raw) {
+                    return Err(rejected(format!("level {raw} is out of range (0..=100)")));
+                }
+                level = raw;
+            }
+            "idle" => {
+                idle = value
+                    .as_bool()
+                    .ok_or_else(|| rejected(format!("idle must be a bool, got {value}")))?;
+            }
+            "storage_low" => {
+                storage_low = value
+                    .as_bool()
+                    .ok_or_else(|| rejected(format!("storage_low must be a bool, got {value}")))?;
+            }
+            other => {
+                return Err(rejected(format!(
+                    "unknown argument {other:?}; accepted keys: charging, level, idle, storage_low"
+                )));
+            }
+        }
+    }
+
+    state.charging = charging;
+    state.level = level;
+    state.idle = idle;
+    state.storage_low = storage_low;
+    Ok(())
+}
+
+fn make_transition_intent(action: &str, sequence: i32, flags: i32) -> IntentFacts {
+    let mut intent = IntentFacts::action(action);
+    intent.flags = flags;
+    intent
+        .extras
+        .insert(EXTRA_SEQUENCE.to_string(), Extra::Int(sequence));
+    intent
+}
+
+fn publish_state_and_transitions(
+    host: &mut ServiceHost,
+    state: &mut BatteryState,
+    prev_charging: Option<bool>,
+    prev_battery_low: Option<bool>,
+    prev_storage_low: Option<bool>,
+) -> Result<(Vec<String>, i32)> {
+    let mut dispatched = Vec::new();
+    let mut matched_total = 0i32;
+
+    if !host.has_activity_manager() {
+        state.sticky_published = false;
+        return Ok((dispatched, matched_total));
+    }
+
+    let battery_intent = state.to_battery_changed_intent();
+    host.set_sticky_broadcast(battery_intent.clone())?;
+    state.sticky_published = true;
+    matched_total += host.broadcast_intent(&battery_intent)?;
+    dispatched.push(ACTION_BATTERY_CHANGED.to_string());
+
+    if let Some(was_charging) = prev_charging {
+        if state.charging != was_charging {
+            let action = if state.charging {
+                ACTION_POWER_CONNECTED
+            } else {
+                ACTION_POWER_DISCONNECTED
+            };
+            let intent = make_transition_intent(
+                action,
+                state.sequence,
+                FLAG_RECEIVER_REGISTERED_ONLY_BEFORE_BOOT,
+            );
+            matched_total += host.broadcast_intent(&intent)?;
+            dispatched.push(action.to_string());
+        }
+    }
+
+    let now_low = state.battery_low();
+    if let Some(was_low) = prev_battery_low {
+        if now_low != was_low {
+            let action = if now_low {
+                ACTION_BATTERY_LOW
+            } else {
+                ACTION_BATTERY_OKAY
+            };
+            let intent = make_transition_intent(
+                action,
+                state.sequence,
+                FLAG_RECEIVER_REGISTERED_ONLY_BEFORE_BOOT,
+            );
+            matched_total += host.broadcast_intent(&intent)?;
+            dispatched.push(action.to_string());
+        }
+    }
+
+    if state.storage_low {
+        if prev_storage_low != Some(true) {
+            let low_intent = state.to_storage_low_intent();
+            host.set_sticky_broadcast(low_intent.clone())?;
+            matched_total += host.broadcast_intent(&low_intent)?;
+            dispatched.push(ACTION_DEVICE_STORAGE_LOW.to_string());
+        }
+    } else if prev_storage_low == Some(true) {
+        let _ = host.remove_sticky_broadcast(ACTION_DEVICE_STORAGE_LOW)?;
+        let ok_intent = make_transition_intent(
+            ACTION_DEVICE_STORAGE_OK,
+            state.sequence,
+            FLAG_RECEIVER_REGISTERED_ONLY_BEFORE_BOOT
+                | FLAG_RECEIVER_INCLUDE_BACKGROUND
+                | FLAG_RECEIVER_VISIBLE_TO_INSTANT_APPS,
+        );
+        matched_total += host.broadcast_intent(&ok_intent)?;
+        dispatched.push(ACTION_DEVICE_STORAGE_OK.to_string());
+    }
+
+    Ok((dispatched, matched_total))
+}
+
+struct BatteryPropertiesService {
+    state: Arc<Mutex<BatteryState>>,
+}
+
+impl ServiceObject for BatteryPropertiesService {
+    fn call(
+        &mut self,
+        interface: &str,
+        method: &MethodInfo,
+        _args: &[WireValue],
+    ) -> Result<CallResult> {
+        Err(ServiceError::UnsupportedAndroidApi {
+            interface: interface.to_string(),
+            code: method.code,
+            method: format!("{MODULE_ID}: {} is handled via raw_transact", method.name),
+        })
+    }
+
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        code: u32,
+        data: &mut Parcel,
+        reply: &mut Parcel,
+    ) -> Result<bool> {
+        if interface != BATTERY_PROPERTIES_DESCRIPTOR {
+            return Ok(false);
+        }
+        match code {
+            TX_GET_PROPERTY => {
+                let id = data.read_int32().map_err(|error| ServiceError::BadRequest {
+                    interface: BATTERY_PROPERTIES_DESCRIPTOR.to_string(),
+                    method: "getProperty".to_string(),
+                    detail: error.to_string(),
+                })?;
+                let value = state_of(&self.state).property_value(id);
+                write_no_exception(reply);
+                match value {
+                    Some(prop_val) => {
+                        reply.write_int32(0);
+                        reply.write_int32(1);
+                        reply.write_int64(prop_val);
+                    }
+                    None => {
+                        reply.write_int32(-22);
+                        reply.write_int32(0);
+                    }
+                }
+                Ok(true)
+            }
+            TX_SCHEDULE_UPDATE => Ok(true),
+            _ => Ok(false),
+        }
+    }
+}
+
+struct BatteryStatsService {
+    state: Arc<Mutex<BatteryState>>,
+}
+
+impl ServiceObject for BatteryStatsService {
+    fn call(
+        &mut self,
+        interface: &str,
+        method: &MethodInfo,
+        _args: &[WireValue],
+    ) -> Result<CallResult> {
+        if interface != BATTERY_STATS_DESCRIPTOR {
+            return Err(ServiceError::UnsupportedAndroidApi {
+                interface: interface.to_string(),
+                code: method.code,
+                method: method.name.clone(),
+            });
+        }
+        let state = state_of(&self.state);
+        let reply = match method.name.as_str() {
+            "isCharging" => vec![WireValue::Bool(state.charging)],
+            "computeChargeTimeRemaining" => vec![WireValue::Long(-1)],
+            _ => {
+                return Err(ServiceError::UnsupportedAndroidApi {
+                    interface: interface.to_string(),
+                    code: method.code,
+                    method: method.name.clone(),
+                });
+            }
+        };
+        Ok(CallResult {
+            reply,
+            deliveries: Vec::new(),
+        })
+    }
+}
+
+pub struct BatteryModule {
+    profile: Profile,
+    state: Option<Arc<Mutex<BatteryState>>>,
+}
+
+impl BatteryModule {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            profile: Profile::Off,
+            state: None,
+        }
+    }
+
+    #[must_use]
+    pub fn manifest_ref() -> &'static ModuleManifest {
+        manifest_ref()
+    }
+}
+
+impl Default for BatteryModule {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Module for BatteryModule {
+    fn manifest(&self) -> &'static ModuleManifest {
+        manifest_ref()
+    }
+
+    fn attach(
+        &mut self,
+        host: &mut ServiceHost,
+        profile: Profile,
+        config: &ModuleConfig,
+    ) -> Result<()> {
+        if profile != Profile::Scripted {
+            return Err(rejected(format!(
+                "profile {profile} is not implemented: ACOS has no battery hardware, so use `scripted`"
+            )));
+        }
+        let mut initial = BatteryState::default();
+        if let Some(map) = config.to_json().as_object() {
+            apply_fields(&mut initial, map)?;
+        }
+        let state = Arc::new(Mutex::new(initial));
+        host.register_dynamic_named(
+            BATTERY_PROPERTIES_SERVICE,
+            BATTERY_PROPERTIES_DESCRIPTOR,
+            Box::new(BatteryPropertiesService {
+                state: Arc::clone(&state),
+            }),
+        );
+        let stats_state = Arc::clone(&state);
+        host.register(
+            BATTERY_STATS_SERVICE,
+            BATTERY_STATS_DESCRIPTOR,
+            move |_w| {
+                Box::new(BatteryStatsService {
+                    state: Arc::clone(&stats_state),
+                }) as Box<dyn ServiceObject>
+            },
+        );
+        host.set_battery_state(Some(Arc::clone(&state)));
+        {
+            let mut guard = state_of(&state);
+            let _ = publish_state_and_transitions(host, &mut guard, None, None, None)?;
+        }
+        self.state = Some(state);
+        self.profile = profile;
+        Ok(())
+    }
+
+    fn detach(&mut self, host: &mut ServiceHost) -> Result<()> {
+        if host.has_activity_manager() {
+            let _ = host.remove_sticky_broadcast(ACTION_BATTERY_CHANGED);
+            let _ = host.remove_sticky_broadcast(ACTION_DEVICE_STORAGE_LOW);
+        }
+        host.set_battery_state(None);
+        if let Some(state) = self.state.take() {
+            let mut guard = state_of(&state);
+            *guard = BatteryState::default();
+        }
+        self.profile = Profile::Off;
+        Ok(())
+    }
+
+    fn control(&mut self, host: &mut ServiceHost, op: &str, args: &Value) -> Result<Value> {
+        let Some(shared) = self.state.as_ref().cloned() else {
+            return Err(rejected(format!(
+                "module is off, so {op:?} was not applied; attach `system.battery:scripted`"
+            )));
+        };
+        match op {
+            "status" => {
+                ensure_empty_args("status", args)?;
+                Ok(state_of(&shared).to_json())
+            }
+            "set" => {
+                let Some(map) = args.as_object() else {
+                    return Err(rejected(format!(
+                        "`set` requires an object {{charging?, level?, idle?, storage_low?}}, got {args}"
+                    )));
+                };
+                let (snapshot, dispatched, matched_receivers) = {
+                    let mut state = state_of(&shared);
+                    let prev_charging = state.charging;
+                    let prev_battery_low = state.battery_low();
+                    let prev_storage_low = state.storage_low;
+                    apply_fields(&mut state, map)?;
+                    state.sequence = state.sequence.saturating_add(1);
+                    let (dispatched, matched_receivers) = publish_state_and_transitions(
+                        host,
+                        &mut state,
+                        Some(prev_charging),
+                        Some(prev_battery_low),
+                        Some(prev_storage_low),
+                    )?;
+                    (state.to_json(), dispatched, matched_receivers)
+                };
+                let mut out = snapshot;
+                if let Value::Object(obj) = &mut out {
+                    obj.insert("broadcasts_dispatched".into(), json!(dispatched));
+                    obj.insert("matched_receivers".into(), json!(matched_receivers));
+                }
+                Ok(out)
+            }
+            "reset" => {
+                ensure_empty_args("reset", args)?;
+                let (snapshot, dispatched, matched_receivers) = {
+                    let mut state = state_of(&shared);
+                    let prev_charging = state.charging;
+                    let prev_battery_low = state.battery_low();
+                    let prev_storage_low = state.storage_low;
+                    let next_seq = state.sequence.saturating_add(1);
+                    *state = BatteryState {
+                        sequence: next_seq,
+                        ..BatteryState::default()
+                    };
+                    let (dispatched, matched_receivers) = publish_state_and_transitions(
+                        host,
+                        &mut state,
+                        Some(prev_charging),
+                        Some(prev_battery_low),
+                        Some(prev_storage_low),
+                    )?;
+                    (state.to_json(), dispatched, matched_receivers)
+                };
+                let mut out = snapshot;
+                if let Value::Object(obj) = &mut out {
+                    obj.insert("broadcasts_dispatched".into(), json!(dispatched));
+                    obj.insert("matched_receivers".into(), json!(matched_receivers));
+                }
+                Ok(out)
+            }
+            other => Err(rejected(format!(
+                "unknown control op {other:?}; this module has status, set, reset"
+            ))),
+        }
+    }
+
+    fn report(&self) -> ModuleReport {
+        let mut report = ModuleReport::of(manifest_ref(), self.profile);
+        if self.profile == Profile::Scripted {
+            let details = self.state.as_ref().map(|s| state_of(s).to_json());
+            report.reason = Some(
+                "scripted battery/charging/idle/storage state (no real battery hardware); sticky \
+                 ACTION_BATTERY_CHANGED and batteryproperties/batterystats reflect scripted values"
+                    .to_string(),
+            );
+            report.details = details;
+        }
+        report
+    }
+}
