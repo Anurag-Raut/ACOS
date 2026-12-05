@@ -380,6 +380,17 @@ fn drain_async_completions(
             job_guard.cancel_if_seq(c.uid, c.namespace.as_deref(), c.job_id, c.seq);
         }
         let seq = hist_guard.next_seq();
+        if c.stopped {
+            hist_guard.push(JobEvent::JobStopped {
+                seq,
+                job_id: c.job_id,
+                package: bounded_event_string(&c.package),
+                component: bounded_event_string(&c.component),
+                outcome: "stopped",
+                wants_reschedule: c.wants_reschedule,
+            });
+            continue;
+        }
         let outcome = if c.wants_reschedule {
             "rescheduled"
         } else {
@@ -2986,5 +2997,227 @@ mod tests {
             .control(&mut host, MODULE_ID, "stop", &json!({"job_id": 7, "namespace": null}))
             .unwrap();
         assert_eq!(stop["_pending_exec_id"].as_u64(), Some(exec_id));
+    }
+
+    fn publish_null_job_service(host: &mut ServiceHost, token: BinderId) -> ServiceError {
+        let am = host.check_service("activity").unwrap().unwrap();
+        let method = acos_aidl::lookup_by_name("android.app.IActivityManager", "publishService")
+            .unwrap();
+        let mut data = crate::codec::build_request(
+            "android.app.IActivityManager",
+            method,
+            &[
+                crate::value::Value::Binder(Some(token)),
+                crate::value::Value::Parcelable(Parcelable::Null),
+                crate::value::Value::Binder(None),
+            ],
+        )
+        .unwrap();
+        data.set_data_position(0);
+        let mut reply = Parcel::new();
+        host.transact(am, method.code, &mut data, &mut reply, 0)
+            .expect_err("null publishService is rejected")
+    }
+
+    fn start_on_shared_binding(
+        host: &mut ServiceHost,
+        registry: &mut ModuleRegistry,
+        job_id: i32,
+    ) -> (u64, BinderId) {
+        let plan = registry
+            .control(host, MODULE_ID, "run", &json!({"job_id": job_id}))
+            .unwrap();
+        let exec_id = plan["_pending_exec_id"].as_u64().unwrap();
+        let start = host.take_deliveries();
+        assert_eq!(start.len(), 1);
+        assert_eq!(start[0].method, "startJob");
+        let cb = read_start_or_stop_params(&start[0])
+            .field(5)
+            .and_then(crate::value::Value::as_binder)
+            .unwrap();
+        (exec_id, cb)
+    }
+
+    fn bind_token(host: &mut ServiceHost) -> BinderId {
+        let d = host.take_deliveries();
+        assert_eq!(d.len(), 2);
+        assert_eq!(d[0].method, "scheduleCreateService");
+        assert_eq!(d[1].method, "scheduleBindService");
+        let mut p = d[1].data.clone();
+        p.set_data_position(0);
+        p.enforce_interface(crate::service_bind::APP_THREAD).unwrap();
+        p.read_strong_binder().unwrap().unwrap()
+    }
+
+    #[test]
+    fn null_publication_retires_running_exec_and_fails_a_waiting_run() {
+        let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
+        setup_job_exec_fixture(&mut host, &mut registry, &pkg, uid, 100);
+        let (exec_id, token, job_service, cb) =
+            plan_and_bind(&mut host, &mut registry, json!({"job_id": 100}), 0x8b);
+        call_job_callback_bool(&mut host, cb, crate::job_bind::CODE_CB_ACK_START, 100, true);
+        assert_eq!(
+            finalize_exec(&mut host, exec_id, "run", false, false).unwrap()["outcome"],
+            "running"
+        );
+
+        let err = publish_null_job_service(&mut host, token);
+        assert!(matches!(err, ServiceError::BadRequest { ref detail, .. } if detail.contains("null JobService")));
+        assert_eq!(host.held_refs(job_service), 0);
+        {
+            let bind = host.job_bind_state().unwrap();
+            let guard = bind.lock().unwrap();
+            assert!(guard.execs.is_empty());
+            assert!(guard.bindings.is_empty());
+            assert!(guard.exited.is_empty());
+            assert!(guard.stale_tokens.is_empty());
+        }
+        let status = registry
+            .control(&mut host, MODULE_ID, "status", &json!({}))
+            .unwrap();
+        assert_eq!(status["running_jobs"], 0);
+
+        let plan = registry
+            .control(&mut host, MODULE_ID, "run", &json!({"job_id": 100}))
+            .unwrap();
+        let exec2 = plan["_pending_exec_id"].as_u64().unwrap();
+        let token2 = bind_token(&mut host);
+        let waiter = host.job_exec_wait(exec2).unwrap();
+        assert!(!waiter.status().settled);
+
+        publish_null_job_service(&mut host, token2);
+        let status = waiter.status();
+        assert!(status.aborted && !status.guest_exited);
+        assert!(host.job_exec_wait(exec2).unwrap().status().aborted);
+        let err = finalize_exec(&mut host, exec2, "run", false, false).unwrap_err();
+        assert!(matches!(err, ServiceError::IllegalState { ref detail, .. } if detail.contains("guest_exited=false")));
+        assert!(host.job_exec_wait(exec2).is_none());
+        assert!(host.job_bind_state().unwrap().lock().unwrap().execs.is_empty());
+        assert_eq!(host.job_state().unwrap().lock().unwrap().jobs.len(), 1);
+    }
+
+    #[test]
+    fn timed_out_stop_on_shared_binding_releases_when_the_last_live_sibling_retires() {
+        let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
+        setup_job_exec_fixture(&mut host, &mut registry, &pkg, uid, 110);
+        reschedule_copy(&host, 110, 111, None);
+        let (exec_a, _token, job_service, cb_a) =
+            plan_and_bind(&mut host, &mut registry, json!({"job_id": 110}), 0x8c);
+        call_job_callback_bool(&mut host, cb_a, crate::job_bind::CODE_CB_ACK_START, 110, true);
+        finalize_exec(&mut host, exec_a, "run", false, false).unwrap();
+        let (exec_b, cb_b) = start_on_shared_binding(&mut host, &mut registry, 111);
+        call_job_callback_bool(&mut host, cb_b, crate::job_bind::CODE_CB_ACK_START, 111, true);
+        finalize_exec(&mut host, exec_b, "run", false, false).unwrap();
+
+        let stop = registry
+            .control(&mut host, MODULE_ID, "stop", &json!({"job_id": 111}))
+            .unwrap();
+        let stop_exec = stop["_pending_exec_id"].as_u64().unwrap();
+        assert_eq!(host.take_deliveries()[0].method, "stopJob");
+        let err = finalize_exec(&mut host, stop_exec, "stop", true, false).unwrap_err();
+        assert_eq!(err.code(), crate::error::codes::JOB_STOP_TIMEOUT);
+        assert!(host.take_deliveries().is_empty());
+        assert_eq!(host.held_refs(job_service), 1);
+
+        let rerun = registry
+            .control(&mut host, MODULE_ID, "run", &json!({"job_id": 111}))
+            .unwrap_err();
+        assert!(matches!(rerun, ServiceError::ModuleRejected { ref detail, .. } if detail.contains("already running")));
+        let restop = registry
+            .control(&mut host, MODULE_ID, "stop", &json!({"job_id": 111}))
+            .unwrap_err();
+        assert!(matches!(restop, ServiceError::ModuleRejected { ref detail, .. } if detail.contains("not currently running")));
+        assert!(host.take_deliveries().is_empty());
+        let status = registry
+            .control(&mut host, MODULE_ID, "status", &json!({}))
+            .unwrap();
+        assert_eq!(status["running_jobs"], 2);
+
+        call_job_callback_bool(&mut host, cb_a, crate::job_bind::CODE_CB_JOB_FINISHED, 110, false);
+        let unbind = host.take_deliveries();
+        assert_eq!(unbind.len(), 2);
+        assert_eq!(unbind[0].method, "scheduleUnbindService");
+        assert_eq!(unbind[1].method, "scheduleStopService");
+        assert_eq!(host.held_refs(job_service), 0);
+        {
+            let bind = host.job_bind_state().unwrap();
+            let guard = bind.lock().unwrap();
+            assert!(guard.execs.is_empty());
+            assert!(guard.bindings.is_empty());
+        }
+        let status = registry
+            .control(&mut host, MODULE_ID, "status", &json!({}))
+            .unwrap();
+        assert_eq!(status["running_jobs"], 0);
+
+        registry
+            .control(&mut host, MODULE_ID, "run", &json!({"job_id": 111}))
+            .unwrap();
+        bind_token(&mut host);
+    }
+
+    #[test]
+    fn late_explicit_stop_ack_applies_its_result_but_start_timeout_ack_keeps_the_job() {
+        let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
+        setup_job_exec_fixture(&mut host, &mut registry, &pkg, uid, 120);
+        reschedule_copy(&host, 120, 121, None);
+        reschedule_copy(&host, 120, 122, None);
+        let jobs = host.job_state().unwrap();
+        let (exec_a, _token, job_service, cb_a) =
+            plan_and_bind(&mut host, &mut registry, json!({"job_id": 120}), 0x8d);
+        call_job_callback_bool(&mut host, cb_a, crate::job_bind::CODE_CB_ACK_START, 120, true);
+        finalize_exec(&mut host, exec_a, "run", false, false).unwrap();
+        let (exec_b, cb_b) = start_on_shared_binding(&mut host, &mut registry, 121);
+        call_job_callback_bool(&mut host, cb_b, crate::job_bind::CODE_CB_ACK_START, 121, true);
+        finalize_exec(&mut host, exec_b, "run", false, false).unwrap();
+
+        registry
+            .control(&mut host, MODULE_ID, "stop", &json!({"job_id": 121}))
+            .unwrap();
+        let _ = host.take_deliveries();
+        let err = finalize_exec(&mut host, exec_b, "stop", true, false).unwrap_err();
+        assert_eq!(err.code(), crate::error::codes::JOB_STOP_TIMEOUT);
+        assert!(jobs.lock().unwrap().get(uid, None, 121).is_some());
+
+        call_job_callback_bool(&mut host, cb_b, crate::job_bind::CODE_CB_ACK_STOP, 121, false);
+        assert!(jobs.lock().unwrap().get(uid, None, 121).is_none());
+        assert!(host.take_deliveries().is_empty());
+        assert_eq!(host.held_refs(job_service), 1);
+        let events = registry
+            .control(&mut host, MODULE_ID, "events", &json!({}))
+            .unwrap();
+        let stopped: Vec<&Value> = events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "job_stopped" && e["job_id"] == 121)
+            .collect();
+        assert_eq!(stopped.len(), 2);
+        assert_eq!(stopped[0]["outcome"], "timeout");
+        assert_eq!(stopped[1]["outcome"], "stopped");
+        assert_eq!(stopped[1]["wants_reschedule"], false);
+        let status = registry
+            .control(&mut host, MODULE_ID, "status", &json!({}))
+            .unwrap();
+        assert_eq!(status["running_jobs"], 1);
+
+        let (exec_c, cb_c) = start_on_shared_binding(&mut host, &mut registry, 122);
+        let err = finalize_exec(&mut host, exec_c, "run", true, false).unwrap_err();
+        assert_eq!(err.code(), crate::error::codes::JOB_START_TIMEOUT);
+        assert_eq!(host.take_deliveries()[0].method, "stopJob");
+        call_job_callback_bool(&mut host, cb_c, crate::job_bind::CODE_CB_ACK_STOP, 122, false);
+        assert!(jobs.lock().unwrap().get(uid, None, 122).is_some());
+        let events = registry
+            .control(&mut host, MODULE_ID, "events", &json!({}))
+            .unwrap();
+        assert!(!events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["job_id"] == 122 && e["outcome"] == "stopped"));
+        let status = registry
+            .control(&mut host, MODULE_ID, "status", &json!({}))
+            .unwrap();
+        assert_eq!(status["running_jobs"], 1);
     }
 }

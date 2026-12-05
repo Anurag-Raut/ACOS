@@ -64,12 +64,18 @@ pub struct JobKey {
     pub job_id: i32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopOrigin {
+    ExplicitStop,
+    StartTimeout,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecPhase {
     Binding,
     Starting,
     Running,
-    Stopping,
+    Stopping { origin: StopOrigin },
     Finished { wants_reschedule: bool },
     Stopped { wants_reschedule: bool },
 }
@@ -180,13 +186,21 @@ pub struct AsyncCompletion {
     pub component: String,
     pub wants_reschedule: bool,
     pub periodic: bool,
+    pub stopped: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExitedExec {
     pub job_id: i32,
     pub component: String,
+    pub guest_exited: bool,
 }
+
+fn is_detached_stopping(exec: &JobExecution) -> bool {
+    exec.async_running && matches!(exec.phase, ExecPhase::Stopping { .. })
+}
+
+type ReleasedBinding = (ServiceBinding, Vec<JobExecution>);
 
 #[derive(Debug, Default)]
 pub struct JobBindState {
@@ -222,7 +236,10 @@ impl JobBindState {
                 && exec.job_key.job_id == job_id
                 && matches!(
                     exec.phase,
-                    ExecPhase::Binding | ExecPhase::Starting | ExecPhase::Running | ExecPhase::Stopping
+                    ExecPhase::Binding
+                        | ExecPhase::Starting
+                        | ExecPhase::Running
+                        | ExecPhase::Stopping { .. }
                 )
         })
     }
@@ -234,7 +251,10 @@ impl JobBindState {
             .filter(|exec| {
                 matches!(
                     exec.phase,
-                    ExecPhase::Binding | ExecPhase::Starting | ExecPhase::Running | ExecPhase::Stopping
+                    ExecPhase::Binding
+                        | ExecPhase::Starting
+                        | ExecPhase::Running
+                        | ExecPhase::Stopping { .. }
                 )
             })
             .count()
@@ -267,12 +287,60 @@ impl JobBindState {
 
     pub fn exec_waiter_or_exited(&self, exec_id: u64) -> Option<JobExecWait> {
         self.exec_waiter(exec_id).or_else(|| {
-            self.exited.contains_key(&exec_id).then(|| {
+            self.exited.get(&exec_id).map(|exited| {
                 let waiter = JobExecWait::new();
-                waiter.mark_aborted(true);
+                waiter.mark_aborted(exited.guest_exited);
                 waiter
             })
         })
+    }
+
+    #[must_use]
+    pub fn has_live_sibling(&self, key: &(String, String), exec_id: u64) -> bool {
+        self.bindings.get(key).is_some_and(|binding| {
+            binding
+                .queued_job_execs
+                .iter()
+                .chain(binding.active_execs.iter())
+                .any(|id| {
+                    *id != exec_id
+                        && self
+                            .execs
+                            .get(id)
+                            .is_some_and(|exec| !is_detached_stopping(exec))
+                })
+        })
+    }
+
+    fn release_binding_if_idle(&mut self, key: &(String, String)) -> Option<ReleasedBinding> {
+        let binding = self.bindings.get(key)?;
+        let idle = binding
+            .queued_job_execs
+            .iter()
+            .chain(binding.active_execs.iter())
+            .all(|id| self.execs.get(id).is_none_or(is_detached_stopping));
+        if !idle {
+            return None;
+        }
+        let binding = self.bindings.remove(key)?;
+        let swept = binding
+            .queued_job_execs
+            .iter()
+            .chain(binding.active_execs.iter())
+            .filter_map(|id| self.execs.remove(id))
+            .collect();
+        Some((binding, swept))
+    }
+
+    fn remove_exec(&mut self, exec_id: u64) -> Option<(JobExecution, Option<ReleasedBinding>)> {
+        let exec = self.execs.remove(&exec_id)?;
+        let key = (exec.package.clone(), exec.class.clone());
+        if let Some(binding) = self.bindings.get_mut(&key) {
+            binding.queued_job_execs.retain(|id| *id != exec_id);
+            binding.active_execs.retain(|id| *id != exec_id);
+        }
+        let released = self.release_binding_if_idle(&key);
+        Some((exec, released))
     }
 
     #[must_use]
@@ -789,9 +857,21 @@ pub fn on_publish_service(state: &mut JobBindState, args: &[Value]) -> Result<Pu
                 state.stale_service_binders.push(BinderId(old));
             }
             for exec_id in binding.queued_job_execs.iter().chain(binding.active_execs.iter()) {
-                if let Some(exec) = state.execs.get(exec_id) {
-                    exec.waiter.mark_aborted(false);
+                let Some(exec) = state.execs.remove(exec_id) else {
+                    continue;
+                };
+                state.stale_tokens.push(BinderId(exec.callback_binder));
+                if !exec.async_running {
+                    state.exited.insert(
+                        *exec_id,
+                        ExitedExec {
+                            job_id: exec.job_key.job_id,
+                            component: format!("{}/{}", exec.package, exec.class),
+                            guest_exited: false,
+                        },
+                    );
                 }
+                exec.waiter.mark_aborted(false);
             }
         }
         return Err(ServiceError::BadRequest {
@@ -864,7 +944,9 @@ pub fn plan_stop(
                 .execs
                 .get_mut(&exec_id)
                 .ok_or_else(|| ServiceError::Internal("job execution vanished".into()))?;
-            exec.phase = ExecPhase::Stopping;
+            exec.phase = ExecPhase::Stopping {
+                origin: StopOrigin::ExplicitStop,
+            };
             exec.async_running = false;
             exec.stop_reason = stop_reason;
             exec.internal_stop_reason = internal_stop_reason;
@@ -902,42 +984,24 @@ fn retire_exec_by_id(
     let mut guard = bind
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(exec) = guard.execs.remove(&exec_id) else {
-        let stale_tokens = guard.drain_stale_tokens();
-        let stale_binders = guard.drain_stale_service_binders();
-        drop(guard);
-        for token in stale_tokens {
-            host.drop_dynamic_node(token);
-        }
-        for binder in stale_binders {
-            host.release_binder(binder);
-        }
-        return;
-    };
-    let callback_binder = BinderId(exec.callback_binder);
-    let key = (exec.package, exec.class);
-    let mut drop_token: Option<BinderId> = None;
+    let mut drop_nodes = Vec::new();
     let mut release_service: Option<BinderId> = None;
     let mut deliveries = Vec::new();
-    let should_remove_binding = if let Some(binding) = guard.bindings.get_mut(&key) {
-        binding.queued_job_execs.retain(|id| *id != exec_id);
-        binding.active_execs.retain(|id| *id != exec_id);
-        binding.queued_job_execs.is_empty() && binding.active_execs.is_empty()
-    } else {
-        false
-    };
-    if should_remove_binding {
-        if let Some(binding) = guard.bindings.remove(&key) {
+    if let Some((exec, released)) = guard.remove_exec(exec_id) {
+        drop_nodes.push(BinderId(exec.callback_binder));
+        if let Some((binding, swept)) = released {
             if emit_unbind {
                 deliveries = unbind_deliveries(&binding);
             }
-            if let Some(sb) = binding.service_binder.filter(|id| *id != 0) {
-                release_service = Some(BinderId(sb));
+            release_service = binding.service_binder.filter(|id| *id != 0).map(BinderId);
+            drop_nodes.push(BinderId(binding.token));
+            for other in swept {
+                other.waiter.mark_aborted(false);
+                drop_nodes.push(BinderId(other.callback_binder));
             }
-            drop_token = Some(BinderId(binding.token));
         }
     }
-    let stale_tokens = guard.drain_stale_tokens();
+    drop_nodes.extend(guard.drain_stale_tokens());
     let stale_binders = guard.drain_stale_service_binders();
     drop(guard);
 
@@ -947,12 +1011,8 @@ fn retire_exec_by_id(
     for d in deliveries {
         host.queue_delivery(d);
     }
-    host.drop_dynamic_node(callback_binder);
-    if let Some(token) = drop_token {
-        host.drop_dynamic_node(token);
-    }
-    for token in stale_tokens {
-        host.drop_dynamic_node(token);
+    for node in drop_nodes {
+        host.drop_dynamic_node(node);
     }
     if let Some(sb) = release_service {
         host.release_binder(sb);
@@ -981,7 +1041,10 @@ fn terminal_run(exec: &JobExecution, component: String) -> Option<FinalizedRun> 
             wants_reschedule,
             periodic: exec.periodic,
         }),
-        ExecPhase::Binding | ExecPhase::Starting | ExecPhase::Running | ExecPhase::Stopping => None,
+        ExecPhase::Binding
+        | ExecPhase::Starting
+        | ExecPhase::Running
+        | ExecPhase::Stopping { .. } => None,
     }
 }
 
@@ -1032,7 +1095,7 @@ pub fn finalize_exec(
             Action::Done(FinalizedRun::Aborted {
                 job_id: exited.job_id,
                 component: exited.component,
-                guest_exited: true,
+                guest_exited: exited.guest_exited,
             })
         } else {
             let key = guard
@@ -1044,15 +1107,11 @@ pub fn finalize_exec(
                     method: "finalize_exec".into(),
                     detail: format!("unknown job execution {exec_id}"),
                 })?;
-            let (shared, service_binder) = guard.bindings.get(&key).map_or((false, None), |b| {
-                (
-                    b.queued_job_execs
-                        .iter()
-                        .chain(b.active_execs.iter())
-                        .any(|id| *id != exec_id),
-                    b.service_binder.filter(|id| *id != 0),
-                )
-            });
+            let shared = guard.has_live_sibling(&key, exec_id);
+            let service_binder = guard
+                .bindings
+                .get(&key)
+                .and_then(|b| b.service_binder.filter(|id| *id != 0));
             let exec = guard
                 .execs
                 .get_mut(&exec_id)
@@ -1070,7 +1129,7 @@ pub fn finalize_exec(
             } else if timed_out {
                 let still_waiting = match exec.phase {
                     ExecPhase::Binding | ExecPhase::Starting => exec.job_finished_reschedule.is_none(),
-                    ExecPhase::Stopping => true,
+                    ExecPhase::Stopping { .. } => true,
                     ExecPhase::Running | ExecPhase::Finished { .. } | ExecPhase::Stopped { .. } => {
                         false
                     }
@@ -1083,7 +1142,9 @@ pub fn finalize_exec(
                     };
                     match (&exec.phase, shared, service_binder) {
                         (ExecPhase::Starting, true, Some(service_binder)) => {
-                            exec.phase = ExecPhase::Stopping;
+                            exec.phase = ExecPhase::Stopping {
+                                origin: StopOrigin::StartTimeout,
+                            };
                             exec.async_running = true;
                             exec.stop_reason = STOP_REASON_TIMEOUT;
                             exec.internal_stop_reason = INTERNAL_STOP_REASON_TIMEOUT;
@@ -1101,7 +1162,7 @@ pub fn finalize_exec(
                                 Err(_) => Action::Retire(run, true),
                             }
                         }
-                        (ExecPhase::Stopping, true, Some(_)) => {
+                        (ExecPhase::Stopping { .. }, true, Some(_)) => {
                             exec.async_running = true;
                             Action::Done(run)
                         }
@@ -1239,6 +1300,7 @@ pub fn cleanup_process(bind: &Arc<Mutex<JobBindState>>, tag: u32) -> (Vec<Binder
                     ExitedExec {
                         job_id: exec.job_key.job_id,
                         component: format!("{}/{}", exec.package, exec.class),
+                        guest_exited: true,
                     },
                 );
             }
@@ -1301,26 +1363,59 @@ impl JobCallbackNode {
     }
 
     fn detach_exec(&mut self, guard: &mut JobBindState) -> Option<JobExecution> {
-        let exec = guard.execs.remove(&self.exec_id)?;
-        let key = (exec.package.clone(), exec.class.clone());
-        let should_remove_binding = if let Some(binding) = guard.bindings.get_mut(&key) {
-            binding.queued_job_execs.retain(|id| *id != self.exec_id);
-            binding.active_execs.retain(|id| *id != self.exec_id);
-            binding.queued_job_execs.is_empty() && binding.active_execs.is_empty()
-        } else {
-            false
-        };
-        if should_remove_binding {
-            if let Some(binding) = guard.bindings.remove(&key) {
-                self.pending_deliveries.extend(unbind_deliveries(&binding));
-                if let Some(sb) = binding.service_binder.filter(|id| *id != 0) {
-                    self.released.push(BinderId(sb));
-                }
-                guard.stale_tokens.push(BinderId(binding.token));
+        let (exec, released) = guard.remove_exec(self.exec_id)?;
+        if let Some((binding, swept)) = released {
+            self.pending_deliveries.extend(unbind_deliveries(&binding));
+            if let Some(sb) = binding.service_binder.filter(|id| *id != 0) {
+                self.released.push(BinderId(sb));
+            }
+            guard.stale_tokens.push(BinderId(binding.token));
+            for other in swept {
+                other.waiter.mark_aborted(false);
+                guard.stale_tokens.push(BinderId(other.callback_binder));
             }
         }
         self.finished = true;
         Some(exec)
+    }
+
+    fn record_completion(
+        &self,
+        guard: &mut JobBindState,
+        exec: JobExecution,
+        wants_reschedule: bool,
+        stopped: bool,
+    ) -> Option<(i32, Option<String>, i32, u64)> {
+        let completion = AsyncCompletion {
+            uid: exec.job_key.uid,
+            namespace: exec.job_key.namespace,
+            job_id: exec.job_key.job_id,
+            seq: exec.seq,
+            component: format!("{}/{}", exec.package, exec.class),
+            package: exec.package,
+            wants_reschedule,
+            periodic: exec.periodic,
+            stopped,
+        };
+        let remove = (!completion.wants_reschedule && !completion.periodic).then(|| {
+            (
+                completion.uid,
+                completion.namespace.clone(),
+                completion.job_id,
+                completion.seq,
+            )
+        });
+        guard.async_completions.push(completion);
+        remove
+    }
+
+    fn cancel_generation(&self, key: Option<(i32, Option<String>, i32, u64)>) {
+        let (Some((uid, namespace, job_id, seq)), Some(jobs)) = (key, &self.jobs) else {
+            return;
+        };
+        jobs.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cancel_if_seq(uid, namespace.as_deref(), job_id, seq);
     }
 
     fn handle_ack_start(&mut self, job_id: i32, ongoing: bool) -> Result<()> {
@@ -1346,7 +1441,7 @@ impl JobCallbackNode {
                 ),
             });
         }
-        if exec.phase == ExecPhase::Stopping {
+        if matches!(exec.phase, ExecPhase::Stopping { .. }) {
             return Ok(());
         }
         if let Some(reschedule) = exec.job_finished_reschedule {
@@ -1387,15 +1482,28 @@ impl JobCallbackNode {
                 ),
             });
         }
+        let explicit = exec.phase
+            == ExecPhase::Stopping {
+                origin: StopOrigin::ExplicitStop,
+            };
         if !matches!(exec.phase, ExecPhase::Finished { .. }) {
             exec.phase = ExecPhase::Stopped {
                 wants_reschedule: reschedule,
             };
         }
         exec.waiter.mark_settled();
-        if exec.async_running {
-            self.detach_exec(&mut guard);
+        if !exec.async_running {
+            return Ok(());
         }
+        let Some(exec) = self.detach_exec(&mut guard) else {
+            return Ok(());
+        };
+        if !explicit {
+            return Ok(());
+        }
+        let remove = self.record_completion(&mut guard, exec, reschedule, true);
+        drop(guard);
+        self.cancel_generation(remove);
         Ok(())
     }
 
@@ -1427,7 +1535,7 @@ impl JobCallbackNode {
             let async_running = exec.async_running;
             if matches!(
                 exec.phase,
-                ExecPhase::Running | ExecPhase::Stopping | ExecPhase::Finished { .. }
+                ExecPhase::Running | ExecPhase::Stopping { .. } | ExecPhase::Finished { .. }
             ) {
                 exec.phase = ExecPhase::Finished {
                     wants_reschedule: reschedule,
@@ -1442,32 +1550,9 @@ impl JobCallbackNode {
         let Some(exec) = self.detach_exec(&mut guard) else {
             return Ok(());
         };
-        let completion = AsyncCompletion {
-            uid: exec.job_key.uid,
-            namespace: exec.job_key.namespace,
-            job_id: exec.job_key.job_id,
-            seq: exec.seq,
-            component: format!("{}/{}", exec.package, exec.class),
-            package: exec.package,
-            wants_reschedule: reschedule,
-            periodic: exec.periodic,
-        };
-        let remove = !completion.wants_reschedule && !completion.periodic;
-        let key = (
-            completion.uid,
-            completion.namespace.clone(),
-            completion.job_id,
-            completion.seq,
-        );
-        guard.async_completions.push(completion);
+        let remove = self.record_completion(&mut guard, exec, reschedule, false);
         drop(guard);
-        if remove {
-            if let Some(jobs) = &self.jobs {
-                jobs.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .cancel_if_seq(key.0, key.1.as_deref(), key.2, key.3);
-            }
-        }
+        self.cancel_generation(remove);
         Ok(())
     }
 }
