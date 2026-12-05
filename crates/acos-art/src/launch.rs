@@ -2294,6 +2294,7 @@ pub(crate) fn launch_session(
                 while let Some((id, request)) = peer_control.take() {
                     let reply = service_request(peer, &mut peer_registry, &request);
                     let guest_commands = peer.host_mut().drain_guest_commands();
+                    let alarm_completion = peer.host_mut().take_pending_alarm_completion();
                     let debug_reply = reply.to_string();
                     // Send spawn requests before waking the launcher so a
                     // `replay_intent` or `launch_home` caller can drain them
@@ -2314,6 +2315,7 @@ pub(crate) fn launch_session(
                         ServiceControlReply {
                             reply,
                             guest_commands,
+                            alarm_completion,
                         },
                     ) {
                         if let Some(ref reply) = reply_for_rollback {
@@ -10666,6 +10668,7 @@ fn interactive_serve(
                     Some(ServiceControlReply {
                         mut reply,
                         guest_commands,
+                        alarm_completion,
                     }) => {
                         let reply_ok = reply
                             .get("ok")
@@ -10677,6 +10680,36 @@ fn interactive_serve(
                             .and_then(|v| v.as_i64())
                             .map(|u| u as i32);
                         if reply_ok {
+                            if let Some(completion) = alarm_completion.as_ref() {
+                                let _ = wait_for_alarm_completion(
+                                    completion,
+                                    child,
+                                    frame_wait.min(Duration::from_secs(5)),
+                                );
+                                let snapshot = completion.delivery_snapshot();
+                                if let Some(value) =
+                                    reply.get_mut("value").and_then(|v| v.as_object_mut())
+                                {
+                                    value.insert(
+                                        "completed".into(),
+                                        serde_json::json!(snapshot.completed),
+                                    );
+                                    value.insert(
+                                        "delivered".into(),
+                                        serde_json::json!(snapshot.delivered),
+                                    );
+                                    value.insert(
+                                        "dropped".into(),
+                                        serde_json::json!(snapshot.dropped),
+                                    );
+                                    if let Some(reason) = snapshot.drop_reason {
+                                        value.insert(
+                                            "delivery_error".into(),
+                                            serde_json::json!(reason),
+                                        );
+                                    }
+                                }
+                            }
                             if let Some(mut extra) = hot_staged_extra {
                                 extra.uid = hot_uid;
                                 secondary.register_hot_extra(extra);
@@ -12239,6 +12272,34 @@ fn meta_spec(entries: &[acos_services::pms::MetaDataEntry]) -> String {
 struct ServiceControlReply {
     reply: serde_json::Value,
     guest_commands: Vec<acos_services::GuestCommand>,
+    alarm_completion: Option<Arc<acos_services::alarm_manager::AlarmCompletion>>,
+}
+
+fn wait_for_alarm_completion(
+    completion: &acos_services::alarm_manager::AlarmCompletion,
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if completion.is_completed() {
+            return true;
+        }
+        if completion.is_detached() || completion.is_dropped() {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return completion.is_completed();
+        }
+        let slice = (deadline - now).min(Duration::from_millis(50));
+        if completion.wait_bounded(slice) {
+            return true;
+        }
+        if let Ok(Some(_)) = child.try_wait() {
+            return completion.is_completed();
+        }
+    }
 }
 
 /// ADR-0029 item 4 + 2026-11-18 amendment: live module attach/detach/ctl
@@ -15669,6 +15730,7 @@ mod service_control_hot_attach_tests {
                 ServiceControlReply {
                     reply: serde_json::json!({"ok": true}),
                     guest_commands: Vec::new(),
+                    alarm_completion: None,
                 },
             ))
         });
@@ -15721,6 +15783,7 @@ mod service_control_hot_attach_tests {
                 ServiceControlReply {
                     reply: serde_json::json!({"ok": true, "echo": req}),
                     guest_commands: Vec::new(),
+                    alarm_completion: None,
                 },
             )
         });
@@ -15822,6 +15885,7 @@ mod service_control_hot_attach_tests {
             ServiceControlReply {
                 reply: reply.clone(),
                 guest_commands: Vec::new(),
+                alarm_completion: None,
             },
         );
         assert!(!published, "late reply after timeout must return false");
@@ -17389,5 +17453,62 @@ mod picker_routing_tests {
             .expect("register trailing-space file");
         assert_eq!(entry.host_path, std::fs::canonicalize(&trailing).unwrap());
         assert_eq!(std::fs::read(&entry.host_path).unwrap(), b"untrimmed");
+    }
+}
+
+#[cfg(test)]
+mod wait_for_alarm_completion_tests {
+    use super::*;
+    use acos_services::alarm_manager::AlarmCompletion;
+
+    fn sleeper() -> std::process::Child {
+        std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep")
+    }
+
+    #[test]
+    fn wait_for_alarm_completion_returns_early_when_peer_drops_delivery() {
+        let completion = Arc::new(AlarmCompletion::new(
+            3,
+            acos_parcel::BinderId(0x4000_0000_0000_0077),
+        ));
+        let dropper = Arc::clone(&completion);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            dropper.mark_dropped("no connection");
+        });
+        let mut child = sleeper();
+        let start = Instant::now();
+        let completed = wait_for_alarm_completion(&completion, &mut child, Duration::from_secs(5));
+        let elapsed = start.elapsed();
+        let _ = child.kill();
+        let _ = child.wait();
+        handle.join().unwrap();
+        assert!(!completed);
+        assert!(completion.is_dropped());
+        assert!(!completion.is_delivered());
+        assert!(elapsed < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn wait_for_alarm_completion_reports_delivered_and_completed() {
+        let listener = acos_parcel::BinderId(0x4000_0000_0000_0078);
+        let completion = Arc::new(AlarmCompletion::new(4, listener));
+        completion.mark_delivered();
+        let acker = Arc::clone(&completion);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            acker.mark_completed(Some(listener));
+        });
+        let mut child = sleeper();
+        let completed = wait_for_alarm_completion(&completion, &mut child, Duration::from_secs(5));
+        let _ = child.kill();
+        let _ = child.wait();
+        handle.join().unwrap();
+        assert!(completed);
+        assert!(completion.is_delivered());
+        assert!(!completion.is_dropped());
     }
 }

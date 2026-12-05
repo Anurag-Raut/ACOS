@@ -1,0 +1,108 @@
+version: 1
+name: jobs-alarm-listener
+description: >-
+  With system.jobs:scripted attached, listener alarm E (ELAPSED_REALTIME +1h)
+  does not fire on its own after waiting 2.5s; listing shows it as kind
+  listener, and service_ctl fire delivers IAlarmListener.doAlarm, receives
+  IAlarmCompleteListener.alarmComplete (completed: true, via: "listener"),
+  removes the alarm, and updates listener_fired=1 on screen.
+app: fixtures/build/apps/jobs-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: system.jobs
+    profile: scripted
+expectation: pass
+budgets:
+  memory_mib: 512
+  wall_ms: 90000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.jobsprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: report}
+      timeout_ms: 20000
+  - tap: {selector: {id: alarm_e}}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "alarm_e=set"}
+      timeout_ms: 5000
+  - wait: {ms: 2500}
+  - assert_text:
+      selector: {id: counters}
+      text: {contains: "listener_fired=0"}
+  - service_ctl:
+      module: system.jobs
+      op: list
+      args: {kind: "alarms"}
+      expect:
+        ok: true
+        op: list
+        value:
+          kind: "alarms"
+          alarms:
+            - package: "dev.acos.fixtures.jobsprobe"
+              type: "ELAPSED_REALTIME"
+              kind: "listener"
+              tag: "alarm-e"
+              is_alarm_clock: false
+  - service_ctl:
+      module: system.jobs
+      op: fire
+      args: {tag: "alarm-e"}
+      expect:
+        ok: true
+        op: fire
+        value:
+          delivered: true
+          via: "listener"
+          completed: true
+          package: "dev.acos.fixtures.jobsprobe"
+          type: "ELAPSED_REALTIME"
+          tag: "alarm-e"
+          due: false
+          early: true
+          repeating: false
+  - wait_for:
+      selector: {id: counters, text: {contains: "listener_fired=1 next_alarm_changed="}}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: counters}
+      text: {contains: "listener_fired=1 next_alarm_changed="}
+  - service_ctl:
+      module: system.jobs
+      op: list
+      args: {kind: "alarms"}
+      expect:
+        ok: true
+        op: list
+        value:
+          alarms: []
+  - service_ctl:
+      module: system.jobs
+      op: events
+      expect:
+        ok: true
+        op: events
+        value:
+          total: 1
+          events:
+            - kind: "alarm_fired"
+              package: "dev.acos.fixtures.jobsprobe"
+              via: "listener"
+              due: false
+              delivered: true
+              completed: true

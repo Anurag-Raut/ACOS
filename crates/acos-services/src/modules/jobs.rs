@@ -1,10 +1,13 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use acos_parcel::BinderId;
 use serde_json::{json, Value};
 
 use crate::alarm_manager::{
-    next_alarm_clock_intent, AlarmRecord, AlarmService, AlarmState, ELAPSED_REALTIME, RTC_WAKEUP,
+    build_do_alarm_delivery, next_alarm_clock_intent, AlarmCompleteListenerNode, AlarmCompletion,
+    AlarmRecord, AlarmService, AlarmState, ALARM_COMPLETE_LISTENER_DESCRIPTOR, ELAPSED_REALTIME,
+    RTC_WAKEUP,
 };
 use crate::error::{Result, ServiceError};
 use crate::host::{ServiceHost, ServiceObject};
@@ -27,6 +30,7 @@ pub const ALARM_DESCRIPTOR: &str = "android.app.IAlarmManager";
 pub const EXTRA_ALARM_COUNT: &str = "android.intent.extra.ALARM_COUNT";
 pub const MAX_RETAINED_EVENTS: usize = 256;
 pub const MAX_EVENT_STRING_BYTES: usize = 256;
+pub const MAX_PENDING_COMPLETIONS: usize = 256;
 
 pub const SERVICES: &[ServiceProvide] = &[
     ServiceProvide {
@@ -50,7 +54,7 @@ const CONTROL_OPS: [ControlOp; 6] = [
     },
     ControlOp {
         name: "fire",
-        args: "{alarm_id?, package?, tag?} — fire one PendingIntent alarm with EXTRA_ALARM_COUNT=1",
+        args: "{alarm_id?, package?, tag?} — fire one PendingIntent, alarm-clock, or listener alarm (EXTRA_ALARM_COUNT=1 or IAlarmListener.doAlarm)",
     },
     ControlOp {
         name: "cancel_all",
@@ -70,7 +74,7 @@ fn manifest_ref() -> &'static ModuleManifest {
     static MANIFEST: ModuleManifest = ModuleManifest {
         id: MODULE_ID,
         version: "1.0.0",
-        summary: "scripted JobScheduler and AlarmManager control surface: lists pending jobs/alarms, fires PendingIntent alarms on demand with early_by_ms and repeating re-arm; never auto-runs or shifts the guest clock",
+        summary: "scripted JobScheduler and AlarmManager control surface: lists pending jobs/alarms, fires PendingIntent, alarm-clock, and listener alarms on demand with early_by_ms and repeating re-arm; never auto-runs or shifts the guest clock",
         services: SERVICES,
         replaces: &[JOB_SERVICE_NAME, ALARM_SERVICE_NAME],
         process_initializers: &[],
@@ -93,17 +97,19 @@ fn manifest_ref() -> &'static ModuleManifest {
     &MANIFEST
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 enum JobEvent {
     AlarmFired {
         seq: u64,
         alarm_id: u64,
         package: String,
         alarm_type: &'static str,
+        via: &'static str,
         early_by_ms: i64,
         due: bool,
         repeating: bool,
         delivered: bool,
+        completion: Option<Arc<AlarmCompletion>>,
     },
     CancelledAll {
         seq: u64,
@@ -121,21 +127,37 @@ impl JobEvent {
                 alarm_id,
                 package,
                 alarm_type,
+                via,
                 early_by_ms,
                 due,
                 repeating,
                 delivered,
-            } => json!({
-                "seq": seq,
-                "kind": "alarm_fired",
-                "alarm_id": alarm_id,
-                "package": package,
-                "type": alarm_type,
-                "early_by_ms": early_by_ms,
-                "due": due,
-                "repeating": repeating,
-                "delivered": delivered,
-            }),
+                completion,
+            } => {
+                let mut obj = json!({
+                    "seq": seq,
+                    "kind": "alarm_fired",
+                    "alarm_id": alarm_id,
+                    "package": package,
+                    "type": alarm_type,
+                    "via": via,
+                    "early_by_ms": early_by_ms,
+                    "due": due,
+                    "repeating": repeating,
+                    "delivered": delivered,
+                });
+                if let Some(comp) = completion {
+                    let snapshot = comp.delivery_snapshot();
+                    obj["queued"] = json!(true);
+                    obj["delivered"] = json!(snapshot.delivered);
+                    obj["dropped"] = json!(snapshot.dropped);
+                    if let Some(reason) = snapshot.drop_reason {
+                        obj["drop_reason"] = json!(bounded_event_string(&reason));
+                    }
+                    obj["completed"] = json!(snapshot.completed);
+                }
+                obj
+            }
             Self::CancelledAll {
                 seq,
                 package,
@@ -158,6 +180,7 @@ struct JobsModuleState {
     events: VecDeque<JobEvent>,
     dropped_events: u64,
     next_event_seq: u64,
+    pending_completions: Vec<(BinderId, Arc<AlarmCompletion>)>,
 }
 
 impl JobsModuleState {
@@ -437,13 +460,21 @@ impl Module for JobsModule {
             events: VecDeque::new(),
             dropped_events: 0,
             next_event_seq: 0,
+            pending_completions: Vec::new(),
         });
         self.profile = profile;
         Ok(())
     }
 
-    fn detach(&mut self, _host: &mut ServiceHost) -> Result<()> {
-        self.state = None;
+    fn detach(&mut self, host: &mut ServiceHost) -> Result<()> {
+        if let Some(mut state) = self.state.take() {
+            for (binder, completion) in state.pending_completions.drain(..) {
+                completion.mark_detached();
+                host.drop_dynamic_node(binder);
+            }
+        }
+        host.set_pending_alarm_completion(None);
+        host.clear_alarm_delivery_watch();
         self.profile = Profile::Off;
         Ok(())
     }
@@ -546,17 +577,6 @@ impl Module for JobsModule {
                         }
                     }
                 };
-                let Some(sender) = target.sender else {
-                    return Err(ServiceError::UnsupportedAndroidApi {
-                        interface: "android.app.IAlarmListener".to_string(),
-                        code: 1,
-                        method: "doAlarm (listener alarm firing is not implemented yet; Slice J8)"
-                            .to_string(),
-                    });
-                };
-                let atms = host.atms().ok_or_else(|| {
-                    rejected("no PendingIntent sender delivery is published on this host")
-                })?;
                 let now_ms = clock_now_ms(target.kind);
                 let early_by_ms = target.trigger_at_ms.saturating_sub(now_ms).max(0);
                 let due = now_ms >= target.trigger_at_ms;
@@ -567,7 +587,7 @@ impl Module for JobsModule {
                         next_repeating_trigger_ms(target.trigger_at_ms, target.interval_ms, now_ms)
                             .ok_or_else(|| {
                                 rejected(format!(
-                                    "repeating alarm {} cannot re-arm: trigger_at_ms {} plus interval_ms {} is not representable, so the PendingIntent was not sent",
+                                    "repeating alarm {} cannot re-arm: trigger_at_ms {} plus interval_ms {} is not representable, so it was not fired",
                                     target.seq, target.trigger_at_ms, target.interval_ms
                                 ))
                             })?,
@@ -575,85 +595,181 @@ impl Module for JobsModule {
                 } else {
                     None
                 };
-                let mut system_extras = std::collections::BTreeMap::new();
-                system_extras.insert(EXTRA_ALARM_COUNT.to_string(), crate::ams::Extra::Int(1));
-                let (sender_kind, evidence) = {
-                    let mut guard = atms.lock().unwrap_or_else(PoisonError::into_inner);
-                    let sender_kind = guard
-                        .ams
-                        .intent_senders
-                        .record(sender.0)
-                        .map(|record| record.kind);
-                    let evidence = guard.ams.send_pending_intent_with_system_extras(
-                        sender.0,
-                        0,
-                        crate::pending_intent::FillIn::None,
-                        &system_extras,
-                    )?;
-                    (sender_kind, evidence)
-                };
-                let matched_receivers = match (sender_kind, &evidence.outcome) {
-                    (Some(TYPE_BROADCAST), Ok(count)) => Some(*count),
-                    _ => None,
-                };
-                let delivered = match matched_receivers {
-                    Some(count) => count > 0,
-                    None => evidence.outcome.is_ok(),
-                };
-                let clock_changed = {
-                    let mut guard = state.alarms.lock().unwrap_or_else(PoisonError::into_inner);
-                    if let Some(next_trigger) = next_trigger_at_ms {
-                        if let Some(entry) = guard.alarms.iter_mut().find(|a| a.seq == target.seq) {
-                            entry.trigger_at_ms = next_trigger;
-                            if let Some(clock) = &mut entry.alarm_clock {
-                                clock.trigger_at_ms = next_trigger;
-                            }
-                        }
-                    } else {
-                        guard.remove_by_seq(target.seq);
-                    }
-                    guard.take_clock_change()
-                };
-                if clock_changed {
-                    let _ = host.broadcast_intent(&next_alarm_clock_intent());
-                }
                 let alarm_type = alarm_type_name(target.kind);
-                let seq = state.next_seq();
-                state.push_event(JobEvent::AlarmFired {
-                    seq,
-                    alarm_id: target.seq,
-                    package: bounded_event_string(&target.package),
-                    alarm_type,
-                    early_by_ms,
-                    due,
-                    repeating,
-                    delivered,
-                });
-                let mut out = json!({
-                    "delivered": delivered,
-                    "matched_receivers": matched_receivers,
-                    "via": "pending_intent",
-                    "alarm_id": target.seq,
-                    "package": target.package,
-                    "type": alarm_type,
-                    "trigger_at_ms": target.trigger_at_ms,
-                    "early_by_ms": early_by_ms,
-                    "due": due,
-                    "early": early,
-                    "repeating": repeating,
-                    "next_trigger_at_ms": next_trigger_at_ms,
-                    "fill_in_ignored": evidence.fill_in_ignored,
-                    "intent": {
-                        "action": evidence.intent.action,
-                        "component": evidence.intent.component.as_ref().map(|(p, c)| format!("{p}/{c}")),
-                    },
-                });
-                if let Err(err) = &evidence.outcome {
-                    if let Some(map) = out.as_object_mut() {
-                        map.insert("delivery_error".into(), json!(err));
+                if let Some(sender) = target.sender {
+                    let atms = host.atms().ok_or_else(|| {
+                        rejected("no PendingIntent sender delivery is published on this host")
+                    })?;
+                    let mut system_extras = std::collections::BTreeMap::new();
+                    system_extras.insert(EXTRA_ALARM_COUNT.to_string(), crate::ams::Extra::Int(1));
+                    let (sender_kind, evidence) = {
+                        let mut guard = atms.lock().unwrap_or_else(PoisonError::into_inner);
+                        let sender_kind = guard
+                            .ams
+                            .intent_senders
+                            .record(sender.0)
+                            .map(|record| record.kind);
+                        let evidence = guard.ams.send_pending_intent_with_system_extras(
+                            sender.0,
+                            0,
+                            crate::pending_intent::FillIn::None,
+                            &system_extras,
+                        )?;
+                        (sender_kind, evidence)
+                    };
+                    let matched_receivers = match (sender_kind, &evidence.outcome) {
+                        (Some(TYPE_BROADCAST), Ok(count)) => Some(*count),
+                        _ => None,
+                    };
+                    let delivered = match matched_receivers {
+                        Some(count) => count > 0,
+                        None => evidence.outcome.is_ok(),
+                    };
+                    let via = if target.alarm_clock.is_some() {
+                        "alarm_clock"
+                    } else {
+                        "pending_intent"
+                    };
+                    let clock_changed = {
+                        let mut guard = state.alarms.lock().unwrap_or_else(PoisonError::into_inner);
+                        if let Some(next_trigger) = next_trigger_at_ms {
+                            if let Some(entry) =
+                                guard.alarms.iter_mut().find(|a| a.seq == target.seq)
+                            {
+                                entry.trigger_at_ms = next_trigger;
+                                if let Some(clock) = &mut entry.alarm_clock {
+                                    clock.trigger_at_ms = next_trigger;
+                                }
+                            }
+                        } else {
+                            guard.remove_by_seq(target.seq);
+                        }
+                        guard.take_clock_change()
+                    };
+                    if clock_changed {
+                        let _ = host.broadcast_intent(&next_alarm_clock_intent());
                     }
+                    let seq = state.next_seq();
+                    state.push_event(JobEvent::AlarmFired {
+                        seq,
+                        alarm_id: target.seq,
+                        package: bounded_event_string(&target.package),
+                        alarm_type,
+                        via,
+                        early_by_ms,
+                        due,
+                        repeating,
+                        delivered,
+                        completion: None,
+                    });
+                    let mut out = json!({
+                        "delivered": delivered,
+                        "matched_receivers": matched_receivers,
+                        "via": via,
+                        "alarm_id": target.seq,
+                        "package": target.package,
+                        "type": alarm_type,
+                        "trigger_at_ms": target.trigger_at_ms,
+                        "early_by_ms": early_by_ms,
+                        "due": due,
+                        "early": early,
+                        "repeating": repeating,
+                        "next_trigger_at_ms": next_trigger_at_ms,
+                        "fill_in_ignored": evidence.fill_in_ignored,
+                        "intent": {
+                            "action": evidence.intent.action,
+                            "component": evidence.intent.component.as_ref().map(|(p, c)| format!("{p}/{c}")),
+                        },
+                    });
+                    if let Err(err) = &evidence.outcome {
+                        if let Some(map) = out.as_object_mut() {
+                            map.insert("delivery_error".into(), json!(err));
+                        }
+                    }
+                    Ok(out)
+                } else if let Some(listener) = target.listener {
+                    state
+                        .pending_completions
+                        .retain(|(_, comp)| !comp.is_completed() && !comp.is_detached());
+                    while state.pending_completions.len() >= MAX_PENDING_COMPLETIONS {
+                        let (old_binder, old_comp) = state.pending_completions.remove(0);
+                        old_comp.mark_detached();
+                        host.drop_dynamic_node(old_binder);
+                    }
+                    let completion = Arc::new(AlarmCompletion::new(target.seq, listener));
+                    let complete_binder = host.register_dynamic(
+                        ALARM_COMPLETE_LISTENER_DESCRIPTOR,
+                        Box::new(AlarmCompleteListenerNode::new(Arc::clone(&completion))),
+                    );
+                    let delivery = match build_do_alarm_delivery(listener, complete_binder) {
+                        Ok(delivery) => delivery,
+                        Err(err) => {
+                            host.drop_dynamic_node(complete_binder);
+                            return Err(err);
+                        }
+                    };
+                    let clock_changed = {
+                        let mut guard = state.alarms.lock().unwrap_or_else(PoisonError::into_inner);
+                        if let Some(next_trigger) = next_trigger_at_ms {
+                            if let Some(entry) =
+                                guard.alarms.iter_mut().find(|a| a.seq == target.seq)
+                            {
+                                entry.trigger_at_ms = next_trigger;
+                                if let Some(clock) = &mut entry.alarm_clock {
+                                    clock.trigger_at_ms = next_trigger;
+                                }
+                            }
+                        } else {
+                            guard.remove_by_seq(target.seq);
+                        }
+                        guard.take_clock_change()
+                    };
+                    host.watch_alarm_delivery(complete_binder, Arc::clone(&completion));
+                    host.queue_delivery(delivery);
+                    host.drain_alarm_released_refs();
+                    if clock_changed {
+                        let _ = host.broadcast_intent(&next_alarm_clock_intent());
+                    }
+                    state
+                        .pending_completions
+                        .push((complete_binder, Arc::clone(&completion)));
+                    host.set_pending_alarm_completion(Some(Arc::clone(&completion)));
+                    let seq = state.next_seq();
+                    state.push_event(JobEvent::AlarmFired {
+                        seq,
+                        alarm_id: target.seq,
+                        package: bounded_event_string(&target.package),
+                        alarm_type,
+                        via: "listener",
+                        early_by_ms,
+                        due,
+                        repeating,
+                        delivered: false,
+                        completion: Some(Arc::clone(&completion)),
+                    });
+                    let snapshot = completion.delivery_snapshot();
+                    Ok(json!({
+                        "queued": true,
+                        "delivered": snapshot.delivered,
+                        "dropped": snapshot.dropped,
+                        "via": "listener",
+                        "completed": snapshot.completed,
+                        "alarm_id": target.seq,
+                        "package": target.package,
+                        "type": alarm_type,
+                        "tag": target.listener_tag,
+                        "trigger_at_ms": target.trigger_at_ms,
+                        "early_by_ms": early_by_ms,
+                        "due": due,
+                        "early": early,
+                        "repeating": repeating,
+                        "next_trigger_at_ms": next_trigger_at_ms,
+                    }))
+                } else {
+                    Err(rejected(
+                        "alarm has neither PendingIntent sender nor listener binder",
+                    ))
                 }
-                Ok(out)
             }
             "cancel_all" => {
                 validate_args_object(op, args, &["package"])?;
@@ -1159,9 +1275,23 @@ mod tests {
             )
             .expect("fire alarm clock");
         assert_eq!(fired_clock["delivered"], true);
+        assert_eq!(fired_clock["via"], "alarm_clock");
         assert_eq!(fired_clock["repeating"], false);
         assert!(fired_clock["next_trigger_at_ms"].is_null());
         assert_eq!(fired_clock["fill_in_ignored"], false);
+        {
+            let guard = atms.lock().unwrap();
+            let rec = guard
+                .ams
+                .intent_senders
+                .record_cloned(clock_sender.0)
+                .unwrap();
+            let send = rec.sends.last().unwrap();
+            assert_eq!(
+                send.intent.extras.get(EXTRA_ALARM_COUNT),
+                Some(&crate::ams::Extra::Int(1))
+            );
+        }
         assert!(host
             .alarm_state()
             .unwrap()
@@ -1215,7 +1345,7 @@ mod tests {
     }
 
     #[test]
-    fn fire_rejects_missing_ambiguous_and_listener_alarms_honestly() {
+    fn fire_rejects_missing_and_ambiguous_filters() {
         let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
         let _uid = CallingUidGuard::set(uid as u32);
         registry
@@ -1262,28 +1392,354 @@ mod tests {
             .control(&mut host, MODULE_ID, "fire", &json!({ "package": pkg }))
             .expect_err("ambiguous alarm must fail");
         assert!(matches!(ambiguous, ServiceError::ModuleRejected { .. }));
+    }
+
+    #[test]
+    fn fire_listener_alarm_dispatches_do_alarm_handles_completion_and_cleans_up_node() {
+        let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
+        let _uid = CallingUidGuard::set(uid as u32);
+        registry
+            .attach_live(
+                &mut host,
+                MODULE_ID,
+                Profile::Scripted,
+                &ModuleConfig::default(),
+            )
+            .expect("attach");
 
         let listener = BinderId(crate::host::GUEST_BINDER_TAG | 0x99);
+        let trigger = clock_now_ms(ELAPSED_REALTIME) + 60_000;
         transact_set_alarm(
             &mut host,
             &pkg,
             ELAPSED_REALTIME,
-            50_000,
+            trigger,
             0,
             None,
             Some(listener),
             Some("listener-e"),
             None,
         );
-        let listener_err = registry
+        assert_eq!(host.held_refs(listener), 1);
+        let dynamic_before = host.dynamic_objects();
+
+        let fired = registry
             .control(
                 &mut host,
                 MODULE_ID,
                 "fire",
                 &json!({ "tag": "listener-e" }),
             )
-            .expect_err("listener alarm must fail until J8");
-        assert_eq!(listener_err.code(), "UNSUPPORTED_ANDROID_API");
+            .expect("fire listener alarm");
+        assert_eq!(fired["queued"], true);
+        assert_eq!(fired["delivered"], false);
+        assert_eq!(fired["dropped"], false);
+        assert_eq!(fired["via"], "listener");
+        assert_eq!(fired["completed"], false);
+        assert_eq!(fired["tag"], "listener-e");
+        assert_eq!(fired["type"], "ELAPSED_REALTIME");
+        assert_eq!(fired["early"], true);
+        assert!(fired["early_by_ms"].as_i64().unwrap() > 0);
+        assert_eq!(fired["repeating"], false);
+        assert!(fired["next_trigger_at_ms"].is_null());
+
+        assert!(host.alarm_state().unwrap().lock().unwrap().alarms.is_empty());
+        assert_eq!(host.held_refs(listener), 0);
+        assert!(host.take_released_binders().contains(&listener));
+        assert_eq!(host.dynamic_objects(), dynamic_before + 1);
+
+        let deliveries = host.take_deliveries();
+        let do_alarm = deliveries
+            .iter()
+            .find(|d| d.target == listener)
+            .expect("doAlarm delivery targeting listener");
+        assert_eq!(
+            do_alarm.interface,
+            crate::alarm_manager::ALARM_LISTENER_DESCRIPTOR
+        );
+        assert_eq!(do_alarm.code, crate::alarm_manager::ALARM_LISTENER_DO_ALARM);
+        assert_eq!(do_alarm.method, "doAlarm");
+
+        let mut parcel = do_alarm.data.clone();
+        parcel.set_data_position(0);
+        parcel
+            .enforce_interface(crate::alarm_manager::ALARM_LISTENER_DESCRIPTOR)
+            .expect("interface token");
+        let complete_binder = parcel
+            .read_strong_binder()
+            .expect("read strong binder")
+            .expect("non-null IAlarmCompleteListener");
+        assert_eq!(parcel.data_avail(), 0);
+        assert_eq!(
+            host.descriptor_of(complete_binder),
+            Some(crate::alarm_manager::ALARM_COMPLETE_LISTENER_DESCRIPTOR)
+        );
+
+        let completion = host
+            .take_pending_alarm_completion()
+            .expect("pending completion handle");
+        assert!(!completion.is_completed());
+        assert!(!completion.is_delivered());
+
+        let queued = registry
+            .control(&mut host, MODULE_ID, "events", &json!({}))
+            .expect("events");
+        assert_eq!(queued["events"][0]["queued"], true);
+        assert_eq!(queued["events"][0]["delivered"], false);
+
+        host.report_delivery_outcome(do_alarm, Ok(()));
+        assert!(completion.is_delivered());
+        assert!(!completion.is_dropped());
+        let written = registry
+            .control(&mut host, MODULE_ID, "events", &json!({}))
+            .expect("events");
+        assert_eq!(written["events"][0]["delivered"], true);
+        assert_eq!(written["events"][0]["dropped"], false);
+        assert_eq!(written["events"][0]["completed"], false);
+
+        let mut stranger_req = Parcel::new();
+        stranger_req
+            .write_interface_token(crate::alarm_manager::ALARM_COMPLETE_LISTENER_DESCRIPTOR)
+            .unwrap();
+        stranger_req.write_strong_binder(BinderId(crate::host::GUEST_BINDER_TAG | 0x42));
+        stranger_req.set_data_position(0);
+        let mut stranger_reply = Parcel::new();
+        host.transact(
+            complete_binder,
+            crate::alarm_manager::ALARM_COMPLETE_LISTENER_ALARM_COMPLETE,
+            &mut stranger_req,
+            &mut stranger_reply,
+            0,
+        )
+        .expect("mismatched who returns cleanly");
+        assert!(!completion.is_completed());
+        assert_eq!(host.dynamic_objects(), dynamic_before + 1);
+
+        let mut complete_req = Parcel::new();
+        complete_req
+            .write_interface_token(crate::alarm_manager::ALARM_COMPLETE_LISTENER_DESCRIPTOR)
+            .unwrap();
+        complete_req.write_strong_binder(listener);
+        complete_req.set_data_position(0);
+        let mut complete_reply = Parcel::new();
+        host.transact(
+            complete_binder,
+            crate::alarm_manager::ALARM_COMPLETE_LISTENER_ALARM_COMPLETE,
+            &mut complete_req,
+            &mut complete_reply,
+            0,
+        )
+        .expect("alarmComplete succeeds");
+        complete_reply.set_data_position(0);
+        assert_eq!(complete_reply.read_int32().unwrap(), 0);
+        assert!(completion.is_completed());
+        assert_eq!(completion.who(), Some(listener));
+        assert_eq!(host.dynamic_objects(), dynamic_before);
+        assert!(host.descriptor_of(complete_binder).is_none());
+
+        let events = registry
+            .control(&mut host, MODULE_ID, "events", &json!({}))
+            .expect("events");
+        assert_eq!(events["total"], 1);
+        assert_eq!(events["events"][0]["via"], "listener");
+        assert_eq!(events["events"][0]["completed"], true);
+
+        let mut retry_req = Parcel::new();
+        retry_req
+            .write_interface_token(crate::alarm_manager::ALARM_COMPLETE_LISTENER_DESCRIPTOR)
+            .unwrap();
+        retry_req.write_strong_binder(listener);
+        retry_req.set_data_position(0);
+        let mut retry_reply = Parcel::new();
+        let err = host
+            .transact(
+                complete_binder,
+                crate::alarm_manager::ALARM_COMPLETE_LISTENER_ALARM_COMPLETE,
+                &mut retry_req,
+                &mut retry_reply,
+                0,
+            )
+            .expect_err("completed node must be dropped");
+        assert!(matches!(err, ServiceError::UnknownBinder { .. }));
+    }
+
+    #[test]
+    fn fire_listener_alarm_null_who_stays_incomplete_and_detach_cleans_up_node() {
+        let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
+        let _uid = CallingUidGuard::set(uid as u32);
+        registry
+            .attach_live(
+                &mut host,
+                MODULE_ID,
+                Profile::Scripted,
+                &ModuleConfig::default(),
+            )
+            .expect("attach");
+
+        let listener = BinderId(crate::host::GUEST_BINDER_TAG | 0x9a);
+        transact_set_alarm(
+            &mut host,
+            &pkg,
+            ELAPSED_REALTIME,
+            clock_now_ms(ELAPSED_REALTIME) + 30_000,
+            0,
+            None,
+            Some(listener),
+            Some("detach-listener"),
+            None,
+        );
+        let dynamic_before = host.dynamic_objects();
+
+        registry
+            .control(
+                &mut host,
+                MODULE_ID,
+                "fire",
+                &json!({ "tag": "detach-listener" }),
+            )
+            .expect("fire");
+        let deliveries = host.take_deliveries();
+        let do_alarm = deliveries.iter().find(|d| d.target == listener).unwrap();
+        let mut parcel = do_alarm.data.clone();
+        parcel.set_data_position(0);
+        parcel
+            .enforce_interface(crate::alarm_manager::ALARM_LISTENER_DESCRIPTOR)
+            .unwrap();
+        let complete_binder = parcel.read_strong_binder().unwrap().unwrap();
+        let completion = host.take_pending_alarm_completion().unwrap();
+
+        let mut null_req = Parcel::new();
+        null_req
+            .write_interface_token(crate::alarm_manager::ALARM_COMPLETE_LISTENER_DESCRIPTOR)
+            .unwrap();
+        null_req.write_strong_binder_opt(None);
+        null_req.set_data_position(0);
+        let mut null_reply = Parcel::new();
+        host.transact(
+            complete_binder,
+            crate::alarm_manager::ALARM_COMPLETE_LISTENER_ALARM_COMPLETE,
+            &mut null_req,
+            &mut null_reply,
+            0,
+        )
+        .expect("null who returns cleanly without completing");
+        assert!(!completion.is_completed());
+        assert_eq!(host.dynamic_objects(), dynamic_before + 1);
+
+        registry
+            .detach_live(&mut host, MODULE_ID)
+            .expect("detach cleans up completion nodes");
+        assert!(completion.is_detached());
+        assert!(!completion.is_completed());
+        assert_eq!(host.dynamic_objects(), dynamic_before);
+        assert!(host.descriptor_of(complete_binder).is_none());
+        assert!(host.take_pending_alarm_completion().is_none());
+    }
+
+    #[test]
+    fn fire_listener_alarm_peer_drop_keeps_undelivered_and_wakes_completion() {
+        let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
+        let _uid = CallingUidGuard::set(uid as u32);
+        registry
+            .attach_live(
+                &mut host,
+                MODULE_ID,
+                Profile::Scripted,
+                &ModuleConfig::default(),
+            )
+            .expect("attach");
+
+        let listener = BinderId(crate::host::GUEST_BINDER_TAG | 0x9c);
+        transact_set_alarm(
+            &mut host,
+            &pkg,
+            ELAPSED_REALTIME,
+            clock_now_ms(ELAPSED_REALTIME) + 30_000,
+            0,
+            None,
+            Some(listener),
+            Some("dropped-listener"),
+            None,
+        );
+        let fired = registry
+            .control(
+                &mut host,
+                MODULE_ID,
+                "fire",
+                &json!({ "tag": "dropped-listener" }),
+            )
+            .expect("fire");
+        assert_eq!(fired["queued"], true);
+        assert_eq!(fired["delivered"], false);
+        let completion = host.take_pending_alarm_completion().unwrap();
+        let deliveries = host.take_deliveries();
+        let do_alarm = deliveries.iter().find(|d| d.target == listener).unwrap();
+
+        host.report_delivery_outcome(do_alarm, Err("process 1 has no connection"));
+        assert!(completion.is_dropped());
+        assert!(!completion.is_delivered());
+        assert!(!completion.is_completed());
+        assert_eq!(
+            completion.drop_reason().as_deref(),
+            Some("process 1 has no connection")
+        );
+        let start = std::time::Instant::now();
+        assert!(!completion.wait_bounded(std::time::Duration::from_secs(5)));
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+
+        host.report_delivery_outcome(do_alarm, Ok(()));
+        assert!(!completion.is_delivered());
+
+        let events = registry
+            .control(&mut host, MODULE_ID, "events", &json!({}))
+            .expect("events");
+        let event = &events["events"][0];
+        assert_eq!(event["via"], "listener");
+        assert_eq!(event["queued"], true);
+        assert_eq!(event["delivered"], false);
+        assert_eq!(event["dropped"], true);
+        assert_eq!(event["drop_reason"], "process 1 has no connection");
+        assert_eq!(event["completed"], false);
+    }
+
+    #[test]
+    fn teardown_marks_pending_alarm_completion_detached_without_leaks() {
+        let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
+        let _uid = CallingUidGuard::set(uid as u32);
+        registry
+            .attach_live(
+                &mut host,
+                MODULE_ID,
+                Profile::Scripted,
+                &ModuleConfig::default(),
+            )
+            .expect("attach");
+
+        let listener = BinderId(crate::host::GUEST_BINDER_TAG | 0x9b);
+        transact_set_alarm(
+            &mut host,
+            &pkg,
+            ELAPSED_REALTIME,
+            clock_now_ms(ELAPSED_REALTIME) + 30_000,
+            0,
+            None,
+            Some(listener),
+            Some("teardown-complete"),
+            None,
+        );
+        registry
+            .control(
+                &mut host,
+                MODULE_ID,
+                "fire",
+                &json!({ "tag": "teardown-complete" }),
+            )
+            .expect("fire");
+        let completion = host.take_pending_alarm_completion().unwrap();
+        assert_eq!(host.held_refs(listener), 0);
+        drop(host);
+        assert!(completion.is_detached());
+        assert!(!completion.is_completed());
     }
 
     #[test]
