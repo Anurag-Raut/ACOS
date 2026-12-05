@@ -1626,7 +1626,8 @@ fn matches_data_parts(
         if !schemes.iter().any(|s| s.eq_ignore_ascii_case(data.scheme)) {
             return false;
         }
-        let ssp_matched = scheme_specific_parts.iter().any(|p| p.matches(data.rest));
+        let ssp = uri_decode(data.rest.split_once('#').map_or(data.rest, |(ssp, _)| ssp));
+        let ssp_matched = scheme_specific_parts.iter().any(|p| p.matches(&ssp));
         if !ssp_matched {
             if !authorities.is_empty() {
                 let Some(host) = data.host.as_deref() else {
@@ -1636,9 +1637,7 @@ fn matches_data_parts(
                     return false;
                 }
                 if !paths.is_empty() {
-                    let Some(path) = data.path.as_deref() else {
-                        return false;
-                    };
+                    let path = data.path.as_deref().unwrap_or("");
                     if !paths.iter().any(|p| p.matches(path)) {
                         return false;
                     }
@@ -5898,6 +5897,38 @@ mod tests {
         };
         assert!(check_package("package:com.example"));
         assert!(!check_package("package:com.other"));
+        assert!(check_package("package:com.example#section"));
+        assert!(check_package("package:com%2Eexample"));
+    }
+
+    #[test]
+    fn missing_path_matches_empty_literal_path_only() {
+        let view = |data: &str| IntentFacts {
+            action: Some("android.intent.action.VIEW".into()),
+            data: Some(data.into()),
+            ..Default::default()
+        };
+        let schemes = vec!["https".to_string()];
+        let authorities = vec![DataAuthority {
+            host: Some("example.com".into()),
+            port: -1,
+            wild: false,
+        }];
+        let literal = |path: &str| {
+            vec![DataPattern {
+                pattern: Some(path.into()),
+                kind: 0,
+            }]
+        };
+        let empty = literal("");
+        let slash = literal("/");
+        let check = |paths: &[DataPattern], data: &str| {
+            matches_data_parts(&schemes, &[], &[], &authorities, paths, &view(data))
+        };
+        assert!(check(&empty, "https://example.com"));
+        assert!(!check(&slash, "https://example.com"));
+        assert!(check(&slash, "https://example.com/"));
+        assert!(!check(&empty, "https://example.com/"));
     }
 
     #[test]
