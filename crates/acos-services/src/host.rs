@@ -1330,6 +1330,17 @@ impl ServiceHost {
     /// long-lived peer).
     pub fn release_all_refs(&mut self) -> Vec<BinderId> {
         let mut held: Vec<BinderId> = Vec::new();
+        if let Some(alarm) = &self.alarm {
+            let mut state = alarm
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = state.refs.release_all();
+            for id in state.refs.drain_released() {
+                if !held.contains(&id) {
+                    held.push(id);
+                }
+            }
+        }
         for entry in self.entries.values_mut() {
             if let Some(object) = entry.object.as_mut() {
                 held.extend(object.release_all_refs());
@@ -1337,18 +1348,6 @@ impl ServiceHost {
         }
         for object in self.dynamic.values_mut() {
             held.extend(object.release_all_refs());
-        }
-        if let Some(alarm) = &self.alarm {
-            let mut state = alarm
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut pending = state.refs.release_all();
-            for id in state.refs.drain_released() {
-                if !held.contains(&id) && !pending.contains(&id) {
-                    pending.push(id);
-                }
-            }
-            held.extend(pending);
         }
         for id in &held {
             self.release_binder(*id);
