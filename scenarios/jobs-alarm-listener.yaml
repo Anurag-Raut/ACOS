@@ -77,11 +77,11 @@ steps:
           early: true
           repeating: false
   - wait_for:
-      selector: {id: counters, text: {contains: "listener_fired=1"}}
+      selector: {id: counters, text: {contains: "listener_fired=1 next_alarm_changed="}}
       timeout_ms: 8000
   - assert_text:
       selector: {id: counters}
-      text: {contains: "listener_fired=1"}
+      text: {contains: "listener_fired=1 next_alarm_changed="}
   - service_ctl:
       module: system.jobs
       op: list

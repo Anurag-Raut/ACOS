@@ -248,6 +248,9 @@ struct AlarmCompletionInner {
     completed: bool,
     who: Option<BinderId>,
     detached: bool,
+    delivered: bool,
+    dropped: bool,
+    drop_reason: Option<String>,
 }
 
 #[derive(Debug)]
@@ -283,11 +286,63 @@ impl AlarmCompletion {
         let Some(who_id) = who else {
             return false;
         };
+        if who_id != self.expected_listener {
+            return false;
+        }
         let mut inner = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         inner.completed = true;
+        inner.delivered = true;
         inner.who = Some(who_id);
         self.cv.notify_all();
         true
+    }
+
+    pub fn mark_delivered(&self) {
+        let mut inner = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !inner.dropped {
+            inner.delivered = true;
+        }
+        self.cv.notify_all();
+    }
+
+    pub fn mark_dropped(&self, reason: impl Into<String>) {
+        let mut inner = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !inner.delivered {
+            inner.dropped = true;
+            inner.drop_reason = Some(reason.into());
+        }
+        self.cv.notify_all();
+    }
+
+    #[must_use]
+    pub fn is_delivered(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .delivered
+    }
+
+    #[must_use]
+    pub fn is_dropped(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .dropped
+    }
+
+    #[must_use]
+    pub fn drop_reason(&self) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drop_reason
+            .clone()
+    }
+
+    #[must_use]
+    pub fn is_settled(&self) -> bool {
+        let inner = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.completed || inner.detached || inner.dropped
     }
 
     pub fn mark_detached(&self) {
@@ -321,7 +376,7 @@ impl AlarmCompletion {
     pub fn wait_bounded(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut inner = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        while !inner.completed && !inner.detached {
+        while !inner.completed && !inner.detached && !inner.dropped {
             let now = Instant::now();
             if now >= deadline {
                 break;
@@ -1381,5 +1436,65 @@ mod tests {
         let parsed = alarm_clock_arg(Some(&Value::TypedObject(decoded))).unwrap();
         assert_eq!(parsed.trigger_at_ms, 9_000);
         assert_eq!(alarm_state.lock().unwrap().alarms.len(), 1);
+    }
+
+    fn alarm_complete(node: &mut AlarmCompleteListenerNode, who: Option<BinderId>) -> bool {
+        let mut data = Parcel::new();
+        data.write_strong_binder_opt(who);
+        data.set_data_position(0);
+        let mut reply = Parcel::new();
+        node.raw_transact(
+            ALARM_COMPLETE_LISTENER_DESCRIPTOR,
+            ALARM_COMPLETE_LISTENER_ALARM_COMPLETE,
+            &mut data,
+            &mut reply,
+        )
+        .expect("alarmComplete")
+    }
+
+    #[test]
+    fn alarm_complete_requires_who_to_match_the_fired_listener() {
+        let listener = BinderId(0x4000_0000_0000_0099);
+        let stranger = BinderId(0x4000_0000_0000_0042);
+        let completion = Arc::new(AlarmCompletion::new(7, listener));
+        let mut node = AlarmCompleteListenerNode::new(Arc::clone(&completion));
+
+        assert!(alarm_complete(&mut node, None));
+        assert!(!completion.is_completed());
+        assert!(!node.finished());
+
+        assert!(alarm_complete(&mut node, Some(stranger)));
+        assert!(!completion.is_completed());
+        assert!(!node.finished());
+        assert_eq!(completion.who(), None);
+
+        assert!(alarm_complete(&mut node, Some(listener)));
+        assert!(completion.is_completed());
+        assert!(completion.is_delivered());
+        assert!(node.finished());
+        assert_eq!(completion.who(), Some(listener));
+    }
+
+    #[test]
+    fn alarm_completion_tracks_delivery_and_drop_outcomes() {
+        let listener = BinderId(0x4000_0000_0000_0099);
+        let delivered = AlarmCompletion::new(1, listener);
+        assert!(!delivered.is_delivered());
+        assert!(!delivered.is_dropped());
+        delivered.mark_delivered();
+        assert!(delivered.is_delivered());
+        delivered.mark_dropped("late");
+        assert!(!delivered.is_dropped());
+        assert!(!delivered.is_settled());
+
+        let dropped = AlarmCompletion::new(2, listener);
+        dropped.mark_dropped("no connection");
+        assert!(dropped.is_dropped());
+        assert!(!dropped.is_delivered());
+        assert_eq!(dropped.drop_reason().as_deref(), Some("no connection"));
+        assert!(dropped.is_settled());
+        let start = Instant::now();
+        assert!(!dropped.wait_bounded(Duration::from_secs(5)));
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }
