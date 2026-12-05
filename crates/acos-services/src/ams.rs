@@ -2985,6 +2985,21 @@ impl AmsState {
         code: i32,
         fill_in: crate::pending_intent::FillIn<'_>,
     ) -> Result<crate::pending_intent::SendEvidence> {
+        self.send_pending_intent_with_system_extras(binder, code, fill_in, &BTreeMap::new())
+    }
+
+    /// [`Self::send_pending_intent_with_fill_in`] plus extras the system itself
+    /// attaches to every delivered intent, such as `AlarmManagerService`'s
+    /// `EXTRA_ALARM_COUNT`. They are applied after the stored extras and the
+    /// fill-in merge and regardless of `FLAG_IMMUTABLE`, while the caller's
+    /// fill-in keeps its immutability protection unchanged.
+    pub fn send_pending_intent_with_system_extras(
+        &mut self,
+        binder: u64,
+        code: i32,
+        fill_in: crate::pending_intent::FillIn<'_>,
+        system_extras: &BTreeMap<String, Extra>,
+    ) -> Result<crate::pending_intent::SendEvidence> {
         let Some(record) = self.intent_senders.record_cloned(binder) else {
             return Err(ServiceError::BadRequest {
                 interface: "android.content.IIntentSender".into(),
@@ -3015,6 +3030,9 @@ impl AmsState {
                 if let Some(fill_in) = fill_in.intent() {
                     changes = intent.fill_in(fill_in, record.flags);
                 }
+            }
+            for (key, value) in system_extras {
+                intent.extras.insert(key.clone(), value.clone());
             }
             merged.push((intent, changes));
         }

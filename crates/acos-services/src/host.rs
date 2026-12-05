@@ -1338,6 +1338,18 @@ impl ServiceHost {
         for object in self.dynamic.values_mut() {
             held.extend(object.release_all_refs());
         }
+        if let Some(alarm) = &self.alarm {
+            let mut state = alarm
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut pending = state.refs.release_all();
+            for id in state.refs.drain_released() {
+                if !held.contains(&id) && !pending.contains(&id) {
+                    pending.push(id);
+                }
+            }
+            held.extend(pending);
+        }
         for id in &held {
             self.release_binder(*id);
         }
