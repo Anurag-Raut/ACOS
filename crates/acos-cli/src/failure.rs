@@ -46,7 +46,11 @@ pub fn map_art_code(code: &str) -> ErrorCode {
         // Deadlines and missing fresh evidence (including input published to
         // the guest channel whose ack later failed, so callers treat its guest
         // effect as ambiguous and issue a compensating release).
-        "TIMEOUT" | "NO_ACTIVITY_RESUMED" | "INPUT_PUBLISHED_ACK_FAILED" => ErrorCode::Timeout,
+        "TIMEOUT"
+        | "NO_ACTIVITY_RESUMED"
+        | "INPUT_PUBLISHED_ACK_FAILED"
+        | "JOB_START_TIMEOUT"
+        | "JOB_STOP_TIMEOUT" => ErrorCode::Timeout,
         "NO_LIVE_FRAME" | "NO_FRESH_FRAME" | "POST_RESUME_NOT_READY" => ErrorCode::NoFreshFrame,
         // Guest-visible crashes (ART's own fatal reports).
         "ART_CRASH" | "ART_FATAL_CHECK" | "ART_FATAL_LOG" => ErrorCode::AppCrashed,

@@ -2294,6 +2294,11 @@ pub(crate) fn launch_session(
                 while let Some((id, request)) = peer_control.take() {
                     let reply = service_request(peer, &mut peer_registry, &request);
                     let guest_commands = peer.host_mut().drain_guest_commands();
+                    let job_wait = reply
+                        .get("value")
+                        .and_then(|v| v.get("_pending_exec_id"))
+                        .and_then(|v| v.as_u64())
+                        .and_then(|exec_id| peer.host_mut().job_exec_wait(exec_id));
                     let alarm_completion = peer.host_mut().take_pending_alarm_completion();
                     let debug_reply = reply.to_string();
                     // Send spawn requests before waking the launcher so a
@@ -2315,6 +2320,7 @@ pub(crate) fn launch_session(
                         ServiceControlReply {
                             reply,
                             guest_commands,
+                            job_wait,
                             alarm_completion,
                         },
                     ) {
@@ -10668,97 +10674,165 @@ fn interactive_serve(
                     Some(ServiceControlReply {
                         mut reply,
                         guest_commands,
+                        job_wait,
                         alarm_completion,
                     }) => {
-                        let reply_ok = reply
-                            .get("ok")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        let hot_uid = reply
-                            .as_object_mut()
-                            .and_then(|obj| obj.remove("_hot_extra_uid"))
-                            .and_then(|v| v.as_i64())
-                            .map(|u| u as i32);
-                        if reply_ok {
-                            if let Some(completion) = alarm_completion.as_ref() {
-                                let _ = wait_for_alarm_completion(
-                                    completion,
-                                    child,
-                                    frame_wait.min(Duration::from_secs(5)),
-                                );
-                                let snapshot = completion.delivery_snapshot();
-                                if let Some(value) =
-                                    reply.get_mut("value").and_then(|v| v.as_object_mut())
-                                {
-                                    value.insert(
-                                        "completed".into(),
-                                        serde_json::json!(snapshot.completed),
+                        let reply = if let (Some(waiter), Some(exec_id)) = (
+                            job_wait,
+                            reply
+                                .get("value")
+                                .and_then(|v| v.get("_pending_exec_id"))
+                                .and_then(|v| v.as_u64()),
+                        ) {
+                            let job_ctl_op = reply
+                                .get("value")
+                                .and_then(|v| v.get("_kind"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("run")
+                                .to_string();
+                            let timeout_ms = reply
+                                .get("value")
+                                .and_then(|v| v.get("_wait_timeout_ms"))
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(acos_services::job_bind::DEFAULT_START_TIMEOUT_MS);
+                            let mut timed_out = true;
+                            let mut guest_exited = false;
+                            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+                            loop {
+                                let remaining =
+                                    deadline.saturating_duration_since(Instant::now());
+                                if remaining.is_zero() {
+                                    break;
+                                }
+                                let slice = remaining.min(Duration::from_millis(50));
+                                let status = waiter.wait_timeout(slice);
+                                if status.settled {
+                                    timed_out = false;
+                                    guest_exited = status.guest_exited;
+                                    break;
+                                }
+                                if child.try_wait().ok().flatten().is_some() {
+                                    timed_out = false;
+                                    guest_exited = true;
+                                    break;
+                                }
+                            }
+                            let finalize_req = serde_json::json!({
+                                "op": "finalize_job_exec",
+                                "exec_id": exec_id,
+                                "ctl_op": job_ctl_op,
+                                "timed_out": timed_out,
+                                "guest_exited": guest_exited,
+                            });
+                            match control.submit(finalize_req, Duration::from_secs(10)) {
+                                Some(ServiceControlReply {
+                                    reply: final_reply, ..
+                                }) => final_reply,
+                                None => serde_json::json!({
+                                    "ok": false,
+                                    "cmd": "services",
+                                    "code": "SERVICE_CONTROL_TIMEOUT",
+                                    "error": "the peer thread did not answer finalize_job_exec within 10 s",
+                                }),
+                            }
+                        } else {
+                            let reply_ok = reply
+                                .get("ok")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            let hot_uid = reply
+                                .as_object_mut()
+                                .and_then(|obj| obj.remove("_hot_extra_uid"))
+                                .and_then(|v| v.as_i64())
+                                .map(|u| u as i32);
+                            if reply_ok {
+                                if let Some(completion) = alarm_completion.as_ref() {
+                                    let _ = wait_for_alarm_completion(
+                                        completion,
+                                        child,
+                                        frame_wait.min(Duration::from_secs(5)),
                                     );
-                                    value.insert(
-                                        "delivered".into(),
-                                        serde_json::json!(snapshot.delivered),
-                                    );
-                                    value.insert(
-                                        "dropped".into(),
-                                        serde_json::json!(snapshot.dropped),
-                                    );
-                                    if let Some(reason) = snapshot.drop_reason {
+                                    let snapshot = completion.delivery_snapshot();
+                                    if let Some(value) =
+                                        reply.get_mut("value").and_then(|v| v.as_object_mut())
+                                    {
                                         value.insert(
-                                            "delivery_error".into(),
-                                            serde_json::json!(reason),
+                                            "completed".into(),
+                                            serde_json::json!(snapshot.completed),
+                                        );
+                                        value.insert(
+                                            "delivered".into(),
+                                            serde_json::json!(snapshot.delivered),
+                                        );
+                                        value.insert(
+                                            "dropped".into(),
+                                            serde_json::json!(snapshot.dropped),
+                                        );
+                                        if let Some(reason) = snapshot.drop_reason {
+                                            value.insert(
+                                                "delivery_error".into(),
+                                                serde_json::json!(reason),
+                                            );
+                                        }
+                                    }
+                                }
+                                if let Some(mut extra) = hot_staged_extra {
+                                    extra.uid = hot_uid;
+                                    secondary.register_hot_extra(extra);
+                                } else if svc_op == "attach"
+                                    && svc_id == acos_services::modules::settings::MODULE_ID
+                                {
+                                    if let Some(uid) = hot_uid {
+                                        secondary.update_package_uid(
+                                            acos_services::modules::settings::SETTINGS_PACKAGE,
+                                            uid,
                                         );
                                     }
                                 }
-                            }
-                            if let Some(mut extra) = hot_staged_extra {
-                                extra.uid = hot_uid;
-                                secondary.register_hot_extra(extra);
-                            } else if svc_op == "attach"
-                                && svc_id == acos_services::modules::settings::MODULE_ID
-                            {
-                                if let Some(uid) = hot_uid {
-                                    secondary.update_package_uid(
+                                if svc_op == "detach"
+                                    && svc_id == acos_services::modules::settings::MODULE_ID
+                                {
+                                    secondary.remove_package(
                                         acos_services::modules::settings::SETTINGS_PACKAGE,
-                                        uid,
                                     );
                                 }
-                            }
-                            if svc_op == "detach"
-                                && svc_id == acos_services::modules::settings::MODULE_ID
-                            {
-                                secondary.remove_package(
-                                    acos_services::modules::settings::SETTINGS_PACKAGE,
-                                );
-                            }
-                            if svc_op == "replay_intent" {
-                                let g0 = replay_g0.unwrap_or(0);
-                                drain_pending_spawns(
-                                    Some((&pending_spawns, secondary)),
-                                    probe_state,
-                                    &live.compositor,
-                                );
-                                let deadline =
-                                    Instant::now() + frame_wait.min(Duration::from_secs(5));
-                                let mut frame_advanced = false;
-                                while Instant::now() < deadline {
+                                if svc_op == "replay_intent" {
+                                    let g0 = replay_g0.unwrap_or(0);
                                     drain_pending_spawns(
                                         Some((&pending_spawns, secondary)),
                                         probe_state,
                                         &live.compositor,
                                     );
-                                    if latest_generation(live) > g0 {
-                                        frame_advanced = true;
-                                        break;
+                                    let deadline =
+                                        Instant::now() + frame_wait.min(Duration::from_secs(5));
+                                    let mut frame_advanced = false;
+                                    while Instant::now() < deadline {
+                                        drain_pending_spawns(
+                                            Some((&pending_spawns, secondary)),
+                                            probe_state,
+                                            &live.compositor,
+                                        );
+                                        if latest_generation(live) > g0 {
+                                            frame_advanced = true;
+                                            break;
+                                        }
+                                        std::thread::sleep(Duration::from_millis(15));
                                     }
-                                    std::thread::sleep(Duration::from_millis(15));
-                                }
-                                if let Some(obj) = reply.as_object_mut() {
-                                    // Frame advance only: a session-wide frame after the replay, not
-                                    // proof the replayed activity is visible or settled (ADR-0032).
-                                    obj.insert("frame_advanced".into(), serde_json::json!(frame_advanced));
+                                    if let Some(obj) = reply.as_object_mut() {
+                                        obj.insert(
+                                            "frame_advanced".into(),
+                                            serde_json::json!(frame_advanced),
+                                        );
+                                    }
                                 }
                             }
-                        }
+                            reply
+                        };
+                        let mut reply = reply;
+                        let reply_ok = reply
+                            .get("ok")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
                         if reply_ok && !guest_commands.is_empty() {
                             let mut dispatch_err: Option<serde_json::Value> = None;
                             for command in &guest_commands {
@@ -12272,6 +12346,7 @@ fn meta_spec(entries: &[acos_services::pms::MetaDataEntry]) -> String {
 struct ServiceControlReply {
     reply: serde_json::Value,
     guest_commands: Vec<acos_services::GuestCommand>,
+    job_wait: Option<acos_services::job_bind::JobExecWait>,
     alarm_completion: Option<Arc<acos_services::alarm_manager::AlarmCompletion>>,
 }
 
@@ -12770,6 +12845,53 @@ fn service_request(
                     "modules": modules.verdict_modules(),
                 })
             })
+        }
+        "finalize_job_exec" => {
+            let Some(exec_id) = request.get("exec_id").and_then(|v| v.as_u64()) else {
+                return serde_json::json!({
+                    "ok": false, "cmd": "services", "op": "finalize_job_exec", "code": "BAD_REQUEST",
+                    "error": "finalize_job_exec needs integer `exec_id`",
+                });
+            };
+            let ctl_op = request
+                .get("ctl_op")
+                .and_then(|v| v.as_str())
+                .unwrap_or("run");
+            let timed_out = request
+                .get("timed_out")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let guest_exited = request
+                .get("guest_exited")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            match acos_services::modules::jobs::finalize_exec(
+                peer.host_mut(),
+                exec_id,
+                ctl_op,
+                timed_out,
+                guest_exited,
+            ) {
+                Ok(value) => Ok(serde_json::json!({
+                    "id": acos_services::modules::jobs::MODULE_ID,
+                    "op": ctl_op,
+                    "value": value,
+                    "attached": modules.attached().iter().map(|(id, profile)| serde_json::json!({
+                        "id": id,
+                        "profile": profile.as_str(),
+                    })).collect::<Vec<_>>(),
+                    "modules": modules.verdict_modules(),
+                })),
+                Err(error) => {
+                    return serde_json::json!({
+                        "ok": false,
+                        "cmd": "services",
+                        "op": ctl_op,
+                        "code": error.code(),
+                        "error": error.to_string(),
+                    });
+                }
+            }
         }
         other => {
             return serde_json::json!({
@@ -15730,6 +15852,7 @@ mod service_control_hot_attach_tests {
                 ServiceControlReply {
                     reply: serde_json::json!({"ok": true}),
                     guest_commands: Vec::new(),
+                    job_wait: None,
                     alarm_completion: None,
                 },
             ))
@@ -15783,6 +15906,7 @@ mod service_control_hot_attach_tests {
                 ServiceControlReply {
                     reply: serde_json::json!({"ok": true, "echo": req}),
                     guest_commands: Vec::new(),
+                    job_wait: None,
                     alarm_completion: None,
                 },
             )
@@ -15885,6 +16009,7 @@ mod service_control_hot_attach_tests {
             ServiceControlReply {
                 reply: reply.clone(),
                 guest_commands: Vec::new(),
+                job_wait: None,
                 alarm_completion: None,
             },
         );
