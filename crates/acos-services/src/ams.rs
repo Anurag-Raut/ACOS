@@ -1666,24 +1666,30 @@ fn matches_data_parts(
 /// `IntentFilter.findMatchingType` for one filter type: `*/*` matches
 /// anything, `x/*` matches every subtype of `x`.
 fn mime_matches(filter: &str, intent: &str) -> bool {
-    if filter == intent {
+    if filter == intent || intent == "*/*" || filter == "*" || filter == "*/*" {
         return true;
     }
-    let Some((filter_major, filter_minor)) = filter.split_once('/') else {
-        if filter == "*" {
-            return true;
-        }
-        return intent
-            .split_once('/')
-            .is_some_and(|(intent_major, _)| intent_major == filter);
-    };
-    if filter_major == "*" && filter_minor == "*" {
-        return true;
-    }
-    let Some((intent_major, _)) = intent.split_once('/') else {
+    let Some((intent_major, intent_minor)) = intent.split_once('/') else {
         return false;
     };
-    filter_minor == "*" && filter_major == intent_major
+    if intent_major.is_empty() {
+        return false;
+    }
+    if filter == intent_major {
+        return true;
+    }
+    if intent_minor == "*"
+        && filter
+            .split_once('/')
+            .is_some_and(|(filter_major, _)| filter_major == intent_major)
+    {
+        return true;
+    }
+    filter
+        .split_once('/')
+        .is_some_and(|(filter_major, filter_minor)| {
+            filter_minor == "*" && filter_major == intent_major
+        })
 }
 
 /// `PatternMatcher.PATTERN_SIMPLE_GLOB`, exactly as
@@ -3480,12 +3486,7 @@ impl AmsState {
         result_data: Option<String>,
     ) -> Result<i32> {
         if result_to != 0 {
-            return Err(ServiceError::UnsupportedAndroidApi {
-                interface: "android.app.IActivityManager".into(),
-                code: 14,
-                method: "sendOrderedBroadcast (ordered delivery needs sequential receivers,                          getResultCode/getResultData and abortBroadcast; this host delivers                          broadcast receivers in parallel)"
-                    .into(),
-            });
+            return Err(ordered_broadcast_unsupported());
         }
         // A sticky broadcast is `broadcastIntent(..., sticky = true)`, which
         // arrives with `FLAG_RECEIVER_STICKY`-style semantics only through the
@@ -3759,6 +3760,15 @@ fn enforce_protected_broadcast(intent: &IntentFacts) -> Result<()> {
     })
 }
 
+fn ordered_broadcast_unsupported() -> ServiceError {
+    ServiceError::UnsupportedAndroidApi {
+        interface: "android.app.IActivityManager".into(),
+        code: 14,
+        method: "sendOrderedBroadcast (ordered delivery needs sequential receivers,                          getResultCode/getResultData and abortBroadcast; this host delivers                          broadcast receivers in parallel)"
+            .into(),
+    }
+}
+
 pub fn dispatch_with_caller(
     state: &mut AmsState,
     interface: &str,
@@ -3950,6 +3960,9 @@ pub fn dispatch_with_caller(
             let sticky = matches!(value(sticky_index), Some(Value::Bool(true)));
             enforce_protected_broadcast(&intent)?;
             if sticky {
+                if result_to != 0 {
+                    return Err(ordered_broadcast_unsupported());
+                }
                 state.set_sticky_broadcast(intent.clone());
             }
             let count = state.broadcast(&intent, result_to, result_code, result_data)?;
@@ -5330,6 +5343,13 @@ mod tests {
         assert!(mime_matches("image/*", "image/png"));
         assert!(mime_matches("image/png", "image/png"));
         assert!(!mime_matches("image/png", "image/jpeg"));
+        assert!(mime_matches("image", "*/*"));
+        assert!(mime_matches("image/png", "*/*"));
+        assert!(mime_matches("image", "image/*"));
+        assert!(mime_matches("image/png", "image/*"));
+        assert!(!mime_matches("video/mp4", "image/*"));
+        assert!(!mime_matches("image", "video/*"));
+        assert!(!mime_matches("image", "video/mp4"));
         let filter = ReceiverFilter {
             actions: vec!["dev.acos.SHARE".into()],
             data_types: vec!["image".into()],
@@ -5412,6 +5432,45 @@ mod tests {
         assert_eq!(sticky_word(&receiver), 1);
         receiver.initial_sticky = false;
         assert_eq!(sticky_word(&receiver), 0);
+    }
+
+    #[test]
+    fn ordered_sticky_broadcast_is_refused_without_touching_sticky_store() {
+        let mut state = AmsState::new();
+        let mut stored = IntentFacts::action("dev.acos.STICKY");
+        stored.extras.insert("v".into(), Extra::Int(1));
+        state.set_sticky_broadcast(stored.clone());
+        let mut ordered = IntentFacts::action("dev.acos.STICKY");
+        ordered.extras.insert("v".into(), Extra::Int(2));
+        let mut args = vec![Value::Int(0); 13];
+        args[1] = Value::TypedObject(ordered.to_parcelable());
+        args[3] = Value::Binder(Some(acos_parcel::BinderId(77)));
+        args[11] = Value::Bool(true);
+        let err = dispatch(
+            &mut state,
+            "android.app.IActivityManager",
+            &ams_method("broadcastIntent"),
+            &args,
+        )
+        .expect_err("ordered sticky broadcast must be refused");
+        assert!(matches!(err, ServiceError::UnsupportedAndroidApi { .. }));
+        let filter = ReceiverFilter {
+            actions: vec!["dev.acos.STICKY".into()],
+            ..ReceiverFilter::default()
+        };
+        assert_eq!(state.matching_sticky_broadcasts(&filter), vec![stored]);
+        let mut unordered = IntentFacts::action("dev.acos.STICKY");
+        unordered.extras.insert("v".into(), Extra::Int(3));
+        args[1] = Value::TypedObject(unordered.to_parcelable());
+        args[3] = Value::Int(0);
+        dispatch(
+            &mut state,
+            "android.app.IActivityManager",
+            &ams_method("broadcastIntent"),
+            &args,
+        )
+        .expect("unordered sticky broadcast is stored");
+        assert_eq!(state.matching_sticky_broadcasts(&filter), vec![unordered]);
     }
 
     #[test]
