@@ -18,7 +18,8 @@
 //!   `SCHEDULE_EXACT_ALARM` gate Android 14 applies to apps targeting 33+ is
 //!   not enforced here, so exact alarms are accepted.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use acos_aidl::MethodInfo;
 use acos_parcel::BinderId;
@@ -59,6 +60,10 @@ pub const MAX_ALARMS_PER_UID: usize = 500;
 const NEXT_ALARM_CLOCK_INTENT_FLAGS: i32 = 0x2000_0000 | 0x0100_0000;
 
 const DESCRIPTOR: &str = "android.app.IAlarmManager";
+pub const ALARM_LISTENER_DESCRIPTOR: &str = "android.app.IAlarmListener";
+pub const ALARM_COMPLETE_LISTENER_DESCRIPTOR: &str = "android.app.IAlarmCompleteListener";
+pub const ALARM_LISTENER_DO_ALARM: u32 = 1;
+pub const ALARM_COMPLETE_LISTENER_ALARM_COMPLETE: u32 = 1;
 
 /// `AlarmManager.AlarmClockInfo`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,6 +241,175 @@ impl AlarmState {
         self.announced_clock = now;
         true
     }
+}
+
+#[derive(Debug, Default)]
+struct AlarmCompletionInner {
+    completed: bool,
+    who: Option<BinderId>,
+    detached: bool,
+}
+
+#[derive(Debug)]
+pub struct AlarmCompletion {
+    alarm_id: u64,
+    expected_listener: BinderId,
+    state: Mutex<AlarmCompletionInner>,
+    cv: Condvar,
+}
+
+impl AlarmCompletion {
+    #[must_use]
+    pub fn new(alarm_id: u64, expected_listener: BinderId) -> Self {
+        Self {
+            alarm_id,
+            expected_listener,
+            state: Mutex::new(AlarmCompletionInner::default()),
+            cv: Condvar::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn alarm_id(&self) -> u64 {
+        self.alarm_id
+    }
+
+    #[must_use]
+    pub fn expected_listener(&self) -> BinderId {
+        self.expected_listener
+    }
+
+    pub fn mark_completed(&self, who: Option<BinderId>) -> bool {
+        let Some(who_id) = who else {
+            return false;
+        };
+        let mut inner = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.completed = true;
+        inner.who = Some(who_id);
+        self.cv.notify_all();
+        true
+    }
+
+    pub fn mark_detached(&self) {
+        let mut inner = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.detached = true;
+        self.cv.notify_all();
+    }
+
+    #[must_use]
+    pub fn is_completed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .completed
+    }
+
+    #[must_use]
+    pub fn who(&self) -> Option<BinderId> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).who
+    }
+
+    #[must_use]
+    pub fn is_detached(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .detached
+    }
+
+    #[must_use]
+    pub fn wait_bounded(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut inner = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while !inner.completed && !inner.detached {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (guard, _) = self
+                .cv
+                .wait_timeout(inner, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner);
+            inner = guard;
+        }
+        inner.completed
+    }
+}
+
+pub struct AlarmCompleteListenerNode {
+    completion: Arc<AlarmCompletion>,
+    finished: bool,
+}
+
+impl AlarmCompleteListenerNode {
+    #[must_use]
+    pub fn new(completion: Arc<AlarmCompletion>) -> Self {
+        Self {
+            completion,
+            finished: false,
+        }
+    }
+}
+
+impl Drop for AlarmCompleteListenerNode {
+    fn drop(&mut self) {
+        if !self.completion.is_completed() {
+            self.completion.mark_detached();
+        }
+    }
+}
+
+impl ServiceObject for AlarmCompleteListenerNode {
+    fn call(
+        &mut self,
+        interface: &str,
+        method: &MethodInfo,
+        _args: &[Value],
+    ) -> Result<CallResult> {
+        Err(unsupported(interface, method))
+    }
+
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        code: u32,
+        data: &mut acos_parcel::Parcel,
+        reply: &mut acos_parcel::Parcel,
+    ) -> Result<bool> {
+        if interface != ALARM_COMPLETE_LISTENER_DESCRIPTOR
+            || code != ALARM_COMPLETE_LISTENER_ALARM_COMPLETE
+        {
+            return Ok(false);
+        }
+        let who = data.read_strong_binder().map_err(ServiceError::Parcel)?;
+        if self.completion.mark_completed(who) {
+            self.finished = true;
+        }
+        reply.reset();
+        crate::exception::write_no_exception(reply);
+        Ok(true)
+    }
+
+    fn finished(&self) -> bool {
+        self.finished
+    }
+}
+
+pub fn build_do_alarm_delivery(
+    listener: BinderId,
+    complete_listener: BinderId,
+) -> Result<crate::host::PendingDelivery> {
+    let mut data = acos_parcel::Parcel::new();
+    data.write_interface_token(ALARM_LISTENER_DESCRIPTOR)
+        .map_err(ServiceError::Parcel)?;
+    data.write_strong_binder(complete_listener);
+    Ok(crate::host::PendingDelivery {
+        target: listener,
+        interface: ALARM_LISTENER_DESCRIPTOR.to_string(),
+        code: ALARM_LISTENER_DO_ALARM,
+        method: "doAlarm".to_string(),
+        data,
+    })
 }
 
 #[must_use]

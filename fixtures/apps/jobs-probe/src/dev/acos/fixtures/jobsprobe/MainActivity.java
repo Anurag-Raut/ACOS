@@ -12,6 +12,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.os.BatteryManager;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.util.Log;
 import android.widget.TextView;
 
@@ -26,6 +27,7 @@ public class MainActivity extends Activity {
     static final String TAG = "AcosJobsProbe";
     static volatile int jobsRan;
     static volatile int alarmsFired;
+    static volatile int listenerFired;
     static volatile int nextAlarmChanged;
     private static volatile MainActivity active;
 
@@ -50,6 +52,7 @@ public class MainActivity extends Activity {
     private void refreshCounters() {
         ((TextView) findViewById(R.id.counters)).setText(
                 "jobs_ran=" + jobsRan + " alarms_fired=" + alarmsFired
+                        + " listener_fired=" + listenerFired
                         + " next_alarm_changed=" + nextAlarmChanged);
     }
 
@@ -152,6 +155,15 @@ public class MainActivity extends Activity {
             long trigger = System.currentTimeMillis() + 3_600_000L;
             am.set(AlarmManager.RTC, trigger, pi(8, "alarm-d"));
             show("alarm_d=set trigger=" + trigger);
+        });
+        findViewById(R.id.alarm_e).setOnClickListener(v -> {
+            long trigger = SystemClock.elapsedRealtime() + 3_600_000L;
+            am.set(AlarmManager.ELAPSED_REALTIME, trigger, "alarm-e", () -> {
+                listenerFired++;
+                Log.i(TAG, "LISTENER-FIRED alarm-e");
+                notifyCountersChanged();
+            }, null);
+            show("alarm_e=set trigger=" + trigger);
         });
         findViewById(R.id.alarm_clock).setOnClickListener(v -> {
             clockTrigger = System.currentTimeMillis() + 3_600_000L;

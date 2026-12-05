@@ -743,6 +743,7 @@ pub struct ServiceHost {
     alarm: Option<std::sync::Arc<std::sync::Mutex<crate::alarm_manager::AlarmState>>>,
     picker: Option<std::sync::Arc<std::sync::Mutex<crate::picker_provider::PickerRegistry>>>,
     battery: Option<std::sync::Arc<std::sync::Mutex<crate::modules::battery::BatteryState>>>,
+    pending_alarm_completion: Option<std::sync::Arc<crate::alarm_manager::AlarmCompletion>>,
 }
 
 /// One typed host → guest command queued via [`ServiceHost::push_guest_command`]
@@ -858,6 +859,7 @@ impl ServiceHost {
             alarm: None,
             picker: None,
             battery: None,
+            pending_alarm_completion: None,
         }
     }
 
@@ -1932,6 +1934,19 @@ impl ServiceHost {
         for id in released {
             self.release_binder(id);
         }
+    }
+
+    pub fn set_pending_alarm_completion(
+        &mut self,
+        completion: Option<std::sync::Arc<crate::alarm_manager::AlarmCompletion>>,
+    ) {
+        self.pending_alarm_completion = completion;
+    }
+
+    pub fn take_pending_alarm_completion(
+        &mut self,
+    ) -> Option<std::sync::Arc<crate::alarm_manager::AlarmCompletion>> {
+        self.pending_alarm_completion.take()
     }
 
     /// Publish the compositor-client state so process teardown drops the dead
@@ -3061,7 +3076,7 @@ impl ServiceHost {
                 Vec::new()
             };
             if finished {
-                self.dynamic.remove(&binder.0);
+                self.drop_dynamic_node(binder);
             }
             self.deliveries.append(&mut raw_deliveries);
             for id in raw_retained.drain(..) {
