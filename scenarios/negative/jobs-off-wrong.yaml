@@ -1,0 +1,46 @@
+version: 1
+name: negative-jobs-off-wrong
+description: >-
+  With system.jobs off (default), calling service_ctl system.jobs list must be
+  rejected rather than succeeding.
+app: fixtures/build/apps/jobs-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+services:
+  - id: system.jobs
+    profile: off
+expectation: non_pass
+expectation_reason: >-
+  Calling service_ctl on system.jobs while its profile is off must be rejected
+  with INVALID_ARGUMENT / SERVICE_MODULE_REJECTED rather than returning fake
+  success.
+expect_error: {code: INVALID_ARGUMENT}
+budgets:
+  memory_mib: 512
+  wall_ms: 90000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.jobsprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: report}
+      timeout_ms: 20000
+  - service_ctl:
+      module: system.jobs
+      op: list
+      expect:
+        ok: true
+        op: list
+        value:
+          alarms: []
