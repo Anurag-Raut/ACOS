@@ -23,5 +23,6 @@
         <Button android:id="@+id/alarm_set" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="set + cancel alarm" />
         <Button android:id="@+id/alarm_clock" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="set alarm clock" />
         <Button android:id="@+id/alarm_clock_cancel" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="cancel alarm clock" />
+        <Button android:id="@+id/check_battery" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="check battery" />
     </LinearLayout>
 </ScrollView>
