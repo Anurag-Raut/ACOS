@@ -56,6 +56,8 @@ pub mod codes {
     /// No installed activity's manifest `intent-filter` matched the requested
     /// deep link / implicit activity intent (`ActivityManager.START_INTENT_NOT_RESOLVED`).
     pub const START_NOT_FOUND: &str = "START_NOT_FOUND";
+    pub const JOB_START_TIMEOUT: &str = "JOB_START_TIMEOUT";
+    pub const JOB_STOP_TIMEOUT: &str = "JOB_STOP_TIMEOUT";
 }
 
 /// Errors returned by [`crate::ServiceHost`] and the service state machines.
@@ -218,6 +220,10 @@ pub enum ServiceError {
         /// Human-readable explanation naming the unmatched URI/action.
         detail: String,
     },
+    #[error("job start timed out: {detail}")]
+    JobStartTimeout { detail: String },
+    #[error("job stop timed out: {detail}")]
+    JobStopTimeout { detail: String },
     /// Internal failure.
     #[error("internal service error: {0}")]
     Internal(String),
@@ -247,6 +253,8 @@ impl ServiceError {
             Self::NetworkUnavailable { .. } => codes::NETWORK_UNAVAILABLE,
             Self::NetworkNoSuchSession { .. } => codes::NETWORK_NO_SUCH_SESSION,
             Self::StartNotFound { .. } => codes::START_NOT_FOUND,
+            Self::JobStartTimeout { .. } => codes::JOB_START_TIMEOUT,
+            Self::JobStopTimeout { .. } => codes::JOB_STOP_TIMEOUT,
             Self::Internal(_) => codes::SERVICE_INTERNAL,
             Self::ResourceLimit { .. } => codes::ART_RESOURCE_LIMIT,
         }
@@ -267,7 +275,9 @@ impl ServiceError {
             | Self::UnsupportedParcelable { .. }
             | Self::PermissionUiUnavailable { .. }
             | Self::NetworkUnavailable { .. }
-            | Self::NetworkNoSuchSession { .. } => EX_UNSUPPORTED_OPERATION,
+            | Self::NetworkNoSuchSession { .. }
+            | Self::JobStartTimeout { .. }
+            | Self::JobStopTimeout { .. } => EX_UNSUPPORTED_OPERATION,
             Self::ModuleRejected { .. } => EX_ILLEGAL_ARGUMENT,
             Self::UnknownBinder { .. } | Self::UnknownService { .. } => EX_ILLEGAL_ARGUMENT,
             Self::BadRequest { .. } | Self::BadReply { .. } => EX_ILLEGAL_ARGUMENT,

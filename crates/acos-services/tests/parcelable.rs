@@ -797,6 +797,32 @@ fn sample_for(class: &str) -> Option<Parcelable> {
                 Value::Float(1.0),
             ],
         ),
+        "android.app.job.JobParameters" => Parcelable::ordered(
+            class,
+            vec![
+                Value::Int(1),
+                Value::Str(None),
+                Value::Bundle(Some(Bundle::new())),
+                Value::Bundle(Some(Bundle::new())),
+                Value::Cond {
+                    present: false,
+                    values: vec![],
+                },
+                Value::Binder(Some(acos_parcel::binder::BinderId(11))),
+                Value::Int(0),
+                Value::Bool(false),
+                Value::Bool(false),
+                Value::List(None),
+                Value::StringArray(None),
+                Value::Cond {
+                    present: false,
+                    values: vec![],
+                },
+                Value::Int(0),
+                Value::Int(-1),
+                Value::Str(None),
+            ],
+        ),
         _ => return None,
     })
 }
@@ -1408,4 +1434,82 @@ fn typed_array_elements_round_trip_with_their_presence_marker() {
         )]))),
         "requestedPermissions did not survive the round trip"
     );
+}
+
+#[test]
+fn job_parameters_round_trips() {
+    let mut extras = Bundle::new();
+    extras.put("k", Value::Str(Some("v".into())));
+    let mut transient_extras = Bundle::new();
+    transient_extras.put("count", Value::Int(7));
+    let uri = Parcelable::ordered(
+        "android.net.Uri",
+        vec![
+            Value::Int(3),
+            Value::Str8(Some("content://settings/system".into())),
+        ],
+    );
+    let network = Parcelable::ordered("android.net.Network", vec![Value::Int(100)]);
+    let params = Parcelable::ordered(
+        "android.app.job.JobParameters",
+        vec![
+            Value::Int(42),
+            Value::Str(Some("sync".into())),
+            Value::Bundle(Some(extras.clone())),
+            Value::Bundle(Some(transient_extras.clone())),
+            Value::Cond {
+                present: false,
+                values: vec![],
+            },
+            Value::Binder(Some(acos_parcel::binder::BinderId(99))),
+            Value::Int(1),
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::List(Some(vec![Value::Parcelable(uri.clone())])),
+            Value::StringArray(Some(vec![Some("settings".into())])),
+            Value::Cond {
+                present: true,
+                values: vec![Value::Parcelable(network.clone())],
+            },
+            Value::Int(3),
+            Value::Int(3),
+            Value::Str(Some("timeout".into())),
+        ],
+    );
+
+    let mut parcel = acos_parcel::Parcel::new();
+    parcelable::write_payload(&mut parcel, &params).expect("write JobParameters");
+    parcel.set_data_position(0);
+    let decoded = parcelable::read_payload("android.app.job.JobParameters", &mut parcel)
+        .expect("read JobParameters");
+    parcel
+        .enforce_no_data_avail()
+        .expect("JobParameters reader must consume the whole payload");
+
+    assert_eq!(decoded.field(0), Some(&Value::Int(42)));
+    assert_eq!(decoded.field(1), Some(&Value::Str(Some("sync".into()))));
+    assert_eq!(decoded.field(2), Some(&Value::Bundle(Some(extras))));
+    assert_eq!(decoded.field(3), Some(&Value::Bundle(Some(transient_extras))));
+    assert_eq!(
+        decoded.field(5),
+        Some(&Value::Binder(Some(acos_parcel::binder::BinderId(99))))
+    );
+    assert_eq!(decoded.field(6), Some(&Value::Int(1)));
+    assert_eq!(decoded.field(7), Some(&Value::Bool(true)));
+    assert_eq!(decoded.field(8), Some(&Value::Bool(false)));
+    assert_eq!(decoded.field(9), Some(&Value::List(Some(vec![Value::Parcelable(uri)]))));
+    assert_eq!(
+        decoded.field(10),
+        Some(&Value::StringArray(Some(vec![Some("settings".into())])))
+    );
+    assert_eq!(
+        decoded.field(11),
+        Some(&Value::Cond {
+            present: true,
+            values: vec![Value::Parcelable(network)],
+        })
+    );
+    assert_eq!(decoded.field(12), Some(&Value::Int(3)));
+    assert_eq!(decoded.field(13), Some(&Value::Int(3)));
+    assert_eq!(decoded.field(14), Some(&Value::Str(Some("timeout".into()))));
 }

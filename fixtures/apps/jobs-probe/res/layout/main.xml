@@ -14,6 +14,7 @@
             android:layout_height="wrap_content" android:text="ready" android:textSize="14sp" />
         <Button android:id="@+id/sched_a" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="schedule A (id 1, latency 1h)" />
         <Button android:id="@+id/sched_now" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="schedule immediate (id 5, latency 0)" />
+        <Button android:id="@+id/sched_ongoing" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="schedule ongoing (id 6, ongoing)" />
         <Button android:id="@+id/sched_b" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="schedule B (id 2, network any)" />
         <Button android:id="@+id/cancel_b" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="cancel B" />
         <Button android:id="@+id/pending" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="list pending" />
