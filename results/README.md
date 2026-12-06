@@ -13,6 +13,9 @@ Run reports and measurement records. **Only reports and inputs are tracked.**
   `art-runtime/evidence/W31-artifacts/gaten-release-evidence/`,
   `parity/w193a/counter.{png,tree.json}`, `oracle/dexprogs-nondeterminism.txt`.
 
+Per-release metrics (latency, memory, CPU, corpus, gate status, emulator comparison) are tracked in
+[`metrics/README.md`](metrics/README.md); every release adds `metrics/vX.Y.Z.md`.
+
 The exact rules live at the bottom of `/.gitignore`; `tools/verify/check-layout.sh` enforces them
 (rule 6 checks every file a branch adds; the `repo layout` GitHub check runs it on each PR).
 

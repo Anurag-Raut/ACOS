@@ -51,6 +51,7 @@ Use these exact terms across code, docs, and commit messages (see [`docs/interna
 - **`docs/internals/`** holds current architecture ([`overview.md`](docs/internals/overview.md)), canonical terminology ([`glossary.md`](docs/internals/glossary.md)), active decisions ([`decisions.md`](docs/internals/decisions.md)), and architecture diagrams. Put cross-component constraints, ownership boundaries, concurrency rules, and non-obvious traps here—not PR diaries or feature catalogs.
 - **Update [`docs/explorer/explorer.html`](docs/explorer/explorer.html) when ACOS architecture changes** (new or changed domains, components, Host-shared daemons, Session Controller subsystems, attachable modules, or ADRs). Keep it concept-level (`L0 → L1 → L2`, no file or symbol dumps), single-file offline HTML (zero external CDNs/scripts, zero literal `</script>` inside `#app-data`), with every `repo_refs` path verified on disk (see [`docs/explorer/TODO.md`](docs/explorer/TODO.md)).
 - **`legacy/docs/` is a frozen historical archive** (pre-ART Rust-VM designs, old ACVM inventory, dated planning snapshots). Never follow `legacy/docs/` for new implementation work.
+- **Per-release metrics live in [`results/metrics/`](results/metrics/README.md).** Every release adds `results/metrics/vX.Y.Z.md` and a column in `results/metrics/README.md` (exact sources only; label inherited, unmeasured numbers as such).
 - **Rewrite in place.** When architecture, module behavior, or workflows change, update the relevant doc in `docs/` directly. Do not create new dated snapshot files (`PLAN_YYYY-MM-DD.md`, `MORNING-*.md`, etc.) or duplicate architecture summaries across root files.
 - **Never hand-edit generated docs.** Regenerate them from code:
   - `cargo run -p acos-services --example gen-modules-docs > docs/MODULES.md` (verified by `crates/acos-services/tests/modules_doc.rs`)
@@ -71,6 +72,8 @@ Commit what the product needs to build, run and be understood. Nothing else.
 `tools/verify/check-layout.sh` enforces this for every file a branch adds (rule 6), and the `repo layout` GitHub check runs it on every PR. Run it before you push.
 
 ## Working rules & verification
+
+0. **One feature, one PR (owner rule).** Implement each feature end to end in a single PR; do not split it into multi-PR slices. Record each release's metrics under `results/metrics/` (see Documentation).
 
 1. **AOSP-first reuse ladder ([`docs/ENGINEERING_POLICY.md`](docs/ENGINEERING_POLICY.md)):** Reuse stock AOSP binaries and libraries by default. Before guessing Android wire formats or behavior, read the local read-only AOSP reference checkout ([`docs/AOSP_REFERENCE.md`](docs/AOSP_REFERENCE.md)) and [`docs/IMAGE_ABI_NOTEBOOK.md`](docs/IMAGE_ABI_NOTEBOOK.md).
 2. **Honesty invariants (zero false passes):**
