@@ -202,6 +202,11 @@ static int32_t release_handle(const nh_t *h) {
 
 #define HAL_PIXEL_FORMAT_BLOB 0x21
 #define HAL_PIXEL_FORMAT_YCBCR_420_888 0x23
+#define HAL_PIXEL_FORMAT_YV12 0x32315659
+
+static int is_yuv420(int format) {
+    return format == HAL_PIXEL_FORMAT_YCBCR_420_888 || format == HAL_PIXEL_FORMAT_YV12;
+}
 
 static int bpp_for(int format) {
     switch (format) {
@@ -216,6 +221,7 @@ static int bpp_for(int format) {
             return 4;
         case HAL_PIXEL_FORMAT_BLOB:
         case HAL_PIXEL_FORMAT_YCBCR_420_888:
+        case HAL_PIXEL_FORMAT_YV12:
             return 1;
         default:
             /* Unknown formats are not a reason to fail the whole frame path:
@@ -258,6 +264,29 @@ static void ycbcr_layout(uint32_t w, uint32_t h, uint32_t ystride_hint,
     if (out_total) *out_total = y_bytes + 2 * c_bytes;
 }
 
+static void yv12_layout(uint32_t w, uint32_t h, uint32_t ystride_hint,
+                        size_t *out_ystride, size_t *out_cstride,
+                        size_t *out_cb_off, size_t *out_cr_off, size_t *out_total) {
+    size_t ystride = ystride_hint ? (size_t)ystride_hint : (((size_t)w + 15) & ~(size_t)15);
+    size_t cstride = ((ystride / 2) + 15) & ~(size_t)15;
+    size_t y_bytes = ystride * (size_t)h;
+    size_t c_bytes = cstride * ((size_t)h / 2);
+    if (out_ystride) *out_ystride = ystride;
+    if (out_cstride) *out_cstride = cstride;
+    if (out_cr_off) *out_cr_off = y_bytes;
+    if (out_cb_off) *out_cb_off = y_bytes + c_bytes;
+    if (out_total) *out_total = y_bytes + 2 * c_bytes;
+}
+
+static void yuv420_layout(int format, uint32_t w, uint32_t h, uint32_t ystride_hint,
+                          size_t *out_ystride, size_t *out_cstride,
+                          size_t *out_cb_off, size_t *out_cr_off, size_t *out_total) {
+    if (format == HAL_PIXEL_FORMAT_YV12)
+        yv12_layout(w, h, ystride_hint, out_ystride, out_cstride, out_cb_off, out_cr_off, out_total);
+    else
+        ycbcr_layout(w, h, ystride_hint, out_ystride, out_cstride, out_cb_off, out_cr_off, out_total);
+}
+
 static nh_t *make_handle(uint32_t w, uint32_t h, uint32_t stride, int format, uint64_t usage,
                          uint32_t layers, int dataspace, int fd) {
     nh_t *nh = (nh_t *)malloc(sizeof(nh_t) + (size_t)(1 + NH_NINTS) * sizeof(int));
@@ -285,10 +314,10 @@ static const int *handle_ints(const nh_t *nh) { return nh->data + nh->numFds; }
 static size_t handle_bytes(const nh_t *nh) {
     const int *in = handle_ints(nh);
     size_t layers = in[NH_LAYERS] > 0 ? (size_t)in[NH_LAYERS] : 1;
-    if (in[NH_FORMAT] == HAL_PIXEL_FORMAT_YCBCR_420_888) {
+    if (is_yuv420(in[NH_FORMAT])) {
         size_t total = 0;
-        ycbcr_layout((uint32_t)in[NH_W], (uint32_t)in[NH_H], (uint32_t)in[NH_STRIDE],
-                     NULL, NULL, NULL, NULL, &total);
+        yuv420_layout(in[NH_FORMAT], (uint32_t)in[NH_W], (uint32_t)in[NH_H], (uint32_t)in[NH_STRIDE],
+                      NULL, NULL, NULL, NULL, &total);
         return total * layers;
     }
     int bpp = in[NH_BPP] > 0 ? in[NH_BPP] : 4;
@@ -326,16 +355,16 @@ void mapper_preload_hal(void) { LOG("mapper:preloadHal (no-op)"); }
 /* ------------------------------------------------------------- allocate ---- */
 
 static int32_t do_allocate(uint32_t w, uint32_t h, int32_t format, uint32_t layers,
-                           uint64_t usage, const nh_t **outHandle, uint32_t *outStride) {
+                           uint64_t usage, const nh_t **outHandle, uint32_t *outStride, int raw) {
     if (!outHandle) return -22 /* -EINVAL */;
     if (w == 0 || h == 0) return -22;
     int bpp = bpp_for(format);
     uint32_t stride = stride_px(w, format, bpp);
     size_t layer_count = layers ? (size_t)layers : 1;
     size_t size;
-    if (format == HAL_PIXEL_FORMAT_YCBCR_420_888) {
+    if (is_yuv420(format)) {
         size_t total = 0;
-        ycbcr_layout(w, h, stride, NULL, NULL, NULL, NULL, &total);
+        yuv420_layout(format, w, h, stride, NULL, NULL, NULL, NULL, &total);
         size = total * layer_count;
     } else {
         size = (size_t)stride * h * (size_t)bpp * layer_count;
@@ -358,18 +387,20 @@ static int32_t do_allocate(uint32_t w, uint32_t h, int32_t format, uint32_t laye
         close(fd);
         return -12;
     }
-    pthread_mutex_lock(&g_lock);
-    if (registry_add(nh, fd, size) != 0) {
+    if (!raw) {
+        pthread_mutex_lock(&g_lock);
+        if (registry_add(nh, fd, size) != 0) {
+            pthread_mutex_unlock(&g_lock);
+            free(nh);
+            close(fd);
+            return -12;
+        }
         pthread_mutex_unlock(&g_lock);
-        free(nh);
-        close(fd);
-        return -12;
     }
-    pthread_mutex_unlock(&g_lock);
     *outHandle = nh;
     if (outStride) *outStride = stride;
-    LOG("allocate: %ux%u fmt=%d layers=%u %zu B (stride=%u)", w, h, format,
-        layers ? layers : 1, size, stride);
+    LOG("allocate%s: %ux%u fmt=0x%x layers=%u %zu B (stride=%u)", raw ? "RawHandle" : "",
+        w, h, (unsigned)format, layers ? layers : 1, size, stride);
     return 0;
 }
 
@@ -379,7 +410,7 @@ int32_t alloc9(void *self, uint32_t w, uint32_t h, int32_t format, uint32_t laye
 int32_t alloc9(void *self, uint32_t w, uint32_t h, int32_t format, uint32_t layers, uint64_t usage,
                const nh_t **outHandle, uint32_t *outStride, uint64_t id, void *name) {
     (void)self; (void)id; (void)name;
-    return do_allocate(w, h, format, layers, usage, outHandle, outStride);
+    return do_allocate(w, h, format, layers, usage, outHandle, outStride, 0);
 }
 
 int32_t alloc8(void *self, uint32_t w, uint32_t h, int32_t format, uint32_t layers, uint64_t usage,
@@ -388,7 +419,16 @@ int32_t alloc8(void *self, uint32_t w, uint32_t h, int32_t format, uint32_t laye
 int32_t alloc8(void *self, uint32_t w, uint32_t h, int32_t format, uint32_t layers, uint64_t usage,
                const nh_t **outHandle, uint32_t *outStride, void *name) {
     (void)self; (void)name;
-    return do_allocate(w, h, format, layers, usage, outHandle, outStride);
+    return do_allocate(w, h, format, layers, usage, outHandle, outStride, 0);
+}
+
+int32_t alloc_raw(void *self, uint32_t w, uint32_t h, int32_t format, uint32_t layers, uint64_t usage,
+                  const nh_t **outHandle, uint32_t *outStride, void *name)
+    __asm__("_ZN7android22GraphicBufferAllocator17allocateRawHandleEjjijmPPK13native_handlePjNSt3__112basic_stringIcNS6_11char_traitsIcEENS6_9allocatorIcEEEE");
+int32_t alloc_raw(void *self, uint32_t w, uint32_t h, int32_t format, uint32_t layers, uint64_t usage,
+                  const nh_t **outHandle, uint32_t *outStride, void *name) {
+    (void)self; (void)name;
+    return do_allocate(w, h, format, layers, usage, outHandle, outStride, 1);
 }
 
 int32_t alloc_free(void *self, const nh_t *nh)
@@ -551,16 +591,17 @@ typedef struct {
 static int32_t do_lock_ycbcr(const nh_t *nh, acos_android_ycbcr_t *ycbcr) {
     if (!nh || !ycbcr) return -22;
     const int *in = handle_ints(nh);
-    if (in[NH_FORMAT] != HAL_PIXEL_FORMAT_YCBCR_420_888) {
-        LOGE("lockYCbCr: unsupported format 0x%x (expected YCbCr_420_888 = 0x23)", in[NH_FORMAT]);
+    if (!is_yuv420(in[NH_FORMAT])) {
+        LOGE("lockYCbCr: unsupported format 0x%x (expected YCbCr_420_888 = 0x23 or YV12 = 0x32315659)",
+             in[NH_FORMAT]);
         return -22;
     }
     void *base = NULL;
     int32_t rc = do_lock(nh, &base, NULL, NULL);
     if (rc != 0) return rc;
     size_t ystride = 0, cstride = 0, cb_off = 0, cr_off = 0;
-    ycbcr_layout((uint32_t)in[NH_W], (uint32_t)in[NH_H], (uint32_t)in[NH_STRIDE],
-                 &ystride, &cstride, &cb_off, &cr_off, NULL);
+    yuv420_layout(in[NH_FORMAT], (uint32_t)in[NH_W], (uint32_t)in[NH_H], (uint32_t)in[NH_STRIDE],
+                  &ystride, &cstride, &cb_off, &cr_off, NULL);
     memset(ycbcr, 0, sizeof(*ycbcr));
     uint8_t *p = (uint8_t *)base;
     ycbcr->y = p;
