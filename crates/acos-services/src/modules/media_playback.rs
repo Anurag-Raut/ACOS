@@ -1,0 +1,3747 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::fs::File;
+use std::os::fd::AsFd;
+use std::os::unix::fs::FileExt;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+
+use acos_aidl::MethodInfo;
+use acos_parcel::{BinderId, Parcel, ParcelFd};
+use serde_json::{json, Value as JsonValue};
+use sha2::{Digest, Sha256};
+
+use crate::ams::{Extra, IntentFacts};
+use crate::error::{Result, ServiceError};
+use crate::exception::write_no_exception;
+use crate::host::{CallResult, NodeRegistrar, PendingDelivery, ServiceHost, ServiceObject};
+use crate::module::{
+    AttachMode, Budget, ControlOp, Module, ModuleConfig, ModuleManifest, ModuleReport, Profile,
+    SecurityClass, ServiceProvide,
+};
+use crate::refs::GuestRefs;
+use crate::value::Value;
+
+pub const MODULE_ID: &str = "media.playback";
+
+pub const AUDIO_SERVICE_NAME: &str = "audio";
+pub const AUDIO_SERVICE_DESCRIPTOR: &str = "android.media.IAudioService";
+pub const AUDIO_FLINGER_NAME: &str = "media.audio_flinger";
+pub const AUDIO_FLINGER_DESCRIPTOR: &str = "android.media.IAudioFlingerService";
+pub const AUDIO_POLICY_NAME: &str = "media.audio_policy";
+pub const AUDIO_POLICY_DESCRIPTOR: &str = "android.media.IAudioPolicyService";
+pub const MEDIA_METRICS_NAME: &str = "media.metrics";
+pub const MEDIA_METRICS_DESCRIPTOR: &str = "android.media.IMediaMetricsService";
+pub const RESOURCE_MANAGER_NAME: &str = "media.resource_manager";
+pub const RESOURCE_MANAGER_DESCRIPTOR: &str = "android.media.IResourceManagerService";
+pub const AAUDIO_NAME: &str = "media.aaudio";
+pub const AAUDIO_DESCRIPTOR: &str = "aaudio.IAAudioService";
+pub const MEDIA_PLAYER_NAME: &str = "media.player";
+pub const MEDIA_PLAYER_DESCRIPTOR: &str = "android.media.IMediaPlayerService";
+pub const MEDIA_EXTRACTOR_NAME: &str = "media.extractor";
+pub const MEDIA_EXTRACTOR_DESCRIPTOR: &str = "android.IMediaExtractorService";
+pub const AUDIO_TRACK_DESCRIPTOR: &str = "android.media.IAudioTrack";
+pub const AUDIO_FOCUS_DISPATCHER_DESCRIPTOR: &str = "android.media.IAudioFocusDispatcher";
+
+const CBLK_HEADER_BYTES: usize = 0xe8;
+const CBLK_OFF_SERVER: u64 = 0x00;
+const CBLK_OFF_FUTEX: u64 = 0x08;
+const CBLK_OFF_FLAGS: u64 = 0xb0;
+const CBLK_OFF_FRONT: u64 = 0xb8;
+const CBLK_OFF_REAR: u64 = 0xbc;
+const CBLK_OFF_STATIC_SEQ: u64 = 0xdc;
+const CBLK_OFF_STATIC_POS: u64 = 0xe0;
+const CBLK_OFF_STATIC_LOOP: u64 = 0xe4;
+const CBLK_FLAG_INVALID: u32 = 0x04;
+const CBLK_FLAG_FUTEX_WAKE: u32 = 0x100;
+
+const MAX_EVENTS: usize = 128;
+const MAX_TRANSFER_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RETAINED_RELEASED_TRACKS: usize = 32;
+const EX_SERVICE_SPECIFIC: i32 = -8;
+const STATUS_NO_INIT: i32 = -19;
+const STATUS_BAD_VALUE: i32 = -22;
+const DEFAULT_SAMPLE_RATE: i32 = 48_000;
+const DEFAULT_STREAM_FRAMES: usize = 4096;
+const PRIMARY_OUTPUT_HANDLE: i32 = 2;
+const SPEAKER_DEVICE_ID: i32 = 1;
+const STREAM_COUNT: usize = 12;
+const STREAM_MUSIC: i32 = 3;
+
+const TX_METRICS_SUBMIT_BUFFER: u32 = 1;
+
+const TX_RM_RECLAIM_RESOURCE: u32 = 5;
+const TX_RM_MAX: u32 = 13;
+
+const TX_AF_CREATE_TRACK: u32 = 1;
+const TX_AF_SAMPLE_RATE: u32 = 3;
+const TX_AF_FORMAT: u32 = 4;
+const TX_AF_FRAME_COUNT: u32 = 5;
+const TX_AF_LATENCY: u32 = 6;
+const TX_AF_SET_MASTER_VOLUME: u32 = 7;
+const TX_AF_SET_MASTER_MUTE: u32 = 8;
+const TX_AF_MASTER_VOLUME: u32 = 9;
+const TX_AF_MASTER_MUTE: u32 = 10;
+const TX_AF_SET_STREAM_VOLUME: u32 = 13;
+const TX_AF_SET_STREAM_MUTE: u32 = 14;
+const TX_AF_STREAM_VOLUME: u32 = 15;
+const TX_AF_STREAM_MUTE: u32 = 16;
+const TX_AF_SET_MODE: u32 = 17;
+const TX_AF_GET_PARAMETERS: u32 = 22;
+const TX_AF_REGISTER_CLIENT: u32 = 23;
+const TX_AF_NEW_AUDIO_UNIQUE_ID: u32 = 35;
+const TX_AF_ACQUIRE_AUDIO_SESSION_ID: u32 = 36;
+const TX_AF_RELEASE_AUDIO_SESSION_ID: u32 = 37;
+const TX_AF_GET_PRIMARY_OUTPUT_SAMPLING_RATE: u32 = 45;
+const TX_AF_GET_PRIMARY_OUTPUT_FRAME_COUNT: u32 = 46;
+const TX_AF_GET_AUDIO_HW_SYNC_FOR_SESSION: u32 = 53;
+const TX_AF_FRAME_COUNT_HAL: u32 = 56;
+const TX_AF_GET_MMAP_POLICY_INFOS: u32 = 61;
+const TX_AF_GET_AUDIO_POLICY_CONFIG: u32 = 73;
+
+const TX_AP_SET_PHONE_STATE: u32 = 5;
+const TX_AP_SET_FORCE_USE: u32 = 6;
+const TX_AP_GET_FORCE_USE: u32 = 7;
+const TX_AP_GET_OUTPUT: u32 = 8;
+const TX_AP_GET_OUTPUT_FOR_ATTR: u32 = 9;
+const TX_AP_START_OUTPUT: u32 = 10;
+const TX_AP_STOP_OUTPUT: u32 = 11;
+const TX_AP_RELEASE_OUTPUT: u32 = 12;
+const TX_AP_INIT_STREAM_VOLUME: u32 = 17;
+const TX_AP_SET_STREAM_VOLUME_INDEX: u32 = 18;
+const TX_AP_GET_STREAM_VOLUME_INDEX: u32 = 19;
+const TX_AP_GET_STRATEGY_FOR_STREAM: u32 = 24;
+const TX_AP_GET_DEVICES_FOR_ATTRIBUTES: u32 = 25;
+const TX_AP_IS_STREAM_ACTIVE: u32 = 31;
+const TX_AP_LIST_AUDIO_PORTS: u32 = 43;
+const TX_AP_LIST_DECLARED_DEVICE_PORTS: u32 = 44;
+const TX_AP_GET_AUDIO_PORT: u32 = 45;
+const TX_AP_REGISTER_CLIENT: u32 = 50;
+const TX_AP_SET_AUDIO_PORT_CALLBACKS_ENABLED: u32 = 51;
+const TX_AP_SET_AUDIO_VOLUME_GROUP_CALLBACKS_ENABLED: u32 = 52;
+const TX_AP_GET_PHONE_STATE: u32 = 55;
+const TX_AP_GET_STREAM_VOLUME_DB: u32 = 65;
+const TX_AP_LIST_AUDIO_PRODUCT_STRATEGIES: u32 = 77;
+const TX_AP_GET_PRODUCT_STRATEGY_FROM_ATTR: u32 = 78;
+const TX_AP_LIST_AUDIO_VOLUME_GROUPS: u32 = 79;
+const TX_AP_GET_VOLUME_GROUP_FROM_ATTR: u32 = 80;
+const TX_AP_GET_SPATIALIZER: u32 = 93;
+
+const TX_TRACK_GET_CBLK: u32 = 1;
+const TX_TRACK_START: u32 = 2;
+const TX_TRACK_STOP: u32 = 3;
+const TX_TRACK_FLUSH: u32 = 4;
+const TX_TRACK_PAUSE: u32 = 5;
+const TX_TRACK_ATTACH_AUX_EFFECT: u32 = 6;
+const TX_TRACK_SET_PARAMETERS: u32 = 7;
+const TX_TRACK_SELECT_PRESENTATION: u32 = 8;
+const TX_TRACK_GET_TIMESTAMP: u32 = 9;
+const TX_TRACK_SIGNAL: u32 = 10;
+const TX_TRACK_GET_DUAL_MONO_MODE: u32 = 13;
+const TX_TRACK_SET_DUAL_MONO_MODE: u32 = 14;
+const TX_TRACK_GET_AUDIO_DESC_MIX_LEVEL: u32 = 15;
+const TX_TRACK_SET_AUDIO_DESC_MIX_LEVEL: u32 = 16;
+const TX_TRACK_GET_PLAYBACK_RATE_PARAMS: u32 = 17;
+const TX_TRACK_SET_PLAYBACK_RATE_PARAMS: u32 = 18;
+
+const TX_FOCUS_DISPATCH_CHANGE: u32 = 1;
+
+pub const SERVICES: &[ServiceProvide] = &[
+    ServiceProvide {
+        name: AUDIO_SERVICE_NAME,
+        descriptor: AUDIO_SERVICE_DESCRIPTOR,
+    },
+    ServiceProvide {
+        name: AUDIO_FLINGER_NAME,
+        descriptor: AUDIO_FLINGER_DESCRIPTOR,
+    },
+    ServiceProvide {
+        name: AUDIO_POLICY_NAME,
+        descriptor: AUDIO_POLICY_DESCRIPTOR,
+    },
+    ServiceProvide {
+        name: MEDIA_METRICS_NAME,
+        descriptor: MEDIA_METRICS_DESCRIPTOR,
+    },
+    ServiceProvide {
+        name: RESOURCE_MANAGER_NAME,
+        descriptor: RESOURCE_MANAGER_DESCRIPTOR,
+    },
+    ServiceProvide {
+        name: AAUDIO_NAME,
+        descriptor: AAUDIO_DESCRIPTOR,
+    },
+    ServiceProvide {
+        name: MEDIA_PLAYER_NAME,
+        descriptor: MEDIA_PLAYER_DESCRIPTOR,
+    },
+    ServiceProvide {
+        name: MEDIA_EXTRACTOR_NAME,
+        descriptor: MEDIA_EXTRACTOR_DESCRIPTOR,
+    },
+];
+
+const CONTROL_OPS: [ControlOp; 7] = [
+    ControlOp {
+        name: "status",
+        args: "none",
+    },
+    ControlOp {
+        name: "audio",
+        args: "optional {drain?: bool}",
+    },
+    ControlOp {
+        name: "focus",
+        args: "{change?: i32, action?: string, client_id?: string}",
+    },
+    ControlOp {
+        name: "set_volume",
+        args: "{stream: i32, index: i32, flags?: i32}",
+    },
+    ControlOp {
+        name: "inject_error",
+        args: "{target: string, code?: i32, clear?: bool}",
+    },
+    ControlOp {
+        name: "events",
+        args: "optional {limit?: usize}",
+    },
+    ControlOp {
+        name: "reset",
+        args: "none",
+    },
+];
+
+fn manifest_ref() -> &'static ModuleManifest {
+    static MANIFEST: ModuleManifest = ModuleManifest {
+        id: MODULE_ID,
+        version: "1.0.0",
+        summary: "AudioPolicy/AudioFlinger/AudioService/AudioTrack PCM sink; media.player/extractor/aaudio remain unsupported in M3b",
+        services: SERVICES,
+        replaces: &[AUDIO_SERVICE_NAME],
+        process_initializers: &[],
+        features: &[],
+        providers: &[],
+        broadcasts: &["android.media.VOLUME_CHANGED_ACTION"],
+        windows: &[],
+        system_apps: &[],
+        requires: &[],
+        requires_host_tools: &[],
+        profiles: &[Profile::Real, Profile::Stub, Profile::Scripted],
+        budget: Budget {
+            ram_mib: 4,
+            startup_ms: 15,
+        },
+        attach: AttachMode::Hot,
+        controls: &CONTROL_OPS,
+        security: SecurityClass::InProcess,
+    };
+    &MANIFEST
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrackState {
+    Stopped,
+    Playing,
+    Paused,
+    Released,
+}
+
+impl TrackState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Stopped => "stopped",
+            Self::Playing => "playing",
+            Self::Paused => "paused",
+            Self::Released => "released",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrackMode {
+    Stream,
+    Static,
+}
+
+impl TrackMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Stream => "stream",
+            Self::Static => "static",
+        }
+    }
+}
+
+#[derive(Debug)]
+struct AudioTrackRecord {
+    id: u32,
+    port_id: i32,
+    session_id: i32,
+    owner_pid: i32,
+    stream_type: i32,
+    sample_rate: i32,
+    channels: usize,
+    bits_per_sample: usize,
+    is_float_pcm: bool,
+    frame_size: usize,
+    frame_count: usize,
+    mode: TrackMode,
+    state: TrackState,
+    cblk_file: Option<File>,
+    static_file: Option<(File, u64, usize)>,
+    static_captured: bool,
+    static_state_seq: u32,
+    frames_written: u64,
+    non_silent_frames: u64,
+    server_head: u32,
+    head_advanced: bool,
+    underruns: u64,
+    read_errors: u64,
+    peak_pcm: f64,
+    sum_sq: f64,
+    sample_count: u64,
+    pcm_hasher: Sha256,
+    last_tick_at: Option<Instant>,
+}
+
+impl AudioTrackRecord {
+    fn read_cblk_u32(&self, offset: u64) -> u32 {
+        let mut buf = [0u8; 4];
+        match self.cblk_file.as_ref().map(|f| f.read_exact_at(&mut buf, offset)) {
+            Some(Ok(())) => u32::from_le_bytes(buf),
+            _ => 0,
+        }
+    }
+
+    fn write_cblk_u32(&self, offset: u64, value: u32) {
+        if let Some(file) = self.cblk_file.as_ref() {
+            let _ = file.write_all_at(&value.to_le_bytes(), offset);
+        }
+    }
+
+    fn live_fds(&self) -> usize {
+        usize::from(self.cblk_file.is_some()) + usize::from(self.static_file.is_some())
+    }
+
+    fn clear_stats(&mut self) {
+        self.frames_written = 0;
+        self.non_silent_frames = 0;
+        self.head_advanced = false;
+        self.underruns = 0;
+        self.read_errors = 0;
+        self.peak_pcm = 0.0;
+        self.sum_sq = 0.0;
+        self.sample_count = 0;
+        self.pcm_hasher = Sha256::new();
+    }
+
+    fn release_resources(&mut self) {
+        if self.cblk_file.is_some() {
+            let flags = self.read_cblk_u32(CBLK_OFF_FLAGS);
+            self.write_cblk_u32(CBLK_OFF_FLAGS, flags | CBLK_FLAG_INVALID);
+        }
+        self.cblk_file = None;
+        self.static_file = None;
+        self.state = TrackState::Released;
+    }
+
+    fn static_capture_job(&self) -> Option<(File, u64, usize)> {
+        if self.mode != TrackMode::Static || self.static_captured {
+            return None;
+        }
+        let (file, offset, len) = self.static_file.as_ref()?;
+        let expected = self.frame_count.saturating_mul(self.frame_size).min(*len);
+        let cloned = file.try_clone().ok()?;
+        Some((cloned, *offset, expected))
+    }
+
+    fn finish_static_capture(&mut self, capture: &mut Sha256, result: std::io::Result<Vec<u8>>) {
+        match result {
+            Ok(bytes) => {
+                self.ingest_pcm_bytes(capture, &bytes);
+                self.static_captured = true;
+            }
+            Err(_) => {
+                self.read_errors = self.read_errors.saturating_add(1);
+            }
+        }
+    }
+
+    fn ingest_pcm_bytes(&mut self, capture: &mut Sha256, bytes: &[u8]) {
+        if bytes.is_empty() || self.frame_size == 0 {
+            return;
+        }
+        let frames = bytes.len() / self.frame_size;
+        if frames == 0 {
+            return;
+        }
+        let valid_bytes = &bytes[..frames * self.frame_size];
+        self.pcm_hasher.update(valid_bytes);
+        capture.update(valid_bytes);
+        for frame in valid_bytes.chunks_exact(self.frame_size) {
+            let mut frame_non_silent = false;
+            let bps = self.bits_per_sample / 8;
+            if bps == 2 && !self.is_float_pcm {
+                for ch in frame.chunks_exact(2) {
+                    let s = i16::from_le_bytes([ch[0], ch[1]]);
+                    let norm = f64::from(s).abs() / 32768.0;
+                    if s != 0 {
+                        frame_non_silent = true;
+                    }
+                    if norm > self.peak_pcm {
+                        self.peak_pcm = norm;
+                    }
+                    self.sum_sq += norm * norm;
+                    self.sample_count = self.sample_count.saturating_add(1);
+                }
+            } else if bps == 4 && self.is_float_pcm {
+                for ch in frame.chunks_exact(4) {
+                    let v = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                    let norm = if v.is_finite() {
+                        f64::from(v.abs()).min(1.0)
+                    } else {
+                        0.0
+                    };
+                    if norm > 1e-6 {
+                        frame_non_silent = true;
+                    }
+                    if norm > self.peak_pcm {
+                        self.peak_pcm = norm;
+                    }
+                    self.sum_sq += norm * norm;
+                    self.sample_count = self.sample_count.saturating_add(1);
+                }
+            } else if bps == 1 {
+                for &b in frame {
+                    let centered = (f64::from(b) - 128.0) / 128.0;
+                    if b != 128 && b != 0 {
+                        frame_non_silent = true;
+                    }
+                    let norm = centered.abs();
+                    if norm > self.peak_pcm {
+                        self.peak_pcm = norm;
+                    }
+                    self.sum_sq += norm * norm;
+                    self.sample_count = self.sample_count.saturating_add(1);
+                }
+            } else if bps >= 3 {
+                for ch in frame.chunks_exact(bps) {
+                    let non_zero = ch.iter().any(|&x| x != 0);
+                    if non_zero {
+                        frame_non_silent = true;
+                    }
+                    let top = if bps == 4 {
+                        i32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) as f64 / 2_147_483_648.0
+                    } else {
+                        let sign = if ch[bps - 1] & 0x80 != 0 { 0xff } else { 0x00 };
+                        let s = i32::from_le_bytes([ch[0], ch[1], ch[2], sign]);
+                        f64::from(s) / 8_388_608.0
+                    };
+                    let norm = top.abs();
+                    if norm > self.peak_pcm {
+                        self.peak_pcm = norm;
+                    }
+                    self.sum_sq += norm * norm;
+                    self.sample_count = self.sample_count.saturating_add(1);
+                }
+            }
+            if frame_non_silent {
+                self.non_silent_frames = self.non_silent_frames.saturating_add(1);
+            }
+            self.frames_written = self.frames_written.saturating_add(1);
+        }
+    }
+
+    fn pump(&mut self, capture: &mut Sha256) {
+        if self.state != TrackState::Playing || self.cblk_file.is_none() {
+            return;
+        }
+        match self.mode {
+            TrackMode::Static => self.advance_static_head(),
+            TrackMode::Stream => self.pump_stream(capture),
+        }
+        self.last_tick_at = Some(Instant::now());
+    }
+
+    fn advance_static_head(&mut self) {
+        if !self.static_captured {
+            return;
+        }
+        let target = u32::try_from(self.frame_count).unwrap_or(u32::MAX);
+        if self.server_head < target {
+            self.server_head = target;
+            self.static_state_seq = self.static_state_seq.wrapping_add(2);
+            self.write_cblk_u32(CBLK_OFF_SERVER, self.server_head);
+            self.write_cblk_u32(CBLK_OFF_STATIC_POS, self.server_head);
+            self.write_cblk_u32(CBLK_OFF_STATIC_LOOP, 0);
+            self.write_cblk_u32(CBLK_OFF_STATIC_SEQ, self.static_state_seq);
+            self.write_cblk_u32(CBLK_OFF_FRONT, 1);
+            self.head_advanced = true;
+        }
+    }
+
+    fn read_fifo(&self, front: u32, to_read: usize) -> (Vec<u8>, usize) {
+        let Some(file) = self.cblk_file.as_ref() else {
+            return (Vec::new(), 0);
+        };
+        let fs = self.frame_size;
+        let mask = self.frame_count - 1;
+        let idx = (front as usize) & mask;
+        let first = to_read.min(self.frame_count - idx);
+        let mut linear = vec![0u8; to_read * fs];
+        let first_off = (CBLK_HEADER_BYTES + idx * fs) as u64;
+        if file.read_exact_at(&mut linear[..first * fs], first_off).is_err() {
+            return (Vec::new(), 0);
+        }
+        let mut frames_read = first;
+        if to_read > first
+            && file
+                .read_exact_at(&mut linear[first * fs..to_read * fs], CBLK_HEADER_BYTES as u64)
+                .is_ok()
+        {
+            frames_read = to_read;
+        }
+        linear.truncate(frames_read * fs);
+        (linear, frames_read)
+    }
+
+    fn pump_stream(&mut self, capture: &mut Sha256) {
+        if self.frame_count == 0 || !self.frame_count.is_power_of_two() {
+            return;
+        }
+        let rear = self.read_cblk_u32(CBLK_OFF_REAR);
+        let front = self.read_cblk_u32(CBLK_OFF_FRONT);
+        let avail = rear.wrapping_sub(front) as usize;
+        let to_read = avail.min(self.frame_count);
+        if to_read == 0 {
+            let now = Instant::now();
+            if let Some(prev) = self.last_tick_at {
+                let dt_ms = now.saturating_duration_since(prev).as_millis() as u64;
+                if dt_ms >= 25 && self.frames_written > u64::from(self.server_head) {
+                    self.server_head = self.frames_written.min(u64::from(u32::MAX)) as u32;
+                    self.write_cblk_u32(CBLK_OFF_SERVER, self.server_head);
+                    self.head_advanced = true;
+                }
+            }
+            return;
+        }
+        let (bytes, frames_read) = self.read_fifo(front, to_read);
+        if frames_read < to_read {
+            self.read_errors = self.read_errors.saturating_add(1);
+        }
+        if frames_read == 0 {
+            return;
+        }
+        self.ingest_pcm_bytes(capture, &bytes);
+        let advanced = frames_read as u32;
+        self.write_cblk_u32(CBLK_OFF_FRONT, front.wrapping_add(advanced));
+        self.server_head = self.server_head.wrapping_add(advanced);
+        self.write_cblk_u32(CBLK_OFF_SERVER, self.server_head);
+        self.head_advanced = true;
+        let futex = self.read_cblk_u32(CBLK_OFF_FUTEX);
+        if futex & 1 == 0 {
+            self.write_cblk_u32(CBLK_OFF_FUTEX, futex | 1);
+        }
+        let flags = self.read_cblk_u32(CBLK_OFF_FLAGS);
+        if flags & CBLK_FLAG_FUTEX_WAKE != 0 {
+            self.write_cblk_u32(CBLK_OFF_FLAGS, flags & !CBLK_FLAG_FUTEX_WAKE);
+        }
+    }
+
+    fn rms_db(&self) -> f64 {
+        rms_db_of(self.sum_sq, self.sample_count)
+    }
+
+    fn pcm_sha256_hex(&self) -> String {
+        let digest = self.pcm_hasher.clone().finalize();
+        format_hex(&digest)
+    }
+
+    fn to_json(&self) -> JsonValue {
+        json!({
+            "track_id": self.id,
+            "port_id": self.port_id,
+            "session_id": self.session_id,
+            "stream_type": self.stream_type,
+            "mode": self.mode.as_str(),
+            "sample_rate": self.sample_rate,
+            "channels": self.channels,
+            "bits_per_sample": self.bits_per_sample,
+            "frame_size": self.frame_size,
+            "frame_count": self.frame_count,
+            "state": self.state.as_str(),
+            "frames_written": self.frames_written,
+            "non_silent_frames": self.non_silent_frames,
+            "server_head": self.server_head,
+            "head_advanced": self.head_advanced,
+            "peak_pcm": self.peak_pcm,
+            "rms_db": self.rms_db(),
+            "pcm_sha256": self.pcm_sha256_hex(),
+            "underruns": self.underruns,
+            "read_errors": self.read_errors,
+            "live_fds": self.live_fds(),
+        })
+    }
+}
+
+fn rms_db_of(sum_sq: f64, samples: u64) -> f64 {
+    if samples == 0 || sum_sq <= 0.0 {
+        return -96.0;
+    }
+    let rms = (sum_sq / samples as f64).sqrt();
+    if rms <= 1e-12 {
+        -96.0
+    } else {
+        (20.0 * rms.log10()).max(-96.0)
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+struct RetiredTotals {
+    tracks: usize,
+    frames_written: u64,
+    non_silent_frames: u64,
+    peak_pcm: f64,
+    sum_sq: f64,
+    sample_count: u64,
+    underruns: u64,
+    read_errors: u64,
+    head_advanced: bool,
+}
+
+impl RetiredTotals {
+    fn absorb(&mut self, track: &AudioTrackRecord) {
+        self.tracks = self.tracks.saturating_add(1);
+        self.frames_written = self.frames_written.saturating_add(track.frames_written);
+        self.non_silent_frames = self.non_silent_frames.saturating_add(track.non_silent_frames);
+        if track.peak_pcm > self.peak_pcm {
+            self.peak_pcm = track.peak_pcm;
+        }
+        self.sum_sq += track.sum_sq;
+        self.sample_count = self.sample_count.saturating_add(track.sample_count);
+        self.underruns = self.underruns.saturating_add(track.underruns);
+        self.read_errors = self.read_errors.saturating_add(track.read_errors);
+        self.head_advanced |= track.head_advanced;
+    }
+}
+
+fn format_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+struct FocusClient {
+    client_id: String,
+    package: String,
+    token: Option<BinderId>,
+    dispatcher: Option<BinderId>,
+    focus_gain: i32,
+    owner_pid: i32,
+}
+
+#[derive(Debug, Clone)]
+struct OutputAttrSummary {
+    sample_rate: i32,
+    channel_mask: i32,
+    channel_tag: i32,
+    format_type: i8,
+    pcm_type: i8,
+    format_encoding: String,
+    content_type: i32,
+    usage: i32,
+    source: i32,
+    flags: i32,
+    tags: String,
+}
+
+impl Default for OutputAttrSummary {
+    fn default() -> Self {
+        Self {
+            sample_rate: DEFAULT_SAMPLE_RATE,
+            channel_mask: 3,
+            channel_tag: 3,
+            format_type: 1,
+            pcm_type: 1,
+            format_encoding: String::new(),
+            content_type: 0,
+            usage: 1,
+            source: -1,
+            flags: 0,
+            tags: String::new(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct MediaPlaybackState {
+    profile: Profile,
+    detached: bool,
+    mode: i32,
+    ringer_mode_external: i32,
+    ringer_mode_internal: i32,
+    master_volume: f32,
+    master_mute: bool,
+    speakerphone_on: bool,
+    bluetooth_sco_on: bool,
+    bluetooth_a2dp_on: bool,
+    stream_volumes: [i32; STREAM_COUNT],
+    stream_min_volumes: [i32; STREAM_COUNT],
+    stream_max_volumes: [i32; STREAM_COUNT],
+    stream_mutes: [bool; STREAM_COUNT],
+    tracks: Vec<AudioTrackRecord>,
+    next_track_id: u32,
+    next_unique_id: i32,
+    next_session_id: i32,
+    next_port_id: i32,
+    focus_stack: Vec<FocusClient>,
+    refs: GuestRefs,
+    sound_effects: Vec<(i32, i32)>,
+    events: VecDeque<JsonValue>,
+    injected_errors: BTreeMap<String, i32>,
+    pending_broadcasts: Vec<IntentFacts>,
+    last_attr: OutputAttrSummary,
+    active_outputs: i32,
+    capture_hasher: Sha256,
+    retired: RetiredTotals,
+}
+
+impl MediaPlaybackState {
+    fn new(profile: Profile) -> Self {
+        let mut volumes = [10i32; STREAM_COUNT];
+        let max_volumes = [15i32; STREAM_COUNT];
+        let min_volumes = [0i32; STREAM_COUNT];
+        volumes[0] = 5;
+        volumes[1] = 7;
+        volumes[2] = 7;
+        volumes[3] = 10;
+        volumes[4] = 7;
+        volumes[5] = 7;
+        Self {
+            profile,
+            detached: false,
+            mode: 0,
+            ringer_mode_external: 2,
+            ringer_mode_internal: 2,
+            master_volume: 1.0,
+            master_mute: false,
+            speakerphone_on: false,
+            bluetooth_sco_on: false,
+            bluetooth_a2dp_on: false,
+            stream_volumes: volumes,
+            stream_min_volumes: min_volumes,
+            stream_max_volumes: max_volumes,
+            stream_mutes: [false; STREAM_COUNT],
+            tracks: Vec::new(),
+            next_track_id: 1,
+            next_unique_id: 100,
+            next_session_id: 1,
+            next_port_id: 10,
+            focus_stack: Vec::new(),
+            refs: GuestRefs::new(),
+            sound_effects: Vec::new(),
+            events: VecDeque::new(),
+            injected_errors: BTreeMap::new(),
+            pending_broadcasts: Vec::new(),
+            last_attr: OutputAttrSummary::default(),
+            active_outputs: 0,
+            capture_hasher: Sha256::new(),
+            retired: RetiredTotals::default(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.tracks.retain(|t| t.state != TrackState::Released);
+        for track in &mut self.tracks {
+            track.clear_stats();
+        }
+        self.capture_hasher = Sha256::new();
+        self.retired = RetiredTotals::default();
+        self.events.clear();
+        self.sound_effects.clear();
+        self.injected_errors.clear();
+    }
+
+    fn release_track(&mut self, track_id: u32) -> bool {
+        let Some(track) = self
+            .tracks
+            .iter_mut()
+            .find(|t| t.id == track_id && t.state != TrackState::Released)
+        else {
+            return false;
+        };
+        track.release_resources();
+        self.push_event("track_release", json!({ "track_id": track_id }));
+        self.prune_released();
+        true
+    }
+
+    fn release_tracks_where(&mut self, kind: &str, pred: impl Fn(&AudioTrackRecord) -> bool) -> usize {
+        let ids: Vec<u32> = self
+            .tracks
+            .iter()
+            .filter(|t| t.state != TrackState::Released && pred(t))
+            .map(|t| t.id)
+            .collect();
+        for id in &ids {
+            if let Some(track) = self.tracks.iter_mut().find(|t| t.id == *id) {
+                track.release_resources();
+            }
+            self.push_event(kind, json!({ "track_id": id }));
+        }
+        self.prune_released();
+        ids.len()
+    }
+
+    fn prune_released(&mut self) {
+        let mut released = self
+            .tracks
+            .iter()
+            .filter(|t| t.state == TrackState::Released)
+            .count();
+        while released > MAX_RETAINED_RELEASED_TRACKS {
+            let Some(pos) = self
+                .tracks
+                .iter()
+                .position(|t| t.state == TrackState::Released)
+            else {
+                break;
+            };
+            let old = self.tracks.remove(pos);
+            self.retired.absorb(&old);
+            released -= 1;
+        }
+    }
+
+    fn focus_binder_in_use(&self, id: BinderId) -> bool {
+        self.focus_stack
+            .iter()
+            .any(|f| f.dispatcher == Some(id) || f.token == Some(id))
+    }
+
+    fn release_focus_refs(&mut self, old: &FocusClient) {
+        for id in [old.dispatcher, old.token].into_iter().flatten() {
+            if !self.focus_binder_in_use(id) {
+                self.refs.release(id);
+            }
+        }
+    }
+
+    fn live_fds(&self) -> usize {
+        self.tracks.iter().map(AudioTrackRecord::live_fds).sum()
+    }
+
+    fn push_event(&mut self, kind: &str, payload: JsonValue) {
+        if self.events.len() >= MAX_EVENTS {
+            self.events.pop_front();
+        }
+        self.events.push_back(json!({
+            "kind": kind,
+            "data": payload,
+        }));
+    }
+
+    fn take_injected_error(&mut self, target: &str) -> Option<i32> {
+        self.injected_errors.remove(target)
+    }
+
+    fn is_music_active(&self) -> bool {
+        self.tracks.iter().any(|t| t.state == TrackState::Playing)
+    }
+
+    fn pump_playing(&mut self) {
+        let Self {
+            tracks,
+            capture_hasher,
+            ..
+        } = self;
+        for track in tracks.iter_mut() {
+            track.pump(capture_hasher);
+        }
+    }
+
+    fn any_playing(&self) -> bool {
+        self.tracks.iter().any(|t| t.state == TrackState::Playing)
+    }
+
+    fn stream_index(&self, stream: i32) -> usize {
+        if (0..STREAM_COUNT as i32).contains(&stream) {
+            stream as usize
+        } else {
+            STREAM_MUSIC as usize
+        }
+    }
+
+    fn audio_metrics_json(&self) -> JsonValue {
+        let mut total_frames = self.retired.frames_written;
+        let mut total_non_silent = self.retired.non_silent_frames;
+        let mut peak_pcm = self.retired.peak_pcm;
+        let mut total_sum_sq = self.retired.sum_sq;
+        let mut total_samples = self.retired.sample_count;
+        let mut total_underruns = self.retired.underruns;
+        let mut total_read_errors = self.retired.read_errors;
+        let mut any_head_advanced = self.retired.head_advanced;
+        let mut active_tracks = 0usize;
+        for track in &self.tracks {
+            total_frames = total_frames.saturating_add(track.frames_written);
+            total_non_silent = total_non_silent.saturating_add(track.non_silent_frames);
+            if track.peak_pcm > peak_pcm {
+                peak_pcm = track.peak_pcm;
+            }
+            total_sum_sq += track.sum_sq;
+            total_samples = total_samples.saturating_add(track.sample_count);
+            total_underruns = total_underruns.saturating_add(track.underruns);
+            total_read_errors = total_read_errors.saturating_add(track.read_errors);
+            any_head_advanced |= track.head_advanced;
+            if track.state == TrackState::Playing {
+                active_tracks += 1;
+            }
+        }
+        let combined_sha256 = format_hex(&self.capture_hasher.clone().finalize());
+        let tracks_json: Vec<JsonValue> = self.tracks.iter().map(AudioTrackRecord::to_json).collect();
+        json!({
+            "fidelity": fidelity_label(self.profile),
+            "has_audio_frames": total_frames > 0,
+            "has_non_silent_audio": total_non_silent > 0,
+            "head_advanced": any_head_advanced,
+            "frames_written": total_frames,
+            "non_silent_frames": total_non_silent,
+            "peak_pcm": peak_pcm,
+            "rms_db": rms_db_of(total_sum_sq, total_samples),
+            "pcm_sha256": combined_sha256,
+            "underruns": total_underruns,
+            "read_errors": total_read_errors,
+            "active_tracks": active_tracks,
+            "total_tracks": self.tracks.len() + self.retired.tracks,
+            "retired_tracks": self.retired.tracks,
+            "live_fds": self.live_fds(),
+            "tracks": tracks_json,
+        })
+    }
+
+    fn status_json(&self) -> JsonValue {
+        let audio = self.audio_metrics_json();
+        let focus_owner = self.focus_stack.last().map(|f| {
+            json!({
+                "client_id": f.client_id,
+                "package": f.package,
+                "focus_gain": f.focus_gain,
+            })
+        });
+        json!({
+            "module": MODULE_ID,
+            "profile": self.profile.as_str(),
+            "fidelity": fidelity_label(self.profile),
+            "mode": self.mode,
+            "is_music_active": self.is_music_active(),
+            "stream_volumes": self.stream_volumes,
+            "focus_owner": focus_owner,
+            "focus_stack_len": self.focus_stack.len(),
+            "events_count": self.events.len(),
+            "injected_errors": self.injected_errors,
+            "has_audio_frames": audio["has_audio_frames"],
+            "has_non_silent_audio": audio["has_non_silent_audio"],
+            "head_advanced": audio["head_advanced"],
+            "audio": audio,
+        })
+    }
+}
+
+fn lock(state: &Arc<Mutex<MediaPlaybackState>>) -> MutexGuard<'_, MediaPlaybackState> {
+    state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn fidelity_label(profile: Profile) -> &'static str {
+    match profile {
+        Profile::Real => "real(audio-sink)",
+        Profile::Scripted => "scripted",
+        Profile::Stub => "stub",
+        Profile::Off => "off",
+    }
+}
+
+fn profile_budget(profile: Profile) -> Budget {
+    match profile {
+        Profile::Off => Budget {
+            ram_mib: 0,
+            startup_ms: 0,
+        },
+        Profile::Stub | Profile::Scripted => Budget {
+            ram_mib: 2,
+            startup_ms: 5,
+        },
+        Profile::Real => Budget {
+            ram_mib: 4,
+            startup_ms: 15,
+        },
+    }
+}
+
+fn rejected(detail: impl Into<String>) -> ServiceError {
+    ServiceError::ModuleRejected {
+        module: MODULE_ID,
+        detail: detail.into(),
+    }
+}
+
+fn unsupported(interface: &str, code: u32, method: impl Into<String>) -> ServiceError {
+    ServiceError::UnsupportedAndroidApi {
+        interface: interface.to_string(),
+        code,
+        method: method.into(),
+    }
+}
+
+fn write_status_ok(reply: &mut Parcel) {
+    reply.write_int32(0);
+}
+
+fn write_service_specific(reply: &mut Parcel, message: &str, code: i32) -> Result<()> {
+    reply.write_int32(EX_SERVICE_SPECIFIC);
+    reply.write_string16(message)?;
+    reply.write_int32(0);
+    reply.write_int32(code);
+    Ok(())
+}
+
+fn write_parcelable_sized(
+    parcel: &mut Parcel,
+    f: impl FnOnce(&mut Parcel) -> Result<()>,
+) -> Result<()> {
+    let start = parcel.data_position();
+    parcel.write_int32(0);
+    f(parcel)?;
+    let end = parcel.data_position();
+    let len = i32::try_from(end.saturating_sub(start)).unwrap_or(i32::MAX);
+    parcel.set_data_position(start);
+    parcel.write_int32(len);
+    parcel.set_data_position(end);
+    Ok(())
+}
+
+fn write_shared_file_region(
+    parcel: &mut Parcel,
+    fd: std::os::fd::BorrowedFd<'_>,
+    offset: i64,
+    size: i64,
+    writable: bool,
+) -> Result<()> {
+    write_parcelable_sized(parcel, |p| {
+        p.write_parcelable_marker(true);
+        p.write_int32(0);
+        p.write_dup_file_descriptor(fd)?;
+        p.write_int64(offset);
+        p.write_int64(size);
+        p.write_bool(writable);
+        Ok(())
+    })
+}
+
+fn write_audio_channel_layout(parcel: &mut Parcel, tag: i32, value: i32) {
+    parcel.write_parcelable_marker(true);
+    parcel.write_int32(tag);
+    parcel.write_int32(value);
+}
+
+fn write_audio_format_description(
+    parcel: &mut Parcel,
+    fmt_type: i8,
+    pcm: i8,
+    encoding: &str,
+) -> Result<()> {
+    parcel.write_parcelable_marker(true);
+    write_parcelable_sized(parcel, |p| {
+        p.write_byte(fmt_type);
+        p.write_byte(pcm);
+        p.write_string16(encoding)?;
+        Ok(())
+    })
+}
+
+fn write_audio_config_base(parcel: &mut Parcel, attr: &OutputAttrSummary) -> Result<()> {
+    parcel.write_parcelable_marker(true);
+    write_parcelable_sized(parcel, |p| {
+        p.write_int32(attr.sample_rate);
+        write_audio_channel_layout(p, attr.channel_tag, attr.channel_mask);
+        write_audio_format_description(p, attr.format_type, attr.pcm_type, &attr.format_encoding)?;
+        Ok(())
+    })
+}
+
+fn write_audio_attributes_internal(parcel: &mut Parcel, attr: &OutputAttrSummary) -> Result<()> {
+    parcel.write_parcelable_marker(true);
+    write_parcelable_sized(parcel, |p| {
+        p.write_int32(attr.content_type);
+        p.write_int32(attr.usage);
+        p.write_int32(attr.source);
+        p.write_int32(attr.flags);
+        p.write_string16(&attr.tags)?;
+        Ok(())
+    })
+}
+
+fn read_parcelable_bounded(
+    data: &mut Parcel,
+    f: impl FnOnce(&mut Parcel, usize) -> Result<()>,
+) -> Result<()> {
+    let start = data.data_position();
+    let len = data.read_int32()?;
+    if len < 4 {
+        return Ok(());
+    }
+    let end = start.saturating_add(len as usize).min(data.data_size());
+    f(data, end)?;
+    data.set_data_position(end);
+    Ok(())
+}
+
+fn read_audio_attributes_internal(data: &mut Parcel, out: &mut OutputAttrSummary) -> Result<()> {
+    if !data.read_parcelable_marker()? {
+        return Ok(());
+    }
+    read_parcelable_bounded(data, |p, end| {
+        if p.data_position() < end {
+            out.content_type = p.read_int32()?;
+        }
+        if p.data_position() < end {
+            out.usage = p.read_int32()?;
+        }
+        if p.data_position() < end {
+            out.source = p.read_int32()?;
+        }
+        if p.data_position() < end {
+            out.flags = p.read_int32()?;
+        }
+        if p.data_position() < end {
+            out.tags = p.read_string16()?.unwrap_or_default();
+        }
+        Ok(())
+    })
+}
+
+fn skip_parcelable(data: &mut Parcel) -> Result<()> {
+    if !data.read_parcelable_marker()? {
+        return Ok(());
+    }
+    read_parcelable_bounded(data, |_, _| Ok(()))
+}
+
+fn read_audio_channel_layout(data: &mut Parcel) -> Result<(i32, i32)> {
+    if !data.read_parcelable_marker()? {
+        return Ok((3, 3));
+    }
+    let tag = data.read_int32()?;
+    let val = if tag < 5 { data.read_int32()? } else { 0 };
+    Ok((tag, val))
+}
+
+fn read_audio_format_description(data: &mut Parcel) -> Result<(i8, i8, String)> {
+    if !data.read_parcelable_marker()? {
+        return Ok((1, 1, String::new()));
+    }
+    let mut ty = 1i8;
+    let mut pcm = 1i8;
+    let mut enc = String::new();
+    read_parcelable_bounded(data, |p, end| {
+        if p.data_position() < end {
+            ty = p.read_byte()?;
+        }
+        if p.data_position() < end {
+            pcm = p.read_byte()?;
+        }
+        if p.data_position() < end {
+            enc = p.read_string16()?.unwrap_or_default();
+        }
+        Ok(())
+    })?;
+    Ok((ty, pcm, enc))
+}
+
+fn read_audio_config_base(data: &mut Parcel, out: &mut OutputAttrSummary) -> Result<()> {
+    if !data.read_parcelable_marker()? {
+        return Ok(());
+    }
+    read_parcelable_bounded(data, |p, end| {
+        if p.data_position() < end {
+            let sr = p.read_int32()?;
+            if sr > 0 {
+                out.sample_rate = sr;
+            }
+        }
+        if p.data_position() < end {
+            let (tag, mask) = read_audio_channel_layout(p)?;
+            out.channel_tag = tag;
+            if mask != 0 {
+                out.channel_mask = mask;
+            }
+        }
+        if p.data_position() < end {
+            let (ty, pcm, enc) = read_audio_format_description(p)?;
+            out.format_type = ty;
+            out.pcm_type = pcm;
+            out.format_encoding = enc;
+        }
+        Ok(())
+    })
+}
+
+fn read_audio_config(data: &mut Parcel, out: &mut OutputAttrSummary) -> Result<i64> {
+    if !data.read_parcelable_marker()? {
+        return Ok(0);
+    }
+    let mut frame_count = 0i64;
+    read_parcelable_bounded(data, |p, end| {
+        if p.data_position() < end {
+            read_audio_config_base(p, out)?;
+        }
+        if p.data_position() < end && p.read_parcelable_marker()? {
+            read_parcelable_bounded(p, |_, _| Ok(()))?;
+        }
+        if p.data_position() < end {
+            frame_count = p.read_int64()?;
+        }
+        Ok(())
+    })?;
+    Ok(frame_count)
+}
+
+fn read_optional_shared_file_region(
+    data: &mut Parcel,
+) -> Result<Option<(File, i64, i64)>> {
+    let start = data.data_position();
+    let tag_or_len = data.read_int32()?;
+    if tag_or_len == 0 {
+        return Ok(None);
+    }
+    if tag_or_len >= 4 {
+        data.set_data_position(start);
+    }
+    let mut cloned_fd: Option<File> = None;
+    let mut offset = 0i64;
+    let mut size = 0i64;
+    read_parcelable_bounded(data, |p, end| {
+        if p.data_position() < end && p.read_parcelable_marker()? {
+            let has_comm = p.read_int32()?;
+            let raw_fd = p.read_file_descriptor()?.ok_or_else(|| {
+                rejected("createTrack: shared buffer region carries a null descriptor")
+            })?;
+            let borrowed = p.borrowed_file_descriptor(raw_fd).ok_or_else(|| {
+                rejected("createTrack: shared buffer descriptor is not owned by the request")
+            })?;
+            let duped = ParcelFd::dup(borrowed).map_err(|e| {
+                rejected(format!("createTrack: cannot duplicate shared buffer descriptor: {e}"))
+            })?;
+            cloned_fd = Some(File::from(duped.into_owned()));
+            if has_comm != 0 && p.data_position() < end {
+                let _ = p.read_file_descriptor();
+            }
+        }
+        if p.data_position() < end {
+            offset = p.read_int64()?;
+        }
+        if p.data_position() < end {
+            size = p.read_int64()?;
+        }
+        if p.data_position() < end {
+            let _writable = p.read_bool()?;
+        }
+        Ok(())
+    })?;
+    let file = cloned_fd
+        .ok_or_else(|| rejected("createTrack: shared buffer region has no descriptor"))?;
+    Ok(Some((file, offset, size)))
+}
+
+fn validate_static_region(
+    file: &File,
+    offset: i64,
+    size: i64,
+    frame_size: usize,
+) -> std::result::Result<(u64, usize), String> {
+    let off = u64::try_from(offset)
+        .map_err(|_| format!("createTrack: shared buffer offset {offset} is negative"))?;
+    let len = usize::try_from(size)
+        .ok()
+        .filter(|len| *len > 0)
+        .ok_or_else(|| format!("createTrack: shared buffer size {size} is not positive"))?;
+    if len > MAX_TRANSFER_BYTES {
+        return Err(format!(
+            "createTrack: shared buffer size {len} exceeds the {MAX_TRANSFER_BYTES}-byte transfer cap"
+        ));
+    }
+    if len < frame_size {
+        return Err(format!(
+            "createTrack: shared buffer size {len} cannot hold one {frame_size}-byte frame"
+        ));
+    }
+    let end = off
+        .checked_add(len as u64)
+        .ok_or_else(|| "createTrack: shared buffer offset + size overflows".to_string())?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("createTrack: cannot fstat shared buffer: {e}"))?
+        .len();
+    if end > file_len {
+        return Err(format!(
+            "createTrack: shared buffer region [{off}, {end}) exceeds the descriptor size {file_len}"
+        ));
+    }
+    Ok((off, len))
+}
+
+fn stream_type_from_usage(usage: i32) -> i32 {
+    match usage {
+        2 => 0,
+        3 | 7 | 8 | 9 => 1,
+        6 => 2,
+        4 => 4,
+        5 => 5,
+        _ => STREAM_MUSIC,
+    }
+}
+
+fn channel_count_from_layout(tag: i32, mask: i32) -> usize {
+    let bits = if tag == 2 {
+        (mask as u32).count_ones() as usize
+    } else if tag == 3 {
+        ((mask as u32) & 0x3fff_ffff).count_ones() as usize
+    } else {
+        (mask as u32).count_ones() as usize
+    };
+    bits.clamp(1, 8)
+}
+
+fn sample_format_info(pcm_type: i8) -> (usize, bool) {
+    match pcm_type {
+        0 => (8, false),
+        1 => (16, false),
+        2 => (24, false),
+        3 => (32, true),
+        4 | 5 => (32, false),
+        _ => (16, false),
+    }
+}
+
+fn build_focus_delivery(target: BinderId, focus_change: i32, client_id: &str) -> PendingDelivery {
+    let mut data = Parcel::new();
+    let _ = data.write_interface_token(AUDIO_FOCUS_DISPATCHER_DESCRIPTOR);
+    data.write_int32(focus_change);
+    let _ = data.write_string16_opt(Some(client_id));
+    PendingDelivery {
+        target,
+        interface: AUDIO_FOCUS_DISPATCHER_DESCRIPTOR.to_string(),
+        code: TX_FOCUS_DISPATCH_CHANGE,
+        method: "dispatchAudioFocusChange".to_string(),
+        data,
+    }
+}
+
+fn build_volume_broadcast(stream: i32, value: i32, prev_value: i32) -> IntentFacts {
+    let mut extras = BTreeMap::new();
+    extras.insert(
+        "android.media.EXTRA_VOLUME_STREAM_TYPE".to_string(),
+        Extra::Int(stream),
+    );
+    extras.insert(
+        "android.media.EXTRA_VOLUME_STREAM_VALUE".to_string(),
+        Extra::Int(value),
+    );
+    extras.insert(
+        "android.media.EXTRA_PREV_VOLUME_STREAM_VALUE".to_string(),
+        Extra::Int(prev_value),
+    );
+    extras.insert(
+        "android.media.EXTRA_VOLUME_STREAM_TYPE_ALIAS".to_string(),
+        Extra::Int(stream),
+    );
+    IntentFacts {
+        action: Some("android.media.VOLUME_CHANGED_ACTION".to_string()),
+        data: None,
+        mime_type: None,
+        identifier: None,
+        flags: 0x0400_0000,
+        package: None,
+        component: None,
+        source_bounds: None,
+        categories: Vec::new(),
+        selector: None,
+        clip_data: None,
+        content_user_hint: -2,
+        extras,
+    }
+}
+
+struct AudioServiceNode {
+    state: Arc<Mutex<MediaPlaybackState>>,
+    queued_deliveries: Vec<PendingDelivery>,
+}
+
+impl AudioServiceNode {
+    fn new(state: Arc<Mutex<MediaPlaybackState>>) -> Self {
+        Self {
+            state,
+            queued_deliveries: Vec::new(),
+        }
+    }
+}
+
+impl ServiceObject for AudioServiceNode {
+    fn serves_raw(&self, interface: &str, method: &str) -> bool {
+        interface == AUDIO_SERVICE_DESCRIPTOR
+            && matches!(method, "trackPlayer" | "playerAttributes" | "portEvent")
+    }
+
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        code: u32,
+        _data: &mut Parcel,
+        reply: &mut Parcel,
+    ) -> Result<bool> {
+        if interface != AUDIO_SERVICE_DESCRIPTOR {
+            return Ok(false);
+        }
+        let mut st = lock(&self.state);
+        if st.detached {
+            return Err(unsupported(interface, code, "detached"));
+        }
+        match code {
+            1 => {
+                let id = st.next_unique_id;
+                st.next_unique_id = st.next_unique_id.saturating_add(1);
+                write_no_exception(reply);
+                reply.write_int32(id);
+            }
+            2 | 9 => {
+                write_no_exception(reply);
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn call(&mut self, interface: &str, method: &MethodInfo, args: &[Value]) -> Result<CallResult> {
+        if interface != AUDIO_SERVICE_DESCRIPTOR {
+            return Err(unsupported(interface, method.code, &method.name));
+        }
+        let mut st = lock(&self.state);
+        if st.detached {
+            return Err(unsupported(interface, method.code, &method.name));
+        }
+        let mut deliveries = Vec::new();
+        let reply = match method.name.as_str() {
+            "trackPlayer" => {
+                let id = st.next_unique_id;
+                st.next_unique_id = st.next_unique_id.saturating_add(1);
+                vec![Value::Int(id)]
+            }
+            "playerAttributes" | "playerEvent" | "releasePlayer" | "playerSessionId"
+            | "portEvent" | "recorderEvent" | "releaseRecorder" => Vec::new(),
+            "trackRecorder" => vec![Value::Int(1)],
+            "areNavigationRepeatSoundEffectsEnabled" => vec![Value::Bool(false)],
+            "playSoundEffect" => {
+                let effect = args.first().and_then(Value::as_int).unwrap_or(0);
+                let user = args.get(1).and_then(Value::as_int).unwrap_or(0);
+                st.sound_effects.push((effect, user));
+                st.push_event(
+                    "sound_effect",
+                    json!({ "effect": effect, "user": user }),
+                );
+                Vec::new()
+            }
+            "playSoundEffectVolume" | "loadSoundEffects" | "unloadSoundEffects" => Vec::new(),
+            "isMasterMute" => vec![Value::Bool(st.master_mute)],
+            "setMasterMute" => {
+                st.master_mute = args.first().and_then(Value::as_bool).unwrap_or(false);
+                Vec::new()
+            }
+            "isStreamMute" => {
+                let idx = st.stream_index(args.first().and_then(Value::as_int).unwrap_or(STREAM_MUSIC));
+                vec![Value::Bool(st.stream_mutes[idx])]
+            }
+            "isMusicActive" => vec![Value::Bool(st.is_music_active())],
+            "isVolumeFixed" => vec![Value::Bool(false)],
+            "isMicrophoneMuted" => vec![Value::Bool(false)],
+            "setMicrophoneMute" | "setMicrophoneMuteFromSwitch" => Vec::new(),
+            "getMode" => vec![Value::Int(st.mode)],
+            "setMode" => {
+                let mode = args.first().and_then(Value::as_int).unwrap_or(0);
+                st.mode = mode;
+                st.push_event("set_mode", json!({ "mode": mode }));
+                Vec::new()
+            }
+            "getStreamMinVolume" => {
+                let idx = st.stream_index(args.first().and_then(Value::as_int).unwrap_or(STREAM_MUSIC));
+                vec![Value::Int(st.stream_min_volumes[idx])]
+            }
+            "getStreamMaxVolume" => {
+                let idx = st.stream_index(args.first().and_then(Value::as_int).unwrap_or(STREAM_MUSIC));
+                vec![Value::Int(st.stream_max_volumes[idx])]
+            }
+            "getStreamVolume" | "getLastAudibleStreamVolume" => {
+                let idx = st.stream_index(args.first().and_then(Value::as_int).unwrap_or(STREAM_MUSIC));
+                vec![Value::Int(st.stream_volumes[idx])]
+            }
+            "setStreamVolume" | "setStreamVolumeWithAttribution" => {
+                let stream = args.first().and_then(Value::as_int).unwrap_or(STREAM_MUSIC);
+                let idx = st.stream_index(stream);
+                let index = args.get(1).and_then(Value::as_int).unwrap_or(st.stream_volumes[idx]);
+                let prev = st.stream_volumes[idx];
+                let clamped = index.clamp(st.stream_min_volumes[idx], st.stream_max_volumes[idx]);
+                st.stream_volumes[idx] = clamped;
+                st.push_event(
+                    "volume",
+                    json!({ "stream": stream, "index": clamped, "prev": prev }),
+                );
+                if clamped != prev {
+                    st.pending_broadcasts
+                        .push(build_volume_broadcast(stream, clamped, prev));
+                }
+                Vec::new()
+            }
+            "adjustStreamVolume" | "adjustStreamVolumeWithAttribution" => {
+                let stream = args.first().and_then(Value::as_int).unwrap_or(STREAM_MUSIC);
+                let idx = st.stream_index(stream);
+                let dir = args.get(1).and_then(Value::as_int).unwrap_or(0);
+                let prev = st.stream_volumes[idx];
+                let delta = match dir {
+                    1 => 1,
+                    -1 => -1,
+                    _ => 0,
+                };
+                let next = (prev + delta).clamp(st.stream_min_volumes[idx], st.stream_max_volumes[idx]);
+                st.stream_volumes[idx] = next;
+                st.push_event(
+                    "volume",
+                    json!({ "stream": stream, "index": next, "prev": prev, "direction": dir }),
+                );
+                if next != prev {
+                    st.pending_broadcasts
+                        .push(build_volume_broadcast(stream, next, prev));
+                }
+                Vec::new()
+            }
+            "getRingerModeExternal" => vec![Value::Int(st.ringer_mode_external)],
+            "getRingerModeInternal" => vec![Value::Int(st.ringer_mode_internal)],
+            "setRingerModeExternal" => {
+                st.ringer_mode_external = args.first().and_then(Value::as_int).unwrap_or(2);
+                Vec::new()
+            }
+            "setRingerModeInternal" => {
+                st.ringer_mode_internal = args.first().and_then(Value::as_int).unwrap_or(2);
+                Vec::new()
+            }
+            "isValidRingerMode" => {
+                let mode = args.first().and_then(Value::as_int).unwrap_or(-1);
+                vec![Value::Bool((0..=2).contains(&mode))]
+            }
+            "isSpeakerphoneOn" => vec![Value::Bool(st.speakerphone_on)],
+            "setSpeakerphoneOn" => {
+                st.speakerphone_on = args.get(1).and_then(Value::as_bool).unwrap_or(false);
+                Vec::new()
+            }
+            "isBluetoothScoOn" => vec![Value::Bool(st.bluetooth_sco_on)],
+            "setBluetoothScoOn" => {
+                st.bluetooth_sco_on = args.first().and_then(Value::as_bool).unwrap_or(false);
+                Vec::new()
+            }
+            "isBluetoothA2dpOn" => vec![Value::Bool(st.bluetooth_a2dp_on)],
+            "setBluetoothA2dpOn" => {
+                st.bluetooth_a2dp_on = args.first().and_then(Value::as_bool).unwrap_or(false);
+                Vec::new()
+            }
+            "isCameraSoundForced" => vec![Value::Bool(false)],
+            "getUiSoundsStreamType" => vec![Value::Int(1)],
+            "isVolumeControlUsingVolumeGroups" => vec![Value::Bool(false)],
+            "isStreamAffectedByRingerMode" => {
+                let stream = args.first().and_then(Value::as_int).unwrap_or(STREAM_MUSIC);
+                vec![Value::Bool(matches!(stream, 2 | 5))]
+            }
+            "requestAudioFocus" if st.profile == Profile::Stub => vec![Value::Int(1)],
+            "abandonAudioFocus" if st.profile == Profile::Stub => vec![Value::Int(1)],
+            "unregisterAudioFocusClient" if st.profile == Profile::Stub => Vec::new(),
+            "getCurrentAudioFocus" if st.profile == Profile::Stub => vec![Value::Int(0)],
+            "requestAudioFocus" => {
+                if st.take_injected_error("focus").is_some() {
+                    st.push_event("error", json!({ "target": "focus", "result": 0 }));
+                    vec![Value::Int(0)]
+                } else {
+                    let focus_gain = args.get(1).and_then(Value::as_int).unwrap_or(1);
+                    let token = args.get(2).and_then(Value::as_binder);
+                    let dispatcher = args.get(3).and_then(Value::as_binder);
+                    let client_id = args
+                        .get(4)
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let package = args
+                        .get(5)
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let loss_code = match focus_gain {
+                        2 => -2,
+                        3 => -3,
+                        _ => -1,
+                    };
+                    if let Some(prev) = st.focus_stack.last().cloned() {
+                        if prev.client_id != client_id {
+                            if let Some(target) = prev.dispatcher {
+                                deliveries.push(build_focus_delivery(
+                                    target,
+                                    loss_code,
+                                    &prev.client_id,
+                                ));
+                            }
+                        }
+                    }
+                    let replaced = st
+                        .focus_stack
+                        .iter()
+                        .position(|f| f.client_id == client_id)
+                        .map(|pos| st.focus_stack.remove(pos));
+                    if let Some(d) = dispatcher {
+                        st.refs.hold(d);
+                    }
+                    if let Some(t) = token {
+                        st.refs.hold(t);
+                    }
+                    st.focus_stack.push(FocusClient {
+                        client_id: client_id.clone(),
+                        package: package.clone(),
+                        token,
+                        dispatcher,
+                        focus_gain,
+                        owner_pid: acos_parcel::calling_pid(),
+                    });
+                    if let Some(old) = replaced {
+                        st.release_focus_refs(&old);
+                    }
+                    st.push_event(
+                        "focus_request",
+                        json!({
+                            "client_id": client_id,
+                            "package": package,
+                            "focus_gain": focus_gain,
+                            "result": 1,
+                        }),
+                    );
+                    vec![Value::Int(1)]
+                }
+            }
+            "abandonAudioFocus" => {
+                let dispatcher = args.first().and_then(Value::as_binder);
+                let client_id = args
+                    .get(1)
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let found = st.focus_stack.iter().position(|f| {
+                    f.client_id == client_id
+                        && dispatcher.is_none_or(|d| f.dispatcher == Some(d))
+                });
+                if let Some(pos) = found {
+                    let was_owner = pos + 1 == st.focus_stack.len();
+                    let old = st.focus_stack.remove(pos);
+                    st.release_focus_refs(&old);
+                    if was_owner {
+                        if let Some(next_owner) = st.focus_stack.last().cloned() {
+                            if let Some(target) = next_owner.dispatcher {
+                                deliveries.push(build_focus_delivery(
+                                    target,
+                                    1,
+                                    &next_owner.client_id,
+                                ));
+                            }
+                        }
+                    }
+                }
+                st.push_event("focus_abandon", json!({ "client_id": client_id, "result": 1 }));
+                vec![Value::Int(1)]
+            }
+            "unregisterAudioFocusClient" => {
+                let client_id = args
+                    .first()
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if let Some(pos) = st.focus_stack.iter().position(|f| f.client_id == client_id) {
+                    let old = st.focus_stack.remove(pos);
+                    st.release_focus_refs(&old);
+                }
+                Vec::new()
+            }
+            "getCurrentAudioFocus" => {
+                let gain = st.focus_stack.last().map_or(0, |f| f.focus_gain);
+                vec![Value::Int(gain)]
+            }
+            _ => {
+                if st.take_injected_error("audio_service").is_some() {
+                    return Err(unsupported(interface, method.code, &method.name));
+                }
+                return Err(unsupported(interface, method.code, &method.name));
+            }
+        };
+        Ok(CallResult { reply, deliveries })
+    }
+
+    fn drain_raw_deliveries(&mut self) -> Vec<PendingDelivery> {
+        std::mem::take(&mut self.queued_deliveries)
+    }
+
+    fn drain_broadcasts(&mut self) -> Vec<IntentFacts> {
+        std::mem::take(&mut lock(&self.state).pending_broadcasts)
+    }
+
+    fn drain_retained(&mut self) -> Vec<BinderId> {
+        lock(&self.state).refs.drain_retained()
+    }
+
+    fn drain_released(&mut self) -> Vec<BinderId> {
+        lock(&self.state).refs.drain_released()
+    }
+
+    fn release_all_refs(&mut self) -> Vec<BinderId> {
+        lock(&self.state).refs.release_all()
+    }
+
+    fn process_died(&mut self, pid: i32) -> Vec<BinderId> {
+        if pid <= 0 {
+            return Vec::new();
+        }
+        let mut st = lock(&self.state);
+        let old_top = st.focus_stack.last().map(|f| f.client_id.clone());
+        let mut removed = Vec::new();
+        st.focus_stack.retain(|f| {
+            if f.owner_pid == pid {
+                removed.push(f.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if removed.is_empty() {
+            return Vec::new();
+        }
+        for old in &removed {
+            st.release_focus_refs(old);
+        }
+        let new_top = st.focus_stack.last().cloned();
+        if let Some(next_owner) = new_top {
+            if old_top.as_deref() != Some(next_owner.client_id.as_str()) {
+                if let Some(target) = next_owner.dispatcher {
+                    self.queued_deliveries
+                        .push(build_focus_delivery(target, 1, &next_owner.client_id));
+                }
+            }
+        }
+        for old in &removed {
+            st.push_event(
+                "focus_owner_died",
+                json!({ "client_id": old.client_id, "pid": pid }),
+            );
+        }
+        st.refs.drain_released()
+    }
+}
+
+struct AudioFlingerService {
+    state: Arc<Mutex<MediaPlaybackState>>,
+    nodes: NodeRegistrar,
+}
+
+impl AudioFlingerService {
+    fn new(state: Arc<Mutex<MediaPlaybackState>>, nodes: NodeRegistrar) -> Self {
+        Self { state, nodes }
+    }
+
+    fn reject_track(&self, reply: &mut Parcel, code: i32, detail: &str) -> Result<bool> {
+        write_service_specific(reply, detail, code)?;
+        lock(&self.state).push_event(
+            "track_rejected",
+            json!({ "code": code, "detail": detail }),
+        );
+        Ok(true)
+    }
+
+    fn handle_create_track(&mut self, data: &mut Parcel, reply: &mut Parcel) -> Result<bool> {
+        if lock(&self.state).profile == Profile::Stub {
+            return self.reject_track(
+                reply,
+                STATUS_NO_INIT,
+                "media.playback:stub has no PCM sink; createTrack answers NO_INIT",
+            );
+        }
+        let mut attr = OutputAttrSummary::default();
+        let mut req_frame_count = 0i64;
+        let mut shared_buf = None;
+        let parsed = if data.read_parcelable_marker()? {
+            read_parcelable_bounded(data, |p, end| {
+                if p.data_position() < end {
+                    read_audio_attributes_internal(p, &mut attr)?;
+                }
+                if p.data_position() < end {
+                    req_frame_count = read_audio_config(p, &mut attr)?;
+                }
+                if p.data_position() < end {
+                    skip_parcelable(p)?;
+                }
+                if p.data_position() < end {
+                    shared_buf = read_optional_shared_file_region(p)?;
+                }
+                if p.data_position() + 24 <= end {
+                    p.set_data_position(end - 24);
+                    if let Ok(req_fc) = p.read_int64() {
+                        req_frame_count = req_frame_count.max(req_fc);
+                    }
+                }
+                Ok(())
+            })
+        } else {
+            Ok(())
+        };
+        match parsed {
+            Ok(()) => {}
+            Err(ServiceError::ModuleRejected { detail, .. }) => {
+                return self.reject_track(reply, STATUS_BAD_VALUE, &detail);
+            }
+            Err(other) => return Err(other),
+        }
+
+        let channels = channel_count_from_layout(attr.channel_tag, attr.channel_mask);
+        let (bits_per_sample, is_float_pcm) = sample_format_info(attr.pcm_type);
+        let frame_size = (channels * (bits_per_sample / 8)).max(1);
+        let sample_rate = if attr.sample_rate > 0 {
+            attr.sample_rate
+        } else {
+            DEFAULT_SAMPLE_RATE
+        };
+        let requested_frames = usize::try_from(req_frame_count.max(0)).unwrap_or(usize::MAX);
+        if requested_frames
+            .checked_mul(frame_size)
+            .is_none_or(|bytes| bytes > MAX_TRANSFER_BYTES)
+        {
+            return self.reject_track(
+                reply,
+                STATUS_BAD_VALUE,
+                &format!(
+                    "createTrack: frameCount {req_frame_count} x frameSize {frame_size} exceeds the {MAX_TRANSFER_BYTES}-byte transfer cap"
+                ),
+            );
+        }
+        let static_file = match shared_buf {
+            None => None,
+            Some((file, off, sz)) => match validate_static_region(&file, off, sz, frame_size) {
+                Ok((off_u, len)) => Some((file, off_u, len)),
+                Err(detail) => return self.reject_track(reply, STATUS_BAD_VALUE, &detail),
+            },
+        };
+        let mode = if static_file.is_some() {
+            TrackMode::Static
+        } else {
+            TrackMode::Stream
+        };
+        let frame_count = match (&static_file, mode) {
+            (Some((_, _, len)), TrackMode::Static) => {
+                let region_frames = len / frame_size;
+                if requested_frames > 0 {
+                    requested_frames.min(region_frames).max(1)
+                } else {
+                    region_frames.max(1)
+                }
+            }
+            _ => match requested_frames
+                .max(DEFAULT_STREAM_FRAMES)
+                .checked_next_power_of_two()
+            {
+                Some(fc) => fc,
+                None => {
+                    return self.reject_track(
+                        reply,
+                        STATUS_BAD_VALUE,
+                        "createTrack: stream ring frame count overflows",
+                    )
+                }
+            },
+        };
+        let cblk_bytes = match mode {
+            TrackMode::Static => Some(CBLK_HEADER_BYTES),
+            TrackMode::Stream => frame_count
+                .checked_mul(frame_size)
+                .filter(|bytes| *bytes <= MAX_TRANSFER_BYTES)
+                .and_then(|bytes| bytes.checked_add(CBLK_HEADER_BYTES)),
+        };
+        let Some(cblk_bytes) = cblk_bytes else {
+            return self.reject_track(
+                reply,
+                STATUS_BAD_VALUE,
+                &format!(
+                    "createTrack: stream ring of {frame_count} frames x {frame_size} bytes exceeds the {MAX_TRANSFER_BYTES}-byte transfer cap"
+                ),
+            );
+        };
+
+        let mut st = lock(&self.state);
+        if st.detached {
+            return Err(unsupported(AUDIO_FLINGER_DESCRIPTOR, TX_AF_CREATE_TRACK, "createTrack"));
+        }
+        if let Some(err_code) = st.take_injected_error("create_track") {
+            write_service_specific(reply, "injected createTrack error", err_code)?;
+            st.push_event(
+                "error",
+                json!({ "target": "create_track", "code": err_code }),
+            );
+            return Ok(true);
+        }
+
+        let cblk_pfd = ParcelFd::memfd_sized("acos-audiotrack-cblk", cblk_bytes as u64)
+            .map_err(|e| ServiceError::Internal(format!("memfd_sized failed: {e}")))?;
+        let cblk_file = File::from(cblk_pfd.into_owned());
+        let volume_lr: u32 = 0xe000_e000;
+        let _ = cblk_file.write_all_at(&volume_lr.to_le_bytes(), 0x10);
+
+        let track_id = st.next_track_id;
+        st.next_track_id = st.next_track_id.saturating_add(1);
+        let port_id = st.next_port_id;
+        st.next_port_id = st.next_port_id.saturating_add(1);
+        let session_id = st.next_session_id;
+        st.next_session_id = st.next_session_id.saturating_add(1);
+        let stream_type = stream_type_from_usage(attr.usage);
+
+        let track_record = AudioTrackRecord {
+            id: track_id,
+            port_id,
+            session_id,
+            owner_pid: acos_parcel::calling_pid(),
+            stream_type,
+            sample_rate,
+            channels,
+            bits_per_sample,
+            is_float_pcm,
+            frame_size,
+            frame_count,
+            mode,
+            state: TrackState::Stopped,
+            cblk_file: Some(cblk_file),
+            static_file,
+            static_captured: false,
+            static_state_seq: 0,
+            frames_written: 0,
+            non_silent_frames: 0,
+            server_head: 0,
+            head_advanced: false,
+            underruns: 0,
+            read_errors: 0,
+            peak_pcm: 0.0,
+            sum_sq: 0.0,
+            sample_count: 0,
+            pcm_hasher: Sha256::new(),
+            last_tick_at: None,
+        };
+        st.tracks.push(track_record);
+        st.push_event(
+            "track_create",
+            json!({
+                "track_id": track_id,
+                "mode": mode.as_str(),
+                "sample_rate": sample_rate,
+                "channels": channels,
+                "bits_per_sample": bits_per_sample,
+                "frame_count": frame_count,
+            }),
+        );
+        drop(st);
+
+        let track_binder = self.nodes.register(
+            AUDIO_TRACK_DESCRIPTOR,
+            Box::new(AudioTrackNode {
+                track_id,
+                state: Arc::clone(&self.state),
+            }),
+        );
+
+        write_status_ok(reply);
+        reply.write_parcelable_marker(true);
+        write_parcelable_sized(reply, |p| {
+            p.write_int32(0);
+            p.write_int64(frame_count as i64);
+            p.write_int64((frame_count / 2).max(1) as i64);
+            p.write_int32(SPEAKER_DEVICE_ID);
+            p.write_int32(session_id);
+            p.write_int32(sample_rate);
+            p.write_int32(stream_type);
+            p.write_int64(960);
+            p.write_int32(sample_rate);
+            write_audio_channel_layout(p, attr.channel_tag, attr.channel_mask);
+            write_audio_format_description(
+                p,
+                attr.format_type,
+                attr.pcm_type,
+                &attr.format_encoding,
+            )?;
+            p.write_int32(20);
+            p.write_int32(PRIMARY_OUTPUT_HANDLE);
+            p.write_int32(port_id);
+            p.write_strong_binder(track_binder);
+            Ok(())
+        })?;
+        Ok(true)
+    }
+}
+
+impl ServiceObject for AudioFlingerService {
+    fn serves_raw(&self, interface: &str, _method: &str) -> bool {
+        interface == AUDIO_FLINGER_DESCRIPTOR
+    }
+
+    fn call(&mut self, interface: &str, method: &MethodInfo, _args: &[Value]) -> Result<CallResult> {
+        Err(unsupported(interface, method.code, &method.name))
+    }
+
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        code: u32,
+        data: &mut Parcel,
+        reply: &mut Parcel,
+    ) -> Result<bool> {
+        if interface != AUDIO_FLINGER_DESCRIPTOR {
+            return Ok(false);
+        }
+        if lock(&self.state).detached {
+            return Err(unsupported(interface, code, "detached"));
+        }
+        match code {
+            TX_AF_CREATE_TRACK => return self.handle_create_track(data, reply),
+            TX_AF_SAMPLE_RATE | TX_AF_GET_PRIMARY_OUTPUT_SAMPLING_RATE => {
+                write_status_ok(reply);
+                reply.write_int32(DEFAULT_SAMPLE_RATE);
+            }
+            TX_AF_FORMAT => {
+                write_status_ok(reply);
+                write_audio_format_description(reply, 1, 1, "")?;
+            }
+            TX_AF_FRAME_COUNT
+            | TX_AF_GET_PRIMARY_OUTPUT_FRAME_COUNT
+            | TX_AF_FRAME_COUNT_HAL => {
+                write_status_ok(reply);
+                reply.write_int64(960);
+            }
+            TX_AF_LATENCY => {
+                write_status_ok(reply);
+                reply.write_int32(20);
+            }
+            TX_AF_SET_MASTER_VOLUME => {
+                let vol = data.read_float()?;
+                lock(&self.state).master_volume = vol;
+                write_status_ok(reply);
+            }
+            TX_AF_SET_MASTER_MUTE => {
+                let muted = data.read_bool()?;
+                lock(&self.state).master_mute = muted;
+                write_status_ok(reply);
+            }
+            TX_AF_MASTER_VOLUME => {
+                let vol = lock(&self.state).master_volume;
+                write_status_ok(reply);
+                reply.write_float(vol);
+            }
+            TX_AF_MASTER_MUTE => {
+                let muted = lock(&self.state).master_mute;
+                write_status_ok(reply);
+                reply.write_bool(muted);
+            }
+            TX_AF_SET_STREAM_VOLUME | TX_AF_SET_STREAM_MUTE => {
+                write_status_ok(reply);
+            }
+            TX_AF_STREAM_VOLUME => {
+                write_status_ok(reply);
+                reply.write_float(1.0);
+            }
+            TX_AF_STREAM_MUTE => {
+                let stream = data.read_int32()?;
+                let muted = {
+                    let st = lock(&self.state);
+                    let idx = st.stream_index(stream);
+                    st.stream_mutes[idx]
+                };
+                write_status_ok(reply);
+                reply.write_bool(muted);
+            }
+            TX_AF_SET_MODE => {
+                let mode = data.read_int32()?;
+                lock(&self.state).mode = mode;
+                write_status_ok(reply);
+            }
+            TX_AF_GET_PARAMETERS => {
+                write_status_ok(reply);
+                reply.write_string16("")?;
+            }
+            TX_AF_REGISTER_CLIENT
+            | TX_AF_ACQUIRE_AUDIO_SESSION_ID
+            | TX_AF_GET_AUDIO_POLICY_CONFIG => {
+                write_status_ok(reply);
+            }
+            TX_AF_RELEASE_AUDIO_SESSION_ID => {
+                let session = data.read_int32()?;
+                lock(&self.state)
+                    .release_tracks_where("track_release", |t| t.session_id == session);
+                write_status_ok(reply);
+            }
+            TX_AF_NEW_AUDIO_UNIQUE_ID => {
+                let id = {
+                    let mut st = lock(&self.state);
+                    let id = st.next_unique_id;
+                    st.next_unique_id = st.next_unique_id.saturating_add(1);
+                    id
+                };
+                write_status_ok(reply);
+                reply.write_int32(id);
+            }
+            TX_AF_GET_AUDIO_HW_SYNC_FOR_SESSION | TX_AF_GET_MMAP_POLICY_INFOS => {
+                write_status_ok(reply);
+                reply.write_int32(0);
+            }
+            _ => return Err(unsupported(interface, code, format!("tx_{code}"))),
+        }
+        Ok(true)
+    }
+
+    fn next_delivery_deadline(&self) -> Option<Instant> {
+        let st = lock(&self.state);
+        if !st.detached && st.any_playing() {
+            Some(Instant::now() + std::time::Duration::from_millis(10))
+        } else {
+            None
+        }
+    }
+
+    fn advance_timed(&mut self, _now: Instant) {
+        let mut st = lock(&self.state);
+        if !st.detached {
+            st.pump_playing();
+        }
+    }
+
+    fn process_died(&mut self, pid: i32) -> Vec<BinderId> {
+        let mut st = lock(&self.state);
+        if pid > 0 {
+            st.release_tracks_where("track_owner_died", |t| t.owner_pid == pid);
+        }
+        Vec::new()
+    }
+}
+
+struct AudioTrackNode {
+    track_id: u32,
+    state: Arc<Mutex<MediaPlaybackState>>,
+}
+
+impl ServiceObject for AudioTrackNode {
+    fn serves_raw(&self, interface: &str, _method: &str) -> bool {
+        interface == AUDIO_TRACK_DESCRIPTOR
+    }
+
+    fn call(&mut self, interface: &str, method: &MethodInfo, _args: &[Value]) -> Result<CallResult> {
+        Err(unsupported(interface, method.code, &method.name))
+    }
+
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        code: u32,
+        data: &mut Parcel,
+        reply: &mut Parcel,
+    ) -> Result<bool> {
+        if interface != AUDIO_TRACK_DESCRIPTOR {
+            return Ok(false);
+        }
+        let mut st = lock(&self.state);
+        if st.detached {
+            return Err(unsupported(interface, code, "detached"));
+        }
+        match code {
+            TX_TRACK_GET_CBLK => {
+                let cblk_dup = st
+                    .tracks
+                    .iter()
+                    .find(|t| t.id == self.track_id)
+                    .and_then(|t| {
+                        let size = if t.mode == TrackMode::Static {
+                            CBLK_HEADER_BYTES
+                        } else {
+                            CBLK_HEADER_BYTES + t.frame_count.saturating_mul(t.frame_size)
+                        };
+                        let file = t.cblk_file.as_ref()?;
+                        ParcelFd::dup(file.as_fd()).ok().map(|fd| (fd, size))
+                    });
+                let Some((fd, size)) = cblk_dup else {
+                    write_status_ok(reply);
+                    reply.write_int32(0);
+                    return Ok(true);
+                };
+                write_status_ok(reply);
+                reply.write_int32(1);
+                write_shared_file_region(reply, fd.as_fd(), 0, size as i64, true)?;
+            }
+            TX_TRACK_START => {
+                if let Some(err_code) = st.take_injected_error("start") {
+                    write_status_ok(reply);
+                    reply.write_int32(err_code);
+                    st.push_event("error", json!({ "target": "start", "code": err_code }));
+                    return Ok(true);
+                }
+                let job = st
+                    .tracks
+                    .iter()
+                    .find(|t| t.id == self.track_id && t.state != TrackState::Released)
+                    .and_then(AudioTrackRecord::static_capture_job);
+                drop(st);
+                let captured = job.map(|(file, offset, len)| {
+                    let mut buf = vec![0u8; len];
+                    file.read_exact_at(&mut buf, offset).map(|()| buf)
+                });
+                let mut st = lock(&self.state);
+                let MediaPlaybackState {
+                    tracks,
+                    capture_hasher,
+                    ..
+                } = &mut *st;
+                if let Some(track) = tracks
+                    .iter_mut()
+                    .find(|t| t.id == self.track_id && t.state != TrackState::Released)
+                {
+                    if let Some(result) = captured {
+                        track.finish_static_capture(capture_hasher, result);
+                    }
+                    track.state = TrackState::Playing;
+                    track.pump(capture_hasher);
+                }
+                st.push_event("track_start", json!({ "track_id": self.track_id }));
+                write_status_ok(reply);
+                reply.write_int32(0);
+            }
+            TX_TRACK_STOP | TX_TRACK_PAUSE => {
+                let (next, kind) = if code == TX_TRACK_STOP {
+                    (TrackState::Stopped, "track_stop")
+                } else {
+                    (TrackState::Paused, "track_pause")
+                };
+                let MediaPlaybackState {
+                    tracks,
+                    capture_hasher,
+                    ..
+                } = &mut *st;
+                if let Some(track) = tracks
+                    .iter_mut()
+                    .find(|t| t.id == self.track_id && t.state != TrackState::Released)
+                {
+                    track.pump(capture_hasher);
+                    track.state = next;
+                }
+                st.push_event(kind, json!({ "track_id": self.track_id }));
+                write_status_ok(reply);
+            }
+            TX_TRACK_FLUSH => {
+                if let Some(track) = st
+                    .tracks
+                    .iter_mut()
+                    .find(|t| t.id == self.track_id && t.state != TrackState::Released)
+                {
+                    if track.mode == TrackMode::Stream && track.state != TrackState::Playing {
+                        let rear = track.read_cblk_u32(CBLK_OFF_REAR);
+                        track.write_cblk_u32(CBLK_OFF_FRONT, rear);
+                    }
+                }
+                st.push_event("track_flush", json!({ "track_id": self.track_id }));
+                write_status_ok(reply);
+            }
+            TX_TRACK_SIGNAL => {
+                let MediaPlaybackState {
+                    tracks,
+                    capture_hasher,
+                    ..
+                } = &mut *st;
+                if let Some(track) = tracks.iter_mut().find(|t| t.id == self.track_id) {
+                    track.pump(capture_hasher);
+                }
+                write_status_ok(reply);
+            }
+            TX_TRACK_GET_TIMESTAMP => {
+                let mut pos = 0i32;
+                let MediaPlaybackState {
+                    tracks,
+                    capture_hasher,
+                    ..
+                } = &mut *st;
+                if let Some(track) = tracks.iter_mut().find(|t| t.id == self.track_id) {
+                    track.pump(capture_hasher);
+                    pos = track.server_head as i32;
+                }
+                let now_ns = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos());
+                let sec = (now_ns / 1_000_000_000) as i64;
+                let nsec = (now_ns % 1_000_000_000) as i32;
+                write_status_ok(reply);
+                write_parcelable_sized(reply, |p| {
+                    p.write_int32(pos);
+                    p.write_int64(sec);
+                    p.write_int32(nsec);
+                    Ok(())
+                })?;
+                reply.write_int32(0);
+            }
+            TX_TRACK_ATTACH_AUX_EFFECT => {
+                let _ = data.read_int32();
+                write_status_ok(reply);
+                reply.write_int32(0);
+            }
+            TX_TRACK_SET_PARAMETERS
+            | TX_TRACK_SELECT_PRESENTATION
+            | TX_TRACK_SET_DUAL_MONO_MODE
+            | TX_TRACK_SET_AUDIO_DESC_MIX_LEVEL
+            | TX_TRACK_SET_PLAYBACK_RATE_PARAMS => {
+                write_status_ok(reply);
+            }
+            TX_TRACK_GET_DUAL_MONO_MODE | TX_TRACK_GET_AUDIO_DESC_MIX_LEVEL => {
+                write_status_ok(reply);
+                reply.write_int32(0);
+            }
+            TX_TRACK_GET_PLAYBACK_RATE_PARAMS => {
+                write_status_ok(reply);
+                write_parcelable_sized(reply, |p| {
+                    p.write_float(1.0);
+                    p.write_float(1.0);
+                    p.write_int32(0);
+                    p.write_int32(0);
+                    Ok(())
+                })?;
+            }
+            _ => return Err(unsupported(interface, code, format!("tx_{code}"))),
+        }
+        Ok(true)
+    }
+
+    fn finished(&self) -> bool {
+        let st = lock(&self.state);
+        st.detached
+            || st
+                .tracks
+                .iter()
+                .find(|t| t.id == self.track_id)
+                .is_none_or(|t| t.state == TrackState::Released)
+    }
+
+    fn release_all_refs(&mut self) -> Vec<BinderId> {
+        lock(&self.state).release_track(self.track_id);
+        Vec::new()
+    }
+
+    fn release_scope_refs(&mut self) -> Vec<BinderId> {
+        self.release_all_refs()
+    }
+}
+
+struct AudioPolicyService {
+    state: Arc<Mutex<MediaPlaybackState>>,
+}
+
+impl AudioPolicyService {
+    fn new(state: Arc<Mutex<MediaPlaybackState>>) -> Self {
+        Self { state }
+    }
+}
+
+impl ServiceObject for AudioPolicyService {
+    fn serves_raw(&self, interface: &str, _method: &str) -> bool {
+        interface == AUDIO_POLICY_DESCRIPTOR
+    }
+
+    fn call(&mut self, interface: &str, method: &MethodInfo, _args: &[Value]) -> Result<CallResult> {
+        Err(unsupported(interface, method.code, &method.name))
+    }
+
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        code: u32,
+        data: &mut Parcel,
+        reply: &mut Parcel,
+    ) -> Result<bool> {
+        if interface != AUDIO_POLICY_DESCRIPTOR {
+            return Ok(false);
+        }
+        if lock(&self.state).detached {
+            return Err(unsupported(interface, code, "detached"));
+        }
+        match code {
+            TX_AP_REGISTER_CLIENT
+            | TX_AP_SET_AUDIO_PORT_CALLBACKS_ENABLED
+            | TX_AP_SET_AUDIO_VOLUME_GROUP_CALLBACKS_ENABLED
+            | TX_AP_SET_FORCE_USE
+            | TX_AP_RELEASE_OUTPUT
+            | TX_AP_INIT_STREAM_VOLUME => {
+                write_status_ok(reply);
+            }
+            TX_AP_SET_PHONE_STATE => {
+                let phone_state = data.read_int32()?;
+                let mut st = lock(&self.state);
+                st.mode = phone_state;
+                write_status_ok(reply);
+            }
+            TX_AP_GET_PHONE_STATE => {
+                let mode = lock(&self.state).mode;
+                write_status_ok(reply);
+                reply.write_int32(mode);
+            }
+            TX_AP_GET_FORCE_USE => {
+                write_status_ok(reply);
+                reply.write_int32(0);
+            }
+            TX_AP_GET_OUTPUT => {
+                write_status_ok(reply);
+                reply.write_int32(PRIMARY_OUTPUT_HANDLE);
+            }
+            TX_AP_GET_OUTPUT_FOR_ATTR => {
+                let mut attr = OutputAttrSummary::default();
+                read_audio_attributes_internal(data, &mut attr)?;
+                let _session = data.read_int32()?;
+                skip_parcelable(data)?;
+                let _ = read_audio_config(data, &mut attr)?;
+                let mut st = lock(&self.state);
+                if let Some(err_code) = st.take_injected_error("get_output") {
+                    reply.write_int32(-8);
+                    reply.write_string16("injected getOutputForAttr error")?;
+                    reply.write_int32(err_code);
+                    st.push_event(
+                        "error",
+                        json!({ "target": "get_output", "code": err_code }),
+                    );
+                    return Ok(true);
+                }
+                let port_id = st.next_port_id;
+                st.next_port_id = st.next_port_id.saturating_add(1);
+                let stream = stream_type_from_usage(attr.usage);
+                st.last_attr = attr.clone();
+                drop(st);
+
+                write_status_ok(reply);
+                reply.write_parcelable_marker(true);
+                write_parcelable_sized(reply, |p| {
+                    p.write_int32(PRIMARY_OUTPUT_HANDLE);
+                    p.write_int32(stream);
+                    p.write_int32(SPEAKER_DEVICE_ID);
+                    p.write_int32(port_id);
+                    p.write_int32(0);
+                    p.write_bool(false);
+                    write_audio_config_base(p, &attr)?;
+                    p.write_bool(false);
+                    write_audio_attributes_internal(p, &attr)?;
+                    Ok(())
+                })?;
+            }
+            TX_AP_START_OUTPUT => {
+                let mut st = lock(&self.state);
+                st.active_outputs = st.active_outputs.saturating_add(1);
+                write_status_ok(reply);
+            }
+            TX_AP_STOP_OUTPUT => {
+                let mut st = lock(&self.state);
+                st.active_outputs = st.active_outputs.saturating_sub(1);
+                write_status_ok(reply);
+            }
+            TX_AP_SET_STREAM_VOLUME_INDEX => {
+                let stream = data.read_int32()?;
+                let index = data.read_int32()?;
+                let mut st = lock(&self.state);
+                let idx = st.stream_index(stream);
+                let prev = st.stream_volumes[idx];
+                let clamped = index.clamp(st.stream_min_volumes[idx], st.stream_max_volumes[idx]);
+                st.stream_volumes[idx] = clamped;
+                st.push_event(
+                    "volume",
+                    json!({ "stream": stream, "index": clamped, "prev": prev }),
+                );
+                write_status_ok(reply);
+            }
+            TX_AP_GET_STREAM_VOLUME_INDEX => {
+                let stream = data.read_int32()?;
+                let vol = {
+                    let st = lock(&self.state);
+                    st.stream_volumes[st.stream_index(stream)]
+                };
+                write_status_ok(reply);
+                reply.write_int32(vol);
+            }
+            TX_AP_GET_STRATEGY_FOR_STREAM => {
+                write_status_ok(reply);
+                reply.write_int32(0);
+            }
+            TX_AP_GET_DEVICES_FOR_ATTRIBUTES
+            | TX_AP_LIST_AUDIO_PRODUCT_STRATEGIES
+            | TX_AP_LIST_AUDIO_VOLUME_GROUPS => {
+                write_status_ok(reply);
+                reply.write_int32(0);
+            }
+            TX_AP_IS_STREAM_ACTIVE => {
+                let stream = data.read_int32()?;
+                let active = {
+                    let st = lock(&self.state);
+                    st.tracks
+                        .iter()
+                        .any(|t| t.state == TrackState::Playing && t.stream_type == stream)
+                };
+                write_status_ok(reply);
+                reply.write_bool(active);
+            }
+            TX_AP_LIST_AUDIO_PORTS | TX_AP_LIST_DECLARED_DEVICE_PORTS => {
+                write_status_ok(reply);
+                reply.write_int32(1);
+                reply.write_parcelable_marker(true);
+                write_parcelable_sized(reply, |p| {
+                    p.write_int32(0);
+                    Ok(())
+                })?;
+                reply.write_int32(0);
+            }
+            TX_AP_GET_AUDIO_PORT => {
+                reply.write_int32(-8);
+                reply.write_string16("audio port not found")?;
+                reply.write_int32(-2);
+            }
+            TX_AP_GET_STREAM_VOLUME_DB => {
+                write_status_ok(reply);
+                reply.write_float(0.0);
+            }
+            TX_AP_GET_PRODUCT_STRATEGY_FROM_ATTR | TX_AP_GET_VOLUME_GROUP_FROM_ATTR => {
+                write_status_ok(reply);
+                reply.write_int32(0);
+            }
+            TX_AP_GET_SPATIALIZER => {
+                write_status_ok(reply);
+                reply.write_parcelable_marker(true);
+                reply.write_strong_binder_opt(None);
+            }
+            _ => return Err(unsupported(interface, code, format!("tx_{code}"))),
+        }
+        Ok(true)
+    }
+}
+
+struct MediaMetricsService {
+    state: Arc<Mutex<MediaPlaybackState>>,
+}
+
+impl ServiceObject for MediaMetricsService {
+    fn serves_raw(&self, interface: &str, _method: &str) -> bool {
+        interface == MEDIA_METRICS_DESCRIPTOR
+    }
+
+    fn call(&mut self, interface: &str, method: &MethodInfo, _args: &[Value]) -> Result<CallResult> {
+        Err(unsupported(interface, method.code, &method.name))
+    }
+
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        code: u32,
+        _data: &mut Parcel,
+        reply: &mut Parcel,
+    ) -> Result<bool> {
+        if interface != MEDIA_METRICS_DESCRIPTOR {
+            return Ok(false);
+        }
+        if lock(&self.state).detached {
+            return Err(unsupported(interface, code, "detached"));
+        }
+        if code == TX_METRICS_SUBMIT_BUFFER {
+            write_status_ok(reply);
+            return Ok(true);
+        }
+        Err(unsupported(interface, code, format!("tx_{code}")))
+    }
+}
+
+struct ResourceManagerService {
+    state: Arc<Mutex<MediaPlaybackState>>,
+}
+
+impl ServiceObject for ResourceManagerService {
+    fn serves_raw(&self, interface: &str, _method: &str) -> bool {
+        interface == RESOURCE_MANAGER_DESCRIPTOR
+    }
+
+    fn call(&mut self, interface: &str, method: &MethodInfo, _args: &[Value]) -> Result<CallResult> {
+        Err(unsupported(interface, method.code, &method.name))
+    }
+
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        code: u32,
+        _data: &mut Parcel,
+        reply: &mut Parcel,
+    ) -> Result<bool> {
+        if interface != RESOURCE_MANAGER_DESCRIPTOR {
+            return Ok(false);
+        }
+        if lock(&self.state).detached {
+            return Err(unsupported(interface, code, "detached"));
+        }
+        if (1..=TX_RM_MAX).contains(&code) {
+            write_status_ok(reply);
+            if code == TX_RM_RECLAIM_RESOURCE {
+                reply.write_bool(true);
+            }
+            return Ok(true);
+        }
+        Err(unsupported(interface, code, format!("tx_{code}")))
+    }
+}
+
+struct UnsupportedSubservice {
+    descriptor: &'static str,
+}
+
+impl ServiceObject for UnsupportedSubservice {
+    fn serves_raw(&self, interface: &str, _method: &str) -> bool {
+        interface == self.descriptor
+    }
+
+    fn call(&mut self, interface: &str, method: &MethodInfo, _args: &[Value]) -> Result<CallResult> {
+        Err(unsupported(interface, method.code, &method.name))
+    }
+
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        code: u32,
+        _data: &mut Parcel,
+        _reply: &mut Parcel,
+    ) -> Result<bool> {
+        Err(unsupported(interface, code, format!("tx_{code}")))
+    }
+}
+
+pub struct MediaPlaybackModule {
+    state: Option<Arc<Mutex<MediaPlaybackState>>>,
+    profile: Profile,
+}
+
+impl Default for MediaPlaybackModule {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MediaPlaybackModule {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            state: None,
+            profile: Profile::Off,
+        }
+    }
+}
+
+fn ensure_only_keys(obj: &serde_json::Map<String, JsonValue>, allowed: &[&str], op: &str) -> Result<()> {
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(rejected(format!("{op}: unknown argument {key:?}")));
+        }
+    }
+    Ok(())
+}
+
+fn as_optional_object<'a>(
+    args: &'a JsonValue,
+    op: &str,
+) -> Result<&'a serde_json::Map<String, JsonValue>> {
+    static EMPTY: std::sync::LazyLock<serde_json::Map<String, JsonValue>> =
+        std::sync::LazyLock::new(serde_json::Map::new);
+    match args {
+        JsonValue::Null => Ok(&EMPTY),
+        JsonValue::Object(map) => Ok(map),
+        _ => Err(rejected(format!("{op}: expected object args"))),
+    }
+}
+
+impl Module for MediaPlaybackModule {
+    fn manifest(&self) -> &'static ModuleManifest {
+        manifest_ref()
+    }
+
+    fn attach(
+        &mut self,
+        host: &mut ServiceHost,
+        profile: Profile,
+        config: &ModuleConfig,
+    ) -> Result<()> {
+        if !matches!(profile, Profile::Real | Profile::Stub | Profile::Scripted) {
+            return Err(rejected(format!("{profile} is not implemented for {MODULE_ID}")));
+        }
+        if !config.is_empty() {
+            return Err(rejected(format!(
+                "this module takes no config, got {}",
+                config.to_json()
+            )));
+        }
+        let state = Arc::new(Mutex::new(MediaPlaybackState::new(profile)));
+        let audio_state = Arc::clone(&state);
+        host.register(AUDIO_SERVICE_NAME, AUDIO_SERVICE_DESCRIPTOR, move |_| {
+            Box::new(AudioServiceNode::new(Arc::clone(&audio_state))) as Box<dyn ServiceObject>
+        });
+        let flinger_state = Arc::clone(&state);
+        let nodes = host.node_registrar();
+        host.register_dynamic_named(
+            AUDIO_FLINGER_NAME,
+            AUDIO_FLINGER_DESCRIPTOR,
+            Box::new(AudioFlingerService::new(flinger_state, nodes)),
+        );
+        host.register_dynamic_named(
+            AUDIO_POLICY_NAME,
+            AUDIO_POLICY_DESCRIPTOR,
+            Box::new(AudioPolicyService::new(Arc::clone(&state))),
+        );
+        host.register_dynamic_named(
+            MEDIA_METRICS_NAME,
+            MEDIA_METRICS_DESCRIPTOR,
+            Box::new(MediaMetricsService {
+                state: Arc::clone(&state),
+            }),
+        );
+        host.register_dynamic_named(
+            RESOURCE_MANAGER_NAME,
+            RESOURCE_MANAGER_DESCRIPTOR,
+            Box::new(ResourceManagerService {
+                state: Arc::clone(&state),
+            }),
+        );
+        host.register_dynamic_named(
+            AAUDIO_NAME,
+            AAUDIO_DESCRIPTOR,
+            Box::new(UnsupportedSubservice {
+                descriptor: AAUDIO_DESCRIPTOR,
+            }),
+        );
+        host.register_dynamic_named(
+            MEDIA_PLAYER_NAME,
+            MEDIA_PLAYER_DESCRIPTOR,
+            Box::new(UnsupportedSubservice {
+                descriptor: MEDIA_PLAYER_DESCRIPTOR,
+            }),
+        );
+        host.register_dynamic_named(
+            MEDIA_EXTRACTOR_NAME,
+            MEDIA_EXTRACTOR_DESCRIPTOR,
+            Box::new(UnsupportedSubservice {
+                descriptor: MEDIA_EXTRACTOR_DESCRIPTOR,
+            }),
+        );
+        self.state = Some(state);
+        self.profile = profile;
+        Ok(())
+    }
+
+    fn detach(&mut self, _host: &mut ServiceHost) -> Result<()> {
+        if let Some(state) = self.state.take() {
+            let mut st = lock(&state);
+            st.detached = true;
+            for track in &mut st.tracks {
+                track.release_resources();
+            }
+            st.tracks.clear();
+            st.focus_stack.clear();
+        }
+        self.profile = Profile::Off;
+        Ok(())
+    }
+
+    fn control(&mut self, host: &mut ServiceHost, op: &str, args: &JsonValue) -> Result<JsonValue> {
+        let Some(shared) = self.state.as_ref().cloned() else {
+            return Err(rejected(format!(
+                "module is off, so {op:?} was not applied"
+            )));
+        };
+        match op {
+            "status" => {
+                let map = as_optional_object(args, "status")?;
+                ensure_only_keys(map, &[], "status")?;
+                Ok(lock(&shared).status_json())
+            }
+            "audio" => {
+                let map = as_optional_object(args, "audio")?;
+                ensure_only_keys(map, &["drain"], "audio")?;
+                let drain = match map.get("drain") {
+                    None => false,
+                    Some(JsonValue::Bool(b)) => *b,
+                    Some(_) => return Err(rejected("audio: `drain` must be boolean")),
+                };
+                let mut st = lock(&shared);
+                if drain {
+                    st.pump_playing();
+                }
+                Ok(st.audio_metrics_json())
+            }
+            "focus" => {
+                let map = as_optional_object(args, "focus")?;
+                ensure_only_keys(map, &["change", "action", "client_id"], "focus")?;
+                let change = if let Some(val) = map.get("change") {
+                    let Some(c) = val.as_i64().and_then(|n| i32::try_from(n).ok()) else {
+                        return Err(rejected("focus: `change` must be an integer"));
+                    };
+                    c
+                } else if let Some(act) = map.get("action").and_then(JsonValue::as_str) {
+                    match act {
+                        "gain" => 1,
+                        "gain_transient" => 2,
+                        "loss" => -1,
+                        "loss_transient" => -2,
+                        "loss_transient_can_duck" => -3,
+                        _ => return Err(rejected(format!("focus: unknown action {act:?}"))),
+                    }
+                } else {
+                    return Err(rejected("focus: expected `change` or `action`"));
+                };
+                let requested_client = match map.get("client_id") {
+                    None => None,
+                    Some(JsonValue::String(s)) if !s.is_empty() => Some(s.as_str()),
+                    Some(_) => return Err(rejected("focus: `client_id` must be a non-empty string")),
+                };
+                let mut deliveries = Vec::new();
+                let (dispatched, target_client) = {
+                    let mut st = lock(&shared);
+                    let target = match requested_client {
+                        Some(cid) => st.focus_stack.iter().find(|f| f.client_id == cid).cloned(),
+                        None => st.focus_stack.last().cloned(),
+                    };
+                    let Some(owner) = target else {
+                        return Ok(json!({
+                            "dispatched": false,
+                            "focus_change": change,
+                            "reason": "no_active_focus_owner",
+                        }));
+                    };
+                    let ok = if let Some(binder) = owner.dispatcher {
+                        deliveries.push(build_focus_delivery(binder, change, &owner.client_id));
+                        true
+                    } else {
+                        false
+                    };
+                    st.push_event(
+                        "focus_ctl",
+                        json!({
+                            "client_id": owner.client_id,
+                            "change": change,
+                            "dispatched": ok,
+                        }),
+                    );
+                    (ok, owner.client_id)
+                };
+                for d in deliveries {
+                    host.queue_delivery(d);
+                }
+                Ok(json!({
+                    "dispatched": dispatched,
+                    "focus_change": change,
+                    "client_id": target_client,
+                }))
+            }
+            "set_volume" => {
+                let map = as_optional_object(args, "set_volume")?;
+                ensure_only_keys(map, &["stream", "index", "flags"], "set_volume")?;
+                let Some(stream) = map.get("stream").and_then(JsonValue::as_i64).and_then(|v| i32::try_from(v).ok()) else {
+                    return Err(rejected("set_volume: requires integer `stream`"));
+                };
+                if !(0..STREAM_COUNT as i32).contains(&stream) {
+                    return Err(rejected(format!("set_volume: invalid stream {stream}")));
+                }
+                let Some(index) = map.get("index").and_then(JsonValue::as_i64).and_then(|v| i32::try_from(v).ok()) else {
+                    return Err(rejected("set_volume: requires integer `index`"));
+                };
+                let _flags = match map.get("flags") {
+                    None => 0,
+                    Some(v) => v.as_i64().and_then(|n| i32::try_from(n).ok()).ok_or_else(|| rejected("set_volume: `flags` must be integer"))?,
+                };
+                let (prev, next, intent) = {
+                    let mut st = lock(&shared);
+                    let idx = stream as usize;
+                    let min_v = st.stream_min_volumes[idx];
+                    let max_v = st.stream_max_volumes[idx];
+                    if index < min_v || index > max_v {
+                        return Err(rejected(format!(
+                            "set_volume: index {index} out of range [{min_v}, {max_v}]"
+                        )));
+                    }
+                    let prev = st.stream_volumes[idx];
+                    st.stream_volumes[idx] = index;
+                    st.push_event(
+                        "volume_ctl",
+                        json!({ "stream": stream, "index": index, "prev": prev }),
+                    );
+                    (prev, index, build_volume_broadcast(stream, index, prev))
+                };
+                let delivered = host.broadcast_intent(&intent).unwrap_or(0);
+                Ok(json!({
+                    "stream": stream,
+                    "index": next,
+                    "prev": prev,
+                    "broadcast_receivers": delivered,
+                }))
+            }
+            "inject_error" => {
+                let map = as_optional_object(args, "inject_error")?;
+                ensure_only_keys(map, &["target", "code", "clear"], "inject_error")?;
+                let Some(target) = map.get("target").and_then(JsonValue::as_str) else {
+                    return Err(rejected("inject_error: requires string `target`"));
+                };
+                if !matches!(
+                    target,
+                    "create_track" | "get_output" | "focus" | "start" | "audio_service"
+                ) {
+                    return Err(rejected(format!("inject_error: unknown target {target:?}")));
+                }
+                let clear = match map.get("clear") {
+                    None => false,
+                    Some(JsonValue::Bool(b)) => *b,
+                    Some(_) => return Err(rejected("inject_error: `clear` must be boolean")),
+                };
+                let code = match map.get("code") {
+                    None => -22,
+                    Some(v) => v.as_i64().and_then(|n| i32::try_from(n).ok()).ok_or_else(|| rejected("inject_error: `code` must be integer"))?,
+                };
+                let mut st = lock(&shared);
+                if clear {
+                    st.injected_errors.remove(target);
+                } else {
+                    st.injected_errors.insert(target.to_string(), code);
+                }
+                st.push_event(
+                    "inject_error",
+                    json!({ "target": target, "code": code, "cleared": clear }),
+                );
+                Ok(json!({
+                    "target": target,
+                    "code": code,
+                    "cleared": clear,
+                }))
+            }
+            "events" => {
+                let map = as_optional_object(args, "events")?;
+                ensure_only_keys(map, &["limit"], "events")?;
+                let limit = match map.get("limit") {
+                    None => 32,
+                    Some(v) => v.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| rejected("events: `limit` must be integer"))?,
+                };
+                let st = lock(&shared);
+                let total = st.events.len();
+                let skip = total.saturating_sub(limit);
+                let items: Vec<JsonValue> = st.events.iter().skip(skip).cloned().collect();
+                Ok(json!({
+                    "count": items.len(),
+                    "total": total,
+                    "events": items,
+                }))
+            }
+            "reset" => {
+                let map = as_optional_object(args, "reset")?;
+                ensure_only_keys(map, &[], "reset")?;
+                let mut st = lock(&shared);
+                st.reset();
+                Ok(json!({ "reset": true }))
+            }
+            other => Err(rejected(format!(
+                "unknown control op {other:?}; valid ops: status, audio, focus, set_volume, inject_error, events, reset"
+            ))),
+        }
+    }
+
+    fn report(&self) -> ModuleReport {
+        let mut report = ModuleReport::of(manifest_ref(), self.profile);
+        report.budget = profile_budget(self.profile);
+        if self.profile.is_attached() {
+            let details = self
+                .state
+                .as_ref()
+                .map(|s| lock(s).status_json());
+            report.reason = Some(match self.profile {
+                Profile::Real => "real(audio-sink): AudioFlinger/AudioPolicy/AudioTrack sink active; codec/extractor/player/aaudio remain unsupported".to_string(),
+                Profile::Scripted => "scripted: simulated audio policy/flinger/track sink and focus".to_string(),
+                Profile::Stub => "stub: fixed answers only; focus always granted without tracking, createTrack answers NO_INIT (no PCM sink, no live descriptors)".to_string(),
+                Profile::Off => unreachable!(),
+            });
+            report.details = details;
+        }
+        report
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core_module::CoreModule;
+    use crate::module::ModuleRegistry;
+
+    #[test]
+    fn manifest_is_valid() {
+        manifest_ref().validate().expect("manifest must be valid");
+    }
+
+    #[test]
+    fn profile_budgets_match_m3b_contract() {
+        assert_eq!(profile_budget(Profile::Off), Budget { ram_mib: 0, startup_ms: 0 });
+        assert_eq!(profile_budget(Profile::Stub), Budget { ram_mib: 2, startup_ms: 5 });
+        assert_eq!(profile_budget(Profile::Scripted), Budget { ram_mib: 2, startup_ms: 5 });
+        assert_eq!(profile_budget(Profile::Real), Budget { ram_mib: 4, startup_ms: 15 });
+    }
+
+    #[test]
+    fn audio_service_replaces_core_and_restores_on_detach() {
+        let mut host = ServiceHost::new();
+        let mut reg = ModuleRegistry::new();
+        reg.add(Box::new(CoreModule::new())).unwrap();
+        reg.add(Box::new(MediaPlaybackModule::new())).unwrap();
+        reg.attach(&mut host, "core", Profile::Real, &ModuleConfig::default())
+            .unwrap();
+        reg.install_tombstones(&mut host);
+
+        let build_focus_req = || {
+            let mut p = Parcel::new();
+            p.write_interface_token(AUDIO_SERVICE_DESCRIPTOR).unwrap();
+            p.write_parcelable_marker(false);
+            p.write_int32(1);
+            p.write_strong_binder_opt(None);
+            p.write_strong_binder_opt(None);
+            p.write_string16("client-1").unwrap();
+            p.write_string16("dev.acos.test").unwrap();
+            p.write_string16("").unwrap();
+            p.write_int32(0);
+            p.write_strong_binder_opt(None);
+            p.write_int32(34);
+            p.set_data_position(0);
+            p
+        };
+
+        let audio_binder = host.check_service(AUDIO_SERVICE_NAME).unwrap().unwrap();
+        let mut p_before = build_focus_req();
+        let mut r_before = Parcel::new();
+        let before = host
+            .transact(audio_binder, 70, &mut p_before, &mut r_before, 0)
+            .expect_err("core refuses requestAudioFocus");
+        assert!(matches!(before, ServiceError::UnsupportedAndroidApi { .. }));
+
+        reg.attach(
+            &mut host,
+            MODULE_ID,
+            Profile::Real,
+            &ModuleConfig::default(),
+        )
+        .unwrap();
+        let rep = reg
+            .reports()
+            .into_iter()
+            .find(|r| r.id == MODULE_ID)
+            .unwrap();
+        assert!(rep.attached);
+        assert!(rep.reason.unwrap().starts_with("real(audio-sink):"));
+
+        let audio_mod = host.check_service(AUDIO_SERVICE_NAME).unwrap().unwrap();
+        let mut p_mod = build_focus_req();
+        let mut r_mod = Parcel::new();
+        host.transact(audio_mod, 70, &mut p_mod, &mut r_mod, 0)
+            .expect("media.playback grants audio focus");
+        r_mod.set_data_position(0);
+        assert_eq!(r_mod.read_int32().unwrap(), 0);
+        assert_eq!(r_mod.read_int32().unwrap(), 1);
+
+        reg.detach(&mut host, MODULE_ID).unwrap();
+        let audio_after = host.check_service(AUDIO_SERVICE_NAME).unwrap().unwrap();
+        let mut p_after = build_focus_req();
+        let mut r_after = Parcel::new();
+        let after = host
+            .transact(audio_after, 70, &mut p_after, &mut r_after, 0)
+            .expect_err("detach restores core refusal");
+        assert!(matches!(after, ServiceError::UnsupportedAndroidApi { .. }));
+    }
+
+    #[test]
+    fn pcm_ingest_computes_metrics_and_sha256() {
+        let mut reg = ModuleRegistry::new();
+        reg.add(Box::new(CoreModule::new())).unwrap();
+        reg.add(Box::new(MediaPlaybackModule::new())).unwrap();
+        let mut host = ServiceHost::new();
+        reg.attach(&mut host, "core", Profile::Real, &ModuleConfig::default())
+            .unwrap();
+        reg.attach(&mut host, MODULE_ID, Profile::Real, &ModuleConfig::default())
+            .unwrap();
+
+        let af = host.check_service(AUDIO_FLINGER_NAME).unwrap().unwrap();
+        let mut req = Parcel::new();
+        let _ = req.write_interface_token(AUDIO_FLINGER_DESCRIPTOR);
+        req.write_parcelable_marker(true);
+        write_parcelable_sized(&mut req, |p| {
+            p.write_parcelable_marker(false);
+            p.write_parcelable_marker(false);
+            p.write_parcelable_marker(false);
+            p.write_int32(0);
+            Ok(())
+        })
+        .unwrap();
+        req.set_data_position(0);
+        let mut rep = Parcel::new();
+        host.transact(af, TX_AF_CREATE_TRACK, &mut req, &mut rep, 0).unwrap();
+        rep.set_data_position(0);
+        assert_eq!(rep.read_int32().unwrap(), 0);
+        assert!(rep.read_parcelable_marker().unwrap());
+
+        let st_ctl = reg.control(&mut host, MODULE_ID, "audio", &json!({})).unwrap();
+        assert_eq!(st_ctl["has_audio_frames"], false);
+        assert_eq!(st_ctl["has_non_silent_audio"], false);
+
+        let err = reg
+            .control(&mut host, MODULE_ID, "bogus_op", &JsonValue::Null)
+            .expect_err("unknown op rejected");
+        assert!(matches!(err, ServiceError::ModuleRejected { .. }));
+    }
+
+    #[test]
+    fn real_pcm_fifo_ingest_computes_non_silent_metrics_and_head_advance() {
+        let mut reg = ModuleRegistry::new();
+        reg.add(Box::new(CoreModule::new())).unwrap();
+        reg.add(Box::new(MediaPlaybackModule::new())).unwrap();
+        let mut host = ServiceHost::new();
+        reg.attach(&mut host, "core", Profile::Real, &ModuleConfig::default())
+            .unwrap();
+        reg.attach(&mut host, MODULE_ID, Profile::Real, &ModuleConfig::default())
+            .unwrap();
+
+        let af = host.check_service(AUDIO_FLINGER_NAME).unwrap().unwrap();
+        let mut req = Parcel::new();
+        let _ = req.write_interface_token(AUDIO_FLINGER_DESCRIPTOR);
+        req.write_parcelable_marker(true);
+        write_parcelable_sized(&mut req, |p| {
+            p.write_parcelable_marker(false);
+            p.write_parcelable_marker(false);
+            p.write_parcelable_marker(false);
+            p.write_int32(0);
+            Ok(())
+        })
+        .unwrap();
+        req.set_data_position(0);
+        let mut rep = Parcel::new();
+        host.transact(af, TX_AF_CREATE_TRACK, &mut req, &mut rep, 0)
+            .unwrap();
+        rep.set_data_position(0);
+        assert_eq!(rep.read_int32().unwrap(), 0);
+        assert!(rep.read_parcelable_marker().unwrap());
+        let resp_start = rep.data_position();
+        let resp_len = rep.read_int32().unwrap() as usize;
+        let _flags = rep.read_int32().unwrap();
+        let _fc = rep.read_int64().unwrap();
+        let _nfc = rep.read_int64().unwrap();
+        let _dev = rep.read_int32().unwrap();
+        let _sid = rep.read_int32().unwrap();
+        let _sr = rep.read_int32().unwrap();
+        let _st = rep.read_int32().unwrap();
+        let _affc = rep.read_int64().unwrap();
+        let _afsr = rep.read_int32().unwrap();
+        let (_tag, _mask) = read_audio_channel_layout(&mut rep).unwrap();
+        let (_ft, _pt, _enc) = read_audio_format_description(&mut rep).unwrap();
+        let _lat = rep.read_int32().unwrap();
+        let _out = rep.read_int32().unwrap();
+        let _port = rep.read_int32().unwrap();
+        let track_id = rep.read_strong_binder().unwrap().unwrap();
+        assert_eq!(rep.data_position(), resp_start + resp_len);
+
+        let mut cblk_req = Parcel::new();
+        cblk_req.write_interface_token(AUDIO_TRACK_DESCRIPTOR).unwrap();
+        cblk_req.set_data_position(0);
+        let mut cblk_rep = Parcel::new();
+        host.transact(track_id, TX_TRACK_GET_CBLK, &mut cblk_req, &mut cblk_rep, 0)
+            .unwrap();
+        cblk_rep.set_data_position(0);
+        assert_eq!(cblk_rep.read_int32().unwrap(), 0);
+        assert_eq!(cblk_rep.read_int32().unwrap(), 1);
+        let _sfr_len = cblk_rep.read_int32().unwrap();
+        assert!(cblk_rep.read_parcelable_marker().unwrap());
+        assert_eq!(cblk_rep.read_int32().unwrap(), 0);
+        let raw_fd = cblk_rep.read_file_descriptor().unwrap().unwrap();
+        let borrowed = cblk_rep.borrowed_file_descriptor(raw_fd).unwrap();
+        let cblk_file = File::from(ParcelFd::dup(borrowed).unwrap().into_owned());
+
+        let frames = 256u32;
+        let mut pcm = Vec::with_capacity(frames as usize * 4);
+        for i in 0..frames {
+            let s = ((f64::from(i) * 0.25).sin() * 12000.0) as i16;
+            pcm.extend_from_slice(&s.to_le_bytes());
+            pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        cblk_file.write_all_at(&pcm, CBLK_HEADER_BYTES as u64).unwrap();
+        cblk_file.write_all_at(&frames.to_le_bytes(), CBLK_OFF_REAR).unwrap();
+
+        let mut start_req = Parcel::new();
+        start_req.write_interface_token(AUDIO_TRACK_DESCRIPTOR).unwrap();
+        start_req.set_data_position(0);
+        let mut start_rep = Parcel::new();
+        host.transact(track_id, TX_TRACK_START, &mut start_req, &mut start_rep, 0)
+            .unwrap();
+
+        let metrics = reg.control(&mut host, MODULE_ID, "audio", &json!({})).unwrap();
+        assert_eq!(metrics["has_audio_frames"], true);
+        assert_eq!(metrics["has_non_silent_audio"], true);
+        assert_eq!(metrics["head_advanced"], true);
+        assert_eq!(metrics["frames_written"], u64::from(frames));
+        assert!(metrics["peak_pcm"].as_f64().unwrap() > 0.3);
+        assert!(metrics["rms_db"].as_f64().unwrap() > -20.0);
+        assert_eq!(metrics["pcm_sha256"].as_str().unwrap().len(), 64);
+    }
+
+    #[test]
+    fn set_volume_validates_and_updates_status() {
+        let mut reg = ModuleRegistry::new();
+        reg.add(Box::new(CoreModule::new())).unwrap();
+        reg.add(Box::new(MediaPlaybackModule::new())).unwrap();
+        let mut host = ServiceHost::new();
+        reg.attach(&mut host, "core", Profile::Real, &ModuleConfig::default())
+            .unwrap();
+        reg.attach(&mut host, MODULE_ID, Profile::Scripted, &ModuleConfig::default())
+            .unwrap();
+
+        let res = reg
+            .control(
+                &mut host,
+                MODULE_ID,
+                "set_volume",
+                &json!({ "stream": 3, "index": 12 }),
+            )
+            .unwrap();
+        assert_eq!(res["stream"], 3);
+        assert_eq!(res["index"], 12);
+
+        let bad = reg
+            .control(
+                &mut host,
+                MODULE_ID,
+                "set_volume",
+                &json!({ "stream": 99, "index": 1 }),
+            )
+            .expect_err("bad stream rejected");
+        assert!(matches!(bad, ServiceError::ModuleRejected { .. }));
+
+        let status = reg.control(&mut host, MODULE_ID, "status", &json!({})).unwrap();
+        assert_eq!(status["fidelity"], "scripted");
+        assert_eq!(status["stream_volumes"][3], 12);
+    }
+
+    fn attached(profile: Profile) -> (ModuleRegistry, ServiceHost) {
+        let mut reg = ModuleRegistry::new();
+        reg.add(Box::new(CoreModule::new())).unwrap();
+        reg.add(Box::new(MediaPlaybackModule::new())).unwrap();
+        let mut host = ServiceHost::new();
+        reg.attach(&mut host, "core", Profile::Real, &ModuleConfig::default())
+            .unwrap();
+        reg.attach(&mut host, MODULE_ID, profile, &ModuleConfig::default())
+            .unwrap();
+        (reg, host)
+    }
+
+    fn create_track_request(frame_count: i64) -> Parcel {
+        let mut req = Parcel::new();
+        let _ = req.write_interface_token(AUDIO_FLINGER_DESCRIPTOR);
+        req.write_parcelable_marker(true);
+        write_parcelable_sized(&mut req, |p| {
+            p.write_parcelable_marker(false);
+            p.write_parcelable_marker(false);
+            p.write_parcelable_marker(false);
+            p.write_int32(0);
+            p.write_int64(frame_count);
+            p.write_int64(0);
+            p.write_int64(0);
+            Ok(())
+        })
+        .unwrap();
+        req.set_data_position(0);
+        req
+    }
+
+    struct CreatedTrack {
+        binder: BinderId,
+        session_id: i32,
+    }
+
+    fn create_track_raw(host: &mut ServiceHost, frame_count: i64) -> Parcel {
+        let af = host.check_service(AUDIO_FLINGER_NAME).unwrap().unwrap();
+        let mut req = create_track_request(frame_count);
+        let mut rep = Parcel::new();
+        host.transact(af, TX_AF_CREATE_TRACK, &mut req, &mut rep, 0)
+            .unwrap();
+        rep.set_data_position(0);
+        rep
+    }
+
+    fn create_track(host: &mut ServiceHost, frame_count: i64) -> CreatedTrack {
+        let mut rep = create_track_raw(host, frame_count);
+        assert_eq!(rep.read_int32().unwrap(), 0);
+        assert!(rep.read_parcelable_marker().unwrap());
+        let _len = rep.read_int32().unwrap();
+        let _flags = rep.read_int32().unwrap();
+        let _fc = rep.read_int64().unwrap();
+        let _nfc = rep.read_int64().unwrap();
+        let _dev = rep.read_int32().unwrap();
+        let session_id = rep.read_int32().unwrap();
+        let _sr = rep.read_int32().unwrap();
+        let _st = rep.read_int32().unwrap();
+        let _affc = rep.read_int64().unwrap();
+        let _afsr = rep.read_int32().unwrap();
+        let _ = read_audio_channel_layout(&mut rep).unwrap();
+        let _ = read_audio_format_description(&mut rep).unwrap();
+        let _lat = rep.read_int32().unwrap();
+        let _out = rep.read_int32().unwrap();
+        let _port = rep.read_int32().unwrap();
+        let binder = rep.read_strong_binder().unwrap().unwrap();
+        CreatedTrack { binder, session_id }
+    }
+
+    fn track_cblk(host: &mut ServiceHost, track: BinderId) -> File {
+        let mut req = Parcel::new();
+        req.write_interface_token(AUDIO_TRACK_DESCRIPTOR).unwrap();
+        req.set_data_position(0);
+        let mut rep = Parcel::new();
+        host.transact(track, TX_TRACK_GET_CBLK, &mut req, &mut rep, 0)
+            .unwrap();
+        rep.set_data_position(0);
+        assert_eq!(rep.read_int32().unwrap(), 0);
+        assert_eq!(rep.read_int32().unwrap(), 1);
+        let _sfr_len = rep.read_int32().unwrap();
+        assert!(rep.read_parcelable_marker().unwrap());
+        assert_eq!(rep.read_int32().unwrap(), 0);
+        let raw_fd = rep.read_file_descriptor().unwrap().unwrap();
+        let borrowed = rep.borrowed_file_descriptor(raw_fd).unwrap();
+        File::from(ParcelFd::dup(borrowed).unwrap().into_owned())
+    }
+
+    fn track_tx(host: &mut ServiceHost, track: BinderId, code: u32) {
+        let mut req = Parcel::new();
+        req.write_interface_token(AUDIO_TRACK_DESCRIPTOR).unwrap();
+        req.set_data_position(0);
+        let mut rep = Parcel::new();
+        host.transact(track, code, &mut req, &mut rep, 0).unwrap();
+    }
+
+    fn release_session(host: &mut ServiceHost, session_id: i32) {
+        let af = host.check_service(AUDIO_FLINGER_NAME).unwrap().unwrap();
+        let mut req = Parcel::new();
+        let _ = req.write_interface_token(AUDIO_FLINGER_DESCRIPTOR);
+        req.write_int32(session_id);
+        req.write_int32(1);
+        req.set_data_position(0);
+        let mut rep = Parcel::new();
+        host.transact(af, TX_AF_RELEASE_AUDIO_SESSION_ID, &mut req, &mut rep, 0)
+            .unwrap();
+    }
+
+    fn pattern_pcm(frames: usize) -> Vec<u8> {
+        let mut pcm = Vec::with_capacity(frames * 4);
+        for i in 0..frames {
+            let s = (((i * 7919) % 20000) as i32 - 10000) as i16;
+            pcm.extend_from_slice(&s.to_le_bytes());
+            pcm.extend_from_slice(&s.wrapping_neg().to_le_bytes());
+        }
+        pcm
+    }
+
+    fn write_fifo(cblk: &File, pcm: &[u8], frames: u32) {
+        cblk.write_all_at(pcm, CBLK_HEADER_BYTES as u64).unwrap();
+        cblk.write_all_at(&frames.to_le_bytes(), CBLK_OFF_REAR).unwrap();
+    }
+
+    fn read_u32(cblk: &File, offset: u64) -> u32 {
+        let mut buf = [0u8; 4];
+        cblk.read_exact_at(&mut buf, offset).unwrap();
+        u32::from_le_bytes(buf)
+    }
+
+    fn method(name: &str) -> MethodInfo {
+        MethodInfo {
+            name: name.to_string(),
+            signature: String::new(),
+            return_type: String::new(),
+            code: 0,
+            oneway: false,
+            args: Vec::new(),
+            reply: Vec::new(),
+            incomplete: None,
+        }
+    }
+
+    #[test]
+    fn pcm_sha256_is_full_capture_digest_beyond_two_mib() {
+        let (mut reg, mut host) = attached(Profile::Real);
+        let track = create_track(&mut host, 1 << 20);
+        let cblk = track_cblk(&mut host, track.binder);
+        let frames = 3 * 1024 * 1024 / 4;
+        let pcm = pattern_pcm(frames);
+        assert!(pcm.len() > 2 * 1024 * 1024);
+        write_fifo(&cblk, &pcm, frames as u32);
+        track_tx(&mut host, track.binder, TX_TRACK_START);
+
+        let expected = format_hex(&Sha256::digest(&pcm));
+        let metrics = reg.control(&mut host, MODULE_ID, "audio", &json!({})).unwrap();
+        assert_eq!(metrics["frames_written"], frames as u64);
+        assert_eq!(metrics["pcm_sha256"], expected.as_str());
+        assert_eq!(metrics["tracks"][0]["pcm_sha256"], expected.as_str());
+        assert_eq!(read_u32(&cblk, CBLK_OFF_FRONT), frames as u32);
+        assert_eq!(read_u32(&cblk, CBLK_OFF_SERVER), frames as u32);
+    }
+
+    #[test]
+    fn status_and_audio_reads_do_not_consume_the_fifo() {
+        let (mut reg, mut host) = attached(Profile::Real);
+        let track = create_track(&mut host, 0);
+        let cblk = track_cblk(&mut host, track.binder);
+        let pcm = pattern_pcm(256);
+        write_fifo(&cblk, &pcm, 256);
+
+        for op in ["status", "audio", "status"] {
+            let v = reg.control(&mut host, MODULE_ID, op, &json!({})).unwrap();
+            let audio = if op == "status" { &v["audio"] } else { &v };
+            assert_eq!(audio["frames_written"], 0);
+            assert_eq!(audio["head_advanced"], false);
+        }
+        assert_eq!(read_u32(&cblk, CBLK_OFF_FRONT), 0);
+        assert_eq!(read_u32(&cblk, CBLK_OFF_SERVER), 0);
+
+        track_tx(&mut host, track.binder, TX_TRACK_START);
+        let metrics = reg.control(&mut host, MODULE_ID, "audio", &json!({})).unwrap();
+        assert_eq!(metrics["frames_written"], 256);
+        assert_eq!(read_u32(&cblk, CBLK_OFF_FRONT), 256);
+        assert_eq!(read_u32(&cblk, CBLK_OFF_SERVER), 256);
+    }
+
+    #[test]
+    fn oversized_guest_track_requests_are_rejected_before_allocation() {
+        let (mut reg, mut host) = attached(Profile::Real);
+        for fc in [1i64 << 40, i64::MAX, (MAX_TRANSFER_BYTES / 4) as i64 + 1] {
+            let mut rep = create_track_raw(&mut host, fc);
+            assert_eq!(rep.read_int32().unwrap(), EX_SERVICE_SPECIFIC);
+            let _msg = rep.read_string16().unwrap();
+            assert_eq!(rep.read_int32().unwrap(), 0);
+            assert_eq!(rep.read_int32().unwrap(), STATUS_BAD_VALUE);
+        }
+        let metrics = reg.control(&mut host, MODULE_ID, "audio", &json!({})).unwrap();
+        assert_eq!(metrics["total_tracks"], 0);
+        assert_eq!(metrics["live_fds"], 0);
+    }
+
+    #[test]
+    fn static_region_bounds_are_validated_against_the_descriptor() {
+        let memfd = ParcelFd::memfd_sized("acos-static-test", 4096).unwrap();
+        let file = File::from(memfd.into_owned());
+        assert_eq!(validate_static_region(&file, 0, 4096, 1).unwrap(), (0, 4096));
+        assert!(validate_static_region(&file, 1, 4096, 1).is_err());
+        assert!(validate_static_region(&file, -1, 16, 1).is_err());
+        assert!(validate_static_region(&file, 0, 0, 1).is_err());
+        assert!(validate_static_region(&file, i64::MAX, 16, 1).is_err());
+        assert!(validate_static_region(&file, 0, (MAX_TRANSFER_BYTES + 1) as i64, 1).is_err());
+    }
+
+    #[test]
+    fn stub_profile_creates_no_pcm_ring_and_tracks_no_focus() {
+        let (mut reg, mut host) = attached(Profile::Stub);
+        let mut rep = create_track_raw(&mut host, 0);
+        assert_eq!(rep.read_int32().unwrap(), EX_SERVICE_SPECIFIC);
+        let _msg = rep.read_string16().unwrap();
+        assert_eq!(rep.read_int32().unwrap(), 0);
+        assert_eq!(rep.read_int32().unwrap(), STATUS_NO_INIT);
+
+        let state = Arc::new(Mutex::new(MediaPlaybackState::new(Profile::Stub)));
+        let mut node = AudioServiceNode::new(Arc::clone(&state));
+        let granted = node
+            .call(
+                AUDIO_SERVICE_DESCRIPTOR,
+                &method("requestAudioFocus"),
+                &[
+                    Value::Unit,
+                    Value::Int(1),
+                    Value::Binder(Some(BinderId(0x51))),
+                    Value::Binder(Some(BinderId(0x52))),
+                    Value::Str(Some("client".into())),
+                    Value::Str(Some("pkg".into())),
+                ],
+            )
+            .unwrap();
+        assert_eq!(granted.reply, vec![Value::Int(1)]);
+        assert!(lock(&state).focus_stack.is_empty());
+        assert!(lock(&state).refs.is_empty());
+
+        reg.control(&mut host, MODULE_ID, "audio", &json!({ "drain": true }))
+            .unwrap();
+        let status = reg.control(&mut host, MODULE_ID, "status", &json!({})).unwrap();
+        assert_eq!(status["fidelity"], "stub");
+        assert_eq!(status["focus_stack_len"], 0);
+        assert_eq!(status["audio"]["total_tracks"], 0);
+        assert_eq!(status["audio"]["live_fds"], 0);
+        assert_eq!(status["audio"]["frames_written"], 0);
+    }
+
+    #[test]
+    fn released_tracks_close_descriptors_and_keep_bounded_summaries() {
+        let (mut reg, mut host) = attached(Profile::Real);
+        let track = create_track(&mut host, 0);
+        let cblk = track_cblk(&mut host, track.binder);
+        write_fifo(&cblk, &pattern_pcm(128), 128);
+        track_tx(&mut host, track.binder, TX_TRACK_START);
+        track_tx(&mut host, track.binder, TX_TRACK_STOP);
+        release_session(&mut host, track.session_id);
+
+        let metrics = reg.control(&mut host, MODULE_ID, "audio", &json!({})).unwrap();
+        assert_eq!(metrics["live_fds"], 0);
+        assert_eq!(metrics["tracks"][0]["state"], "released");
+        assert_eq!(metrics["tracks"][0]["live_fds"], 0);
+        assert_eq!(metrics["frames_written"], 128);
+        assert_ne!(read_u32(&cblk, CBLK_OFF_FLAGS) & CBLK_FLAG_INVALID, 0);
+
+        let cycles = MAX_RETAINED_RELEASED_TRACKS + 8;
+        for _ in 0..cycles {
+            let t = create_track(&mut host, 0);
+            release_session(&mut host, t.session_id);
+        }
+        let metrics = reg.control(&mut host, MODULE_ID, "audio", &json!({})).unwrap();
+        assert_eq!(metrics["live_fds"], 0);
+        assert_eq!(metrics["total_tracks"], cycles + 1);
+        assert_eq!(
+            metrics["tracks"].as_array().unwrap().len(),
+            MAX_RETAINED_RELEASED_TRACKS
+        );
+        assert_eq!(metrics["frames_written"], 128);
+    }
+
+    #[test]
+    fn process_death_reclaims_that_process_tracks() {
+        let (mut reg, mut host) = attached(Profile::Real);
+        acos_parcel::push_calling_identity(10_100, 4242);
+        let doomed = create_track(&mut host, 0);
+        acos_parcel::registry::pop_calling_identity();
+        acos_parcel::push_calling_identity(10_101, 4343);
+        let _survivor = create_track(&mut host, 0);
+        acos_parcel::registry::pop_calling_identity();
+        let _ = track_cblk(&mut host, doomed.binder);
+
+        host.objects_process_died(4242);
+        let metrics = reg.control(&mut host, MODULE_ID, "audio", &json!({})).unwrap();
+        assert_eq!(metrics["live_fds"], 1);
+        assert_eq!(metrics["tracks"][0]["state"], "released");
+        assert_eq!(metrics["tracks"][1]["state"], "stopped");
+    }
+
+    #[test]
+    fn reset_clears_stats_in_place_and_preserves_tracks_and_focus() {
+        let (mut reg, mut host) = attached(Profile::Real);
+        let track = create_track(&mut host, 0);
+        let cblk = track_cblk(&mut host, track.binder);
+        write_fifo(&cblk, &pattern_pcm(64), 64);
+        track_tx(&mut host, track.binder, TX_TRACK_START);
+        track_tx(&mut host, track.binder, TX_TRACK_PAUSE);
+
+        let audio_binder = host.check_service(AUDIO_SERVICE_NAME).unwrap().unwrap();
+        let mut p = Parcel::new();
+        p.write_interface_token(AUDIO_SERVICE_DESCRIPTOR).unwrap();
+        p.write_parcelable_marker(false);
+        p.write_int32(1);
+        p.write_strong_binder_opt(None);
+        p.write_strong_binder_opt(None);
+        p.write_string16("client-1").unwrap();
+        p.write_string16("dev.acos.test").unwrap();
+        p.write_string16("").unwrap();
+        p.write_int32(0);
+        p.write_strong_binder_opt(None);
+        p.write_int32(34);
+        p.set_data_position(0);
+        let mut r = Parcel::new();
+        host.transact(audio_binder, 70, &mut p, &mut r, 0).unwrap();
+
+        reg.control(&mut host, MODULE_ID, "reset", &json!({})).unwrap();
+        let status = reg.control(&mut host, MODULE_ID, "status", &json!({})).unwrap();
+        assert_eq!(status["focus_stack_len"], 1);
+        assert_eq!(status["events_count"], 0);
+        assert_eq!(status["audio"]["total_tracks"], 1);
+        assert_eq!(status["audio"]["live_fds"], 1);
+        assert_eq!(status["audio"]["frames_written"], 0);
+        assert_eq!(status["audio"]["tracks"][0]["track_id"], 1);
+        assert_eq!(status["audio"]["tracks"][0]["server_head"], 64);
+
+        write_fifo(&cblk, &pattern_pcm(96), 64 + 32);
+        track_tx(&mut host, track.binder, TX_TRACK_START);
+        let metrics = reg.control(&mut host, MODULE_ID, "audio", &json!({})).unwrap();
+        assert_eq!(metrics["frames_written"], 32);
+        assert_eq!(metrics["tracks"][0]["server_head"], 96);
+    }
+
+    #[test]
+    fn focus_abandon_matches_exact_client_and_keeps_shared_refs() {
+        let state = Arc::new(Mutex::new(MediaPlaybackState::new(Profile::Real)));
+        let mut node = AudioServiceNode::new(Arc::clone(&state));
+        let shared_dispatcher = BinderId(0x77);
+        let request = |node: &mut AudioServiceNode, client: &str, token: u64| {
+            node.call(
+                AUDIO_SERVICE_DESCRIPTOR,
+                &method("requestAudioFocus"),
+                &[
+                    Value::Unit,
+                    Value::Int(1),
+                    Value::Binder(Some(BinderId(token))),
+                    Value::Binder(Some(shared_dispatcher)),
+                    Value::Str(Some(client.into())),
+                    Value::Str(Some("pkg".into())),
+                ],
+            )
+            .unwrap();
+        };
+        request(&mut node, "a", 0x10);
+        request(&mut node, "b", 0x11);
+        let _ = node.drain_retained();
+
+        node.call(
+            AUDIO_SERVICE_DESCRIPTOR,
+            &method("abandonAudioFocus"),
+            &[
+                Value::Binder(Some(shared_dispatcher)),
+                Value::Str(Some("zzz".into())),
+            ],
+        )
+        .unwrap();
+        assert_eq!(lock(&state).focus_stack.len(), 2);
+
+        node.call(
+            AUDIO_SERVICE_DESCRIPTOR,
+            &method("abandonAudioFocus"),
+            &[
+                Value::Binder(Some(BinderId(0x99))),
+                Value::Str(Some("a".into())),
+            ],
+        )
+        .unwrap();
+        assert_eq!(lock(&state).focus_stack.len(), 2);
+
+        node.call(
+            AUDIO_SERVICE_DESCRIPTOR,
+            &method("abandonAudioFocus"),
+            &[
+                Value::Binder(Some(shared_dispatcher)),
+                Value::Str(Some("a".into())),
+            ],
+        )
+        .unwrap();
+        {
+            let st = lock(&state);
+            assert_eq!(st.focus_stack.len(), 1);
+            assert_eq!(st.focus_stack[0].client_id, "b");
+            assert!(st.refs.holds(shared_dispatcher));
+            assert!(!st.refs.holds(BinderId(0x10)));
+            assert!(st.refs.holds(BinderId(0x11)));
+        }
+
+        request(&mut node, "b", 0x12);
+        {
+            let st = lock(&state);
+            assert!(st.refs.holds(shared_dispatcher));
+            assert!(!st.refs.holds(BinderId(0x11)));
+            assert!(st.refs.holds(BinderId(0x12)));
+        }
+
+        node.call(
+            AUDIO_SERVICE_DESCRIPTOR,
+            &method("unregisterAudioFocusClient"),
+            &[Value::Str(Some("b".into()))],
+        )
+        .unwrap();
+        let st = lock(&state);
+        assert!(st.focus_stack.is_empty());
+        assert!(st.refs.is_empty());
+    }
+
+    #[test]
+    fn dead_focus_owner_is_removed_and_focus_returns_to_previous_owner() {
+        let state = Arc::new(Mutex::new(MediaPlaybackState::new(Profile::Real)));
+        let mut node = AudioServiceNode::new(Arc::clone(&state));
+        let request = |node: &mut AudioServiceNode, client: &str, token: u64, disp: u64| {
+            node.call(
+                AUDIO_SERVICE_DESCRIPTOR,
+                &method("requestAudioFocus"),
+                &[
+                    Value::Unit,
+                    Value::Int(1),
+                    Value::Binder(Some(BinderId(token))),
+                    Value::Binder(Some(BinderId(disp))),
+                    Value::Str(Some(client.into())),
+                    Value::Str(Some("pkg".into())),
+                ],
+            )
+            .unwrap()
+        };
+        acos_parcel::push_calling_identity(10_100, 4242);
+        let first = request(&mut node, "a", 0x10, 0x20);
+        acos_parcel::registry::pop_calling_identity();
+        assert!(first.deliveries.is_empty());
+        acos_parcel::push_calling_identity(10_101, 4343);
+        let second = request(&mut node, "b", 0x11, 0x21);
+        acos_parcel::registry::pop_calling_identity();
+        assert_eq!(second.deliveries.len(), 1);
+        assert_eq!(second.deliveries[0].target, BinderId(0x20));
+        assert!(node.drain_raw_deliveries().is_empty());
+        let _ = node.drain_retained();
+
+        assert!(node.process_died(9999).is_empty());
+        let mut released = node.process_died(4343);
+        released.sort_by_key(|id| id.0);
+        assert_eq!(released, vec![BinderId(0x11), BinderId(0x21)]);
+        let queued = node.drain_raw_deliveries();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].target, BinderId(0x20));
+        let st = lock(&state);
+        assert_eq!(st.focus_stack.len(), 1);
+        assert_eq!(st.focus_stack[0].client_id, "a");
+        assert!(st.refs.holds(BinderId(0x10)));
+        assert!(st.refs.holds(BinderId(0x20)));
+        assert!(!st.refs.holds(BinderId(0x21)));
+    }
+
+    #[test]
+    fn audio_flinger_death_hook_drops_finished_track_nodes_from_host() {
+        let (_reg, mut host) = attached(Profile::Real);
+        acos_parcel::push_calling_identity(10_100, 4242);
+        let doomed = create_track(&mut host, 0);
+        acos_parcel::registry::pop_calling_identity();
+        acos_parcel::push_calling_identity(10_101, 4343);
+        let survivor = create_track(&mut host, 0);
+        acos_parcel::registry::pop_calling_identity();
+        let before = host.dynamic_objects();
+
+        host.objects_process_died(4242);
+        assert_eq!(host.dynamic_objects(), before - 1);
+        let mut req = Parcel::new();
+        req.write_interface_token(AUDIO_TRACK_DESCRIPTOR).unwrap();
+        req.set_data_position(0);
+        let mut rep = Parcel::new();
+        assert!(host
+            .transact(doomed.binder, TX_TRACK_START, &mut req, &mut rep, 0)
+            .is_err());
+        track_tx(&mut host, survivor.binder, TX_TRACK_START);
+    }
+
+    #[test]
+    fn static_region_shorter_than_one_frame_is_rejected() {
+        let memfd = ParcelFd::memfd_sized("acos-static-frame", 64).unwrap();
+        let file = File::from(memfd.into_owned());
+        assert!(validate_static_region(&file, 0, 3, 4).is_err());
+        assert_eq!(validate_static_region(&file, 0, 4, 4).unwrap(), (0, 4));
+        assert_eq!(validate_static_region(&file, 0, 7, 4).unwrap(), (0, 7));
+    }
+}

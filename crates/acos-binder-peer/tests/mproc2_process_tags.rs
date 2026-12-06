@@ -622,3 +622,80 @@ fn disconnect_drops_completion_node_for_an_owned_untagged_listener() {
     assert_eq!(host.held_refs(listener), 0);
     assert!(host.take_released_binders().contains(&listener));
 }
+
+mod process_died_delivery {
+    use super::*;
+    use acos_parcel::BinderId;
+    use acos_services::host::{CallResult, PendingDelivery, ServiceObject};
+    use acos_services::ServiceHost;
+    use std::sync::{Arc, Mutex};
+
+    struct FocusOwner {
+        target: BinderId,
+        dead: Arc<Mutex<Vec<i32>>>,
+        pending: Vec<PendingDelivery>,
+    }
+
+    impl ServiceObject for FocusOwner {
+        fn call(
+            &mut self,
+            _interface: &str,
+            _method: &acos_aidl::MethodInfo,
+            _args: &[Value],
+        ) -> acos_services::Result<CallResult> {
+            Ok(CallResult::default())
+        }
+
+        fn drain_raw_deliveries(&mut self) -> Vec<PendingDelivery> {
+            std::mem::take(&mut self.pending)
+        }
+
+        fn process_died(&mut self, pid: i32) -> Vec<BinderId> {
+            self.dead.lock().expect("dead pids").push(pid);
+            self.pending.push(PendingDelivery {
+                target: self.target,
+                interface: "android.media.IAudioFocusDispatcher".into(),
+                code: 1,
+                method: "dispatchAudioFocusChange".into(),
+                data: Parcel::new(),
+            });
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn a_delivery_queued_by_process_died_is_flushed_at_once() {
+        let dead = Arc::new(Mutex::new(Vec::new()));
+        let target = java_binder_id(TAG_PRIMARY, 0x21);
+        let mut host = ServiceHost::new();
+        host.register_dynamic(
+            "android.media.IAudioFocusDispatcher",
+            Box::new(FocusOwner {
+                target,
+                dead: Arc::clone(&dead),
+                pending: Vec::new(),
+            }),
+        );
+        let mut peer = Peer::with_host(host, None);
+        peer.register_process_with_pid(TAG_PRIMARY, "app", 4100)
+            .expect("primary");
+        peer.register_process_with_pid(2, "app:remote", 4242)
+            .expect("second process");
+
+        peer.disconnect_process(2);
+        assert_eq!(*dead.lock().expect("dead pids"), vec![4242]);
+
+        let out = peer.flush_deliveries();
+        assert_eq!(
+            out.len(),
+            1,
+            "the focus regain must be flushed without a tick: {out:?}"
+        );
+        let (tag, frame) = &out[0];
+        assert_eq!(*tag, TAG_PRIMARY);
+        assert_eq!(frame.ty, F_TXN);
+        assert_eq!(frame.target, 0x21);
+        assert_eq!(frame.code, 1);
+        assert!(peer.flush_deliveries().is_empty());
+    }
+}
