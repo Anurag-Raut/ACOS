@@ -339,6 +339,7 @@ build_apk clip-probe
 # real MediaSession/MediaController app.
 build_apk wifi-probe
 build_apk media-probe
+build_apk media-playback-probe
 
 # location-probe is the MODLOC fixture: it shows `getLastKnownLocation`, live
 # updates from a scripted track and the geocoder state on screen, so a scenario
