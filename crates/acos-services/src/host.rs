@@ -350,6 +350,11 @@ pub trait ServiceObject: Send {
     fn release_scope_refs(&mut self) -> Vec<BinderId> {
         self.release_all_refs()
     }
+
+    fn process_died(&mut self, pid: i32) -> Vec<BinderId> {
+        let _ = pid;
+        Vec::new()
+    }
 }
 
 /// A node a service created while answering a transaction, waiting for the
@@ -1841,6 +1846,29 @@ impl ServiceHost {
     /// Called by the peer when a driver connection closes, beside the activity
     /// manager's own `ProcessRecord` teardown, so a dead process can never leave
     /// a caller waiting for a callback that will not come.
+    pub fn objects_process_died(&mut self, pid: i32) {
+        let mut released = Vec::new();
+        let mut finished_nodes = Vec::new();
+        for (&id, object) in &mut self.dynamic {
+            let was_finished = object.finished();
+            released.extend(object.process_died(pid));
+            if !was_finished && object.finished() {
+                finished_nodes.push(BinderId(id));
+            }
+        }
+        for entry in self.entries.values_mut() {
+            if let Some(object) = entry.object.as_mut() {
+                released.extend(object.process_died(pid));
+            }
+        }
+        for node in finished_nodes {
+            self.drop_dynamic_node(node);
+        }
+        for id in released {
+            self.release_binder(id);
+        }
+    }
+
     pub fn service_process_died(&mut self, tag: u32) {
         let owned_binders = self.binders_of_process(tag);
         self.service_process_died_with_binders(tag, &owned_binders);
