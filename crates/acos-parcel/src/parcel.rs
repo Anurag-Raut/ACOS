@@ -90,6 +90,8 @@ impl Default for Parcel {
     }
 }
 
+pub const FD_IMPORT_FAILED: u64 = u64::MAX;
+
 impl Clone for Parcel {
     /// Clone the bytes and object table; every owned descriptor is duplicated.
     ///
@@ -109,6 +111,10 @@ impl Clone for Parcel {
             }
             let ty = u32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
             if ty != BINDER_TYPE_FD {
+                continue;
+            }
+            let id = u64::from_le_bytes(data[o + 8..o + 16].try_into().unwrap_or([0; 8]));
+            if id == 0 || id == FD_IMPORT_FAILED {
                 continue;
             }
             let Some(src) = fd_iter.next() else { continue };
@@ -1008,6 +1014,10 @@ impl Parcel {
         self.write_file_descriptor(fd)
     }
 
+    pub fn adopt_file_descriptor(&mut self, fd: ParcelFd) {
+        self.fds.push(fd);
+    }
+
     /// Read a file descriptor owned by this parcel; `Ok(None)` for `-1`.
     pub fn read_file_descriptor(&mut self) -> Result<Option<RawFd>> {
         let offset = self.pos;
@@ -1017,6 +1027,11 @@ impl Parcel {
                 offset,
                 ty: obj.type_,
             });
+        }
+        if obj.id == FD_IMPORT_FAILED {
+            return Err(ParcelError::Fd(format!(
+                "descriptor at offset {offset} could not be imported from the sender"
+            )));
         }
         if obj.id == 0 {
             Ok(None)

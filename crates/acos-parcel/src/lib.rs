@@ -51,7 +51,7 @@ pub mod token;
 pub use binder::{BinderId, BinderKind, FlatObject};
 pub use error::{ParcelError, Result};
 pub use fd::ParcelFd;
-pub use parcel::{align4, Parcel, ParcelTable};
+pub use parcel::{align4, Parcel, ParcelTable, FD_IMPORT_FAILED};
 pub use registry::{
     calling_identity, calling_pid, calling_uid, clear_calling_identity, process_identity,
     push_calling_identity, restore_calling_identity, set_process_identity, BinderRegistry,

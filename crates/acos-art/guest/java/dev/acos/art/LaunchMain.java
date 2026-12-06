@@ -5686,6 +5686,17 @@ public final class LaunchMain {
                 // `OutputConfiguration(Surface)` calls `SurfaceUtils.getSurface*`.
                 "register_android_hardware_camera2_CameraMetadata",
                 "register_android_hardware_camera2_utils_SurfaceUtils",
+                "register_android_media_AudioAttributes",
+                "register_android_media_AudioDeviceAttributes",
+                "register_android_media_AudioEffectDescriptor",
+                "register_android_media_AudioProductStrategies",
+                "register_android_media_AudioSystem",
+                "register_android_media_AudioTrack",
+                "register_android_media_AudioVolumeGroupChangeHandler",
+                "register_android_media_AudioVolumeGroups",
+                "register_android_media_MicrophoneInfo",
+                "register_android_media_ToneGenerator",
+                "register_android_media_audio_common_AidlConversion",
         };
         String[] graphics = {"register_android_graphics_classes"};
         StringBuilder missing = new StringBuilder();
