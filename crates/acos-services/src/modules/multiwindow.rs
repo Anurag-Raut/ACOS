@@ -319,6 +319,56 @@ fn paired_rects(
     }
 }
 
+fn live_activity_owner(host: &ServiceHost, class: &str) -> Option<u32> {
+    let atms = host.atms()?;
+    let guard = atms
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .activities
+        .iter()
+        .rev()
+        .find(|record| {
+            record.token != crate::atms::FIXTURE_ACTIVITY_TOKEN
+                && record.activity == class
+                && !record.finished
+                && !matches!(
+                    record.lifecycle,
+                    crate::atms::ActivityLifecycle::Uncreated
+                        | crate::atms::ActivityLifecycle::Destroyed
+                )
+        })
+        .map(|record| crate::atms::process_tag_of(record.token))
+}
+
+fn untargeted_window_activity(host: &ServiceHost) -> Option<(String, String)> {
+    let atms = host.atms()?;
+    let guard = atms
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tag = guard
+        .top_process
+        .as_ref()
+        .map_or(0, |top| top.load(std::sync::atomic::Ordering::Relaxed));
+    let current = guard.tops.get(&tag).and_then(|token| {
+        let record = guard
+            .activities
+            .iter()
+            .find(|record| record.token == *token && !record.finished)?;
+        if !record.activity.contains('.') {
+            return None;
+        }
+        let package = guard
+            .processes
+            .iter()
+            .find(|process| process.tag == tag)
+            .map(|process| process.package_name.clone())
+            .or_else(|| guard.primary_package().map(str::to_string))?;
+        Some((package, record.activity.clone()))
+    });
+    current.or_else(|| guard.primary_activity.clone())
+}
+
 fn require_resizeable(host: &ServiceHost, package: &str, class: &str) -> Result<()> {
     let Some(atms) = host.atms() else {
         return Ok(());
@@ -470,6 +520,15 @@ impl MultiwindowModule {
         }
         require_resizeable(host, &top_pkg, &top_class)?;
         require_resizeable(host, &bottom_pkg, &bottom_class)?;
+        let Some(process) = live_activity_owner(host, &top_class) else {
+            return Err(ServiceError::IllegalState {
+                component: MODULE_ID,
+                detail: format!(
+                    "`top` {top_pkg}/{top_class} is not a live activity in this session; start it \
+                     before pairing it with `bottom`"
+                ),
+            });
+        };
         let (display, top_record, bottom_record) = {
             let mut guard = wms
                 .lock()
@@ -488,7 +547,6 @@ impl MultiwindowModule {
             guard.set_focused_task(Some(DEFAULT_TASK_ID));
             (display, top_record, bottom_record)
         };
-        let process = resolve_process_tag(host);
         host.push_guest_command(GuestCommand::Window {
             task: DEFAULT_TASK_ID,
             process,
@@ -730,16 +788,21 @@ impl Module for MultiwindowModule {
                             .to_string(),
                     });
                 }
-                if let Some((package, class)) = host.atms().and_then(|atms| {
-                    atms.lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .primary_activity
-                        .clone()
-                }) {
-                    let class = match args.get("top").and_then(Value::as_str) {
-                        Some(spec) => resolve_component(spec, &package).1,
-                        None => class,
-                    };
+                if let Some((package, class)) = untargeted_window_activity(host) {
+                    if let Some(spec) = args.get("top").and_then(Value::as_str) {
+                        let (top_pkg, top_class) = resolve_component(spec, &package);
+                        if top_pkg != package || top_class != class {
+                            return Err(ServiceError::BadRequest {
+                                interface: MODULE_ID.to_string(),
+                                method: "enter_split".to_string(),
+                                detail: format!(
+                                    "`top` names {top_pkg}/{top_class}, but a single-task split \
+                                     resizes the current activity {package}/{class}; omit `top` \
+                                     or pass `bottom` for a two-activity split"
+                                ),
+                            });
+                        }
+                    }
                     require_resizeable(host, &package, &class)?;
                 }
                 let position = parse_position(args, SplitPosition::Top, "enter_split")?;

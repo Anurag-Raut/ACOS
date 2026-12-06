@@ -6356,6 +6356,23 @@ public final class LaunchMain {
      * (theme, label, launchMode) keep the platform defaults the launcher already
      * uses when the manifest does not set them.
      */
+    static int activityConfigChanges(String activity, boolean launcherEntry) {
+        if (launcherEntry) return (int) envLong("ACOSLAUNCH_CONFIG_CHANGES", 0);
+        String table = System.getenv("ACOSLAUNCH_ACTIVITY_CONFIG_CHANGES");
+        if (table != null) {
+            for (String entry : table.split(",")) {
+                int eq = entry.lastIndexOf('=');
+                if (eq <= 0 || !entry.substring(0, eq).equals(activity)) continue;
+                try {
+                    return Integer.parseInt(entry.substring(eq + 1));
+                } catch (NumberFormatException bad) {
+                    break;
+                }
+            }
+        }
+        return android.content.pm.ActivityInfo.CONFIG_MCC | android.content.pm.ActivityInfo.CONFIG_MNC;
+    }
+
     static Object buildActivityInfoNamed(ApplicationInfo appInfo, String activity) throws Throwable {
         Class<?> cls = Class.forName("android.content.pm.ActivityInfo");
         Object ai = cls.getDeclaredConstructor().newInstance();
@@ -6382,7 +6399,7 @@ public final class LaunchMain {
         // `ActivityRecord.getRealConfigChanged()` compares exactly this field
         // when a display rotation has to decide re-create vs
         // `onConfigurationChanged`.
-        setFieldForce(cls, ai, "configChanges", (int) envLong("ACOSLAUNCH_CONFIG_CHANGES", 0));
+        setFieldForce(cls, ai, "configChanges", activityConfigChanges(activity, first));
         setFieldForce(cls, ai, "softInputMode", 0);
         setFieldForce(cls, ai, "uiOptions", 0);
         setFieldForce(cls, ai, "exported", true);

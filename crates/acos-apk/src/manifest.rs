@@ -362,6 +362,22 @@ impl Manifest {
         })
     }
 
+    #[must_use]
+    pub fn has_resizeable_activity_reference(doc: &XmlDocument) -> bool {
+        let is_ref = |node: &XmlNode| {
+            matches!(
+                node.attribute("resizeableActivity").map(|a| &a.value),
+                Some(TypedValue::Reference(id)) if *id != 0
+            )
+        };
+        doc.root.children_named("application").any(|app| {
+            is_ref(app)
+                || app.children.iter().any(|child| {
+                    matches!(child.name.as_str(), "activity" | "activity-alias") && is_ref(child)
+                })
+        })
+    }
+
     /// Build the typed model from an AXML DOM, resolving `<meta-data
     /// android:value="@...">` references against `res` when supplied.
     pub fn parse_with_resources(
@@ -653,7 +669,7 @@ fn parse_application(app: &XmlNode, package: &str, res: Option<&ResourceTable>) 
         extract_native_libs: attr_bool(app, "extractNativeLibs"),
         hardware_accelerated: attr_bool(app, "hardwareAccelerated"),
         enabled: attr_bool(app, "enabled"),
-        resizeable_activity: attr_bool(app, "resizeableActivity"),
+        resizeable_activity: bool_attr_resolved(app, "resizeableActivity", res),
         has_code: attr_bool(app, "hasCode"),
         uses_cleartext_traffic: attr_bool(app, "usesCleartextTraffic"),
         large_heap: attr_bool(app, "largeHeap"),
@@ -809,7 +825,7 @@ fn parse_component(
         target_activity: attr_string(node, "targetActivity").map(|t| fq_name(package, &t)),
         enabled: attr_bool(node, "enabled"),
         meta_data: parse_meta_data(node, res),
-        resizeable_activity: attr_bool(node, "resizeableActivity"),
+        resizeable_activity: bool_attr_resolved(node, "resizeableActivity", res),
     })
 }
 
@@ -964,6 +980,18 @@ fn init_order_of(node: &XmlNode, res: Option<&ResourceTable>) -> Option<i32> {
             _ => None,
         },
         _ => attr_i32(node, "initOrder"),
+    }
+}
+
+fn bool_attr_resolved(node: &XmlNode, name: &str, res: Option<&ResourceTable>) -> Option<bool> {
+    match &attribute(node, name)?.value {
+        TypedValue::Reference(id) => match res?.resolve_value(*id)? {
+            ResValue::Boolean(value) => Some(*value),
+            ResValue::IntDec(value) => Some(*value != 0),
+            ResValue::IntHex(value) => Some(*value != 0),
+            _ => None,
+        },
+        _ => attr_bool(node, name),
     }
 }
 
@@ -1787,6 +1815,89 @@ mod launcher_tests {
         ordered.sort_by(|a, b| b.init_order.unwrap_or(0).cmp(&a.init_order.unwrap_or(0)));
         assert_eq!(ordered[0].name, "pkg.Referenced");
         assert_eq!(ordered[1].name, "pkg.Literal");
+    }
+
+    #[test]
+    fn resizeable_activity_bool_references_resolve_against_resource_table() {
+        use crate::arsc::{Config, ResourceEntry, ResourcePackage};
+
+        let bool_entry = |id: u32, entry_id: u16, key: &str, value: bool| ResourceEntry {
+            id,
+            type_id: 1,
+            entry_id,
+            type_name: "bool".into(),
+            key: key.into(),
+            config: Config::default(),
+            value: ResValue::Boolean(value),
+        };
+        let table = ResourceTable {
+            global_strings: Vec::new(),
+            packages: vec![ResourcePackage {
+                id: 0x7f,
+                name: "pkg".into(),
+                type_names: vec!["bool".into()],
+                key_names: Vec::new(),
+                type_specs: Vec::new(),
+                entries: vec![
+                    bool_entry(0x7f01_0001, 1, "app_resizeable", false),
+                    bool_entry(0x7f01_0002, 2, "activity_resizeable", true),
+                ],
+            }],
+        };
+        let dom = XmlDocument {
+            strings: Vec::new(),
+            resource_ids: Vec::new(),
+            root: node(
+                "manifest",
+                vec![attr("package", TypedValue::String("pkg".into()))],
+                vec![node(
+                    "application",
+                    vec![
+                        attr("name", TypedValue::String(".App".into())),
+                        attr("resizeableActivity", TypedValue::Reference(0x7f01_0001)),
+                    ],
+                    vec![
+                        node(
+                            "activity",
+                            vec![
+                                attr("name", TypedValue::String(".Referenced".into())),
+                                attr("resizeableActivity", TypedValue::Reference(0x7f01_0002)),
+                            ],
+                            Vec::new(),
+                        ),
+                        node(
+                            "activity",
+                            vec![
+                                attr("name", TypedValue::String(".LiteralFalse".into())),
+                                attr("resizeableActivity", TypedValue::Boolean(false)),
+                            ],
+                            Vec::new(),
+                        ),
+                        node(
+                            "activity",
+                            vec![
+                                attr("name", TypedValue::String(".LiteralTrue".into())),
+                                attr("resizeableActivity", TypedValue::Boolean(true)),
+                            ],
+                            Vec::new(),
+                        ),
+                    ],
+                )],
+            ),
+        };
+        assert!(Manifest::has_resizeable_activity_reference(&dom));
+
+        let unresolved = Manifest::parse(&dom).expect("manifest");
+        assert_eq!(unresolved.application.resizeable_activity, None);
+        assert_eq!(unresolved.activities[0].resizeable_activity, None);
+        assert_eq!(unresolved.activities[1].resizeable_activity, Some(false));
+        assert_eq!(unresolved.activities[2].resizeable_activity, Some(true));
+
+        let manifest = Manifest::parse_with_resources(&dom, Some(&table)).expect("manifest");
+        assert_eq!(manifest.application.resizeable_activity, Some(false));
+        assert_eq!(manifest.activities[0].resizeable_activity, Some(true));
+        assert_eq!(manifest.activities[1].resizeable_activity, Some(false));
+        assert_eq!(manifest.activities[2].resizeable_activity, Some(true));
     }
 
     #[test]
