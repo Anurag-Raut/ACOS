@@ -728,7 +728,11 @@ transition broadcasts: `status`, `set {charging?, level?, idle?, storage_low?}`,
   constraints read `system.battery` when attached, else `unknown` (treated as
   unsatisfied, never silently satisfied).
 - `run` without `force` refuses unmet or unknown constraints with
-  `CONSTRAINT_UNSATISFIED`. `force: ["connectivity"]` (or `true`) records the
+  `CONSTRAINT_UNSATISFIED`, except once the override deadline has passed for a
+  non-periodic job with a non-negative `max_execution_delay_ms` (deadline =
+  schedule time + `max_execution_delay_ms`): that job then runs unforced
+  (`deadline_overridden: true`) and still reports any remaining unmet
+  constraints in `constraints.unsatisfied`. `force: ["connectivity"]` (or `true`) records the
   bypassed names in `forced` and still passes `JobParameters.getNetwork() ==
   null` when connectivity is not actually satisfied.
 - JobScheduler backoff (`linear`/`exponential`, 10 s floor, 5 h cap) is
