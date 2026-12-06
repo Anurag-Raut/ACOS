@@ -98,6 +98,8 @@ pub const SPLIT_SECONDARY_TASK_ID: i32 = DEFAULT_TASK_ID + 1;
 
 pub const ROLLBACK_ENTER_SPLIT_OP: &str = "_rollback_enter_split";
 
+pub const COMMIT_ROLLBACK_ENTER_SPLIT_OP: &str = "_commit_rollback_enter_split";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SplitOrientation {
     Horizontal,
@@ -720,27 +722,41 @@ impl MultiwindowModule {
     }
 
     fn rollback_paired(&mut self, host: &mut ServiceHost) -> Value {
-        let Some(split) = self.paired.take() else {
+        let Some(split) = self.paired.clone() else {
             return json!({"rolled_back": false});
         };
         let display = host.wms().map(|wms| {
-            let mut guard = wms
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.clear_all_task_bounds();
-            guard.display()
+            wms.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .display()
         });
         match display {
             Some(display) => {
                 self.queue_paired_restore(host, &split, display, Some(split.bottom.task_id));
+                json!({
+                    "rolled_back": false,
+                    "restore_queued": true,
+                    "top": split.top.activity,
+                    "bottom": split.bottom.activity,
+                })
             }
-            None => {
-                if let Some(atms) = host.atms() {
-                    atms.lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clear_expected_guest_activities();
-                }
-            }
+            None => self.commit_paired_rollback(host),
+        }
+    }
+
+    fn commit_paired_rollback(&mut self, host: &mut ServiceHost) -> Value {
+        let Some(split) = self.paired.take() else {
+            return json!({"rolled_back": false});
+        };
+        if let Some(wms) = host.wms() {
+            wms.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear_all_task_bounds();
+        }
+        if let Some(atms) = host.atms() {
+            atms.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear_expected_guest_activities();
         }
         json!({
             "rolled_back": true,
@@ -1055,6 +1071,7 @@ impl Module for MultiwindowModule {
                 }))
             }
             ROLLBACK_ENTER_SPLIT_OP => Ok(self.rollback_paired(host)),
+            COMMIT_ROLLBACK_ENTER_SPLIT_OP => Ok(self.commit_paired_rollback(host)),
             "status" => {
                 let wms = host.wms();
                 let (focused, display) = wms

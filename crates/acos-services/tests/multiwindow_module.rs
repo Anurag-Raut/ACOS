@@ -621,7 +621,9 @@ fn paired_split_records_each_activity_task_for_get_task_for_activity() {
 
 #[test]
 fn failed_paired_entry_rolls_back_to_a_clean_retryable_state() {
-    use acos_services::modules::multiwindow::ROLLBACK_ENTER_SPLIT_OP;
+    use acos_services::modules::multiwindow::{
+        COMMIT_ROLLBACK_ENTER_SPLIT_OP, ROLLBACK_ENTER_SPLIT_OP,
+    };
     let (mut host, wms, mut registry) = host_with_two_activity_app();
     let nothing = registry
         .control(&mut host, MODULE_ID, ROLLBACK_ENTER_SPLIT_OP, &json!(null))
@@ -638,7 +640,8 @@ fn failed_paired_entry_rolls_back_to_a_clean_retryable_state() {
     let rolled = registry
         .control(&mut host, MODULE_ID, ROLLBACK_ENTER_SPLIT_OP, &json!(null))
         .expect("rollback");
-    assert_eq!(rolled["rolled_back"], true);
+    assert_eq!(rolled["rolled_back"], false);
+    assert_eq!(rolled["restore_queued"], true);
     assert_eq!(rolled["bottom"], DETAIL);
     assert_eq!(
         host.drain_guest_commands()
@@ -651,6 +654,12 @@ fn failed_paired_entry_rolls_back_to_a_clean_retryable_state() {
             format!("TOPRESUMED {MAIN} 1"),
         ]
     );
+    assert!(!wms.lock().unwrap().tasks().is_empty());
+    let committed = registry
+        .control(&mut host, MODULE_ID, COMMIT_ROLLBACK_ENTER_SPLIT_OP, &json!(null))
+        .expect("commit rollback");
+    assert_eq!(committed["rolled_back"], true);
+    assert_eq!(committed["bottom"], DETAIL);
     {
         let guard = wms.lock().unwrap();
         assert!(guard.tasks().is_empty());
@@ -675,6 +684,60 @@ fn failed_paired_entry_rolls_back_to_a_clean_retryable_state() {
         .control(&mut host, MODULE_ID, "enter_split", &args)
         .expect("a rolled-back split can be retried");
     assert_eq!(host.drain_guest_commands().len(), 3);
+    let again = registry
+        .control(&mut host, MODULE_ID, COMMIT_ROLLBACK_ENTER_SPLIT_OP, &json!(null))
+        .expect("commit without a queued rollback");
+    assert_eq!(again["rolled_back"], true);
+    let stale = registry
+        .control(&mut host, MODULE_ID, COMMIT_ROLLBACK_ENTER_SPLIT_OP, &json!(null))
+        .expect("commit after the split is gone");
+    assert_eq!(stale["rolled_back"], false);
+}
+
+#[test]
+fn an_unconfirmed_rollback_keeps_the_paired_recovery_state() {
+    use acos_services::modules::multiwindow::{
+        COMMIT_ROLLBACK_ENTER_SPLIT_OP, ROLLBACK_ENTER_SPLIT_OP,
+    };
+    let (mut host, wms, mut registry) = host_with_two_activity_app();
+    let args = json!({"top": ".MainActivity", "bottom": ".DetailActivity"});
+    registry
+        .control(&mut host, MODULE_ID, "enter_split", &args)
+        .expect("enter_split");
+    host.drain_guest_commands();
+
+    for _ in 0..2 {
+        let attempt = registry
+            .control(&mut host, MODULE_ID, ROLLBACK_ENTER_SPLIT_OP, &json!(null))
+            .expect("rollback attempt");
+        assert_eq!(attempt["rolled_back"], false);
+        assert_eq!(attempt["restore_queued"], true);
+        assert_eq!(host.drain_guest_commands().len(), 3);
+    }
+    assert!(wms.lock().unwrap().multi_window_active());
+    let status = registry
+        .control(&mut host, MODULE_ID, "status", &json!({}))
+        .expect("status");
+    assert_eq!(status["active"], true);
+    assert_ne!(status["mode"], "fullscreen");
+
+    let exit = registry
+        .control(&mut host, MODULE_ID, "exit", &json!({}))
+        .expect("exit still runs the paired cleanup");
+    assert_eq!(exit["mode"], "two_activity");
+    assert_eq!(exit["finished"], DETAIL);
+    let cmds = host
+        .drain_guest_commands()
+        .iter()
+        .map(GuestCommand::control_line)
+        .collect::<Vec<_>>();
+    assert_eq!(cmds[0], format!("WINDOW 1 0 0 1080 2400 0 0 1080 2400 {MAIN}"));
+    assert_eq!(cmds[1], format!("SPLITFINISH {DETAIL}"));
+    assert!(wms.lock().unwrap().tasks().is_empty());
+    let late = registry
+        .control(&mut host, MODULE_ID, COMMIT_ROLLBACK_ENTER_SPLIT_OP, &json!(null))
+        .expect("late commit");
+    assert_eq!(late["rolled_back"], false);
 }
 
 #[test]

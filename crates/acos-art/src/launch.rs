@@ -9401,36 +9401,43 @@ fn rollback_paired_enter_split(
     ) else {
         return false;
     };
-    let rolled_back = answer.reply.get("rolled_back").and_then(|v| v.as_bool()) == Some(true);
-    if !rolled_back || answer.guest_commands.is_empty() {
-        return rolled_back;
+    if answer.reply.get("restore_queued").and_then(|v| v.as_bool()) != Some(true) {
+        return answer.reply.get("rolled_back").and_then(|v| v.as_bool()) == Some(true);
     }
     if child.try_wait().ok().flatten().is_some() {
-        return rolled_back;
+        return false;
     }
     let Some(writer) = guest_stdin.as_mut() else {
-        return rolled_back;
+        return false;
     };
     let deadline = Instant::now() + frame_wait.min(Duration::from_secs(5));
+    let mut written = 0u64;
     for command in answer.guest_commands.iter().filter(|c| c.process() == 0) {
         let line = format!("{}\n", command.control_line());
         if writer.write_line_until(line.as_bytes(), deadline).is_err() {
             trace_host(probe_state, &format!("split rollback: failed writing `{}`", command.control_line()));
-            return rolled_back;
+            return false;
         }
         *window_cmds_sent += 1;
+        written += 1;
     }
+    if written == 0 {
+        trace_host(probe_state, "split rollback: no restore command reached the guest");
+        return false;
+    }
+    let mut applied = false;
     while Instant::now() < deadline {
         if let Some(sample) = latest_probe(probe_state) {
-            if !matches!(
-                window_ack(&sample, *window_cmds_sent, *window_failed_seen),
-                WindowAck::Pending
-            ) {
-                *window_failed_seen = sample
-                    .window_cmd
-                    .map(|c| c.failed)
-                    .unwrap_or(*window_failed_seen);
-                break;
+            match window_ack(&sample, *window_cmds_sent, *window_failed_seen) {
+                WindowAck::Pending => {}
+                ack => {
+                    *window_failed_seen = sample
+                        .window_cmd
+                        .map(|c| c.failed)
+                        .unwrap_or(*window_failed_seen);
+                    applied = matches!(ack, WindowAck::Applied);
+                    break;
+                }
             }
         }
         if child.try_wait().ok().flatten().is_some() {
@@ -9438,7 +9445,18 @@ fn rollback_paired_enter_split(
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    rolled_back
+    if !applied {
+        trace_host(probe_state, "split rollback: the guest did not acknowledge the restore");
+        return false;
+    }
+    control
+        .submit(
+            serde_json::json!({"op": "multiwindow_rollback_commit"}),
+            Duration::from_secs(10),
+        )
+        .is_some_and(|commit| {
+            commit.reply.get("rolled_back").and_then(|v| v.as_bool()) == Some(true)
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -13203,6 +13221,12 @@ fn service_request(
             peer.host_mut(),
             acos_services::modules::multiwindow::MODULE_ID,
             acos_services::modules::multiwindow::ROLLBACK_ENTER_SPLIT_OP,
+            &serde_json::Value::Null,
+        ),
+        "multiwindow_rollback_commit" => modules.control(
+            peer.host_mut(),
+            acos_services::modules::multiwindow::MODULE_ID,
+            acos_services::modules::multiwindow::COMMIT_ROLLBACK_ENTER_SPLIT_OP,
             &serde_json::Value::Null,
         ),
         "finalize_job_exec" => {
