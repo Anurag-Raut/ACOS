@@ -954,6 +954,11 @@ impl Peer {
     ///
     /// Returns `(jave binders dropped, host binder records dropped)`.
     pub fn disconnect_process(&mut self, tag: u32) -> (usize, usize) {
+        let dead_pid = self
+            .process(tag)
+            .map(|c| c.pid)
+            .filter(|pid| *pid > 0)
+            .or_else(|| self.process_pid(tag));
         let mut binders = 0;
         if let Some(slot) = self.conns.get_mut(tag as usize) {
             if let Some(conn) = slot.as_mut() {
@@ -977,6 +982,9 @@ impl Peer {
         self.host
             .release_process_compositor_buffers(tag, &window_binders);
         self.host.cleanup_process_alarms(tag, &window_binders);
+        if let Some(pid) = dead_pid {
+            self.host.objects_process_died(pid);
+        }
         // MPROC5c: the activity manager's `ProcessRecord` for the tag goes too
         // (stock `ActivityManagerService.removeProcessLocked`), so an idle-killed
         // process is not reported as running and the next intent respawns it.
@@ -2735,10 +2743,22 @@ fn import_parcel_raw(tag: u32, frame: &Frame) -> Parcel {
                             owned_fds.push(pfd);
                             new_raw
                         }
-                        Err(_) => id,
+                        Err(error) => {
+                            eprintln!(
+                                "acos-binder-peer: ART_FD_UNAVAILABLE: cannot import fd {raw_fd} \
+                                 at offset {off}: {error}"
+                            );
+                            acos_parcel::FD_IMPORT_FAILED
+                        }
                     }
                 }
-                _ => id,
+                _ => {
+                    eprintln!(
+                        "acos-binder-peer: ART_FD_UNAVAILABLE: no descriptor arrived for the fd \
+                         object at offset {off}"
+                    );
+                    acos_parcel::FD_IMPORT_FAILED
+                }
             },
             _ => id,
         };
@@ -2804,7 +2824,10 @@ pub fn frame_from_parcel(ty: u32, base: &Frame, parcel: &Parcel) -> Frame {
         let parsed = FlatObject::from_bytes(&obj);
         let mut add_stability = false;
         if parsed.is_file_descriptor() {
-            if parsed.id != 0 && fds.len() < crate::protocol::MAX_FDS {
+            if parsed.id != 0
+                && parsed.id != acos_parcel::FD_IMPORT_FAILED
+                && fds.len() < crate::protocol::MAX_FDS
+            {
                 // The descriptor the object records is owned by `parcel`, which
                 // the caller drops as soon as this frame exists (the reply
                 // `Parcel` lives for one transaction). Handing that number to
@@ -2977,5 +3000,53 @@ pub fn wait_for_idle(
             return Ok(IdleWake::Frame);
         }
         return Ok(IdleWake::Deadline);
+    }
+}
+
+#[cfg(test)]
+mod fd_import_tests {
+    use super::*;
+
+    fn fd_frame(fd_number: u64, fds: Vec<std::os::fd::RawFd>) -> Frame {
+        let mut data = Vec::with_capacity(24);
+        data.extend_from_slice(&BINDER_TYPE_FD.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&fd_number.to_le_bytes());
+        data.extend_from_slice(&0u64.to_le_bytes());
+        Frame {
+            data,
+            offs: 0u64.to_le_bytes().to_vec(),
+            fds,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn missing_fd_surfaces_structured_import_error() {
+        let mut parcel = import_parcel(&fd_frame(77, Vec::new()));
+        let err = parcel
+            .read_file_descriptor()
+            .expect_err("an fd object without a descriptor must not read as the sender's number");
+        assert!(matches!(err, acos_parcel::ParcelError::Fd(_)));
+        assert!(parcel.owned_file_descriptors().is_empty());
+    }
+
+    #[test]
+    fn invalid_fd_surfaces_structured_import_error() {
+        let mut parcel = import_parcel(&fd_frame(77, vec![1_000_000]));
+        assert!(parcel.read_file_descriptor().is_err());
+        let cloned = parcel.clone();
+        assert!(cloned.owned_file_descriptors().is_empty());
+    }
+
+    #[test]
+    fn imported_fd_is_owned_duplicate() {
+        let memfd = acos_parcel::ParcelFd::memfd("acos-peer-fd-import").expect("memfd");
+        let raw = memfd.as_raw_fd();
+        let mut parcel = import_parcel(&fd_frame(raw as u64, vec![raw]));
+        let got = parcel.read_file_descriptor().expect("read").expect("some fd");
+        assert_ne!(got, raw);
+        assert!(parcel.borrowed_file_descriptor(got).is_some());
+        drop(memfd);
     }
 }
