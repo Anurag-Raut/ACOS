@@ -975,6 +975,7 @@ pub struct ManifestDb {
     /// Installed packages.
     pub packages: Vec<PackageRecord>,
     pub non_resizeable_activities: std::collections::BTreeSet<(String, String)>,
+    pub activity_aliases: std::collections::BTreeMap<(String, String), String>,
 }
 
 impl ManifestDb {
@@ -1000,8 +1001,19 @@ impl ManifestDb {
     pub fn add_manifest(&mut self, manifest: &acos_apk::manifest::Manifest, uid: i32) {
         self.non_resizeable_activities
             .retain(|(package, _)| *package != manifest.package);
+        self.activity_aliases
+            .retain(|(package, _), _| *package != manifest.package);
         let app_default = manifest.application.resizeable_activity;
         for activity in &manifest.activities {
+            if let Some(target) = activity.target_activity.as_deref() {
+                self.activity_aliases.insert(
+                    (
+                        manifest.package.clone(),
+                        acos_apk::manifest::fq_name(&manifest.package, &activity.name),
+                    ),
+                    acos_apk::manifest::fq_name(&manifest.package, target),
+                );
+            }
             if activity.resizeable_activity.or(app_default) == Some(false) {
                 self.non_resizeable_activities.insert((
                     manifest.package.clone(),
@@ -1028,6 +1040,14 @@ impl ManifestDb {
             .contains(&(package.to_string(), class.to_string()))
     }
 
+    #[must_use]
+    pub fn resolve_activity_alias(&self, package: &str, class: &str) -> String {
+        self.activity_aliases
+            .get(&(package.to_string(), class.to_string()))
+            .cloned()
+            .unwrap_or_else(|| class.to_string())
+    }
+
     /// The record for a package.
     #[must_use]
     pub fn package(&self, name: &str) -> Option<&PackageRecord> {
@@ -1038,6 +1058,8 @@ impl ManifestDb {
     pub fn remove_package(&mut self, name: &str) -> bool {
         self.non_resizeable_activities
             .retain(|(package, _)| package != name);
+        self.activity_aliases
+            .retain(|(package, _), _| package != name);
         let before = self.packages.len();
         self.packages.retain(|p| p.package != name);
         self.packages.len() != before

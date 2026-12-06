@@ -9195,6 +9195,25 @@ impl PanelTouchState {
     }
 }
 
+fn merge_split_focus_pending(
+    pending: &mut Option<(String, String)>,
+    change: Option<(String, String)>,
+    live: impl Fn(&str, &str) -> bool,
+) {
+    if pending
+        .as_ref()
+        .is_some_and(|(lost, gained)| !live(lost, gained))
+    {
+        *pending = None;
+    }
+    if let Some((lost, gained)) = change {
+        let lost = pending
+            .take()
+            .map_or(lost, |(_, prior_gained)| prior_gained);
+        *pending = Some((lost, gained));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn split_focus_handoff(
     live: &acos_services::registry::LiveHandles,
@@ -9208,15 +9227,12 @@ fn split_focus_handoff(
     cmd: &str,
     point: (i32, i32),
 ) -> std::result::Result<(), serde_json::Value> {
-    use std::io::Write;
-    let change = live
-        .wms
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .split_focus_change_at(point.0, point.1);
-    if let Some((lost, gained)) = change {
-        let lost = pending.take().map_or(lost, |(prior, _)| prior);
-        *pending = Some((lost, gained));
+    {
+        let mut wms = live.wms.lock().unwrap_or_else(|e| e.into_inner());
+        let change = wms.split_focus_change_at(point.0, point.1);
+        merge_split_focus_pending(pending, change, |first, second| {
+            wms.split_pair_live(first, second)
+        });
     }
     let Some((lost, gained)) = pending.clone() else {
         return Ok(());
@@ -9262,16 +9278,22 @@ fn split_focus_handoff(
             on_top: true,
         },
     ];
+    let deadline = Instant::now() + frame_wait.min(Duration::from_secs(5));
     for command in &commands {
-        if let Err(err) = writeln!(writer, "{}", command.control_line()).and_then(|()| writer.flush()) {
+        let line = format!("{}\n", command.control_line());
+        if let Err((_, err)) = writer.write_line_until(line.as_bytes(), deadline) {
+            let code = if err.kind() == std::io::ErrorKind::TimedOut {
+                "TIMEOUT"
+            } else {
+                "GUEST_IO"
+            };
             return Err(failure(
-                "GUEST_IO",
+                code,
                 format!("failed writing split-focus command `{}`: {err}", command.control_line()),
             ));
         }
         *window_cmds_sent += 1;
     }
-    let deadline = Instant::now() + frame_wait.min(Duration::from_secs(5));
     while Instant::now() < deadline {
         if let Some(sample) = latest_probe(probe_state) {
             match window_ack(&sample, *window_cmds_sent, *window_failed_seen) {
@@ -10951,6 +10973,14 @@ fn interactive_serve(
                                             uid,
                                         );
                                     }
+                                }
+                                if svc_id == acos_services::modules::multiwindow::MODULE_ID
+                                    && (svc_op == "detach"
+                                        || (svc_op == "ctl"
+                                            && request.get("ctl_op").and_then(|v| v.as_str())
+                                                == Some("exit")))
+                                {
+                                    pending_split_focus = None;
                                 }
                                 if svc_op == "detach"
                                     && svc_id == acos_services::modules::settings::MODULE_ID
@@ -15078,6 +15108,34 @@ mod panel_touch_tests {
 
     const ACTIVITY: u64 = 0x6b01;
     const DIALOG: u64 = 0x6b02;
+
+    fn pair(lost: &str, gained: &str) -> Option<(String, String)> {
+        Some((lost.to_string(), gained.to_string()))
+    }
+
+    #[test]
+    fn panel_touch_split_focus_retry_demotes_the_prior_gained_activity() {
+        let mut pending = pair("A", "B");
+        merge_split_focus_pending(&mut pending, pair("B", "A"), |_, _| true);
+        assert_eq!(pending, pair("B", "A"));
+    }
+
+    #[test]
+    fn panel_touch_split_focus_retry_kept_while_the_split_is_live() {
+        let mut pending = pair("A", "B");
+        merge_split_focus_pending(&mut pending, None, |_, _| true);
+        assert_eq!(pending, pair("A", "B"));
+    }
+
+    #[test]
+    fn panel_touch_split_focus_pending_dropped_after_split_exit() {
+        let mut pending = pair("A", "B");
+        merge_split_focus_pending(&mut pending, None, |_, _| false);
+        assert_eq!(pending, None);
+        let mut pending = pair("A", "B");
+        merge_split_focus_pending(&mut pending, pair("C", "D"), |first, _| first != "A");
+        assert_eq!(pending, pair("C", "D"));
+    }
 
     fn host_with_dialog_over_activity() -> (
         InputHost,

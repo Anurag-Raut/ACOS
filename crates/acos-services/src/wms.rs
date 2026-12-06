@@ -511,6 +511,11 @@ impl WmsState {
         Some((lost, gained))
     }
 
+    #[must_use]
+    pub fn split_pair_live(&self, first: &str, second: &str) -> bool {
+        self.wm.split_pair_live(first, second)
+    }
+
     /// All tasks that currently have a multi-window bounds override.
     #[must_use]
     pub fn tasks(&self) -> Vec<acos_wm::TaskRecord> {
