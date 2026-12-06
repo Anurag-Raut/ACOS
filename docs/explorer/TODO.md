@@ -10,11 +10,11 @@ Structure: header comment, `<style>`, 3-pane Obsidian-style Architecture Explore
   - `L1 · Domain`: In **Tree** mode, a dashed `"Inside: <Domain>"` boundary holding its Components top-to-bottom, with external 1-hop Upstream/Downstream context outside the boundary; scoped **Force** views show the internal Components and omit external neighbors.
   - `L2 · Component`: In **Tree** mode, a dashed `"Inside: <Component>"` boundary holding its 3–5 internal Sub-Concepts arranged as a topological mini-flow with `leads to` edges, clickable ADR pills along the bottom, and external 1-hop Upstream/Downstream Components outside; scoped **Force** views show the internal Sub-Concepts and ADRs and omit external neighbors.
 - **Minimalist Obsidian-style workspace:** Dark-first theme (default) + Light theme toggle (`localStorage`), collapsible & drag-resizable left Concepts sidebar (`▸ Architecture`, `▸ Guided Flows`, `▸ Decisions (ADRs)`, `▸ Glossary` — all collapsed by default, `Hide Frozen (Rust VM)` checked by default), and structured Markdown reading pane with collapsed `<details>` drawers by default + `Expand all / Collapse all`.
-- **Verified knowledge base (`v0.6.3` / `d5a7138f7`):**
+- **Verified knowledge base (`v0.6.3`+):**
   - 10 domains (8 active + 1 frozen + 1 deferred), 21 components (19 active + 1 frozen + 1 planned), 79 sub-concepts (`concepts[]`, 3–5 per component), 32 directional relationships
   - 23 real ADRs (`DECISIONS.md`, `docs/internals/decisions.md`, and `legacy/docs/DECISION_ART_RUNTIME.md`)
   - 7 interactive Guided Flows (`agent-path`, `agent-loop`, `host-shared-services`, `capability-prompts-hot-attach`, `scenario-verifier`, `binder-ipc`, `apk-ingest`) with animated data pulses & bottom step bar
-  - 81 canonical Glossary terms aligned with `docs/internals/glossary.md`, backed by 246 YAML scenarios in `scenarios/` (including `intents.open_url`, host-backed `PickerProvider`, Play Services honest-absent `gms_probed` diagnostics, and `JobScheduler` / `AlarmManager` core)
+  - 81 canonical Glossary terms aligned with `docs/internals/glossary.md`, backed by 257 YAML scenarios in `scenarios/` (including `intents.open_url`, host-backed `PickerProvider`, Play Services honest-absent `gms_probed` diagnostics, and `system.jobs` / `system.battery` scripted background work)
 
 ## Maintenance Rules for Future Agents
 1. Keep `docs/explorer/explorer.html` completely self-contained (zero external CDNs/scripts, zero build tools or generator scripts left in the repo).

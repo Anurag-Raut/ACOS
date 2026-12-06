@@ -534,6 +534,8 @@ fn build_table() -> HashMap<&'static str, Shim> {
     );
 
     // Additional glibc libc/libm entries needed by real Android libraries.
+    #[allow(unknown_lints)]
+    #[allow(invalid_runtime_symbol_definitions)]
     extern "C" {
         // process / libc surface required by the RN/Hermes/ONNX corpus
         fn exit();
