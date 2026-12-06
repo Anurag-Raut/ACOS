@@ -1625,3 +1625,14 @@ Modules live in `acos-services` and run on the binder peer thread (`Module::cont
 - 4-rep interleaved A/B against `v0.4.1` (`acos_bench.py --phase memory,latency --animations on`) passes both the old median gate and the lattice trimmed-mean gate across all 32 metrics (`within-noise`), and 4-rep interleaved idle CPU with a page open and idle (`0.242 %`) matches closed (`0.233 %`).
 - `docs/LIVE_VIEW.md` §8, `docs/AGENT_GUIDE.md`, and `docs/MCP.md` are updated to reflect interactive `acos view` and `source: panel`.
 - **Numbering note:** `ADR-0033` remains assigned to HUMANVIEW1; if parked PR #5 (`devpanel`) is revived, its device-panel ADR must take the next free number (`ADR-0034`+).
+
+---
+
+**ADR-0029 amendment (owner, 2026-12-01, Background Jobs & Battery D1–D6, `docs/BACKGROUND_JOBS_PLAN.md`):**
+
+- **D1 (`system.jobs` owns `jobscheduler` + `alarm`):** One hot-attachable `system.jobs` module replaces `core`'s `jobscheduler` and `alarm` handlers on attach and takes over their pending records; `core` keeps honest pending-state validation (`BIND_JOB_SERVICE`, same UID, 150-job per-UID cap, `AlarmClockInfo` round trip) with zero execution when `off`.
+- **D2 (`scripted` only, no timer thread):** Nothing runs unless explicitly triggered by the agent (`run`, `stop`, `fire`); no background scheduler timer thread is spawned.
+- **D3 (no virtual clock / no guest clock shifting):** There is no `advance_clock` and no guest clock offset. `run` and `fire` execute on demand; JobScheduler backoff (`linear`/`exponential`, 10 s floor, 5 h cap) is recorded and listed (`attempt`, `reschedule_in_ms`, `eligible_at_ms`), not simulated; WorkManager retry/backoff is verified by waiting real wall time (10 s minimum).
+- **D4 (separate `system.battery` module):** Charging, battery level/low, device-idle, and storage-low state live in `system.battery` (`off`/`scripted`, `hot`), which serves `batteryproperties`/`batterystats`, the sticky `ACTION_BATTERY_CHANGED` store, and power/battery/storage transition broadcasts. When `system.battery` is `off`, those constraints are reported as `unknown` (treated as unsatisfied, never silently satisfied).
+- **D5 (Rust AOSP-derived semantics, not `services.jar`):** `JobSchedulerService`/`AlarmManagerService` from `services.jar` are not booted in a `system_server` process; ACOS implements AOSP-derived binder codecs and execution callbacks (`IJobService`/`IJobCallback`, `IIntentSender`, `IAlarmListener`/`IAlarmCompleteListener`) in Rust with explicit constraint and `force` labels.
+- **D6 (`canScheduleExactAlarms` stays `true`):** `canScheduleExactAlarms()` remains `true` for now and is explicitly reported in `system.jobs` `status`.
