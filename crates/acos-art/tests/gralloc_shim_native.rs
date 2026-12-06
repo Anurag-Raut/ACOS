@@ -69,3 +69,8 @@ fn concurrent_lock_unlock_preserves_shared_mapping() {
 fn multithreaded_lock_unlock_churn_keeps_reader_pages_mapped() {
     run_case("multithreaded_lock_unlock_stress");
 }
+
+#[test]
+fn yv12_layout_and_allocate_raw_handle() {
+    run_case("yv12_and_raw_handle");
+}

@@ -21,6 +21,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <stddef.h>
+#include <sys/stat.h>
 
 #define CHECK(cond, ...)                                                           \
     do {                                                                           \
@@ -284,6 +286,66 @@ static void case_multithreaded_lock_unlock_stress(void) {
     CHECK(count_live_handles() == 0, "no leaked handles after stress");
 }
 
+static void check_yuv_lock(const nh_t *nh, size_t ystride, size_t cstride, size_t cb_off,
+                           size_t cr_off) {
+    acos_android_ycbcr_t yc;
+    CHECK(do_lock_ycbcr(nh, &yc) == 0, "lockYCbCr");
+    uint8_t *y = (uint8_t *)yc.y;
+    CHECK(yc.ystride == ystride, "ystride=%zu expected %zu", yc.ystride, ystride);
+    CHECK(yc.cstride == cstride, "cstride=%zu expected %zu", yc.cstride, cstride);
+    CHECK(yc.chroma_step == 1, "chroma_step=%zu", yc.chroma_step);
+    CHECK((uint8_t *)yc.cb - y == (ptrdiff_t)cb_off, "cb off=%td expected %zu",
+          (uint8_t *)yc.cb - y, cb_off);
+    CHECK((uint8_t *)yc.cr - y == (ptrdiff_t)cr_off, "cr off=%td expected %zu",
+          (uint8_t *)yc.cr - y, cr_off);
+    size_t total = cb_off > cr_off ? cb_off + cstride * 6 : cr_off + cstride * 6;
+    memset(y, 0x5a, total);
+    CHECK(do_unlock(nh) == 0, "unlock");
+}
+
+static void case_yv12_and_raw_handle(void) {
+    int live = count_live_handles();
+    const nh_t *raw = NULL;
+    uint32_t stride = 0;
+    CHECK(alloc_raw(NULL, 20, 12, HAL_PIXEL_FORMAT_YV12, 1, 0x3ULL, &raw, &stride, NULL) == 0,
+          "allocateRawHandle YV12");
+    CHECK(raw != NULL, "raw handle");
+    CHECK(stride == 32, "YV12 stride=%u expected 32", stride);
+    CHECK(count_live_handles() == live, "raw handle must not be registered");
+    CHECK(handle_bytes(raw) == 32 * 12 + 2 * 16 * 6, "YV12 size=%zu", handle_bytes(raw));
+    struct stat st;
+    CHECK(fstat(handle_fd(raw), &st) == 0 && st.st_size == 32 * 12 + 2 * 16 * 6,
+          "YV12 memfd size=%lld", (long long)st.st_size);
+
+    const nh_t *imp = NULL;
+    CHECK(mapper_import(NULL, raw, 20, 12, 1, HAL_PIXEL_FORMAT_YV12, 0x3ULL, stride, &imp) == 0,
+          "import raw handle");
+    CHECK(count_live_handles() == live + 1, "imported handle registered");
+    check_yuv_lock(imp, 32, 16, 32 * 12 + 16 * 6, 32 * 12);
+    CHECK(mapper_free_buffer(NULL, imp) == 0, "free imported");
+    CHECK(alloc_free(NULL, raw) == 0, "alloc_free on raw handle is a no-op");
+    close(handle_fd(raw));
+    free((void *)raw);
+    CHECK(count_live_handles() == live, "no leaked handles");
+
+    const nh_t *i420 = NULL;
+    CHECK(alloc8(NULL, 20, 12, HAL_PIXEL_FORMAT_YCBCR_420_888, 1, 0x3ULL, &i420, &stride, NULL) == 0,
+          "allocate I420");
+    CHECK(stride == 32, "I420 stride=%u expected 32", stride);
+    CHECK(handle_bytes(i420) == 32 * 12 + 2 * 16 * 6, "I420 size=%zu", handle_bytes(i420));
+    check_yuv_lock(i420, 32, 16, 32 * 12, 32 * 12 + 16 * 6);
+    CHECK(alloc_free(NULL, i420) == 0, "free I420");
+
+    const nh_t *rgba = NULL;
+    CHECK(alloc8(NULL, 20, 12, 1, 1, 0x3ULL, &rgba, &stride, NULL) == 0, "allocate RGBA");
+    CHECK(stride == 20, "RGBA stride=%u expected 20", stride);
+    acos_android_ycbcr_t yc;
+    CHECK(do_lock_ycbcr(rgba, &yc) == -22, "lockYCbCr rejects RGBA");
+    CHECK(alloc_free(NULL, rgba) == 0, "free RGBA");
+    CHECK(count_live_handles() == live, "no leaked handles at end");
+    CHECK(count_live_maps() == 0, "no leaked maps at end");
+}
+
 int main(int argc, char **argv) {
     alarm(15);
     if (argc < 2) {
@@ -297,6 +359,8 @@ int main(int argc, char **argv) {
         case_concurrent_lock_unlock_preserves_mapping();
     } else if (!strcmp(c, "multithreaded_lock_unlock_stress")) {
         case_multithreaded_lock_unlock_stress();
+    } else if (!strcmp(c, "yv12_and_raw_handle")) {
+        case_yv12_and_raw_handle();
     } else {
         dprintf(2, "unknown case: %s\n", c);
         return 2;
