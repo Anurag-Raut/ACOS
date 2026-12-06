@@ -599,6 +599,7 @@ pub struct AtmsState {
     /// adopting tag-0's initial guest activity token also registers it in AMS's
     /// task stack for later `NEW_TASK` / Launcher switches.
     pub primary_activity: Option<(String, String)>,
+    pub expected_guest_activities: std::collections::VecDeque<(String, i32)>,
 }
 
 impl AtmsState {
@@ -630,7 +631,41 @@ impl AtmsState {
             refs: crate::refs::GuestRefs::new(),
             primary_package: None,
             primary_activity: None,
+            expected_guest_activities: std::collections::VecDeque::new(),
         }
+    }
+
+    pub fn expect_guest_activity(&mut self, class: &str, task_id: i32) {
+        self.expected_guest_activities
+            .push_back((class.to_string(), task_id));
+    }
+
+    pub fn set_activity_task(&mut self, class: &str, task_id: i32) -> bool {
+        let Some(record) = self.activities.iter_mut().rev().find(|record| {
+            record.token != FIXTURE_ACTIVITY_TOKEN
+                && record.activity == class
+                && !record.finished
+                && !matches!(
+                    record.lifecycle,
+                    ActivityLifecycle::Uncreated | ActivityLifecycle::Destroyed
+                )
+        }) else {
+            return false;
+        };
+        record.task_id = task_id;
+        true
+    }
+
+    #[must_use]
+    pub fn task_for_token(&self, token: u64) -> i32 {
+        self.activities
+            .iter()
+            .find(|record| record.token == token)
+            .map_or(-1, |record| record.task_id)
+    }
+
+    pub fn clear_expected_guest_activities(&mut self) {
+        self.expected_guest_activities.clear();
     }
 
     fn emit(&mut self, state: LifecycleState, activity: Option<&str>) {
@@ -1274,6 +1309,7 @@ impl AtmsState {
         // and the guest is now materialising. Anything else stays an error: an
         // arbitrary number must never become an activity.
         let guest_binder = token & GUEST_JAVA_BINDER_TAG != 0;
+        let mut adopted_task = None;
         let (name, placeholder) = match self.ams.adopt_launch_token(token) {
             Some((old, class)) => (class, Some(old)),
             None if guest_binder => {
@@ -1295,6 +1331,11 @@ impl AtmsState {
                         }
                         self.ams.register_adopted_activity(token, &pkg, &cls);
                     }
+                } else if process_tag_of(token) == PRIMARY_PROCESS_TAG {
+                    if let Some((class, task_id)) = self.expected_guest_activities.pop_front() {
+                        adopted_name = class;
+                        adopted_task = Some(task_id);
+                    }
                 }
                 (adopted_name, None)
             }
@@ -1310,8 +1351,11 @@ impl AtmsState {
         }
         self.activities
             .retain(|a| a.token != FIXTURE_ACTIVITY_TOKEN);
-        self.activities
-            .push(ActivityRecord::new(token, name.clone()));
+        let mut adopted = ActivityRecord::new(token, name.clone());
+        if let Some(task_id) = adopted_task {
+            adopted.task_id = task_id;
+        }
+        self.activities.push(adopted);
         self.log_event(
             "ActivityManagerAdopt",
             acos_protocol::LogLevel::Debug,
@@ -3001,6 +3045,7 @@ impl ServiceObject for AtmsService {
                 state.activity_destroyed(token)?;
                 Vec::new()
             }
+            (AtmsInterface::ClientController, "activityTopResumedStateLost") => Vec::new(),
             (AtmsInterface::ClientController, "setTaskDescription")
             | (AtmsInterface::ClientController, "reportSizeConfigurations") => Vec::new(),
             (AtmsInterface::ClientController, "onBackPressed") => {
@@ -3046,15 +3091,12 @@ impl ServiceObject for AtmsService {
                 Vec::new()
             }
             (AtmsInterface::ClientController, "activityRelaunched") => Vec::new(),
-            // K2/R3: read-only activity queries. ACOS runs one activity in one
-            // task; a token that names it has task id 1 (AOSP returns the task
-            // id, or -1 when the token is unknown). The requested orientation
+            // K2/R3: read-only activity queries. The requested orientation
             // is whatever the manifest asked for, defaulting to
             // `SCREEN_ORIENTATION_UNSPECIFIED` (-1) like a real ActivityRecord.
             (AtmsInterface::ClientController, "getTaskForActivity") => {
                 let token = binder_u64(args.first());
-                let known = state.activities.iter().any(|a| a.token == token);
-                vec![Value::Int(if known { 1 } else { -1 })]
+                vec![Value::Int(state.task_for_token(token))]
             }
             (AtmsInterface::ClientController, "getRequestedOrientation") => {
                 vec![Value::Int(-1)]

@@ -56,6 +56,7 @@ pub struct LauncherActivity {
     /// This is what decides whether a display rotation re-creates the Activity
     /// (`acos_wm::RotationRelaunch::for_rotation`).
     pub config_changes: i32,
+    pub activity_config_changes: Vec<(String, i32)>,
     /// Every enabled launcher candidate in resolution order (declaration
     /// order within the alias and activity groups), as `component` names.
     pub candidates: Vec<String>,
@@ -249,6 +250,11 @@ pub fn resolve_from_dom(doc: &XmlDocument) -> Result<LauncherActivity, LauncherE
         icon_ref,
         alias: chosen.alias,
         config_changes: get_activity_config_changes(declared),
+        activity_config_changes: decls
+            .iter()
+            .filter(|d| !d.alias)
+            .map(|d| (d.name.clone(), get_activity_config_changes(d.config_changes.unwrap_or(0))))
+            .collect(),
         candidates: ordered.into_iter().map(|d| d.name.clone()).collect(),
     })
 }
@@ -747,6 +753,26 @@ mod tests {
         assert!(budget.dex_count < LARGE_DEX_COUNT);
         assert!(budget.native_bytes >= LARGE_NATIVE_BYTES, "~70 MB of .so");
         assert_eq!(budget.resume_ms, RESUME_MS_LARGE);
+    }
+
+    #[test]
+    fn every_declared_activity_keeps_its_own_config_changes() {
+        let doc = dom(vec![
+            attr_node(
+                "activity",
+                &[("name", s(".Main")), ("configChanges", i(0x480))],
+                vec![filter()],
+            ),
+            attr_node("activity", &[("name", s(".Detail"))], Vec::new()),
+        ]);
+        let got = resolve_from_dom(&doc).expect("launcher");
+        assert_eq!(
+            got.activity_config_changes,
+            vec![
+                ("dev.acos.test.Main".to_string(), 0x480 | 0x3),
+                ("dev.acos.test.Detail".to_string(), 0x3),
+            ]
+        );
     }
 
     #[test]

@@ -357,7 +357,8 @@ impl Apk {
         let doc = crate::axml::parse(raw)?;
         let res = if self.arsc_raw.is_some()
             && (Manifest::has_meta_data_value_reference(&doc)
-                || Manifest::has_provider_init_order_reference(&doc))
+                || Manifest::has_provider_init_order_reference(&doc)
+                || Manifest::has_resizeable_activity_reference(&doc))
         {
             self.resources().ok().flatten()
         } else {

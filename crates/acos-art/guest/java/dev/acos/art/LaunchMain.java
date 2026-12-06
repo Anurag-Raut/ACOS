@@ -2289,13 +2289,14 @@ public final class LaunchMain {
      */
     static void finishWindow(final int windowingMode, final boolean relaunch,
             final String rung, final int handled,
-            final int l, final int t, final int r, final int b) {
+            final int l, final int t, final int r, final int b,
+            final IBinder targetToken, final long deadlineMs) {
         // CR1FIX2 #1: the command is acknowledged as done only after the target
         // window's own traversal ran (its decor is attached to a ViewRootImpl and
         // no longer has a pending layout request). An absent root is waited for
         // within a bounded deadline; a relayout that throws, or a root that never
         // traverses, marks the command FAILED so the host reports the failure.
-        final long deadlineNs = System.nanoTime() + 3000L * 1000000L;
+        final long deadlineNs = System.nanoTime() + deadlineMs * 1000000L;
         final android.os.Handler main = new android.os.Handler(Looper.getMainLooper());
         final boolean[] requested = new boolean[] {false};
         final Runnable[] step = new Runnable[1];
@@ -2307,7 +2308,10 @@ public final class LaunchMain {
                 boolean traversed = false;
                 try {
                     Object thread = sThread;
-                    activity = thread == null ? null : resumedActivity(thread);
+                    activity = targetToken == null ? null : activityForToken(targetToken);
+                    if (activity == null && targetToken == null && thread != null) {
+                        activity = resumedActivity(thread);
+                    }
                     if (activity == null) {
                         failure = "no resumed activity";
                     } else {
@@ -2382,7 +2386,7 @@ public final class LaunchMain {
      */
     static void applyWindow(final int windowingMode,
             final int l, final int t, final int r, final int b,
-            final int al, final int atPx, final int ar, final int ab) {
+            final int al, final int atPx, final int ar, final int ab, final String target) {
         final int mwBits = android.content.pm.ActivityInfo.CONFIG_SCREEN_SIZE;
         try {
             Object thread = sThread;
@@ -2390,7 +2394,13 @@ public final class LaunchMain {
             Object activities = get(thread, "mActivities");
             IBinder token = sCurrentToken;
             Object record = null;
-            if (activities instanceof java.util.Map && token != null) {
+            if (target != null) {
+                Object[] found = findActivityRecord(target);
+                if (found == null) throw new IllegalStateException("no live activity " + target);
+                token = (IBinder) found[0];
+                record = found[1];
+            }
+            if (record == null && activities instanceof java.util.Map && token != null) {
                 record = ((java.util.Map<?, ?>) activities).get(token);
             }
             if (record == null && activities instanceof java.util.Map) {
@@ -2532,15 +2542,239 @@ public final class LaunchMain {
             final boolean fRelaunch = relaunch;
             final String fRung = rung;
             final int fHandled = handled;
+            final IBinder fToken = token;
             new android.os.Handler(Looper.getMainLooper()).post(new Runnable() {
                 @Override
                 public void run() {
-                    finishWindow(windowingMode, fRelaunch, fRung, fHandled, l, t, r, b);
+                    finishWindow(windowingMode, fRelaunch, fRung, fHandled, l, t, r, b,
+                            fToken, 3000L);
                 }
             });
         } catch (Throwable err) {
             System.out.println("ACOSLAUNCH MARK window-failed mode=" + windowingMode
                     + " " + unwrap(err));
+            err.printStackTrace(System.out);
+            System.out.flush();
+            windowCmdFinished(true);
+        }
+    }
+
+    static final long[] DISABLED_COMPAT_CHANGES = new long[]{237531167L};
+
+    static volatile IBinder sSplitBottomToken;
+    static volatile String sSplitBottomClass;
+
+    static boolean liveActivityRecord(Object rec) {
+        Object a = get(rec, "activity");
+        if (a == null) return true;
+        if (Boolean.TRUE.equals(get(a, "mFinished"))) return false;
+        try {
+            if (Boolean.TRUE.equals(a.getClass().getMethod("isDestroyed").invoke(a))) {
+                return false;
+            }
+        } catch (Throwable ignored) {
+        }
+        return true;
+    }
+
+    static Object[] findActivityRecord(String cls) {
+        Object activities = sThread == null ? null : get(sThread, "mActivities");
+        if (!(activities instanceof java.util.Map)) return null;
+        java.util.Map<?, ?> map = (java.util.Map<?, ?>) activities;
+        IBinder splitToken = sSplitBottomToken;
+        if (splitToken != null && cls.equals(sSplitBottomClass)) {
+            Object rec = map.get(splitToken);
+            if (rec == null || !liveActivityRecord(rec)) return null;
+            return new Object[]{splitToken, rec};
+        }
+        for (java.util.Map.Entry<?, ?> e : map.entrySet()) {
+            Object rec = e.getValue();
+            Object a = get(rec, "activity");
+            Object ai = get(rec, "activityInfo");
+            String name = a == null ? null : a.getClass().getName();
+            Object aiName = ai == null ? null : get(ai, "name");
+            if (!cls.equals(name) && !cls.equals(aiName)) continue;
+            if (!liveActivityRecord(rec)) continue;
+            return new Object[]{e.getKey(), rec};
+        }
+        return null;
+    }
+
+    static Configuration taskOverrideConfiguration(int windowingMode,
+            int l, int t, int r, int b, int al, int atPx, int ar, int ab) throws Throwable {
+        float density = displayConfiguration().densityDpi / 160f;
+        if (density <= 0f) density = 2.625f;
+        Configuration overrideConfig = new Configuration();
+        try {
+            setFieldForce(Configuration.class, overrideConfig, "seq", 0);
+        } catch (Throwable ignored) {
+        }
+        overrideConfig.screenWidthDp = Math.max(1, (int) ((ar - al) / density + 0.5f));
+        overrideConfig.screenHeightDp = Math.max(1, (int) ((ab - atPx) / density + 0.5f));
+        Object wc = get(overrideConfig, "windowConfiguration");
+        if (wc != null) {
+            wc.getClass().getMethod("setBounds", android.graphics.Rect.class)
+                    .invoke(wc, new android.graphics.Rect(l, t, r, b));
+            wc.getClass().getMethod("setAppBounds", android.graphics.Rect.class)
+                    .invoke(wc, new android.graphics.Rect(al, atPx, ar, ab));
+            wc.getClass().getMethod("setMaxBounds", android.graphics.Rect.class)
+                    .invoke(wc, new android.graphics.Rect(0, 0, PANEL_W, PANEL_H));
+            wc.getClass().getMethod("setWindowingMode", int.class).invoke(wc, windowingMode);
+        }
+        return overrideConfig;
+    }
+
+    static void launchAdjacent(final String cls, final int windowingMode,
+            final int l, final int t, final int r, final int b,
+            final int al, final int atPx, final int ar, final int ab) {
+        try {
+            if (sThread == null) throw new IllegalStateException("no ActivityThread");
+            final IBinder token = new android.os.Binder();
+            ApplicationInfo appInfo = buildAppInfo();
+            Object activityInfo = buildActivityInfoNamed(appInfo, cls);
+            Configuration[] cfg = currentAndOverrideConfig(null);
+            cfg[1] = taskOverrideConfiguration(windowingMode, l, t, r, b, al, atPx, ar, ab);
+            android.content.Intent intent = new android.content.Intent();
+            intent.setComponent(new ComponentName(sPkg, cls));
+            intent.setFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                    | android.content.Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT);
+            Object tx = buildLaunchTransactionForIntent(sClient, token, null, intent, activityInfo, cfg);
+            sSplitBottomClass = cls;
+            sSplitBottomToken = token;
+            scheduleLocal(tx);
+            System.out.println("ACOSLAUNCH MARK split-launch component=" + sPkg + "/" + cls
+                    + " token=binder:" + Integer.toHexString(System.identityHashCode(token))
+                    + " bounds=[" + l + "," + t + "," + r + "," + b + "]");
+            System.out.flush();
+            new android.os.Handler(Looper.getMainLooper()).post(new Runnable() {
+                @Override
+                public void run() {
+                    finishWindow(windowingMode, false, "LaunchActivityItem(adjacent)", 0,
+                            l, t, r, b, token, 10000L);
+                }
+            });
+        } catch (Throwable err) {
+            sSplitBottomToken = null;
+            sSplitBottomClass = null;
+            System.out.println("ACOSLAUNCH MARK window-failed split-launch " + cls + " " + unwrap(err));
+            err.printStackTrace(System.out);
+            System.out.flush();
+            windowCmdFinished(true);
+        }
+    }
+
+    static void finishSplitActivity(final String cls) {
+        try {
+            Object[] found = findActivityRecord(cls);
+            if (found == null) {
+                if (cls.equals(sSplitBottomClass)) {
+                    sSplitBottomToken = null;
+                    sSplitBottomClass = null;
+                }
+                System.out.println("ACOSLAUNCH MARK split-finish activity=" + cls
+                        + " already-absent");
+                System.out.flush();
+                windowCmdFinished(false);
+                return;
+            }
+            final IBinder token = (IBinder) found[0];
+            Class<?> pauseCls = Class.forName("android.app.servertransaction.PauseActivityItem");
+            Class<?> stopCls = Class.forName("android.app.servertransaction.StopActivityItem");
+            Class<?> destroyCls = Class.forName("android.app.servertransaction.DestroyActivityItem");
+            scheduleLocal(lifecycleTransaction(token,
+                    obtainPrimitiveItem(pauseCls, new boolean[]{true, false, false})));
+            scheduleLocal(lifecycleTransaction(token,
+                    obtainPrimitiveItem(stopCls, new boolean[]{false})));
+            scheduleLocal(lifecycleTransaction(token,
+                    obtainPrimitiveItem(destroyCls, new boolean[]{true, false, false})));
+            final long deadline = System.currentTimeMillis() + 5000L;
+            final android.os.Handler main = new android.os.Handler(Looper.getMainLooper());
+            final Runnable[] step = new Runnable[1];
+            step[0] = new Runnable() {
+                @Override
+                public void run() {
+                    Object activities = sThread == null ? null : get(sThread, "mActivities");
+                    boolean gone = !(activities instanceof java.util.Map)
+                            || !((java.util.Map<?, ?>) activities).containsKey(token);
+                    if (gone) {
+                        if (token == sSplitBottomToken) {
+                            sSplitBottomToken = null;
+                            sSplitBottomClass = null;
+                        }
+                        System.out.println("ACOSLAUNCH MARK split-finish activity=" + cls
+                                + " order=Pause(finished)->Stop->Destroy");
+                        System.out.flush();
+                        windowCmdFinished(false);
+                    } else if (System.currentTimeMillis() >= deadline) {
+                        System.out.println("ACOSLAUNCH MARK window-failed split-finish " + cls
+                                + " still in mActivities");
+                        System.out.flush();
+                        windowCmdFinished(true);
+                    } else {
+                        main.postDelayed(step[0], 16L);
+                    }
+                }
+            };
+            main.post(step[0]);
+        } catch (Throwable err) {
+            System.out.println("ACOSLAUNCH MARK window-failed split-finish " + cls + " " + unwrap(err));
+            err.printStackTrace(System.out);
+            System.out.flush();
+            windowCmdFinished(true);
+        }
+    }
+
+    static void applyTopResumed(final String cls, final boolean onTop) {
+        try {
+            Object[] found = findActivityRecord(cls);
+            if (found == null) throw new IllegalStateException("no live activity " + cls);
+            IBinder token = (IBinder) found[0];
+            Class<?> itemCls =
+                    Class.forName("android.app.servertransaction.TopResumedActivityChangeItem");
+            Object item = null;
+            for (java.lang.reflect.Method m : itemCls.getDeclaredMethods()) {
+                if (!m.getName().equals("obtain")) continue;
+                Class<?>[] types = m.getParameterTypes();
+                Object[] args = new Object[types.length];
+                boolean usable = true;
+                for (int i = 0; i < types.length; i++) {
+                    if (types[i] == boolean.class) {
+                        args[i] = onTop;
+                    } else if (types[i].isAssignableFrom(IBinder.class)
+                            || IBinder.class.isAssignableFrom(types[i])) {
+                        args[i] = token;
+                    } else {
+                        usable = false;
+                    }
+                }
+                if (!usable) continue;
+                m.setAccessible(true);
+                item = m.invoke(null, args);
+                break;
+            }
+            if (item == null) {
+                throw new NoSuchMethodException(itemCls.getName() + ".obtain(boolean)");
+            }
+            Class<?> ctxCls = Class.forName("android.app.servertransaction.ClientTransaction");
+            Class<?> iatCls = Class.forName("android.app.IApplicationThread");
+            Object tx = ctxCls.getMethod("obtain", iatCls, IBinder.class).invoke(null, sClient, token);
+            java.util.ArrayList<Object> callbacks = new java.util.ArrayList<Object>();
+            callbacks.add(item);
+            setPrivateField(ctxCls, tx, "mActivityCallbacks", callbacks);
+            setPrivateFieldIfPresent(ctxCls, tx, "mLifecycleStateRequest", null);
+            setPrivateFieldIfPresent(ctxCls, tx, "mTransactionItems", callbacks);
+            scheduleLocal(tx);
+            new android.os.Handler(Looper.getMainLooper()).post(new Runnable() {
+                @Override
+                public void run() {
+                    System.out.println("ACOSLAUNCH MARK top-resumed activity=" + cls
+                            + " onTop=" + onTop);
+                    System.out.flush();
+                    windowCmdFinished(false);
+                }
+            });
+        } catch (Throwable err) {
+            System.out.println("ACOSLAUNCH MARK window-failed top-resumed " + cls + " " + unwrap(err));
             err.printStackTrace(System.out);
             System.out.flush();
             windowCmdFinished(true);
@@ -2729,7 +2963,7 @@ public final class LaunchMain {
                             // (`WINDOW mode l t r b al at ar ab`). Must run on the
                             // main looper.
                             String[] parts = word.split("\\s+");
-                            if (parts.length != 10) {
+                            if (parts.length != 10 && parts.length != 11) {
                                 System.out.println("ACOSLAUNCH MARK window-bad-arg line=" + word);
                                 System.out.flush();
                                 windowCmdFinished(true);
@@ -2752,10 +2986,67 @@ public final class LaunchMain {
                                 windowCmdFinished(true);
                                 continue;
                             }
+                            final String target = parts.length == 11 ? parts[10] : null;
                             main.post(new Runnable() {
                                 @Override
                                 public void run() {
-                                    applyWindow(mode, l, t, r, b, al, atPx, ar, ab);
+                                    applyWindow(mode, l, t, r, b, al, atPx, ar, ab, target);
+                                }
+                            });
+                        } else if (word.toUpperCase().startsWith("SPLITLAUNCH ")) {
+                            String[] parts = word.split("\\s+");
+                            if (parts.length != 11) {
+                                System.out.println("ACOSLAUNCH MARK window-bad-arg line=" + word);
+                                System.out.flush();
+                                windowCmdFinished(true);
+                                continue;
+                            }
+                            final String cls = parts[1];
+                            final int[] v = new int[9];
+                            try {
+                                for (int i = 0; i < 9; i++) v[i] = Integer.parseInt(parts[i + 2]);
+                            } catch (Throwable bad) {
+                                System.out.println("ACOSLAUNCH MARK window-bad-arg line=" + word);
+                                System.out.flush();
+                                windowCmdFinished(true);
+                                continue;
+                            }
+                            main.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    launchAdjacent(cls, v[0], v[1], v[2], v[3], v[4],
+                                            v[5], v[6], v[7], v[8]);
+                                }
+                            });
+                        } else if (word.toUpperCase().startsWith("SPLITFINISH ")) {
+                            String[] parts = word.split("\\s+");
+                            if (parts.length != 2) {
+                                System.out.println("ACOSLAUNCH MARK window-bad-arg line=" + word);
+                                System.out.flush();
+                                windowCmdFinished(true);
+                                continue;
+                            }
+                            final String cls = parts[1];
+                            main.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    finishSplitActivity(cls);
+                                }
+                            });
+                        } else if (word.toUpperCase().startsWith("TOPRESUMED ")) {
+                            String[] parts = word.split("\\s+");
+                            if (parts.length != 3 || !(parts[2].equals("0") || parts[2].equals("1"))) {
+                                System.out.println("ACOSLAUNCH MARK window-bad-arg line=" + word);
+                                System.out.flush();
+                                windowCmdFinished(true);
+                                continue;
+                            }
+                            final String cls = parts[1];
+                            final boolean onTop = parts[2].equals("1");
+                            main.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    applyTopResumed(cls, onTop);
                                 }
                             });
                         } else if (word.toUpperCase().startsWith("COMMIT_TEXT")) {
@@ -5757,7 +6048,7 @@ public final class LaunchMain {
             p.writeString("acos");                                 // buildSerial
             p.writeTypedObject(null, 0);                           // AutofillOptions
             p.writeTypedObject(null, 0);                           // ContentCaptureOptions
-            p.writeLongArray(new long[0]);                         // disabledCompatChanges
+            p.writeLongArray(DISABLED_COMPAT_CHANGES);
             p.writeTypedObject(null, 0);                           // SharedMemory
             p.writeLong(0);                                        // startRequestedElapsed
             p.writeLong(0);                                        // startRequestedUptime
@@ -6098,6 +6389,23 @@ public final class LaunchMain {
      * (theme, label, launchMode) keep the platform defaults the launcher already
      * uses when the manifest does not set them.
      */
+    static int activityConfigChanges(String activity, boolean launcherEntry) {
+        if (launcherEntry) return (int) envLong("ACOSLAUNCH_CONFIG_CHANGES", 0);
+        String table = System.getenv("ACOSLAUNCH_ACTIVITY_CONFIG_CHANGES");
+        if (table != null) {
+            for (String entry : table.split(",")) {
+                int eq = entry.lastIndexOf('=');
+                if (eq <= 0 || !entry.substring(0, eq).equals(activity)) continue;
+                try {
+                    return Integer.parseInt(entry.substring(eq + 1));
+                } catch (NumberFormatException bad) {
+                    break;
+                }
+            }
+        }
+        return android.content.pm.ActivityInfo.CONFIG_MCC | android.content.pm.ActivityInfo.CONFIG_MNC;
+    }
+
     static Object buildActivityInfoNamed(ApplicationInfo appInfo, String activity) throws Throwable {
         Class<?> cls = Class.forName("android.content.pm.ActivityInfo");
         Object ai = cls.getDeclaredConstructor().newInstance();
@@ -6124,7 +6432,7 @@ public final class LaunchMain {
         // `ActivityRecord.getRealConfigChanged()` compares exactly this field
         // when a display rotation has to decide re-create vs
         // `onConfigurationChanged`.
-        setFieldForce(cls, ai, "configChanges", (int) envLong("ACOSLAUNCH_CONFIG_CHANGES", 0));
+        setFieldForce(cls, ai, "configChanges", activityConfigChanges(activity, first));
         setFieldForce(cls, ai, "softInputMode", 0);
         setFieldForce(cls, ai, "uiOptions", 0);
         setFieldForce(cls, ai, "exported", true);

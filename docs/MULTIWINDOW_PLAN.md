@@ -1,7 +1,9 @@
 # Multi-window plan (v0.4.1, track MULTIWIN1)
 
-Status: **plan complete; slice 1 designed, not built** (stopped by the disk
-guard, see §9). One owner decision is open (§7 item 5); no ADR conflict.
+Status: **slices 1, 2 and 3 built** (single-task split; two-activity split
+with multi-resume, focus and tap routing; divider resize of both tasks), see
+§9. Decision §7 item 5 was taken as option A (guest-command outbox). Slices 4
+(freeform) and 5 (PiP) are not built; no ADR conflict.
 
 Inputs: `docs/OWNER_DIRECTION_2026-11-18.md` (near-total compatibility, reuse
 AOSP behaviour, modules are attachable building blocks), ADR-0029 (modules,
@@ -327,14 +329,14 @@ scenario `service_ctl:` step; both already exist):
 |---|---|---|
 | `enter_split` | `{top: "<pkg>/.<Activity>", bottom: "<pkg>/.<Activity>", orientation?: "horizontal"\|"vertical", ratio?: 0.5}` | put `top` in the upper half and `bottom` in the lower half (horizontal) or left/right (vertical); both tasks visible, both activities resumed, `top` focused; both get `onMultiWindowModeChanged(true)` + `onConfigurationChanged`; reply carries both task rects and the mode |
 | `resize` | `{ratio: 0.3..0.7}` | move the divider: both tasks get new bounds + `onConfigurationChanged`; reply carries both rects |
-| `exit` | none | restore full-screen: the focused task keeps its activity, the other task's activity is finished (AOSP `dismissSplitScreen` semantics for ACOS's single-back-stack model) and gets `onMultiWindowModeChanged(false)` before it goes; reply carries the restored rect |
+| `exit` | none | restore full-screen: in Slice 2 `top` always keeps its activity and goes full-screen, and `bottom`'s activity is finished (`Pause(finished) → Stop → Destroy`) whichever pane had focus; if `bottom` was focused, `top` becomes the top-resumed activity again. This is ACOS's single-back-stack stand-in for AOSP `dismissSplitScreen`. The reply carries the restored rect, the kept `activity` and the `finished` one |
 | `status` | none | every task with `{id, activity, bounds, app_bounds, windowing_mode, resumed, focused, visible}`, plus the last transition and the probe sample it was bound to |
 
-Slice 1 (`enter`/`exit` for **one** activity with smaller bounds, no second
-task) uses the same op names with only `top` set; `bottom` is required from
-slice 2 on. The module refuses `enter_split` with no `bottom` before slice 2
-lands, by name (`UNSUPPORTED_ANDROID_API` naming slice 2) — never a silent
-single-window "split".
+`enter_split` with `bottom` is the two-activity split (both `top` and
+`bottom` required, same package as the session's primary process; another
+package is refused with `UNSUPPORTED_ANDROID_API`). Without `bottom` it is the
+slice-1 single-task split (`{position, ratio, task}`), kept for apps that only
+need smaller bounds. Both forms refuse a non-resizable activity.
 
 **Honesty**: the module's `report()` says `real` only when the task stack is
 live and the guest confirmed the new configuration; a control that cannot reach
@@ -383,11 +385,11 @@ framework):
    the app's own `onMultiWindowModeChanged(true)` / `onConfigurationChanged`
    line (a fixture that prints them into a `TextView`), and the new dp size;
    `exit`; assert the original bounds and the `false` callbacks.
-2. `multiwindow-split.yaml` (slice 2): two activities, `assert_windows order`
-   with two `TYPE_APPLICATION` roots, both `resumed:true`, one `focus:true`; a
-   tap in each half; `onTopResumedActivityChanged` from the log.
-3. `multiwindow-resize.yaml` (slice 3): ratio 0.5 → 0.3 → 0.7, bounds and
-   `screenWidthDp`/`screenHeightDp` asserted at each step.
+2. `multiwindow-two-activity.yaml` (slices 2 and 3, built): two activities,
+   `assert_windows order` with two `TYPE_BASE_APPLICATION` roots, both resumed,
+   one focused; a tap in each half; `onTopResumedActivityChanged` from the app
+   and the log; ratio 0.5 → 0.3 → 0.7 with both panes' bounds and dp sizes
+   asserted at each step; the non-resizable refusal; `exit`.
 4. `multiwindow-refusal.yaml`: `resizeableActivity=false` fixture → structured
    `UNSUPPORTED_ACTIVITY_NOT_RESIZABLE`; module `off` → `UNSUPPORTED_ANDROID_API`
    naming the attach call.
@@ -425,9 +427,10 @@ implementation detail):
    the one structural choice that touches two crates; if the orchestrator
    prefers a services-owned stack, slice 1's seam moves but the slices stand.
 2. **`exit` semantics**: AOSP keeps both tasks in the back stack and the
-   dismissed one goes to full screen. ACOS has one back stack today; the plan
-   finishes the non-focused activity on `exit` (documented, asserted) until a
-   recents/launcher app exists. Confirm this is acceptable for v0.4.1.
+   dismissed one goes to full screen. ACOS has one back stack today, so Slice 2
+   keeps `top` full-screen and finishes `bottom` on `exit`, whichever pane was
+   focused (documented, asserted by `scenarios/multiwindow-two-activity.yaml`),
+   until a recents/launcher app exists.
 3. **PiP scaling** (slice 5 only): a PiP window is a *scaled* layer. C1 has
    `crop`/`transform`/`destinationFrame` hooks but the one-layer fast path and
    the pixel gates assume 1:1. If PiP must scale, that is a C1 placement change
@@ -501,13 +504,62 @@ implementation detail):
 
 Nothing in slice 1 changes a wire codec, the compositor, or the peer protocol.
 
-## 9. Slice 1 status on this branch
+## 9. Build status
 
-**Slice 1 is not built.** The plan is complete and reviewed against the tree
-(§3.5 lists what the continuation found), but the build/ART step was stopped by
-the host disk guard (`df -h /` = 87–88 % at the start and still rising while the
-other tracks run, against the 85–86 % stop rule), so no code was written that
-could not be verified. `results/handoff/MULTIWIN1/README.md` holds the exact
-build order, files and acceptance commands for whoever runs slice 1 next, plus
-the one open owner decision (§7 item 5) that selects its shape. Slices 2–5 start
-from this plan either way.
+**Slice 1** (single-task split) and **slices 2–3** (two-activity split,
+multi-resume, resize) are built and gated on real ART:
+
+* `scenarios/multiwindow-split.yaml` — single-task `enter_split {position,
+  ratio}` / `resize` / `exit`.
+* `scenarios/multiwindow-two-activity.yaml` — `enter_split {top, bottom,
+  ratio}` puts `MainActivity` (task 10) in the top half and launches
+  `DetailActivity` adjacent into task 11 in the bottom half with its task
+  `Configuration` already applied (`isInMultiWindowMode()` is `true` from
+  `onCreate`); two `TYPE_BASE_APPLICATION` windows composite side by side; both
+  stay `RESUMED`; `top` keeps window focus and is the only top-resumed activity;
+  a tap in either half routes to that window and moves focus and top-resumed
+  (`onWindowFocusChanged` / `onTopResumedActivityChanged` on both); `resize`
+  0.3 and 0.7 deliver new bounds and dp sizes to both activities in one control
+  reply; `exit` keeps `top` full-screen and finishes `bottom` (decision §7
+  item 2, `Pause(finished) → Stop → Destroy`); a `resizeableActivity="false"`
+  activity is refused with `UNSUPPORTED_ACTIVITY_NOT_RESIZABLE`.
+
+How the pieces fit (slice 2):
+
+* **WMS** (`acos-wm`): `bind_task_activity(task, class)` binds a task to an
+  activity class; an application window whose `LayoutParams.title` names the
+  class (`<pkg>/<class>`, stock `Window.adjustLayoutParamsForSubWindow`) is
+  bound to that task at `addToDisplay`, so its frame and `MergedConfiguration`
+  are the task's from the first relayout. `focused_task` keeps focus on the
+  focused task when another task's window is added, and
+  `split_focus_change_at(point)` raises the touched task (fresh window seqs →
+  layer-stack focus).
+* **Guest commands** (`GuestCommand`): `WINDOW … <class>` targets one activity,
+  `SPLITLAUNCH` launches the adjacent activity locally without pausing the
+  other one (multi-resume), `TOPRESUMED <class> 0|1` schedules the image's
+  `TopResumedActivityChangeItem`, `SPLITFINISH` finishes the bottom activity.
+  Every command bumps the guest's `window_cmd` counter, so control replies are
+  bound to a post-apply probe sample.
+* **Tap-to-focus** lives in the launcher's `tap`/`swipe` handler: the WMS focus
+  move, the input dispatcher's `FOCUS` events and the two `TOPRESUMED` lines
+  are all applied before the touch is published.
+
+### 9.1 Traps found while building slice 2
+
+1. **`OVERRIDE_SANDBOX_VIEW_BOUNDS_APIS` (237531167) must be disabled.** It is
+   `@Disabled` on stock devices, but the guest's `bindApplication` sent an empty
+   `disabledCompatChanges`, which enables every change. With it on,
+   `View.getLocationOnScreen` subtracts the task origin
+   (`ViewRootImpl.applyViewLocationSandboxingIfNeeded`), so a bottom-pane
+   window reported screen coordinates of a top-pane window and every tap by
+   selector landed in the wrong half. The bind request now disables it.
+2. **API 34 focus is an input-channel event.** A WMS focus change alone queues
+   `WindowFocusChanged` callbacks nobody consumes; `onWindowFocusChanged` only
+   fires after the input dispatcher publishes `FOCUS(true/false)`
+   (`InputDispatch::set_focus`).
+3. **Task surfaces are cropped to the task bounds.** A window's buffer can stay
+   larger than its new frame (the top pane kept a display-height buffer), and
+   the focused task is raised above the other one, so without a crop the top
+   window covered the bottom pane. `WmsState::publish_layer_placement` now pushes
+   the task bounds as the layer's task crop (AOSP's task-leash crop); full-screen
+   windows carry none, so single-window frames are unchanged.

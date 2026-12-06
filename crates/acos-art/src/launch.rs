@@ -2939,10 +2939,20 @@ pub(crate) fn launch_session(
     // above. The staged file is a byte copy of it made earlier in this launch, so
     // the facts are the same, and the cached facts answer without another open of
     // a fresh per-run path (a cache miss that opened the APK on every launch).
-    let config_changes = acos_services::manifest_resolve::launcher_activity(&opts.apk)
-        .map(|l| l.config_changes)
-        .unwrap_or(0);
+    let launcher = acos_services::manifest_resolve::launcher_activity(&opts.apk).ok();
+    let config_changes = launcher.as_ref().map_or(0, |l| l.config_changes);
     sb.env("ACOSLAUNCH_CONFIG_CHANGES", &config_changes.to_string());
+    let activity_config_changes = launcher
+        .as_ref()
+        .map(|l| {
+            l.activity_config_changes
+                .iter()
+                .map(|(class, bits)| format!("{class}={bits}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
+    sb.env("ACOSLAUNCH_ACTIVITY_CONFIG_CHANGES", &activity_config_changes);
     if std::env::var_os("E3G_DEBUG").is_some() {
         sb.env("E3G_DEBUG", "1");
     }
@@ -9185,6 +9195,270 @@ impl PanelTouchState {
     }
 }
 
+fn merge_split_focus_pending(
+    pending: &mut Option<(String, String)>,
+    change: Option<(String, String)>,
+    live: impl Fn(&str, &str) -> bool,
+) {
+    if pending
+        .as_ref()
+        .is_some_and(|(lost, gained)| !live(lost, gained))
+    {
+        *pending = None;
+    }
+    if let Some((lost, gained)) = change {
+        let lost = pending
+            .take()
+            .map_or(lost, |(_, prior_gained)| prior_gained);
+        *pending = Some((lost, gained));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn split_focus_handoff(
+    live: &acos_services::registry::LiveHandles,
+    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    child: &mut std::process::Child,
+    guest_stdin: &mut Option<GuestProbeChannel>,
+    window_cmds_sent: &mut u64,
+    window_failed_seen: &mut u64,
+    pending: &mut Option<(String, String)>,
+    frame_wait: Duration,
+    cmd: &str,
+    point: (i32, i32),
+) -> std::result::Result<(), serde_json::Value> {
+    {
+        let mut wms = live.wms.lock().unwrap_or_else(|e| e.into_inner());
+        let change = wms.split_focus_change_at(point.0, point.1);
+        merge_split_focus_pending(pending, change, |first, second| {
+            wms.split_pair_live(first, second)
+        });
+    }
+    let Some((lost, gained)) = pending.clone() else {
+        return Ok(());
+    };
+    let failure = |code: &str, error: String| {
+        trace_host(probe_state, &format!("{cmd} split-focus {lost} -> {gained} failed: {error}"));
+        serde_json::json!({
+            "ok": false,
+            "cmd": cmd,
+            "code": code,
+            "error": error,
+            "split_focus_pending": {"lost": lost, "gained": gained},
+        })
+    };
+    let focus = live.wms.lock().unwrap_or_else(|e| e.into_inner()).wm.focus;
+    let published = live
+        .input
+        .state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .set_focus(focus.map(acos_parcel::BinderId));
+    if let Err(err) = published {
+        return Err(failure(
+            "INPUT_UNAVAILABLE",
+            format!("the split-focus handoff could not publish the input focus: {err}"),
+        ));
+    }
+    let Some(writer) = guest_stdin.as_mut() else {
+        return Err(failure(
+            "NO_GUEST_CONTROL",
+            "the guest has no stdin control pipe for the split-focus TOP_RESUMED commands".to_string(),
+        ));
+    };
+    let commands = [
+        acos_services::GuestCommand::TopResumed {
+            process: 0,
+            activity: lost.clone(),
+            on_top: false,
+        },
+        acos_services::GuestCommand::TopResumed {
+            process: 0,
+            activity: gained.clone(),
+            on_top: true,
+        },
+    ];
+    let deadline = Instant::now() + frame_wait.min(Duration::from_secs(5));
+    for command in &commands {
+        let line = format!("{}\n", command.control_line());
+        if let Err((_, err)) = writer.write_line_until(line.as_bytes(), deadline) {
+            let code = if err.kind() == std::io::ErrorKind::TimedOut {
+                "TIMEOUT"
+            } else {
+                "GUEST_IO"
+            };
+            return Err(failure(
+                code,
+                format!("failed writing split-focus command `{}`: {err}", command.control_line()),
+            ));
+        }
+        *window_cmds_sent += 1;
+    }
+    while Instant::now() < deadline {
+        if let Some(sample) = latest_probe(probe_state) {
+            match window_ack(&sample, *window_cmds_sent, *window_failed_seen) {
+                WindowAck::Applied => {
+                    trace_host(probe_state, &format!("{cmd} split-focus {lost} -> {gained} acked"));
+                    *pending = None;
+                    return Ok(());
+                }
+                WindowAck::Failed => {
+                    *window_failed_seen = sample.window_cmd.map(|c| c.failed).unwrap_or(*window_failed_seen);
+                    return Err(failure(
+                        "GUEST_WINDOW_FAILED",
+                        "the guest failed to apply a split-focus TOP_RESUMED command (see its `ACOSLAUNCH MARK window-failed` line)".to_string(),
+                    ));
+                }
+                WindowAck::Pending => {}
+            }
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(failure(
+                "GUEST_EXITED",
+                format!("the guest exited before it acknowledged the split-focus handoff: {status}"),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Err(failure(
+        "NO_FRESH_TREE",
+        "the guest published no probe sample acknowledging the split-focus TOP_RESUMED commands".to_string(),
+    ))
+}
+
+
+fn is_paired_enter_split(svc_id: &str, request: &serde_json::Value, reply: &serde_json::Value) -> bool {
+    svc_id == acos_services::modules::multiwindow::MODULE_ID
+        && request.get("op").and_then(|v| v.as_str()) == Some("ctl")
+        && request.get("ctl_op").and_then(|v| v.as_str()) == Some("enter_split")
+        && reply
+            .get("value")
+            .and_then(|v| v.get("mode"))
+            .and_then(|v| v.as_str())
+            == Some("two_activity")
+}
+
+fn refresh_paired_resumed(
+    reply: &mut serde_json::Value,
+    control: &ServiceControl,
+    child: &mut std::process::Child,
+    frame_wait: Duration,
+) {
+    let deadline = Instant::now() + frame_wait.min(Duration::from_secs(5));
+    let mut split = None;
+    loop {
+        let status = control
+            .submit(
+                serde_json::json!({
+                    "op": "ctl",
+                    "id": acos_services::modules::multiwindow::MODULE_ID,
+                    "ctl_op": "status",
+                }),
+                Duration::from_secs(10),
+            )
+            .and_then(|answer| answer.reply.get("value")?.get("split").cloned())
+            .filter(|value| value.is_object());
+        let settled = status.as_ref().is_some_and(|value| {
+            value["top"]["resumed"] == serde_json::json!(true)
+                && value["bottom"]["resumed"] == serde_json::json!(true)
+        });
+        if status.is_some() {
+            split = status;
+        }
+        if settled || Instant::now() >= deadline || child.try_wait().ok().flatten().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let Some(split) = split else {
+        return;
+    };
+    let Some(value) = reply.get_mut("value") else {
+        return;
+    };
+    for pane in ["top", "bottom"] {
+        if let Some(resumed) = split.get(pane).and_then(|p| p.get("resumed")).cloned() {
+            if let Some(target) = value.get_mut(pane).and_then(|p| p.as_object_mut()) {
+                target.insert("resumed".into(), resumed);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rollback_paired_enter_split(
+    control: &ServiceControl,
+    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    child: &mut std::process::Child,
+    guest_stdin: &mut Option<GuestProbeChannel>,
+    window_cmds_sent: &mut u64,
+    window_failed_seen: &mut u64,
+    frame_wait: Duration,
+) -> bool {
+    let Some(answer) = control.submit(
+        serde_json::json!({"op": "multiwindow_rollback"}),
+        Duration::from_secs(10),
+    ) else {
+        return false;
+    };
+    if answer.reply.get("restore_queued").and_then(|v| v.as_bool()) != Some(true) {
+        return answer.reply.get("rolled_back").and_then(|v| v.as_bool()) == Some(true);
+    }
+    if child.try_wait().ok().flatten().is_some() {
+        return false;
+    }
+    let Some(writer) = guest_stdin.as_mut() else {
+        return false;
+    };
+    let deadline = Instant::now() + frame_wait.min(Duration::from_secs(5));
+    let mut written = 0u64;
+    for command in answer.guest_commands.iter().filter(|c| c.process() == 0) {
+        let line = format!("{}\n", command.control_line());
+        if writer.write_line_until(line.as_bytes(), deadline).is_err() {
+            trace_host(probe_state, &format!("split rollback: failed writing `{}`", command.control_line()));
+            return false;
+        }
+        *window_cmds_sent += 1;
+        written += 1;
+    }
+    if written == 0 {
+        trace_host(probe_state, "split rollback: no restore command reached the guest");
+        return false;
+    }
+    let mut applied = false;
+    while Instant::now() < deadline {
+        if let Some(sample) = latest_probe(probe_state) {
+            match window_ack(&sample, *window_cmds_sent, *window_failed_seen) {
+                WindowAck::Pending => {}
+                ack => {
+                    *window_failed_seen = sample
+                        .window_cmd
+                        .map(|c| c.failed)
+                        .unwrap_or(*window_failed_seen);
+                    applied = matches!(ack, WindowAck::Applied);
+                    break;
+                }
+            }
+        }
+        if child.try_wait().ok().flatten().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if !applied {
+        trace_host(probe_state, "split rollback: the guest did not acknowledge the restore");
+        return false;
+    }
+    control
+        .submit(
+            serde_json::json!({"op": "multiwindow_rollback_commit"}),
+            Duration::from_secs(10),
+        )
+        .is_some_and(|commit| {
+            commit.reply.get("rolled_back").and_then(|v| v.as_bool()) == Some(true)
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn interactive_serve(
     density_dpi: u32,
@@ -9237,6 +9511,7 @@ fn interactive_serve(
     // failed-command count already reported to the host.
     let mut window_cmds_sent: u64 = 0;
     let mut window_failed_seen: u64 = 0;
+    let mut pending_split_focus: Option<(String, String)> = None;
     let startup_deadline = started + startup_budget;
     // P9: the drain thread signals this on every parsed probe sample, so the
     // loop below is woken by the guest instead of polling on a fixed 10 ms
@@ -10208,6 +10483,24 @@ fn interactive_serve(
                 } else {
                     Duration::from_millis(100)
                 };
+                if masked_action == acos_services::input_channel::ACTION_DOWN {
+                    let point = target.unwrap_or((pointers[0].1, pointers[0].2));
+                    if let Err(reply) = split_focus_handoff(
+                        live,
+                        probe_state,
+                        child,
+                        &mut guest_stdin,
+                        &mut window_cmds_sent,
+                        &mut window_failed_seen,
+                        &mut pending_split_focus,
+                        frame_wait,
+                        "panel_touch",
+                        (point.0.round() as i32, point.1.round() as i32),
+                    ) {
+                        protocol_write(&reply);
+                        continue;
+                    }
+                }
                 match panel_touch.dispatch_with_hit_point(
                     &live.input,
                     action,
@@ -10517,6 +10810,23 @@ fn interactive_serve(
                     evidence.push(reply);
                     continue;
                 }
+                if live
+                    .wms
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .multi_window_active()
+                {
+                    let reply = serde_json::json!({
+                        "ok": false,
+                        "cmd": cmd,
+                        "code": "UNSUPPORTED_ANDROID_API",
+                        "error": "rotate while a multiwindow split is active is not implemented; \
+                                  call the multiwindow `exit` control op before rotating",
+                    });
+                    protocol_write(&reply);
+                    evidence.push(reply);
+                    continue;
+                }
                 let Some(writer) = guest_stdin.as_mut() else {
                     let reply = serde_json::json!({
                         "ok": false,
@@ -10670,6 +10980,7 @@ fn interactive_serve(
                     }
                 }
                 let replay_g0 = (svc_op == "replay_intent").then(|| latest_generation(live));
+                let mut paired_enter_split = false;
                 let reply = match control.submit(forward_request, Duration::from_secs(10)) {
                     Some(ServiceControlReply {
                         mut reply,
@@ -10813,6 +11124,14 @@ fn interactive_serve(
                                         );
                                     }
                                 }
+                                if svc_id == acos_services::modules::multiwindow::MODULE_ID
+                                    && (svc_op == "detach"
+                                        || (svc_op == "ctl"
+                                            && request.get("ctl_op").and_then(|v| v.as_str())
+                                                == Some("exit")))
+                                {
+                                    pending_split_focus = None;
+                                }
                                 if svc_op == "detach"
                                     && svc_id == acos_services::modules::settings::MODULE_ID
                                 {
@@ -10858,64 +11177,45 @@ fn interactive_serve(
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
                         if reply_ok && !guest_commands.is_empty() {
+                            paired_enter_split = is_paired_enter_split(&svc_id, &request, &reply);
                             let mut dispatch_err: Option<serde_json::Value> = None;
                             for command in &guest_commands {
-                                match *command {
-                                    acos_services::GuestCommand::Window {
-                                        task,
-                                        process,
-                                        rect,
-                                        app_bounds,
-                                        windowing_mode,
-                                    } => {
-                                        if process != 0 {
-                                            dispatch_err = Some(serde_json::json!({
-                                                "ok": false,
-                                                "cmd": "services",
-                                                "code": "UNSUPPORTED_ANDROID_API",
-                                                "error": format!(
-                                                    "GuestCommand::Window for task {task} targets \
-                                                     secondary process {process}; multi-process \
-                                                     window-command routing requires multiwindow slice 2"
-                                                ),
-                                            }));
-                                            break;
-                                        }
-                                        let Some(writer) = guest_stdin.as_mut() else {
-                                            dispatch_err = Some(serde_json::json!({
-                                                "ok": false,
-                                                "cmd": "services",
-                                                "code": "NO_GUEST_CONTROL",
-                                                "error": "the guest has no stdin control pipe for GuestCommand::Window",
-                                            }));
-                                            break;
-                                        };
-                                        use std::io::Write;
-                                        if let Err(err) = writeln!(
-                                            writer,
-                                            "WINDOW {windowing_mode} {} {} {} {} {} {} {} {}",
-                                            rect.left,
-                                            rect.top,
-                                            rect.right,
-                                            rect.bottom,
-                                            app_bounds.left,
-                                            app_bounds.top,
-                                            app_bounds.right,
-                                            app_bounds.bottom
-                                        )
-                                        .and_then(|()| writer.flush())
-                                        {
-                                            dispatch_err = Some(serde_json::json!({
-                                                "ok": false,
-                                                "cmd": "services",
-                                                "code": "GUEST_IO",
-                                                "error": format!("failed writing WINDOW command to guest: {err}"),
-                                            }));
-                                            break;
-                                        }
-                                        window_cmds_sent += 1;
-                                    }
+                                let process = command.process();
+                                if process != 0 {
+                                    dispatch_err = Some(serde_json::json!({
+                                        "ok": false,
+                                        "cmd": "services",
+                                        "code": "UNSUPPORTED_ANDROID_API",
+                                        "error": format!(
+                                            "guest command `{}` targets secondary process {process}; \
+                                             multi-process window-command routing is not implemented",
+                                            command.control_line()
+                                        ),
+                                    }));
+                                    break;
                                 }
+                                let Some(writer) = guest_stdin.as_mut() else {
+                                    dispatch_err = Some(serde_json::json!({
+                                        "ok": false,
+                                        "cmd": "services",
+                                        "code": "NO_GUEST_CONTROL",
+                                        "error": "the guest has no stdin control pipe for GuestCommand",
+                                    }));
+                                    break;
+                                };
+                                use std::io::Write;
+                                if let Err(err) = writeln!(writer, "{}", command.control_line())
+                                    .and_then(|()| writer.flush())
+                                {
+                                    dispatch_err = Some(serde_json::json!({
+                                        "ok": false,
+                                        "cmd": "services",
+                                        "code": "GUEST_IO",
+                                        "error": format!("failed writing guest command: {err}"),
+                                    }));
+                                    break;
+                                }
+                                window_cmds_sent += 1;
                             }
                             if let Some(err_reply) = dispatch_err {
                                 err_reply
@@ -10998,6 +11298,29 @@ fn interactive_serve(
                         "ok": false, "cmd": "services", "code": "SERVICE_CONTROL_TIMEOUT",
                         "error": "the peer thread did not answer the module request within 10 s",
                     }),
+                };
+                let reply = if paired_enter_split {
+                    let mut reply = reply;
+                    if reply.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                        refresh_paired_resumed(&mut reply, control, child, frame_wait);
+                    } else {
+                        pending_split_focus = None;
+                        let rolled_back = rollback_paired_enter_split(
+                            control,
+                            probe_state,
+                            child,
+                            &mut guest_stdin,
+                            &mut window_cmds_sent,
+                            &mut window_failed_seen,
+                            frame_wait,
+                        );
+                        if let Some(obj) = reply.as_object_mut() {
+                            obj.insert("rolled_back".into(), serde_json::json!(rolled_back));
+                        }
+                    }
+                    reply
+                } else {
+                    reply
                 };
                 protocol_write(&reply);
                 evidence.push(reply);
@@ -11104,6 +11427,24 @@ fn interactive_serve(
                         continue;
                     }
                 };
+                if cmd == "tap" || cmd == "swipe" {
+                    if let Err(reply) = split_focus_handoff(
+                        live,
+                        probe_state,
+                        child,
+                        &mut guest_stdin,
+                        &mut window_cmds_sent,
+                        &mut window_failed_seen,
+                        &mut pending_split_focus,
+                        frame_wait,
+                        cmd,
+                        (x as i32, y as i32),
+                    ) {
+                        protocol_write(&reply);
+                        evidence.push(reply);
+                        continue;
+                    }
+                }
                 let baseline_probe = latest_probe(probe_state);
                 let publish_epoch_ms = host_ms();
                 let p0 = baseline_probe.as_ref().map(|p| p.seq).unwrap_or(0);
@@ -12853,6 +13194,12 @@ fn service_request(
                     "error": "ctl needs a string `ctl_op` (the module's control op)",
                 });
             };
+            if ctl_op.starts_with('_') {
+                return serde_json::json!({
+                    "ok": false, "cmd": "services", "op": "ctl", "code": "BAD_REQUEST",
+                    "error": format!("ctl_op {ctl_op:?} is reserved for the launcher"),
+                });
+            }
             let args = request
                 .get("args")
                 .cloned()
@@ -12870,6 +13217,18 @@ fn service_request(
                 })
             })
         }
+        "multiwindow_rollback" => modules.control(
+            peer.host_mut(),
+            acos_services::modules::multiwindow::MODULE_ID,
+            acos_services::modules::multiwindow::ROLLBACK_ENTER_SPLIT_OP,
+            &serde_json::Value::Null,
+        ),
+        "multiwindow_rollback_commit" => modules.control(
+            peer.host_mut(),
+            acos_services::modules::multiwindow::MODULE_ID,
+            acos_services::modules::multiwindow::COMMIT_ROLLBACK_ENTER_SPLIT_OP,
+            &serde_json::Value::Null,
+        ),
         "finalize_job_exec" => {
             let Some(exec_id) = request.get("exec_id").and_then(|v| v.as_u64()) else {
                 return serde_json::json!({
@@ -14941,6 +15300,34 @@ mod panel_touch_tests {
 
     const ACTIVITY: u64 = 0x6b01;
     const DIALOG: u64 = 0x6b02;
+
+    fn pair(lost: &str, gained: &str) -> Option<(String, String)> {
+        Some((lost.to_string(), gained.to_string()))
+    }
+
+    #[test]
+    fn panel_touch_split_focus_retry_demotes_the_prior_gained_activity() {
+        let mut pending = pair("A", "B");
+        merge_split_focus_pending(&mut pending, pair("B", "A"), |_, _| true);
+        assert_eq!(pending, pair("B", "A"));
+    }
+
+    #[test]
+    fn panel_touch_split_focus_retry_kept_while_the_split_is_live() {
+        let mut pending = pair("A", "B");
+        merge_split_focus_pending(&mut pending, None, |_, _| true);
+        assert_eq!(pending, pair("A", "B"));
+    }
+
+    #[test]
+    fn panel_touch_split_focus_pending_dropped_after_split_exit() {
+        let mut pending = pair("A", "B");
+        merge_split_focus_pending(&mut pending, None, |_, _| false);
+        assert_eq!(pending, None);
+        let mut pending = pair("A", "B");
+        merge_split_focus_pending(&mut pending, pair("C", "D"), |first, _| first != "A");
+        assert_eq!(pending, pair("C", "D"));
+    }
 
     fn host_with_dialog_over_activity() -> (
         InputHost,
