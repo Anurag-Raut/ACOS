@@ -2561,25 +2561,40 @@ public final class LaunchMain {
 
     static final long[] DISABLED_COMPAT_CHANGES = new long[]{237531167L};
 
+    static volatile IBinder sSplitBottomToken;
+    static volatile String sSplitBottomClass;
+
+    static boolean liveActivityRecord(Object rec) {
+        Object a = get(rec, "activity");
+        if (a == null) return true;
+        if (Boolean.TRUE.equals(get(a, "mFinished"))) return false;
+        try {
+            if (Boolean.TRUE.equals(a.getClass().getMethod("isDestroyed").invoke(a))) {
+                return false;
+            }
+        } catch (Throwable ignored) {
+        }
+        return true;
+    }
+
     static Object[] findActivityRecord(String cls) {
         Object activities = sThread == null ? null : get(sThread, "mActivities");
         if (!(activities instanceof java.util.Map)) return null;
-        for (java.util.Map.Entry<?, ?> e : ((java.util.Map<?, ?>) activities).entrySet()) {
+        java.util.Map<?, ?> map = (java.util.Map<?, ?>) activities;
+        IBinder splitToken = sSplitBottomToken;
+        if (splitToken != null && cls.equals(sSplitBottomClass)) {
+            Object rec = map.get(splitToken);
+            if (rec == null || !liveActivityRecord(rec)) return null;
+            return new Object[]{splitToken, rec};
+        }
+        for (java.util.Map.Entry<?, ?> e : map.entrySet()) {
             Object rec = e.getValue();
             Object a = get(rec, "activity");
             Object ai = get(rec, "activityInfo");
             String name = a == null ? null : a.getClass().getName();
             Object aiName = ai == null ? null : get(ai, "name");
             if (!cls.equals(name) && !cls.equals(aiName)) continue;
-            if (a != null) {
-                if (Boolean.TRUE.equals(get(a, "mFinished"))) continue;
-                try {
-                    if (Boolean.TRUE.equals(a.getClass().getMethod("isDestroyed").invoke(a))) {
-                        continue;
-                    }
-                } catch (Throwable ignored) {
-                }
-            }
+            if (!liveActivityRecord(rec)) continue;
             return new Object[]{e.getKey(), rec};
         }
         return null;
@@ -2624,6 +2639,8 @@ public final class LaunchMain {
             intent.setFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
                     | android.content.Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT);
             Object tx = buildLaunchTransactionForIntent(sClient, token, null, intent, activityInfo, cfg);
+            sSplitBottomClass = cls;
+            sSplitBottomToken = token;
             scheduleLocal(tx);
             System.out.println("ACOSLAUNCH MARK split-launch component=" + sPkg + "/" + cls
                     + " token=binder:" + Integer.toHexString(System.identityHashCode(token))
@@ -2637,6 +2654,8 @@ public final class LaunchMain {
                 }
             });
         } catch (Throwable err) {
+            sSplitBottomToken = null;
+            sSplitBottomClass = null;
             System.out.println("ACOSLAUNCH MARK window-failed split-launch " + cls + " " + unwrap(err));
             err.printStackTrace(System.out);
             System.out.flush();
@@ -2647,7 +2666,13 @@ public final class LaunchMain {
     static void finishSplitActivity(final String cls) {
         try {
             Object[] found = findActivityRecord(cls);
-            if (found == null) throw new IllegalStateException("no live activity " + cls);
+            if (found == null) {
+                if (cls.equals(sSplitBottomClass)) {
+                    sSplitBottomToken = null;
+                    sSplitBottomClass = null;
+                }
+                throw new IllegalStateException("no live activity " + cls);
+            }
             final IBinder token = (IBinder) found[0];
             Class<?> pauseCls = Class.forName("android.app.servertransaction.PauseActivityItem");
             Class<?> stopCls = Class.forName("android.app.servertransaction.StopActivityItem");
@@ -2668,6 +2693,10 @@ public final class LaunchMain {
                     boolean gone = !(activities instanceof java.util.Map)
                             || !((java.util.Map<?, ?>) activities).containsKey(token);
                     if (gone) {
+                        if (token == sSplitBottomToken) {
+                            sSplitBottomToken = null;
+                            sSplitBottomClass = null;
+                        }
                         System.out.println("ACOSLAUNCH MARK split-finish activity=" + cls
                                 + " order=Pause(finished)->Stop->Destroy");
                         System.out.flush();

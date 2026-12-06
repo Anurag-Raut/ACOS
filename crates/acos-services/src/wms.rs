@@ -522,6 +522,11 @@ impl WmsState {
         self.wm.tasks.values().copied().collect()
     }
 
+    #[must_use]
+    pub fn multi_window_active(&self) -> bool {
+        self.wm.tasks.values().any(acos_wm::TaskRecord::is_multi_window)
+    }
+
     /// Bind `surface` to a real layer in the compositor-client registry and
     /// rewrite the control so the guest's `SurfaceControl` carries that
     /// compositor's client binder, layer-handle binder and layer id (W5).
