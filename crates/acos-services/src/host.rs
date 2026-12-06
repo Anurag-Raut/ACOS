@@ -1842,8 +1842,13 @@ impl ServiceHost {
     /// manager's own `ProcessRecord` teardown, so a dead process can never leave
     /// a caller waiting for a callback that will not come.
     pub fn service_process_died(&mut self, tag: u32) {
-        self.release_process_compositor_buffers(tag, &[]);
-        self.cleanup_process_alarms(tag, &[]);
+        let owned_binders = self.binders_of_process(tag);
+        self.service_process_died_with_binders(tag, &owned_binders);
+    }
+
+    pub fn service_process_died_with_binders(&mut self, tag: u32, owned_binders: &[BinderId]) {
+        self.release_process_compositor_buffers(tag, owned_binders);
+        self.cleanup_process_alarms(tag, owned_binders);
         let dead_alarm_nodes: Vec<BinderId> = {
             let owners = self
                 .binder_owners
@@ -1856,7 +1861,8 @@ impl ServiceHost {
                         any.downcast_mut::<crate::alarm_manager::AlarmCompleteListenerNode>()
                     })?;
                     let listener = node.expected_listener();
-                    let owned_by_tag = owners.get(&listener.0).copied() == Some(tag)
+                    let owned_by_tag = owned_binders.contains(&listener)
+                        || owners.get(&listener.0).copied() == Some(tag)
                         || (listener.0 & GUEST_BINDER_TAG != 0
                             && crate::atms::process_tag_of(listener.0) == tag);
                     owned_by_tag.then_some(BinderId(id))
