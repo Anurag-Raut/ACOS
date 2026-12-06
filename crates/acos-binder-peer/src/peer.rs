@@ -2692,6 +2692,7 @@ fn import_parcel_raw(tag: u32, frame: &Frame) -> Parcel {
     let mut offsets = Vec::with_capacity(frame.object_offsets().len());
     let mut cursor = 0usize;
     let mut fds = frame.fds.iter().copied();
+    let mut owned_fds: Vec<acos_parcel::ParcelFd> = Vec::new();
     // Offsets of the rewritten flat objects in `out`: the imported parcel has no
     // object table (`unmarshall` does not rebuild one), and both the reply
     // marshaller and the `writeValue` length accounting need it.
@@ -2723,7 +2724,22 @@ fn import_parcel_raw(tag: u32, frame: &Frame) -> Parcel {
                     java_binder_id(tag, (id & MASK32) as u32).0
                 }
             }
-            BINDER_TYPE_FD => fds.next().map_or(id, |fd| fd as u64),
+            BINDER_TYPE_FD => match fds.next() {
+                Some(raw_fd) if raw_fd >= 0 => {
+                    let dup = unsafe {
+                        acos_parcel::ParcelFd::dup(std::os::fd::BorrowedFd::borrow_raw(raw_fd))
+                    };
+                    match dup {
+                        Ok(pfd) => {
+                            let new_raw = pfd.as_raw_fd() as u64;
+                            owned_fds.push(pfd);
+                            new_raw
+                        }
+                        Err(_) => id,
+                    }
+                }
+                _ => id,
+            },
             _ => id,
         };
         let mut obj = [0u8; 24];
@@ -2761,6 +2777,9 @@ fn import_parcel_raw(tag: u32, frame: &Frame) -> Parcel {
     // The guest's libbinder wrote this parcel: a null binder carries the 4-byte
     // stability record but no object-table entry (L1 §3.6).
     parcel.set_wire_null_stability(true);
+    for pfd in owned_fds {
+        parcel.adopt_file_descriptor(pfd);
+    }
     parcel
 }
 
