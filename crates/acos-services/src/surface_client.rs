@@ -231,6 +231,27 @@ fn rect_option(rect: Rect) -> Option<Rect> {
     (!rect_is_empty(rect)).then_some(rect)
 }
 
+fn effective_crop(record: &LayerRecord) -> Option<Rect> {
+    let (Some(task), Some(placement)) = (record.task_crop, record.placement) else {
+        return record.crop;
+    };
+    let local = Rect {
+        left: task.left - placement.x,
+        top: task.top - placement.y,
+        right: task.right - placement.x,
+        bottom: task.bottom - placement.y,
+    };
+    Some(match record.crop {
+        Some(own) => Rect {
+            left: own.left.max(local.left),
+            top: own.top.max(local.top),
+            right: own.right.min(local.right),
+            bottom: own.bottom.min(local.bottom),
+        },
+        None => local,
+    })
+}
+
 fn rect_array(rect: Rect) -> [i32; 4] {
     [rect.left, rect.top, rect.right, rect.bottom]
 }
@@ -544,6 +565,7 @@ pub struct LayerRecord {
     pub destination_frame: Option<Rect>,
     /// `layer_state_t.crop`: the window crop, distinct from `bufferCrop`.
     pub crop: Option<Rect>,
+    pub task_crop: Option<Rect>,
     /// `layer_state_t.bufferCrop`: the crop inside the buffer, distinct from
     /// `crop`. A `BufferData.crop` on a newer buffer supersedes it for that
     /// buffer (kept in [`LatestBuffer::crop`]).
@@ -1001,7 +1023,7 @@ impl SurfaceState {
                     y,
                     matrix: record.matrix,
                     destination_frame: record.destination_frame.map(rect_array),
-                    crop: record.crop.map(rect_array),
+                    crop: effective_crop(record).map(rect_array),
                     buffer_crop: buffer_crop.map(rect_array),
                     buffer_size: record.latest.as_ref().map(|b| (b.width, b.height)),
                     buffer_transform: record.buffer_transform,
@@ -1389,6 +1411,16 @@ impl SurfaceState {
         })
     }
 
+    pub fn set_layer_task_crop(&mut self, handle: BinderId, task_crop: Option<Rect>) -> bool {
+        match self.layers.get_mut(&handle.0) {
+            Some(layer) => {
+                layer.task_crop = task_crop;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Record the window manager's placement for a layer (W35).
     ///
     /// Called on every `relayout` so a dialog's frame, a window's z-order and the
@@ -1491,6 +1523,7 @@ impl SurfaceState {
             placement: None,
             destination_frame: None,
             crop: None,
+            task_crop: None,
             buffer_crop: None,
             buffer_transform: 0,
             transform_to_display_inverse: false,
@@ -2066,6 +2099,7 @@ fn apply_layer_state(
         placement: None,
         destination_frame: None,
         crop: None,
+        task_crop: None,
         buffer_crop: None,
         buffer_transform: 0,
         transform_to_display_inverse: false,

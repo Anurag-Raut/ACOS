@@ -32,6 +32,19 @@ public class MainActivity extends Activity {
     private int configChanges = 0;
     private int mwCallbacks = 0;
     private boolean lastMwCallback = false;
+    private TextView splitState;
+    private boolean topResumed = false;
+    private int topResumedCallbacks = 0;
+    private boolean windowFocus = false;
+    private int splitTaps = 0;
+
+    private void updateSplitState() {
+        if (splitState == null) return;
+        splitState.setText("top=" + topResumed
+                + " topcb=" + topResumedCallbacks
+                + " focus=" + windowFocus
+                + " taps=" + splitTaps);
+    }
 
     private void updateMwState(Configuration cfg) {
         if (mwState == null) return;
@@ -52,6 +65,16 @@ public class MainActivity extends Activity {
         state = (TextView) findViewById(R.id.main_state);
         mwState = (TextView) findViewById(R.id.mw_state);
         updateMwState(getResources().getConfiguration());
+        splitState = (TextView) findViewById(R.id.main_split);
+        splitState.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                splitTaps++;
+                Log.i(TAG, "Main.splitTap taps=" + splitTaps);
+                updateSplitState();
+            }
+        });
+        updateSplitState();
         if (savedInstanceState != null) {
             String restored = savedInstanceState.getString(KEY_NAME, "");
             name.setText(restored);
@@ -68,6 +91,24 @@ public class MainActivity extends Activity {
                 startActivity(intent);
             }
         });
+    }
+
+    @Override
+    public void onTopResumedActivityChanged(boolean isTopResumedActivity) {
+        super.onTopResumedActivityChanged(isTopResumedActivity);
+        topResumedCallbacks++;
+        topResumed = isTopResumedActivity;
+        Log.i(TAG, "Main.onTopResumedActivityChanged top=" + isTopResumedActivity
+                + " cb=" + topResumedCallbacks);
+        updateSplitState();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        windowFocus = hasFocus;
+        Log.i(TAG, "Main.onWindowFocusChanged focus=" + hasFocus);
+        updateSplitState();
     }
 
     @Override

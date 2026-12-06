@@ -2653,6 +2653,7 @@ impl ServiceObject for PmsService {
                 let flags = args.get(2).and_then(Value::as_long).unwrap_or(0);
                 let db = crate::ams::ManifestDb {
                     packages: state.packages.iter().map(|r| r.manifest.clone()).collect(),
+                    ..Default::default()
                 };
                 let mut resolved: Vec<ResolvedActivity> = Vec::new();
                 for declared in db.matching_activities(&intent) {
@@ -2722,6 +2723,7 @@ impl ServiceObject for PmsService {
                 let include_disabled = (flags & MATCH_DISABLED_COMPONENTS) != 0;
                 let db = crate::ams::ManifestDb {
                     packages: state.packages.iter().map(|r| r.manifest.clone()).collect(),
+                    ..Default::default()
                 };
                 let receivers = method.name == "queryIntentReceivers";
                 let declared = if receivers {
