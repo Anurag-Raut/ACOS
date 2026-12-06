@@ -1848,19 +1848,25 @@ impl ServiceHost {
     /// a caller waiting for a callback that will not come.
     pub fn objects_process_died(&mut self, pid: i32) {
         let mut released = Vec::new();
-        let mut finished_nodes = Vec::new();
-        for (&id, object) in &mut self.dynamic {
-            let was_finished = object.finished();
+        let unfinished: Vec<u64> = self
+            .dynamic
+            .iter()
+            .filter(|(_, object)| !object.finished())
+            .map(|(&id, _)| id)
+            .collect();
+        for object in self.dynamic.values_mut() {
             released.extend(object.process_died(pid));
-            if !was_finished && object.finished() {
-                finished_nodes.push(BinderId(id));
-            }
         }
         for entry in self.entries.values_mut() {
             if let Some(object) = entry.object.as_mut() {
                 released.extend(object.process_died(pid));
             }
         }
+        let finished_nodes: Vec<BinderId> = unfinished
+            .into_iter()
+            .filter(|id| self.dynamic.get(id).is_some_and(|object| object.finished()))
+            .map(BinderId)
+            .collect();
         for node in finished_nodes {
             self.drop_dynamic_node(node);
         }

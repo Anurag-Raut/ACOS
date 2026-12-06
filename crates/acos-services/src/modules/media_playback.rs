@@ -641,6 +641,7 @@ struct FocusClient {
     token: Option<BinderId>,
     dispatcher: Option<BinderId>,
     focus_gain: i32,
+    owner_pid: i32,
 }
 
 #[derive(Debug, Clone)]
@@ -1004,6 +1005,7 @@ fn write_status_ok(reply: &mut Parcel) {
 fn write_service_specific(reply: &mut Parcel, message: &str, code: i32) -> Result<()> {
     reply.write_int32(EX_SERVICE_SPECIFIC);
     reply.write_string16(message)?;
+    reply.write_int32(0);
     reply.write_int32(code);
     Ok(())
 }
@@ -1256,7 +1258,12 @@ fn read_optional_shared_file_region(
     Ok(Some((file, offset, size)))
 }
 
-fn validate_static_region(file: &File, offset: i64, size: i64) -> std::result::Result<(u64, usize), String> {
+fn validate_static_region(
+    file: &File,
+    offset: i64,
+    size: i64,
+    frame_size: usize,
+) -> std::result::Result<(u64, usize), String> {
     let off = u64::try_from(offset)
         .map_err(|_| format!("createTrack: shared buffer offset {offset} is negative"))?;
     let len = usize::try_from(size)
@@ -1266,6 +1273,11 @@ fn validate_static_region(file: &File, offset: i64, size: i64) -> std::result::R
     if len > MAX_TRANSFER_BYTES {
         return Err(format!(
             "createTrack: shared buffer size {len} exceeds the {MAX_TRANSFER_BYTES}-byte transfer cap"
+        ));
+    }
+    if len < frame_size {
+        return Err(format!(
+            "createTrack: shared buffer size {len} cannot hold one {frame_size}-byte frame"
         ));
     }
     let end = off
@@ -1606,6 +1618,7 @@ impl ServiceObject for AudioServiceNode {
                         token,
                         dispatcher,
                         focus_gain,
+                        owner_pid: acos_parcel::calling_pid(),
                     });
                     if let Some(old) = replaced {
                         st.release_focus_refs(&old);
@@ -1675,11 +1688,7 @@ impl ServiceObject for AudioServiceNode {
                 return Err(unsupported(interface, method.code, &method.name));
             }
         };
-        self.queued_deliveries.extend(deliveries);
-        Ok(CallResult {
-            reply,
-            deliveries: Vec::new(),
-        })
+        Ok(CallResult { reply, deliveries })
     }
 
     fn drain_raw_deliveries(&mut self) -> Vec<PendingDelivery> {
@@ -1700,6 +1709,45 @@ impl ServiceObject for AudioServiceNode {
 
     fn release_all_refs(&mut self) -> Vec<BinderId> {
         lock(&self.state).refs.release_all()
+    }
+
+    fn process_died(&mut self, pid: i32) -> Vec<BinderId> {
+        if pid <= 0 {
+            return Vec::new();
+        }
+        let mut st = lock(&self.state);
+        let old_top = st.focus_stack.last().map(|f| f.client_id.clone());
+        let mut removed = Vec::new();
+        st.focus_stack.retain(|f| {
+            if f.owner_pid == pid {
+                removed.push(f.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if removed.is_empty() {
+            return Vec::new();
+        }
+        for old in &removed {
+            st.release_focus_refs(old);
+        }
+        let new_top = st.focus_stack.last().cloned();
+        if let Some(next_owner) = new_top {
+            if old_top.as_deref() != Some(next_owner.client_id.as_str()) {
+                if let Some(target) = next_owner.dispatcher {
+                    self.queued_deliveries
+                        .push(build_focus_delivery(target, 1, &next_owner.client_id));
+                }
+            }
+        }
+        for old in &removed {
+            st.push_event(
+                "focus_owner_died",
+                json!({ "client_id": old.client_id, "pid": pid }),
+            );
+        }
+        st.refs.drain_released()
     }
 }
 
@@ -1789,7 +1837,7 @@ impl AudioFlingerService {
         }
         let static_file = match shared_buf {
             None => None,
-            Some((file, off, sz)) => match validate_static_region(&file, off, sz) {
+            Some((file, off, sz)) => match validate_static_region(&file, off, sz, frame_size) {
                 Ok((off_u, len)) => Some((file, off_u, len)),
                 Err(detail) => return self.reject_track(reply, STATUS_BAD_VALUE, &detail),
             },
@@ -3384,6 +3432,7 @@ mod tests {
             let mut rep = create_track_raw(&mut host, fc);
             assert_eq!(rep.read_int32().unwrap(), EX_SERVICE_SPECIFIC);
             let _msg = rep.read_string16().unwrap();
+            assert_eq!(rep.read_int32().unwrap(), 0);
             assert_eq!(rep.read_int32().unwrap(), STATUS_BAD_VALUE);
         }
         let metrics = reg.control(&mut host, MODULE_ID, "audio", &json!({})).unwrap();
@@ -3395,12 +3444,12 @@ mod tests {
     fn static_region_bounds_are_validated_against_the_descriptor() {
         let memfd = ParcelFd::memfd_sized("acos-static-test", 4096).unwrap();
         let file = File::from(memfd.into_owned());
-        assert_eq!(validate_static_region(&file, 0, 4096).unwrap(), (0, 4096));
-        assert!(validate_static_region(&file, 1, 4096).is_err());
-        assert!(validate_static_region(&file, -1, 16).is_err());
-        assert!(validate_static_region(&file, 0, 0).is_err());
-        assert!(validate_static_region(&file, i64::MAX, 16).is_err());
-        assert!(validate_static_region(&file, 0, (MAX_TRANSFER_BYTES + 1) as i64).is_err());
+        assert_eq!(validate_static_region(&file, 0, 4096, 1).unwrap(), (0, 4096));
+        assert!(validate_static_region(&file, 1, 4096, 1).is_err());
+        assert!(validate_static_region(&file, -1, 16, 1).is_err());
+        assert!(validate_static_region(&file, 0, 0, 1).is_err());
+        assert!(validate_static_region(&file, i64::MAX, 16, 1).is_err());
+        assert!(validate_static_region(&file, 0, (MAX_TRANSFER_BYTES + 1) as i64, 1).is_err());
     }
 
     #[test]
@@ -3409,6 +3458,7 @@ mod tests {
         let mut rep = create_track_raw(&mut host, 0);
         assert_eq!(rep.read_int32().unwrap(), EX_SERVICE_SPECIFIC);
         let _msg = rep.read_string16().unwrap();
+        assert_eq!(rep.read_int32().unwrap(), 0);
         assert_eq!(rep.read_int32().unwrap(), STATUS_NO_INIT);
 
         let state = Arc::new(Mutex::new(MediaPlaybackState::new(Profile::Stub)));
@@ -3615,5 +3665,83 @@ mod tests {
         let st = lock(&state);
         assert!(st.focus_stack.is_empty());
         assert!(st.refs.is_empty());
+    }
+
+    #[test]
+    fn dead_focus_owner_is_removed_and_focus_returns_to_previous_owner() {
+        let state = Arc::new(Mutex::new(MediaPlaybackState::new(Profile::Real)));
+        let mut node = AudioServiceNode::new(Arc::clone(&state));
+        let request = |node: &mut AudioServiceNode, client: &str, token: u64, disp: u64| {
+            node.call(
+                AUDIO_SERVICE_DESCRIPTOR,
+                &method("requestAudioFocus"),
+                &[
+                    Value::Unit,
+                    Value::Int(1),
+                    Value::Binder(Some(BinderId(token))),
+                    Value::Binder(Some(BinderId(disp))),
+                    Value::Str(Some(client.into())),
+                    Value::Str(Some("pkg".into())),
+                ],
+            )
+            .unwrap()
+        };
+        acos_parcel::push_calling_identity(10_100, 4242);
+        let first = request(&mut node, "a", 0x10, 0x20);
+        acos_parcel::registry::pop_calling_identity();
+        assert!(first.deliveries.is_empty());
+        acos_parcel::push_calling_identity(10_101, 4343);
+        let second = request(&mut node, "b", 0x11, 0x21);
+        acos_parcel::registry::pop_calling_identity();
+        assert_eq!(second.deliveries.len(), 1);
+        assert_eq!(second.deliveries[0].target, BinderId(0x20));
+        assert!(node.drain_raw_deliveries().is_empty());
+        let _ = node.drain_retained();
+
+        assert!(node.process_died(9999).is_empty());
+        let mut released = node.process_died(4343);
+        released.sort_by_key(|id| id.0);
+        assert_eq!(released, vec![BinderId(0x11), BinderId(0x21)]);
+        let queued = node.drain_raw_deliveries();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].target, BinderId(0x20));
+        let st = lock(&state);
+        assert_eq!(st.focus_stack.len(), 1);
+        assert_eq!(st.focus_stack[0].client_id, "a");
+        assert!(st.refs.holds(BinderId(0x10)));
+        assert!(st.refs.holds(BinderId(0x20)));
+        assert!(!st.refs.holds(BinderId(0x21)));
+    }
+
+    #[test]
+    fn audio_flinger_death_hook_drops_finished_track_nodes_from_host() {
+        let (_reg, mut host) = attached(Profile::Real);
+        acos_parcel::push_calling_identity(10_100, 4242);
+        let doomed = create_track(&mut host, 0);
+        acos_parcel::registry::pop_calling_identity();
+        acos_parcel::push_calling_identity(10_101, 4343);
+        let survivor = create_track(&mut host, 0);
+        acos_parcel::registry::pop_calling_identity();
+        let before = host.dynamic_objects();
+
+        host.objects_process_died(4242);
+        assert_eq!(host.dynamic_objects(), before - 1);
+        let mut req = Parcel::new();
+        req.write_interface_token(AUDIO_TRACK_DESCRIPTOR).unwrap();
+        req.set_data_position(0);
+        let mut rep = Parcel::new();
+        assert!(host
+            .transact(doomed.binder, TX_TRACK_START, &mut req, &mut rep, 0)
+            .is_err());
+        track_tx(&mut host, survivor.binder, TX_TRACK_START);
+    }
+
+    #[test]
+    fn static_region_shorter_than_one_frame_is_rejected() {
+        let memfd = ParcelFd::memfd_sized("acos-static-frame", 64).unwrap();
+        let file = File::from(memfd.into_owned());
+        assert!(validate_static_region(&file, 0, 3, 4).is_err());
+        assert_eq!(validate_static_region(&file, 0, 4, 4).unwrap(), (0, 4));
+        assert_eq!(validate_static_region(&file, 0, 7, 4).unwrap(), (0, 7));
     }
 }
