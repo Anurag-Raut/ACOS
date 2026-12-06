@@ -145,6 +145,7 @@ struct ActiveFreeform {
     task_id: i32,
     activity: Option<String>,
     record: TaskRecord,
+    process: u32,
 }
 
 /// The `multiwindow` module.
@@ -672,6 +673,17 @@ impl MultiwindowModule {
         let bounds = parse_bounds(args, "enter_freeform")?;
         let task_id = parse_freeform_task(args, DEFAULT_TASK_ID, "enter_freeform")?;
         let activity = self.freeform_target(host, args)?;
+        let process = resolve_process_tag(host);
+        if process != 0 {
+            return Err(ServiceError::UnsupportedAndroidApi {
+                interface: MODULE_ID.to_string(),
+                code: 0,
+                method: format!(
+                    "enter_freeform: the foreground task belongs to secondary process {process}; \
+                     freeform for a secondary process is not implemented"
+                ),
+            });
+        }
         let Some(wms) = host.wms() else {
             return Err(no_wms_error("enter_freeform"));
         };
@@ -687,7 +699,6 @@ impl MultiwindowModule {
             guard.set_focused_task(Some(task_id));
             (display, record)
         };
-        let process = resolve_process_tag(host);
         host.push_guest_command(GuestCommand::Window {
             task: task_id,
             process,
@@ -700,6 +711,7 @@ impl MultiwindowModule {
             task_id,
             activity,
             record,
+            process,
         };
         self.transitions += 1;
         let reply = freeform_json(&freeform, &display, Some(process), self.transitions);
@@ -747,7 +759,7 @@ impl MultiwindowModule {
             freeform.record = guard.set_task_bounds(task_id, bounds, WINDOWING_MODE_FREEFORM);
             display
         };
-        let process = resolve_process_tag(host);
+        let process = freeform.process;
         host.push_guest_command(GuestCommand::Window {
             task: task_id,
             process,
@@ -779,7 +791,7 @@ impl MultiwindowModule {
             guard.clear_task_bounds(freeform.task_id);
             guard.display()
         };
-        let process = resolve_process_tag(host);
+        let process = freeform.process;
         let app_bounds = display.window_frame();
         host.push_guest_command(GuestCommand::Window {
             task: freeform.task_id,
@@ -1204,10 +1216,9 @@ impl Module for MultiwindowModule {
                     guard.clear_all_task_bounds();
                     guard.display()
                 };
-                let process = resolve_process_tag(host);
                 host.push_guest_command(GuestCommand::Window {
                     task: freeform.task_id,
-                    process,
+                    process: freeform.process,
                     rect: display.frame,
                     app_bounds: display.window_frame(),
                     windowing_mode: WINDOWING_MODE_FULLSCREEN,
