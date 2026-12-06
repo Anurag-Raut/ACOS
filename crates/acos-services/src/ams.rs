@@ -974,6 +974,7 @@ impl PackageRecord {
 pub struct ManifestDb {
     /// Installed packages.
     pub packages: Vec<PackageRecord>,
+    pub non_resizeable_activities: std::collections::BTreeSet<(String, String)>,
 }
 
 impl ManifestDb {
@@ -997,6 +998,17 @@ impl ManifestDb {
 
     /// Add a parsed manifest.
     pub fn add_manifest(&mut self, manifest: &acos_apk::manifest::Manifest, uid: i32) {
+        self.non_resizeable_activities
+            .retain(|(package, _)| *package != manifest.package);
+        let app_default = manifest.application.resizeable_activity;
+        for activity in &manifest.activities {
+            if activity.resizeable_activity.or(app_default) == Some(false) {
+                self.non_resizeable_activities.insert((
+                    manifest.package.clone(),
+                    acos_apk::manifest::fq_name(&manifest.package, &activity.name),
+                ));
+            }
+        }
         if let Some(existing) = self
             .packages
             .iter_mut()
@@ -1009,6 +1021,13 @@ impl ManifestDb {
         }
     }
 
+    #[must_use]
+    pub fn is_resizeable_activity(&self, package: &str, class: &str) -> bool {
+        !self
+            .non_resizeable_activities
+            .contains(&(package.to_string(), class.to_string()))
+    }
+
     /// The record for a package.
     #[must_use]
     pub fn package(&self, name: &str) -> Option<&PackageRecord> {
@@ -1017,6 +1036,8 @@ impl ManifestDb {
 
     /// Remove a package record by name (used on hot-detach of system apps).
     pub fn remove_package(&mut self, name: &str) -> bool {
+        self.non_resizeable_activities
+            .retain(|(package, _)| package != name);
         let before = self.packages.len();
         self.packages.retain(|p| p.package != name);
         self.packages.len() != before
@@ -4347,6 +4368,7 @@ mod tests {
             target_activity: None,
             enabled: None,
             meta_data: Vec::new(),
+            resizeable_activity: None,
         };
         let declared = DeclaredComponent::from_apk("pkg", &component);
         let suffix = &declared.filters[0].paths;
@@ -4376,6 +4398,7 @@ mod tests {
             target_activity: None,
             enabled: None,
             meta_data: Vec::new(),
+            resizeable_activity: None,
         };
         let exported =
             |e, n| DeclaredComponent::from_apk("pkg", &component(e, n)).exported;

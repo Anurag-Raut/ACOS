@@ -475,6 +475,42 @@ impl WmsState {
         self.wm.task_bounds(task_id)
     }
 
+    pub fn bind_task_activity(&mut self, task_id: i32, activity: &str) {
+        self.wm.bind_task_activity(task_id, activity);
+    }
+
+    #[must_use]
+    pub fn task_activity(&self, task_id: i32) -> Option<String> {
+        self.wm.task_activity(task_id).map(str::to_string)
+    }
+
+    pub fn set_focused_task(&mut self, task_id: Option<i32>) {
+        self.wm.set_focused_task(task_id);
+    }
+
+    #[must_use]
+    pub fn focused_task(&self) -> Option<i32> {
+        self.wm.focused_task()
+    }
+
+    pub fn focus_task(&mut self, task_id: i32) -> bool {
+        let before = self.wm.callbacks.len();
+        let changed = self.wm.focus_task(task_id);
+        self.wake_queued_deliveries(before);
+        changed
+    }
+
+    pub fn split_focus_change_at(&mut self, x: i32, y: i32) -> Option<(String, String)> {
+        let before = self.wm.callbacks.len();
+        let (from, to) = self
+            .wm
+            .split_focus_change_at(acos_wm::geom::PointI::new(x, y))?;
+        self.wake_queued_deliveries(before);
+        let lost = self.wm.task_activity(from)?.to_string();
+        let gained = self.wm.task_activity(to)?.to_string();
+        Some((lost, gained))
+    }
+
     /// All tasks that currently have a multi-window bounds override.
     #[must_use]
     pub fn tasks(&self) -> Vec<acos_wm::TaskRecord> {
@@ -581,9 +617,20 @@ impl WmsState {
             // captured frame instead of publishing the app's pixels.
             secure: record.params.flags & crate::surface_client::FLAG_SECURE != 0,
         };
+        let task_crop = self
+            .wm
+            .task_for_window(window)
+            .filter(acos_wm::TaskRecord::is_multi_window)
+            .map(|task| crate::surface_client::Rect {
+                left: task.bounds.left,
+                top: task.bounds.top,
+                right: task.bounds.right,
+                bottom: task.bounds.bottom,
+            });
         let mut state = compositor
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.set_layer_task_crop(binding.handle, task_crop);
         state.set_layer_placement(binding.handle, placement)
     }
 

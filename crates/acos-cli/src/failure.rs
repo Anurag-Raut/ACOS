@@ -56,7 +56,9 @@ pub fn map_art_code(code: &str) -> ErrorCode {
         "ART_CRASH" | "ART_FATAL_CHECK" | "ART_FATAL_LOG" => ErrorCode::AppCrashed,
         "UNSUPPORTED_SYSCALL" => ErrorCode::SeccompUnavailable,
         // Capability refusals from the guest/session.
-        "UNSUPPORTED_ANDROID_API" => ErrorCode::UnsupportedAndroidApi,
+        "UNSUPPORTED_ANDROID_API" | "UNSUPPORTED_ACTIVITY_NOT_RESIZABLE" => {
+            ErrorCode::UnsupportedAndroidApi
+        }
         // ABIGATE: the launcher's package-level ABI gate. It refuses *before*
         // any guest exists, so this is not a guest death (`GUEST_EXITED`) and
         // never a pass; `details.apk_abis`/`host_abi`/`libs_sample` say why.
@@ -578,6 +580,10 @@ mod tests {
             ("JOB_START_TIMEOUT", ErrorCode::Timeout),
             ("JOB_STOP_TIMEOUT", ErrorCode::Timeout),
             ("CONSTRAINT_UNSATISFIED", ErrorCode::AssertionFailed),
+            (
+                "UNSUPPORTED_ACTIVITY_NOT_RESIZABLE",
+                ErrorCode::UnsupportedAndroidApi,
+            ),
             // ABIGATE: the launcher's pre-guest ABI gate is its own code, not a
             // guest death.
             ("UNSUPPORTED_ABI", ErrorCode::UnsupportedAbi),

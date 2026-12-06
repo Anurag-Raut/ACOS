@@ -59,6 +59,7 @@ pub mod codes {
     pub const JOB_START_TIMEOUT: &str = "JOB_START_TIMEOUT";
     pub const JOB_STOP_TIMEOUT: &str = "JOB_STOP_TIMEOUT";
     pub const CONSTRAINT_UNSATISFIED: &str = "CONSTRAINT_UNSATISFIED";
+    pub const UNSUPPORTED_ACTIVITY_NOT_RESIZABLE: &str = "UNSUPPORTED_ACTIVITY_NOT_RESIZABLE";
 }
 
 /// Errors returned by [`crate::ServiceHost`] and the service state machines.
@@ -221,6 +222,8 @@ pub enum ServiceError {
         /// Human-readable explanation naming the unmatched URI/action.
         detail: String,
     },
+    #[error("activity {activity} is not resizable (android:resizeableActivity=\"false\"): {detail}")]
+    ActivityNotResizable { activity: String, detail: String },
     #[error("job start timed out: {detail}")]
     JobStartTimeout { detail: String },
     #[error("job stop timed out: {detail}")]
@@ -263,6 +266,7 @@ impl ServiceError {
             Self::JobStartTimeout { .. } => codes::JOB_START_TIMEOUT,
             Self::JobStopTimeout { .. } => codes::JOB_STOP_TIMEOUT,
             Self::ConstraintUnsatisfied { .. } => codes::CONSTRAINT_UNSATISFIED,
+            Self::ActivityNotResizable { .. } => codes::UNSUPPORTED_ACTIVITY_NOT_RESIZABLE,
             Self::Internal(_) => codes::SERVICE_INTERNAL,
             Self::ResourceLimit { .. } => codes::ART_RESOURCE_LIMIT,
         }
@@ -285,7 +289,8 @@ impl ServiceError {
             | Self::NetworkUnavailable { .. }
             | Self::NetworkNoSuchSession { .. }
             | Self::JobStartTimeout { .. }
-            | Self::JobStopTimeout { .. } => EX_UNSUPPORTED_OPERATION,
+            | Self::JobStopTimeout { .. }
+            | Self::ActivityNotResizable { .. } => EX_UNSUPPORTED_OPERATION,
             Self::ModuleRejected { .. } => EX_ILLEGAL_ARGUMENT,
             Self::UnknownBinder { .. } | Self::UnknownService { .. } => EX_ILLEGAL_ARGUMENT,
             Self::BadRequest { .. } | Self::BadReply { .. } => EX_ILLEGAL_ARGUMENT,

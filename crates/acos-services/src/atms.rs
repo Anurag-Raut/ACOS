@@ -3001,6 +3001,7 @@ impl ServiceObject for AtmsService {
                 state.activity_destroyed(token)?;
                 Vec::new()
             }
+            (AtmsInterface::ClientController, "activityTopResumedStateLost") => Vec::new(),
             (AtmsInterface::ClientController, "setTaskDescription")
             | (AtmsInterface::ClientController, "reportSizeConfigurations") => Vec::new(),
             (AtmsInterface::ClientController, "onBackPressed") => {

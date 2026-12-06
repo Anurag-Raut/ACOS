@@ -163,6 +163,7 @@ pub struct SupportsScreens {
 #[derive(Debug, Clone, PartialEq, Default, serde::Serialize)]
 pub struct ApplicationInfo {
     pub name: Option<String>,
+    pub resizeable_activity: Option<bool>,
     pub label: Option<String>,
     pub label_ref: Option<u32>,
     pub debuggable: Option<bool>,
@@ -280,6 +281,7 @@ pub struct Component {
     /// `Component.metaData`, which `generateProviderInfo`/`generateActivityInfo`
     /// copy into the parcelable `metaData` field only under `GET_META_DATA`).
     pub meta_data: Vec<MetaDataEntry>,
+    pub resizeable_activity: Option<bool>,
 }
 
 /// The typed `AndroidManifest.xml` model.
@@ -651,6 +653,7 @@ fn parse_application(app: &XmlNode, package: &str, res: Option<&ResourceTable>) 
         extract_native_libs: attr_bool(app, "extractNativeLibs"),
         hardware_accelerated: attr_bool(app, "hardwareAccelerated"),
         enabled: attr_bool(app, "enabled"),
+        resizeable_activity: attr_bool(app, "resizeableActivity"),
         has_code: attr_bool(app, "hasCode"),
         uses_cleartext_traffic: attr_bool(app, "usesCleartextTraffic"),
         large_heap: attr_bool(app, "largeHeap"),
@@ -806,6 +809,7 @@ fn parse_component(
         target_activity: attr_string(node, "targetActivity").map(|t| fq_name(package, &t)),
         enabled: attr_bool(node, "enabled"),
         meta_data: parse_meta_data(node, res),
+        resizeable_activity: attr_bool(node, "resizeableActivity"),
     })
 }
 

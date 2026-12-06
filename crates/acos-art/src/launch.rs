@@ -10860,62 +10860,42 @@ fn interactive_serve(
                         if reply_ok && !guest_commands.is_empty() {
                             let mut dispatch_err: Option<serde_json::Value> = None;
                             for command in &guest_commands {
-                                match *command {
-                                    acos_services::GuestCommand::Window {
-                                        task,
-                                        process,
-                                        rect,
-                                        app_bounds,
-                                        windowing_mode,
-                                    } => {
-                                        if process != 0 {
-                                            dispatch_err = Some(serde_json::json!({
-                                                "ok": false,
-                                                "cmd": "services",
-                                                "code": "UNSUPPORTED_ANDROID_API",
-                                                "error": format!(
-                                                    "GuestCommand::Window for task {task} targets \
-                                                     secondary process {process}; multi-process \
-                                                     window-command routing requires multiwindow slice 2"
-                                                ),
-                                            }));
-                                            break;
-                                        }
-                                        let Some(writer) = guest_stdin.as_mut() else {
-                                            dispatch_err = Some(serde_json::json!({
-                                                "ok": false,
-                                                "cmd": "services",
-                                                "code": "NO_GUEST_CONTROL",
-                                                "error": "the guest has no stdin control pipe for GuestCommand::Window",
-                                            }));
-                                            break;
-                                        };
-                                        use std::io::Write;
-                                        if let Err(err) = writeln!(
-                                            writer,
-                                            "WINDOW {windowing_mode} {} {} {} {} {} {} {} {}",
-                                            rect.left,
-                                            rect.top,
-                                            rect.right,
-                                            rect.bottom,
-                                            app_bounds.left,
-                                            app_bounds.top,
-                                            app_bounds.right,
-                                            app_bounds.bottom
-                                        )
-                                        .and_then(|()| writer.flush())
-                                        {
-                                            dispatch_err = Some(serde_json::json!({
-                                                "ok": false,
-                                                "cmd": "services",
-                                                "code": "GUEST_IO",
-                                                "error": format!("failed writing WINDOW command to guest: {err}"),
-                                            }));
-                                            break;
-                                        }
-                                        window_cmds_sent += 1;
-                                    }
+                                let process = command.process();
+                                if process != 0 {
+                                    dispatch_err = Some(serde_json::json!({
+                                        "ok": false,
+                                        "cmd": "services",
+                                        "code": "UNSUPPORTED_ANDROID_API",
+                                        "error": format!(
+                                            "guest command `{}` targets secondary process {process}; \
+                                             multi-process window-command routing is not implemented",
+                                            command.control_line()
+                                        ),
+                                    }));
+                                    break;
                                 }
+                                let Some(writer) = guest_stdin.as_mut() else {
+                                    dispatch_err = Some(serde_json::json!({
+                                        "ok": false,
+                                        "cmd": "services",
+                                        "code": "NO_GUEST_CONTROL",
+                                        "error": "the guest has no stdin control pipe for GuestCommand",
+                                    }));
+                                    break;
+                                };
+                                use std::io::Write;
+                                if let Err(err) = writeln!(writer, "{}", command.control_line())
+                                    .and_then(|()| writer.flush())
+                                {
+                                    dispatch_err = Some(serde_json::json!({
+                                        "ok": false,
+                                        "cmd": "services",
+                                        "code": "GUEST_IO",
+                                        "error": format!("failed writing guest command: {err}"),
+                                    }));
+                                    break;
+                                }
+                                window_cmds_sent += 1;
                             }
                             if let Some(err_reply) = dispatch_err {
                                 err_reply
@@ -11104,6 +11084,79 @@ fn interactive_serve(
                         continue;
                     }
                 };
+                if cmd == "tap" || cmd == "swipe" {
+                    let change = live
+                        .wms
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .split_focus_change_at(x as i32, y as i32);
+                    if change.is_some() {
+                        let focus = live
+                            .wms
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .wm
+                            .focus;
+                        let published = live
+                            .input
+                            .state()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .set_focus(focus.map(acos_parcel::BinderId));
+                        if let Err(err) = published {
+                            trace_host(probe_state, &format!("{cmd} split-focus publish failed: {err}"));
+                        }
+                    }
+                    if let (Some((lost, gained)), Some(writer)) = (change, guest_stdin.as_mut()) {
+                        use std::io::Write;
+                        let commands = [
+                            acos_services::GuestCommand::TopResumed {
+                                process: 0,
+                                activity: lost.clone(),
+                                on_top: false,
+                            },
+                            acos_services::GuestCommand::TopResumed {
+                                process: 0,
+                                activity: gained.clone(),
+                                on_top: true,
+                            },
+                        ];
+                        for command in &commands {
+                            if writeln!(writer, "{}", command.control_line())
+                                .and_then(|()| writer.flush())
+                                .is_err()
+                            {
+                                break;
+                            }
+                            window_cmds_sent += 1;
+                        }
+                        let deadline = Instant::now() + frame_wait.min(Duration::from_secs(5));
+                        let mut acked = false;
+                        while Instant::now() < deadline {
+                            if let Some(sample) = latest_probe(probe_state) {
+                                match window_ack(&sample, window_cmds_sent, window_failed_seen) {
+                                    WindowAck::Applied => {
+                                        acked = true;
+                                        break;
+                                    }
+                                    WindowAck::Failed => {
+                                        window_failed_seen = sample
+                                            .window_cmd
+                                            .map(|c| c.failed)
+                                            .unwrap_or(window_failed_seen);
+                                        break;
+                                    }
+                                    WindowAck::Pending => {}
+                                }
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        trace_host(
+                            probe_state,
+                            &format!("{cmd} split-focus {lost} -> {gained} acked={acked}"),
+                        );
+                    }
+                }
                 let baseline_probe = latest_probe(probe_state);
                 let publish_epoch_ms = host_ms();
                 let p0 = baseline_probe.as_ref().map(|p| p.seq).unwrap_or(0);
