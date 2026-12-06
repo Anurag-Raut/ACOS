@@ -1,0 +1,91 @@
+version: 1
+name: media-off-honest
+description: >-
+  media-playback-probe on ART with media playback off: AudioManager read-only
+  queries succeed, requestAudioFocus fails honestly, MediaCodecList returns 0
+  codecs without SIGABRT, MediaCodec.createDecoderByType throws cleanly, and
+  MediaExtractor / MediaMetadataRetriever / MediaPlayer fail fast without
+  stalling or hanging while the app stays responsive.
+app: fixtures/build/apps/media-playback-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+expectation: pass
+budgets:
+  memory_mib: 640
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.mediaplaybackprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "READY mediaplaybackprobe"}}
+      timeout_ms: 20000
+
+  - tap:
+      selector: {text: {exact: "Audio"}}
+  - wait_for:
+      selector: {text: {contains: "AUDIO mode=0 music=false fixed=false vol=10 min=0 max=15 mute=false abandon=1 reqFocus=err:UnsupportedOperationException"}}
+      timeout_ms: 20000
+
+  - tap:
+      selector: {text: {exact: "Codecs"}}
+  - wait_for:
+      selector: {text: {contains: "CODECS codecs=0 listErr=none"}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "dec=err:IllegalArgumentException"}
+
+  - tap:
+      selector: {text: {exact: "Extractor"}}
+  - wait_for:
+      selector: {text: {contains: "EXTRACTOR fast=true"}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "EXTRACTOR fast=true"}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "res=err:IOException"}
+
+  - tap:
+      selector: {text: {exact: "Retriever"}}
+  - wait_for:
+      selector: {text: {contains: "RETRIEVER fast=true"}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "RETRIEVER fast=true"}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "res=err:IllegalStateException"}
+
+  - tap:
+      selector: {text: {exact: "Player"}}
+  - wait_for:
+      selector: {text: {contains: "PLAYER fast=true"}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "PLAYER fast=true"}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "res=err:IllegalArgumentException"}
+
+  - tap:
+      selector: {text: {exact: "Ping"}}
+  - wait_for:
+      selector: {text: {contains: "PING alive"}}
+      timeout_ms: 10000
+  - assert_no_crash: {}
