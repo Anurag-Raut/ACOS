@@ -2024,7 +2024,13 @@ impl ServiceObject for AudioService {
                 Vec::new()
             }
             "playSoundEffectVolume" => Vec::new(),
-            "isMasterMute" | "isStreamMute" => vec![Value::Bool(false)],
+            "isMasterMute" | "isStreamMute" | "isMusicActive" | "isVolumeFixed" => {
+                vec![Value::Bool(false)]
+            }
+            "getMode" | "getStreamMinVolume" => vec![Value::Int(0)],
+            "getStreamVolume" => vec![Value::Int(10)],
+            "getStreamMaxVolume" => vec![Value::Int(15)],
+            "abandonAudioFocus" => vec![Value::Int(1)],
             _ => {
                 return Err(ServiceError::UnsupportedAndroidApi {
                     interface: interface.to_string(),
@@ -2771,5 +2777,105 @@ mod tests {
             }
             s
         }
+    }
+
+    #[test]
+    fn audio_service_readonly_queries_and_honest_focus_refusal() {
+        let mut host = crate::host::ServiceHost::standard();
+        let binder = host
+            .check_service("audio")
+            .expect("lookup succeeds")
+            .expect("audio is registered");
+
+        let audio_attrs = || {
+            Value::TypedObject(Parcelable::ordered(
+                "android.media.AudioAttributes",
+                vec![
+                    Value::Int(1),
+                    Value::Int(2),
+                    Value::Int(-1),
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::StringArray(Some(vec![])),
+                    Value::Cond {
+                        present: false,
+                        values: vec![],
+                    },
+                ],
+            ))
+        };
+
+        let cases: &[(&str, u32, Vec<Value>, Value)] = &[
+            ("getMode", 50, vec![], Value::Int(0)),
+            ("isMusicActive", 161, vec![Value::Bool(false)], Value::Bool(false)),
+            ("isVolumeFixed", 211, vec![], Value::Bool(false)),
+            ("getStreamVolume", 21, vec![Value::Int(3)], Value::Int(10)),
+            ("getStreamMinVolume", 22, vec![Value::Int(3)], Value::Int(0)),
+            ("getStreamMaxVolume", 23, vec![Value::Int(3)], Value::Int(15)),
+            ("isStreamMute", 17, vec![Value::Int(3)], Value::Bool(false)),
+            (
+                "abandonAudioFocus",
+                71,
+                vec![
+                    Value::Binder(None),
+                    Value::Str(Some("client-1".into())),
+                    audio_attrs(),
+                    Value::Str(Some("dev.acos.test".into())),
+                ],
+                Value::Int(1),
+            ),
+        ];
+
+        for (name, expected_code, args, expected_reply) in cases {
+            let method = host
+                .method("android.media.IAudioService", name)
+                .unwrap_or_else(|| panic!("missing method {name}"))
+                .clone();
+            assert_eq!(method.code, *expected_code, "{name}");
+            let mut data =
+                crate::codec::build_request("android.media.IAudioService", &method, args)
+                    .unwrap_or_else(|e| panic!("build_request {name}: {e}"));
+            data.set_data_position(0);
+            let mut reply = acos_parcel::Parcel::new();
+            host.transact(binder, method.code, &mut data, &mut reply, 0)
+                .unwrap_or_else(|e| panic!("transact {name}: {e}"));
+            reply.set_data_position(0);
+            let decoded = crate::codec::parse_reply("android.media.IAudioService", &method, &mut reply)
+                .unwrap_or_else(|e| panic!("parse_reply {name}: {e}"));
+            assert_eq!(decoded, vec![expected_reply.clone()], "{name}");
+        }
+
+        let req_method = host
+            .method("android.media.IAudioService", "requestAudioFocus")
+            .expect("requestAudioFocus method")
+            .clone();
+        assert_eq!(req_method.code, 70);
+        let mut data = crate::codec::build_request(
+            "android.media.IAudioService",
+            &req_method,
+            &[
+                audio_attrs(),
+                Value::Int(1),
+                Value::Binder(None),
+                Value::Binder(None),
+                Value::Str(Some("client-1".into())),
+                Value::Str(Some("dev.acos.test".into())),
+                Value::Str(None),
+                Value::Int(0),
+                Value::Binder(None),
+                Value::Int(34),
+            ],
+        )
+        .expect("build_request requestAudioFocus");
+        data.set_data_position(0);
+        let mut reply = acos_parcel::Parcel::new();
+        let err = host
+            .transact(binder, req_method.code, &mut data, &mut reply, 0)
+            .expect_err("requestAudioFocus must fail honestly");
+        assert_eq!(err.code(), "UNSUPPORTED_ANDROID_API");
+        assert!(matches!(
+            err,
+            ServiceError::UnsupportedAndroidApi { code: 70, .. }
+        ));
     }
 }
