@@ -1,0 +1,39 @@
+version: 1
+name: media-off-wrong
+description: >-
+  Negative control: with no media module attached, wrongly asserts codecs=1
+  and must fail with ASSERTION_FAILED instead of passing.
+app: fixtures/build/apps/media-playback-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 640
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.mediaplaybackprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "READY mediaplaybackprobe"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Codecs"}}
+  - wait_for:
+      selector: {text: {contains: "CODECS codecs="}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "codecs=1"}

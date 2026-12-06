@@ -181,4 +181,11 @@ A name a phone publishes that this build does not. Each row says what the app ob
 | `role` | `system.role` | structured `UNSUPPORTED_ANDROID_API` | no role manager |
 | `carrier_config` | `net.telephony` | Android's missing path (`null`) | no telephony stack |
 | `webviewupdate` | `webview` | Android's missing path (`null`) | no WebView provider package installed (module `webview` is off; ADR-0031) |
+| `media.player` | `media.playback` | structured `UNSUPPORTED_ANDROID_API` | no media-playback service |
+| `media.extractor` | `media.playback` | structured `UNSUPPORTED_ANDROID_API` | no media-extractor service |
+| `media.audio_flinger` | `media.playback` | structured `UNSUPPORTED_ANDROID_API` | no audio-flinger service |
+| `media.audio_policy` | `media.playback` | structured `UNSUPPORTED_ANDROID_API` | no audio-policy service |
+| `media.metrics` | `media.playback` | structured `UNSUPPORTED_ANDROID_API` | no media-metrics service |
+| `media.aaudio` | `media.playback` | structured `UNSUPPORTED_ANDROID_API` | no AAudio service |
+| `media.resource_manager` | `media.playback` | structured `UNSUPPORTED_ANDROID_API` | no media resource-manager service |
 <!-- ACOS_MODULES_END -->

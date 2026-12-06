@@ -583,3 +583,42 @@ fn bind_application_is_delivered_before_the_service_work_queued_at_attach() {
         "`bindApplication` must be the first thing a starting process runs: {shape:?}"
     );
 }
+
+#[test]
+fn disconnect_drops_completion_node_for_an_owned_untagged_listener() {
+    use acos_services::alarm_manager::{
+        AlarmCompleteListenerNode, AlarmCompletion, ALARM_COMPLETE_LISTENER_DESCRIPTOR,
+    };
+    use std::sync::Arc;
+
+    let mut peer = Peer::new();
+    peer.register_process(2, "b").unwrap();
+    let listener = peer
+        .host()
+        .binder_registry()
+        .register_local("android.app.IAlarmListener");
+    assert_eq!(listener.0 & acos_services::host::GUEST_BINDER_TAG, 0);
+    let host = peer.host_mut();
+    assert!(host.set_binder_owner(listener, 2));
+    assert_eq!(host.retain_binder(listener), 1);
+    let completion = Arc::new(AlarmCompletion::new(7, listener));
+    let dynamic_before = host.dynamic_objects();
+    host.register_dynamic(
+        ALARM_COMPLETE_LISTENER_DESCRIPTOR,
+        Box::new(AlarmCompleteListenerNode::with_retained_listener(
+            Arc::clone(&completion),
+            listener,
+        )),
+    );
+    assert_eq!(host.dynamic_objects(), dynamic_before + 1);
+    let _ = host.take_released_binders();
+
+    peer.disconnect_process(2);
+
+    let host = peer.host_mut();
+    assert_eq!(host.dynamic_objects(), dynamic_before);
+    assert!(completion.is_detached());
+    assert!(!completion.is_completed());
+    assert_eq!(host.held_refs(listener), 0);
+    assert!(host.take_released_binders().contains(&listener));
+}

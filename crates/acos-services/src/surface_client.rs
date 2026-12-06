@@ -455,6 +455,10 @@ pub enum CompositeError {
         /// C1 layer id.
         layer_id: i32,
     },
+    ShortBuffer {
+        needed: u64,
+        got: u64,
+    },
 }
 
 impl CompositeError {
@@ -468,6 +472,7 @@ impl CompositeError {
             Self::BytesTooLarge { .. } => "COMPOSITE_BYTES_TOO_LARGE",
             Self::UnsupportedFormat { .. } => "COMPOSITE_UNSUPPORTED_FORMAT",
             Self::Unreadable { .. } => "COMPOSITE_UNREADABLE",
+            Self::ShortBuffer { .. } => "COMPOSITE_SHORT_BUFFER",
         }
     }
 }
@@ -486,10 +491,16 @@ impl std::fmt::Display for CompositeError {
                 write!(f, "composite needs {bytes} bytes, cap is {max}")
             }
             Self::UnsupportedFormat { format } => {
-                write!(f, "layer buffer format {format} is not RGBA_8888")
+                write!(
+                    f,
+                    "layer buffer format {format:#x} is not RGBA_8888, YCbCr_420_888 or YV12"
+                )
             }
             Self::Unreadable { layer_id } => {
                 write!(f, "layer {layer_id}'s buffer could not be read in full")
+            }
+            Self::ShortBuffer { needed, got } => {
+                write!(f, "YUV buffer holds {got} bytes, its layout needs {needed}")
             }
         }
     }
@@ -1279,11 +1290,7 @@ impl SurfaceState {
                 && p.row.dim_amount <= 0.0
                 && p.snapshot.alpha >= 1.0
             {
-                return Self::capture_layer(p.row.record, buffer).ok_or(
-                    CompositeError::Unreadable {
-                        layer_id: p.row.record.layer_id,
-                    },
-                );
+                return Self::capture_layer(p.row.record, buffer);
             }
         }
 
@@ -1345,17 +1352,10 @@ impl SurfaceState {
         let mut drawn = 0u32;
         for p in placed {
             let buffer = p.row.buffer.expect("placed has a buffer");
-            if buffer.format != 1 {
-                return Err(CompositeError::UnsupportedFormat {
-                    format: buffer.format,
-                });
-            }
+            let (pixels, src_stride) = layer_rgba(p.row.record.layer_id, buffer)?;
             if p.row.dim_amount > 0.0 && drawn > 0 {
                 dim_canvas(&mut canvas, p.row.dim_amount.clamp(0.0, 1.0));
             }
-            let pixels = read_buffer_pixels(buffer).ok_or(CompositeError::Unreadable {
-                layer_id: p.row.record.layer_id,
-            })?;
             if p.row.record.buffer_transform & 4 != 0 && std::env::var_os("ACOSC1_TRACE").is_some()
             {
                 // Known B1b gap: a 90-degree buffer rotation is carried by the
@@ -1375,7 +1375,7 @@ impl SurfaceState {
                 dst_h: (p.dest.3 - p.dest.1).max(0) as u32,
                 alpha: (p.snapshot.alpha.clamp(0.0, 1.0) * 255.0).round() as u32,
             };
-            blend_layer(&mut canvas, row, width, height, &pixels, buffer, &spec);
+            blend_layer(&mut canvas, row, width, height, &pixels, src_stride, &spec);
             drawn += 1;
         }
         let (fnv1a, non_zero_pixels) = hash_pixels(&canvas);
@@ -1402,17 +1402,28 @@ impl SurfaceState {
     }
 
     /// The pre-W35 capture: one layer's stored buffer, read in full.
-    fn capture_layer(layer: &LayerRecord, buffer: &LatestBuffer) -> Option<FrameCapture> {
-        let pixels = read_buffer_pixels(buffer)?;
-        let row = buffer.row_bytes();
+    fn capture_layer(
+        layer: &LayerRecord,
+        buffer: &LatestBuffer,
+    ) -> Result<FrameCapture, CompositeError> {
+        let (pixels, stride, format) = if is_yuv420(buffer.format) {
+            let (rgba, stride) = layer_rgba(layer.layer_id, buffer)?;
+            (rgba, stride, HAL_PIXEL_FORMAT_RGBA_8888)
+        } else {
+            let rgba = read_buffer_pixels(buffer).ok_or(CompositeError::Unreadable {
+                layer_id: layer.layer_id,
+            })?;
+            (rgba, buffer.stride, buffer.format)
+        };
+        let row = stride as usize * 4;
         let (fnv1a, non_zero_pixels) = hash_pixels(&pixels);
-        Some(FrameCapture {
+        Ok(FrameCapture {
             layer_id: layer.layer_id,
             layer_name: layer.name.clone(),
             width: buffer.width,
             height: buffer.height,
-            stride: buffer.stride,
-            format: buffer.format,
+            stride,
+            format,
             frame_number: buffer.frame_number,
             buffer_id: buffer.buffer_id,
             producer_id: buffer.producer_id,
@@ -2555,10 +2566,13 @@ fn clip_to_display(
 /// `GraphicBuffer` fd, never from a device framebuffer. A short read is not a
 /// frame (`None`), and the geometry is bounded before it becomes an allocation.
 fn read_buffer_pixels(buffer: &LatestBuffer) -> Option<Vec<u8>> {
+    let bytes = checked_buffer_bytes(buffer.width, buffer.height, buffer.stride)?;
+    read_buffer_bytes(buffer, usize::try_from(bytes).ok()?)
+}
+
+fn read_buffer_bytes(buffer: &LatestBuffer, size: usize) -> Option<Vec<u8>> {
     use std::os::unix::fs::FileExt;
 
-    let bytes = checked_buffer_bytes(buffer.width, buffer.height, buffer.stride)?;
-    let size = usize::try_from(bytes).ok()?;
     if size == 0 {
         return None;
     }
@@ -2573,6 +2587,162 @@ fn read_buffer_pixels(buffer: &LatestBuffer) -> Option<Vec<u8>> {
         }
     }
     (read == size).then_some(pixels)
+}
+
+const HAL_PIXEL_FORMAT_RGBA_8888: i32 = 1;
+const HAL_PIXEL_FORMAT_YCBCR_420_888: i32 = 0x23;
+const HAL_PIXEL_FORMAT_YV12: i32 = 0x3231_5659;
+
+fn is_yuv420(format: i32) -> bool {
+    format == HAL_PIXEL_FORMAT_YCBCR_420_888 || format == HAL_PIXEL_FORMAT_YV12
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Yuv420Layout {
+    y_stride: usize,
+    c_stride: usize,
+    chroma_rows: usize,
+    cb_offset: usize,
+    cr_offset: usize,
+    total: usize,
+}
+
+fn align16(v: u64) -> u64 {
+    (v + 15) & !15
+}
+
+fn yuv420_layout(
+    format: i32,
+    width: u32,
+    height: u32,
+    stride: u32,
+) -> Result<Yuv420Layout, CompositeError> {
+    let too_large = CompositeError::CanvasTooLarge {
+        width: i64::from(width),
+        height: i64::from(height),
+    };
+    if width == 0 || height == 0 {
+        return Err(too_large);
+    }
+    let rgba = checked_buffer_bytes(width, height, width).ok_or(too_large)?;
+    if rgba > MAX_BUFFER_BYTES || stride < width || stride > MAX_BUFFER_STRIDE {
+        return Err(too_large);
+    }
+    let y_stride = u64::from(stride);
+    let (c_stride, chroma_rows) = match format {
+        HAL_PIXEL_FORMAT_YV12 => (align16(y_stride / 2), u64::from(height) / 2),
+        HAL_PIXEL_FORMAT_YCBCR_420_888 => (
+            align16((u64::from(width) + 1) / 2),
+            (u64::from(height) + 1) / 2,
+        ),
+        _ => return Err(CompositeError::UnsupportedFormat { format }),
+    };
+    let y_bytes = y_stride * u64::from(height);
+    let c_bytes = c_stride * chroma_rows;
+    let total = y_bytes + 2 * c_bytes;
+    if total > MAX_BUFFER_BYTES {
+        return Err(CompositeError::BytesTooLarge {
+            bytes: total,
+            max: MAX_BUFFER_BYTES,
+        });
+    }
+    let (cb, cr) = if format == HAL_PIXEL_FORMAT_YV12 {
+        (y_bytes + c_bytes, y_bytes)
+    } else {
+        (y_bytes, y_bytes + c_bytes)
+    };
+    Ok(Yuv420Layout {
+        y_stride: y_stride as usize,
+        c_stride: c_stride as usize,
+        chroma_rows: chroma_rows as usize,
+        cb_offset: cb as usize,
+        cr_offset: cr as usize,
+        total: total as usize,
+    })
+}
+
+fn clamp_channel(v: i32) -> u8 {
+    v.clamp(0, 255) as u8
+}
+
+fn yuv_to_rgba(y: u8, u: u8, v: u8) -> [u8; 4] {
+    let c = 298 * (i32::from(y) - 16);
+    let d = i32::from(u) - 128;
+    let e = i32::from(v) - 128;
+    [
+        clamp_channel((c + 409 * e + 128) >> 8),
+        clamp_channel((c - 100 * d - 208 * e + 128) >> 8),
+        clamp_channel((c + 516 * d + 128) >> 8),
+        255,
+    ]
+}
+
+fn yuv420_to_rgba(
+    format: i32,
+    width: u32,
+    height: u32,
+    stride: u32,
+    data: &[u8],
+) -> Result<Vec<u8>, CompositeError> {
+    let layout = yuv420_layout(format, width, height, stride)?;
+    let short = CompositeError::ShortBuffer {
+        needed: layout.total as u64,
+        got: data.len() as u64,
+    };
+    if data.len() < layout.total {
+        return Err(short);
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let chroma_w = ((w + 1) / 2).min(layout.c_stride);
+    let mut out = vec![0u8; w * h * 4];
+    for (row, dst) in out.chunks_exact_mut(w * 4).enumerate() {
+        let y_start = row * layout.y_stride;
+        let y_row = data.get(y_start..y_start + w).ok_or(short)?;
+        let chroma = if layout.chroma_rows == 0 || chroma_w == 0 {
+            None
+        } else {
+            let cy = (row / 2).min(layout.chroma_rows - 1) * layout.c_stride;
+            let cb = data
+                .get(layout.cb_offset + cy..layout.cb_offset + cy + chroma_w)
+                .ok_or(short)?;
+            let cr = data
+                .get(layout.cr_offset + cy..layout.cr_offset + cy + chroma_w)
+                .ok_or(short)?;
+            Some((cb, cr))
+        };
+        for (col, px) in dst.chunks_exact_mut(4).enumerate() {
+            let (u, v) = chroma.map_or((128, 128), |(cb, cr)| {
+                let i = (col / 2).min(chroma_w - 1);
+                (cb[i], cr[i])
+            });
+            px.copy_from_slice(&yuv_to_rgba(y_row[col], u, v));
+        }
+    }
+    Ok(out)
+}
+
+fn layer_rgba(layer_id: i32, buffer: &LatestBuffer) -> Result<(Vec<u8>, u32), CompositeError> {
+    if buffer.format == HAL_PIXEL_FORMAT_RGBA_8888 {
+        let pixels = read_buffer_pixels(buffer).ok_or(CompositeError::Unreadable { layer_id })?;
+        return Ok((pixels, buffer.stride));
+    }
+    if !is_yuv420(buffer.format) {
+        return Err(CompositeError::UnsupportedFormat {
+            format: buffer.format,
+        });
+    }
+    let layout = yuv420_layout(buffer.format, buffer.width, buffer.height, buffer.stride)?;
+    let raw =
+        read_buffer_bytes(buffer, layout.total).ok_or(CompositeError::Unreadable { layer_id })?;
+    let rgba = yuv420_to_rgba(
+        buffer.format,
+        buffer.width,
+        buffer.height,
+        buffer.stride,
+        &raw,
+    )?;
+    Ok((rgba, buffer.width))
 }
 
 /// FNV-1a over the pixels plus the count of pixels with any non-zero byte.
@@ -2639,11 +2809,11 @@ fn blend_layer(
     canvas_width: u32,
     canvas_height: u32,
     pixels: &[u8],
-    buffer: &LatestBuffer,
+    src_stride: u32,
     spec: &DrawSpec,
 ) {
     let (crop_left, crop_top, crop_width, crop_height) = spec.crop;
-    let stride = buffer.stride as usize;
+    let stride = src_stride as usize;
     let one_to_one = spec.dst_w == crop_width && spec.dst_h == crop_height;
     for dy in 0..spec.dst_h as usize {
         let y = spec.dst_y + dy as i64;
@@ -3835,5 +4005,285 @@ mod task_crop_tests {
         let input = row(&state, untouched);
         assert!(!input.hidden);
         assert_eq!(input.crop, None);
+    }
+}
+
+#[cfg(test)]
+mod yuv_tests {
+    use super::*;
+    use std::os::unix::fs::FileExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const RED: (u8, u8, u8) = (81, 90, 240);
+    const GREEN: (u8, u8, u8) = (145, 54, 34);
+    const BLUE: (u8, u8, u8) = (41, 240, 110);
+    const WHITE: (u8, u8, u8) = (235, 128, 128);
+    const BLACK: (u8, u8, u8) = (16, 128, 128);
+    const COLORS: [(u8, u8, u8); 5] = [RED, GREEN, BLUE, WHITE, BLACK];
+    const EXPECTED: [[u8; 4]; 5] = [
+        [255, 0, 0, 255],
+        [0, 255, 0, 255],
+        [0, 0, 255, 255],
+        [255, 255, 255, 255],
+        [0, 0, 0, 255],
+    ];
+
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+
+    fn assert_close(got: &[u8], want: [u8; 4], what: &str) {
+        for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+            assert!(
+                (i32::from(*g) - i32::from(*w)).abs() <= 2,
+                "{what}: channel {i} got {got:?} want {want:?}"
+            );
+        }
+        assert_eq!(got[3], 255, "{what}: alpha");
+    }
+
+    fn planar(format: i32, width: u32, height: u32, stride: u32, block: usize) -> Vec<u8> {
+        let layout = yuv420_layout(format, width, height, stride).expect("layout");
+        let mut data = vec![0u8; layout.total];
+        for row in 0..height as usize {
+            for col in 0..width as usize {
+                data[row * layout.y_stride + col] = COLORS[(col / block) % 5].0;
+            }
+        }
+        for crow in 0..layout.chroma_rows {
+            for ccol in 0..(width as usize).div_ceil(2) {
+                let c = COLORS[((ccol * 2) / block) % 5];
+                data[layout.cb_offset + crow * layout.c_stride + ccol] = c.1;
+                data[layout.cr_offset + crow * layout.c_stride + ccol] = c.2;
+            }
+        }
+        data
+    }
+
+    fn pixel(rgba: &[u8], stride: u32, x: u32, y: u32) -> &[u8] {
+        let i = (y as usize * stride as usize + x as usize) * 4;
+        &rgba[i..i + 4]
+    }
+
+    fn file_with(bytes: &[u8]) -> OwnedFd {
+        let dir =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.cache/yuv-tests");
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let path = dir.join(format!(
+            "buf-{}-{}.bin",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("scratch file");
+        file.write_all_at(bytes, 0).expect("write");
+        std::fs::remove_file(&path).expect("unlink");
+        file.into()
+    }
+
+    fn post(
+        state: &mut SurfaceState,
+        handle: u64,
+        z: i32,
+        meta: (u32, u32, u32, i32),
+        bytes: &[u8],
+    ) {
+        let (width, height, stride, format) = meta;
+        let layer = LayerState {
+            surface: Some(BinderId(handle)),
+            layer_id: handle as i32,
+            what: what::BUFFER | what::LAYER | what::POSITION,
+            z,
+            matrix: [1.0, 0.0, 0.0, 1.0],
+            buffer: Some(BufferData {
+                flags: 0x07,
+                buffer: Some(GraphicBufferMeta {
+                    fd: file_with(bytes),
+                    width,
+                    height,
+                    stride,
+                    format,
+                    id: handle << 8,
+                    usage: 0,
+                }),
+                frame_number: 1,
+                release_buffer_listener: BinderId(0),
+                release_buffer_endpoint: BinderId(0),
+                cached_token: BinderId(0),
+                cached_buffer_id: handle << 8,
+                has_barrier: false,
+                barrier_frame_number: 0,
+                producer_id: 1,
+                crop: None,
+            }),
+            ..LayerState::default()
+        };
+        apply_layer_state(state, &layer, 0, 0, &[]);
+    }
+
+    fn state() -> SurfaceState {
+        SurfaceState::new(BinderId(0), Vec::new(), DisplayDescriptor::reference())
+    }
+
+    #[test]
+    fn i420_known_colors_keep_cb_before_cr() {
+        let (w, h, stride) = (10, 2, 16);
+        let layout = yuv420_layout(HAL_PIXEL_FORMAT_YCBCR_420_888, w, h, stride).expect("layout");
+        assert_eq!(layout.c_stride, 16);
+        assert_eq!(layout.cb_offset, 32);
+        assert_eq!(layout.cr_offset, 48);
+        let data = planar(HAL_PIXEL_FORMAT_YCBCR_420_888, w, h, stride, 2);
+        let rgba =
+            yuv420_to_rgba(HAL_PIXEL_FORMAT_YCBCR_420_888, w, h, stride, &data).expect("convert");
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        for (i, want) in EXPECTED.iter().enumerate() {
+            for y in 0..h {
+                assert_close(pixel(&rgba, w, i as u32 * 2, y), *want, "i420");
+                assert_close(pixel(&rgba, w, i as u32 * 2 + 1, y), *want, "i420");
+            }
+        }
+    }
+
+    #[test]
+    fn yv12_unaligned_width_uses_android_strides_and_cr_before_cb() {
+        let (w, h) = (20, 12);
+        let layout = yuv420_layout(HAL_PIXEL_FORMAT_YV12, w, h, 32).expect("layout");
+        assert_eq!(layout.y_stride, 32);
+        assert_eq!(layout.c_stride, 16);
+        assert_eq!(layout.chroma_rows, 6);
+        assert_eq!(layout.cr_offset, 32 * 12);
+        assert_eq!(layout.cb_offset, 32 * 12 + 16 * 6);
+        assert_eq!(layout.total, 32 * 12 + 2 * 16 * 6);
+        let data = planar(HAL_PIXEL_FORMAT_YV12, w, h, 32, 4);
+        let rgba = yuv420_to_rgba(HAL_PIXEL_FORMAT_YV12, w, h, 32, &data).expect("convert");
+        for (i, want) in EXPECTED.iter().enumerate() {
+            for y in [0, 5, 11] {
+                for dx in 0..4 {
+                    assert_close(pixel(&rgba, w, i as u32 * 4 + dx, y), *want, "yv12");
+                }
+            }
+        }
+        let swapped = yuv420_to_rgba(HAL_PIXEL_FORMAT_YCBCR_420_888, w, h, 32, &data)
+            .expect("same-size I420 view");
+        assert_ne!(pixel(&swapped, w, 0, 0), pixel(&rgba, w, 0, 0));
+    }
+
+    #[test]
+    fn short_or_bogus_yuv_buffers_are_errors_not_panics() {
+        let data = planar(HAL_PIXEL_FORMAT_YV12, 20, 12, 32, 4);
+        for cut in [0, 1, 100, 384, 480, data.len() - 1] {
+            let err = yuv420_to_rgba(HAL_PIXEL_FORMAT_YV12, 20, 12, 32, &data[..cut])
+                .expect_err("short buffer");
+            assert_eq!(err.code(), "COMPOSITE_SHORT_BUFFER");
+        }
+        let i420 = planar(HAL_PIXEL_FORMAT_YCBCR_420_888, 21, 13, 32, 3);
+        assert!(yuv420_to_rgba(HAL_PIXEL_FORMAT_YCBCR_420_888, 21, 13, 32, &i420).is_ok());
+        assert!(yuv420_to_rgba(
+            HAL_PIXEL_FORMAT_YCBCR_420_888,
+            21,
+            13,
+            32,
+            &i420[..i420.len() - 1]
+        )
+        .is_err());
+        assert!(yuv420_to_rgba(HAL_PIXEL_FORMAT_YV12, 33, 3, 33, &[0u8; 4096]).is_ok());
+        assert!(yuv420_to_rgba(HAL_PIXEL_FORMAT_YV12, 20, 12, 8, &data).is_err());
+        assert!(yuv420_to_rgba(HAL_PIXEL_FORMAT_YV12, 0, 12, 32, &data).is_err());
+        assert!(yuv420_to_rgba(HAL_PIXEL_FORMAT_YV12, 9000, 12, 9000, &data).is_err());
+        assert!(yuv420_to_rgba(HAL_PIXEL_FORMAT_YV12, 8192, 8192, 8192, &data).is_err());
+        assert_eq!(
+            yuv420_to_rgba(0x11, 20, 12, 32, &data),
+            Err(CompositeError::UnsupportedFormat { format: 0x11 })
+        );
+    }
+
+    #[test]
+    fn single_yv12_layer_capture_is_converted_rgba() {
+        let mut s = state();
+        let data = planar(HAL_PIXEL_FORMAT_YV12, 20, 12, 32, 4);
+        post(&mut s, 0x100, 0, (20, 12, 32, HAL_PIXEL_FORMAT_YV12), &data);
+        let frame = s.capture_composite().expect("capture");
+        assert!(!frame.composite);
+        assert_eq!(frame.format, HAL_PIXEL_FORMAT_RGBA_8888);
+        assert_eq!((frame.width, frame.height, frame.stride), (20, 12, 20));
+        assert_eq!(frame.row_bytes, 80);
+        assert_eq!(frame.rgba.len(), 20 * 12 * 4);
+        assert_close(pixel(&frame.rgba, 20, 1, 1), EXPECTED[0], "red");
+        assert_close(pixel(&frame.rgba, 20, 9, 7), EXPECTED[2], "blue");
+    }
+
+    #[test]
+    fn video_layer_composites_behind_rgba_overlay() {
+        for format in [HAL_PIXEL_FORMAT_YV12, HAL_PIXEL_FORMAT_YCBCR_420_888] {
+            let mut s = state();
+            let video = planar(format, 20, 12, 32, 4);
+            post(&mut s, 0x100, 0, (20, 12, 32, format), &video);
+            let mut overlay = vec![0u8; 20 * 12 * 4];
+            for (i, px) in overlay.chunks_exact_mut(4).enumerate() {
+                if i / 20 < 4 {
+                    px.copy_from_slice(&[10, 200, 30, 255]);
+                }
+            }
+            post(
+                &mut s,
+                0x101,
+                1,
+                (20, 12, 20, HAL_PIXEL_FORMAT_RGBA_8888),
+                &overlay,
+            );
+            let frame = s.capture_composite().expect("composite");
+            assert!(frame.composite, "format {format:#x}");
+            assert_eq!(frame.layers, 2);
+            assert_eq!((frame.width, frame.height), (20, 12));
+            assert_eq!(pixel(&frame.rgba, 20, 2, 1), &[10, 200, 30, 255]);
+            assert_close(pixel(&frame.rgba, 20, 2, 8), EXPECTED[0], "video red");
+            assert_close(pixel(&frame.rgba, 20, 6, 8), EXPECTED[1], "video green");
+            assert_close(pixel(&frame.rgba, 20, 10, 11), EXPECTED[2], "video blue");
+            assert_close(pixel(&frame.rgba, 20, 14, 4), EXPECTED[3], "video white");
+        }
+    }
+
+    #[test]
+    fn truncated_yuv_layer_and_unknown_format_refuse_the_composite() {
+        let mut s = state();
+        let video = planar(HAL_PIXEL_FORMAT_YV12, 20, 12, 32, 4);
+        post(
+            &mut s,
+            0x100,
+            0,
+            (20, 12, 32, HAL_PIXEL_FORMAT_YV12),
+            &video[..500],
+        );
+        assert_eq!(
+            s.capture_composite().err(),
+            Some(CompositeError::Unreadable { layer_id: 0x100 })
+        );
+        post(
+            &mut s,
+            0x101,
+            1,
+            (20, 4, 20, HAL_PIXEL_FORMAT_RGBA_8888),
+            &[255u8; 320],
+        );
+        assert_eq!(
+            s.capture_composite().err(),
+            Some(CompositeError::Unreadable { layer_id: 0x100 })
+        );
+        let mut s = state();
+        post(&mut s, 0x100, 0, (20, 12, 32, 0x11), &video);
+        post(
+            &mut s,
+            0x101,
+            1,
+            (20, 4, 20, HAL_PIXEL_FORMAT_RGBA_8888),
+            &[255u8; 320],
+        );
+        assert_eq!(
+            s.capture_composite().err(),
+            Some(CompositeError::UnsupportedFormat { format: 0x11 })
+        );
     }
 }
