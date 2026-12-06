@@ -31,6 +31,7 @@ public class MainActivity extends Activity {
     static volatile int alarmsFired;
     static volatile int listenerFired;
     static volatile int nextAlarmChanged;
+    static volatile String lastJobStatus = "job_status=none";
     private static volatile MainActivity active;
 
     static void notifyCountersChanged() {
@@ -57,6 +58,7 @@ public class MainActivity extends Activity {
                         + " listener_fired=" + listenerFired
                         + " next_alarm_changed=" + nextAlarmChanged
                         + (jobsStopped > 0 ? " jobs_stopped=" + jobsStopped : ""));
+        ((TextView) findViewById(R.id.job_status)).setText(lastJobStatus);
     }
 
     private PendingIntent pi(int code, String tag) {
@@ -112,6 +114,19 @@ public class MainActivity extends Activity {
         findViewById(R.id.sched_b).setOnClickListener(v -> show("schedule_b=" + js.schedule(
                 new JobInfo.Builder(2, jobService)
                         .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).build())));
+        findViewById(R.id.sched_c).setOnClickListener(v -> {
+            PersistableBundle extras = new PersistableBundle();
+            extras.putInt("fail_reschedule", 1);
+            show("schedule_c=" + js.schedule(
+                    new JobInfo.Builder(7, jobService)
+                            .setExtras(extras)
+                            .setBackoffCriteria(10_000L, JobInfo.BACKOFF_POLICY_LINEAR)
+                            .build()));
+        });
+        findViewById(R.id.sched_charging).setOnClickListener(v -> show("schedule_charging=" + js.schedule(
+                new JobInfo.Builder(8, jobService)
+                        .setRequiresCharging(true)
+                        .build())));
         findViewById(R.id.cancel_b).setOnClickListener(v -> {
             js.cancel(2);
             show("cancel_b=done pending=" + js.getAllPendingJobs().size()

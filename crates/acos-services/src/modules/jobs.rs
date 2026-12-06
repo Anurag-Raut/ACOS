@@ -9,17 +9,25 @@ use crate::alarm_manager::{
     AlarmRecord, AlarmService, AlarmState, ALARM_COMPLETE_LISTENER_DESCRIPTOR, ELAPSED_REALTIME,
     RTC_WAKEUP,
 };
+use crate::connectivity::{
+    ConnectivitySnapshot, ConnectivitySource, CAP_INTERNET, CAP_NOT_METERED, CAP_NOT_ROAMING,
+    CAP_VALIDATED,
+};
 use crate::error::{Result, ServiceError};
 use crate::host::{ServiceHost, ServiceObject};
+use crate::job_bind::RunConstraintContext;
 use crate::job_info::{
     CONSTRAINT_BATTERY_NOT_LOW, CONSTRAINT_CHARGING, CONSTRAINT_DEVICE_IDLE,
     CONSTRAINT_STORAGE_NOT_LOW,
 };
-use crate::job_scheduler::{JobRecord, JobSchedulerService, JobState};
+use crate::job_scheduler::{
+    JobRecord, JobSchedulerService, JobState, RearmOutcome, RescheduleOutcome,
+};
 use crate::module::{
     AttachMode, Budget, ControlOp, Module, ModuleConfig, ModuleManifest, ModuleReport, Profile,
     SecurityClass, ServiceProvide,
 };
+use crate::modules::battery::BatteryState;
 use crate::pending_intent::TYPE_BROADCAST;
 
 pub const MODULE_ID: &str = "system.jobs";
@@ -46,19 +54,19 @@ pub const SERVICES: &[ServiceProvide] = &[
 const CONTROL_OPS: [ControlOp; 8] = [
     ControlOp {
         name: "status",
-        args: "none — profile, pending & running job counts, alarm counts, exact-alarm policy, and auto_run=false",
+        args: "none — profile, pending & running job counts, alarm counts, battery & connectivity sources, constraint readiness, exact-alarm policy, and auto_run=false",
     },
     ControlOp {
         name: "list",
-        args: "{package?, kind?: all, jobs, or alarms (default all)} — pending jobs and alarms",
+        args: "{package?, kind?: all, jobs, or alarms (default all)} — pending jobs (with constraints, blocked_by, attempt, eligible_at_ms, reschedule_in_ms, work_spec_id) and alarms",
     },
     ControlOp {
         name: "run",
-        args: "{job_id, namespace?, package?, timeout_ms?} — bind and run one pending job via IJobService.startJob",
+        args: "{job_id, namespace?, package?, force?: bool or [constraints], timeout_ms?} — evaluate constraints (CONSTRAINT_UNSATISFIED unless satisfied, deadline-overridden, or covered by force) and bind/run via IJobService.startJob",
     },
     ControlOp {
         name: "stop",
-        args: "{job_id, namespace?, package?, reason?, timeout_ms?} — send IJobService.stopJob to a running job",
+        args: "{job_id, namespace?, package?, reason?, timeout_ms?} — send IJobService.stopJob to a running job and record backoff if rescheduled",
     },
     ControlOp {
         name: "fire",
@@ -132,6 +140,9 @@ enum JobEvent {
         component: String,
         outcome: &'static str,
         wants_reschedule: bool,
+        reschedule: Option<RescheduleOutcome>,
+        rearm: Option<RearmOutcome>,
+        constraints: RunConstraintContext,
     },
     JobStopped {
         seq: u64,
@@ -140,7 +151,36 @@ enum JobEvent {
         component: String,
         outcome: &'static str,
         wants_reschedule: bool,
+        reschedule: Option<RescheduleOutcome>,
+        rearm: Option<RearmOutcome>,
     },
+}
+
+fn constraints_report_json(ctx: &RunConstraintContext) -> Value {
+    json!({
+        "satisfied": ctx.satisfied,
+        "unsatisfied": ctx.unsatisfied,
+        "unknown": ctx.unknown,
+        "forced": ctx.forced,
+        "deadline_overridden": ctx.deadline_overridden,
+    })
+}
+
+fn attach_reschedule_or_rearm_fields(
+    obj: &mut Value,
+    reschedule: Option<RescheduleOutcome>,
+    rearm: Option<RearmOutcome>,
+) {
+    if let Some(r) = reschedule {
+        obj["attempt"] = json!(r.attempt);
+        obj["reschedule_in_ms"] = json!(r.reschedule_in_ms);
+        obj["eligible_at_ms"] = json!(r.eligible_at_ms);
+    } else if let Some(r) = rearm {
+        obj["rearmed"] = json!(true);
+        obj["attempt"] = json!(0);
+        obj["next_eligible_at_ms"] = json!(r.next_eligible_at_ms);
+        obj["eligible_at_ms"] = json!(r.next_eligible_at_ms);
+    }
 }
 
 impl JobEvent {
@@ -201,15 +241,27 @@ impl JobEvent {
                 component,
                 outcome,
                 wants_reschedule,
-            } => json!({
-                "seq": seq,
-                "kind": "job_executed",
-                "job_id": job_id,
-                "package": package,
-                "service": component,
-                "outcome": outcome,
-                "wants_reschedule": wants_reschedule,
-            }),
+                reschedule,
+                rearm,
+                constraints,
+            } => {
+                let mut obj = json!({
+                    "seq": seq,
+                    "kind": "job_executed",
+                    "job_id": job_id,
+                    "package": package,
+                    "service": component,
+                    "outcome": outcome,
+                    "wants_reschedule": wants_reschedule,
+                    "constraints": constraints_report_json(constraints),
+                    "forced": constraints.forced,
+                    "battery_source": constraints.battery_source,
+                    "connectivity_source": constraints.connectivity_source,
+                    "deadline_overridden": constraints.deadline_overridden,
+                });
+                attach_reschedule_or_rearm_fields(&mut obj, *reschedule, *rearm);
+                obj
+            }
             Self::JobStopped {
                 seq,
                 job_id,
@@ -217,15 +269,21 @@ impl JobEvent {
                 component,
                 outcome,
                 wants_reschedule,
-            } => json!({
-                "seq": seq,
-                "kind": "job_stopped",
-                "job_id": job_id,
-                "package": package,
-                "service": component,
-                "outcome": outcome,
-                "wants_reschedule": wants_reschedule,
-            }),
+                reschedule,
+                rearm,
+            } => {
+                let mut obj = json!({
+                    "seq": seq,
+                    "kind": "job_stopped",
+                    "job_id": job_id,
+                    "package": package,
+                    "service": component,
+                    "outcome": outcome,
+                    "wants_reschedule": wants_reschedule,
+                });
+                attach_reschedule_or_rearm_fields(&mut obj, *reschedule, *rearm);
+                obj
+            }
         }
     }
 }
@@ -383,6 +441,358 @@ fn required_i32(args: &Value, key: &str) -> Result<i32> {
     }
 }
 
+const VALID_CONSTRAINT_NAMES: &[&str] = &[
+    "connectivity",
+    "unmetered",
+    "not_roaming",
+    "charging",
+    "battery_not_low",
+    "device_idle",
+    "storage_not_low",
+    "min_latency",
+    "deadline",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ForceSelection {
+    None,
+    All,
+    Named(Vec<String>),
+}
+
+impl ForceSelection {
+    fn covers(&self, name: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Named(names) => names.iter().any(|n| n == name),
+        }
+    }
+}
+
+fn parse_force_arg(args: &Value) -> Result<ForceSelection> {
+    match args.get("force") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(ForceSelection::None),
+        Some(Value::Bool(true)) => Ok(ForceSelection::All),
+        Some(Value::Array(items)) => {
+            let mut names = Vec::with_capacity(items.len());
+            for item in items {
+                let s = item.as_str().ok_or_else(|| {
+                    rejected(format!("`force` array entries must be strings, got {item}"))
+                })?;
+                if !VALID_CONSTRAINT_NAMES.contains(&s) {
+                    return Err(rejected(format!(
+                        "unknown constraint {s:?} in `force`; allowed: {}",
+                        VALID_CONSTRAINT_NAMES.join(", ")
+                    )));
+                }
+                if !names.iter().any(|existing| existing == s) {
+                    names.push(s.to_string());
+                }
+            }
+            Ok(ForceSelection::Named(names))
+        }
+        Some(other) => Err(rejected(format!(
+            "`force` must be a boolean or array of constraint names, got {other}"
+        ))),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConstraintStatus {
+    Satisfied,
+    Unsatisfied,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EvaluatedJobConstraints {
+    context: RunConstraintContext,
+    blocked_by: Vec<String>,
+    unforced_unsatisfied: Vec<String>,
+    unforced_unknown: Vec<String>,
+    earliest_at_ms: Option<u64>,
+    deadline_at_ms: Option<u64>,
+    min_latency_satisfied: bool,
+}
+
+fn read_battery_snapshot(host: &ServiceHost) -> Option<BatteryState> {
+    host.battery_state()
+        .map(|s| s.lock().unwrap_or_else(PoisonError::into_inner).clone())
+}
+
+fn evaluate_host_constraints(host: &ServiceHost) -> (&'static str, &'static str, ConnectivitySnapshot, Value) {
+    let conn = host.connectivity_snapshot();
+    let battery = read_battery_snapshot(host);
+    let battery_source = if battery.is_some() {
+        "system.battery"
+    } else {
+        "none"
+    };
+    let connectivity_source = conn.source.as_str();
+    let mut satisfied = Vec::new();
+    let mut unsatisfied = Vec::new();
+    let mut unknown = Vec::new();
+
+    let mut push = |name: &str, status: ConstraintStatus| match status {
+        ConstraintStatus::Satisfied => satisfied.push(name.to_string()),
+        ConstraintStatus::Unsatisfied => unsatisfied.push(name.to_string()),
+        ConstraintStatus::Unknown => unknown.push(name.to_string()),
+    };
+
+    if conn.source == ConnectivitySource::None {
+        push("connectivity", ConstraintStatus::Unknown);
+        push("unmetered", ConstraintStatus::Unknown);
+        push("not_roaming", ConstraintStatus::Unknown);
+    } else {
+        push(
+            "connectivity",
+            if conn.connected && conn.internet && conn.validated {
+                ConstraintStatus::Satisfied
+            } else {
+                ConstraintStatus::Unsatisfied
+            },
+        );
+        push(
+            "unmetered",
+            if conn.connected && conn.not_metered {
+                ConstraintStatus::Satisfied
+            } else {
+                ConstraintStatus::Unsatisfied
+            },
+        );
+        push(
+            "not_roaming",
+            if conn.connected && conn.not_roaming {
+                ConstraintStatus::Satisfied
+            } else {
+                ConstraintStatus::Unsatisfied
+            },
+        );
+    }
+
+    match &battery {
+        None => {
+            push("charging", ConstraintStatus::Unknown);
+            push("battery_not_low", ConstraintStatus::Unknown);
+            push("device_idle", ConstraintStatus::Unknown);
+            push("storage_not_low", ConstraintStatus::Unknown);
+        }
+        Some(b) => {
+            push(
+                "charging",
+                if b.charging {
+                    ConstraintStatus::Satisfied
+                } else {
+                    ConstraintStatus::Unsatisfied
+                },
+            );
+            push(
+                "battery_not_low",
+                if !b.battery_low() {
+                    ConstraintStatus::Satisfied
+                } else {
+                    ConstraintStatus::Unsatisfied
+                },
+            );
+            push(
+                "device_idle",
+                if b.idle {
+                    ConstraintStatus::Satisfied
+                } else {
+                    ConstraintStatus::Unsatisfied
+                },
+            );
+            push(
+                "storage_not_low",
+                if !b.storage_low {
+                    ConstraintStatus::Satisfied
+                } else {
+                    ConstraintStatus::Unsatisfied
+                },
+            );
+        }
+    }
+
+    (
+        battery_source,
+        connectivity_source,
+        conn,
+        json!({
+            "satisfied": satisfied,
+            "unsatisfied": unsatisfied,
+            "unknown": unknown,
+            "forced": [],
+        }),
+    )
+}
+
+fn evaluate_job_constraints(
+    conn: ConnectivitySnapshot,
+    battery: Option<&BatteryState>,
+    job: &JobRecord,
+    now_ms: u64,
+    force: &ForceSelection,
+) -> EvaluatedJobConstraints {
+    let f = &job.facts;
+    let mut satisfied = Vec::new();
+    let mut unsatisfied = Vec::new();
+    let mut unknown = Vec::new();
+    let mut connectivity_satisfied = !f.has_network_request;
+
+    let mut record = |name: &str, status: ConstraintStatus| match status {
+        ConstraintStatus::Satisfied => satisfied.push(name.to_string()),
+        ConstraintStatus::Unsatisfied => unsatisfied.push(name.to_string()),
+        ConstraintStatus::Unknown => unknown.push(name.to_string()),
+    };
+
+    if f.has_network_request {
+        let req_caps = f.required_network_capabilities;
+        let forb_caps = f.forbidden_network_capabilities;
+        let req_transports = f.required_network_transports;
+        let conn_status = if conn.source == ConnectivitySource::None || f.network_request_opaque {
+            ConstraintStatus::Unknown
+        } else {
+            let needs_internet = req_caps == 0 || (req_caps & (1i64 << CAP_INTERNET)) != 0;
+            let needs_validated = req_caps == 0 || (req_caps & (1i64 << CAP_VALIDATED)) != 0;
+            let separately_reported = (1i64 << CAP_NOT_METERED) | (1i64 << CAP_NOT_ROAMING);
+            let other_required = req_caps & !separately_reported;
+            let other_caps_ok = (other_required & !conn.capabilities_bits) == 0;
+            let transport_ok = req_transports == 0 || (req_transports & conn.transport_bits) != 0;
+            let forbidden_hit = (forb_caps & conn.capabilities_bits) != 0;
+            if conn.connected
+                && (!needs_internet || conn.internet)
+                && (!needs_validated || conn.validated)
+                && other_caps_ok
+                && transport_ok
+                && !forbidden_hit
+            {
+                ConstraintStatus::Satisfied
+            } else {
+                ConstraintStatus::Unsatisfied
+            }
+        };
+        connectivity_satisfied = conn_status == ConstraintStatus::Satisfied;
+        record("connectivity", conn_status);
+
+        if (req_caps & (1i64 << CAP_NOT_METERED)) != 0 {
+            let status = if conn.source == ConnectivitySource::None {
+                ConstraintStatus::Unknown
+            } else if conn.connected && conn.not_metered {
+                ConstraintStatus::Satisfied
+            } else {
+                ConstraintStatus::Unsatisfied
+            };
+            record("unmetered", status);
+        }
+        if (req_caps & (1i64 << CAP_NOT_ROAMING)) != 0 {
+            let status = if conn.source == ConnectivitySource::None {
+                ConstraintStatus::Unknown
+            } else if conn.connected && conn.not_roaming {
+                ConstraintStatus::Satisfied
+            } else {
+                ConstraintStatus::Unsatisfied
+            };
+            record("not_roaming", status);
+        }
+    }
+
+    if (f.constraint_flags & CONSTRAINT_CHARGING) != 0 {
+        let status = match battery {
+            None => ConstraintStatus::Unknown,
+            Some(b) if b.charging => ConstraintStatus::Satisfied,
+            Some(_) => ConstraintStatus::Unsatisfied,
+        };
+        record("charging", status);
+    }
+    if (f.constraint_flags & CONSTRAINT_BATTERY_NOT_LOW) != 0 {
+        let status = match battery {
+            None => ConstraintStatus::Unknown,
+            Some(b) if !b.battery_low() => ConstraintStatus::Satisfied,
+            Some(_) => ConstraintStatus::Unsatisfied,
+        };
+        record("battery_not_low", status);
+    }
+    if (f.constraint_flags & CONSTRAINT_DEVICE_IDLE) != 0 {
+        let status = match battery {
+            None => ConstraintStatus::Unknown,
+            Some(b) if b.idle => ConstraintStatus::Satisfied,
+            Some(_) => ConstraintStatus::Unsatisfied,
+        };
+        record("device_idle", status);
+    }
+    if (f.constraint_flags & CONSTRAINT_STORAGE_NOT_LOW) != 0 {
+        let status = match battery {
+            None => ConstraintStatus::Unknown,
+            Some(b) if !b.storage_low => ConstraintStatus::Satisfied,
+            Some(_) => ConstraintStatus::Unsatisfied,
+        };
+        record("storage_not_low", status);
+    }
+
+    let earliest_at_ms = job.eligible_at_ms.or_else(|| {
+        (f.min_latency_ms > 0 && !f.periodic)
+            .then(|| job.scheduled_at_ms.saturating_add(u64::try_from(f.min_latency_ms).unwrap_or(0)))
+    });
+    let min_latency_satisfied = earliest_at_ms.is_none_or(|e| now_ms >= e);
+    let deadline_at_ms = (f.has_late_constraint && f.max_execution_delay_ms >= 0 && !f.periodic)
+        .then(|| {
+            job.scheduled_at_ms
+                .saturating_add(u64::try_from(f.max_execution_delay_ms).unwrap_or(0))
+        });
+    let deadline_overridden = deadline_at_ms.is_some_and(|d| now_ms >= d);
+
+    let mut forced = Vec::new();
+    let mut blocked_by = Vec::new();
+    let mut unforced_unsatisfied = Vec::new();
+    let mut unforced_unknown = Vec::new();
+
+    if !deadline_overridden {
+        for name in &unsatisfied {
+            blocked_by.push(name.clone());
+            if force.covers(name) {
+                forced.push(name.clone());
+            } else {
+                unforced_unsatisfied.push(name.clone());
+            }
+        }
+        for name in &unknown {
+            blocked_by.push(name.clone());
+            if force.covers(name) {
+                forced.push(name.clone());
+            } else {
+                unforced_unknown.push(name.clone());
+            }
+        }
+    }
+
+    let provide_network =
+        f.has_network_request && connectivity_satisfied && !forced.iter().any(|c| c == "connectivity");
+
+    EvaluatedJobConstraints {
+        context: RunConstraintContext {
+            satisfied,
+            unsatisfied,
+            unknown,
+            forced,
+            deadline_overridden,
+            battery_source: if battery.is_some() {
+                "system.battery".to_string()
+            } else {
+                "none".to_string()
+            },
+            connectivity_source: conn.source.as_str().to_string(),
+            provide_network,
+        },
+        blocked_by,
+        unforced_unsatisfied,
+        unforced_unknown,
+        earliest_at_ms,
+        deadline_at_ms,
+        min_latency_satisfied,
+    }
+}
+
 fn drain_async_completions(
     jobs: &Arc<Mutex<JobState>>,
     bind: &Arc<Mutex<crate::job_bind::JobBindState>>,
@@ -397,12 +807,9 @@ fn drain_async_completions(
     if completions.is_empty() {
         return;
     }
-    let mut job_guard = jobs.lock().unwrap_or_else(PoisonError::into_inner);
+    let _ = jobs;
     let mut hist_guard = history.lock().unwrap_or_else(PoisonError::into_inner);
     for c in completions {
-        if !c.wants_reschedule && !c.periodic {
-            job_guard.cancel_if_seq(c.uid, c.namespace.as_deref(), c.job_id, c.seq);
-        }
         let seq = hist_guard.next_seq();
         if c.stopped {
             hist_guard.push(JobEvent::JobStopped {
@@ -412,6 +819,8 @@ fn drain_async_completions(
                 component: bounded_event_string(&c.component),
                 outcome: "stopped",
                 wants_reschedule: c.wants_reschedule,
+                reschedule: c.reschedule,
+                rearm: c.rearm,
             });
             continue;
         }
@@ -427,6 +836,9 @@ fn drain_async_completions(
             component: bounded_event_string(&c.component),
             outcome,
             wants_reschedule: c.wants_reschedule,
+            reschedule: c.reschedule,
+            rearm: c.rearm,
+            constraints: c.constraints,
         });
     }
 }
@@ -466,6 +878,9 @@ pub fn finalize_exec(
             package,
             component,
             wants_reschedule,
+            reschedule,
+            rearm,
+            constraints,
             ..
         } => {
             let outcome = if wants_reschedule {
@@ -483,9 +898,12 @@ pub fn finalize_exec(
                     component: bounded_event_string(&component),
                     outcome,
                     wants_reschedule,
+                    reschedule,
+                    rearm,
+                    constraints: constraints.clone(),
                 });
             }
-            Ok(json!({
+            let mut out = json!({
                 "ran": true,
                 "job_id": job_id,
                 "package": package,
@@ -493,12 +911,20 @@ pub fn finalize_exec(
                 "outcome": outcome,
                 "ongoing": false,
                 "wants_reschedule": wants_reschedule,
-            }))
+                "constraints": constraints_report_json(&constraints),
+                "forced": constraints.forced,
+                "battery_source": constraints.battery_source,
+                "connectivity_source": constraints.connectivity_source,
+                "deadline_overridden": constraints.deadline_overridden,
+            });
+            attach_reschedule_or_rearm_fields(&mut out, reschedule, rearm);
+            Ok(out)
         }
         crate::job_bind::FinalizedRun::Running {
             job_id,
             package,
             component,
+            constraints,
             ..
         } => {
             {
@@ -511,6 +937,9 @@ pub fn finalize_exec(
                     component: bounded_event_string(&component),
                     outcome: "running",
                     wants_reschedule: false,
+                    reschedule: None,
+                    rearm: None,
+                    constraints: constraints.clone(),
                 });
             }
             Ok(json!({
@@ -521,6 +950,11 @@ pub fn finalize_exec(
                 "outcome": "running",
                 "ongoing": true,
                 "wants_reschedule": false,
+                "constraints": constraints_report_json(&constraints),
+                "forced": constraints.forced,
+                "battery_source": constraints.battery_source,
+                "connectivity_source": constraints.connectivity_source,
+                "deadline_overridden": constraints.deadline_overridden,
             }))
         }
         crate::job_bind::FinalizedRun::Stopped {
@@ -528,6 +962,8 @@ pub fn finalize_exec(
             package,
             component,
             wants_reschedule,
+            reschedule,
+            rearm,
             ..
         } => {
             {
@@ -540,21 +976,26 @@ pub fn finalize_exec(
                     component: bounded_event_string(&component),
                     outcome: "stopped",
                     wants_reschedule,
+                    reschedule,
+                    rearm,
                 });
             }
-            Ok(json!({
+            let mut out = json!({
                 "stopped": true,
                 "job_id": job_id,
                 "package": package,
                 "service": component,
                 "outcome": "stopped",
                 "wants_reschedule": wants_reschedule,
-            }))
+            });
+            attach_reschedule_or_rearm_fields(&mut out, reschedule, rearm);
+            Ok(out)
         }
         crate::job_bind::FinalizedRun::TimedOut {
             job_id,
             component,
             is_stop,
+            constraints,
         } => {
             let pkg = component.split('/').next().unwrap_or("").to_string();
             {
@@ -568,6 +1009,8 @@ pub fn finalize_exec(
                         component: bounded_event_string(&component),
                         outcome: "timeout",
                         wants_reschedule: false,
+                        reschedule: None,
+                        rearm: None,
                     });
                 } else {
                     h.push(JobEvent::JobExecuted {
@@ -577,6 +1020,9 @@ pub fn finalize_exec(
                         component: bounded_event_string(&component),
                         outcome: "timeout",
                         wants_reschedule: false,
+                        reschedule: None,
+                        rearm: None,
+                        constraints,
                     });
                 }
             }
@@ -619,8 +1065,15 @@ fn clock_now_ms(alarm_kind: i32) -> i64 {
     }
 }
 
-fn job_to_json(job: &JobRecord, running: bool) -> Value {
+fn job_to_json(
+    job: &JobRecord,
+    running: bool,
+    conn: ConnectivitySnapshot,
+    battery: Option<&BatteryState>,
+    now_ms: u64,
+) -> Value {
     let f = &job.facts;
+    let eval = evaluate_job_constraints(conn, battery, job, now_ms, &ForceSelection::None);
     let work_spec_id = f
         .extras_strings
         .iter()
@@ -642,7 +1095,18 @@ fn job_to_json(job: &JobRecord, running: bool) -> Value {
             "trigger_uri_count": f.trigger_uri_count,
             "constraint_flags": f.constraint_flags,
             "preferred_constraint_flags": f.preferred_constraint_flags,
+            "satisfied": eval.context.satisfied,
+            "unsatisfied": eval.context.unsatisfied,
+            "unknown": eval.context.unknown,
+            "forced": eval.context.forced,
+            "deadline_overridden": eval.context.deadline_overridden,
         },
+        "blocked_by": eval.blocked_by,
+        "battery_source": eval.context.battery_source,
+        "connectivity_source": eval.context.connectivity_source,
+        "earliest_at_ms": eval.earliest_at_ms,
+        "deadline_at_ms": eval.deadline_at_ms,
+        "min_latency_satisfied": eval.min_latency_satisfied,
         "min_latency_ms": f.min_latency_ms,
         "max_execution_delay_ms": f.max_execution_delay_ms,
         "has_early_constraint": f.has_early_constraint,
@@ -654,6 +1118,9 @@ fn job_to_json(job: &JobRecord, running: bool) -> Value {
         "initial_backoff_ms": f.initial_backoff_ms,
         "backoff_policy": if f.backoff_policy == 0 { "linear" } else { "exponential" },
         "scheduled_at_ms": job.scheduled_at_ms,
+        "attempt": job.attempt,
+        "reschedule_in_ms": job.reschedule_in_ms,
+        "eligible_at_ms": job.eligible_at_ms,
         "work_items": job.work_items,
         "running": running,
         "seq": job.seq,
@@ -821,6 +1288,8 @@ impl Module for JobsModule {
                     .unwrap_or_else(PoisonError::into_inner)
                     .events
                     .len();
+                let (battery_source, connectivity_source, conn, constraints) =
+                    evaluate_host_constraints(host);
                 Ok(json!({
                     "module": MODULE_ID,
                     "profile": self.profile.as_str(),
@@ -831,6 +1300,18 @@ impl Module for JobsModule {
                     "events": events,
                     "can_schedule_exact_alarms": true,
                     "auto_run": false,
+                    "battery_source": battery_source,
+                    "connectivity_source": connectivity_source,
+                    "connectivity": {
+                        "source": connectivity_source,
+                        "connected": conn.connected,
+                        "offline": conn.offline,
+                        "internet": conn.internet,
+                        "validated": conn.validated,
+                        "not_metered": conn.not_metered,
+                        "not_roaming": conn.not_roaming,
+                    },
+                    "constraints": constraints,
                 }))
             }
             "list" => {
@@ -842,6 +1323,9 @@ impl Module for JobsModule {
                         "`kind` must be one of \"all\", \"jobs\", \"alarms\", got {kind:?}"
                     )));
                 }
+                let conn = host.connectivity_snapshot();
+                let battery = read_battery_snapshot(host);
+                let now_ms = crate::intents::now_ms();
                 let jobs = if matches!(kind, "all" | "jobs") {
                     let guard = state.jobs.lock().unwrap_or_else(PoisonError::into_inner);
                     let bind_guard = state.bind.lock().unwrap_or_else(PoisonError::into_inner);
@@ -855,7 +1339,7 @@ impl Module for JobsModule {
                                 j.namespace.as_deref(),
                                 j.id(),
                             );
-                            job_to_json(j, running)
+                            job_to_json(j, running, conn, battery.as_ref(), now_ms)
                         })
                         .collect::<Vec<_>>()
                 } else {
@@ -880,10 +1364,15 @@ impl Module for JobsModule {
                 }))
             }
             "run" => {
-                validate_args_object(op, args, &["job_id", "namespace", "package", "timeout_ms"])?;
+                validate_args_object(
+                    op,
+                    args,
+                    &["job_id", "namespace", "package", "timeout_ms", "force"],
+                )?;
                 let job_id = required_i32(args, "job_id")?;
                 let namespace = namespace_filter(args)?;
                 let package = optional_str(args, "package")?;
+                let force = parse_force_arg(args)?;
                 let timeout_ms = optional_u64(args, "timeout_ms")?
                     .unwrap_or(crate::job_bind::DEFAULT_START_TIMEOUT_MS)
                     .clamp(1, crate::job_bind::MAX_EXEC_TIMEOUT_MS);
@@ -906,7 +1395,42 @@ impl Module for JobsModule {
                         }
                     }
                 };
-                let (exec_id, _waiter) = crate::job_bind::plan_run(host, &state.bind, &record)?;
+                let conn = host.connectivity_snapshot();
+                let battery = read_battery_snapshot(host);
+                let now_ms = crate::intents::now_ms();
+                let eval = evaluate_job_constraints(
+                    conn,
+                    battery.as_ref(),
+                    &record,
+                    now_ms,
+                    &force,
+                );
+                if !eval.unforced_unsatisfied.is_empty() || !eval.unforced_unknown.is_empty() {
+                    let mut parts = Vec::new();
+                    if !eval.unforced_unsatisfied.is_empty() {
+                        parts.push(format!("unsatisfied={:?}", eval.unforced_unsatisfied));
+                    }
+                    if !eval.unforced_unknown.is_empty() {
+                        parts.push(format!("unknown={:?}", eval.unforced_unknown));
+                    }
+                    return Err(ServiceError::ConstraintUnsatisfied {
+                        detail: format!(
+                            "job {} ({}/{}) has unmet constraints: {}",
+                            job_id,
+                            record.facts.service_package,
+                            record.facts.service_class,
+                            parts.join(", ")
+                        ),
+                        unsatisfied: eval.unforced_unsatisfied,
+                        unknown: eval.unforced_unknown,
+                    });
+                }
+                let (exec_id, _waiter) = crate::job_bind::plan_run_with_constraints(
+                    host,
+                    &state.bind,
+                    &record,
+                    eval.context,
+                )?;
                 Ok(json!({
                     "_pending_exec_id": exec_id,
                     "_kind": "run",
@@ -1292,6 +1816,7 @@ mod tests {
     use super::*;
     use crate::alarm_manager::{ACTION_NEXT_ALARM_CLOCK_CHANGED, MIN_INTERVAL_MS};
     use crate::ams::IntentFacts;
+    use crate::connectivity::{CAP_NOT_CONGESTED, TRANSPORT_WIFI};
     use crate::job_info::JobInfoFacts;
     use crate::module::ModuleRegistry;
     use crate::pending_intent::{FLAG_IMMUTABLE, FLAG_MUTABLE};
@@ -1486,6 +2011,9 @@ mod tests {
                 work_items: 0,
                 scheduled_at_ms: 1_000,
                 seq: 0,
+                attempt: 0,
+                reschedule_in_ms: None,
+                eligible_at_ms: None,
             },
             false,
         );
@@ -2183,6 +2711,9 @@ mod tests {
                 work_items: 0,
                 scheduled_at_ms: 1_000,
                 seq: 0,
+                attempt: 0,
+                reschedule_in_ms: None,
+                eligible_at_ms: None,
             },
             false,
         );
@@ -2264,6 +2795,9 @@ mod tests {
                 work_items: 0,
                 scheduled_at_ms: 2_000,
                 seq: 0,
+                attempt: 0,
+                reschedule_in_ms: None,
+                eligible_at_ms: None,
             },
             false,
         );
@@ -2791,6 +3325,9 @@ mod tests {
                 work_items: 0,
                 scheduled_at_ms: 1_000,
                 seq: 0,
+                attempt: 0,
+                reschedule_in_ms: None,
+                eligible_at_ms: None,
             },
             false,
         );
@@ -3449,6 +3986,105 @@ mod tests {
     }
 
     #[test]
+    fn late_start_timeout_stop_ack_with_reschedule_records_backoff_once() {
+        let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
+        setup_job_exec_fixture(&mut host, &mut registry, &pkg, uid, 62);
+        reschedule_copy(&host, 62, 63, None);
+        let jobs = host.job_state().unwrap();
+        {
+            let mut guard = jobs.lock().unwrap();
+            let job = guard.jobs.iter_mut().find(|j| j.id() == 63).unwrap();
+            job.facts.initial_backoff_ms = 10_000;
+            job.facts.backoff_policy = crate::job_scheduler::BACKOFF_POLICY_LINEAR;
+        }
+        let (exec_a, _token, _job_service, cb_a) =
+            plan_and_bind(&mut host, &mut registry, json!({"job_id": 62}), 0x95);
+        call_job_callback_bool(&mut host, cb_a, crate::job_bind::CODE_CB_ACK_START, 62, true);
+        assert_eq!(
+            finalize_exec(&mut host, exec_a, "run", false, false).unwrap()["outcome"],
+            "running"
+        );
+
+        let plan_b = registry
+            .control(&mut host, MODULE_ID, "run", &json!({"job_id": 63}))
+            .unwrap();
+        let exec_b = plan_b["_pending_exec_id"].as_u64().unwrap();
+        let start_b = host.take_deliveries();
+        let cb_b = read_start_or_stop_params(&start_b[0])
+            .field(5)
+            .and_then(crate::value::Value::as_binder)
+            .unwrap();
+        let err = finalize_exec(&mut host, exec_b, "run", true, false).unwrap_err();
+        assert_eq!(err.code(), crate::error::codes::JOB_START_TIMEOUT);
+        let _ = host.take_deliveries();
+        {
+            let guard = jobs.lock().unwrap();
+            let pending = guard.get(uid, None, 63).unwrap();
+            assert_eq!(pending.attempt, 0);
+            assert_eq!(pending.reschedule_in_ms, None);
+        }
+
+        let before = crate::intents::now_ms();
+        call_job_callback_bool(&mut host, cb_b, crate::job_bind::CODE_CB_ACK_STOP, 63, true);
+        {
+            let guard = jobs.lock().unwrap();
+            let pending = guard.get(uid, None, 63).unwrap();
+            assert_eq!(pending.attempt, 1);
+            assert_eq!(pending.reschedule_in_ms, Some(10_000));
+            assert!(pending.eligible_at_ms.unwrap() >= before + 10_000);
+        }
+
+        let events = registry
+            .control(&mut host, MODULE_ID, "events", &json!({}))
+            .unwrap();
+        let for_63: Vec<_> = events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["job_id"] == 63)
+            .collect();
+        assert_eq!(for_63.len(), 1);
+        assert_eq!(for_63[0]["outcome"], "timeout");
+    }
+
+    #[test]
+    fn forced_run_that_times_out_keeps_its_constraint_context() {
+        let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
+        setup_job_exec_fixture(&mut host, &mut registry, &pkg, uid, 210);
+        {
+            let jobs = host.job_state().unwrap();
+            let mut guard = jobs.lock().unwrap();
+            let job = guard.jobs.iter_mut().find(|j| j.id() == 210).unwrap();
+            job.facts.has_network_request = true;
+            job.facts.required_network_capabilities =
+                (1i64 << CAP_INTERNET) | (1i64 << CAP_VALIDATED);
+        }
+        let (exec_id, _token, _js, _cb) = plan_and_bind(
+            &mut host,
+            &mut registry,
+            json!({"job_id": 210, "force": ["connectivity"]}),
+            0x96,
+        );
+        let err = finalize_exec(&mut host, exec_id, "run", true, false).unwrap_err();
+        assert_eq!(err.code(), crate::error::codes::JOB_START_TIMEOUT);
+
+        let events = registry
+            .control(&mut host, MODULE_ID, "events", &json!({}))
+            .unwrap();
+        let timeout = events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["job_id"] == 210 && e["outcome"] == "timeout")
+            .unwrap();
+        assert_eq!(timeout["forced"], json!(["connectivity"]));
+        assert_eq!(timeout["constraints"]["forced"], json!(["connectivity"]));
+        assert_eq!(timeout["constraints"]["unsatisfied"], json!(["connectivity"]));
+        assert_eq!(timeout["battery_source"], "none");
+        assert_eq!(timeout["connectivity_source"], "core");
+    }
+
+    #[test]
     fn completion_only_removes_the_schedule_generation_that_ran() {
         let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
         setup_job_exec_fixture(&mut host, &mut registry, &pkg, uid, 70);
@@ -3814,5 +4450,568 @@ mod tests {
             .control(&mut host, MODULE_ID, "status", &json!({}))
             .unwrap();
         assert_eq!(status["running_jobs"], 1);
+    }
+
+    fn make_record(pkg: &str, uid: i32, id: i32, facts: JobInfoFacts) -> JobRecord {
+        JobRecord {
+            namespace: None,
+            uid,
+            package: pkg.to_string(),
+            facts,
+            raw: Vec::new(),
+            work_items: 0,
+            scheduled_at_ms: 1_000,
+            seq: 1,
+            attempt: 0,
+            reschedule_in_ms: None,
+            eligible_at_ms: None,
+        }
+    }
+
+    #[test]
+    fn constraint_evaluator_truth_table_covers_connectivity_battery_deadline_and_force() {
+        let core_up = ConnectivitySnapshot {
+            source: ConnectivitySource::CoreDefault,
+            connected: true,
+            offline: false,
+            capabilities_bits: crate::connectivity::capabilities_bits_for(false),
+            transport_bits: 1i64 << TRANSPORT_WIFI,
+            internet: true,
+            validated: false,
+            not_metered: true,
+            not_roaming: true,
+        };
+        let net_online = ConnectivitySnapshot {
+            source: ConnectivitySource::NetworkModule,
+            connected: true,
+            offline: false,
+            capabilities_bits: crate::connectivity::capabilities_bits_for(true),
+            transport_bits: 1i64 << TRANSPORT_WIFI,
+            internet: true,
+            validated: true,
+            not_metered: true,
+            not_roaming: true,
+        };
+        let net_offline = ConnectivitySnapshot {
+            source: ConnectivitySource::NetworkModule,
+            connected: false,
+            offline: true,
+            capabilities_bits: 0,
+            transport_bits: 0,
+            internet: false,
+            validated: false,
+            not_metered: false,
+            not_roaming: false,
+        };
+
+        let net_job = make_record(
+            "dev.acos.app",
+            10001,
+            1,
+            JobInfoFacts {
+                id: 1,
+                service_package: "dev.acos.app".into(),
+                service_class: "dev.acos.app.Job".into(),
+                has_network_request: true,
+                required_network_capabilities: (1i64 << CAP_INTERNET)
+                    | (1i64 << CAP_VALIDATED)
+                    | (1i64 << CAP_NOT_METERED)
+                    | (1i64 << CAP_NOT_ROAMING),
+                ..JobInfoFacts::default()
+            },
+        );
+
+        let e_core = evaluate_job_constraints(core_up, None, &net_job, 2_000, &ForceSelection::None);
+        assert_eq!(e_core.context.unsatisfied, vec!["connectivity"]);
+        assert_eq!(e_core.context.satisfied, vec!["unmetered", "not_roaming"]);
+        assert_eq!(e_core.unforced_unsatisfied, vec!["connectivity"]);
+        assert!(!e_core.context.provide_network);
+
+        let e_offline =
+            evaluate_job_constraints(net_offline, None, &net_job, 2_000, &ForceSelection::None);
+        assert_eq!(
+            e_offline.context.unsatisfied,
+            vec!["connectivity", "unmetered", "not_roaming"]
+        );
+        assert!(!e_offline.context.provide_network);
+
+        let e_online =
+            evaluate_job_constraints(net_online, None, &net_job, 2_000, &ForceSelection::None);
+        assert!(e_online.context.unsatisfied.is_empty());
+        assert_eq!(
+            e_online.context.satisfied,
+            vec!["connectivity", "unmetered", "not_roaming"]
+        );
+        assert!(e_online.context.provide_network);
+
+        let e_forced_named = evaluate_job_constraints(
+            core_up,
+            None,
+            &net_job,
+            2_000,
+            &ForceSelection::Named(vec!["connectivity".into()]),
+        );
+        assert!(e_forced_named.unforced_unsatisfied.is_empty());
+        assert_eq!(e_forced_named.context.forced, vec!["connectivity"]);
+        assert!(!e_forced_named.context.provide_network);
+
+        let bat_job = make_record(
+            "dev.acos.app",
+            10001,
+            2,
+            JobInfoFacts {
+                id: 2,
+                service_package: "dev.acos.app".into(),
+                service_class: "dev.acos.app.Job".into(),
+                constraint_flags: CONSTRAINT_CHARGING
+                    | CONSTRAINT_BATTERY_NOT_LOW
+                    | CONSTRAINT_DEVICE_IDLE
+                    | CONSTRAINT_STORAGE_NOT_LOW,
+                ..JobInfoFacts::default()
+            },
+        );
+
+        let e_bat_off =
+            evaluate_job_constraints(core_up, None, &bat_job, 2_000, &ForceSelection::None);
+        assert_eq!(
+            e_bat_off.context.unknown,
+            vec!["charging", "battery_not_low", "device_idle", "storage_not_low"]
+        );
+        assert_eq!(e_bat_off.unforced_unknown.len(), 4);
+        assert_eq!(e_bat_off.context.battery_source, "none");
+
+        let e_bat_forced =
+            evaluate_job_constraints(core_up, None, &bat_job, 2_000, &ForceSelection::All);
+        assert!(e_bat_forced.unforced_unknown.is_empty());
+        assert_eq!(
+            e_bat_forced.context.forced,
+            vec!["charging", "battery_not_low", "device_idle", "storage_not_low"]
+        );
+
+        let bat_bad = BatteryState {
+            charging: false,
+            level: 10,
+            idle: false,
+            storage_low: true,
+            ..BatteryState::default()
+        };
+        let e_bat_unsat = evaluate_job_constraints(
+            core_up,
+            Some(&bat_bad),
+            &bat_job,
+            2_000,
+            &ForceSelection::None,
+        );
+        assert_eq!(
+            e_bat_unsat.context.unsatisfied,
+            vec!["charging", "battery_not_low", "device_idle", "storage_not_low"]
+        );
+        assert!(e_bat_unsat.context.unknown.is_empty());
+        assert_eq!(e_bat_unsat.context.battery_source, "system.battery");
+
+        let bat_good = BatteryState {
+            charging: true,
+            level: 90,
+            idle: true,
+            storage_low: false,
+            ..BatteryState::default()
+        };
+        let e_bat_sat = evaluate_job_constraints(
+            core_up,
+            Some(&bat_good),
+            &bat_job,
+            2_000,
+            &ForceSelection::None,
+        );
+        assert_eq!(
+            e_bat_sat.context.satisfied,
+            vec!["charging", "battery_not_low", "device_idle", "storage_not_low"]
+        );
+        assert!(e_bat_sat.blocked_by.is_empty());
+
+        let deadline_job = make_record(
+            "dev.acos.app",
+            10001,
+            3,
+            JobInfoFacts {
+                id: 3,
+                service_package: "dev.acos.app".into(),
+                service_class: "dev.acos.app.Job".into(),
+                has_network_request: true,
+                required_network_capabilities: (1i64 << CAP_INTERNET) | (1i64 << CAP_VALIDATED),
+                constraint_flags: CONSTRAINT_CHARGING,
+                has_late_constraint: true,
+                max_execution_delay_ms: 500,
+                ..JobInfoFacts::default()
+            },
+        );
+        let e_before_deadline =
+            evaluate_job_constraints(core_up, None, &deadline_job, 1_200, &ForceSelection::None);
+        assert!(!e_before_deadline.context.deadline_overridden);
+        assert_eq!(e_before_deadline.blocked_by, vec!["connectivity", "charging"]);
+
+        let e_after_deadline =
+            evaluate_job_constraints(core_up, None, &deadline_job, 1_600, &ForceSelection::None);
+        assert!(e_after_deadline.context.deadline_overridden);
+        assert!(e_after_deadline.blocked_by.is_empty());
+        assert!(e_after_deadline.unforced_unsatisfied.is_empty());
+        assert!(e_after_deadline.unforced_unknown.is_empty());
+    }
+
+    fn online_snapshot() -> ConnectivitySnapshot {
+        ConnectivitySnapshot {
+            source: ConnectivitySource::NetworkModule,
+            connected: true,
+            offline: false,
+            capabilities_bits: crate::connectivity::capabilities_bits_for(true),
+            transport_bits: 1i64 << TRANSPORT_WIFI,
+            internet: true,
+            validated: true,
+            not_metered: true,
+            not_roaming: true,
+        }
+    }
+
+    fn network_job(id: i32, required: i64, forbidden: i64, transports: i64) -> JobRecord {
+        make_record(
+            "dev.acos.app",
+            10001,
+            id,
+            JobInfoFacts {
+                id,
+                service_package: "dev.acos.app".into(),
+                service_class: "dev.acos.app.Job".into(),
+                has_network_request: true,
+                required_network_capabilities: required,
+                forbidden_network_capabilities: forbidden,
+                required_network_transports: transports,
+                ..JobInfoFacts::default()
+            },
+        )
+    }
+
+    #[test]
+    fn connectivity_checks_every_required_forbidden_and_transport_bit() {
+        let online = online_snapshot();
+        let base = (1i64 << CAP_INTERNET) | (1i64 << CAP_VALIDATED);
+
+        let congested = ConnectivitySnapshot {
+            capabilities_bits: online.capabilities_bits & !(1i64 << CAP_NOT_CONGESTED),
+            ..online
+        };
+        let wants_uncongested = network_job(1, base | (1i64 << CAP_NOT_CONGESTED), 0, 0);
+        let e = evaluate_job_constraints(online, None, &wants_uncongested, 2_000, &ForceSelection::None);
+        assert_eq!(e.context.satisfied, vec!["connectivity"]);
+        assert!(e.context.provide_network);
+        let e = evaluate_job_constraints(congested, None, &wants_uncongested, 2_000, &ForceSelection::None);
+        assert_eq!(e.context.unsatisfied, vec!["connectivity"]);
+        assert_eq!(e.unforced_unsatisfied, vec!["connectivity"]);
+        assert!(!e.context.provide_network);
+
+        let wants_mms = network_job(2, base | 1i64, 0, 0);
+        let e = evaluate_job_constraints(online, None, &wants_mms, 2_000, &ForceSelection::None);
+        assert_eq!(e.context.unsatisfied, vec!["connectivity"]);
+
+        let forbids_not_vpn = network_job(3, base, 1i64 << crate::connectivity::CAP_NOT_VPN, 0);
+        let e = evaluate_job_constraints(online, None, &forbids_not_vpn, 2_000, &ForceSelection::None);
+        assert_eq!(e.context.unsatisfied, vec!["connectivity"]);
+
+        let cellular_only = network_job(4, base, 0, 1i64);
+        let e = evaluate_job_constraints(online, None, &cellular_only, 2_000, &ForceSelection::None);
+        assert_eq!(e.context.unsatisfied, vec!["connectivity"]);
+        assert!(!e.context.provide_network);
+
+        let cellular_or_wifi = network_job(5, base, 0, 1i64 | (1i64 << TRANSPORT_WIFI));
+        let e = evaluate_job_constraints(online, None, &cellular_or_wifi, 2_000, &ForceSelection::None);
+        assert_eq!(e.context.satisfied, vec!["connectivity"]);
+    }
+
+    #[test]
+    fn opaque_network_request_is_unknown_and_needs_force() {
+        let online = online_snapshot();
+        let mut job = network_job(1, 0, 0, 0);
+        job.facts.network_request_opaque = true;
+        let e = evaluate_job_constraints(online, None, &job, 2_000, &ForceSelection::None);
+        assert_eq!(e.context.unknown, vec!["connectivity"]);
+        assert!(e.context.satisfied.is_empty());
+        assert_eq!(e.unforced_unknown, vec!["connectivity"]);
+        assert!(!e.context.provide_network);
+
+        let forced = evaluate_job_constraints(
+            online,
+            None,
+            &job,
+            2_000,
+            &ForceSelection::Named(vec!["connectivity".into()]),
+        );
+        assert!(forced.unforced_unknown.is_empty());
+        assert_eq!(forced.context.forced, vec!["connectivity"]);
+        assert!(!forced.context.provide_network);
+    }
+
+    #[test]
+    fn zero_override_deadline_overrides_blockers() {
+        let online = online_snapshot();
+        let job = make_record(
+            "dev.acos.app",
+            10001,
+            1,
+            JobInfoFacts {
+                id: 1,
+                service_package: "dev.acos.app".into(),
+                service_class: "dev.acos.app.Job".into(),
+                constraint_flags: CONSTRAINT_CHARGING,
+                has_late_constraint: true,
+                max_execution_delay_ms: 0,
+                ..JobInfoFacts::default()
+            },
+        );
+        let unplugged = BatteryState {
+            charging: false,
+            level: 90,
+            ..BatteryState::default()
+        };
+        let e = evaluate_job_constraints(online, Some(&unplugged), &job, 1_000, &ForceSelection::None);
+        assert_eq!(e.deadline_at_ms, Some(1_000));
+        assert!(e.context.deadline_overridden);
+        assert_eq!(e.context.unsatisfied, vec!["charging"]);
+        assert!(e.blocked_by.is_empty());
+        assert!(e.unforced_unsatisfied.is_empty());
+        assert!(e.context.forced.is_empty());
+    }
+
+    #[test]
+    fn failure_retry_drops_the_original_deadline_override() {
+        let online = online_snapshot();
+        let unplugged = BatteryState {
+            charging: false,
+            level: 90,
+            ..BatteryState::default()
+        };
+        let mut state = JobState::new();
+        state.schedule(
+            make_record(
+                "dev.acos.app",
+                10001,
+                1,
+                JobInfoFacts {
+                    id: 1,
+                    service_package: "dev.acos.app".into(),
+                    service_class: "dev.acos.app.Job".into(),
+                    constraint_flags: CONSTRAINT_CHARGING,
+                    has_late_constraint: true,
+                    max_execution_delay_ms: 500,
+                    initial_backoff_ms: 10_000,
+                    ..JobInfoFacts::default()
+                },
+            ),
+            false,
+        );
+        let first = state.get(10001, None, 1).unwrap().clone();
+        assert_eq!(first.attempt, 0);
+        let e = evaluate_job_constraints(online, Some(&unplugged), &first, 2_000, &ForceSelection::None);
+        assert!(e.context.deadline_overridden);
+        assert!(e.unforced_unsatisfied.is_empty());
+
+        let outcome = state
+            .record_reschedule(10001, None, 1, first.seq, 2_000)
+            .unwrap();
+        assert_eq!(outcome.attempt, 1);
+        let retry = state.get(10001, None, 1).unwrap().clone();
+        let later = outcome.eligible_at_ms + 1;
+        let e = evaluate_job_constraints(online, Some(&unplugged), &retry, later, &ForceSelection::None);
+        assert!(!e.context.deadline_overridden);
+        assert_eq!(e.deadline_at_ms, None);
+        assert_eq!(e.blocked_by, vec!["charging"]);
+        assert_eq!(e.unforced_unsatisfied, vec!["charging"]);
+    }
+
+    #[test]
+    fn run_rejects_unsatisfied_without_binding_and_honors_force_labels_and_unknown_force_rejection() {
+        let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
+        setup_job_exec_fixture(&mut host, &mut registry, &pkg, uid, 200);
+        {
+            let jobs = host.job_state().unwrap();
+            let mut guard = jobs.lock().unwrap();
+            let job = guard.jobs.iter_mut().find(|j| j.id() == 200).unwrap();
+            job.facts.has_network_request = true;
+            job.facts.required_network_capabilities =
+                (1i64 << CAP_INTERNET) | (1i64 << CAP_VALIDATED);
+            job.facts.extras_strings.push((
+                "EXTRA_WORK_SPEC_ID".to_string(),
+                "wm-spec-abc".to_string(),
+            ));
+        }
+
+        let status = registry
+            .control(&mut host, MODULE_ID, "status", &json!({}))
+            .unwrap();
+        assert_eq!(status["battery_source"], "none");
+        assert_eq!(status["connectivity_source"], "core");
+
+        let listed = registry
+            .control(&mut host, MODULE_ID, "list", &json!({"kind": "jobs"}))
+            .unwrap();
+        assert_eq!(listed["jobs"][0]["blocked_by"], json!(["connectivity"]));
+        assert_eq!(
+            listed["jobs"][0]["constraints"]["unsatisfied"],
+            json!(["connectivity"])
+        );
+        assert_eq!(listed["jobs"][0]["work_spec_id"], "wm-spec-abc");
+        assert_eq!(listed["jobs"][0]["battery_source"], "none");
+        assert_eq!(listed["jobs"][0]["connectivity_source"], "core");
+
+        let bad_force = registry
+            .control(
+                &mut host,
+                MODULE_ID,
+                "run",
+                &json!({"job_id": 200, "force": ["bogus_constraint"]}),
+            )
+            .unwrap_err();
+        assert!(matches!(bad_force, ServiceError::ModuleRejected { .. }));
+
+        let unsat_err = registry
+            .control(&mut host, MODULE_ID, "run", &json!({"job_id": 200}))
+            .unwrap_err();
+        assert_eq!(unsat_err.code(), crate::error::codes::CONSTRAINT_UNSATISFIED);
+        assert!(host.take_deliveries().is_empty());
+
+        let (exec_id, _token, _js, cb) = plan_and_bind(
+            &mut host,
+            &mut registry,
+            json!({"job_id": 200, "force": ["connectivity"]}),
+            0x91,
+        );
+        call_job_callback_bool(&mut host, cb, crate::job_bind::CODE_CB_ACK_START, 200, false);
+        let reply = finalize_exec(&mut host, exec_id, "run", false, false).unwrap();
+        assert_eq!(reply["ran"], true);
+        assert_eq!(reply["forced"], json!(["connectivity"]));
+        assert_eq!(reply["constraints"]["forced"], json!(["connectivity"]));
+        assert_eq!(reply["constraints"]["unsatisfied"], json!(["connectivity"]));
+        assert_eq!(reply["battery_source"], "none");
+        assert_eq!(reply["connectivity_source"], "core");
+
+        let events = registry
+            .control(&mut host, MODULE_ID, "events", &json!({}))
+            .unwrap();
+        assert_eq!(events["events"][0]["forced"], json!(["connectivity"]));
+    }
+
+    #[test]
+    fn backoff_reschedule_and_periodic_rearm_end_to_end() {
+        let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
+        setup_job_exec_fixture(&mut host, &mut registry, &pkg, uid, 300);
+        {
+            let jobs = host.job_state().unwrap();
+            let mut guard = jobs.lock().unwrap();
+            let job = guard.jobs.iter_mut().find(|j| j.id() == 300).unwrap();
+            job.facts.initial_backoff_ms = 10_000;
+            job.facts.backoff_policy = crate::job_scheduler::BACKOFF_POLICY_LINEAR;
+            job.facts.min_latency_ms = 0;
+            job.facts.has_early_constraint = false;
+        }
+
+        let (exec1, _token, _js, cb1) =
+            plan_and_bind(&mut host, &mut registry, json!({"job_id": 300}), 0x92);
+        call_job_callback_bool(&mut host, cb1, crate::job_bind::CODE_CB_ACK_START, 300, true);
+        call_job_callback_bool(&mut host, cb1, crate::job_bind::CODE_CB_JOB_FINISHED, 300, true);
+        let run1 = finalize_exec(&mut host, exec1, "run", false, false).unwrap();
+        assert_eq!(run1["outcome"], "rescheduled");
+        assert_eq!(run1["attempt"], 1);
+        assert_eq!(run1["reschedule_in_ms"], 10_000);
+        assert!(run1["eligible_at_ms"].as_u64().is_some());
+
+        let list1 = registry
+            .control(&mut host, MODULE_ID, "list", &json!({"kind": "jobs"}))
+            .unwrap();
+        assert_eq!(list1["jobs"][0]["attempt"], 1);
+        assert_eq!(list1["jobs"][0]["reschedule_in_ms"], 10_000);
+
+        let (exec2, cb2) = start_on_shared_binding_or_new(&mut host, &mut registry, 300, 0x93);
+        call_job_callback_bool(&mut host, cb2, crate::job_bind::CODE_CB_ACK_START, 300, true);
+        let run2_ongoing = finalize_exec(&mut host, exec2, "run", false, false).unwrap();
+        assert_eq!(run2_ongoing["outcome"], "running");
+        call_job_callback_bool(&mut host, cb2, crate::job_bind::CODE_CB_JOB_FINISHED, 300, true);
+        let _ = host.take_deliveries();
+
+        let list2 = registry
+            .control(&mut host, MODULE_ID, "list", &json!({"kind": "jobs"}))
+            .unwrap();
+        assert_eq!(list2["jobs"][0]["attempt"], 2);
+        assert_eq!(list2["jobs"][0]["reschedule_in_ms"], 20_000);
+
+        let events = registry
+            .control(&mut host, MODULE_ID, "events", &json!({}))
+            .unwrap();
+        let last_event = events["events"].as_array().unwrap().last().unwrap();
+        assert_eq!(last_event["outcome"], "rescheduled");
+        assert_eq!(last_event["attempt"], 2);
+        assert_eq!(last_event["reschedule_in_ms"], 20_000);
+
+        reschedule_copy(&host, 300, 301, None);
+        {
+            let jobs = host.job_state().unwrap();
+            let mut guard = jobs.lock().unwrap();
+            let periodic = guard.jobs.iter_mut().find(|j| j.id() == 301).unwrap();
+            periodic.facts.periodic = true;
+            periodic.facts.interval_ms = 900_000;
+            periodic.facts.flex_ms = 900_000;
+            periodic.attempt = 2;
+        }
+        let (exec_p, _tok_p, _js_p, cb_p) =
+            plan_and_bind(&mut host, &mut registry, json!({"job_id": 301}), 0x94);
+        call_job_callback_bool(&mut host, cb_p, crate::job_bind::CODE_CB_ACK_START, 301, false);
+        let run_p = finalize_exec(&mut host, exec_p, "run", false, false).unwrap();
+        assert_eq!(run_p["outcome"], "finished");
+        assert_eq!(run_p["rearmed"], true);
+        assert_eq!(run_p["attempt"], 0);
+        assert!(run_p["next_eligible_at_ms"].as_u64().is_some());
+
+        let list_p = registry
+            .control(&mut host, MODULE_ID, "list", &json!({"kind": "jobs"}))
+            .unwrap();
+        let p_entry = list_p["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["id"] == 301)
+            .unwrap();
+        assert_eq!(p_entry["attempt"], 0);
+        assert!(p_entry["eligible_at_ms"].as_u64().is_some());
+    }
+
+    fn start_on_shared_binding_or_new(
+        host: &mut ServiceHost,
+        registry: &mut ModuleRegistry,
+        job_id: i32,
+        binder_tag: u64,
+    ) -> (u64, BinderId) {
+        let _ = host.take_deliveries();
+        let res = registry
+            .control(host, MODULE_ID, "run", &json!({"job_id": job_id}))
+            .unwrap();
+        let exec_id = res["_pending_exec_id"].as_u64().unwrap();
+        let deliveries = host.take_deliveries();
+        if let Some(bind_delivery) = deliveries.iter().find(|d| d.method == "scheduleBindService") {
+            let mut p = bind_delivery.data.clone();
+            p.set_data_position(0);
+            p.enforce_interface(crate::service_bind::APP_THREAD).unwrap();
+            let token = p.read_strong_binder().unwrap().unwrap();
+            let job_service = BinderId(crate::host::GUEST_BINDER_TAG | binder_tag);
+            publish_job_service(host, token, job_service);
+            let _ = host.take_deliveries();
+        }
+        let cb = BinderId(
+            host.job_bind_state()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .execs
+                .get(&exec_id)
+                .unwrap()
+                .callback_binder,
+        );
+        (exec_id, cb)
     }
 }
