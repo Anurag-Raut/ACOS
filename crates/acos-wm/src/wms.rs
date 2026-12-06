@@ -1960,6 +1960,11 @@ pub fn merged_configuration_for_task(
     override_config.screen_height_dp = task_h_dp;
     override_config.compat_screen_width_dp = task_w_dp;
     override_config.compat_screen_height_dp = task_h_dp;
+    if task.windowing_mode == crate::display::WINDOWING_MODE_FREEFORM {
+        override_config.smallest_screen_width_dp = task_w_dp.min(task_h_dp);
+        override_config.compat_smallest_screen_width_dp = task_w_dp.min(task_h_dp);
+        override_config.orientation = if task_w_dp <= task_h_dp { 1 } else { 2 };
+    }
     override_config.window_configuration = WindowConfiguration {
         bounds: task.bounds,
         app_bounds: Some(task.app_bounds),
@@ -2705,6 +2710,120 @@ mod tests {
         assert_eq!(wm.focused_task(), None);
         assert_eq!(wm.task_activity(DEFAULT_TASK_ID + 1), None);
         assert_eq!(wm.split_focus_change_at(PointI::new(500, 2000)), None);
+    }
+
+    #[test]
+    fn freeform_task_recomputes_smallest_width_and_routes_taps_inside_its_rect() {
+        use crate::codec::ParcelCodec;
+        use crate::display::{WINDOWING_MODE_FREEFORM, WINDOWING_MODE_FULLSCREEN};
+
+        let display = DisplaySpec::reference_with_insets(InsetsMode::Report);
+        let mut wm = WindowManager::new(display);
+        let (sess, _) = wm.open_session(None);
+        let win = wm
+            .add_to_display_as_user(sess, BinderId(0x10), app_params(), 0)
+            .unwrap()
+            .window;
+        let full = wm.relayout(sess, win, app_params(), 1).unwrap();
+        let mut full_parcel = acos_parcel::Parcel::new();
+        full.merged_configuration.write_to_parcel(&mut full_parcel).unwrap();
+        let full_bytes = full_parcel.marshall();
+
+        let rect = display
+            .validate_freeform_bounds(RectI::new(120, 200, 720, 1000))
+            .unwrap();
+        let task = wm.set_task_bounds(DEFAULT_TASK_ID, rect, WINDOWING_MODE_FREEFORM);
+        assert!(task.is_multi_window());
+        assert_eq!(task.bounds, RectI::new(120, 200, 720, 1000));
+        assert_eq!(task.app_bounds, RectI::new(120, 200, 720, 1000));
+
+        let relayout = wm.relayout(sess, win, app_params(), 2).unwrap();
+        assert_eq!(relayout.frames.frame, RectI::new(120, 200, 720, 1000));
+        let ov = &relayout.merged_configuration.override_config;
+        assert_eq!(ov.window_configuration.windowing_mode, WINDOWING_MODE_FREEFORM);
+        assert_eq!(ov.window_configuration.bounds, RectI::new(120, 200, 720, 1000));
+        assert_eq!(
+            ov.window_configuration.app_bounds,
+            Some(RectI::new(120, 200, 720, 1000))
+        );
+        assert_eq!(ov.screen_width_dp, 229);
+        assert_eq!(ov.screen_height_dp, 305);
+        assert_eq!(ov.smallest_screen_width_dp, 229);
+        assert_eq!(ov.compat_smallest_screen_width_dp, 229);
+        assert_ne!(
+            ov.smallest_screen_width_dp,
+            relayout.merged_configuration.global.smallest_screen_width_dp
+        );
+        assert_eq!(
+            relayout.merged_configuration.merged.smallest_screen_width_dp,
+            229
+        );
+        assert_eq!(ov.orientation, 1);
+        assert_eq!(
+            relayout.merged_configuration.global.window_configuration.windowing_mode,
+            WINDOWING_MODE_FULLSCREEN
+        );
+
+        assert_eq!(wm.hit_test(PointI::new(400, 600)), Some(win));
+        assert_eq!(wm.hit_test(PointI::new(60, 600)), None);
+        assert_eq!(wm.hit_test(PointI::new(400, 1500)), None);
+
+        let moved = display
+            .validate_freeform_bounds(RectI::new(240, 500, 960, 1500))
+            .unwrap();
+        wm.set_task_bounds(DEFAULT_TASK_ID, moved, WINDOWING_MODE_FREEFORM);
+        let relayout = wm.relayout(sess, win, app_params(), 3).unwrap();
+        assert_eq!(relayout.frames.frame, moved);
+        let ov = &relayout.merged_configuration.override_config;
+        assert_eq!((ov.screen_width_dp, ov.screen_height_dp), (274, 381));
+        assert_eq!(ov.smallest_screen_width_dp, 274);
+        assert_eq!(wm.hit_test(PointI::new(400, 600)), Some(win));
+        assert_eq!(wm.hit_test(PointI::new(400, 300)), None);
+
+        let landscape = display
+            .validate_freeform_bounds(RectI::new(0, 0, 1080, 700))
+            .unwrap();
+        let task = wm.set_task_bounds(DEFAULT_TASK_ID, landscape, WINDOWING_MODE_FREEFORM);
+        assert_eq!(task.app_bounds, RectI::new(0, 0, 1080, 700));
+        let relayout = wm.relayout(sess, win, app_params(), 5).unwrap();
+        let ov = &relayout.merged_configuration.override_config;
+        assert_eq!((ov.screen_width_dp, ov.screen_height_dp), (411, 267));
+        assert_eq!(ov.smallest_screen_width_dp, 267);
+        assert_eq!(ov.orientation, 2);
+
+        wm.clear_task_bounds(DEFAULT_TASK_ID);
+        let restored = wm.relayout(sess, win, app_params(), 6).unwrap();
+        assert_eq!(restored.frames.frame, RectI::new(0, 0, 1080, 2400));
+        let mut restored_parcel = acos_parcel::Parcel::new();
+        restored
+            .merged_configuration
+            .write_to_parcel(&mut restored_parcel)
+            .unwrap();
+        assert_eq!(restored_parcel.marshall(), full_bytes);
+    }
+
+    #[test]
+    fn freeform_bounds_validation_rejects_inverted_offscreen_and_tiny_rects() {
+        let display = DisplaySpec::reference_with_insets(InsetsMode::Report);
+        assert_eq!(display.freeform_min_size_px(), 578);
+        assert!(display.validate_freeform_bounds(RectI::new(0, 0, 1080, 2400)).is_ok());
+        assert!(display.validate_freeform_bounds(RectI::new(120, 200, 698, 778)).is_ok());
+        for bad in [
+            RectI::new(720, 200, 120, 1000),
+            RectI::new(120, 1000, 720, 200),
+            RectI::new(120, 200, 120, 1000),
+            RectI::new(-1, 200, 720, 1000),
+            RectI::new(120, -5, 720, 1000),
+            RectI::new(600, 200, 1200, 1000),
+            RectI::new(120, 2000, 720, 2401),
+            RectI::new(120, 200, 697, 1000),
+            RectI::new(120, 200, 720, 777),
+        ] {
+            assert!(
+                display.validate_freeform_bounds(bad).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
     }
 
     #[test]

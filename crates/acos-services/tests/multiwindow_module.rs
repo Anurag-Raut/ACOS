@@ -9,7 +9,8 @@ use acos_services::{
     GuestCommand, ModuleConfig, ModuleRegistry, Profile, ServiceError, ServiceHost,
 };
 use acos_wm::{
-    RectI, DEFAULT_TASK_ID, WINDOWING_MODE_FULLSCREEN, WINDOWING_MODE_MULTI_WINDOW,
+    RectI, DEFAULT_TASK_ID, WINDOWING_MODE_FREEFORM, WINDOWING_MODE_FULLSCREEN,
+    WINDOWING_MODE_MULTI_WINDOW,
 };
 use serde_json::json;
 
@@ -762,4 +763,300 @@ fn an_active_split_blocks_display_rotation() {
         .control(&mut host, MODULE_ID, "enter_split", &json!({"position": "left"}))
         .expect("single-task split");
     assert!(wms.lock().unwrap().multi_window_active());
+}
+
+#[test]
+fn freeform_enter_move_resize_status_exit_mutate_wms_and_queue_mode_5_windows() {
+    let (mut host, wms, mut registry) = host_with_two_activity_app();
+    let status = registry
+        .control(&mut host, MODULE_ID, "status", &json!({}))
+        .expect("status");
+    assert_eq!(status["mode"], "fullscreen");
+    assert_eq!(status["active"], false);
+
+    let entered = registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "enter_freeform",
+            &json!({"bounds": [120, 200, 720, 1000]}),
+        )
+        .expect("enter_freeform");
+    assert_eq!(entered["mode"], "freeform");
+    assert_eq!(entered["task_id"], DEFAULT_TASK_ID);
+    assert_eq!(entered["activity"], MAIN);
+    assert_eq!(entered["windowing_mode"], WINDOWING_MODE_FREEFORM);
+    assert_eq!(entered["in_multi_window_mode"], true);
+    assert_eq!(entered["bounds"], json!([120, 200, 720, 1000]));
+    assert_eq!(entered["app_bounds"], json!([120, 200, 720, 1000]));
+    assert_eq!(entered["width_dp"], 229);
+    assert_eq!(entered["height_dp"], 305);
+    assert_eq!(entered["smallest_width_dp"], 229);
+    let record = wms
+        .lock()
+        .unwrap()
+        .task_bounds(DEFAULT_TASK_ID)
+        .expect("freeform task bounds");
+    assert_eq!(record.windowing_mode, WINDOWING_MODE_FREEFORM);
+    assert_eq!(record.bounds, RectI::new(120, 200, 720, 1000));
+    assert!(wms.lock().unwrap().multi_window_active());
+    assert_eq!(
+        host.drain_guest_commands(),
+        vec![GuestCommand::Window {
+            task: DEFAULT_TASK_ID,
+            process: 0,
+            rect: RectI::new(120, 200, 720, 1000),
+            app_bounds: RectI::new(120, 200, 720, 1000),
+            windowing_mode: WINDOWING_MODE_FREEFORM,
+            activity: None,
+        }]
+    );
+    assert_eq!(
+        GuestCommand::Window {
+            task: DEFAULT_TASK_ID,
+            process: 0,
+            rect: RectI::new(120, 200, 720, 1000),
+            app_bounds: RectI::new(120, 200, 720, 1000),
+            windowing_mode: WINDOWING_MODE_FREEFORM,
+            activity: None,
+        }
+        .control_line(),
+        "WINDOW 5 120 200 720 1000 120 200 720 1000"
+    );
+
+    let status = registry
+        .control(&mut host, MODULE_ID, "status", &json!({}))
+        .expect("status");
+    assert_eq!(status["mode"], "freeform");
+    assert_eq!(status["active"], true);
+    assert_eq!(status["windowing_mode"], WINDOWING_MODE_FREEFORM);
+    assert_eq!(status["bounds"], json!([120, 200, 720, 1000]));
+    assert_eq!(status["app_bounds"], json!([120, 200, 720, 1000]));
+    assert_eq!(status["width_dp"], 229);
+    assert_eq!(status["height_dp"], 305);
+    assert_eq!(status["smallest_width_dp"], 229);
+
+    let moved = registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "move_resize",
+            &json!({"bounds": [240, 500, 960, 1500]}),
+        )
+        .expect("move_resize");
+    assert_eq!(moved["bounds"], json!([240, 500, 960, 1500]));
+    assert_eq!(moved["width_dp"], 274);
+    assert_eq!(moved["height_dp"], 381);
+    assert_eq!(moved["smallest_width_dp"], 274);
+    assert_eq!(
+        wms.lock().unwrap().task_bounds(DEFAULT_TASK_ID).unwrap().bounds,
+        RectI::new(240, 500, 960, 1500)
+    );
+    let cmds = host.drain_guest_commands();
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(
+        cmds[0].control_line(),
+        "WINDOW 5 240 500 960 1500 240 500 960 1500"
+    );
+
+    let err = registry
+        .control(&mut host, MODULE_ID, "resize", &json!({"ratio": 0.5}))
+        .expect_err("resize is a split op");
+    assert!(matches!(err, ServiceError::IllegalState { .. }), "{err:?}");
+    let err = registry
+        .control(&mut host, MODULE_ID, "enter_split", &json!({"position": "top"}))
+        .expect_err("split while freeform");
+    assert!(matches!(err, ServiceError::IllegalState { .. }), "{err:?}");
+    let err = registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "enter_split",
+            &json!({"top": ".MainActivity", "bottom": ".DetailActivity"}),
+        )
+        .expect_err("paired split while freeform");
+    assert!(matches!(err, ServiceError::IllegalState { .. }), "{err:?}");
+    let err = registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "enter_freeform",
+            &json!({"bounds": [120, 200, 720, 1000]}),
+        )
+        .expect_err("second freeform");
+    assert!(matches!(err, ServiceError::IllegalState { .. }), "{err:?}");
+    let err = registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "move_resize",
+            &json!({"bounds": [240, 500, 960, 1500], "task_id": 99}),
+        )
+        .expect_err("other task");
+    assert!(matches!(err, ServiceError::BadRequest { .. }), "{err:?}");
+    assert!(host.drain_guest_commands().is_empty());
+
+    let exited = registry
+        .control(&mut host, MODULE_ID, "exit", &json!({}))
+        .expect("exit");
+    assert_eq!(exited["mode"], "fullscreen");
+    assert_eq!(exited["exited"], "freeform");
+    assert_eq!(exited["windowing_mode"], WINDOWING_MODE_FULLSCREEN);
+    assert_eq!(exited["in_multi_window_mode"], false);
+    assert_eq!(exited["bounds"], json!([0, 0, 1080, 2400]));
+    assert_eq!(exited["width_dp"], 411);
+    assert_eq!(exited["height_dp"], 914);
+    assert!(wms.lock().unwrap().tasks().is_empty());
+    assert!(!wms.lock().unwrap().multi_window_active());
+    let cmds = host.drain_guest_commands();
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(
+        cmds[0].control_line(),
+        "WINDOW 1 0 0 1080 2400 0 0 1080 2400"
+    );
+    let status = registry
+        .control(&mut host, MODULE_ID, "status", &json!({}))
+        .expect("status");
+    assert_eq!(status["mode"], "fullscreen");
+    assert_eq!(status["active"], false);
+    assert_eq!(status["windowing_mode"], WINDOWING_MODE_FULLSCREEN);
+
+    let err = registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "move_resize",
+            &json!({"bounds": [240, 500, 960, 1500]}),
+        )
+        .expect_err("move_resize without freeform");
+    assert!(matches!(err, ServiceError::IllegalState { .. }), "{err:?}");
+}
+
+#[test]
+fn freeform_refuses_invalid_bounds_and_non_resizable_targets_without_mutating() {
+    let (mut host, wms, mut registry) = host_with_two_activity_app();
+    add_alias(&host, &format!("{PKG}.PinnedAlias"), PINNED);
+    for args in [
+        json!({}),
+        json!({"bounds": [120, 200, 720]}),
+        json!({"bounds": "120,200,720,1000"}),
+        json!({"bounds": [120.5, 200, 720, 1000]}),
+        json!({"bounds": [720, 200, 120, 1000]}),
+        json!({"bounds": [120, 1000, 720, 200]}),
+        json!({"bounds": [-10, 200, 720, 1000]}),
+        json!({"bounds": [600, 200, 1200, 1000]}),
+        json!({"bounds": [120, 2000, 720, 2600]}),
+        json!({"bounds": [120, 200, 320, 400]}),
+        json!({"bounds": [120, 200, 720, 1000], "ratio": 0.5}),
+        json!({"bounds": [120, 200, 720, 1000], "activity": ".DetailActivity"}),
+    ] {
+        let err = registry
+            .control(&mut host, MODULE_ID, "enter_freeform", &args)
+            .expect_err("invalid freeform request");
+        assert_eq!(err.code(), "SERVICE_BAD_REQUEST", "{args} -> {err:?}");
+    }
+    for target in [".PinnedActivity", ".PinnedAlias"] {
+        let err = registry
+            .control(
+                &mut host,
+                MODULE_ID,
+                "enter_freeform",
+                &json!({"bounds": [120, 200, 720, 1000], "activity": target}),
+            )
+            .expect_err("non-resizable freeform target");
+        assert_eq!(err.code(), "UNSUPPORTED_ACTIVITY_NOT_RESIZABLE", "{target}");
+        assert!(err.to_string().contains("Pinned"), "{err}");
+    }
+    assert!(host.drain_guest_commands().is_empty());
+    assert!(wms.lock().unwrap().tasks().is_empty());
+
+    let pinned_token = MAIN_TOKEN + 1;
+    {
+        let atms = host.atms().expect("atms");
+        let mut guard = atms.lock().unwrap();
+        guard.ensure_activity(pinned_token, PINNED).lifecycle =
+            acos_services::atms::ActivityLifecycle::Resumed;
+        guard.tops.insert(0, pinned_token);
+    }
+    let err = registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "enter_freeform",
+            &json!({"bounds": [120, 200, 720, 1000]}),
+        )
+        .expect_err("current non-resizable activity");
+    assert_eq!(err.code(), "UNSUPPORTED_ACTIVITY_NOT_RESIZABLE");
+    assert!(host.drain_guest_commands().is_empty());
+    assert!(wms.lock().unwrap().tasks().is_empty());
+}
+
+#[test]
+fn freeform_accepts_an_alias_of_the_current_activity_and_rejects_bad_move_bounds() {
+    let (mut host, wms, mut registry) = host_with_two_activity_app();
+    add_alias(&host, &format!("{PKG}.MainAlias"), MAIN);
+    let entered = registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "enter_freeform",
+            &json!({"bounds": [120, 200, 720, 1000], "activity": ".MainAlias", "task_id": DEFAULT_TASK_ID}),
+        )
+        .expect("alias of the current activity");
+    assert_eq!(entered["activity"], MAIN);
+    host.drain_guest_commands();
+    for args in [
+        json!({"bounds": [0, 0, 1081, 2400]}),
+        json!({"bounds": [500, 500, 400, 1500]}),
+        json!({"bounds": [240, 500, 960, 1500], "activity": ".MainActivity"}),
+    ] {
+        let err = registry
+            .control(&mut host, MODULE_ID, "move_resize", &args)
+            .expect_err("invalid move_resize");
+        assert_eq!(err.code(), "SERVICE_BAD_REQUEST", "{args} -> {err:?}");
+    }
+    assert!(host.drain_guest_commands().is_empty());
+    assert_eq!(
+        wms.lock().unwrap().task_bounds(DEFAULT_TASK_ID).unwrap().bounds,
+        RectI::new(120, 200, 720, 1000)
+    );
+}
+
+#[test]
+fn freeform_blocks_display_rotation_and_detach_restores_fullscreen() {
+    let (mut host, wms, mut registry) = host_with_two_activity_app();
+    registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "enter_freeform",
+            &json!({"bounds": [120, 200, 720, 1000]}),
+        )
+        .expect("enter_freeform");
+    assert!(wms.lock().unwrap().multi_window_active());
+    host.drain_guest_commands();
+    registry.detach(&mut host, MODULE_ID).expect("detach");
+    assert!(!wms.lock().unwrap().multi_window_active());
+    assert!(wms.lock().unwrap().tasks().is_empty());
+    let cmds = host.drain_guest_commands();
+    assert_eq!(
+        cmds,
+        vec![GuestCommand::Window {
+            task: DEFAULT_TASK_ID,
+            process: 0,
+            rect: RectI::new(0, 0, 1080, 2400),
+            app_bounds: RectI::new(0, 0, 1080, 2400),
+            windowing_mode: WINDOWING_MODE_FULLSCREEN,
+            activity: None,
+        }]
+    );
+    let err = registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "enter_freeform",
+            &json!({"bounds": [120, 200, 720, 1000]}),
+        )
+        .expect_err("detached module refuses");
+    assert!(matches!(err, ServiceError::ModuleRejected { .. }), "{err:?}");
 }

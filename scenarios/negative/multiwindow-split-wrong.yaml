@@ -47,5 +47,5 @@ steps:
 
   - assert_text:
       selector: {id: mw_state}
-      text: {exact: "mw=true isInMW=true dp=411x408 mw_cb=1"}
+      text: {exact: "mw=true isInMW=true dp=411x408 sw=411 mw_cb=1"}
       bounds: [42, 612, 1038, 2295]
