@@ -380,6 +380,14 @@ impl WindowManager {
                 self.window_task.insert(window.0, bound);
             }
         }
+        if kind == crate::layers::WindowKind::SubWindow {
+            if let Some(parent_task) = params
+                .token
+                .and_then(|parent| self.window_task.get(&parent.0).copied())
+            {
+                self.window_task.insert(window.0, parent_task);
+            }
+        }
         let task = self.task_for_new_window(window.0, kind);
         let frame = compute_frame_for_requested_in_task(
             &self.display,
@@ -1351,11 +1359,19 @@ fn title_names_activity(title: &str, activity: &str) -> bool {
     if activity.is_empty() {
         return false;
     }
-    if title == activity || title.ends_with(&format!("/{activity}")) {
-        return true;
+    match title.split_once('/') {
+        Some((package, class)) => {
+            let expanded = if let Some(rest) = class.strip_prefix('.') {
+                format!("{package}.{rest}")
+            } else if class.contains('.') {
+                class.to_string()
+            } else {
+                format!("{package}.{class}")
+            };
+            expanded == activity
+        }
+        None => title == activity,
     }
-    let simple = activity.rsplit('.').next().unwrap_or(activity);
-    title.rsplit('/').next() == Some(format!(".{simple}").as_str())
 }
 
 /// Equivalent to [`compute_frame_for_requested_in_task`] with `task = None`.
@@ -2676,6 +2692,59 @@ mod tests {
         assert_eq!(wm.focused_task(), None);
         assert_eq!(wm.task_activity(DEFAULT_TASK_ID + 1), None);
         assert_eq!(wm.split_focus_change_at(PointI::new(500, 2000)), None);
+    }
+
+    #[test]
+    fn title_activity_match_expands_short_class_names_against_the_title_package() {
+        assert!(title_names_activity("dev.acos.app/.MainActivity", "dev.acos.app.MainActivity"));
+        assert!(title_names_activity(
+            "dev.acos.app/dev.acos.app.MainActivity",
+            "dev.acos.app.MainActivity"
+        ));
+        assert!(title_names_activity("dev.acos.app.MainActivity", "dev.acos.app.MainActivity"));
+        assert!(!title_names_activity(
+            "dev.acos.app/.MainActivity",
+            "dev.acos.app.other.MainActivity"
+        ));
+        assert!(!title_names_activity(
+            "dev.acos.app/dev.acos.app.other.MainActivity",
+            "dev.acos.app.MainActivity"
+        ));
+        assert!(!title_names_activity("dev.acos.app/.MainActivity", ""));
+    }
+
+    #[test]
+    fn sub_window_inherits_its_parent_task_not_the_active_task() {
+        use crate::display::{SplitPosition, WINDOWING_MODE_MULTI_WINDOW};
+
+        let display = DisplaySpec::reference_with_insets(InsetsMode::Report);
+        let mut wm = WindowManager::new(display);
+        let (sess, _) = wm.open_session(None);
+        let top = display.split_rect(SplitPosition::Top, 0.5);
+        let bottom = RectI::new(top.left, top.bottom, top.right, display.frame.bottom);
+        wm.bind_task_activity(DEFAULT_TASK_ID, "dev.acos.app.MainActivity");
+        wm.bind_task_activity(DEFAULT_TASK_ID + 1, "dev.acos.app.DetailActivity");
+        wm.set_task_bounds(DEFAULT_TASK_ID, top, WINDOWING_MODE_MULTI_WINDOW);
+        wm.set_task_bounds(DEFAULT_TASK_ID + 1, bottom, WINDOWING_MODE_MULTI_WINDOW);
+        assert_eq!(wm.active_task, Some(DEFAULT_TASK_ID + 1));
+
+        let mut main_params = app_params();
+        main_params.title = Some("dev.acos.app/.MainActivity".to_string());
+        let main = wm
+            .add_to_display_as_user(sess, BinderId(0x10), main_params, 0)
+            .unwrap()
+            .window;
+        assert_eq!(wm.window_task.get(&main), Some(&DEFAULT_TASK_ID));
+
+        let mut panel = app_params();
+        panel.type_ = crate::layers::FIRST_SUB_WINDOW;
+        panel.title = Some("PopupWindow".to_string());
+        panel.token = Some(BinderId(main));
+        let added = wm
+            .add_to_display_as_user(sess, BinderId(0x30), panel, 0)
+            .unwrap();
+        assert_eq!(wm.window_task.get(&added.window), Some(&DEFAULT_TASK_ID));
+        assert!(added.out_frame.bottom <= top.bottom, "{:?}", added.out_frame);
     }
 
     #[test]

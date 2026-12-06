@@ -2939,10 +2939,20 @@ pub(crate) fn launch_session(
     // above. The staged file is a byte copy of it made earlier in this launch, so
     // the facts are the same, and the cached facts answer without another open of
     // a fresh per-run path (a cache miss that opened the APK on every launch).
-    let config_changes = acos_services::manifest_resolve::launcher_activity(&opts.apk)
-        .map(|l| l.config_changes)
-        .unwrap_or(0);
+    let launcher = acos_services::manifest_resolve::launcher_activity(&opts.apk).ok();
+    let config_changes = launcher.as_ref().map_or(0, |l| l.config_changes);
     sb.env("ACOSLAUNCH_CONFIG_CHANGES", &config_changes.to_string());
+    let activity_config_changes = launcher
+        .as_ref()
+        .map(|l| {
+            l.activity_config_changes
+                .iter()
+                .map(|(class, bits)| format!("{class}={bits}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
+    sb.env("ACOSLAUNCH_ACTIVITY_CONFIG_CHANGES", &activity_config_changes);
     if std::env::var_os("E3G_DEBUG").is_some() {
         sb.env("E3G_DEBUG", "1");
     }
@@ -9186,6 +9196,116 @@ impl PanelTouchState {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn split_focus_handoff(
+    live: &acos_services::registry::LiveHandles,
+    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    child: &mut std::process::Child,
+    guest_stdin: &mut Option<GuestProbeChannel>,
+    window_cmds_sent: &mut u64,
+    window_failed_seen: &mut u64,
+    pending: &mut Option<(String, String)>,
+    frame_wait: Duration,
+    cmd: &str,
+    point: (i32, i32),
+) -> std::result::Result<(), serde_json::Value> {
+    use std::io::Write;
+    let change = live
+        .wms
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .split_focus_change_at(point.0, point.1);
+    if let Some((lost, gained)) = change {
+        let lost = pending.take().map_or(lost, |(prior, _)| prior);
+        *pending = Some((lost, gained));
+    }
+    let Some((lost, gained)) = pending.clone() else {
+        return Ok(());
+    };
+    let failure = |code: &str, error: String| {
+        trace_host(probe_state, &format!("{cmd} split-focus {lost} -> {gained} failed: {error}"));
+        serde_json::json!({
+            "ok": false,
+            "cmd": cmd,
+            "code": code,
+            "error": error,
+            "split_focus_pending": {"lost": lost, "gained": gained},
+        })
+    };
+    let focus = live.wms.lock().unwrap_or_else(|e| e.into_inner()).wm.focus;
+    let published = live
+        .input
+        .state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .set_focus(focus.map(acos_parcel::BinderId));
+    if let Err(err) = published {
+        return Err(failure(
+            "INPUT_UNAVAILABLE",
+            format!("the split-focus handoff could not publish the input focus: {err}"),
+        ));
+    }
+    let Some(writer) = guest_stdin.as_mut() else {
+        return Err(failure(
+            "NO_GUEST_CONTROL",
+            "the guest has no stdin control pipe for the split-focus TOP_RESUMED commands".to_string(),
+        ));
+    };
+    let commands = [
+        acos_services::GuestCommand::TopResumed {
+            process: 0,
+            activity: lost.clone(),
+            on_top: false,
+        },
+        acos_services::GuestCommand::TopResumed {
+            process: 0,
+            activity: gained.clone(),
+            on_top: true,
+        },
+    ];
+    for command in &commands {
+        if let Err(err) = writeln!(writer, "{}", command.control_line()).and_then(|()| writer.flush()) {
+            return Err(failure(
+                "GUEST_IO",
+                format!("failed writing split-focus command `{}`: {err}", command.control_line()),
+            ));
+        }
+        *window_cmds_sent += 1;
+    }
+    let deadline = Instant::now() + frame_wait.min(Duration::from_secs(5));
+    while Instant::now() < deadline {
+        if let Some(sample) = latest_probe(probe_state) {
+            match window_ack(&sample, *window_cmds_sent, *window_failed_seen) {
+                WindowAck::Applied => {
+                    trace_host(probe_state, &format!("{cmd} split-focus {lost} -> {gained} acked"));
+                    *pending = None;
+                    return Ok(());
+                }
+                WindowAck::Failed => {
+                    *window_failed_seen = sample.window_cmd.map(|c| c.failed).unwrap_or(*window_failed_seen);
+                    return Err(failure(
+                        "GUEST_WINDOW_FAILED",
+                        "the guest failed to apply a split-focus TOP_RESUMED command (see its `ACOSLAUNCH MARK window-failed` line)".to_string(),
+                    ));
+                }
+                WindowAck::Pending => {}
+            }
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(failure(
+                "GUEST_EXITED",
+                format!("the guest exited before it acknowledged the split-focus handoff: {status}"),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Err(failure(
+        "NO_FRESH_TREE",
+        "the guest published no probe sample acknowledging the split-focus TOP_RESUMED commands".to_string(),
+    ))
+}
+
+
+#[allow(clippy::too_many_arguments)]
 fn interactive_serve(
     density_dpi: u32,
     boot_image: &crate::boot_image::BootImageReport,
@@ -9237,6 +9357,7 @@ fn interactive_serve(
     // failed-command count already reported to the host.
     let mut window_cmds_sent: u64 = 0;
     let mut window_failed_seen: u64 = 0;
+    let mut pending_split_focus: Option<(String, String)> = None;
     let startup_deadline = started + startup_budget;
     // P9: the drain thread signals this on every parsed probe sample, so the
     // loop below is woken by the guest instead of polling on a fixed 10 ms
@@ -10208,6 +10329,24 @@ fn interactive_serve(
                 } else {
                     Duration::from_millis(100)
                 };
+                if masked_action == acos_services::input_channel::ACTION_DOWN {
+                    let point = target.unwrap_or((pointers[0].1, pointers[0].2));
+                    if let Err(reply) = split_focus_handoff(
+                        live,
+                        probe_state,
+                        child,
+                        &mut guest_stdin,
+                        &mut window_cmds_sent,
+                        &mut window_failed_seen,
+                        &mut pending_split_focus,
+                        frame_wait,
+                        "panel_touch",
+                        (point.0.round() as i32, point.1.round() as i32),
+                    ) {
+                        protocol_write(&reply);
+                        continue;
+                    }
+                }
                 match panel_touch.dispatch_with_hit_point(
                     &live.input,
                     action,
@@ -11085,76 +11224,21 @@ fn interactive_serve(
                     }
                 };
                 if cmd == "tap" || cmd == "swipe" {
-                    let change = live
-                        .wms
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .split_focus_change_at(x as i32, y as i32);
-                    if change.is_some() {
-                        let focus = live
-                            .wms
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .wm
-                            .focus;
-                        let published = live
-                            .input
-                            .state()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .set_focus(focus.map(acos_parcel::BinderId));
-                        if let Err(err) = published {
-                            trace_host(probe_state, &format!("{cmd} split-focus publish failed: {err}"));
-                        }
-                    }
-                    if let (Some((lost, gained)), Some(writer)) = (change, guest_stdin.as_mut()) {
-                        use std::io::Write;
-                        let commands = [
-                            acos_services::GuestCommand::TopResumed {
-                                process: 0,
-                                activity: lost.clone(),
-                                on_top: false,
-                            },
-                            acos_services::GuestCommand::TopResumed {
-                                process: 0,
-                                activity: gained.clone(),
-                                on_top: true,
-                            },
-                        ];
-                        for command in &commands {
-                            if writeln!(writer, "{}", command.control_line())
-                                .and_then(|()| writer.flush())
-                                .is_err()
-                            {
-                                break;
-                            }
-                            window_cmds_sent += 1;
-                        }
-                        let deadline = Instant::now() + frame_wait.min(Duration::from_secs(5));
-                        let mut acked = false;
-                        while Instant::now() < deadline {
-                            if let Some(sample) = latest_probe(probe_state) {
-                                match window_ack(&sample, window_cmds_sent, window_failed_seen) {
-                                    WindowAck::Applied => {
-                                        acked = true;
-                                        break;
-                                    }
-                                    WindowAck::Failed => {
-                                        window_failed_seen = sample
-                                            .window_cmd
-                                            .map(|c| c.failed)
-                                            .unwrap_or(window_failed_seen);
-                                        break;
-                                    }
-                                    WindowAck::Pending => {}
-                                }
-                            }
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
-                        trace_host(
-                            probe_state,
-                            &format!("{cmd} split-focus {lost} -> {gained} acked={acked}"),
-                        );
+                    if let Err(reply) = split_focus_handoff(
+                        live,
+                        probe_state,
+                        child,
+                        &mut guest_stdin,
+                        &mut window_cmds_sent,
+                        &mut window_failed_seen,
+                        &mut pending_split_focus,
+                        frame_wait,
+                        cmd,
+                        (x as i32, y as i32),
+                    ) {
+                        protocol_write(&reply);
+                        evidence.push(reply);
+                        continue;
                     }
                 }
                 let baseline_probe = latest_probe(probe_state);

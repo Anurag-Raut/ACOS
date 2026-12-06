@@ -239,6 +239,7 @@ const PKG: &str = "dev.acos.fixtures.twoactivity";
 const MAIN: &str = "dev.acos.fixtures.twoactivity.MainActivity";
 const DETAIL: &str = "dev.acos.fixtures.twoactivity.DetailActivity";
 const PINNED: &str = "dev.acos.fixtures.twoactivity.PinnedActivity";
+const MAIN_TOKEN: u64 = 0x1_0000_0042;
 
 fn host_with_two_activity_app() -> (ServiceHost, Arc<Mutex<WmsState>>, ModuleRegistry) {
     let (mut host, wms, mut registry) = host_with_live_wms();
@@ -246,6 +247,9 @@ fn host_with_two_activity_app() -> (ServiceHost, Arc<Mutex<WmsState>>, ModuleReg
     atms.process_started(0, PKG, 10_000, 1);
     atms.set_primary_package(PKG);
     atms.set_primary_activity(PKG, MAIN);
+    atms.ensure_activity(MAIN_TOKEN, MAIN).lifecycle =
+        acos_services::atms::ActivityLifecycle::Resumed;
+    atms.tops.insert(0, MAIN_TOKEN);
     let activity = |class: &str| acos_services::ams::DeclaredComponent {
         package: PKG.to_string(),
         class: class.to_string(),
@@ -388,4 +392,56 @@ fn non_resizable_activity_is_refused_and_nothing_moves() {
         .expect_err("cross-package split must be refused");
     assert!(matches!(err, ServiceError::UnsupportedAndroidApi { .. }), "{err:?}");
     assert!(host.drain_guest_commands().is_empty());
+}
+
+#[test]
+fn paired_split_refuses_a_top_that_is_not_live_before_mutating() {
+    let (mut host, wms, mut registry) = host_with_two_activity_app();
+    let err = registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "enter_split",
+            &json!({"top": ".DetailActivity", "bottom": ".MainActivity"}),
+        )
+        .expect_err("a top that is not running must be refused");
+    assert!(matches!(err, ServiceError::IllegalState { .. }), "{err:?}");
+    assert!(err.to_string().contains(DETAIL), "{err}");
+    assert!(host.drain_guest_commands().is_empty());
+    let guard = wms.lock().unwrap();
+    assert!(guard.tasks().is_empty());
+    assert_eq!(guard.task_activity(DEFAULT_TASK_ID), None);
+    assert_eq!(guard.focused_task(), None);
+}
+
+#[test]
+fn single_task_split_validates_the_activity_that_receives_the_window() {
+    let (mut host, wms, mut registry) = host_with_two_activity_app();
+    let err = registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "enter_split",
+            &json!({"top": ".PinnedActivity", "position": "top"}),
+        )
+        .expect_err("a top other than the current activity must be refused");
+    assert!(matches!(err, ServiceError::BadRequest { .. }), "{err:?}");
+    assert!(host.drain_guest_commands().is_empty());
+    assert!(wms.lock().unwrap().tasks().is_empty());
+
+    let pinned_token = MAIN_TOKEN + 1;
+    {
+        let atms = host.atms().expect("atms");
+        let mut guard = atms.lock().unwrap();
+        guard.ensure_activity(pinned_token, PINNED).lifecycle =
+            acos_services::atms::ActivityLifecycle::Resumed;
+        guard.tops.insert(0, pinned_token);
+    }
+    let err = registry
+        .control(&mut host, MODULE_ID, "enter_split", &json!({"position": "top"}))
+        .expect_err("the current non-resizable activity must be refused");
+    assert_eq!(err.code(), "UNSUPPORTED_ACTIVITY_NOT_RESIZABLE");
+    assert!(err.to_string().contains(PINNED), "{err}");
+    assert!(host.drain_guest_commands().is_empty());
+    assert!(wms.lock().unwrap().tasks().is_empty());
 }

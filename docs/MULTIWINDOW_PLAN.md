@@ -329,7 +329,7 @@ scenario `service_ctl:` step; both already exist):
 |---|---|---|
 | `enter_split` | `{top: "<pkg>/.<Activity>", bottom: "<pkg>/.<Activity>", orientation?: "horizontal"\|"vertical", ratio?: 0.5}` | put `top` in the upper half and `bottom` in the lower half (horizontal) or left/right (vertical); both tasks visible, both activities resumed, `top` focused; both get `onMultiWindowModeChanged(true)` + `onConfigurationChanged`; reply carries both task rects and the mode |
 | `resize` | `{ratio: 0.3..0.7}` | move the divider: both tasks get new bounds + `onConfigurationChanged`; reply carries both rects |
-| `exit` | none | restore full-screen: the focused task keeps its activity, the other task's activity is finished (AOSP `dismissSplitScreen` semantics for ACOS's single-back-stack model) and gets `onMultiWindowModeChanged(false)` before it goes; reply carries the restored rect |
+| `exit` | none | restore full-screen: in Slice 2 `top` always keeps its activity and goes full-screen, and `bottom`'s activity is finished (`Pause(finished) → Stop → Destroy`) whichever pane had focus; if `bottom` was focused, `top` becomes the top-resumed activity again. This is ACOS's single-back-stack stand-in for AOSP `dismissSplitScreen`. The reply carries the restored rect, the kept `activity` and the `finished` one |
 | `status` | none | every task with `{id, activity, bounds, app_bounds, windowing_mode, resumed, focused, visible}`, plus the last transition and the probe sample it was bound to |
 
 `enter_split` with `bottom` is the two-activity split (both `top` and
@@ -427,9 +427,10 @@ implementation detail):
    the one structural choice that touches two crates; if the orchestrator
    prefers a services-owned stack, slice 1's seam moves but the slices stand.
 2. **`exit` semantics**: AOSP keeps both tasks in the back stack and the
-   dismissed one goes to full screen. ACOS has one back stack today; the plan
-   finishes the non-focused activity on `exit` (documented, asserted) until a
-   recents/launcher app exists. Confirm this is acceptable for v0.4.1.
+   dismissed one goes to full screen. ACOS has one back stack today, so Slice 2
+   keeps `top` full-screen and finishes `bottom` on `exit`, whichever pane was
+   focused (documented, asserted by `scenarios/multiwindow-two-activity.yaml`),
+   until a recents/launcher app exists.
 3. **PiP scaling** (slice 5 only): a PiP window is a *scaled* layer. C1 has
    `crop`/`transform`/`destinationFrame` hooks but the one-layer fast path and
    the pixel gates assume 1:1. If PiP must scale, that is a C1 placement change
