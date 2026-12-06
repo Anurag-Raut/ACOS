@@ -679,6 +679,67 @@ real `IIntentSender.send`: a **mutable** sender's fill-in is merged and
 delivered, an `FLAG_IMMUTABLE` sender's is ignored and named on the evidence
 (`fill_in_ignored: true`).
 
+### Background jobs & battery (`system.jobs`, `system.battery`)
+
+**Core bookkeeping when `off` (`core` default).** Without attaching
+`system.jobs`, `core` keeps honest pending-state records for `JobScheduler` and
+`AlarmManager`: `schedule`/`enqueue` validate the service (`BIND_JOB_SERVICE`,
+same UID, 150-job per-UID cap), `getAllPendingJobs`/`getPendingJob`/namespaces
+and `setAlarmClock`/`getNextAlarmClock` (`ACTION_NEXT_ALARM_CLOCK_CHANGED`)
+round-trip the app's own records, and **nothing executes** on its own. Calling
+`acos_service_ctl {"module": "system.jobs", "op": "list"}` while `off` is
+refused with `SERVICE_MODULE_REJECTED`.
+
+**`system.jobs` (`off` / `scripted`, `hot` attach).** Owns `jobscheduler` and
+`alarm`. There is **no `real` timer thread and no virtual clock / guest clock
+shifting**: nothing runs unless the agent triggers it (`run` / `fire`), and
+`canScheduleExactAlarms()` stays `true` (reported in `status`).
+
+| control op | arguments | effect |
+|---|---|---|
+| `status` | — | profile, job/alarm counts, `battery_source`, `connectivity_source`, constraint readiness, `auto_run=false`, `can_schedule_exact_alarms=true` |
+| `list` | `{kind?: "all"\|"jobs"\|"alarms", package?}` | pending jobs (`constraints`, `blocked_by`, `attempt`, `eligible_at_ms`, `reschedule_in_ms`, `work_spec_id`) and alarms (`type`, `kind`, `trigger_at_ms`, `due`, `is_alarm_clock`) |
+| `run` | `{job_id, namespace?, package?, force?: bool\|[constraints], timeout_ms?}` | binds `JobService` via `IJobService.startJob`; fails with `CONSTRAINT_UNSATISFIED` if blocked and not covered by `force` or deadline |
+| `stop` | `{job_id, namespace?, package?, reason?, timeout_ms?}` | sends `IJobService.stopJob` to a running job and records backoff if rescheduled |
+| `fire` | `{alarm_id?, package?, tag?}` | delivers one `PendingIntent`, alarm-clock, or `IAlarmListener.doAlarm` alarm now (`early_by_ms`, `due`, repeating re-arm) |
+| `cancel_all` | `{package?}` | clears matching pending jobs and alarms |
+| `events` | `{limit?}` | history of job runs, stops, alarm fires, and bulk cancels |
+| `reset` | — | clears module event history without wiping scheduled jobs or alarms |
+
+```
+acos_launch {"apk": "...", "services": [{"id": "system.jobs", "profile": "scripted"}, {"id": "system.battery", "profile": "scripted"}]}
+acos_services {"op": "attach", "id": "system.jobs", "profile": "scripted"}
+acos_service_ctl {"module": "system.jobs", "op": "list", "args": {"kind": "jobs"}}
+acos_service_ctl {"module": "system.jobs", "op": "run", "args": {"job_id": 2}}
+acos_service_ctl {"module": "system.jobs", "op": "run", "args": {"job_id": 2, "force": ["connectivity"]}}
+acos_service_ctl {"module": "system.jobs", "op": "fire", "args": {"tag": "alarm-e"}}
+acos_service_ctl {"module": "system.jobs", "op": "stop", "args": {"job_id": 6, "reason": "user"}}
+```
+
+**`system.battery` (`off` / `scripted`, `hot` attach).** Owns `batteryproperties`,
+`batterystats`, and sticky `ACTION_BATTERY_CHANGED` plus power/battery/storage
+transition broadcasts: `status`, `set {charging?, level?, idle?, storage_low?}`,
+`reset`. Example:
+`acos_service_ctl {"module": "system.battery", "op": "set", "args": {"charging": true, "level": 80}}`.
+
+**Constraint labels, `force` honesty, and backoff bookkeeping.**
+- Connectivity constraints read live `ConnectivityState` (`network` module when
+  attached, else `core` where `VALIDATED` is absent); battery/idle/storage
+  constraints read `system.battery` when attached, else `unknown` (treated as
+  unsatisfied, never silently satisfied).
+- `run` without `force` refuses unmet or unknown constraints with
+  `CONSTRAINT_UNSATISFIED`, except once the override deadline has passed for a
+  non-periodic job with a non-negative `max_execution_delay_ms` (deadline =
+  schedule time + `max_execution_delay_ms`): that job then runs unforced
+  (`deadline_overridden: true`) and still reports any remaining unmet
+  constraints in `constraints.unsatisfied`. `force: ["connectivity"]` (or `true`) records the
+  bypassed names in `forced` and still passes `JobParameters.getNetwork() ==
+  null` when connectivity is not actually satisfied.
+- JobScheduler backoff (`linear`/`exponential`, 10 s floor, 5 h cap) is
+  bookkeeping only (`attempt`, `reschedule_in_ms`, `eligible_at_ms` updated in
+  `list` and `events`); WorkManager retry/backoff uses real wall time (10 s
+  minimum) because the guest clock is never shifted.
+
 `launch.activity` takes the same component spellings Android does, expanded
 before the launch gate runs: `com.example.app/.MainActivity` (a real
 `adb shell am start` component, `ComponentName.unflattenFromString`),
