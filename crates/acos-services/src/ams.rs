@@ -1035,9 +1035,10 @@ impl ManifestDb {
 
     #[must_use]
     pub fn is_resizeable_activity(&self, package: &str, class: &str) -> bool {
+        let target = self.resolve_activity_alias(package, class);
         !self
             .non_resizeable_activities
-            .contains(&(package.to_string(), class.to_string()))
+            .contains(&(package.to_string(), target))
     }
 
     #[must_use]
@@ -4428,6 +4429,24 @@ mod tests {
         assert!(!exported(None, 0));
         assert!(!exported(Some(false), 1));
         assert!(exported(Some(true), 0));
+    }
+
+    #[test]
+    fn resizeability_of_an_activity_alias_follows_its_target_activity() {
+        let mut db = ManifestDb::new();
+        db.activity_aliases
+            .insert(("pkg".into(), "pkg.PinnedAlias".into()), "pkg.Pinned".into());
+        db.activity_aliases
+            .insert(("pkg".into(), "pkg.OpenAlias".into()), "pkg.Open".into());
+        db.non_resizeable_activities
+            .insert(("pkg".into(), "pkg.Pinned".into()));
+        db.non_resizeable_activities
+            .insert(("pkg".into(), "pkg.OpenAlias".into()));
+        assert!(!db.is_resizeable_activity("pkg", "pkg.PinnedAlias"));
+        assert!(!db.is_resizeable_activity("pkg", "pkg.Pinned"));
+        assert!(db.is_resizeable_activity("pkg", "pkg.OpenAlias"));
+        assert!(db.is_resizeable_activity("pkg", "pkg.Open"));
+        assert!(db.is_resizeable_activity("other", "pkg.PinnedAlias"));
     }
 
     fn db_with_fixture() -> ManifestDb {

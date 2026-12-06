@@ -107,7 +107,7 @@ steps:
             app_bounds: [0, 1200, 1080, 2337]
             width_dp: 411
             height_dp: 433
-            resumed: false
+            resumed: true
             top_resumed: false
 
   - wait_for:

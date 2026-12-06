@@ -96,6 +96,8 @@ struct ActiveSplit {
 
 pub const SPLIT_SECONDARY_TASK_ID: i32 = DEFAULT_TASK_ID + 1;
 
+pub const ROLLBACK_ENTER_SPLIT_OP: &str = "_rollback_enter_split";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SplitOrientation {
     Horizontal,
@@ -498,8 +500,8 @@ impl MultiwindowModule {
                     .to_string(),
             });
         }
-        let (top_pkg, top_class) = resolve_component(&top_spec, &primary);
-        let (bottom_pkg, bottom_class) = resolve_component(&bottom_spec, &primary);
+        let (top_pkg, requested_top) = resolve_component(&top_spec, &primary);
+        let (bottom_pkg, requested_bottom) = resolve_component(&bottom_spec, &primary);
         for package in [&top_pkg, &bottom_pkg] {
             if !primary.is_empty() && *package != primary {
                 return Err(ServiceError::UnsupportedAndroidApi {
@@ -512,30 +514,42 @@ impl MultiwindowModule {
                 });
             }
         }
+        let (top_class, bottom_class) = match host.atms() {
+            Some(atms) => {
+                let guard = atms
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let manifests = &guard.ams.manifests;
+                if let Some(record) = manifests.package(&top_pkg) {
+                    for class in [&requested_top, &requested_bottom] {
+                        let declared = record.activities.iter().any(|a| a.class == *class)
+                            || manifests
+                                .activity_aliases
+                                .contains_key(&(top_pkg.clone(), class.clone()));
+                        if !declared {
+                            return Err(ServiceError::BadRequest {
+                                interface: MODULE_ID.to_string(),
+                                method: "enter_split".to_string(),
+                                detail: format!(
+                                    "{top_pkg} declares no activity {class} in its manifest"
+                                ),
+                            });
+                        }
+                    }
+                }
+                (
+                    manifests.resolve_activity_alias(&top_pkg, &requested_top),
+                    manifests.resolve_activity_alias(&bottom_pkg, &requested_bottom),
+                )
+            }
+            None => (requested_top, requested_bottom),
+        };
         if top_class == bottom_class {
             return Err(ServiceError::BadRequest {
                 interface: MODULE_ID.to_string(),
                 method: "enter_split".to_string(),
                 detail: format!("`top` and `bottom` both name {top_class}; they must differ"),
             });
-        }
-        if let Some(atms) = host.atms() {
-            let guard = atms
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(record) = guard.ams.manifests.package(&top_pkg) {
-                for class in [&top_class, &bottom_class] {
-                    if !record.activities.iter().any(|a| a.class == *class) {
-                        return Err(ServiceError::BadRequest {
-                            interface: MODULE_ID.to_string(),
-                            method: "enter_split".to_string(),
-                            detail: format!(
-                                "{top_pkg} declares no activity {class} in its manifest"
-                            ),
-                        });
-                    }
-                }
-            }
         }
         require_resizeable(host, &top_pkg, &top_class)?;
         require_resizeable(host, &bottom_pkg, &bottom_class)?;
@@ -584,9 +598,11 @@ impl MultiwindowModule {
             activity: Some(top_class.clone()),
         });
         if let Some(atms) = host.atms() {
-            atms.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .expect_guest_activity(&bottom_class);
+            let mut guard = atms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.set_activity_task(&top_class, DEFAULT_TASK_ID);
+            guard.expect_guest_activity(&bottom_class, SPLIT_SECONDARY_TASK_ID);
         }
         host.push_guest_command(GuestCommand::LaunchAdjacent {
             task: SPLIT_SECONDARY_TASK_ID,
@@ -701,6 +717,36 @@ impl MultiwindowModule {
             "height_dp": display.px_to_dp(app_bounds.height()),
             "transitions": self.transitions,
         }))
+    }
+
+    fn rollback_paired(&mut self, host: &mut ServiceHost) -> Value {
+        let Some(split) = self.paired.take() else {
+            return json!({"rolled_back": false});
+        };
+        let display = host.wms().map(|wms| {
+            let mut guard = wms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.clear_all_task_bounds();
+            guard.display()
+        });
+        match display {
+            Some(display) => {
+                self.queue_paired_restore(host, &split, display, Some(split.bottom.task_id));
+            }
+            None => {
+                if let Some(atms) = host.atms() {
+                    atms.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clear_expected_guest_activities();
+                }
+            }
+        }
+        json!({
+            "rolled_back": true,
+            "top": split.top.activity,
+            "bottom": split.bottom.activity,
+        })
     }
 
     fn queue_paired_restore(
@@ -1008,6 +1054,7 @@ impl Module for MultiwindowModule {
                     "transitions": self.transitions,
                 }))
             }
+            ROLLBACK_ENTER_SPLIT_OP => Ok(self.rollback_paired(host)),
             "status" => {
                 let wms = host.wms();
                 let (focused, display) = wms
