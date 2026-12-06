@@ -75,6 +75,7 @@ pub fn map_art_code(code: &str) -> ErrorCode {
         // names the refused module and the allowed alternative; the caller
         // asked for something the session cannot do, so it is INVALID_ARGUMENT.
         "SERVICE_MODULE_REJECTED" => ErrorCode::InvalidArgument,
+        "CONSTRAINT_UNSATISFIED" => ErrorCode::AssertionFailed,
         // A tombstoned name: the interface exists but its module is off.
         "SERVICE_MODULE_UNAVAILABLE" | "HOME_UNAVAILABLE" => ErrorCode::UnsupportedAndroidApi,
         // Genuine harness/protocol defects: the session could not form or
@@ -574,6 +575,9 @@ mod tests {
             ("PICKER_REQUESTER_GONE", ErrorCode::InvalidArgument),
             ("PICKER_ALREADY_ANSWERED", ErrorCode::InvalidArgument),
             ("HOME_UNAVAILABLE", ErrorCode::UnsupportedAndroidApi),
+            ("JOB_START_TIMEOUT", ErrorCode::Timeout),
+            ("JOB_STOP_TIMEOUT", ErrorCode::Timeout),
+            ("CONSTRAINT_UNSATISFIED", ErrorCode::AssertionFailed),
             // ABIGATE: the launcher's pre-guest ABI gate is its own code, not a
             // guest death.
             ("UNSUPPORTED_ABI", ErrorCode::UnsupportedAbi),
