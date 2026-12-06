@@ -599,6 +599,7 @@ pub struct AtmsState {
     /// adopting tag-0's initial guest activity token also registers it in AMS's
     /// task stack for later `NEW_TASK` / Launcher switches.
     pub primary_activity: Option<(String, String)>,
+    pub expected_guest_activities: std::collections::VecDeque<String>,
 }
 
 impl AtmsState {
@@ -630,7 +631,16 @@ impl AtmsState {
             refs: crate::refs::GuestRefs::new(),
             primary_package: None,
             primary_activity: None,
+            expected_guest_activities: std::collections::VecDeque::new(),
         }
+    }
+
+    pub fn expect_guest_activity(&mut self, class: &str) {
+        self.expected_guest_activities.push_back(class.to_string());
+    }
+
+    pub fn clear_expected_guest_activities(&mut self) {
+        self.expected_guest_activities.clear();
     }
 
     fn emit(&mut self, state: LifecycleState, activity: Option<&str>) {
@@ -1294,6 +1304,10 @@ impl AtmsState {
                             adopted_name = cls.clone();
                         }
                         self.ams.register_adopted_activity(token, &pkg, &cls);
+                    }
+                } else if process_tag_of(token) == PRIMARY_PROCESS_TAG {
+                    if let Some(class) = self.expected_guest_activities.pop_front() {
+                        adopted_name = class;
                     }
                 }
                 (adopted_name, None)

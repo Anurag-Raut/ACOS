@@ -1189,6 +1189,16 @@ impl WindowManager {
         Some((from, to))
     }
 
+    #[must_use]
+    pub fn split_pair_live(&self, first: &str, second: &str) -> bool {
+        let bound = |activity: &str| {
+            self.task_activity
+                .iter()
+                .any(|(task, name)| name == activity && self.tasks.contains_key(task))
+        };
+        first != second && self.tasks.len() >= 2 && bound(first) && bound(second)
+    }
+
     fn task_of_title(&self, title: Option<&str>) -> Option<i32> {
         let title = title?;
         self.task_activity
@@ -2687,8 +2697,11 @@ mod tests {
             Some((DEFAULT_TASK_ID + 1, DEFAULT_TASK_ID))
         );
         assert_eq!(wm.focus_target(), Some(main));
+        assert!(wm.split_pair_live("dev.acos.app.MainActivity", "dev.acos.app.DetailActivity"));
+        assert!(!wm.split_pair_live("dev.acos.app.MainActivity", "dev.acos.app.OtherActivity"));
 
         wm.clear_task_bounds(DEFAULT_TASK_ID + 1);
+        assert!(!wm.split_pair_live("dev.acos.app.MainActivity", "dev.acos.app.DetailActivity"));
         assert_eq!(wm.focused_task(), None);
         assert_eq!(wm.task_activity(DEFAULT_TASK_ID + 1), None);
         assert_eq!(wm.split_focus_change_at(PointI::new(500, 2000)), None);

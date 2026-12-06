@@ -296,7 +296,8 @@ fn two_activity_split_places_both_tasks_launches_bottom_and_resizes_both() {
     assert_eq!(enter["bottom"]["activity"], DETAIL);
     assert_eq!(enter["bottom"]["task_id"], secondary);
     assert_eq!(enter["bottom"]["bounds"], json!([0, 1200, 1080, 2400]));
-    assert_eq!(enter["bottom"]["resumed"], true);
+    assert_eq!(enter["top"]["resumed"], true);
+    assert_eq!(enter["bottom"]["resumed"], false);
     assert_eq!(enter["bottom"]["top_resumed"], false);
 
     {
@@ -333,6 +334,26 @@ fn two_activity_split_places_both_tasks_launches_bottom_and_resizes_both() {
         .expect("status");
     assert_eq!(status["mode"], "two_activity");
     assert_eq!(status["split"]["bottom"]["bounds"], json!([0, 720, 1080, 2400]));
+    assert_eq!(status["split"]["bottom"]["resumed"], false);
+    {
+        let atms = host.atms().expect("atms");
+        let mut guard = atms.lock().unwrap();
+        guard.attach_application(0x1000, 7, PKG);
+        guard.finish_attach_application(7).expect("finish attach");
+        guard.activity_resumed((1 << 32) | 0x77, true).expect("adopt the adjacent token");
+        let adopted = guard
+            .activities
+            .iter()
+            .find(|record| record.token == (1 << 32) | 0x77)
+            .expect("adopted record");
+        assert_eq!(adopted.activity, DETAIL);
+        assert!(guard.expected_guest_activities.is_empty());
+    }
+    let status = registry
+        .control(&mut host, MODULE_ID, "status", &json!({}))
+        .expect("status after bottom resumed");
+    assert_eq!(status["split"]["top"]["resumed"], true);
+    assert_eq!(status["split"]["bottom"]["resumed"], true);
 
     wms.lock().unwrap().focus_task(secondary);
     let exited = registry
@@ -412,6 +433,67 @@ fn paired_split_refuses_a_top_that_is_not_live_before_mutating() {
     assert!(guard.tasks().is_empty());
     assert_eq!(guard.task_activity(DEFAULT_TASK_ID), None);
     assert_eq!(guard.focused_task(), None);
+}
+
+#[test]
+fn paired_split_refuses_a_stopped_top_before_mutating() {
+    let (mut host, wms, mut registry) = host_with_two_activity_app();
+    {
+        let atms = host.atms().expect("atms");
+        atms.lock().unwrap().ensure_activity(MAIN_TOKEN, MAIN).lifecycle =
+            acos_services::atms::ActivityLifecycle::Stopped;
+    }
+    let err = registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "enter_split",
+            &json!({"top": ".MainActivity", "bottom": ".DetailActivity"}),
+        )
+        .expect_err("a stopped top must be refused");
+    assert!(matches!(err, ServiceError::IllegalState { .. }), "{err:?}");
+    assert!(err.to_string().contains("not resumed"), "{err}");
+    assert!(host.drain_guest_commands().is_empty());
+    let guard = wms.lock().unwrap();
+    assert!(guard.tasks().is_empty());
+    assert_eq!(guard.task_activity(DEFAULT_TASK_ID), None);
+    assert_eq!(guard.focused_task(), None);
+}
+
+#[test]
+fn single_task_split_accepts_a_launcher_alias_of_the_current_activity() {
+    let (mut host, wms, mut registry) = host_with_two_activity_app();
+    {
+        let atms = host.atms().expect("atms");
+        atms.lock().unwrap().ams.manifests.activity_aliases.insert(
+            (PKG.to_string(), format!("{PKG}.EntryAlias")),
+            MAIN.to_string(),
+        );
+    }
+    let entered = registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "enter_split",
+            &json!({"top": ".EntryAlias", "position": "top"}),
+        )
+        .expect("an alias that targets the current activity must pass");
+    assert_eq!(entered["task_id"], DEFAULT_TASK_ID);
+    assert!(!wms.lock().unwrap().tasks().is_empty());
+    assert!(!host.drain_guest_commands().is_empty());
+    registry
+        .control(&mut host, MODULE_ID, "exit", &json!({}))
+        .expect("exit");
+    host.drain_guest_commands();
+    let err = registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "enter_split",
+            &json!({"top": ".DetailActivity", "position": "top"}),
+        )
+        .expect_err("a genuinely different activity must still be refused");
+    assert!(matches!(err, ServiceError::BadRequest { .. }), "{err:?}");
 }
 
 #[test]

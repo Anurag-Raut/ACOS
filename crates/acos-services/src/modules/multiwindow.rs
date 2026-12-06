@@ -319,7 +319,10 @@ fn paired_rects(
     }
 }
 
-fn live_activity_owner(host: &ServiceHost, class: &str) -> Option<u32> {
+fn live_activity_owner(
+    host: &ServiceHost,
+    class: &str,
+) -> Option<(u32, crate::atms::ActivityLifecycle)> {
     let atms = host.atms()?;
     let guard = atms
         .lock()
@@ -338,7 +341,12 @@ fn live_activity_owner(host: &ServiceHost, class: &str) -> Option<u32> {
                         | crate::atms::ActivityLifecycle::Destroyed
                 )
         })
-        .map(|record| crate::atms::process_tag_of(record.token))
+        .map(|record| (crate::atms::process_tag_of(record.token), record.lifecycle))
+}
+
+fn activity_resumed(host: &ServiceHost, class: &str) -> bool {
+    live_activity_owner(host, class)
+        .is_some_and(|(_, lifecycle)| lifecycle == crate::atms::ActivityLifecycle::Resumed)
 }
 
 fn untargeted_window_activity(host: &ServiceHost) -> Option<(String, String)> {
@@ -391,7 +399,12 @@ fn require_resizeable(host: &ServiceHost, package: &str, class: &str) -> Result<
     }
 }
 
-fn pane_json(pane: &Pane, display: &acos_wm::DisplaySpec, focused: Option<i32>) -> Value {
+fn pane_json(
+    pane: &Pane,
+    display: &acos_wm::DisplaySpec,
+    focused: Option<i32>,
+    resumed: bool,
+) -> Value {
     json!({
         "task_id": pane.task_id,
         "activity": pane.activity,
@@ -401,13 +414,14 @@ fn pane_json(pane: &Pane, display: &acos_wm::DisplaySpec, focused: Option<i32>) 
         "app_bounds": rect_json(pane.record.app_bounds),
         "width_dp": display.px_to_dp(pane.record.app_bounds.width()),
         "height_dp": display.px_to_dp(pane.record.app_bounds.height()),
-        "resumed": true,
+        "resumed": resumed,
         "focused": focused == Some(pane.task_id),
         "top_resumed": focused == Some(pane.task_id),
     })
 }
 
 fn paired_json(
+    host: &ServiceHost,
     split: &PairedSplit,
     display: &acos_wm::DisplaySpec,
     focused: Option<i32>,
@@ -426,8 +440,13 @@ fn paired_json(
         "windowing_mode": WINDOWING_MODE_MULTI_WINDOW,
         "in_multi_window_mode": true,
         "focused": focused_name,
-        "top": pane_json(&split.top, display, focused),
-        "bottom": pane_json(&split.bottom, display, focused),
+        "top": pane_json(&split.top, display, focused, activity_resumed(host, &split.top.activity)),
+        "bottom": pane_json(
+            &split.bottom,
+            display,
+            focused,
+            activity_resumed(host, &split.bottom.activity),
+        ),
         "transitions": transitions,
     })
 }
@@ -520,7 +539,7 @@ impl MultiwindowModule {
         }
         require_resizeable(host, &top_pkg, &top_class)?;
         require_resizeable(host, &bottom_pkg, &bottom_class)?;
-        let Some(process) = live_activity_owner(host, &top_class) else {
+        let Some((process, lifecycle)) = live_activity_owner(host, &top_class) else {
             return Err(ServiceError::IllegalState {
                 component: MODULE_ID,
                 detail: format!(
@@ -529,6 +548,15 @@ impl MultiwindowModule {
                 ),
             });
         };
+        if lifecycle != crate::atms::ActivityLifecycle::Resumed {
+            return Err(ServiceError::IllegalState {
+                component: MODULE_ID,
+                detail: format!(
+                    "`top` {top_pkg}/{top_class} is {lifecycle:?}, not resumed; bring it to the \
+                     foreground before pairing it with `bottom`"
+                ),
+            });
+        }
         let (display, top_record, bottom_record) = {
             let mut guard = wms
                 .lock()
@@ -555,6 +583,11 @@ impl MultiwindowModule {
             windowing_mode: top_record.windowing_mode,
             activity: Some(top_class.clone()),
         });
+        if let Some(atms) = host.atms() {
+            atms.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .expect_guest_activity(&bottom_class);
+        }
         host.push_guest_command(GuestCommand::LaunchAdjacent {
             task: SPLIT_SECONDARY_TASK_ID,
             process,
@@ -584,7 +617,7 @@ impl MultiwindowModule {
             },
         };
         self.transitions += 1;
-        let reply = paired_json(&split, &display, Some(DEFAULT_TASK_ID), self.transitions);
+        let reply = paired_json(host, &split, &display, Some(DEFAULT_TASK_ID), self.transitions);
         self.paired = Some(split);
         Ok(reply)
     }
@@ -627,7 +660,7 @@ impl MultiwindowModule {
             });
         }
         self.transitions += 1;
-        let reply = paired_json(&split, &display, focused, self.transitions);
+        let reply = paired_json(host, &split, &display, focused, self.transitions);
         self.paired = Some(split);
         Ok(reply)
     }
@@ -677,6 +710,11 @@ impl MultiwindowModule {
         display: acos_wm::DisplaySpec,
         focused: Option<i32>,
     ) {
+        if let Some(atms) = host.atms() {
+            atms.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear_expected_guest_activities();
+        }
         host.push_guest_command(GuestCommand::Window {
             task: split.top.task_id,
             process: split.process,
@@ -791,7 +829,21 @@ impl Module for MultiwindowModule {
                 if let Some((package, class)) = untargeted_window_activity(host) {
                     if let Some(spec) = args.get("top").and_then(Value::as_str) {
                         let (top_pkg, top_class) = resolve_component(spec, &package);
-                        if top_pkg != package || top_class != class {
+                        let resolve = |pkg: &str, name: &str| {
+                            host.atms().map_or_else(
+                                || name.to_string(),
+                                |atms| {
+                                    atms.lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .ams
+                                        .manifests
+                                        .resolve_activity_alias(pkg, name)
+                                },
+                            )
+                        };
+                        if top_pkg != package
+                            || resolve(&top_pkg, &top_class) != resolve(&package, &class)
+                        {
                             return Err(ServiceError::BadRequest {
                                 interface: MODULE_ID.to_string(),
                                 method: "enter_split".to_string(),
@@ -969,7 +1021,7 @@ impl Module for MultiwindowModule {
                     .unwrap_or((None, None));
                 let paired = match (&self.paired, display) {
                     (Some(split), Some(display)) => {
-                        Some(paired_json(split, &display, focused, self.transitions))
+                        Some(paired_json(host, split, &display, focused, self.transitions))
                     }
                     _ => None,
                 };
