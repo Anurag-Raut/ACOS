@@ -1012,6 +1012,12 @@ void* _ZN7android14MediaCodecList16getLocalInstanceEv(void** out_sp) {
             RTLD_NEXT, "_ZN7android14MediaCodecList16getLocalInstanceEv");
         if (real_fn) return real_fn(out_sp);
     }
+    acos_inc_strong_fn inc = (acos_inc_strong_fn)dlsym(
+        RTLD_DEFAULT, "_ZNK7android7RefBase9incStrongEPKv");
+    if (!inc) {
+        *out_sp = NULL;
+        return out_sp;
+    }
     pthread_mutex_lock(&g_mcl_lock);
     void* obj = g_empty_mcl;
     if (!obj) {
@@ -1019,19 +1025,15 @@ void* _ZN7android14MediaCodecList16getLocalInstanceEv(void** out_sp) {
         acos_mcl_ctor_fn ctor = (acos_mcl_ctor_fn)dlsym(
             RTLD_NEXT,
             "_ZN7android14MediaCodecListC1ENSt3__16vectorIPNS_25MediaCodecListBuilderBaseENS1_9allocatorIS4_EEEE");
-        acos_inc_strong_fn inc = (acos_inc_strong_fn)dlsym(
-            RTLD_DEFAULT, "_ZNK7android7RefBase9incStrongEPKv");
         if (op_new && ctor) {
             void* mem = op_new(0x58);
             if (mem) {
                 void* empty_vec[3] = {NULL, NULL, NULL};
                 ctor(mem, empty_vec);
                 *(int32_t*)((char*)mem + 0x20) = 0;
-                if (inc) {
-                    void* vtable = *(void**)mem;
-                    int64_t vbase_off = *(const int64_t*)((const char*)vtable - 0x18);
-                    inc((char*)mem + vbase_off, &g_empty_mcl);
-                }
+                void* vtable = *(void**)mem;
+                int64_t vbase_off = *(const int64_t*)((const char*)vtable - 0x18);
+                inc((char*)mem + vbase_off, &g_empty_mcl);
                 g_empty_mcl = mem;
                 obj = mem;
             }
@@ -1039,13 +1041,9 @@ void* _ZN7android14MediaCodecList16getLocalInstanceEv(void** out_sp) {
     }
     *out_sp = obj;
     if (obj) {
-        acos_inc_strong_fn inc = (acos_inc_strong_fn)dlsym(
-            RTLD_DEFAULT, "_ZNK7android7RefBase9incStrongEPKv");
-        if (inc) {
-            void* vtable = *(void**)obj;
-            int64_t vbase_off = *(const int64_t*)((const char*)vtable - 0x18);
-            inc((char*)obj + vbase_off, out_sp);
-        }
+        void* vtable = *(void**)obj;
+        int64_t vbase_off = *(const int64_t*)((const char*)vtable - 0x18);
+        inc((char*)obj + vbase_off, out_sp);
     }
     pthread_mutex_unlock(&g_mcl_lock);
     return out_sp;

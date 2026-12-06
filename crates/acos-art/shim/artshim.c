@@ -92,56 +92,253 @@ static long sys3(long n, long a, long b, long c) {
                    : "rcx", "r11", "memory");
   return r;
 }
-static long sys6(long n, long a, long b, long c, long d, long e, long f) {
-  register long r10 __asm__("r10") = d;
-  register long r8 __asm__("r8") = e;
-  register long r9 __asm__("r9") = f;
-  long r;
-  __asm__ volatile("syscall" : "=a"(r)
-                   : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9)
-                   : "rcx", "r11", "memory");
-  return r;
-}
-
 /* ---- small string builder ------------------------------------------------ */
 struct sbuf { char b[2048]; usize n; };
 
 static void sb_putc(struct sbuf *s, char c) { if (s->n + 1 < sizeof(s->b)) s->b[s->n++] = c; }
 static void sb_puts(struct sbuf *s, const char *p) { if (!p) { sb_puts(s, "(null)"); return; } while (*p) sb_putc(s, *p++); }
-static void sb_putn(struct sbuf *s, const char *p, usize n) { while (n--) sb_putc(s, *p++); }
-static void sb_dec(struct sbuf *s, long v) {
-  char t[24]; int i = 0;
-  unsigned long u = v < 0 ? (unsigned long)(-v) : (unsigned long)v;
-  if (!u) { sb_putc(s, '0'); return; }
-  while (u) { t[i++] = (char)('0' + (u % 10)); u /= 10; }
-  if (v < 0) sb_putc(s, '-');
-  while (i) sb_putc(s, t[--i]);
+struct fspec { int left, plus, space, alt, zero, width, prec; };
+
+static void sb_pad(struct sbuf *s, char c, int n) { while (n-- > 0) sb_putc(s, c); }
+
+static void sb_field(struct sbuf *s, const struct fspec *f, const char *pre, int pn,
+                     int zeros, const char *body, int bn) {
+  int total = pn + zeros + bn;
+  int pad = f->width > total ? f->width - total : 0;
+  if (!f->left && !f->zero) sb_pad(s, ' ', pad);
+  for (int i = 0; i < pn; i++) sb_putc(s, pre[i]);
+  if (!f->left && f->zero) sb_pad(s, '0', pad);
+  sb_pad(s, '0', zeros);
+  for (int i = 0; i < bn; i++) sb_putc(s, body[i]);
+  if (f->left) sb_pad(s, ' ', pad);
 }
-static void sb_hex(struct sbuf *s, unsigned long v) {
-  char t[20]; int i = 0;
-  if (!v) { sb_putc(s, '0'); return; }
-  while (v) { unsigned d = (unsigned)(v & 0xf); t[i++] = (char)(d < 10 ? '0' + d : 'a' + d - 10); v >>= 4; }
-  while (i) sb_putc(s, t[--i]);
+
+static void sb_int(struct sbuf *s, struct fspec *f, unsigned long u, int neg, unsigned base,
+                   int upper, char conv) {
+  char t[72];
+  char body[72];
+  char pre[3];
+  int n = 0, pn = 0;
+  const char *dig = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+  unsigned long v = u;
+  while (v) { t[n++] = dig[v % base]; v /= base; }
+  if (f->prec < 0 && !n) t[n++] = '0';
+  if (f->prec >= 0) f->zero = 0;
+  if (neg) pre[pn++] = '-';
+  else if (conv == 'd' && f->plus) pre[pn++] = '+';
+  else if (conv == 'd' && f->space) pre[pn++] = ' ';
+  if ((conv == 'x' && f->alt && u) || conv == 'p') { pre[pn++] = '0'; pre[pn++] = upper ? 'X' : 'x'; }
+  int zeros = f->prec > n ? f->prec - n : 0;
+  if (zeros > 4096) zeros = 4096;
+  if (conv == 'o' && f->alt && !zeros && (!n || t[n - 1] != '0')) zeros = 1;
+  for (int i = 0; i < n; i++) body[i] = t[n - 1 - i];
+  sb_field(s, f, pre, pn, zeros, body, n);
 }
+
+static const double sb_p10[18] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
+                                  1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17};
+
+static int sb_u64s(char *t, unsigned long v, int min) {
+  char r[24];
+  int n = 0, o = 0;
+  while (v || n < min) { r[n++] = (char)('0' + v % 10); v /= 10; }
+  while (n) t[o++] = r[--n];
+  return o;
+}
+
+static int sb_fixed(char *t, int cap, double v, int prec, int alt) {
+  int fp = prec > 17 ? 17 : prec;
+  unsigned long ip = (unsigned long)v;
+  unsigned long scale = (unsigned long)sb_p10[fp];
+  double fr = (v - (double)ip) * sb_p10[fp];
+  unsigned long fu = (unsigned long)fr;
+  double rem = fr - (double)fu;
+  unsigned long last = fp ? fu : ip;
+  if (rem > 0.5 || (rem == 0.5 && (last & 1))) fu++;
+  if (fu >= scale) { ip++; fu -= scale; }
+  int n = sb_u64s(t, ip, 1);
+  if (prec > 0 || alt) t[n++] = '.';
+  if (fp > 0) n += sb_u64s(t + n, fu, fp);
+  for (int i = fp; i < prec && n < cap; i++) t[n++] = '0';
+  return n;
+}
+
+static int sb_norm(double *v) {
+  int e = 0;
+  if (*v == 0.0) return 0;
+  while (*v >= 10.0) { *v /= 10.0; e++; }
+  while (*v < 1.0) { *v *= 10.0; e--; }
+  return e;
+}
+
+static int sb_expo(char *t, int cap, double v, int prec, int alt, int upper) {
+  int fp = prec > 17 ? 17 : prec;
+  int e = sb_norm(&v);
+  if (v + 0.5 / sb_p10[fp] >= 10.0) { v /= 10.0; e++; }
+  int n = sb_fixed(t, cap - 6, v, prec, alt);
+  t[n++] = upper ? 'E' : 'e';
+  t[n++] = e < 0 ? '-' : '+';
+  n += sb_u64s(t + n, (unsigned long)(e < 0 ? -e : e), 2);
+  return n;
+}
+
+static int sb_trim(char *t, int n) {
+  int dot = -1, ex = n;
+  for (int i = 0; i < n; i++) {
+    if (t[i] == '.') dot = i;
+    if (t[i] == 'e' || t[i] == 'E') { ex = i; break; }
+  }
+  if (dot < 0) return n;
+  int end = ex;
+  while (end > dot + 1 && t[end - 1] == '0') end--;
+  if (end == dot + 1) end = dot;
+  int k = end;
+  for (int i = ex; i < n; i++) t[k++] = t[i];
+  return k;
+}
+
+static void sb_float(struct sbuf *s, struct fspec *f, double v, char conv) {
+  char t[96];
+  char pre[1];
+  int pn = 0, n = 0;
+  int upper = conv == 'F' || conv == 'E' || conv == 'G';
+  int prec = f->prec < 0 ? 6 : (f->prec > 60 ? 60 : f->prec);
+  int neg = v < 0.0 || (v == 0.0 && 1.0 / v < 0.0);
+  if (neg) v = -v;
+  if (neg) pre[pn++] = '-';
+  else if (f->plus) pre[pn++] = '+';
+  else if (f->space) pre[pn++] = ' ';
+  if (v != v || v > 1.7976931348623157e308) {
+    const char *w = v != v ? (upper ? "NAN" : "nan") : (upper ? "INF" : "inf");
+    while (w[n]) { t[n] = w[n]; n++; }
+    f->zero = 0;
+    sb_field(s, f, pre, pn, 0, t, n);
+    return;
+  }
+  char c = (char)(conv | 0x20);
+  if (c == 'f' && v >= 1e18) c = 'e';
+  if (c == 'f') {
+    n = sb_fixed(t, (int)sizeof(t), v, prec, f->alt);
+  } else if (c == 'e') {
+    n = sb_expo(t, (int)sizeof(t), v, prec, f->alt, upper);
+  } else {
+    int p = prec ? prec : 1;
+    if (p > 17) p = 17;
+    double m = v;
+    int x = sb_norm(&m);
+    if (v != 0.0 && m + 0.5 / sb_p10[p - 1] >= 10.0) x++;
+    if (x < p && x >= -4 && v < 1e18) n = sb_fixed(t, (int)sizeof(t), v, p - 1 - x, f->alt);
+    else n = sb_expo(t, (int)sizeof(t), v, p - 1, f->alt, upper);
+    if (!f->alt) n = sb_trim(t, n);
+  }
+  sb_field(s, f, pre, pn, 0, t, n);
+}
+
+static int sb_num(const char **pp) {
+  int v = 0;
+  while (**pp >= '0' && **pp <= '9') {
+    if (v < 100000) v = v * 10 + (**pp - '0');
+    (*pp)++;
+  }
+  return v;
+}
+
 static void sb_fmt(struct sbuf *s, const char *fmt, va_list ap) {
   for (const char *p = fmt; *p; p++) {
     if (*p != '%') { sb_putc(s, *p); continue; }
-    p++;
-    int lng = 0;
-    if (*p == 'l') { lng = 1; p++; if (*p == 'l') p++; }
-    else if (*p == 'z') { lng = 1; p++; }
-    else if (*p == 'j') { lng = 1; p++; }
+    const char *start = p++;
+    struct fspec f = {0, 0, 0, 0, 0, 0, -1};
+    for (;; p++) {
+      if (*p == '-') f.left = 1;
+      else if (*p == '+') f.plus = 1;
+      else if (*p == ' ') f.space = 1;
+      else if (*p == '#') f.alt = 1;
+      else if (*p == '0') f.zero = 1;
+      else if (*p != '\'') break;
+    }
+    if (*p == '*') {
+      int w = va_arg(ap, int);
+      if (w < 0) { f.left = 1; w = w < -100000 ? 100000 : -w; }
+      f.width = w;
+      p++;
+    } else {
+      f.width = sb_num(&p);
+    }
+    if (*p == '.') {
+      p++;
+      if (*p == '*') {
+        int q = va_arg(ap, int);
+        f.prec = q < 0 ? -1 : q;
+        p++;
+      } else {
+        f.prec = sb_num(&p);
+      }
+    }
+    if (f.width > 4096) f.width = 4096;
+    if (f.left) f.zero = 0;
+    int len = 0;
+    if (*p == 'h') { len = -1; p++; if (*p == 'h') { len = -2; p++; } }
+    else if (*p == 'l') { len = 1; p++; if (*p == 'l') p++; }
+    else if (*p == 'z' || *p == 't' || *p == 'j' || *p == 'q') { len = 1; p++; }
+    else if (*p == 'L') { len = 2; p++; }
     switch (*p) {
-      case 's': sb_puts(s, va_arg(ap, const char *)); break;
-      case 'd': case 'i': sb_dec(s, lng ? (long)va_arg(ap, long) : (long)va_arg(ap, int)); break;
-      case 'u': sb_dec(s, (long)(lng ? va_arg(ap, unsigned long) : va_arg(ap, unsigned int))); break;
-      case 'x': case 'X': case 'p':
-        sb_hex(s, (unsigned long)(lng ? va_arg(ap, unsigned long) : va_arg(ap, unsigned int)));
+      case 'd': case 'i': {
+        long v = len >= 1 ? va_arg(ap, long) : (long)va_arg(ap, int);
+        if (len == -1) v = (short)v;
+        else if (len == -2) v = (signed char)v;
+        unsigned long u = v < 0 ? 0UL - (unsigned long)v : (unsigned long)v;
+        sb_int(s, &f, u, v < 0, 10, 0, 'd');
         break;
-      case 'c': sb_putc(s, (char)va_arg(ap, int)); break;
+      }
+      case 'u': case 'x': case 'X': case 'o': case 'b': {
+        unsigned long u = len >= 1 ? va_arg(ap, unsigned long) : (unsigned long)va_arg(ap, unsigned int);
+        if (len == -1) u = (unsigned short)u;
+        else if (len == -2) u = (unsigned char)u;
+        unsigned base = *p == 'u' ? 10 : (*p == 'o' ? 8 : (*p == 'b' ? 2 : 16));
+        char conv = *p == 'o' ? 'o' : (base == 16 ? 'x' : 'u');
+        sb_int(s, &f, u, 0, base, *p == 'X', conv);
+        break;
+      }
+      case 'p': {
+        unsigned long u = (unsigned long)va_arg(ap, void *);
+        sb_int(s, &f, u, 0, 16, 0, 'p');
+        break;
+      }
+      case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': case 'a': case 'A': {
+        double v;
+        if (len == 2) {
+#if defined(__x86_64__)
+          v = (double)va_arg(ap, long double);
+#else
+          (void)va_arg(ap, long double);
+          v = __builtin_nan("");
+#endif
+        } else {
+          v = va_arg(ap, double);
+        }
+        char conv = *p == 'a' ? 'e' : (*p == 'A' ? 'E' : *p);
+        sb_float(s, &f, v, conv);
+        break;
+      }
+      case 's': {
+        const char *str = va_arg(ap, const char *);
+        if (!str) str = "(null)";
+        int n = 0;
+        while ((f.prec < 0 || n < f.prec) && n < 0x7fffffff && str[n]) n++;
+        f.zero = 0;
+        sb_field(s, &f, "", 0, 0, str, n);
+        break;
+      }
+      case 'c': {
+        char c = (char)va_arg(ap, int);
+        f.zero = 0;
+        sb_field(s, &f, "", 0, 0, &c, 1);
+        break;
+      }
+      case 'n': (void)va_arg(ap, void *); break;
       case '%': sb_putc(s, '%'); break;
-      case 0: p--; break;
-      default: sb_putc(s, '%'); sb_putc(s, *p); break;
+      case 0: for (const char *q = start; *q; q++) sb_putc(s, *q); p--; break;
+      default: for (const char *q = start; q <= p; q++) sb_putc(s, *q); break;
     }
   }
 }
