@@ -1060,3 +1060,100 @@ fn freeform_blocks_display_rotation_and_detach_restores_fullscreen() {
         .expect_err("detached module refuses");
     assert!(matches!(err, ServiceError::ModuleRejected { .. }), "{err:?}");
 }
+
+fn set_top_process(host: &ServiceHost, process: u32) -> Arc<std::sync::atomic::AtomicU32> {
+    let atms = host.atms().expect("atms");
+    let mut guard = atms.lock().unwrap();
+    let top = guard
+        .top_process
+        .get_or_insert_with(|| Arc::new(std::sync::atomic::AtomicU32::new(0)))
+        .clone();
+    top.store(process, std::sync::atomic::Ordering::Relaxed);
+    top
+}
+
+#[test]
+fn secondary_process_enter_freeform_is_unsupported_and_mutates_nothing() {
+    let (mut host, wms, mut registry) = host_with_two_activity_app();
+    set_top_process(&host, 2);
+    let err = registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "enter_freeform",
+            &json!({"bounds": [120, 200, 720, 1000]}),
+        )
+        .expect_err("secondary process freeform refused");
+    assert_eq!(err.code(), "UNSUPPORTED_ANDROID_API", "{err:?}");
+    assert!(wms.lock().unwrap().tasks().is_empty());
+    assert!(!wms.lock().unwrap().multi_window_active());
+    assert!(wms.lock().unwrap().task_bounds(DEFAULT_TASK_ID).is_none());
+    assert!(host.drain_guest_commands().is_empty());
+    let status = registry
+        .control(&mut host, MODULE_ID, "status", &json!({}))
+        .expect("status");
+    assert_eq!(status["mode"], "fullscreen");
+    assert_eq!(status["active"], false);
+}
+
+#[test]
+fn freeform_move_resize_exit_and_detach_target_the_owning_process() {
+    let (mut host, _wms, mut registry) = host_with_two_activity_app();
+    let top = set_top_process(&host, 0);
+    registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "enter_freeform",
+            &json!({"bounds": [120, 200, 720, 1000]}),
+        )
+        .expect("enter_freeform");
+    host.drain_guest_commands();
+    top.store(3, std::sync::atomic::Ordering::Relaxed);
+
+    let moved = registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "move_resize",
+            &json!({"bounds": [100, 300, 900, 1500]}),
+        )
+        .expect("move_resize");
+    assert_eq!(moved["process"], 0);
+    let cmds = host.drain_guest_commands();
+    assert_eq!(cmds.len(), 1);
+    assert!(
+        matches!(&cmds[0], GuestCommand::Window { process: 0, windowing_mode, .. } if *windowing_mode == WINDOWING_MODE_FREEFORM),
+        "{cmds:?}"
+    );
+
+    let exited = registry
+        .control(&mut host, MODULE_ID, "exit", &json!({}))
+        .expect("exit");
+    assert_eq!(exited["process"], 0);
+    let cmds = host.drain_guest_commands();
+    assert_eq!(cmds.len(), 1);
+    assert!(
+        matches!(&cmds[0], GuestCommand::Window { process: 0, windowing_mode, .. } if *windowing_mode == WINDOWING_MODE_FULLSCREEN),
+        "{cmds:?}"
+    );
+
+    top.store(0, std::sync::atomic::Ordering::Relaxed);
+    registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "enter_freeform",
+            &json!({"bounds": [120, 200, 720, 1000]}),
+        )
+        .expect("re-enter freeform");
+    host.drain_guest_commands();
+    top.store(3, std::sync::atomic::Ordering::Relaxed);
+    registry.detach(&mut host, MODULE_ID).expect("detach");
+    let cmds = host.drain_guest_commands();
+    assert_eq!(cmds.len(), 1);
+    assert!(
+        matches!(&cmds[0], GuestCommand::Window { process: 0, windowing_mode, .. } if *windowing_mode == WINDOWING_MODE_FULLSCREEN),
+        "{cmds:?}"
+    );
+}
