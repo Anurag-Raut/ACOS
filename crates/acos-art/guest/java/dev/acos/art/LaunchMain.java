@@ -2671,7 +2671,11 @@ public final class LaunchMain {
                     sSplitBottomToken = null;
                     sSplitBottomClass = null;
                 }
-                throw new IllegalStateException("no live activity " + cls);
+                System.out.println("ACOSLAUNCH MARK split-finish activity=" + cls
+                        + " already-absent");
+                System.out.flush();
+                windowCmdFinished(false);
+                return;
             }
             final IBinder token = (IBinder) found[0];
             Class<?> pauseCls = Class.forName("android.app.servertransaction.PauseActivityItem");
