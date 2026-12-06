@@ -1615,9 +1615,17 @@ impl Module for JobsModule {
                         host.drop_dynamic_node(old_binder);
                     }
                     let completion = Arc::new(AlarmCompletion::new(target.seq, listener));
+                    let node = if host.retain_binder(listener) > 0 {
+                        AlarmCompleteListenerNode::with_retained_listener(
+                            Arc::clone(&completion),
+                            listener,
+                        )
+                    } else {
+                        AlarmCompleteListenerNode::new(Arc::clone(&completion))
+                    };
                     let complete_binder = host.register_dynamic(
                         ALARM_COMPLETE_LISTENER_DESCRIPTOR,
-                        Box::new(AlarmCompleteListenerNode::new(Arc::clone(&completion))),
+                        Box::new(node),
                     );
                     let delivery = match build_do_alarm_delivery(listener, complete_binder) {
                         Ok(delivery) => delivery,
@@ -2385,8 +2393,8 @@ mod tests {
         assert!(fired["next_trigger_at_ms"].is_null());
 
         assert!(host.alarm_state().unwrap().lock().unwrap().alarms.is_empty());
-        assert_eq!(host.held_refs(listener), 0);
-        assert!(host.take_released_binders().contains(&listener));
+        assert_eq!(host.held_refs(listener), 1);
+        assert!(!host.take_released_binders().contains(&listener));
         assert_eq!(host.dynamic_objects(), dynamic_before + 1);
 
         let deliveries = host.take_deliveries();
@@ -2475,6 +2483,8 @@ mod tests {
         assert_eq!(complete_reply.read_int32().unwrap(), 0);
         assert!(completion.is_completed());
         assert_eq!(completion.who(), Some(listener));
+        assert_eq!(host.held_refs(listener), 0);
+        assert!(host.take_released_binders().contains(&listener));
         assert_eq!(host.dynamic_objects(), dynamic_before);
         assert!(host.descriptor_of(complete_binder).is_none());
 
@@ -2565,6 +2575,7 @@ mod tests {
         )
         .expect("null who returns cleanly without completing");
         assert!(!completion.is_completed());
+        assert_eq!(host.held_refs(listener), 1);
         assert_eq!(host.dynamic_objects(), dynamic_before + 1);
 
         registry
@@ -2572,6 +2583,8 @@ mod tests {
             .expect("detach cleans up completion nodes");
         assert!(completion.is_detached());
         assert!(!completion.is_completed());
+        assert_eq!(host.held_refs(listener), 0);
+        assert!(host.take_released_binders().contains(&listener));
         assert_eq!(host.dynamic_objects(), dynamic_before);
         assert!(host.descriptor_of(complete_binder).is_none());
         assert!(host.take_pending_alarm_completion().is_none());
@@ -2618,6 +2631,8 @@ mod tests {
 
         host.report_delivery_outcome(do_alarm, Err("process 1 has no connection"));
         assert!(completion.is_dropped());
+        assert_eq!(host.held_refs(listener), 0);
+        assert!(host.take_released_binders().contains(&listener));
         assert!(!completion.is_delivered());
         assert!(!completion.is_completed());
         assert_eq!(
@@ -2677,10 +2692,60 @@ mod tests {
             )
             .expect("fire");
         let completion = host.take_pending_alarm_completion().unwrap();
+        assert_eq!(host.held_refs(listener), 1);
+        let released = host.release_all_refs();
+        assert!(released.contains(&listener));
         assert_eq!(host.held_refs(listener), 0);
         drop(host);
         assert!(completion.is_detached());
         assert!(!completion.is_completed());
+    }
+
+    #[test]
+    fn fire_listener_alarm_process_death_drops_completion_node_and_releases_ref() {
+        let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
+        let _uid = CallingUidGuard::set(uid as u32);
+        registry
+            .attach_live(
+                &mut host,
+                MODULE_ID,
+                Profile::Scripted,
+                &ModuleConfig::default(),
+            )
+            .expect("attach");
+
+        let listener = BinderId(crate::host::GUEST_BINDER_TAG | (2u64 << 34) | 0x9d);
+        host.set_binder_owner(listener, 2);
+        transact_set_alarm(
+            &mut host,
+            &pkg,
+            ELAPSED_REALTIME,
+            clock_now_ms(ELAPSED_REALTIME) + 30_000,
+            0,
+            None,
+            Some(listener),
+            Some("proc-death-listener"),
+            None,
+        );
+        let dynamic_before = host.dynamic_objects();
+        registry
+            .control(
+                &mut host,
+                MODULE_ID,
+                "fire",
+                &json!({ "tag": "proc-death-listener" }),
+            )
+            .expect("fire");
+        let completion = host.take_pending_alarm_completion().unwrap();
+        assert_eq!(host.held_refs(listener), 1);
+        assert_eq!(host.dynamic_objects(), dynamic_before + 1);
+
+        host.service_process_died(2);
+        assert!(completion.is_detached());
+        assert!(!completion.is_completed());
+        assert_eq!(host.held_refs(listener), 0);
+        assert!(host.take_released_binders().contains(&listener));
+        assert_eq!(host.dynamic_objects(), dynamic_before);
     }
 
     #[test]

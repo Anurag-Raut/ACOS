@@ -120,7 +120,7 @@ steps:
           wants_reschedule: true
   - assert_text:
       selector: {id: counters}
-      text: {contains: "jobs_ran=2 alarms_fired=0 next_alarm_changed=0 jobs_stopped=1"}
+      text: {contains: "jobs_ran=2 alarms_fired=0 listener_fired=0 next_alarm_changed=0 jobs_stopped=1"}
       timeout_ms: 5000
   - service_ctl:
       module: system.jobs
