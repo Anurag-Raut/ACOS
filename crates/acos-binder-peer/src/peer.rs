@@ -891,7 +891,7 @@ impl Peer {
     }
 
     /// MPROC5c: tell the activity manager a process is gone.
-    fn record_process_died(&mut self, tag: u32) {
+    fn record_process_died(&mut self, tag: u32, owned_binders: &[BinderId]) {
         let Ok(object) = self.host.ensure("android.app.IActivityTaskManager") else {
             return;
         };
@@ -905,7 +905,8 @@ impl Peer {
         // `onServiceDisconnected` (`IServiceConnection.connected(name, null,
         // true)`), exactly like a device whose service process was killed. The
         // deliveries are queued on the host and written by the next drain.
-        self.host.service_process_died(tag);
+        self.host
+            .service_process_died_with_binders(tag, owned_binders);
     }
 
     /// MPROC4 step 3b: drain the spawn requests the activity manager recorded
@@ -979,7 +980,7 @@ impl Peer {
         // MPROC5c: the activity manager's `ProcessRecord` for the tag goes too
         // (stock `ActivityManagerService.removeProcessLocked`), so an idle-killed
         // process is not reported as running and the next intent respawns it.
-        self.record_process_died(tag);
+        self.record_process_died(tag, &window_binders);
         // MPROC3 step 3c: the process's binders that other processes hold as
         // synthetic nodes are dead now. Release them and queue one
         // `F_DEATH` per holder (plus a structured refusal for every forwarded
