@@ -13,7 +13,8 @@ public class ProbeJobService extends JobService {
         String netStr = net == null ? "null" : net.toString();
         MainActivity.jobsRan++;
         MainActivity.lastJobStatus = "job_id=" + p.getJobId() + " network=" + netStr
-                + " fail_reschedule=" + failReschedule;
+                + " fail_reschedule=" + failReschedule
+                + (net != null ? " synced=1" : "");
         MainActivity.notifyCountersChanged();
         Log.i(MainActivity.TAG, "JOB-STARTED id=" + p.getJobId() + " ongoing=" + ongoing
                 + " network=" + netStr + " fail_reschedule=" + failReschedule);
