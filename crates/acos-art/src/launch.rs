@@ -10820,8 +10820,8 @@ fn interactive_serve(
                         "ok": false,
                         "cmd": cmd,
                         "code": "UNSUPPORTED_ANDROID_API",
-                        "error": "rotate while a multiwindow split is active is not implemented; \
-                                  call the multiwindow `exit` control op before rotating",
+                        "error": "rotate while a multiwindow split or freeform task is active is not \
+                                  implemented; call the multiwindow `exit` control op before rotating",
                     });
                     protocol_write(&reply);
                     evidence.push(reply);

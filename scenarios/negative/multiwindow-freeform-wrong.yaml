@@ -1,0 +1,59 @@
+# NEGATIVE: while in a [120, 200, 720, 1000] freeform task, assert the fullscreen
+# `mw_state` text and bounds. Must produce status=fail (ASSERTION_FAILED), proving the
+# task really became freeform (mw=true, 229x305 dp, sw=229) and the layout really moved
+# into the freeform rect.
+version: 1
+name: negative-multiwindow-freeform-wrong
+description: >-
+  Enter a 600x800 freeform task and assert the fullscreen text and layout bounds;
+  must fail with ASSERTION_FAILED because the activity is in freeform.
+app: fixtures/build/apps/two-activity.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+services:
+  - id: multiwindow
+    profile: real
+expectation: fail
+budgets:
+  memory_mib: 1024
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.twoactivity/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: mw_state}
+      timeout_ms: 15000
+
+  - service_ctl:
+      module: multiwindow
+      op: enter_freeform
+      args:
+        bounds: [120, 200, 720, 1000]
+      expect:
+        ok: true
+        value:
+          mode: freeform
+          windowing_mode: 5
+
+  - capture:
+      name: after-enter-freeform
+      format: png
+      fresh: true
+
+  - assert_text:
+      selector: {id: mw_state}
+      text: {exact: "mw=false isInMW=false dp=411x914 sw=411 mw_cb=0"}
+      bounds: [42, 612, 1038, 2295]

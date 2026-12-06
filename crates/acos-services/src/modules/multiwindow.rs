@@ -16,8 +16,8 @@
 //! success, which ADR-0029 item 3 forbids.
 
 use acos_wm::{
-    RectI, SplitPosition, TaskRecord, DEFAULT_TASK_ID, WINDOWING_MODE_FULLSCREEN,
-    WINDOWING_MODE_MULTI_WINDOW,
+    RectI, SplitPosition, TaskRecord, DEFAULT_TASK_ID, WINDOWING_MODE_FREEFORM,
+    WINDOWING_MODE_FULLSCREEN, WINDOWING_MODE_MULTI_WINDOW,
 };
 use serde_json::{json, Value};
 
@@ -36,7 +36,7 @@ pub const MIN_SPLIT_RATIO: f64 = 0.2;
 /// Maximum allowed split ratio (fraction of the split axis).
 pub const MAX_SPLIT_RATIO: f64 = 0.8;
 
-const CONTROL_OPS: [ControlOp; 4] = [
+const CONTROL_OPS: [ControlOp; 6] = [
     ControlOp {
         name: "enter_split",
         args: "{top: \"<pkg>/.<Activity>\", bottom: \"<pkg>/.<Activity>\", orientation?: \"horizontal\"|\"vertical\" (default \"horizontal\"), ratio?: 0.2..=0.8 (default 0.5)} — two-activity split: `top` keeps its task in the first pane, `bottom` is launched adjacent into a second task in the other pane, both RESUMED, `top` focused and top-resumed; or {position?: \"top\"|\"bottom\"|\"left\"|\"right\" (default \"top\"), ratio?, task?: i32} for the single-task split. A `resizeableActivity=false` activity is refused with UNSUPPORTED_ACTIVITY_NOT_RESIZABLE",
@@ -46,12 +46,20 @@ const CONTROL_OPS: [ControlOp; 4] = [
         args: "{ratio: 0.2..=0.8, position?: \"top\"|\"bottom\"|\"left\"|\"right\", task?: i32} — move the divider: in a two-activity split both tasks get new bounds and their activity override Configuration; in a single-task split the active pane is resized",
     },
     ControlOp {
+        name: "enter_freeform",
+        args: "{bounds: [l, t, r, b], task_id?: i32, activity?: \"<pkg>/.<Activity>\"} — put the current activity's task in WINDOWING_MODE_FREEFORM (5) at `bounds` (display px, inside the display frame, at least 220dp per side); screenWidthDp/screenHeightDp come from the task appBounds and smallestScreenWidthDp is recomputed as their minimum. Refused while a split or freeform is active, for a `resizeableActivity=false` activity or alias (UNSUPPORTED_ACTIVITY_NOT_RESIZABLE), and for empty, inverted, too small or off-display bounds (SERVICE_BAD_REQUEST)",
+    },
+    ControlOp {
+        name: "move_resize",
+        args: "{bounds: [l, t, r, b], task_id?: i32} — move and/or resize the active freeform task to `bounds` (same validation as enter_freeform) and deliver the new activity override Configuration; refused when no freeform task is active",
+    },
+    ControlOp {
         name: "exit",
-        args: "{task?: i32} (or empty) — clear task bounds, restore WINDOWING_MODE_FULLSCREEN and deliver the full-screen activity override Configuration; a two-activity split keeps `top` full-screen and finishes the `bottom` activity",
+        args: "{task?: i32} (or empty) — clear task bounds, restore WINDOWING_MODE_FULLSCREEN and deliver the full-screen activity override Configuration; a two-activity split keeps `top` full-screen and finishes the `bottom` activity; a freeform task returns to the full display",
     },
     ControlOp {
         name: "status",
-        args: "none — current multi-window state, every pane's task bounds, activity, resumed and focused flags, and transition count",
+        args: "none — current multi-window state (`fullscreen`, `single_task`, `two_activity` or `freeform`), every pane's task bounds, activity, resumed and focused flags, freeform bounds with width/height/smallest dp, and transition count",
     },
 ];
 
@@ -61,8 +69,9 @@ fn manifest_ref() -> &'static ModuleManifest {
         version: "1.0.0",
         summary: "real multi-window task bounds and windowing-mode transitions on the live WMS \
                   (two-activity split with multi-resume and per-task configuration, single-task \
-                  split, resize and exit via the ServiceHost guest-command outbox; `off` keeps \
-                  fullscreen and refuses control ops, no stub/scripted profile)",
+                  split, freeform task bounds with move/resize, resize and exit via the \
+                  ServiceHost guest-command outbox; `off` keeps fullscreen and refuses control \
+                  ops, no stub/scripted profile)",
         services: &[],
         replaces: &[],
         process_initializers: &[],
@@ -131,12 +140,20 @@ struct PairedSplit {
     bottom: Pane,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct ActiveFreeform {
+    task_id: i32,
+    activity: Option<String>,
+    record: TaskRecord,
+}
+
 /// The `multiwindow` module.
 #[derive(Debug)]
 pub struct MultiwindowModule {
     profile: Profile,
     active: Option<ActiveSplit>,
     paired: Option<PairedSplit>,
+    freeform: Option<ActiveFreeform>,
     transitions: u64,
 }
 
@@ -148,6 +165,7 @@ impl MultiwindowModule {
             profile: Profile::Off,
             active: None,
             paired: None,
+            freeform: None,
             transitions: 0,
         }
     }
@@ -455,6 +473,106 @@ fn paired_json(
     })
 }
 
+const FREEFORM_ENTER_KEYS: [&str; 3] = ["bounds", "task_id", "activity"];
+const FREEFORM_MOVE_KEYS: [&str; 2] = ["bounds", "task_id"];
+
+fn bad_request(method: &str, detail: String) -> ServiceError {
+    ServiceError::BadRequest {
+        interface: MODULE_ID.to_string(),
+        method: method.to_string(),
+        detail,
+    }
+}
+
+fn reject_unknown_keys(args: &Value, allowed: &[&str], method: &str) -> Result<()> {
+    match args {
+        Value::Null => Ok(()),
+        Value::Object(map) => {
+            if let Some(key) = map.keys().find(|key| !allowed.contains(&key.as_str())) {
+                return Err(bad_request(
+                    method,
+                    format!("unknown argument `{key}`; {method} takes {}", allowed.join(", ")),
+                ));
+            }
+            Ok(())
+        }
+        other => Err(bad_request(
+            method,
+            format!("arguments must be an object, got {other}"),
+        )),
+    }
+}
+
+fn parse_bounds(args: &Value, method: &str) -> Result<RectI> {
+    let Some(raw) = args.get("bounds").filter(|v| !v.is_null()) else {
+        return Err(bad_request(
+            method,
+            "missing required `bounds` [left, top, right, bottom] in display px".to_string(),
+        ));
+    };
+    let items = raw
+        .as_array()
+        .filter(|items| items.len() == 4)
+        .ok_or_else(|| {
+            bad_request(
+                method,
+                format!("`bounds` must be [left, top, right, bottom] (4 integers), got {raw}"),
+            )
+        })?;
+    let mut edges = [0_i32; 4];
+    for (slot, item) in edges.iter_mut().zip(items) {
+        *slot = item
+            .as_i64()
+            .and_then(|v| i32::try_from(v).ok())
+            .ok_or_else(|| {
+                bad_request(
+                    method,
+                    format!("`bounds` entries must be 32-bit integers, got {item}"),
+                )
+            })?;
+    }
+    Ok(RectI::new(edges[0], edges[1], edges[2], edges[3]))
+}
+
+fn parse_freeform_task(args: &Value, default: i32, method: &str) -> Result<i32> {
+    match args.get("task_id") {
+        None | Some(Value::Null) => Ok(default),
+        Some(value) => value
+            .as_i64()
+            .and_then(|v| i32::try_from(v).ok())
+            .ok_or_else(|| {
+                bad_request(method, format!("`task_id` must be a 32-bit integer, got {value}"))
+            }),
+    }
+}
+
+fn freeform_json(
+    freeform: &ActiveFreeform,
+    display: &acos_wm::DisplaySpec,
+    process: Option<u32>,
+    transitions: u64,
+) -> Value {
+    let width_dp = display.px_to_dp(freeform.record.app_bounds.width());
+    let height_dp = display.px_to_dp(freeform.record.app_bounds.height());
+    let mut value = json!({
+        "mode": "freeform",
+        "task_id": freeform.task_id,
+        "activity": freeform.activity,
+        "windowing_mode": freeform.record.windowing_mode,
+        "in_multi_window_mode": freeform.record.is_multi_window(),
+        "bounds": rect_json(freeform.record.bounds),
+        "app_bounds": rect_json(freeform.record.app_bounds),
+        "width_dp": width_dp,
+        "height_dp": height_dp,
+        "smallest_width_dp": width_dp.min(height_dp),
+        "transitions": transitions,
+    });
+    if let (Some(process), Some(obj)) = (process, value.as_object_mut()) {
+        obj.insert("process".to_string(), json!(process));
+    }
+    value
+}
+
 fn no_wms_error(op: &str) -> ServiceError {
     ServiceError::UnsupportedAndroidApi {
         interface: MODULE_ID.to_string(),
@@ -466,7 +584,241 @@ fn no_wms_error(op: &str) -> ServiceError {
 }
 
 impl MultiwindowModule {
+    fn split_or_freeform_active(&self) -> Option<&'static str> {
+        if self.paired.is_some() {
+            Some("a two-activity split")
+        } else if self.active.is_some() {
+            Some("a single-task split")
+        } else if self.freeform.is_some() {
+            Some("a freeform task")
+        } else {
+            None
+        }
+    }
+
+    fn freeform_target(&self, host: &ServiceHost, args: &Value) -> Result<Option<String>> {
+        let current = untargeted_window_activity(host);
+        let resolve = |pkg: &str, name: &str| {
+            host.atms().map_or_else(
+                || name.to_string(),
+                |atms| {
+                    atms.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .ams
+                        .manifests
+                        .resolve_activity_alias(pkg, name)
+                },
+            )
+        };
+        match args.get("activity").filter(|v| !v.is_null()) {
+            Some(Value::String(spec)) if !spec.trim().is_empty() => {
+                let primary = current.as_ref().map_or_else(
+                    || {
+                        host.atms()
+                            .and_then(|atms| {
+                                atms.lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .primary_package()
+                                    .map(str::to_string)
+                            })
+                            .unwrap_or_default()
+                    },
+                    |(package, _)| package.clone(),
+                );
+                let (package, class) = resolve_component(spec.trim(), &primary);
+                require_resizeable(host, &package, &class)?;
+                let target = resolve(&package, &class);
+                match current {
+                    Some((cur_pkg, cur_class))
+                        if cur_pkg == package && resolve(&cur_pkg, &cur_class) == target =>
+                    {
+                        Ok(Some(target))
+                    }
+                    Some((cur_pkg, cur_class)) => Err(bad_request(
+                        "enter_freeform",
+                        format!(
+                            "`activity` names {package}/{class}, but freeform resizes the task of \
+                             the current activity {cur_pkg}/{cur_class}; omit `activity` or bring \
+                             it to the foreground first"
+                        ),
+                    )),
+                    None => Ok(Some(target)),
+                }
+            }
+            Some(other) => Err(bad_request(
+                "enter_freeform",
+                format!("`activity` must be a component string (\"<pkg>/.<Activity>\"), got {other}"),
+            )),
+            None => match current {
+                Some((package, class)) => {
+                    require_resizeable(host, &package, &class)?;
+                    Ok(Some(resolve(&package, &class)))
+                }
+                None => Ok(None),
+            },
+        }
+    }
+
+    fn enter_freeform(&mut self, host: &mut ServiceHost, args: &Value) -> Result<Value> {
+        reject_unknown_keys(args, &FREEFORM_ENTER_KEYS, "enter_freeform")?;
+        if let Some(what) = self.split_or_freeform_active() {
+            return Err(ServiceError::IllegalState {
+                component: MODULE_ID,
+                detail: format!(
+                    "{what} is already active; call `exit` before entering freeform"
+                ),
+            });
+        }
+        let bounds = parse_bounds(args, "enter_freeform")?;
+        let task_id = parse_freeform_task(args, DEFAULT_TASK_ID, "enter_freeform")?;
+        let activity = self.freeform_target(host, args)?;
+        let Some(wms) = host.wms() else {
+            return Err(no_wms_error("enter_freeform"));
+        };
+        let (display, record) = {
+            let mut guard = wms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let display = guard.display();
+            let bounds = display
+                .validate_freeform_bounds(bounds)
+                .map_err(|detail| bad_request("enter_freeform", detail))?;
+            let record = guard.set_task_bounds(task_id, bounds, WINDOWING_MODE_FREEFORM);
+            guard.set_focused_task(Some(task_id));
+            (display, record)
+        };
+        let process = resolve_process_tag(host);
+        host.push_guest_command(GuestCommand::Window {
+            task: task_id,
+            process,
+            rect: record.bounds,
+            app_bounds: record.app_bounds,
+            windowing_mode: record.windowing_mode,
+            activity: None,
+        });
+        let freeform = ActiveFreeform {
+            task_id,
+            activity,
+            record,
+        };
+        self.transitions += 1;
+        let reply = freeform_json(&freeform, &display, Some(process), self.transitions);
+        self.freeform = Some(freeform);
+        Ok(reply)
+    }
+
+    fn move_resize_freeform(&mut self, host: &mut ServiceHost, args: &Value) -> Result<Value> {
+        reject_unknown_keys(args, &FREEFORM_MOVE_KEYS, "move_resize")?;
+        let Some(mut freeform) = self.freeform.clone() else {
+            return Err(ServiceError::IllegalState {
+                component: MODULE_ID,
+                detail: match self.split_or_freeform_active() {
+                    Some(what) => format!(
+                        "{what} is active, not a freeform task; `move_resize` only moves a freeform \
+                         task (use `resize` to move a split divider)"
+                    ),
+                    None => "no freeform task is active; call `enter_freeform` before `move_resize`"
+                        .to_string(),
+                },
+            });
+        };
+        let bounds = parse_bounds(args, "move_resize")?;
+        let task_id = parse_freeform_task(args, freeform.task_id, "move_resize")?;
+        if task_id != freeform.task_id {
+            return Err(bad_request(
+                "move_resize",
+                format!(
+                    "task {task_id} is not the freeform task {}; only the active freeform task moves",
+                    freeform.task_id
+                ),
+            ));
+        }
+        let Some(wms) = host.wms() else {
+            return Err(no_wms_error("move_resize"));
+        };
+        let display = {
+            let mut guard = wms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let display = guard.display();
+            let bounds = display
+                .validate_freeform_bounds(bounds)
+                .map_err(|detail| bad_request("move_resize", detail))?;
+            freeform.record = guard.set_task_bounds(task_id, bounds, WINDOWING_MODE_FREEFORM);
+            display
+        };
+        let process = resolve_process_tag(host);
+        host.push_guest_command(GuestCommand::Window {
+            task: task_id,
+            process,
+            rect: freeform.record.bounds,
+            app_bounds: freeform.record.app_bounds,
+            windowing_mode: freeform.record.windowing_mode,
+            activity: None,
+        });
+        self.transitions += 1;
+        let reply = freeform_json(&freeform, &display, Some(process), self.transitions);
+        self.freeform = Some(freeform);
+        Ok(reply)
+    }
+
+    fn exit_freeform(&mut self, host: &mut ServiceHost) -> Result<Value> {
+        let Some(freeform) = self.freeform.clone() else {
+            return Err(ServiceError::IllegalState {
+                component: MODULE_ID,
+                detail: "no freeform task is active".to_string(),
+            });
+        };
+        let Some(wms) = host.wms() else {
+            return Err(no_wms_error("exit"));
+        };
+        let display = {
+            let mut guard = wms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.clear_task_bounds(freeform.task_id);
+            guard.display()
+        };
+        let process = resolve_process_tag(host);
+        let app_bounds = display.window_frame();
+        host.push_guest_command(GuestCommand::Window {
+            task: freeform.task_id,
+            process,
+            rect: display.frame,
+            app_bounds,
+            windowing_mode: WINDOWING_MODE_FULLSCREEN,
+            activity: None,
+        });
+        self.freeform = None;
+        self.transitions += 1;
+        let width_dp = display.px_to_dp(app_bounds.width());
+        let height_dp = display.px_to_dp(app_bounds.height());
+        Ok(json!({
+            "mode": "fullscreen",
+            "exited": "freeform",
+            "task_id": freeform.task_id,
+            "process": process,
+            "activity": freeform.activity,
+            "windowing_mode": WINDOWING_MODE_FULLSCREEN,
+            "in_multi_window_mode": false,
+            "bounds": rect_json(display.frame),
+            "app_bounds": rect_json(app_bounds),
+            "width_dp": width_dp,
+            "height_dp": height_dp,
+            "smallest_width_dp": display
+                .px_to_dp(display.frame.width())
+                .min(display.px_to_dp(display.frame.height())),
+            "transitions": self.transitions,
+        }))
+    }
+
     fn enter_paired(&mut self, host: &mut ServiceHost, args: &Value) -> Result<Value> {
+        if self.freeform.is_some() {
+            return Err(ServiceError::IllegalState {
+                component: MODULE_ID,
+                detail: "a freeform task is active; call `exit` before entering a split".to_string(),
+            });
+        }
         if self.active.is_some() || self.paired.is_some() {
             return Err(ServiceError::IllegalState {
                 component: MODULE_ID,
@@ -825,6 +1177,7 @@ impl Module for MultiwindowModule {
         self.profile = profile;
         self.active = None;
         self.paired = None;
+        self.freeform = None;
         Ok(())
     }
 
@@ -840,6 +1193,26 @@ impl Module for MultiwindowModule {
                     (guard.display(), focused)
                 };
                 self.queue_paired_restore(host, &split, display, focused);
+            }
+        }
+        if let Some(freeform) = self.freeform.take() {
+            if let Some(wms) = host.wms() {
+                let display = {
+                    let mut guard = wms
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.clear_all_task_bounds();
+                    guard.display()
+                };
+                let process = resolve_process_tag(host);
+                host.push_guest_command(GuestCommand::Window {
+                    task: freeform.task_id,
+                    process,
+                    rect: display.frame,
+                    app_bounds: display.window_frame(),
+                    windowing_mode: WINDOWING_MODE_FULLSCREEN,
+                    activity: None,
+                });
             }
         }
         if let Some(active) = self.active.take() {
@@ -878,7 +1251,16 @@ impl Module for MultiwindowModule {
             });
         }
         match op {
+            "enter_freeform" => self.enter_freeform(host, args),
+            "move_resize" => self.move_resize_freeform(host, args),
             "enter_split" => {
+                if self.freeform.is_some() {
+                    return Err(ServiceError::IllegalState {
+                        component: MODULE_ID,
+                        detail: "a freeform task is active; call `exit` before entering a split"
+                            .to_string(),
+                    });
+                }
                 if args.get("bottom").is_some_and(|v| !v.is_null()) {
                     return self.enter_paired(host, args);
                 }
@@ -970,6 +1352,14 @@ impl Module for MultiwindowModule {
                 }))
             }
             "resize" => {
+                if self.freeform.is_some() {
+                    return Err(ServiceError::IllegalState {
+                        component: MODULE_ID,
+                        detail: "a freeform task is active; `resize` moves a split divider, use \
+                                 `move_resize` with new `bounds` for a freeform task"
+                            .to_string(),
+                    });
+                }
                 if self.paired.is_some() {
                     return self.resize_paired(host, args);
                 }
@@ -1031,6 +1421,9 @@ impl Module for MultiwindowModule {
             "exit" => {
                 if self.paired.is_some() {
                     return self.exit_paired(host);
+                }
+                if self.freeform.is_some() {
+                    return self.exit_freeform(host);
                 }
                 let default_task = self.active.map(|a| a.task_id).unwrap_or(DEFAULT_TASK_ID);
                 let task_id = parse_task_id(args, default_task, "exit")?;
@@ -1112,6 +1505,18 @@ impl Module for MultiwindowModule {
                             .collect()
                     })
                     .unwrap_or_default();
+                if let (Some(freeform), Some(display)) = (&self.freeform, display) {
+                    let mut value = freeform_json(freeform, &display, None, self.transitions);
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert("module".to_string(), json!(MODULE_ID));
+                        obj.insert("profile".to_string(), json!(self.profile.as_str()));
+                        obj.insert("live_wms".to_string(), json!(true));
+                        obj.insert("active".to_string(), json!(true));
+                        obj.insert("split".to_string(), Value::Null);
+                        obj.insert("tasks".to_string(), json!(tasks));
+                    }
+                    return Ok(value);
+                }
                 Ok(json!({
                     "module": MODULE_ID,
                     "profile": self.profile.as_str(),
@@ -1160,12 +1565,13 @@ impl Module for MultiwindowModule {
             report.reason = Some(
                 "real multi-window: WMS task bounds + activity override Configuration via \
                  ServiceHost guest-command outbox (two-activity split with multi-resume, \
-                 single-task split, resize, exit)"
+                 single-task split, freeform, resize, move_resize, exit)"
                     .to_string(),
             );
             report.details = Some(json!({
-                "active": self.active.is_some() || self.paired.is_some(),
+                "active": self.split_or_freeform_active().is_some(),
                 "two_activity": self.paired.is_some(),
+                "freeform": self.freeform.as_ref().map(|f| rect_json(f.record.bounds)),
                 "position": self.active.map(|a| a.position.as_str()),
                 "ratio": self
                     .paired
@@ -1174,6 +1580,8 @@ impl Module for MultiwindowModule {
                     .or(self.active.map(|a| a.ratio)),
                 "windowing_mode": if self.paired.is_some() {
                     WINDOWING_MODE_MULTI_WINDOW
+                } else if self.freeform.is_some() {
+                    WINDOWING_MODE_FREEFORM
                 } else {
                     self.active
                         .map(|a| a.record.windowing_mode)

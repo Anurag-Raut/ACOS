@@ -1,9 +1,9 @@
 # Multi-window plan (v0.4.1, track MULTIWIN1)
 
-Status: **slices 1, 2 and 3 built** (single-task split; two-activity split
-with multi-resume, focus and tap routing; divider resize of both tasks), see
-§9. Decision §7 item 5 was taken as option A (guest-command outbox). Slices 4
-(freeform) and 5 (PiP) are not built; no ADR conflict.
+Status: **slices 1, 2, 3 and 4 built** (single-task split; two-activity split
+with multi-resume, focus and tap routing; divider resize of both tasks;
+freeform task bounds with move/resize), see §9. Decision §7 item 5 was taken as
+option A (guest-command outbox). Slice 5 (PiP) is not built; no ADR conflict.
 
 Inputs: `docs/OWNER_DIRECTION_2026-11-18.md` (near-total compatibility, reuse
 AOSP behaviour, modules are attachable building blocks), ADR-0029 (modules,
@@ -121,7 +121,7 @@ needed (the ACOS feedback log's "no second app / no multi-window" gap).
 | MW-6 | **Input in both halves** | a tap in either half hits that activity; the divider drag is the system's gesture (host-side in ACOS) | tap routing: yes (LAYER1); a second task: no |
 | MW-7 | **`isInMultiWindowMode()` in the tree/log** | an app prints it or gates behaviour on it | **no** |
 | MW-8 | **Picture-in-picture** (a later slice) | `enterPictureInPictureMode`, `onPictureInPictureModeChanged`, a small floating window above the full-screen one, `isInPictureInPictureMode` | **no** |
-| MW-9 | **Freeform** (optional) | arbitrary task bounds, `isInFreeform`, move/resize the task | **no** |
+| MW-9 | **Freeform** (optional) | arbitrary task bounds, `isInFreeform`, move/resize the task | **yes** (slice 4, §9) |
 | MW-10 | **Non-resizable activity refusal** | the server refuses to put `resizeableActivity=false` in split; the activity stays full-screen | **no** (no split at all) |
 
 An app developer's *automated* tests (Espresso/UIAutomator) mostly assert
@@ -320,7 +320,7 @@ windowing mode of the tasks in the session).
 | provides | window type `TYPE_APPLICATION` (documentation row; no new service name), `broadcast` `android.intent.action.CONFIGURATION_CHANGED` is framework-driven and stays in `core` |
 | requires | `core` (WMS/ATMS) |
 | budget | 1 MiB, 5 ms |
-| controls | `enter_split`, `resize`, `exit`, `status` |
+| controls | `enter_split`, `resize`, `enter_freeform`, `move_resize`, `exit`, `status` |
 
 Wire shape (`acos_service_ctl {module:"multiwindow", op:..., args:...}` and the
 scenario `service_ctl:` step; both already exist):
@@ -329,8 +329,10 @@ scenario `service_ctl:` step; both already exist):
 |---|---|---|
 | `enter_split` | `{top: "<pkg>/.<Activity>", bottom: "<pkg>/.<Activity>", orientation?: "horizontal"\|"vertical", ratio?: 0.5}` | put `top` in the upper half and `bottom` in the lower half (horizontal) or left/right (vertical); both tasks visible, both activities resumed, `top` focused; both get `onMultiWindowModeChanged(true)` + `onConfigurationChanged`; reply carries both task rects and the mode |
 | `resize` | `{ratio: 0.3..0.7}` | move the divider: both tasks get new bounds + `onConfigurationChanged`; reply carries both rects |
+| `enter_freeform` | `{bounds: [l, t, r, b], task_id?: 10, activity?: "<pkg>/.<Activity>"}` | put the current activity's task in `WINDOWING_MODE_FREEFORM` (5) at `bounds`; `appBounds` = `bounds`, `screenWidthDp`/`screenHeightDp` from the task rect, `smallestScreenWidthDp` = their minimum and `orientation` from the aspect (AOSP `TaskFragment.computeConfigResourceOverrides` for a floating task); reply `{mode: "freeform", task_id, bounds, app_bounds, width_dp, height_dp, smallest_width_dp}`. Refused while a split or freeform is active (`SERVICE_ILLEGAL_STATE`), for a `resizeableActivity=false` activity or alias (`UNSUPPORTED_ACTIVITY_NOT_RESIZABLE`), and for empty, inverted, off-display or smaller-than-220dp bounds (`SERVICE_BAD_REQUEST`) |
+| `move_resize` | `{bounds: [l, t, r, b], task_id?}` | move/resize the active freeform task; same validation and reply shape as `enter_freeform`; refused when no freeform task is active |
 | `exit` | none | restore full-screen: in Slice 2 `top` always keeps its activity and goes full-screen, and `bottom`'s activity is finished (`Pause(finished) → Stop → Destroy`) whichever pane had focus; if `bottom` was focused, `top` becomes the top-resumed activity again. This is ACOS's single-back-stack stand-in for AOSP `dismissSplitScreen`. The reply carries the restored rect, the kept `activity` and the `finished` one |
-| `status` | none | every task with `{id, activity, bounds, app_bounds, windowing_mode, resumed, focused, visible}`, plus the last transition and the probe sample it was bound to |
+| `status` | none | `mode` is `fullscreen`, `single_task`, `two_activity` or `freeform` (freeform adds `bounds`, `app_bounds`, `width_dp`, `height_dp`, `smallest_width_dp`); every task with `{id, activity, bounds, app_bounds, windowing_mode, resumed, focused, visible}`, plus the last transition and the probe sample it was bound to |
 
 `enter_split` with `bottom` is the two-activity split (both `top` and
 `bottom` required, same package as the session's primary process; another
@@ -366,7 +368,7 @@ tree.
 | **1** | one task, smaller bounds: `multiwindow enter`/`exit`; WMS task rect + per-task `MergedConfiguration`; guest `WINDOW` command → `handleConfigurationChanged`; `onMultiWindowModeChanged(true)` + `onConfigurationChanged`; tree bounds = task rect; exit restores | **S–M** (1–1.5 d) | probe scenario asserts mode flag, config dp size, root bounds, restore; `cargo test -p acos-services -p acos-wm` green |
 | **2** | second task + second activity visible (same process, `two-activity` fixture); multi-resume (`TopResumedActivityChangedItem`); focus split; input in both halves; `enter_split {top, bottom}` | **M** (1.5–2 d) | `mproc3-two-process`-class scenario with two windows, both resumed, tap each; `onTopResumedActivityChanged` asserted from the app log |
 | **3** | divider resize: `resize {ratio}`; both tasks get new config; relaunch-vs-config-change decision from `ActivityInfo.configChanges`; `WindowMetrics` assertion | **S–M** (1 d) | scenario drags the ratio 0.5 → 0.3 → 0.7, asserts both trees' bounds and both apps' new dp size |
-| **4** | freeform (optional): arbitrary rect, `isInFreeform`, move/resize | **S** (0.5–1 d, after 3) | scenario enters a 600×800 freeform rect and asserts bounds |
+| **4** | freeform: arbitrary rect, `isInFreeform`, move/resize — **built** | **S** (0.5–1 d, after 3) | `scenarios/multiwindow-freeform.yaml` enters a 600×800 freeform rect, asserts bounds, dp size, smallest width and a tap, moves it, exits |
 | **5** | PiP (later slice, separate track): `enterPictureInPictureMode`, `onPictureInPictureModeChanged`, a small window above the full-screen task | **M–L** (2–3 d) | needs a PiP window layer and per-layer scaling in C1 — see §7 |
 
 Total for 1–4: **~4–5 days**, which matches CONFKIT's L estimate once the
@@ -390,6 +392,9 @@ framework):
    one focused; a tap in each half; `onTopResumedActivityChanged` from the app
    and the log; ratio 0.5 → 0.3 → 0.7 with both panes' bounds and dp sizes
    asserted at each step; the non-resizable refusal; `exit`.
+3. `multiwindow-freeform.yaml` (slice 4, built): refusals, `enter_freeform`
+   600×800, tap inside, `move_resize` 720×1000, tap at the moved position,
+   `exit`; negative twin `negative/multiwindow-freeform-wrong.yaml`.
 4. `multiwindow-refusal.yaml`: `resizeableActivity=false` fixture → structured
    `UNSUPPORTED_ACTIVITY_NOT_RESIZABLE`; module `off` → `UNSUPPORTED_ANDROID_API`
    naming the attach call.
@@ -543,6 +548,40 @@ How the pieces fit (slice 2):
 * **Tap-to-focus** lives in the launcher's `tap`/`swipe` handler: the WMS focus
   move, the input dispatcher's `FOCUS` events and the two `TOPRESUMED` lines
   are all applied before the touch is published.
+
+**Slice 4** (freeform) is built and gated on real ART:
+
+* `scenarios/multiwindow-freeform.yaml` — a non-resizable target and an
+  off-display rect are refused and nothing moves; `enter_freeform {bounds:
+  [120, 200, 720, 1000]}` gives task 10 `WINDOWING_MODE_FREEFORM` with
+  `appBounds` equal to the rect, `onMultiWindowModeChanged(true)` and one
+  `onConfigurationChanged` with 229×305 dp and `smallestScreenWidthDp` 229
+  (split keeps the display's 411); the views lay out at real screen
+  coordinates inside the rect and a tap by selector reaches the window;
+  `move_resize` to `[240, 500, 960, 1500]` delivers 274×381 dp / sw 274 without
+  a second mode transition and the tap follows the window; `exit` restores
+  411×914 dp / sw 411 and `onMultiWindowModeChanged(false)`.
+* `scenarios/negative/multiwindow-freeform-wrong.yaml` asserts the full-screen
+  text and bounds while in freeform and must fail (`ASSERTION_FAILED`).
+
+How the pieces fit (slice 4):
+
+* **Geometry** (`acos-wm`): `DisplaySpec::validate_freeform_bounds` rejects
+  empty, inverted, off-display and smaller-than-`MIN_FREEFORM_TASK_DP` (220dp,
+  AOSP `default_minimal_size_resizable_task`) rects. A freeform
+  `TaskRecord` keeps `appBounds == bounds` (AOSP intersects `appBounds` with
+  the display's non-decor area only for non-freeform tasks), and
+  `merged_configuration_for_task` recomputes `smallestScreenWidthDp` and
+  `orientation` for it; split keeps the display-level values.
+* **Guest**: `WINDOW 5 …` sets the same override fields; the relaunch-vs-config
+  decision adds `smallestScreenSize` / `orientation` to the changed bits only
+  when the activity's current values differ, so an activity that does not
+  declare them is recreated as in AOSP. `SizeConfigurationBuckets` filtering
+  and a freeform `screenLayout` recompute are not modelled: both inherit the
+  display's values (the `two-activity` fixture declares
+  `smallestScreenSize|screenLayout`, so it keeps its instance).
+* **Rotation** stays refused while a freeform task is active (the same
+  `multi_window_active` guard as split), so the rect never goes stale.
 
 ### 9.1 Traps found while building slice 2
 
