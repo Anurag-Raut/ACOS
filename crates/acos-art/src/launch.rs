@@ -4989,6 +4989,20 @@ fn latest_probe(state: &Arc<std::sync::Mutex<ProbeState>>) -> Option<ProbeSample
         .or_else(|| state.latest.clone())
 }
 
+fn command_ack_probe(
+    state: &Arc<std::sync::Mutex<ProbeState>>,
+    process: u32,
+) -> Option<ProbeSample> {
+    let state = state.lock().unwrap_or_else(|e| e.into_inner());
+    state.by_process.get(&process).cloned().or_else(|| {
+        if state.by_process.is_empty() {
+            state.latest.clone()
+        } else {
+            None
+        }
+    })
+}
+
 /// The newest guest `ACOSUNSUPPORTED` marker and its ordinal.
 fn latest_unsupported(
     state: &Arc<std::sync::Mutex<ProbeState>>,
@@ -9295,7 +9309,7 @@ fn split_focus_handoff(
         *window_cmds_sent += 1;
     }
     while Instant::now() < deadline {
-        if let Some(sample) = latest_probe(probe_state) {
+        if let Some(sample) = command_ack_probe(probe_state, 0) {
             match window_ack(&sample, *window_cmds_sent, *window_failed_seen) {
                 WindowAck::Applied => {
                     trace_host(probe_state, &format!("{cmd} split-focus {lost} -> {gained} acked"));
@@ -9427,7 +9441,7 @@ fn rollback_paired_enter_split(
     }
     let mut applied = false;
     while Instant::now() < deadline {
-        if let Some(sample) = latest_probe(probe_state) {
+        if let Some(sample) = command_ack_probe(probe_state, 0) {
             match window_ack(&sample, *window_cmds_sent, *window_failed_seen) {
                 WindowAck::Pending => {}
                 ack => {
@@ -11225,7 +11239,7 @@ fn interactive_serve(
                                 let mut exited: Option<serde_json::Value> = None;
                                 let mut cmd_failed: Option<serde_json::Value> = None;
                                 while Instant::now() < deadline {
-                                    if let Some(sample) = latest_probe(probe_state) {
+                                    if let Some(sample) = command_ack_probe(probe_state, 0) {
                                         // CR1FIX #20: only the guest's own
                                         // command-specific counter proves the
                                         // tree was walked after the WINDOW
@@ -11236,7 +11250,9 @@ fn interactive_serve(
                                             window_failed_seen,
                                         ) {
                                             WindowAck::Applied => {
-                                                fresh = Some(sample);
+                                                fresh = Some(
+                                                    latest_probe(probe_state).unwrap_or(sample),
+                                                );
                                                 break;
                                             }
                                             WindowAck::Failed => {
@@ -13850,6 +13866,45 @@ mod probe_line_tests {
             1,
             "the session's top is ATMS's Arc, not a private copy"
         );
+    }
+
+    #[test]
+    fn window_command_acks_read_the_recipient_processes_sample() {
+        let atms_top = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let state = Arc::new(std::sync::Mutex::new(ProbeState::for_session(Arc::clone(
+            &atms_top,
+        ))));
+        drain_stdout_lines(
+            std::io::Cursor::new(
+                "ACOSPROBE {\"seq\":1,\"window_cmd\":{\"done\":1,\"failed\":0},\"tree\":{\"nodes\":[],\"window\":\"primary\"}}\n"
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            4096,
+            Arc::clone(&state),
+            None,
+            0,
+        );
+        drain_stdout_lines(
+            std::io::Cursor::new(
+                "ACOSPROBE {\"seq\":5,\"window_cmd\":{\"done\":0,\"failed\":0},\"tree\":{\"nodes\":[],\"window\":\"secondary\"}}\n"
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            4096,
+            Arc::clone(&state),
+            None,
+            3,
+        );
+        atms_top.store(3, std::sync::atomic::Ordering::Relaxed);
+        let foreground = latest_probe(&state).expect("foreground sample");
+        assert_eq!(foreground.tree["window"], "secondary");
+        assert_eq!(window_ack(&foreground, 1, 0), WindowAck::Pending);
+        let ack = command_ack_probe(&state, 0).expect("primary sample");
+        assert_eq!(ack.tree["window"], "primary");
+        assert!(ack.seq < foreground.seq);
+        assert_eq!(window_ack(&ack, 1, 0), WindowAck::Applied);
+        assert!(command_ack_probe(&state, 7).is_none());
     }
 
     /// Teeth for the W32 misinterpretation: a two-window sample is larger than
