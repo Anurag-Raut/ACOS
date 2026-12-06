@@ -907,7 +907,13 @@ impl ServiceHost {
     pub fn drop_dynamic_node(&mut self, binder: BinderId) -> bool {
         self.binder_descriptors.remove(&binder.0);
         self.registry.remove(binder);
-        self.dynamic.remove(&binder.0).is_some()
+        let Some(mut object) = self.dynamic.remove(&binder.0) else {
+            return false;
+        };
+        for id in object.release_all_refs() {
+            self.release_binder(id);
+        }
+        true
     }
 
     /// Attach the session's delivery wakeup (ART transport).
@@ -1838,6 +1844,28 @@ impl ServiceHost {
     pub fn service_process_died(&mut self, tag: u32) {
         self.release_process_compositor_buffers(tag, &[]);
         self.cleanup_process_alarms(tag, &[]);
+        let dead_alarm_nodes: Vec<BinderId> = {
+            let owners = self
+                .binder_owners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.dynamic
+                .iter_mut()
+                .filter_map(|(&id, object)| {
+                    let node = object.as_any_mut().and_then(|any| {
+                        any.downcast_mut::<crate::alarm_manager::AlarmCompleteListenerNode>()
+                    })?;
+                    let listener = node.expected_listener();
+                    let owned_by_tag = owners.get(&listener.0).copied() == Some(tag)
+                        || (listener.0 & GUEST_BINDER_TAG != 0
+                            && crate::atms::process_tag_of(listener.0) == tag);
+                    owned_by_tag.then_some(BinderId(id))
+                })
+                .collect()
+        };
+        for node in dead_alarm_nodes {
+            self.drop_dynamic_node(node);
+        }
         if let Some(job_bind) = self.job_bind.as_ref().and_then(std::sync::Weak::upgrade) {
             let (drop_nodes, release_binders) =
                 crate::job_bind::cleanup_process(&job_bind, tag);
@@ -2039,10 +2067,13 @@ impl ServiceHost {
         }) else {
             return;
         };
-        let (_, completion) = self.alarm_delivery_watch.remove(pos);
+        let (complete_binder, completion) = self.alarm_delivery_watch.remove(pos);
         match outcome {
             Ok(()) => completion.mark_delivered(),
-            Err(reason) => completion.mark_dropped(reason),
+            Err(reason) => {
+                completion.mark_dropped(reason);
+                self.drop_dynamic_node(complete_binder);
+            }
         }
     }
 
