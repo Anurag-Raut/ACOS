@@ -974,6 +974,8 @@ impl PackageRecord {
 pub struct ManifestDb {
     /// Installed packages.
     pub packages: Vec<PackageRecord>,
+    pub non_resizeable_activities: std::collections::BTreeSet<(String, String)>,
+    pub activity_aliases: std::collections::BTreeMap<(String, String), String>,
 }
 
 impl ManifestDb {
@@ -997,6 +999,28 @@ impl ManifestDb {
 
     /// Add a parsed manifest.
     pub fn add_manifest(&mut self, manifest: &acos_apk::manifest::Manifest, uid: i32) {
+        self.non_resizeable_activities
+            .retain(|(package, _)| *package != manifest.package);
+        self.activity_aliases
+            .retain(|(package, _), _| *package != manifest.package);
+        let app_default = manifest.application.resizeable_activity;
+        for activity in &manifest.activities {
+            if let Some(target) = activity.target_activity.as_deref() {
+                self.activity_aliases.insert(
+                    (
+                        manifest.package.clone(),
+                        acos_apk::manifest::fq_name(&manifest.package, &activity.name),
+                    ),
+                    acos_apk::manifest::fq_name(&manifest.package, target),
+                );
+            }
+            if activity.resizeable_activity.or(app_default) == Some(false) {
+                self.non_resizeable_activities.insert((
+                    manifest.package.clone(),
+                    acos_apk::manifest::fq_name(&manifest.package, &activity.name),
+                ));
+            }
+        }
         if let Some(existing) = self
             .packages
             .iter_mut()
@@ -1009,6 +1033,22 @@ impl ManifestDb {
         }
     }
 
+    #[must_use]
+    pub fn is_resizeable_activity(&self, package: &str, class: &str) -> bool {
+        let target = self.resolve_activity_alias(package, class);
+        !self
+            .non_resizeable_activities
+            .contains(&(package.to_string(), target))
+    }
+
+    #[must_use]
+    pub fn resolve_activity_alias(&self, package: &str, class: &str) -> String {
+        self.activity_aliases
+            .get(&(package.to_string(), class.to_string()))
+            .cloned()
+            .unwrap_or_else(|| class.to_string())
+    }
+
     /// The record for a package.
     #[must_use]
     pub fn package(&self, name: &str) -> Option<&PackageRecord> {
@@ -1017,6 +1057,10 @@ impl ManifestDb {
 
     /// Remove a package record by name (used on hot-detach of system apps).
     pub fn remove_package(&mut self, name: &str) -> bool {
+        self.non_resizeable_activities
+            .retain(|(package, _)| package != name);
+        self.activity_aliases
+            .retain(|(package, _), _| package != name);
         let before = self.packages.len();
         self.packages.retain(|p| p.package != name);
         self.packages.len() != before
@@ -4347,6 +4391,7 @@ mod tests {
             target_activity: None,
             enabled: None,
             meta_data: Vec::new(),
+            resizeable_activity: None,
         };
         let declared = DeclaredComponent::from_apk("pkg", &component);
         let suffix = &declared.filters[0].paths;
@@ -4376,6 +4421,7 @@ mod tests {
             target_activity: None,
             enabled: None,
             meta_data: Vec::new(),
+            resizeable_activity: None,
         };
         let exported =
             |e, n| DeclaredComponent::from_apk("pkg", &component(e, n)).exported;
@@ -4383,6 +4429,24 @@ mod tests {
         assert!(!exported(None, 0));
         assert!(!exported(Some(false), 1));
         assert!(exported(Some(true), 0));
+    }
+
+    #[test]
+    fn resizeability_of_an_activity_alias_follows_its_target_activity() {
+        let mut db = ManifestDb::new();
+        db.activity_aliases
+            .insert(("pkg".into(), "pkg.PinnedAlias".into()), "pkg.Pinned".into());
+        db.activity_aliases
+            .insert(("pkg".into(), "pkg.OpenAlias".into()), "pkg.Open".into());
+        db.non_resizeable_activities
+            .insert(("pkg".into(), "pkg.Pinned".into()));
+        db.non_resizeable_activities
+            .insert(("pkg".into(), "pkg.OpenAlias".into()));
+        assert!(!db.is_resizeable_activity("pkg", "pkg.PinnedAlias"));
+        assert!(!db.is_resizeable_activity("pkg", "pkg.Pinned"));
+        assert!(db.is_resizeable_activity("pkg", "pkg.OpenAlias"));
+        assert!(db.is_resizeable_activity("pkg", "pkg.Open"));
+        assert!(db.is_resizeable_activity("other", "pkg.PinnedAlias"));
     }
 
     fn db_with_fixture() -> ManifestDb {

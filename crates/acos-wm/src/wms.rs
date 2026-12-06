@@ -274,6 +274,8 @@ pub struct WindowManager {
     pub window_task: HashMap<WindowId, i32>,
     /// Active task id for single-task multi-window overrides (slice 1).
     pub active_task: Option<i32>,
+    pub task_activity: BTreeMap<i32, String>,
+    pub focused_task: Option<i32>,
 }
 
 impl WindowManager {
@@ -295,6 +297,8 @@ impl WindowManager {
             tasks: BTreeMap::new(),
             window_task: HashMap::new(),
             active_task: None,
+            task_activity: BTreeMap::new(),
+            focused_task: None,
         }
     }
 
@@ -371,6 +375,19 @@ impl WindowManager {
         }
 
         let kind = crate::layers::WindowKind::of(params.type_);
+        if kind == crate::layers::WindowKind::Application {
+            if let Some(bound) = self.task_of_title(params.title.as_deref()) {
+                self.window_task.insert(window.0, bound);
+            }
+        }
+        if kind == crate::layers::WindowKind::SubWindow {
+            if let Some(parent_task) = params
+                .token
+                .and_then(|parent| self.window_task.get(&parent.0).copied())
+            {
+                self.window_task.insert(window.0, parent_task);
+            }
+        }
         let task = self.task_for_new_window(window.0, kind);
         let frame = compute_frame_for_requested_in_task(
             &self.display,
@@ -455,6 +472,11 @@ impl WindowManager {
             s.windows.push(id);
         }
         self.renumber_z();
+        if let (Some(focused), Some(new_task)) = (self.focused_task, task.map(|t| t.task_id)) {
+            if focused != new_task && self.tasks.contains_key(&focused) {
+                self.raise_task_windows(focused);
+            }
+        }
 
         // Measured launch order: visibility → focus → insetsControlChanged.
         self.callbacks
@@ -1069,10 +1091,17 @@ impl WindowManager {
         if record.is_multi_window() {
             self.tasks.insert(task_id, record);
             self.active_task = Some(task_id);
-            for (win_id, win) in &self.windows {
-                if win.kind == crate::layers::WindowKind::Application {
-                    self.window_task.entry(*win_id).or_insert(task_id);
-                }
+            let unbound: Vec<WindowId> = self
+                .windows
+                .iter()
+                .filter(|(_, win)| {
+                    win.kind == crate::layers::WindowKind::Application
+                        && self.task_of_title(win.params.title.as_deref()).is_none()
+                })
+                .map(|(win_id, _)| *win_id)
+                .collect();
+            for win_id in unbound {
+                self.window_task.entry(win_id).or_insert(task_id);
             }
         } else {
             self.clear_task_bounds(task_id);
@@ -1088,6 +1117,10 @@ impl WindowManager {
         if self.active_task == Some(task_id) {
             self.active_task = self.tasks.keys().next().copied();
         }
+        self.task_activity.remove(&task_id);
+        if self.focused_task == Some(task_id) || self.tasks.len() < 2 {
+            self.focused_task = None;
+        }
         removed
     }
 
@@ -1096,6 +1129,100 @@ impl WindowManager {
         self.tasks.clear();
         self.window_task.clear();
         self.active_task = None;
+        self.task_activity.clear();
+        self.focused_task = None;
+    }
+
+    pub fn bind_task_activity(&mut self, task_id: i32, activity: &str) {
+        self.task_activity.insert(task_id, activity.to_string());
+        let matching: Vec<WindowId> = self
+            .windows
+            .iter()
+            .filter(|(_, win)| {
+                win.kind == crate::layers::WindowKind::Application
+                    && win
+                        .params
+                        .title
+                        .as_deref()
+                        .is_some_and(|title| title_names_activity(title, activity))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in matching {
+            self.window_task.insert(id, task_id);
+        }
+    }
+
+    #[must_use]
+    pub fn task_activity(&self, task_id: i32) -> Option<&str> {
+        self.task_activity.get(&task_id).map(String::as_str)
+    }
+
+    pub fn set_focused_task(&mut self, task_id: Option<i32>) {
+        self.focused_task = task_id;
+    }
+
+    #[must_use]
+    pub fn focused_task(&self) -> Option<i32> {
+        self.focused_task
+    }
+
+    pub fn focus_task(&mut self, task_id: i32) -> bool {
+        self.focused_task = Some(task_id);
+        self.raise_task_windows(task_id);
+        let before = self.focus;
+        self.publish_focus_transition();
+        self.focus != before
+    }
+
+    pub fn split_focus_change_at(&mut self, point: PointI) -> Option<(i32, i32)> {
+        if self.tasks.len() < 2 {
+            return None;
+        }
+        let from = self.focused_task?;
+        let window = self.hit_test(point)?;
+        let to = self.task_for_window(window)?.task_id;
+        if to == from {
+            return None;
+        }
+        self.focus_task(to);
+        Some((from, to))
+    }
+
+    #[must_use]
+    pub fn split_pair_live(&self, first: &str, second: &str) -> bool {
+        let bound = |activity: &str| {
+            self.task_activity
+                .iter()
+                .any(|(task, name)| name == activity && self.tasks.contains_key(task))
+        };
+        first != second && self.tasks.len() >= 2 && bound(first) && bound(second)
+    }
+
+    fn task_of_title(&self, title: Option<&str>) -> Option<i32> {
+        let title = title?;
+        self.task_activity
+            .iter()
+            .find(|(_, activity)| title_names_activity(title, activity))
+            .map(|(task, _)| *task)
+    }
+
+    fn raise_task_windows(&mut self, task_id: i32) {
+        let mut members: Vec<(u64, WindowId)> = self
+            .windows
+            .iter()
+            .filter(|(id, win)| win.visible && self.window_task.get(id) == Some(&task_id))
+            .map(|(id, win)| (win.seq, *id))
+            .collect();
+        members.sort_unstable();
+        for (_, id) in members {
+            let seq = self.next_window_seq;
+            self.next_window_seq += 1;
+            if let Some(record) = self.windows.get_mut(&id) {
+                record.seq = seq;
+            }
+        }
+        self.renumber_z();
     }
 
     /// Current task bounds override for `task_id`, if any.
@@ -1238,6 +1365,25 @@ fn fit_insets_frame(display: &DisplaySpec, params: &LayoutParams, bounds: RectI)
 
 /// `WindowLayout.computeFrames` for the fullscreen, `compatScale == 1` case.
 ///
+fn title_names_activity(title: &str, activity: &str) -> bool {
+    if activity.is_empty() {
+        return false;
+    }
+    match title.split_once('/') {
+        Some((package, class)) => {
+            let expanded = if let Some(rest) = class.strip_prefix('.') {
+                format!("{package}.{rest}")
+            } else if class.contains('.') {
+                class.to_string()
+            } else {
+                format!("{package}.{class}")
+            };
+            expanded == activity
+        }
+        None => title == activity,
+    }
+}
+
 /// Equivalent to [`compute_frame_for_requested_in_task`] with `task = None`.
 #[must_use]
 pub fn compute_frame_for_requested(
@@ -2491,6 +2637,127 @@ mod tests {
             full_bytes,
             "clearing task bounds must restore byte-identical fullscreen MergedConfiguration"
         );
+    }
+
+    #[test]
+    fn two_task_split_binds_windows_by_activity_and_keeps_focus_on_the_focused_task() {
+        use crate::display::{SplitPosition, WINDOWING_MODE_MULTI_WINDOW};
+
+        let display = DisplaySpec::reference_with_insets(InsetsMode::Report);
+        let mut wm = WindowManager::new(display);
+        let (sess, _) = wm.open_session(None);
+        let mut main_params = app_params();
+        main_params.title = Some("dev.acos.app/dev.acos.app.MainActivity".to_string());
+        let main = wm
+            .add_to_display_as_user(sess, BinderId(0x10), main_params.clone(), 0)
+            .unwrap()
+            .window;
+        assert_eq!(wm.focus_target(), Some(main));
+
+        let top = display.split_rect(SplitPosition::Top, 0.5);
+        let bottom = RectI::new(top.left, top.bottom, top.right, display.frame.bottom);
+        wm.bind_task_activity(DEFAULT_TASK_ID, "dev.acos.app.MainActivity");
+        wm.bind_task_activity(DEFAULT_TASK_ID + 1, "dev.acos.app.DetailActivity");
+        wm.set_task_bounds(DEFAULT_TASK_ID, top, WINDOWING_MODE_MULTI_WINDOW);
+        wm.set_task_bounds(DEFAULT_TASK_ID + 1, bottom, WINDOWING_MODE_MULTI_WINDOW);
+        wm.set_focused_task(Some(DEFAULT_TASK_ID));
+        assert_eq!(wm.window_task.get(&main), Some(&DEFAULT_TASK_ID));
+
+        let mut detail_params = app_params();
+        detail_params.title = Some("dev.acos.app/dev.acos.app.DetailActivity".to_string());
+        let detail = wm
+            .add_to_display_as_user(sess, BinderId(0x20), detail_params.clone(), 0)
+            .unwrap()
+            .window;
+        assert_eq!(wm.window_task.get(&detail), Some(&(DEFAULT_TASK_ID + 1)));
+        assert_eq!(wm.focus_target(), Some(main));
+
+        let main_relayout = wm.relayout(sess, main, main_params, 1).unwrap();
+        let detail_relayout = wm.relayout(sess, detail, detail_params, 1).unwrap();
+        assert_eq!(main_relayout.frames.frame, RectI::new(0, 0, 1080, 1200));
+        assert_eq!(detail_relayout.frames.frame, RectI::new(0, 1200, 1080, 2400));
+        assert_eq!(
+            detail_relayout.merged_configuration.override_config.window_configuration.bounds,
+            RectI::new(0, 1200, 1080, 2400)
+        );
+        assert_eq!(
+            detail_relayout.merged_configuration.override_config.window_configuration.windowing_mode,
+            WINDOWING_MODE_MULTI_WINDOW
+        );
+
+        assert_eq!(wm.split_focus_change_at(PointI::new(500, 300)), None);
+        assert_eq!(
+            wm.split_focus_change_at(PointI::new(500, 2000)),
+            Some((DEFAULT_TASK_ID, DEFAULT_TASK_ID + 1))
+        );
+        assert_eq!(wm.focus_target(), Some(detail));
+        assert_eq!(wm.focused_task(), Some(DEFAULT_TASK_ID + 1));
+        assert_eq!(
+            wm.split_focus_change_at(PointI::new(500, 300)),
+            Some((DEFAULT_TASK_ID + 1, DEFAULT_TASK_ID))
+        );
+        assert_eq!(wm.focus_target(), Some(main));
+        assert!(wm.split_pair_live("dev.acos.app.MainActivity", "dev.acos.app.DetailActivity"));
+        assert!(!wm.split_pair_live("dev.acos.app.MainActivity", "dev.acos.app.OtherActivity"));
+
+        wm.clear_task_bounds(DEFAULT_TASK_ID + 1);
+        assert!(!wm.split_pair_live("dev.acos.app.MainActivity", "dev.acos.app.DetailActivity"));
+        assert_eq!(wm.focused_task(), None);
+        assert_eq!(wm.task_activity(DEFAULT_TASK_ID + 1), None);
+        assert_eq!(wm.split_focus_change_at(PointI::new(500, 2000)), None);
+    }
+
+    #[test]
+    fn title_activity_match_expands_short_class_names_against_the_title_package() {
+        assert!(title_names_activity("dev.acos.app/.MainActivity", "dev.acos.app.MainActivity"));
+        assert!(title_names_activity(
+            "dev.acos.app/dev.acos.app.MainActivity",
+            "dev.acos.app.MainActivity"
+        ));
+        assert!(title_names_activity("dev.acos.app.MainActivity", "dev.acos.app.MainActivity"));
+        assert!(!title_names_activity(
+            "dev.acos.app/.MainActivity",
+            "dev.acos.app.other.MainActivity"
+        ));
+        assert!(!title_names_activity(
+            "dev.acos.app/dev.acos.app.other.MainActivity",
+            "dev.acos.app.MainActivity"
+        ));
+        assert!(!title_names_activity("dev.acos.app/.MainActivity", ""));
+    }
+
+    #[test]
+    fn sub_window_inherits_its_parent_task_not_the_active_task() {
+        use crate::display::{SplitPosition, WINDOWING_MODE_MULTI_WINDOW};
+
+        let display = DisplaySpec::reference_with_insets(InsetsMode::Report);
+        let mut wm = WindowManager::new(display);
+        let (sess, _) = wm.open_session(None);
+        let top = display.split_rect(SplitPosition::Top, 0.5);
+        let bottom = RectI::new(top.left, top.bottom, top.right, display.frame.bottom);
+        wm.bind_task_activity(DEFAULT_TASK_ID, "dev.acos.app.MainActivity");
+        wm.bind_task_activity(DEFAULT_TASK_ID + 1, "dev.acos.app.DetailActivity");
+        wm.set_task_bounds(DEFAULT_TASK_ID, top, WINDOWING_MODE_MULTI_WINDOW);
+        wm.set_task_bounds(DEFAULT_TASK_ID + 1, bottom, WINDOWING_MODE_MULTI_WINDOW);
+        assert_eq!(wm.active_task, Some(DEFAULT_TASK_ID + 1));
+
+        let mut main_params = app_params();
+        main_params.title = Some("dev.acos.app/.MainActivity".to_string());
+        let main = wm
+            .add_to_display_as_user(sess, BinderId(0x10), main_params, 0)
+            .unwrap()
+            .window;
+        assert_eq!(wm.window_task.get(&main), Some(&DEFAULT_TASK_ID));
+
+        let mut panel = app_params();
+        panel.type_ = crate::layers::FIRST_SUB_WINDOW;
+        panel.title = Some("PopupWindow".to_string());
+        panel.token = Some(BinderId(main));
+        let added = wm
+            .add_to_display_as_user(sess, BinderId(0x30), panel, 0)
+            .unwrap();
+        assert_eq!(wm.window_task.get(&added.window), Some(&DEFAULT_TASK_ID));
+        assert!(added.out_frame.bottom <= top.bottom, "{:?}", added.out_frame);
     }
 
     #[test]

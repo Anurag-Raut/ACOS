@@ -39,19 +39,19 @@ pub const MAX_SPLIT_RATIO: f64 = 0.8;
 const CONTROL_OPS: [ControlOp; 4] = [
     ControlOp {
         name: "enter_split",
-        args: "{position?: \"top\"|\"bottom\"|\"left\"|\"right\" (default \"top\"), ratio?: 0.2..=0.8 (default 0.5), task?: i32} — put the foreground task in multi-window bounds and push the activity override Configuration to the owning guest (`bottom` two-activity split is refused until slice 2)",
+        args: "{top: \"<pkg>/.<Activity>\", bottom: \"<pkg>/.<Activity>\", orientation?: \"horizontal\"|\"vertical\" (default \"horizontal\"), ratio?: 0.2..=0.8 (default 0.5)} — two-activity split: `top` keeps its task in the first pane, `bottom` is launched adjacent into a second task in the other pane, both RESUMED, `top` focused and top-resumed; or {position?: \"top\"|\"bottom\"|\"left\"|\"right\" (default \"top\"), ratio?, task?: i32} for the single-task split. A `resizeableActivity=false` activity is refused with UNSUPPORTED_ACTIVITY_NOT_RESIZABLE",
     },
     ControlOp {
         name: "resize",
-        args: "{ratio: 0.2..=0.8, position?: \"top\"|\"bottom\"|\"left\"|\"right\", task?: i32} — resize the active split pane and deliver the new activity override Configuration",
+        args: "{ratio: 0.2..=0.8, position?: \"top\"|\"bottom\"|\"left\"|\"right\", task?: i32} — move the divider: in a two-activity split both tasks get new bounds and their activity override Configuration; in a single-task split the active pane is resized",
     },
     ControlOp {
         name: "exit",
-        args: "{task?: i32} (or empty) — clear task bounds, restore WINDOWING_MODE_FULLSCREEN and deliver the full-screen activity override Configuration",
+        args: "{task?: i32} (or empty) — clear task bounds, restore WINDOWING_MODE_FULLSCREEN and deliver the full-screen activity override Configuration; a two-activity split keeps `top` full-screen and finishes the `bottom` activity",
     },
     ControlOp {
         name: "status",
-        args: "none — current multi-window state, active task bounds and transition count",
+        args: "none — current multi-window state, every pane's task bounds, activity, resumed and focused flags, and transition count",
     },
 ];
 
@@ -60,9 +60,9 @@ fn manifest_ref() -> &'static ModuleManifest {
         id: MODULE_ID,
         version: "1.0.0",
         summary: "real multi-window task bounds and windowing-mode transitions on the live WMS \
-                  (slice 1: single-task split enter_split/resize/exit via the ServiceHost \
-                  guest-command outbox; `off` keeps fullscreen and refuses control ops, no \
-                  stub/scripted profile)",
+                  (two-activity split with multi-resume and per-task configuration, single-task \
+                  split, resize and exit via the ServiceHost guest-command outbox; `off` keeps \
+                  fullscreen and refuses control ops, no stub/scripted profile)",
         services: &[],
         replaces: &[],
         process_initializers: &[],
@@ -94,11 +94,49 @@ struct ActiveSplit {
     record: TaskRecord,
 }
 
+pub const SPLIT_SECONDARY_TASK_ID: i32 = DEFAULT_TASK_ID + 1;
+
+pub const ROLLBACK_ENTER_SPLIT_OP: &str = "_rollback_enter_split";
+
+pub const COMMIT_ROLLBACK_ENTER_SPLIT_OP: &str = "_commit_rollback_enter_split";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SplitOrientation {
+    Horizontal,
+    Vertical,
+}
+
+impl SplitOrientation {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Horizontal => "horizontal",
+            Self::Vertical => "vertical",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Pane {
+    task_id: i32,
+    activity: String,
+    record: TaskRecord,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct PairedSplit {
+    orientation: SplitOrientation,
+    ratio: f32,
+    process: u32,
+    top: Pane,
+    bottom: Pane,
+}
+
 /// The `multiwindow` module.
 #[derive(Debug)]
 pub struct MultiwindowModule {
     profile: Profile,
     active: Option<ActiveSplit>,
+    paired: Option<PairedSplit>,
     transitions: u64,
 }
 
@@ -109,6 +147,7 @@ impl MultiwindowModule {
         Self {
             profile: Profile::Off,
             active: None,
+            paired: None,
             transitions: 0,
         }
     }
@@ -212,6 +251,210 @@ fn resolve_process_tag(host: &ServiceHost) -> u32 {
         .unwrap_or(0)
 }
 
+fn parse_orientation(args: &Value) -> Result<SplitOrientation> {
+    match args.get("orientation") {
+        None | Some(Value::Null) => Ok(SplitOrientation::Horizontal),
+        Some(Value::String(text)) if text == "horizontal" => Ok(SplitOrientation::Horizontal),
+        Some(Value::String(text)) if text == "vertical" => Ok(SplitOrientation::Vertical),
+        Some(other) => Err(ServiceError::BadRequest {
+            interface: MODULE_ID.to_string(),
+            method: "enter_split".to_string(),
+            detail: format!("`orientation` must be \"horizontal\" or \"vertical\", got {other}"),
+        }),
+    }
+}
+
+fn component_arg(args: &Value, key: &str) -> Result<String> {
+    match args.get(key) {
+        Some(Value::String(text)) if !text.trim().is_empty() => Ok(text.trim().to_string()),
+        other => Err(ServiceError::BadRequest {
+            interface: MODULE_ID.to_string(),
+            method: "enter_split".to_string(),
+            detail: format!(
+                "two-activity split needs `{key}` as a component string (\"<pkg>/.<Activity>\"), got {}",
+                other.map_or_else(|| "nothing".to_string(), Value::to_string)
+            ),
+        }),
+    }
+}
+
+fn resolve_component(spec: &str, primary: &str) -> (String, String) {
+    let qualify = |package: &str, class: &str| {
+        if let Some(rest) = class.strip_prefix('.') {
+            format!("{package}.{rest}")
+        } else if class.contains('.') {
+            class.to_string()
+        } else {
+            format!("{package}.{class}")
+        }
+    };
+    match spec.split_once('/') {
+        Some((package, class)) => (package.to_string(), qualify(package, class)),
+        None => (primary.to_string(), qualify(primary, spec)),
+    }
+}
+
+fn paired_rects(
+    display: &acos_wm::DisplaySpec,
+    orientation: SplitOrientation,
+    ratio: f32,
+) -> (RectI, RectI) {
+    match orientation {
+        SplitOrientation::Horizontal => {
+            let first = display.split_rect(SplitPosition::Top, ratio);
+            let second = RectI::new(
+                display.frame.left,
+                first.bottom,
+                display.frame.right,
+                display.frame.bottom,
+            );
+            (first, second)
+        }
+        SplitOrientation::Vertical => {
+            let first = display.split_rect(SplitPosition::Left, ratio);
+            let second = RectI::new(
+                first.right,
+                display.frame.top,
+                display.frame.right,
+                display.frame.bottom,
+            );
+            (first, second)
+        }
+    }
+}
+
+fn live_activity_owner(
+    host: &ServiceHost,
+    class: &str,
+) -> Option<(u32, crate::atms::ActivityLifecycle)> {
+    let atms = host.atms()?;
+    let guard = atms
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .activities
+        .iter()
+        .rev()
+        .find(|record| {
+            record.token != crate::atms::FIXTURE_ACTIVITY_TOKEN
+                && record.activity == class
+                && !record.finished
+                && !matches!(
+                    record.lifecycle,
+                    crate::atms::ActivityLifecycle::Uncreated
+                        | crate::atms::ActivityLifecycle::Destroyed
+                )
+        })
+        .map(|record| (crate::atms::process_tag_of(record.token), record.lifecycle))
+}
+
+fn activity_resumed(host: &ServiceHost, class: &str) -> bool {
+    live_activity_owner(host, class)
+        .is_some_and(|(_, lifecycle)| lifecycle == crate::atms::ActivityLifecycle::Resumed)
+}
+
+fn untargeted_window_activity(host: &ServiceHost) -> Option<(String, String)> {
+    let atms = host.atms()?;
+    let guard = atms
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tag = guard
+        .top_process
+        .as_ref()
+        .map_or(0, |top| top.load(std::sync::atomic::Ordering::Relaxed));
+    let current = guard.tops.get(&tag).and_then(|token| {
+        let record = guard
+            .activities
+            .iter()
+            .find(|record| record.token == *token && !record.finished)?;
+        if !record.activity.contains('.') {
+            return None;
+        }
+        let package = guard
+            .processes
+            .iter()
+            .find(|process| process.tag == tag)
+            .map(|process| process.package_name.clone())
+            .or_else(|| guard.primary_package().map(str::to_string))?;
+        Some((package, record.activity.clone()))
+    });
+    current.or_else(|| guard.primary_activity.clone())
+}
+
+fn require_resizeable(host: &ServiceHost, package: &str, class: &str) -> Result<()> {
+    let Some(atms) = host.atms() else {
+        return Ok(());
+    };
+    let resizeable = atms
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .ams
+        .manifests
+        .is_resizeable_activity(package, class);
+    if resizeable {
+        Ok(())
+    } else {
+        Err(ServiceError::ActivityNotResizable {
+            activity: format!("{package}/{class}"),
+            detail: "the manifest declares android:resizeableActivity=\"false\", so the \
+                     activity task supervisor never puts it in split screen; it stays full-screen"
+                .to_string(),
+        })
+    }
+}
+
+fn pane_json(
+    pane: &Pane,
+    display: &acos_wm::DisplaySpec,
+    focused: Option<i32>,
+    resumed: bool,
+) -> Value {
+    json!({
+        "task_id": pane.task_id,
+        "activity": pane.activity,
+        "windowing_mode": pane.record.windowing_mode,
+        "in_multi_window_mode": pane.record.is_multi_window(),
+        "bounds": rect_json(pane.record.bounds),
+        "app_bounds": rect_json(pane.record.app_bounds),
+        "width_dp": display.px_to_dp(pane.record.app_bounds.width()),
+        "height_dp": display.px_to_dp(pane.record.app_bounds.height()),
+        "resumed": resumed,
+        "focused": focused == Some(pane.task_id),
+        "top_resumed": focused == Some(pane.task_id),
+    })
+}
+
+fn paired_json(
+    host: &ServiceHost,
+    split: &PairedSplit,
+    display: &acos_wm::DisplaySpec,
+    focused: Option<i32>,
+    transitions: u64,
+) -> Value {
+    let focused_name = if focused == Some(split.bottom.task_id) {
+        "bottom"
+    } else {
+        "top"
+    };
+    json!({
+        "mode": "two_activity",
+        "process": split.process,
+        "orientation": split.orientation.as_str(),
+        "ratio": split.ratio,
+        "windowing_mode": WINDOWING_MODE_MULTI_WINDOW,
+        "in_multi_window_mode": true,
+        "focused": focused_name,
+        "top": pane_json(&split.top, display, focused, activity_resumed(host, &split.top.activity)),
+        "bottom": pane_json(
+            &split.bottom,
+            display,
+            focused,
+            activity_resumed(host, &split.bottom.activity),
+        ),
+        "transitions": transitions,
+    })
+}
+
 fn no_wms_error(op: &str) -> ServiceError {
     ServiceError::UnsupportedAndroidApi {
         interface: MODULE_ID.to_string(),
@@ -219,6 +462,342 @@ fn no_wms_error(op: &str) -> ServiceError {
         method: format!(
             "{op}: requires a live WMS (ART engine); this host has no window manager"
         ),
+    }
+}
+
+impl MultiwindowModule {
+    fn enter_paired(&mut self, host: &mut ServiceHost, args: &Value) -> Result<Value> {
+        if self.active.is_some() || self.paired.is_some() {
+            return Err(ServiceError::IllegalState {
+                component: MODULE_ID,
+                detail: "a split is already active; call `exit` before entering a new one"
+                    .to_string(),
+            });
+        }
+        let top_spec = component_arg(args, "top")?;
+        let bottom_spec = component_arg(args, "bottom")?;
+        let orientation = parse_orientation(args)?;
+        let ratio = parse_ratio(args, Some(0.5), "enter_split")?;
+        let Some(wms) = host.wms() else {
+            return Err(no_wms_error("enter_split"));
+        };
+        let primary = host
+            .atms()
+            .and_then(|atms| {
+                let guard = atms
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard
+                    .primary_package()
+                    .map(str::to_string)
+                    .or_else(|| guard.primary_activity.as_ref().map(|(p, _)| p.clone()))
+            })
+            .unwrap_or_default();
+        if primary.is_empty() && (!top_spec.contains('/') || !bottom_spec.contains('/')) {
+            return Err(ServiceError::BadRequest {
+                interface: MODULE_ID.to_string(),
+                method: "enter_split".to_string(),
+                detail: "the session has no primary package yet, so `top` and `bottom` must \
+                         name their package (\"<pkg>/.<Activity>\")"
+                    .to_string(),
+            });
+        }
+        let (top_pkg, requested_top) = resolve_component(&top_spec, &primary);
+        let (bottom_pkg, requested_bottom) = resolve_component(&bottom_spec, &primary);
+        for package in [&top_pkg, &bottom_pkg] {
+            if !primary.is_empty() && *package != primary {
+                return Err(ServiceError::UnsupportedAndroidApi {
+                    interface: MODULE_ID.to_string(),
+                    code: 0,
+                    method: format!(
+                        "enter_split: {package} is not the session's primary package {primary}; \
+                         a two-activity split across processes is not implemented"
+                    ),
+                });
+            }
+        }
+        let (top_class, bottom_class) = match host.atms() {
+            Some(atms) => {
+                let guard = atms
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let manifests = &guard.ams.manifests;
+                if let Some(record) = manifests.package(&top_pkg) {
+                    for class in [&requested_top, &requested_bottom] {
+                        let declared = record.activities.iter().any(|a| a.class == *class)
+                            || manifests
+                                .activity_aliases
+                                .contains_key(&(top_pkg.clone(), class.clone()));
+                        if !declared {
+                            return Err(ServiceError::BadRequest {
+                                interface: MODULE_ID.to_string(),
+                                method: "enter_split".to_string(),
+                                detail: format!(
+                                    "{top_pkg} declares no activity {class} in its manifest"
+                                ),
+                            });
+                        }
+                    }
+                }
+                (
+                    manifests.resolve_activity_alias(&top_pkg, &requested_top),
+                    manifests.resolve_activity_alias(&bottom_pkg, &requested_bottom),
+                )
+            }
+            None => (requested_top, requested_bottom),
+        };
+        if top_class == bottom_class {
+            return Err(ServiceError::BadRequest {
+                interface: MODULE_ID.to_string(),
+                method: "enter_split".to_string(),
+                detail: format!("`top` and `bottom` both name {top_class}; they must differ"),
+            });
+        }
+        require_resizeable(host, &top_pkg, &top_class)?;
+        require_resizeable(host, &bottom_pkg, &bottom_class)?;
+        let Some((process, lifecycle)) = live_activity_owner(host, &top_class) else {
+            return Err(ServiceError::IllegalState {
+                component: MODULE_ID,
+                detail: format!(
+                    "`top` {top_pkg}/{top_class} is not a live activity in this session; start it \
+                     before pairing it with `bottom`"
+                ),
+            });
+        };
+        if lifecycle != crate::atms::ActivityLifecycle::Resumed {
+            return Err(ServiceError::IllegalState {
+                component: MODULE_ID,
+                detail: format!(
+                    "`top` {top_pkg}/{top_class} is {lifecycle:?}, not resumed; bring it to the \
+                     foreground before pairing it with `bottom`"
+                ),
+            });
+        }
+        let (display, top_record, bottom_record) = {
+            let mut guard = wms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let display = guard.display();
+            let (top_rect, bottom_rect) = paired_rects(&display, orientation, ratio);
+            guard.bind_task_activity(DEFAULT_TASK_ID, &top_class);
+            guard.bind_task_activity(SPLIT_SECONDARY_TASK_ID, &bottom_class);
+            let top_record =
+                guard.set_task_bounds(DEFAULT_TASK_ID, top_rect, WINDOWING_MODE_MULTI_WINDOW);
+            let bottom_record = guard.set_task_bounds(
+                SPLIT_SECONDARY_TASK_ID,
+                bottom_rect,
+                WINDOWING_MODE_MULTI_WINDOW,
+            );
+            guard.set_focused_task(Some(DEFAULT_TASK_ID));
+            (display, top_record, bottom_record)
+        };
+        host.push_guest_command(GuestCommand::Window {
+            task: DEFAULT_TASK_ID,
+            process,
+            rect: top_record.bounds,
+            app_bounds: top_record.app_bounds,
+            windowing_mode: top_record.windowing_mode,
+            activity: Some(top_class.clone()),
+        });
+        if let Some(atms) = host.atms() {
+            let mut guard = atms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.set_activity_task(&top_class, DEFAULT_TASK_ID);
+            guard.expect_guest_activity(&bottom_class, SPLIT_SECONDARY_TASK_ID);
+        }
+        host.push_guest_command(GuestCommand::LaunchAdjacent {
+            task: SPLIT_SECONDARY_TASK_ID,
+            process,
+            activity: bottom_class.clone(),
+            rect: bottom_record.bounds,
+            app_bounds: bottom_record.app_bounds,
+            windowing_mode: bottom_record.windowing_mode,
+        });
+        host.push_guest_command(GuestCommand::TopResumed {
+            process,
+            activity: top_class.clone(),
+            on_top: true,
+        });
+        let split = PairedSplit {
+            orientation,
+            ratio,
+            process,
+            top: Pane {
+                task_id: DEFAULT_TASK_ID,
+                activity: top_class,
+                record: top_record,
+            },
+            bottom: Pane {
+                task_id: SPLIT_SECONDARY_TASK_ID,
+                activity: bottom_class,
+                record: bottom_record,
+            },
+        };
+        self.transitions += 1;
+        let reply = paired_json(host, &split, &display, Some(DEFAULT_TASK_ID), self.transitions);
+        self.paired = Some(split);
+        Ok(reply)
+    }
+
+    fn resize_paired(&mut self, host: &mut ServiceHost, args: &Value) -> Result<Value> {
+        let Some(mut split) = self.paired.clone() else {
+            return Err(ServiceError::IllegalState {
+                component: MODULE_ID,
+                detail: "no two-activity split is active".to_string(),
+            });
+        };
+        let ratio = parse_ratio(args, None, "resize")?;
+        let Some(wms) = host.wms() else {
+            return Err(no_wms_error("resize"));
+        };
+        let (display, focused) = {
+            let mut guard = wms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let display = guard.display();
+            let (top_rect, bottom_rect) = paired_rects(&display, split.orientation, ratio);
+            split.top.record =
+                guard.set_task_bounds(split.top.task_id, top_rect, WINDOWING_MODE_MULTI_WINDOW);
+            split.bottom.record = guard.set_task_bounds(
+                split.bottom.task_id,
+                bottom_rect,
+                WINDOWING_MODE_MULTI_WINDOW,
+            );
+            (display, guard.focused_task())
+        };
+        split.ratio = ratio;
+        for pane in [&split.top, &split.bottom] {
+            host.push_guest_command(GuestCommand::Window {
+                task: pane.task_id,
+                process: split.process,
+                rect: pane.record.bounds,
+                app_bounds: pane.record.app_bounds,
+                windowing_mode: pane.record.windowing_mode,
+                activity: Some(pane.activity.clone()),
+            });
+        }
+        self.transitions += 1;
+        let reply = paired_json(host, &split, &display, focused, self.transitions);
+        self.paired = Some(split);
+        Ok(reply)
+    }
+
+    fn exit_paired(&mut self, host: &mut ServiceHost) -> Result<Value> {
+        let Some(split) = self.paired.clone() else {
+            return Err(ServiceError::IllegalState {
+                component: MODULE_ID,
+                detail: "no two-activity split is active".to_string(),
+            });
+        };
+        let Some(wms) = host.wms() else {
+            return Err(no_wms_error("exit"));
+        };
+        let (display, focused) = {
+            let mut guard = wms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let focused = guard.focused_task();
+            guard.clear_all_task_bounds();
+            (guard.display(), focused)
+        };
+        self.queue_paired_restore(host, &split, display, focused);
+        self.paired = None;
+        self.transitions += 1;
+        let app_bounds = display.window_frame();
+        Ok(json!({
+            "mode": "two_activity",
+            "task_id": split.top.task_id,
+            "process": split.process,
+            "activity": split.top.activity,
+            "finished": split.bottom.activity,
+            "windowing_mode": WINDOWING_MODE_FULLSCREEN,
+            "in_multi_window_mode": false,
+            "bounds": rect_json(display.frame),
+            "app_bounds": rect_json(app_bounds),
+            "width_dp": display.px_to_dp(app_bounds.width()),
+            "height_dp": display.px_to_dp(app_bounds.height()),
+            "transitions": self.transitions,
+        }))
+    }
+
+    fn rollback_paired(&mut self, host: &mut ServiceHost) -> Value {
+        let Some(split) = self.paired.clone() else {
+            return json!({"rolled_back": false});
+        };
+        let display = host.wms().map(|wms| {
+            let mut guard = wms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.clear_all_task_bounds();
+            guard.display()
+        });
+        match display {
+            Some(display) => {
+                self.queue_paired_restore(host, &split, display, Some(split.bottom.task_id));
+                json!({
+                    "rolled_back": false,
+                    "restore_queued": true,
+                    "top": split.top.activity,
+                    "bottom": split.bottom.activity,
+                })
+            }
+            None => self.commit_paired_rollback(host),
+        }
+    }
+
+    fn commit_paired_rollback(&mut self, host: &mut ServiceHost) -> Value {
+        let Some(split) = self.paired.take() else {
+            return json!({"rolled_back": false});
+        };
+        if let Some(wms) = host.wms() {
+            wms.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear_all_task_bounds();
+        }
+        if let Some(atms) = host.atms() {
+            atms.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear_expected_guest_activities();
+        }
+        json!({
+            "rolled_back": true,
+            "top": split.top.activity,
+            "bottom": split.bottom.activity,
+        })
+    }
+
+    fn queue_paired_restore(
+        &self,
+        host: &mut ServiceHost,
+        split: &PairedSplit,
+        display: acos_wm::DisplaySpec,
+        focused: Option<i32>,
+    ) {
+        if let Some(atms) = host.atms() {
+            atms.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear_expected_guest_activities();
+        }
+        host.push_guest_command(GuestCommand::Window {
+            task: split.top.task_id,
+            process: split.process,
+            rect: display.frame,
+            app_bounds: display.window_frame(),
+            windowing_mode: WINDOWING_MODE_FULLSCREEN,
+            activity: Some(split.top.activity.clone()),
+        });
+        host.push_guest_command(GuestCommand::FinishActivity {
+            process: split.process,
+            activity: split.bottom.activity.clone(),
+        });
+        if focused == Some(split.bottom.task_id) {
+            host.push_guest_command(GuestCommand::TopResumed {
+                process: split.process,
+                activity: split.top.activity.clone(),
+                on_top: true,
+            });
+        }
     }
 }
 
@@ -245,10 +824,24 @@ impl Module for MultiwindowModule {
         }
         self.profile = profile;
         self.active = None;
+        self.paired = None;
         Ok(())
     }
 
     fn detach(&mut self, host: &mut ServiceHost) -> Result<()> {
+        if let Some(split) = self.paired.take() {
+            if let Some(wms) = host.wms() {
+                let (display, focused) = {
+                    let mut guard = wms
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let focused = guard.focused_task();
+                    guard.clear_all_task_bounds();
+                    (guard.display(), focused)
+                };
+                self.queue_paired_restore(host, &split, display, focused);
+            }
+        }
         if let Some(active) = self.active.take() {
             if let Some(wms) = host.wms() {
                 let display = {
@@ -265,6 +858,7 @@ impl Module for MultiwindowModule {
                     rect: display.frame,
                     app_bounds: display.window_frame(),
                     windowing_mode: WINDOWING_MODE_FULLSCREEN,
+                    activity: None,
                 });
             }
         }
@@ -286,14 +880,46 @@ impl Module for MultiwindowModule {
         match op {
             "enter_split" => {
                 if args.get("bottom").is_some_and(|v| !v.is_null()) {
-                    return Err(ServiceError::UnsupportedAndroidApi {
-                        interface: MODULE_ID.to_string(),
-                        code: 0,
-                        method: "enter_split(bottom): two-activity split requires multiwindow \
-                                 slice 2 (multi-resume + second task); slice 1 supports \
-                                 single-task split with {position, ratio}"
+                    return self.enter_paired(host, args);
+                }
+                if self.paired.is_some() {
+                    return Err(ServiceError::IllegalState {
+                        component: MODULE_ID,
+                        detail: "a two-activity split is active; call `exit` before entering a \
+                                 single-task split"
                             .to_string(),
                     });
+                }
+                if let Some((package, class)) = untargeted_window_activity(host) {
+                    if let Some(spec) = args.get("top").and_then(Value::as_str) {
+                        let (top_pkg, top_class) = resolve_component(spec, &package);
+                        let resolve = |pkg: &str, name: &str| {
+                            host.atms().map_or_else(
+                                || name.to_string(),
+                                |atms| {
+                                    atms.lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .ams
+                                        .manifests
+                                        .resolve_activity_alias(pkg, name)
+                                },
+                            )
+                        };
+                        if top_pkg != package
+                            || resolve(&top_pkg, &top_class) != resolve(&package, &class)
+                        {
+                            return Err(ServiceError::BadRequest {
+                                interface: MODULE_ID.to_string(),
+                                method: "enter_split".to_string(),
+                                detail: format!(
+                                    "`top` names {top_pkg}/{top_class}, but a single-task split \
+                                     resizes the current activity {package}/{class}; omit `top` \
+                                     or pass `bottom` for a two-activity split"
+                                ),
+                            });
+                        }
+                    }
+                    require_resizeable(host, &package, &class)?;
                 }
                 let position = parse_position(args, SplitPosition::Top, "enter_split")?;
                 let ratio = parse_ratio(args, Some(0.5), "enter_split")?;
@@ -320,6 +946,7 @@ impl Module for MultiwindowModule {
                     rect: record.bounds,
                     app_bounds: record.app_bounds,
                     windowing_mode: record.windowing_mode,
+                    activity: None,
                 });
                 self.active = Some(ActiveSplit {
                     task_id,
@@ -343,6 +970,9 @@ impl Module for MultiwindowModule {
                 }))
             }
             "resize" => {
+                if self.paired.is_some() {
+                    return self.resize_paired(host, args);
+                }
                 let Some(current) = self.active else {
                     return Err(ServiceError::IllegalState {
                         component: MODULE_ID,
@@ -375,6 +1005,7 @@ impl Module for MultiwindowModule {
                     rect: record.bounds,
                     app_bounds: record.app_bounds,
                     windowing_mode: record.windowing_mode,
+                    activity: None,
                 });
                 self.active = Some(ActiveSplit {
                     task_id,
@@ -398,6 +1029,9 @@ impl Module for MultiwindowModule {
                 }))
             }
             "exit" => {
+                if self.paired.is_some() {
+                    return self.exit_paired(host);
+                }
                 let default_task = self.active.map(|a| a.task_id).unwrap_or(DEFAULT_TASK_ID);
                 let task_id = parse_task_id(args, default_task, "exit")?;
                 let Some(wms) = host.wms() else {
@@ -422,6 +1056,7 @@ impl Module for MultiwindowModule {
                     rect,
                     app_bounds,
                     windowing_mode: WINDOWING_MODE_FULLSCREEN,
+                    activity: None,
                 });
                 self.active = None;
                 self.transitions += 1;
@@ -437,8 +1072,25 @@ impl Module for MultiwindowModule {
                     "transitions": self.transitions,
                 }))
             }
+            ROLLBACK_ENTER_SPLIT_OP => Ok(self.rollback_paired(host)),
+            COMMIT_ROLLBACK_ENTER_SPLIT_OP => Ok(self.commit_paired_rollback(host)),
             "status" => {
                 let wms = host.wms();
+                let (focused, display) = wms
+                    .as_ref()
+                    .map(|wms| {
+                        let guard = wms
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        (guard.focused_task(), Some(guard.display()))
+                    })
+                    .unwrap_or((None, None));
+                let paired = match (&self.paired, display) {
+                    (Some(split), Some(display)) => {
+                        Some(paired_json(host, split, &display, focused, self.transitions))
+                    }
+                    _ => None,
+                };
                 let tasks: Vec<Value> = wms
                     .as_ref()
                     .map(|wms| {
@@ -464,13 +1116,24 @@ impl Module for MultiwindowModule {
                     "module": MODULE_ID,
                     "profile": self.profile.as_str(),
                     "live_wms": wms.is_some(),
-                    "active": self.active.is_some(),
+                    "active": self.active.is_some() || self.paired.is_some(),
+                    "mode": if self.paired.is_some() {
+                        "two_activity"
+                    } else if self.active.is_some() {
+                        "single_task"
+                    } else {
+                        "fullscreen"
+                    },
+                    "split": paired,
                     "position": self.active.map(|a| a.position.as_str()),
                     "ratio": self.active.map(|a| a.ratio),
-                    "windowing_mode": self
-                        .active
-                        .map(|a| a.record.windowing_mode)
-                        .unwrap_or(WINDOWING_MODE_FULLSCREEN),
+                    "windowing_mode": if self.paired.is_some() {
+                        WINDOWING_MODE_MULTI_WINDOW
+                    } else {
+                        self.active
+                            .map(|a| a.record.windowing_mode)
+                            .unwrap_or(WINDOWING_MODE_FULLSCREEN)
+                    },
                     "bounds": self.active.map(|a| rect_json(a.record.bounds)),
                     "app_bounds": self.active.map(|a| rect_json(a.record.app_bounds)),
                     "transitions": self.transitions,
@@ -496,20 +1159,95 @@ impl Module for MultiwindowModule {
         if self.profile == Profile::Real {
             report.reason = Some(
                 "real multi-window: WMS task bounds + activity override Configuration via \
-                 ServiceHost guest-command outbox (slice 1: single-task split enter_split/resize/exit)"
+                 ServiceHost guest-command outbox (two-activity split with multi-resume, \
+                 single-task split, resize, exit)"
                     .to_string(),
             );
             report.details = Some(json!({
-                "active": self.active.is_some(),
+                "active": self.active.is_some() || self.paired.is_some(),
+                "two_activity": self.paired.is_some(),
                 "position": self.active.map(|a| a.position.as_str()),
-                "ratio": self.active.map(|a| a.ratio),
-                "windowing_mode": self
-                    .active
-                    .map(|a| a.record.windowing_mode)
-                    .unwrap_or(WINDOWING_MODE_FULLSCREEN),
+                "ratio": self
+                    .paired
+                    .as_ref()
+                    .map(|p| p.ratio)
+                    .or(self.active.map(|a| a.ratio)),
+                "windowing_mode": if self.paired.is_some() {
+                    WINDOWING_MODE_MULTI_WINDOW
+                } else {
+                    self.active
+                        .map(|a| a.record.windowing_mode)
+                        .unwrap_or(WINDOWING_MODE_FULLSCREEN)
+                },
                 "transitions": self.transitions,
             }));
         }
         report
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multiwindow_component_specs_resolve_against_the_primary_package() {
+        let primary = "dev.acos.app";
+        assert_eq!(
+            resolve_component("dev.acos.app/.Main", primary),
+            ("dev.acos.app".to_string(), "dev.acos.app.Main".to_string())
+        );
+        assert_eq!(
+            resolve_component("other.pkg/x.y.Detail", primary),
+            ("other.pkg".to_string(), "x.y.Detail".to_string())
+        );
+        assert_eq!(
+            resolve_component(".Detail", primary),
+            ("dev.acos.app".to_string(), "dev.acos.app.Detail".to_string())
+        );
+        assert_eq!(
+            resolve_component("Detail", primary),
+            ("dev.acos.app".to_string(), "dev.acos.app.Detail".to_string())
+        );
+        assert_eq!(
+            resolve_component("dev.acos.app.Detail", primary),
+            ("dev.acos.app".to_string(), "dev.acos.app.Detail".to_string())
+        );
+    }
+
+    #[test]
+    fn multiwindow_paired_rects_share_the_divider_exactly() {
+        let display = acos_wm::DisplaySpec::reference_with_insets(acos_wm::display::InsetsMode::Report);
+        for ratio in [0.2_f32, 0.3, 0.5, 0.7, 0.8] {
+            let (top, bottom) = paired_rects(&display, SplitOrientation::Horizontal, ratio);
+            assert_eq!(top.top, display.frame.top);
+            assert_eq!(top.bottom, bottom.top);
+            assert_eq!(bottom.bottom, display.frame.bottom);
+            let (left, right) = paired_rects(&display, SplitOrientation::Vertical, ratio);
+            assert_eq!(left.right, right.left);
+            assert_eq!(right.right, display.frame.right);
+        }
+        let (top, bottom) = paired_rects(&display, SplitOrientation::Horizontal, 0.7);
+        assert_eq!(top, RectI::new(0, 0, 1080, 1680));
+        assert_eq!(bottom, RectI::new(0, 1680, 1080, 2400));
+    }
+
+    #[test]
+    fn multiwindow_orientation_and_component_args_are_validated() {
+        assert_eq!(
+            parse_orientation(&json!({})).unwrap(),
+            SplitOrientation::Horizontal
+        );
+        assert_eq!(
+            parse_orientation(&json!({"orientation": "vertical"})).unwrap(),
+            SplitOrientation::Vertical
+        );
+        assert!(parse_orientation(&json!({"orientation": "diagonal"})).is_err());
+        assert!(component_arg(&json!({"top": "  "}), "top").is_err());
+        assert!(component_arg(&json!({"top": 3}), "top").is_err());
+        assert_eq!(
+            component_arg(&json!({"top": " .Main "}), "top").unwrap(),
+            ".Main"
+        );
     }
 }

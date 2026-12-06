@@ -28,5 +28,10 @@
             android:name=".DetailActivity"
             android:exported="false"
             android:configChanges="orientation|screenSize|keyboardHidden" />
+
+        <activity
+            android:name=".PinnedActivity"
+            android:exported="false"
+            android:resizeableActivity="false" />
     </application>
 </manifest>

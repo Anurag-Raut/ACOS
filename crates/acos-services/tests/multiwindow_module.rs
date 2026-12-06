@@ -123,6 +123,7 @@ fn enter_split_resize_exit_mutate_wms_and_queue_guest_commands() {
             rect: RectI::new(0, 0, 1080, 1200),
             app_bounds: RectI::new(0, 128, 1080, 1200),
             windowing_mode: WINDOWING_MODE_MULTI_WINDOW,
+            activity: None,
         }]
     );
     assert!(host.drain_guest_commands().is_empty());
@@ -145,6 +146,7 @@ fn enter_split_resize_exit_mutate_wms_and_queue_guest_commands() {
             rect: RectI::new(0, 0, 1080, 840),
             app_bounds: RectI::new(0, 128, 1080, 840),
             windowing_mode: WINDOWING_MODE_MULTI_WINDOW,
+            activity: None,
         }]
     );
 
@@ -169,32 +171,27 @@ fn enter_split_resize_exit_mutate_wms_and_queue_guest_commands() {
             rect: RectI::new(0, 0, 1080, 2400),
             app_bounds: RectI::new(0, 0, 1080, 2400),
             windowing_mode: WINDOWING_MODE_FULLSCREEN,
+            activity: None,
         }]
     );
 }
 
 #[test]
-fn validation_slice2_refusal_and_detach_cleanup() {
+fn validation_and_detach_cleanup() {
     let (mut host, wms, mut registry) = host_with_live_wms();
     registry
         .attach(&mut host, MODULE_ID, Profile::Real, &ModuleConfig::default())
         .expect("attach real");
 
-    // Two-activity `bottom` arg is explicitly refused in slice 1.
     let err = registry
         .control(
             &mut host,
             MODULE_ID,
             "enter_split",
-            &json!({"position": "top", "bottom": "dev.acos.second/.Main"}),
+            &json!({"bottom": "dev.acos.second/.Main"}),
         )
-        .expect_err("bottom arg must be refused in slice 1");
-    match err {
-        ServiceError::UnsupportedAndroidApi { method, .. } => {
-            assert!(method.contains("slice 2"), "got: {method}");
-        }
-        other => panic!("expected UnsupportedAndroidApi, got {other:?}"),
-    }
+        .expect_err("two-activity split without `top` must be refused");
+    assert!(matches!(err, ServiceError::BadRequest { .. }), "{err:?}");
 
     // Resize before enter_split fails with IllegalState.
     let err = registry
@@ -225,14 +222,544 @@ fn validation_slice2_refusal_and_detach_cleanup() {
     assert!(wms.lock().unwrap().task_bounds(DEFAULT_TASK_ID).is_none());
     let restore = host.drain_guest_commands();
     assert_eq!(restore.len(), 1);
-    match restore[0] {
+    match &restore[0] {
         GuestCommand::Window { windowing_mode, .. } => {
-            assert_eq!(windowing_mode, WINDOWING_MODE_FULLSCREEN);
+            assert_eq!(*windowing_mode, WINDOWING_MODE_FULLSCREEN);
         }
+        other => panic!("expected a fullscreen Window restore, got {other:?}"),
     }
 
     // Manifest sanity: real-only, hot, in-process.
     let m = MultiwindowModule::manifest_ref();
     assert_eq!(m.id, MODULE_ID);
     assert_eq!(m.profiles, &[Profile::Real]);
+}
+
+const PKG: &str = "dev.acos.fixtures.twoactivity";
+const MAIN: &str = "dev.acos.fixtures.twoactivity.MainActivity";
+const DETAIL: &str = "dev.acos.fixtures.twoactivity.DetailActivity";
+const PINNED: &str = "dev.acos.fixtures.twoactivity.PinnedActivity";
+const MAIN_TOKEN: u64 = 0x1_0000_0042;
+
+fn host_with_two_activity_app() -> (ServiceHost, Arc<Mutex<WmsState>>, ModuleRegistry) {
+    let (mut host, wms, mut registry) = host_with_live_wms();
+    let mut atms = acos_services::atms::AtmsState::new();
+    atms.process_started(0, PKG, 10_000, 1);
+    atms.set_primary_package(PKG);
+    atms.set_primary_activity(PKG, MAIN);
+    atms.ensure_activity(MAIN_TOKEN, MAIN).lifecycle =
+        acos_services::atms::ActivityLifecycle::Resumed;
+    atms.tops.insert(0, MAIN_TOKEN);
+    let activity = |class: &str| acos_services::ams::DeclaredComponent {
+        package: PKG.to_string(),
+        class: class.to_string(),
+        exported: true,
+        launch_mode: 0,
+        filters: Vec::new(),
+    };
+    atms.ams.manifests.packages.push(acos_services::ams::PackageRecord {
+        package: PKG.to_string(),
+        uid: 10_000,
+        activities: vec![activity(MAIN), activity(DETAIL), activity(PINNED)],
+        ..Default::default()
+    });
+    atms.ams
+        .manifests
+        .non_resizeable_activities
+        .insert((PKG.to_string(), PINNED.to_string()));
+    host.set_atms(Arc::new(Mutex::new(atms)));
+    registry
+        .attach(&mut host, MODULE_ID, Profile::Real, &ModuleConfig::default())
+        .expect("attach real");
+    (host, wms, registry)
+}
+
+#[test]
+fn two_activity_split_places_both_tasks_launches_bottom_and_resizes_both() {
+    let (mut host, wms, mut registry) = host_with_two_activity_app();
+    let secondary = DEFAULT_TASK_ID + 1;
+
+    let enter = registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "enter_split",
+            &json!({"top": format!("{PKG}/.MainActivity"), "bottom": format!("{PKG}/.DetailActivity"), "ratio": 0.5}),
+        )
+        .expect("two-activity enter_split");
+    assert_eq!(enter["mode"], "two_activity");
+    assert_eq!(enter["focused"], "top");
+    assert_eq!(enter["top"]["activity"], MAIN);
+    assert_eq!(enter["top"]["bounds"], json!([0, 0, 1080, 1200]));
+    assert_eq!(enter["top"]["app_bounds"], json!([0, 128, 1080, 1200]));
+    assert_eq!(enter["top"]["top_resumed"], true);
+    assert_eq!(enter["bottom"]["activity"], DETAIL);
+    assert_eq!(enter["bottom"]["task_id"], secondary);
+    assert_eq!(enter["bottom"]["bounds"], json!([0, 1200, 1080, 2400]));
+    assert_eq!(enter["top"]["resumed"], true);
+    assert_eq!(enter["bottom"]["resumed"], false);
+    assert_eq!(enter["bottom"]["top_resumed"], false);
+
+    {
+        let guard = wms.lock().unwrap();
+        assert_eq!(guard.task_bounds(DEFAULT_TASK_ID).unwrap().bounds, RectI::new(0, 0, 1080, 1200));
+        assert_eq!(guard.task_bounds(secondary).unwrap().bounds, RectI::new(0, 1200, 1080, 2400));
+        assert_eq!(guard.task_activity(secondary).as_deref(), Some(DETAIL));
+        assert_eq!(guard.focused_task(), Some(DEFAULT_TASK_ID));
+    }
+
+    let cmds = host.drain_guest_commands();
+    assert_eq!(cmds.len(), 3);
+    assert_eq!(
+        cmds[0].control_line(),
+        format!("WINDOW 6 0 0 1080 1200 0 128 1080 1200 {MAIN}")
+    );
+    assert!(matches!(&cmds[1], GuestCommand::LaunchAdjacent { activity, task, .. } if activity == DETAIL && *task == secondary));
+    assert!(cmds[1].control_line().starts_with(&format!("SPLITLAUNCH {DETAIL} 6 0 1200 1080 2400 ")));
+    assert_eq!(cmds[2].control_line(), format!("TOPRESUMED {MAIN} 1"));
+
+    let resized = registry
+        .control(&mut host, MODULE_ID, "resize", &json!({"ratio": 0.3}))
+        .expect("resize both panes");
+    assert_eq!(resized["top"]["bounds"], json!([0, 0, 1080, 720]));
+    assert_eq!(resized["bottom"]["bounds"], json!([0, 720, 1080, 2400]));
+    let cmds = host.drain_guest_commands();
+    assert_eq!(cmds.len(), 2);
+    assert!(cmds[0].control_line().starts_with("WINDOW 6 0 0 1080 720 "));
+    assert!(cmds[1].control_line().starts_with("WINDOW 6 0 720 1080 2400 "));
+    assert!(cmds[1].control_line().ends_with(DETAIL));
+
+    let status = registry
+        .control(&mut host, MODULE_ID, "status", &json!({}))
+        .expect("status");
+    assert_eq!(status["mode"], "two_activity");
+    assert_eq!(status["split"]["bottom"]["bounds"], json!([0, 720, 1080, 2400]));
+    assert_eq!(status["split"]["bottom"]["resumed"], false);
+    {
+        let atms = host.atms().expect("atms");
+        let mut guard = atms.lock().unwrap();
+        guard.attach_application(0x1000, 7, PKG);
+        guard.finish_attach_application(7).expect("finish attach");
+        guard.activity_resumed((1 << 32) | 0x77, true).expect("adopt the adjacent token");
+        let adopted = guard
+            .activities
+            .iter()
+            .find(|record| record.token == (1 << 32) | 0x77)
+            .expect("adopted record");
+        assert_eq!(adopted.activity, DETAIL);
+        assert!(guard.expected_guest_activities.is_empty());
+    }
+    let status = registry
+        .control(&mut host, MODULE_ID, "status", &json!({}))
+        .expect("status after bottom resumed");
+    assert_eq!(status["split"]["top"]["resumed"], true);
+    assert_eq!(status["split"]["bottom"]["resumed"], true);
+
+    wms.lock().unwrap().focus_task(secondary);
+    let exited = registry
+        .control(&mut host, MODULE_ID, "exit", &json!({}))
+        .expect("exit");
+    assert_eq!(exited["activity"], MAIN);
+    assert_eq!(exited["finished"], DETAIL);
+    assert_eq!(exited["windowing_mode"], WINDOWING_MODE_FULLSCREEN);
+    assert_eq!(exited["bounds"], json!([0, 0, 1080, 2400]));
+    let cmds = host.drain_guest_commands();
+    assert_eq!(
+        cmds.iter().map(GuestCommand::control_line).collect::<Vec<_>>(),
+        vec![
+            format!("WINDOW 1 0 0 1080 2400 0 0 1080 2400 {MAIN}"),
+            format!("SPLITFINISH {DETAIL}"),
+            format!("TOPRESUMED {MAIN} 1"),
+        ]
+    );
+    let guard = wms.lock().unwrap();
+    assert!(guard.tasks().is_empty());
+    assert_eq!(guard.focused_task(), None);
+}
+
+#[test]
+fn non_resizable_activity_is_refused_and_nothing_moves() {
+    let (mut host, wms, mut registry) = host_with_two_activity_app();
+    let err = registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "enter_split",
+            &json!({"top": ".MainActivity", "bottom": ".PinnedActivity"}),
+        )
+        .expect_err("non-resizable bottom must be refused");
+    assert_eq!(err.code(), "UNSUPPORTED_ACTIVITY_NOT_RESIZABLE");
+    assert!(err.to_string().contains(PINNED), "{err}");
+    assert!(host.drain_guest_commands().is_empty());
+    assert!(wms.lock().unwrap().tasks().is_empty());
+
+    let err = registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "enter_split",
+            &json!({"top": ".MainActivity", "bottom": ".Missing"}),
+        )
+        .expect_err("undeclared bottom must be refused");
+    assert!(matches!(err, ServiceError::BadRequest { .. }), "{err:?}");
+
+    let err = registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "enter_split",
+            &json!({"top": ".MainActivity", "bottom": "other.pkg/.Main"}),
+        )
+        .expect_err("cross-package split must be refused");
+    assert!(matches!(err, ServiceError::UnsupportedAndroidApi { .. }), "{err:?}");
+    assert!(host.drain_guest_commands().is_empty());
+}
+
+#[test]
+fn paired_split_refuses_a_top_that_is_not_live_before_mutating() {
+    let (mut host, wms, mut registry) = host_with_two_activity_app();
+    let err = registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "enter_split",
+            &json!({"top": ".DetailActivity", "bottom": ".MainActivity"}),
+        )
+        .expect_err("a top that is not running must be refused");
+    assert!(matches!(err, ServiceError::IllegalState { .. }), "{err:?}");
+    assert!(err.to_string().contains(DETAIL), "{err}");
+    assert!(host.drain_guest_commands().is_empty());
+    let guard = wms.lock().unwrap();
+    assert!(guard.tasks().is_empty());
+    assert_eq!(guard.task_activity(DEFAULT_TASK_ID), None);
+    assert_eq!(guard.focused_task(), None);
+}
+
+#[test]
+fn paired_split_refuses_a_stopped_top_before_mutating() {
+    let (mut host, wms, mut registry) = host_with_two_activity_app();
+    {
+        let atms = host.atms().expect("atms");
+        atms.lock().unwrap().ensure_activity(MAIN_TOKEN, MAIN).lifecycle =
+            acos_services::atms::ActivityLifecycle::Stopped;
+    }
+    let err = registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "enter_split",
+            &json!({"top": ".MainActivity", "bottom": ".DetailActivity"}),
+        )
+        .expect_err("a stopped top must be refused");
+    assert!(matches!(err, ServiceError::IllegalState { .. }), "{err:?}");
+    assert!(err.to_string().contains("not resumed"), "{err}");
+    assert!(host.drain_guest_commands().is_empty());
+    let guard = wms.lock().unwrap();
+    assert!(guard.tasks().is_empty());
+    assert_eq!(guard.task_activity(DEFAULT_TASK_ID), None);
+    assert_eq!(guard.focused_task(), None);
+}
+
+#[test]
+fn single_task_split_accepts_a_launcher_alias_of_the_current_activity() {
+    let (mut host, wms, mut registry) = host_with_two_activity_app();
+    {
+        let atms = host.atms().expect("atms");
+        atms.lock().unwrap().ams.manifests.activity_aliases.insert(
+            (PKG.to_string(), format!("{PKG}.EntryAlias")),
+            MAIN.to_string(),
+        );
+    }
+    let entered = registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "enter_split",
+            &json!({"top": ".EntryAlias", "position": "top"}),
+        )
+        .expect("an alias that targets the current activity must pass");
+    assert_eq!(entered["task_id"], DEFAULT_TASK_ID);
+    assert!(!wms.lock().unwrap().tasks().is_empty());
+    assert!(!host.drain_guest_commands().is_empty());
+    registry
+        .control(&mut host, MODULE_ID, "exit", &json!({}))
+        .expect("exit");
+    host.drain_guest_commands();
+    let err = registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "enter_split",
+            &json!({"top": ".DetailActivity", "position": "top"}),
+        )
+        .expect_err("a genuinely different activity must still be refused");
+    assert!(matches!(err, ServiceError::BadRequest { .. }), "{err:?}");
+}
+
+#[test]
+fn single_task_split_validates_the_activity_that_receives_the_window() {
+    let (mut host, wms, mut registry) = host_with_two_activity_app();
+    let err = registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "enter_split",
+            &json!({"top": ".PinnedActivity", "position": "top"}),
+        )
+        .expect_err("a top other than the current activity must be refused");
+    assert!(matches!(err, ServiceError::BadRequest { .. }), "{err:?}");
+    assert!(host.drain_guest_commands().is_empty());
+    assert!(wms.lock().unwrap().tasks().is_empty());
+
+    let pinned_token = MAIN_TOKEN + 1;
+    {
+        let atms = host.atms().expect("atms");
+        let mut guard = atms.lock().unwrap();
+        guard.ensure_activity(pinned_token, PINNED).lifecycle =
+            acos_services::atms::ActivityLifecycle::Resumed;
+        guard.tops.insert(0, pinned_token);
+    }
+    let err = registry
+        .control(&mut host, MODULE_ID, "enter_split", &json!({"position": "top"}))
+        .expect_err("the current non-resizable activity must be refused");
+    assert_eq!(err.code(), "UNSUPPORTED_ACTIVITY_NOT_RESIZABLE");
+    assert!(err.to_string().contains(PINNED), "{err}");
+    assert!(host.drain_guest_commands().is_empty());
+    assert!(wms.lock().unwrap().tasks().is_empty());
+}
+
+fn add_alias(host: &ServiceHost, alias: &str, target: &str) {
+    let atms = host.atms().expect("atms");
+    let mut guard = atms.lock().unwrap();
+    guard
+        .ams
+        .manifests
+        .activity_aliases
+        .insert((PKG.to_string(), alias.to_string()), target.to_string());
+    guard.ams.manifests.packages[0]
+        .activities
+        .push(acos_services::ams::DeclaredComponent {
+            package: PKG.to_string(),
+            class: alias.to_string(),
+            exported: true,
+            launch_mode: 0,
+            filters: Vec::new(),
+        });
+}
+
+#[test]
+fn paired_split_resolves_a_bottom_activity_alias_to_its_target() {
+    let (mut host, wms, mut registry) = host_with_two_activity_app();
+    add_alias(&host, &format!("{PKG}.DetailAlias"), DETAIL);
+    add_alias(&host, &format!("{PKG}.PinnedAlias"), PINNED);
+    add_alias(&host, &format!("{PKG}.MainAlias"), MAIN);
+
+    let err = registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "enter_split",
+            &json!({"top": ".MainActivity", "bottom": ".PinnedAlias"}),
+        )
+        .expect_err("an alias of a non-resizable activity must be refused");
+    assert_eq!(err.code(), "UNSUPPORTED_ACTIVITY_NOT_RESIZABLE");
+    let err = registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "enter_split",
+            &json!({"top": ".MainActivity", "bottom": ".MainAlias"}),
+        )
+        .expect_err("an alias of the top activity is the same pane");
+    assert!(matches!(err, ServiceError::BadRequest { .. }), "{err:?}");
+    assert!(host.drain_guest_commands().is_empty());
+    assert!(wms.lock().unwrap().tasks().is_empty());
+
+    let enter = registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "enter_split",
+            &json!({"top": ".MainActivity", "bottom": ".DetailAlias"}),
+        )
+        .expect("an alias of a resizable activity enters the split");
+    assert_eq!(enter["bottom"]["activity"], DETAIL);
+    assert_eq!(
+        wms.lock().unwrap().task_activity(DEFAULT_TASK_ID + 1).as_deref(),
+        Some(DETAIL)
+    );
+    let cmds = host.drain_guest_commands();
+    assert!(cmds[1].control_line().starts_with(&format!("SPLITLAUNCH {DETAIL} ")));
+    let atms = host.atms().expect("atms");
+    assert_eq!(
+        atms.lock().unwrap().expected_guest_activities.front(),
+        Some(&(DETAIL.to_string(), DEFAULT_TASK_ID + 1))
+    );
+}
+
+#[test]
+fn paired_split_records_each_activity_task_for_get_task_for_activity() {
+    let (mut host, _wms, mut registry) = host_with_two_activity_app();
+    registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "enter_split",
+            &json!({"top": ".MainActivity", "bottom": ".DetailActivity"}),
+        )
+        .expect("enter_split");
+    let bottom_token = (1u64 << 32) | 0x77;
+    let atms = host.atms().expect("atms");
+    let mut guard = atms.lock().unwrap();
+    guard.attach_application(0x1000, 7, PKG);
+    guard.finish_attach_application(7).expect("finish attach");
+    guard.activity_resumed(bottom_token, true).expect("adopt the adjacent token");
+    assert_eq!(guard.task_for_token(MAIN_TOKEN), DEFAULT_TASK_ID);
+    assert_eq!(guard.task_for_token(bottom_token), DEFAULT_TASK_ID + 1);
+    assert_eq!(guard.task_for_token(0xdead_beef), -1);
+}
+
+#[test]
+fn failed_paired_entry_rolls_back_to_a_clean_retryable_state() {
+    use acos_services::modules::multiwindow::{
+        COMMIT_ROLLBACK_ENTER_SPLIT_OP, ROLLBACK_ENTER_SPLIT_OP,
+    };
+    let (mut host, wms, mut registry) = host_with_two_activity_app();
+    let nothing = registry
+        .control(&mut host, MODULE_ID, ROLLBACK_ENTER_SPLIT_OP, &json!(null))
+        .expect("rollback without a split");
+    assert_eq!(nothing["rolled_back"], false);
+    assert!(host.drain_guest_commands().is_empty());
+
+    let args = json!({"top": ".MainActivity", "bottom": ".DetailActivity"});
+    registry
+        .control(&mut host, MODULE_ID, "enter_split", &args)
+        .expect("enter_split");
+    host.drain_guest_commands();
+
+    let rolled = registry
+        .control(&mut host, MODULE_ID, ROLLBACK_ENTER_SPLIT_OP, &json!(null))
+        .expect("rollback");
+    assert_eq!(rolled["rolled_back"], false);
+    assert_eq!(rolled["restore_queued"], true);
+    assert_eq!(rolled["bottom"], DETAIL);
+    assert_eq!(
+        host.drain_guest_commands()
+            .iter()
+            .map(GuestCommand::control_line)
+            .collect::<Vec<_>>(),
+        vec![
+            format!("WINDOW 1 0 0 1080 2400 0 0 1080 2400 {MAIN}"),
+            format!("SPLITFINISH {DETAIL}"),
+            format!("TOPRESUMED {MAIN} 1"),
+        ]
+    );
+    assert!(wms.lock().unwrap().tasks().is_empty());
+    let committed = registry
+        .control(&mut host, MODULE_ID, COMMIT_ROLLBACK_ENTER_SPLIT_OP, &json!(null))
+        .expect("commit rollback");
+    assert_eq!(committed["rolled_back"], true);
+    assert_eq!(committed["bottom"], DETAIL);
+    {
+        let guard = wms.lock().unwrap();
+        assert!(guard.tasks().is_empty());
+        assert_eq!(guard.task_activity(DEFAULT_TASK_ID), None);
+        assert_eq!(guard.task_activity(DEFAULT_TASK_ID + 1), None);
+        assert_eq!(guard.focused_task(), None);
+    }
+    assert!(host
+        .atms()
+        .expect("atms")
+        .lock()
+        .unwrap()
+        .expected_guest_activities
+        .is_empty());
+    let status = registry
+        .control(&mut host, MODULE_ID, "status", &json!({}))
+        .expect("status");
+    assert_eq!(status["active"], false);
+    assert_eq!(status["mode"], "fullscreen");
+
+    registry
+        .control(&mut host, MODULE_ID, "enter_split", &args)
+        .expect("a rolled-back split can be retried");
+    assert_eq!(host.drain_guest_commands().len(), 3);
+    let again = registry
+        .control(&mut host, MODULE_ID, COMMIT_ROLLBACK_ENTER_SPLIT_OP, &json!(null))
+        .expect("commit without a queued rollback");
+    assert_eq!(again["rolled_back"], true);
+    let stale = registry
+        .control(&mut host, MODULE_ID, COMMIT_ROLLBACK_ENTER_SPLIT_OP, &json!(null))
+        .expect("commit after the split is gone");
+    assert_eq!(stale["rolled_back"], false);
+}
+
+#[test]
+fn an_unconfirmed_rollback_keeps_the_paired_recovery_state() {
+    use acos_services::modules::multiwindow::{
+        COMMIT_ROLLBACK_ENTER_SPLIT_OP, ROLLBACK_ENTER_SPLIT_OP,
+    };
+    let (mut host, wms, mut registry) = host_with_two_activity_app();
+    let args = json!({"top": ".MainActivity", "bottom": ".DetailActivity"});
+    registry
+        .control(&mut host, MODULE_ID, "enter_split", &args)
+        .expect("enter_split");
+    host.drain_guest_commands();
+
+    for _ in 0..2 {
+        let attempt = registry
+            .control(&mut host, MODULE_ID, ROLLBACK_ENTER_SPLIT_OP, &json!(null))
+            .expect("rollback attempt");
+        assert_eq!(attempt["rolled_back"], false);
+        assert_eq!(attempt["restore_queued"], true);
+        assert_eq!(host.drain_guest_commands().len(), 3);
+        assert!(!wms.lock().unwrap().multi_window_active());
+        assert!(wms.lock().unwrap().tasks().is_empty());
+    }
+    let status = registry
+        .control(&mut host, MODULE_ID, "status", &json!({}))
+        .expect("status");
+    assert_eq!(status["active"], true);
+    assert_ne!(status["mode"], "fullscreen");
+
+    let exit = registry
+        .control(&mut host, MODULE_ID, "exit", &json!({}))
+        .expect("exit still runs the paired cleanup");
+    assert_eq!(exit["mode"], "two_activity");
+    assert_eq!(exit["finished"], DETAIL);
+    let cmds = host
+        .drain_guest_commands()
+        .iter()
+        .map(GuestCommand::control_line)
+        .collect::<Vec<_>>();
+    assert_eq!(cmds[0], format!("WINDOW 1 0 0 1080 2400 0 0 1080 2400 {MAIN}"));
+    assert_eq!(cmds[1], format!("SPLITFINISH {DETAIL}"));
+    assert!(wms.lock().unwrap().tasks().is_empty());
+    let late = registry
+        .control(&mut host, MODULE_ID, COMMIT_ROLLBACK_ENTER_SPLIT_OP, &json!(null))
+        .expect("late commit");
+    assert_eq!(late["rolled_back"], false);
+}
+
+#[test]
+fn an_active_split_blocks_display_rotation() {
+    let (mut host, wms, mut registry) = host_with_two_activity_app();
+    assert!(!wms.lock().unwrap().multi_window_active());
+    registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "enter_split",
+            &json!({"top": ".MainActivity", "bottom": ".DetailActivity"}),
+        )
+        .expect("enter_split");
+    assert!(wms.lock().unwrap().multi_window_active());
+    registry
+        .control(&mut host, MODULE_ID, "exit", &json!({}))
+        .expect("exit");
+    assert!(!wms.lock().unwrap().multi_window_active());
+    registry
+        .control(&mut host, MODULE_ID, "enter_split", &json!({"position": "left"}))
+        .expect("single-task split");
+    assert!(wms.lock().unwrap().multi_window_active());
 }

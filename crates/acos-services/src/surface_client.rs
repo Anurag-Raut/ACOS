@@ -231,6 +231,38 @@ fn rect_option(rect: Rect) -> Option<Rect> {
     (!rect_is_empty(rect)).then_some(rect)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EffectiveCrop {
+    Crop(Option<Rect>),
+    Excluded,
+}
+
+fn effective_crop(record: &LayerRecord) -> EffectiveCrop {
+    let (Some(task), Some(placement)) = (record.task_crop, record.placement) else {
+        return EffectiveCrop::Crop(record.crop);
+    };
+    let local = Rect {
+        left: task.left - placement.x,
+        top: task.top - placement.y,
+        right: task.right - placement.x,
+        bottom: task.bottom - placement.y,
+    };
+    let crop = match record.crop {
+        Some(own) => Rect {
+            left: own.left.max(local.left),
+            top: own.top.max(local.top),
+            right: own.right.min(local.right),
+            bottom: own.bottom.min(local.bottom),
+        },
+        None => local,
+    };
+    if rect_is_empty(crop) {
+        EffectiveCrop::Excluded
+    } else {
+        EffectiveCrop::Crop(Some(crop))
+    }
+}
+
 fn rect_array(rect: Rect) -> [i32; 4] {
     [rect.left, rect.top, rect.right, rect.bottom]
 }
@@ -555,6 +587,7 @@ pub struct LayerRecord {
     pub destination_frame: Option<Rect>,
     /// `layer_state_t.crop`: the window crop, distinct from `bufferCrop`.
     pub crop: Option<Rect>,
+    pub task_crop: Option<Rect>,
     /// `layer_state_t.bufferCrop`: the crop inside the buffer, distinct from
     /// `crop`. A `BufferData.crop` on a newer buffer supersedes it for that
     /// buffer (kept in [`LatestBuffer::crop`]).
@@ -1000,6 +1033,10 @@ impl SurfaceState {
                 .and_then(|buffer| buffer.crop)
                 .filter(|rect| !rect_is_empty(*rect))
                 .or(record.buffer_crop);
+            let (crop, task_excluded) = match effective_crop(record) {
+                EffectiveCrop::Crop(crop) => (crop, false),
+                EffectiveCrop::Excluded => (None, true),
+            };
             rows.push(KernelRow {
                 record,
                 buffer: record.latest.as_ref(),
@@ -1012,13 +1049,13 @@ impl SurfaceState {
                     y,
                     matrix: record.matrix,
                     destination_frame: record.destination_frame.map(rect_array),
-                    crop: record.crop.map(rect_array),
+                    crop: crop.map(rect_array),
                     buffer_crop: buffer_crop.map(rect_array),
                     buffer_size: record.latest.as_ref().map(|b| (b.width, b.height)),
                     buffer_transform: record.buffer_transform,
                     transform_to_display_inverse: record.transform_to_display_inverse,
                     alpha,
-                    hidden: record.hidden,
+                    hidden: record.hidden || task_excluded,
                 },
             });
         }
@@ -1400,6 +1437,16 @@ impl SurfaceState {
         })
     }
 
+    pub fn set_layer_task_crop(&mut self, handle: BinderId, task_crop: Option<Rect>) -> bool {
+        match self.layers.get_mut(&handle.0) {
+            Some(layer) => {
+                layer.task_crop = task_crop;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Record the window manager's placement for a layer (W35).
     ///
     /// Called on every `relayout` so a dialog's frame, a window's z-order and the
@@ -1502,6 +1549,7 @@ impl SurfaceState {
             placement: None,
             destination_frame: None,
             crop: None,
+            task_crop: None,
             buffer_crop: None,
             buffer_transform: 0,
             transform_to_display_inverse: false,
@@ -2077,6 +2125,7 @@ fn apply_layer_state(
         placement: None,
         destination_frame: None,
         crop: None,
+        task_crop: None,
         buffer_crop: None,
         buffer_transform: 0,
         transform_to_display_inverse: false,
@@ -3894,6 +3943,69 @@ fn skip_bytes(data: &mut Parcel, bytes: i32) -> SResult<()> {
 /// Skip a byte vector payload (`int32 len` already read) with 4-byte padding.
 fn skip_padded(data: &mut Parcel, bytes: i32) -> SResult<()> {
     skip_bytes(data, bytes)
+}
+
+#[cfg(test)]
+mod task_crop_tests {
+    use super::*;
+
+    fn placed_layer(state: &mut SurfaceState, x: i32, y: i32) -> BinderId {
+        let (handle, _) = state
+            .create_layer("app", 1080, 1200, 1, 0, None)
+            .expect("layer");
+        state.set_layer_placement(
+            handle,
+            LayerPlacement {
+                x,
+                y,
+                z: 1,
+                alpha: 1.0,
+                dim_amount: 0.0,
+                secure: false,
+            },
+        );
+        handle
+    }
+
+    fn row(state: &SurfaceState, handle: BinderId) -> LayerIn {
+        state
+            .kernel_rows()
+            .into_iter()
+            .find(|row| row.record.handle == handle)
+            .expect("row")
+            .input
+    }
+
+    #[test]
+    fn surface_client_disjoint_task_crop_excludes_the_layer() {
+        let pool = (1..=4).map(BinderId).collect();
+        let mut state = SurfaceState::new(BinderId(0), pool, DisplayDescriptor::reference());
+        let overlapping = placed_layer(&mut state, 0, 1200);
+        state.set_layer_task_crop(
+            overlapping,
+            Some(Rect { left: 0, top: 1200, right: 1080, bottom: 2400 }),
+        );
+        let input = row(&state, overlapping);
+        assert!(!input.hidden);
+        assert_eq!(input.crop, Some([0, 0, 1080, 1200]));
+
+        let disjoint = placed_layer(&mut state, 0, 0);
+        state.set_layer_task_crop(
+            disjoint,
+            Some(Rect { left: 0, top: 1200, right: 1080, bottom: 2400 }),
+        );
+        if let Some(layer) = state.layers.get_mut(&disjoint.0) {
+            layer.crop = Some(Rect { left: 0, top: 0, right: 1080, bottom: 600 });
+        }
+        let input = row(&state, disjoint);
+        assert!(input.hidden);
+        assert_eq!(input.crop, None);
+
+        let untouched = placed_layer(&mut state, 0, 0);
+        let input = row(&state, untouched);
+        assert!(!input.hidden);
+        assert_eq!(input.crop, None);
+    }
 }
 
 #[cfg(test)]

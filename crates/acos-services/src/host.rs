@@ -769,7 +769,87 @@ pub enum GuestCommand {
         app_bounds: acos_wm::RectI,
         /// `WindowConfiguration.WINDOWING_MODE_*` (`1` = fullscreen, `6` = multi-window, …).
         windowing_mode: i32,
+        activity: Option<String>,
     },
+    LaunchAdjacent {
+        task: i32,
+        process: u32,
+        activity: String,
+        rect: acos_wm::RectI,
+        app_bounds: acos_wm::RectI,
+        windowing_mode: i32,
+    },
+    FinishActivity {
+        process: u32,
+        activity: String,
+    },
+    TopResumed {
+        process: u32,
+        activity: String,
+        on_top: bool,
+    },
+}
+
+impl GuestCommand {
+    #[must_use]
+    pub fn process(&self) -> u32 {
+        match self {
+            Self::Window { process, .. }
+            | Self::LaunchAdjacent { process, .. }
+            | Self::FinishActivity { process, .. }
+            | Self::TopResumed { process, .. } => *process,
+        }
+    }
+
+    #[must_use]
+    pub fn control_line(&self) -> String {
+        match self {
+            Self::Window {
+                rect,
+                app_bounds,
+                windowing_mode,
+                activity,
+                ..
+            } => {
+                let base = format!(
+                    "WINDOW {windowing_mode} {} {} {} {} {} {} {} {}",
+                    rect.left,
+                    rect.top,
+                    rect.right,
+                    rect.bottom,
+                    app_bounds.left,
+                    app_bounds.top,
+                    app_bounds.right,
+                    app_bounds.bottom
+                );
+                match activity {
+                    Some(activity) => format!("{base} {activity}"),
+                    None => base,
+                }
+            }
+            Self::LaunchAdjacent {
+                activity,
+                rect,
+                app_bounds,
+                windowing_mode,
+                ..
+            } => format!(
+                "SPLITLAUNCH {activity} {windowing_mode} {} {} {} {} {} {} {} {}",
+                rect.left,
+                rect.top,
+                rect.right,
+                rect.bottom,
+                app_bounds.left,
+                app_bounds.top,
+                app_bounds.right,
+                app_bounds.bottom
+            ),
+            Self::FinishActivity { activity, .. } => format!("SPLITFINISH {activity}"),
+            Self::TopResumed {
+                activity, on_top, ..
+            } => format!("TOPRESUMED {activity} {}", u8::from(*on_top)),
+        }
+    }
 }
 
 /// The host endpoints the launcher bound for a session's WebView (ADR-0031).
