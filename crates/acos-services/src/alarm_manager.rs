@@ -412,6 +412,7 @@ impl AlarmCompletion {
 
 pub struct AlarmCompleteListenerNode {
     completion: Arc<AlarmCompletion>,
+    held_listener: Option<BinderId>,
     finished: bool,
 }
 
@@ -420,8 +421,23 @@ impl AlarmCompleteListenerNode {
     pub fn new(completion: Arc<AlarmCompletion>) -> Self {
         Self {
             completion,
+            held_listener: None,
             finished: false,
         }
+    }
+
+    #[must_use]
+    pub fn with_retained_listener(completion: Arc<AlarmCompletion>, listener: BinderId) -> Self {
+        Self {
+            completion,
+            held_listener: Some(listener),
+            finished: false,
+        }
+    }
+
+    #[must_use]
+    pub fn expected_listener(&self) -> BinderId {
+        self.completion.expected_listener()
     }
 }
 
@@ -434,6 +450,10 @@ impl Drop for AlarmCompleteListenerNode {
 }
 
 impl ServiceObject for AlarmCompleteListenerNode {
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn call(
         &mut self,
         interface: &str,
@@ -466,6 +486,10 @@ impl ServiceObject for AlarmCompleteListenerNode {
 
     fn finished(&self) -> bool {
         self.finished
+    }
+
+    fn release_all_refs(&mut self) -> Vec<BinderId> {
+        self.held_listener.take().into_iter().collect()
     }
 }
 
@@ -791,6 +815,10 @@ impl ServiceObject for AlarmService {
 
     fn drain_broadcasts(&mut self) -> Vec<IntentFacts> {
         std::mem::take(&mut self.broadcasts)
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
     }
 
     fn call(&mut self, interface: &str, method: &MethodInfo, args: &[Value]) -> Result<CallResult> {
