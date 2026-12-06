@@ -654,7 +654,7 @@ fn failed_paired_entry_rolls_back_to_a_clean_retryable_state() {
             format!("TOPRESUMED {MAIN} 1"),
         ]
     );
-    assert!(!wms.lock().unwrap().tasks().is_empty());
+    assert!(wms.lock().unwrap().tasks().is_empty());
     let committed = registry
         .control(&mut host, MODULE_ID, COMMIT_ROLLBACK_ENTER_SPLIT_OP, &json!(null))
         .expect("commit rollback");
@@ -713,8 +713,9 @@ fn an_unconfirmed_rollback_keeps_the_paired_recovery_state() {
         assert_eq!(attempt["rolled_back"], false);
         assert_eq!(attempt["restore_queued"], true);
         assert_eq!(host.drain_guest_commands().len(), 3);
+        assert!(!wms.lock().unwrap().multi_window_active());
+        assert!(wms.lock().unwrap().tasks().is_empty());
     }
-    assert!(wms.lock().unwrap().multi_window_active());
     let status = registry
         .control(&mut host, MODULE_ID, "status", &json!({}))
         .expect("status");

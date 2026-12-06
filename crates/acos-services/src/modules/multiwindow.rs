@@ -726,9 +726,11 @@ impl MultiwindowModule {
             return json!({"rolled_back": false});
         };
         let display = host.wms().map(|wms| {
-            wms.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .display()
+            let mut guard = wms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.clear_all_task_bounds();
+            guard.display()
         });
         match display {
             Some(display) => {
