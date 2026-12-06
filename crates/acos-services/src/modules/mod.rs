@@ -10,6 +10,7 @@ pub mod jobs;
 pub mod keystore;
 pub mod launcher;
 pub mod location;
+pub mod media_playback;
 pub mod media_session;
 pub mod multiwindow;
 pub mod network;

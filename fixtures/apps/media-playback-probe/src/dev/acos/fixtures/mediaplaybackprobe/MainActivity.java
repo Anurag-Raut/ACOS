@@ -1,10 +1,15 @@
 package dev.acos.fixtures.mediaplaybackprobe;
 
 import android.app.Activity;
+import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
+import android.media.AudioFormat;
 import android.media.AudioManager;
+import android.media.AudioTrack;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaCodecList;
@@ -31,6 +36,8 @@ public final class MainActivity extends Activity {
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private TextView status;
+    private BroadcastReceiver volumeReceiver;
+    private AudioManager.OnAudioFocusChangeListener focusListener;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -54,6 +61,12 @@ public final class MainActivity extends Activity {
         root.addView(buttonRow(
                 button("Player", v -> probePlayer()),
                 button("Ping", v -> log("PING alive"))));
+        root.addView(buttonRow(
+                button("Focus", v -> probeFocus()),
+                button("TrackStream", v -> playTrackStream())));
+        root.addView(buttonRow(
+                button("TrackStatic", v -> playTrackStatic()),
+                button("Volume", v -> probeVolume())));
 
         status = new TextView(this);
         status.setId(R.id.status);
@@ -65,7 +78,31 @@ public final class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.0f));
         setContentView(root);
 
+        volumeReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if ("android.media.VOLUME_CHANGED_ACTION".equals(intent.getAction())) {
+                    int stream = intent.getIntExtra("android.media.EXTRA_VOLUME_STREAM_TYPE", -1);
+                    int val = intent.getIntExtra("android.media.EXTRA_VOLUME_STREAM_VALUE", -1);
+                    log("VOLUME_EVENT stream=" + stream + " val=" + val);
+                }
+            }
+        };
+        registerReceiver(volumeReceiver, new IntentFilter("android.media.VOLUME_CHANGED_ACTION"), Context.RECEIVER_EXPORTED);
+
         log("READY mediaplaybackprobe");
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (volumeReceiver != null) {
+            try {
+                unregisterReceiver(volumeReceiver);
+            } catch (Throwable ignored) {
+            }
+            volumeReceiver = null;
+        }
+        super.onDestroy();
     }
 
     private LinearLayout buttonRow(Button left, Button right) {
@@ -301,5 +338,143 @@ public final class MainActivity extends Activity {
         }
         long ms = (System.nanoTime() - t0) / 1_000_000L;
         log("PLAYER fast=" + (ms < 2000) + " ms=" + ms + " res=" + res);
+    }
+
+    private void probeFocus() {
+        try {
+            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            focusListener = change -> log("FOCUS_EVENT change=" + change);
+            AudioAttributes attrs = new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build();
+            AudioFocusRequest req = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(attrs)
+                    .setOnAudioFocusChangeListener(focusListener, mainHandler)
+                    .build();
+            int res = am.requestAudioFocus(req);
+            log("FOCUS req=" + res);
+        } catch (Throwable t) {
+            log("FOCUS err=" + t.getClass().getSimpleName() + ":" + t.getMessage());
+        }
+    }
+
+    private void probeVolume() {
+        try {
+            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            int vol = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+            int min = am.getStreamMinVolume(AudioManager.STREAM_MUSIC);
+            int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            log("VOL stream=3 cur=" + vol + " min=" + min + " max=" + max);
+        } catch (Throwable t) {
+            log("VOL err=" + t.getClass().getSimpleName() + ":" + t.getMessage());
+        }
+    }
+
+    private static short[] generateSine440(int sampleRate, int frameCount) {
+        short[] pcm = new short[frameCount];
+        for (int i = 0; i < frameCount; i++) {
+            double angle = 2.0 * Math.PI * 440.0 * i / sampleRate;
+            pcm[i] = (short) Math.round(Math.sin(angle) * 16000.0);
+        }
+        return pcm;
+    }
+
+    private void playTrackStream() {
+        new Thread(() -> {
+            AudioTrack track = null;
+            try {
+                int sampleRate = 48000;
+                int minBuf = AudioTrack.getMinBufferSize(
+                        sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                short[] pcm = generateSine440(sampleRate, 4800);
+                int bufBytes = Math.max(minBuf, pcm.length * 2);
+                track = new AudioTrack.Builder()
+                        .setAudioAttributes(new AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                                .build())
+                        .setAudioFormat(new AudioFormat.Builder()
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .setSampleRate(sampleRate)
+                                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                                .build())
+                        .setBufferSizeInBytes(bufBytes)
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .build();
+                AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+                track.play();
+                boolean activeDuring = am.isMusicActive();
+                int written = track.write(pcm, 0, pcm.length);
+                try {
+                    Thread.sleep(40);
+                } catch (InterruptedException ignored) {
+                }
+                int head = track.getPlaybackHeadPosition();
+                track.pause();
+                track.stop();
+                boolean activeAfter = am.isMusicActive();
+                int state = track.getState();
+                log("TRACK_STREAM state=" + state
+                        + " minBuf=" + minBuf
+                        + " written=" + written
+                        + " head=" + head
+                        + " active=" + activeDuring
+                        + " after=" + activeAfter);
+            } catch (Throwable t) {
+                log("TRACK_STREAM err=" + t.getClass().getSimpleName() + ":" + t.getMessage());
+            } finally {
+                if (track != null) {
+                    try {
+                        track.release();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }).start();
+    }
+
+    private void playTrackStatic() {
+        new Thread(() -> {
+            AudioTrack track = null;
+            try {
+                int sampleRate = 48000;
+                short[] pcm = generateSine440(sampleRate, 4800);
+                track = new AudioTrack.Builder()
+                        .setAudioAttributes(new AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                                .build())
+                        .setAudioFormat(new AudioFormat.Builder()
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .setSampleRate(sampleRate)
+                                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                                .build())
+                        .setBufferSizeInBytes(pcm.length * 2)
+                        .setTransferMode(AudioTrack.MODE_STATIC)
+                        .build();
+                int written = track.write(pcm, 0, pcm.length);
+                track.play();
+                try {
+                    Thread.sleep(40);
+                } catch (InterruptedException ignored) {
+                }
+                int head = track.getPlaybackHeadPosition();
+                track.stop();
+                int state = track.getState();
+                log("TRACK_STATIC state=" + state
+                        + " written=" + written
+                        + " head=" + head);
+            } catch (Throwable t) {
+                log("TRACK_STATIC err=" + t.getClass().getSimpleName() + ":" + t.getMessage());
+            } finally {
+                if (track != null) {
+                    try {
+                        track.release();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }).start();
     }
 }

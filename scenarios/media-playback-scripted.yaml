@@ -1,0 +1,109 @@
+version: 1
+name: media-playback-scripted
+description: >-
+  media-playback-probe on ART with `media.playback:scripted`: verifies scripted
+  audio focus dispatching (OnAudioFocusChangeListener), scripted volume changes
+  with VOLUME_CHANGED_ACTION broadcast, AudioTrack streaming, and `scripted`
+  fidelity labelling.
+app: fixtures/build/apps/media-playback-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: media.playback
+    profile: scripted
+expectation: pass
+budgets:
+  memory_mib: 640
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.mediaplaybackprobe/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {text: {contains: "READY mediaplaybackprobe"}}
+      timeout_ms: 20000
+
+  - tap:
+      selector: {text: {exact: "Focus"}}
+  - wait_for:
+      selector: {text: {contains: "FOCUS req=1"}}
+      timeout_ms: 15000
+
+  - service_ctl:
+      module: media.playback
+      op: focus
+      args: {action: "loss_transient"}
+      expect:
+        ok: true
+        value:
+          dispatched: true
+          focus_change: -2
+  - wait_for:
+      selector: {text: {contains: "FOCUS_EVENT change=-2"}}
+      timeout_ms: 15000
+
+  - service_ctl:
+      module: media.playback
+      op: focus
+      args: {action: "gain"}
+      expect:
+        ok: true
+        value:
+          dispatched: true
+          focus_change: 1
+  - wait_for:
+      selector: {text: {contains: "FOCUS_EVENT change=1"}}
+      timeout_ms: 15000
+
+  - service_ctl:
+      module: media.playback
+      op: set_volume
+      args: {stream: 3, index: 6}
+      expect:
+        ok: true
+        value:
+          stream: 3
+          index: 6
+  - wait_for:
+      selector: {text: {contains: "VOLUME_EVENT stream=3 val=6"}}
+      timeout_ms: 15000
+
+  - tap:
+      selector: {text: {exact: "Volume"}}
+  - wait_for:
+      selector: {text: {contains: "VOL stream=3 cur=6 min=0 max=15"}}
+      timeout_ms: 15000
+
+  - tap:
+      selector: {text: {exact: "TrackStream"}}
+  - wait_for:
+      selector: {text: {contains: "TRACK_STREAM state=1"}}
+      timeout_ms: 20000
+
+  - service_ctl:
+      module: media.playback
+      op: events
+      args: {limit: 16}
+
+  - service_ctl:
+      module: media.playback
+      op: status
+      args: {}
+      expect:
+        ok: true
+        value:
+          fidelity: "scripted"
+          has_audio_frames: true
+          has_non_silent_audio: true

@@ -1,0 +1,114 @@
+version: 1
+name: media-audio-track-real
+description: >-
+  media-playback-probe on ART with `media.playback:real`: verifies real
+  AudioManager queries/focus, real AudioTrack MODE_STREAM and MODE_STATIC
+  440 Hz PCM sine playback over memfd FIFO, PCM metrics + SHA-256 via
+  service_ctl audio, fidelity `real(audio-sink)`, and honest fast-fail on
+  unsupported MediaCodec/MediaExtractor/MediaPlayer.
+app: fixtures/build/apps/media-playback-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: media.playback
+    profile: real
+expectation: pass
+budgets:
+  memory_mib: 640
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.mediaplaybackprobe/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {text: {contains: "READY mediaplaybackprobe"}}
+      timeout_ms: 20000
+
+  - tap:
+      selector: {text: {exact: "Audio"}}
+  - wait_for:
+      selector: {text: {contains: "AUDIO mode="}}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "AUDIO mode=0 music=false fixed=false vol=10 min=0 max=15 mute=false abandon=1 reqFocus=ok:1"}
+
+  - tap:
+      selector: {text: {exact: "TrackStream"}}
+  - wait_for:
+      selector: {text: {contains: "TRACK_STREAM state="}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {regex: "TRACK_STREAM state=1 minBuf=[1-9][0-9]* written=4800 head=[1-9][0-9]* active=true after=false"}
+
+  - tap:
+      selector: {text: {exact: "TrackStatic"}}
+  - wait_for:
+      selector: {text: {contains: "TRACK_STATIC state="}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {regex: "TRACK_STATIC state=1 written=4800 head=[1-9][0-9]*"}
+
+  - service_ctl:
+      module: media.playback
+      op: audio
+      args: {}
+      expect:
+        ok: true
+        value:
+          has_audio_frames: true
+          has_non_silent_audio: true
+          head_advanced: true
+
+  - service_ctl:
+      module: media.playback
+      op: status
+      args: {}
+      expect:
+        ok: true
+        value:
+          fidelity: "real(audio-sink)"
+          has_audio_frames: true
+          has_non_silent_audio: true
+          head_advanced: true
+
+  - tap:
+      selector: {text: {exact: "Codecs"}}
+  - wait_for:
+      selector: {text: {contains: "CODECS codecs="}}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "codecs=0"}
+
+  - tap:
+      selector: {text: {exact: "Extractor"}}
+  - wait_for:
+      selector: {text: {contains: "EXTRACTOR fast="}}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "EXTRACTOR fast=true"}
+
+  - tap:
+      selector: {text: {exact: "Player"}}
+  - wait_for:
+      selector: {text: {contains: "PLAYER fast="}}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "PLAYER fast=true"}

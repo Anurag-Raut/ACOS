@@ -1008,6 +1008,10 @@ impl Parcel {
         self.write_file_descriptor(fd)
     }
 
+    pub fn adopt_file_descriptor(&mut self, fd: ParcelFd) {
+        self.fds.push(fd);
+    }
+
     /// Read a file descriptor owned by this parcel; `Ok(None)` for `-1`.
     pub fn read_file_descriptor(&mut self) -> Result<Option<RawFd>> {
         let offset = self.pos;

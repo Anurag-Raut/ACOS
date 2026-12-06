@@ -1121,6 +1121,18 @@ pub(crate) fn annotate(
                 Some(format!(
                     "fidelity: module `{id}` is attached at `{profile}` (not `real`); every result that depends on it is that fidelity, not a real implementation"
                 ))
+            } else if state == "attached" && profile == "real" {
+                let fidelity_detail = module
+                    .pointer("/details/fidelity")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| *s != "real");
+                fidelity_detail.map(|detail| {
+                    let reason = module
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(detail);
+                    format!("fidelity: module `{id}` is attached at `{detail}` ({reason})")
+                })
             } else if state != "attached" {
                 Some(format!(
                     "fidelity: module `{id}` is off ({}); behaviour that needs it is unsupported, never a pass",
