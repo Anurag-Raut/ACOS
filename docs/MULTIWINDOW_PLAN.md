@@ -545,6 +545,13 @@ How the pieces fit (slice 2):
   `TopResumedActivityChangeItem`, `SPLITFINISH` finishes the bottom activity.
   Every command bumps the guest's `window_cmd` counter, so control replies are
   bound to a post-apply probe sample.
+  The reply's `tree` and `probe_seq` come from the **recipient** process's own
+  acknowledged sample (never the foreground process's newest sample, which can
+  predate the command) and `tree_process` names that process. If another
+  process is foreground, the reply adds `foreground_process` and does not
+  attach its tree: nothing proves that sample postdates the command, so a later
+  `observe` serves it. A command with no acknowledging sample before the
+  deadline fails with `NO_FRESH_TREE`, never with an old tree.
 * **Tap-to-focus** lives in the launcher's `tap`/`swipe` handler: the WMS focus
   move, the input dispatcher's `FOCUS` events and the two `TOPRESUMED` lines
   are all applied before the touch is published.
