@@ -139,18 +139,32 @@ inc_strong_fn_t g_inc_strong = nullptr;
 
 bool g_dl_helpers_ready = false;
 
+dlopen_fn_t real_dlopen() {
+    return __atomic_load_n(&g_real_dlopen, __ATOMIC_ACQUIRE);
+}
+
+inc_strong_fn_t inc_strong_fn() {
+    return __atomic_load_n(&g_inc_strong, __ATOMIC_ACQUIRE);
+}
+
 void init_dl_helpers() {
     if (__atomic_load_n(&g_dl_helpers_ready, __ATOMIC_ACQUIRE)) return;
     pthread_mutex_lock(&g_dl_init_lock);
-    if (!g_dl_helpers_ready) {
-        if (!g_real_dlopen) {
-            g_real_dlopen = reinterpret_cast<dlopen_fn_t>(dlsym(RTLD_NEXT, "dlopen"));
+    if (!__atomic_load_n(&g_dl_helpers_ready, __ATOMIC_ACQUIRE)) {
+        if (!real_dlopen()) {
+            __atomic_store_n(
+                &g_real_dlopen,
+                reinterpret_cast<dlopen_fn_t>(dlsym(RTLD_NEXT, "dlopen")),
+                __ATOMIC_RELEASE);
         }
-        if (!g_inc_strong) {
-            g_inc_strong = reinterpret_cast<inc_strong_fn_t>(
-                dlsym(RTLD_DEFAULT, "_ZNK7android7RefBase9incStrongEPKv"));
+        if (!inc_strong_fn()) {
+            __atomic_store_n(
+                &g_inc_strong,
+                reinterpret_cast<inc_strong_fn_t>(
+                    dlsym(RTLD_DEFAULT, "_ZNK7android7RefBase9incStrongEPKv")),
+                __ATOMIC_RELEASE);
         }
-        if (g_real_dlopen && g_inc_strong) {
+        if (real_dlopen() && inc_strong_fn()) {
             __atomic_store_n(&g_dl_helpers_ready, true, __ATOMIC_RELEASE);
         }
     }
@@ -158,22 +172,24 @@ void init_dl_helpers() {
 }
 
 void inc_strong_obj(void* obj, const void* id) {
-    if (!obj || !g_inc_strong) return;
+    inc_strong_fn_t inc = inc_strong_fn();
+    if (!obj || !inc) return;
     void* vtable = *reinterpret_cast<void**>(obj);
     int64_t vbase_off = *reinterpret_cast<const int64_t*>(
         reinterpret_cast<const char*>(vtable) - 0x18);
-    g_inc_strong(reinterpret_cast<char*>(obj) + vbase_off, id);
+    inc(reinterpret_cast<char*>(obj) + vbase_off, id);
 }
 
 void* stagefright_handle() {
     void* handle = __atomic_load_n(&g_stagefright, __ATOMIC_ACQUIRE);
     if (handle) return handle;
     init_dl_helpers();
-    if (!g_real_dlopen) return nullptr;
+    dlopen_fn_t open_fn = real_dlopen();
+    if (!open_fn) return nullptr;
     pthread_mutex_lock(&g_stagefright_lock);
-    handle = g_stagefright;
+    handle = __atomic_load_n(&g_stagefright, __ATOMIC_ACQUIRE);
     if (!handle) {
-        handle = g_real_dlopen("/system/lib64/libstagefright.so", RTLD_NOW | RTLD_GLOBAL);
+        handle = open_fn("/system/lib64/libstagefright.so", RTLD_NOW | RTLD_GLOBAL);
         __atomic_store_n(&g_stagefright, handle, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&g_stagefright_lock);
@@ -182,7 +198,8 @@ void* stagefright_handle() {
 
 void preload_swcodec_apex() {
     init_dl_helpers();
-    if (!g_real_dlopen) return;
+    dlopen_fn_t open_fn = real_dlopen();
+    if (!open_fn) return;
     static const char* const kLibs[] = {
         "/apex/com.android.media.swcodec/lib64/libcodec2.so",
         "/apex/com.android.media.swcodec/lib64/libsfplugin_ccodec_utils.so",
@@ -200,7 +217,7 @@ void preload_swcodec_apex() {
         "/apex/com.android.media.swcodec/lib64/libmedia_codecserviceregistrant.so",
     };
     for (const char* path : kLibs) {
-        g_real_dlopen(path, RTLD_NOW | RTLD_GLOBAL);
+        open_fn(path, RTLD_NOW | RTLD_GLOBAL);
     }
 }
 
@@ -292,8 +309,8 @@ void* ensure_mps() {
     ensure_registered();
     ensure_extractors_loaded();
     init_dl_helpers();
-    if (g_real_dlopen) {
-        g_real_dlopen("/system/lib64/libmediaplayerservice.so", RTLD_NOW | RTLD_GLOBAL);
+    if (dlopen_fn_t open_fn = real_dlopen()) {
+        open_fn("/system/lib64/libmediaplayerservice.so", RTLD_NOW | RTLD_GLOBAL);
     }
     auto ctor = reinterpret_cast<mps_ctor_fn_t>(
         dlsym(RTLD_DEFAULT, "_ZN7android18MediaPlayerServiceC1Ev"));
@@ -312,16 +329,17 @@ void* ensure_mps() {
 
 extern "C" void* dlopen(const char* filename, int flags) {
     init_dl_helpers();
-    if (!g_real_dlopen) return nullptr;
+    dlopen_fn_t open_fn = real_dlopen();
+    if (!open_fn) return nullptr;
     if (filename && strncmp(filename, "libcodec2_soft_", 15) == 0 && strchr(filename, '/') == nullptr) {
         ensure_registered();
         char buf[512];
         int n = snprintf(buf, sizeof(buf), "/apex/com.android.media.swcodec/lib64/%s", filename);
         if (n > 0 && static_cast<size_t>(n) < sizeof(buf)) {
-            return g_real_dlopen(buf, flags);
+            return open_fn(buf, flags);
         }
     }
-    return g_real_dlopen(filename, flags);
+    return open_fn(filename, flags);
 }
 
 extern "C" void* acos_mcl_get_instance(void** out_sp)
