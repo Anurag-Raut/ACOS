@@ -2206,6 +2206,18 @@ impl ServiceHost {
         self.compositor = Some(compositor);
     }
 
+    #[must_use]
+    pub fn compositor_video_frames_posted(&self) -> u64 {
+        self.compositor
+            .as_ref()
+            .map(|c| {
+                c.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .video_frames_posted()
+            })
+            .unwrap_or(0)
+    }
+
     /// Release every compositor `BufferCache` entry owned by process `tag` or
     /// any of its recorded binder tokens.
     pub fn release_process_compositor_buffers(

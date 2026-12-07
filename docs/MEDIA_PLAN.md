@@ -1,6 +1,6 @@
 # Media / Video & Audio Playback Plan (`ExoPlayer` / `MediaCodec` / `MediaPlayer` / `AudioTrack`)
 
-Status: empirical recon & spec complete on `main` (`4845327c6`), real ART (`acos verify --engine art`, API 34 `x86_64`). Roadmap item: Tier 2 #7 (`docs/ROADMAP.md`).
+Status: M1-M8 are implemented (see `results/handoff/MEDIA-E2E/REPORT.md`); sections 1-2 keep the original recon measured on `main` (`4845327c6`), real ART (`acos verify --engine art`, API 34 `x86_64`). Roadmap item: Tier 2 #7 (`docs/ROADMAP.md`).
 Probe sources (`media-probe`) stayed local in `/tmp/acos-media-spec/` (not committed); slice `M2` commits the framework-only fixture under `fixtures/apps/media-playback-probe/`.
 
 ---
