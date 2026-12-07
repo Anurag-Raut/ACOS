@@ -16,6 +16,7 @@ display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
 # focus already hid the soft input (AOSP `ImeVisibilityStateComputer`,
 # GATENBACK3), so no extra Back is spent on the keyboard (see `multi-activity`).
 expectation: fail
+expect_error: {code: ASSERTION_FAILED}
 steps:
   - launch:
       activity: dev.acos.fixtures.multiactivity/.MainActivity

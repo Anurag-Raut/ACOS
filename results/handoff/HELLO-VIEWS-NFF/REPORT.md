@@ -81,8 +81,9 @@ lifecycle `assert_log` on `main` for that reason.
   `showSoftInput` (`ACOSIME showSoftInput ... shown=true`), so the IME is up again and the
   documented layer order holds: the first Back hides the keyboard (`back-down hid the soft
   input`), the second finishes the task (`window-gone`). A new `assert_text` (`clicks: 2`)
-  right after the keyboard Back proves the Activity is still alive, so if that Back ever
-  finishes the task again the failure names the claim rather than an infra error. (No
+  right after the keyboard Back proves the Activity is still alive. (If that Back ever
+  finishes the task again, the `key` step itself stops the run with `NO_FRESH_FRAME`
+  before this assertion runs; that error's class is tracked separately.) (No
   `bounds` there: `settle: content` is not geometry evidence, and the checker says so.)
 * `multi-activity` and `negative/multi-wrong-after-back`: drop the `key: back` that was
   meant for the keyboard; one `back` does what the scenario is about. Comments updated.
