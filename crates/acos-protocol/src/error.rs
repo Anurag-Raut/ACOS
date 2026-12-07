@@ -967,17 +967,19 @@ pub const NO_FRAME_TASK_FINISHED_HINT: &str = "The app's last window closed afte
 /// A structured error: stable code, human message, next action, retryability,
 /// and the failure class derived from the code.
 ///
-/// Deserialization fills `hint`, `retryable` and `class` from the code when a
-/// producer omitted them, so an older envelope can never decode to a code with
-/// the wrong owner. A producer that states them keeps them: the one case is
-/// `NO_FRESH_FRAME` after the app's last window closed, which is a
-/// non-retryable `assertion` failure instead of the code's `infra_timeout`.
+/// Deserialization fills `hint` and `retryable` from the code when a producer
+/// omitted them and always restores `class` from the code, so an older or
+/// mismatched envelope can never decode to a code with the wrong owner. The one
+/// exception is `NO_FRESH_FRAME` carrying `details.task_finished: true` (the
+/// app's last window closed): that is a non-retryable `assertion` failure
+/// instead of the code's `infra_timeout`.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct ProtocolError {
     /// The stable machine code.
     pub code: ErrorCode,
     /// Who owns the failure (app, harness, host, unsupported capability).
-    /// Derived from `code` on construction and on deserialization.
+    /// Derived from `code` on construction and on deserialization, except for
+    /// `NO_FRESH_FRAME` with `details.task_finished: true`, which is `assertion`.
     pub class: ErrorClass,
     /// Human-readable detail (may change; never branch on it).
     pub message: String,
@@ -999,8 +1001,6 @@ impl<'de> Deserialize<'de> for ProtocolError {
         struct Wire {
             code: ErrorCode,
             #[serde(default)]
-            class: Option<ErrorClass>,
-            #[serde(default)]
             message: Option<String>,
             #[serde(default)]
             hint: Option<String>,
@@ -1010,12 +1010,33 @@ impl<'de> Deserialize<'de> for ProtocolError {
             details: Option<Value>,
         }
         let wire = Wire::deserialize(deserializer)?;
+        let task_finished = wire.code == ErrorCode::NoFreshFrame
+            && wire
+                .details
+                .as_ref()
+                .and_then(|details| details.get(TASK_FINISHED_DETAIL))
+                .and_then(Value::as_bool)
+                == Some(true);
+        let (class, retryable, hint) = if task_finished {
+            (
+                ErrorClass::Assertion,
+                wire.retryable.unwrap_or(false),
+                wire.hint
+                    .unwrap_or_else(|| NO_FRAME_TASK_FINISHED_HINT.to_string()),
+            )
+        } else {
+            (
+                wire.code.class(),
+                wire.retryable.unwrap_or_else(|| wire.code.retryable()),
+                wire.hint.unwrap_or_else(|| wire.code.hint().to_string()),
+            )
+        };
         Ok(ProtocolError {
             code: wire.code,
-            class: wire.class.unwrap_or_else(|| wire.code.class()),
+            class,
             message: wire.message.unwrap_or_default(),
-            hint: wire.hint.unwrap_or_else(|| wire.code.hint().to_string()),
-            retryable: wire.retryable.unwrap_or_else(|| wire.code.retryable()),
+            hint,
+            retryable,
             details: wire.details,
         })
     }
@@ -1344,12 +1365,53 @@ mod tests {
         assert_eq!(finished.hint, NO_FRAME_TASK_FINISHED_HINT);
         assert_eq!(finished.status(), plain.status(), "the step still fails");
 
+        let finished = finished.with_details(serde_json::json!({TASK_FINISHED_DETAIL: true}));
         let json = serde_json::to_value(&finished).unwrap();
         assert_eq!(json["code"], "NO_FRESH_FRAME");
         assert_eq!(json["class"], "assertion");
         assert_eq!(json["retryable"], false);
         let back: ProtocolError = serde_json::from_value(json).unwrap();
         assert_eq!(back, finished, "the class survives the wire");
+    }
+
+    #[test]
+    fn a_wire_class_is_never_trusted_except_for_the_task_finished_marker() {
+        let stale: ProtocolError = serde_json::from_value(serde_json::json!({
+            "code": "NO_FRESH_FRAME",
+            "class": "assertion",
+            "retryable": true,
+            "message": "no frame"
+        }))
+        .expect("a stated class on an unmarked error decodes");
+        assert_eq!(stale.class, ErrorClass::InfraTimeout);
+
+        let unknown: ProtocolError = serde_json::from_value(serde_json::json!({
+            "code": "HOST_DISK_FULL",
+            "class": "from_the_future",
+            "message": "no space"
+        }))
+        .expect("an unknown class string does not fail decoding");
+        assert_eq!(unknown.class, ErrorClass::HostGuard);
+
+        let marked: ProtocolError = serde_json::from_value(serde_json::json!({
+            "code": "NO_FRESH_FRAME",
+            "class": "infra_timeout",
+            "message": "no frame",
+            "details": {"task_finished": true}
+        }))
+        .expect("a marked error decodes");
+        assert_eq!(marked.class, ErrorClass::Assertion);
+        assert!(!marked.retryable);
+        assert_eq!(marked.hint, NO_FRAME_TASK_FINISHED_HINT);
+
+        let other_code: ProtocolError = serde_json::from_value(serde_json::json!({
+            "code": "TIMEOUT",
+            "message": "deadline",
+            "details": {"task_finished": true}
+        }))
+        .expect("the marker only refines NO_FRESH_FRAME");
+        assert_eq!(other_code.class, ErrorClass::InfraTimeout);
+        assert!(other_code.retryable);
     }
 
     #[test]

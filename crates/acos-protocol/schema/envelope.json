@@ -1157,7 +1157,7 @@
       "type": "object"
     },
     "ProtocolError": {
-      "description": "A structured error: stable code, human message, next action, retryability, and the failure class derived from the code.\n\nDeserialization fills `hint`, `retryable` and `class` from the code when a producer omitted them, so an older envelope can never decode to a code with the wrong owner. A producer that states them keeps them: the one case is `NO_FRESH_FRAME` after the app's last window closed, which is a non-retryable `assertion` failure instead of the code's `infra_timeout`.",
+      "description": "A structured error: stable code, human message, next action, retryability, and the failure class derived from the code.\n\nDeserialization fills `hint` and `retryable` from the code when a producer omitted them and always restores `class` from the code, so an older or mismatched envelope can never decode to a code with the wrong owner. The one exception is `NO_FRESH_FRAME` carrying `details.task_finished: true` (the app's last window closed): that is a non-retryable `assertion` failure instead of the code's `infra_timeout`.",
       "properties": {
         "class": {
           "allOf": [
@@ -1165,7 +1165,7 @@
               "$ref": "#/definitions/ErrorClass"
             }
           ],
-          "description": "Who owns the failure (app, harness, host, unsupported capability). Derived from `code` on construction and on deserialization."
+          "description": "Who owns the failure (app, harness, host, unsupported capability). Derived from `code` on construction and on deserialization, except for `NO_FRESH_FRAME` with `details.task_finished: true`, which is `assertion`."
         },
         "code": {
           "allOf": [
