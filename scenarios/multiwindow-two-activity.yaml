@@ -55,7 +55,7 @@ steps:
 
   - assert_text:
       selector: {id: mw_state}
-      text: {exact: "mw=false isInMW=false dp=411x914 mw_cb=0"}
+      text: {exact: "mw=false isInMW=false dp=411x914 sw=411 mw_cb=0"}
 
   # ---- non-resizable activity is refused ---------------------------------
   - service_ctl:
@@ -121,7 +121,7 @@ steps:
 
   - assert_text:
       selector: {id: mw_state}
-      text: {exact: "mw=true isInMW=true dp=411x408 mw_cb=1"}
+      text: {exact: "mw=true isInMW=true dp=411x408 sw=411 mw_cb=1"}
 
   - assert_text:
       selector: {id: main_split}
@@ -197,7 +197,7 @@ steps:
 
   - assert_text:
       selector: {id: mw_state}
-      text: {exact: "mw=true isInMW=true dp=411x226 mw_cb=1"}
+      text: {exact: "mw=true isInMW=true dp=411x226 sw=411 mw_cb=1"}
 
   # ---- resize 0.7 ---------------------------------------------------------
   - service_ctl:
@@ -224,7 +224,7 @@ steps:
 
   - assert_text:
       selector: {id: mw_state}
-      text: {exact: "mw=true isInMW=true dp=411x591 mw_cb=1"}
+      text: {exact: "mw=true isInMW=true dp=411x591 sw=411 mw_cb=1"}
 
   - capture:
       name: after-resize
@@ -255,7 +255,7 @@ steps:
           height_dp: 914
 
   - wait_for:
-      selector: {id: mw_state, text: {exact: "mw=false isInMW=false dp=411x914 mw_cb=2"}}
+      selector: {id: mw_state, text: {exact: "mw=false isInMW=false dp=411x914 sw=411 mw_cb=2"}}
       timeout_ms: 10000
 
   - assert_not_visible:

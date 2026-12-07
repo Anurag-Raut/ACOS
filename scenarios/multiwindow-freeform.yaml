@@ -1,0 +1,246 @@
+# MULTIWIN slice 4: real freeform task (WINDOWING_MODE_FREEFORM = 5) on the ART engine.
+#
+# Drives `two-activity.apk` (MainActivity declares
+# `configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden"`,
+# `PinnedActivity` declares `resizeableActivity="false"`):
+#   1. Starts fullscreen (dp=411x914, smallestScreenWidthDp 411).
+#   2. `enter_freeform` naming the non-resizable `PinnedActivity` and `enter_freeform`
+#      with off-display bounds are refused and nothing moves.
+#   3. `enter_freeform {bounds: [120, 200, 720, 1000]}`: task 10 becomes a 600x800 px
+#      freeform task (appBounds = bounds, as AOSP `TaskFragment.computeConfigResourceOverrides`
+#      does for freeform), the activity gets `onMultiWindowModeChanged(true)` and one
+#      `onConfigurationChanged` with 229x305 dp and a recomputed smallestScreenWidthDp
+#      of 229, and its views lay out inside the rect at real screen coordinates.
+#      A tap on `main_split` inside the rect reaches the window (taps=1; the counter is
+#      cut off in the narrow window, so the taps assert on the tree and log, not pixels).
+#   4. `move_resize {bounds: [240, 500, 960, 1500]}`: the same task moves and grows to
+#      720x1000 px, 274x381 dp, sw=274, no second multi-window transition, and a tap at
+#      the moved position reaches the window again (taps=2).
+#   5. `exit`: full-screen bounds, 411x914 dp, sw=411, `onMultiWindowModeChanged(false)`.
+version: 1
+name: multiwindow-freeform
+description: >-
+  Enter a 600x800 freeform task, tap inside it, move_resize it to 720x1000, tap at
+  the moved position, and exit back to fullscreen on two-activity via the real
+  multiwindow module; non-resizable and off-display requests are refused.
+app: fixtures/build/apps/two-activity.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: multiwindow
+    profile: real
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.twoactivity/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: mw_state}
+      timeout_ms: 15000
+
+  - assert_text:
+      selector: {id: main_state}
+      text: {exact: "config changes=1"}
+
+  - assert_text:
+      selector: {id: mw_state}
+      text: {exact: "mw=false isInMW=false dp=411x914 sw=411 mw_cb=0"}
+      bounds: [42, 612, 1038, 2295]
+
+  # ---- refusals: nothing moves ------------------------------------------
+  - service_ctl:
+      module: multiwindow
+      op: enter_freeform
+      args:
+        bounds: [120, 200, 720, 1000]
+        activity: dev.acos.fixtures.twoactivity/.PinnedActivity
+      expect:
+        ok: false
+        code: "UNSUPPORTED_ACTIVITY_NOT_RESIZABLE"
+
+  - service_ctl:
+      module: multiwindow
+      op: enter_freeform
+      args:
+        bounds: [600, 200, 1200, 1000]
+      expect:
+        ok: false
+        code: "SERVICE_BAD_REQUEST"
+
+  - service_ctl:
+      module: multiwindow
+      op: status
+      expect:
+        ok: true
+        value:
+          active: false
+          mode: fullscreen
+          windowing_mode: 1
+
+  # ---- enter_freeform 600x800 -------------------------------------------
+  - service_ctl:
+      module: multiwindow
+      op: enter_freeform
+      args:
+        bounds: [120, 200, 720, 1000]
+      expect:
+        ok: true
+        value:
+          mode: freeform
+          task_id: 10
+          activity: dev.acos.fixtures.twoactivity.MainActivity
+          windowing_mode: 5
+          in_multi_window_mode: true
+          bounds: [120, 200, 720, 1000]
+          app_bounds: [120, 200, 720, 1000]
+          width_dp: 229
+          height_dp: 305
+          smallest_width_dp: 229
+
+  - service_ctl:
+      module: multiwindow
+      op: status
+      expect:
+        ok: true
+        value:
+          active: true
+          mode: freeform
+          windowing_mode: 5
+          bounds: [120, 200, 720, 1000]
+          app_bounds: [120, 200, 720, 1000]
+          width_dp: 229
+          height_dp: 305
+          smallest_width_dp: 229
+
+  - capture:
+      name: after-enter-freeform
+      format: png
+      fresh: true
+
+  - assert_text:
+      selector: {id: main_state}
+      text: {exact: "config changes=2"}
+
+  - assert_text:
+      selector: {id: mw_state}
+      text: {exact: "mw=true isInMW=true dp=229x305 sw=229 mw_cb=1"}
+      bounds: [162, 684, 678, 958]
+
+  - assert_windows:
+      order: [application]
+      focus: application
+      types: [TYPE_BASE_APPLICATION]
+
+  - tap:
+      selector: {id: main_split}
+      expect_change: false
+
+  - wait_for:
+      selector: {id: main_split, text: {contains: "taps=1"}}
+      timeout_ms: 10000
+
+  # ---- move_resize to 720x1000 at (240, 500) ----------------------------
+  - service_ctl:
+      module: multiwindow
+      op: move_resize
+      args:
+        bounds: [240, 500, 960, 1500]
+      expect:
+        ok: true
+        value:
+          mode: freeform
+          task_id: 10
+          windowing_mode: 5
+          in_multi_window_mode: true
+          bounds: [240, 500, 960, 1500]
+          app_bounds: [240, 500, 960, 1500]
+          width_dp: 274
+          height_dp: 381
+          smallest_width_dp: 274
+
+  - capture:
+      name: after-move-resize
+      format: png
+      fresh: true
+
+  - assert_text:
+      selector: {id: main_state}
+      text: {exact: "config changes=3"}
+
+  - assert_text:
+      selector: {id: mw_state}
+      text: {exact: "mw=true isInMW=true dp=274x381 sw=274 mw_cb=1"}
+      bounds: [282, 984, 918, 1458]
+
+  - tap:
+      selector: {id: main_split}
+      expect_change: false
+
+  - wait_for:
+      selector: {id: main_split, text: {contains: "taps=2"}}
+      timeout_ms: 10000
+
+  # ---- exit -> fullscreen -----------------------------------------------
+  - service_ctl:
+      module: multiwindow
+      op: exit
+      args: {}
+      expect:
+        ok: true
+        value:
+          mode: fullscreen
+          exited: freeform
+          windowing_mode: 1
+          in_multi_window_mode: false
+          bounds: [0, 0, 1080, 2400]
+          app_bounds: [0, 0, 1080, 2400]
+          width_dp: 411
+          height_dp: 914
+          smallest_width_dp: 411
+
+  - capture:
+      name: after-exit
+      format: png
+      fresh: true
+
+  - assert_text:
+      selector: {id: main_state}
+      text: {exact: "config changes=4"}
+
+  - assert_text:
+      selector: {id: mw_state}
+      text: {exact: "mw=false isInMW=false dp=411x914 sw=411 mw_cb=2"}
+      bounds: [42, 612, 1038, 2295]
+
+  - assert_text:
+      selector: {id: main_split}
+      text: {contains: "taps=2"}
+
+  - assert_log:
+      tag: AcosTwo
+      patterns:
+        - "Main\\.onMultiWindowModeChanged inMW=true .* dp=229x305"
+        - "Main\\.splitTap taps=1"
+        - "Main\\.onConfigurationChanged count=3 .* dp=274x381 sw=274"
+        - "Main\\.splitTap taps=2"
+        - "Main\\.onMultiWindowModeChanged inMW=false"
+      ordered: true
+
+  - assert_no_crash:
+      allow_anr: false

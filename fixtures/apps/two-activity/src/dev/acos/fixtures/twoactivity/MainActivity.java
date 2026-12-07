@@ -50,9 +50,11 @@ public class MainActivity extends Activity {
         if (mwState == null) return;
         int wDp = cfg == null ? 0 : cfg.screenWidthDp;
         int hDp = cfg == null ? 0 : cfg.screenHeightDp;
+        int swDp = cfg == null ? 0 : cfg.smallestScreenWidthDp;
         mwState.setText("mw=" + lastMwCallback
                 + " isInMW=" + isInMultiWindowMode()
                 + " dp=" + wDp + "x" + hDp
+                + " sw=" + swDp
                 + " mw_cb=" + mwCallbacks);
     }
 
@@ -129,7 +131,8 @@ public class MainActivity extends Activity {
         configChanges++;
         Log.i(TAG, "Main.onConfigurationChanged count=" + configChanges
                 + " orientation=" + newConfig.orientation
-                + " dp=" + newConfig.screenWidthDp + "x" + newConfig.screenHeightDp);
+                + " dp=" + newConfig.screenWidthDp + "x" + newConfig.screenHeightDp
+                + " sw=" + newConfig.smallestScreenWidthDp);
         state.setText("config changes=" + configChanges);
         updateMwState(newConfig);
     }

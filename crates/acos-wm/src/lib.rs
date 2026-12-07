@@ -61,7 +61,7 @@ pub use clock::{Clock, RealClock, VirtualClock};
 pub use display::{
     in_multi_window_mode, DisplaySpec, RotationRelaunch, SplitPosition, SystemBars, TaskRecord,
     WINDOWING_MODE_FREEFORM, WINDOWING_MODE_FULLSCREEN, WINDOWING_MODE_MULTI_WINDOW,
-    WINDOWING_MODE_PINNED, WINDOWING_MODE_UNDEFINED,
+    MIN_FREEFORM_TASK_DP, WINDOWING_MODE_PINNED, WINDOWING_MODE_UNDEFINED,
 };
 pub use error::{Result, WmError};
 pub use facade::{FrameView, InputOutcome, SessionWm};
