@@ -70,7 +70,7 @@ Consequences ACOS reproduces deliberately:
 | `UNSUPPORTED_RN_KEY` | Key input is not wired through the React Native bridge. | acos-runtime | 1 |
 | `UNSUPPORTED_RN_TEXT` | Text input is not wired through the React Native bridge. | acos-runtime | 1 |
 | `UNSUPPORTED_RN_NO_TARGET` | A `tap --text`/`--testID` selector matched no node in the RN tree. | acos-runtime | 1 |
-| `NO_FRESH_FRAME` | No frame satisfying the request (freshness / sequencing) exists. | acos-runtime / acos-render | 1 |
+| `NO_FRESH_FRAME` | No frame satisfying the request (freshness / sequencing) exists. When the missing frame follows an input whose delivered window the host removed (the app's last window is gone, `handled_evidence.source: host_window_removed`), the error is class `assertion` with `retryable: false`, `details.task_finished: true` and a hint that nothing is drawn after the task finished; the code and the failing status are unchanged. | acos-runtime / acos-render | 1 |
 | `UNVERIFIED_FIDELITY` | Evidence cannot be tied to the required fidelity level. | acos-verify | 1 |
 | `APK_NOT_ZIP` | The input is not a readable zip/APK container. | acos-apk | 1 |
 | `APK_NO_MANIFEST` | The container is a zip but has no `AndroidManifest.xml`. | acos-apk | 1 |
@@ -185,7 +185,7 @@ owner. Values:
 | `app_crash` | The app process | `APP_CRASHED`, `JAVA_EXCEPTION`, `APP_NOT_RESPONDING` |
 | `unsupported` | A capability the engine/host cannot provide (never a pass) | every `UNSUPPORTED_*`, `SECCOMP_UNAVAILABLE`, `LANDLOCK_UNAVAILABLE` |
 | `harness` | The ACOS harness itself, or a failure that still needs triage | `INTERNAL`, `HOST_PANIC`, `GUEST_EXITED` |
-| `infra_timeout` | A wall/CPU/log deadline | `TIMEOUT`, `NO_FRESH_FRAME` |
+| `infra_timeout` | A wall/CPU/log deadline | `TIMEOUT`, `NO_FRESH_FRAME` (except after the app's last window closed: that one is `assertion`, `retryable: false`) |
 | `host_guard` | A host resource guard | `HOST_DISK_FULL`, `HOST_MEMORY_LIMIT`, `HOST_MEMORY_LOW`, `RAM_GUARD`, `RESOURCE_LIMIT` |
 
 `acos-cli` maps every launch/reply code from `acos-art` and every fact in
