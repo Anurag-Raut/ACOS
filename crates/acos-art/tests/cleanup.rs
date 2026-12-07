@@ -810,7 +810,7 @@ fn build_canary_dex(scratch: &Path) -> Option<PathBuf> {
         "/data/app/guest/classes.dex",
         "/linkerconfig/ld.config.txt",
     ];
-    let mut java = String::from("import java.io.FileOutputStream;\n\npublic class Canary {\n  public static void main(String[] a) {\n    String[] t = {\n");
+    let mut java = String::from("import java.io.FileOutputStream;\n\npublic class Canary {\n  public static void main(String[] a) {\n    if (a.length > 0) {\n      return;\n    }\n    String[] t = {\n");
     for t in targets {
         java.push_str(&format!("      \"{t}\",\n"));
     }
@@ -818,7 +818,7 @@ fn build_canary_dex(scratch: &Path) -> Option<PathBuf> {
         // Read first (the input must be *visible* to the guest), then try to write
         // (it must be denied). Without the read half, a FileNotFoundException
         // could just mean the path is absent from the sandbox.
-        "    };\n    for (String p : t) {\n      try (java.io.FileInputStream in = new java.io.FileInputStream(p)) {\n        in.read();\n        System.out.println(\"READ \" + p);\n      } catch (Exception e) {\n        System.out.println(\"UNREADABLE \" + p + \" \" + e.getClass().getSimpleName());\n      }\n      try (FileOutputStream f = new FileOutputStream(p, true)) {\n        f.write(0);\n        System.out.println(\"WROTE \" + p);\n      } catch (Exception e) {\n        System.out.println(\"DENIED \" + p + \" \" + e.getClass().getSimpleName());\n      }\n    }\n  }\n}\n",
+        "    };\n    for (String p : t) {\n      try (java.io.FileInputStream in = new java.io.FileInputStream(p)) {\n        in.read();\n        System.out.println(\"READ \" + p);\n      } catch (Exception e) {\n        System.out.println(\"UNREADABLE \" + p + \" \" + e.getClass().getSimpleName());\n      }\n      try (FileOutputStream f = new FileOutputStream(p, true)) {\n        f.write(0);\n        System.out.println(\"WROTE \" + p);\n      } catch (Exception e) {\n        System.out.println(\"DENIED \" + p + \" \" + e.getClass().getSimpleName());\n      }\n    }\n    try (FileOutputStream f = new FileOutputStream(\"/data/misc/canary-control\", true)) {\n      f.write(0);\n      System.out.println(\"CONTROL-WROTE\");\n    } catch (Exception e) {\n      System.out.println(\"CONTROL-DENIED \" + e.getClass().getSimpleName());\n    }\n  }\n}\n",
     );
     std::fs::write(&src, java).ok()?;
     let classes = scratch.join("canary/classes");
@@ -878,28 +878,70 @@ fn guest_cannot_overwrite_boot_art_or_the_classpath() {
     let Some(()) = require_art() else { return };
     let scratch = scratch("canary");
     let data = seed_data(&scratch);
-    // The launcher rewrites `<data>/acos.properties` from `Props::for_launch()`
-    // on every run (it is a derived table, not a guest-writable input). The warm
-    // copy can predate the current defaults (for example the software-GL
-    // properties once the provider is installed), so refresh it before the
-    // "before" snapshot: the host-side proof then compares what the *guest* did,
-    // not the launcher's own regeneration.
-    acos_art::Props::for_launch()
-        .and_then(|props| props.write(&data.join("acos.properties")))
-        .expect("refresh the derived property table before the snapshot");
     let Some(dex) = build_canary_dex(&scratch) else {
         let _ = std::fs::remove_dir_all(&scratch);
         return;
     };
 
-    // A real boot image if the host has one (`.cache/art-exp` from the
-    // feasibility spike; `acos-art build-image` produces `.cache/art/data/img`).
-    // The guest then really can attempt `boot.art`, not just a path that is
-    // absent from the sandbox.
+    // The guest must be able to attempt a real `boot.art`, not just a path that
+    // is absent from the sandbox: use the host's image when it has one
+    // (`.cache/art/data/img` from `acos-art build-image`, or the spike's
+    // `.cache/art-exp/data/img`), otherwise build one into this test's scratch
+    // dir (about 10 s). A host that cannot build one is a missing prerequisite,
+    // never a canary that quietly drops its `boot.art` target.
     let image = [".cache/art/data/img", ".cache/art-exp/data/img"]
         .iter()
         .map(|p| repo_root().join(p))
-        .find(|p| p.join("x86_64/boot.art").is_file());
+        .find(|p| p.join("x86_64/boot.art").is_file())
+        .or_else(|| {
+            let out = scratch.join("img");
+            let built = launcher("build-image", &data)
+                .arg("--out")
+                .arg(&out)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            let ok = built && out.join("x86_64/boot.art").is_file();
+            acos_test_support::require_prereq(
+                ok,
+                "canary test",
+                "no boot image on this host and `acos-art build-image` could not build one",
+            )?;
+            Some(out)
+        });
+    let Some(image) = image else {
+        let _ = std::fs::remove_dir_all(&scratch);
+        return;
+    };
+
+    // A launcher run regenerates the shared inputs it derives rather than reads:
+    // `acos.properties`, the linkerconfig, the classpath pair and the compiled
+    // `libartshim.so` (re-installed whenever the warm copy was built from an older
+    // `artshim.c`). The warm `/data` copy can predate the current sources, so a
+    // no-op run (the canary exits on any argument) brings every derived input up to
+    // date before the "before" snapshot. The comparison below then covers only what
+    // the *guest* did in the second run, not the launcher's own regeneration.
+    let prime = launcher("run", &data)
+        .arg("--dex")
+        .arg(&dex)
+        .arg("--class")
+        .arg("Canary")
+        .arg("--image")
+        .arg(&image)
+        .arg("prime")
+        .output()
+        .expect("spawn acos-art run (canary prime)");
+    assert!(
+        prime.status.success(),
+        "the canary priming run failed (rc={:?})\nstdout:\n{}\nstderr:\n{}",
+        prime.status.code(),
+        String::from_utf8_lossy(&prime.stdout),
+        String::from_utf8_lossy(&prime.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&prime.stdout).contains("WROTE"),
+        "the priming run must not touch any target"
+    );
 
     let mut inputs: Vec<(&str, PathBuf)> = vec![
         (
@@ -917,9 +959,7 @@ fn guest_cannot_overwrite_boot_art_or_the_classpath() {
             data.join("linkerconfig/ld.config.txt"),
         ),
     ];
-    if let Some(img) = &image {
-        inputs.push(("/data/img/x86_64/boot.art", img.join("x86_64/boot.art")));
-    }
+    inputs.push(("/data/img/x86_64/boot.art", image.join("x86_64/boot.art")));
     for (_, host) in &inputs {
         assert!(
             host.is_file(),
@@ -931,9 +971,7 @@ fn guest_cannot_overwrite_boot_art_or_the_classpath() {
 
     let mut cmd = launcher("run", &data);
     cmd.arg("--dex").arg(&dex).arg("--class").arg("Canary");
-    if let Some(img) = &image {
-        cmd.arg("--image").arg(img);
-    }
+    cmd.arg("--image").arg(&image);
     let out = cmd.output().expect("spawn acos-art run (canary)");
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
@@ -943,6 +981,13 @@ fn guest_cannot_overwrite_boot_art_or_the_classpath() {
         out.status.code()
     );
 
+    // Positive control: a path the guest legitimately owns (the per-run `/data/misc`)
+    // must report WROTE, so a DENIED above means the sandbox refused the write, not
+    // that the canary cannot write anything at all.
+    assert!(
+        stdout.contains("CONTROL-WROTE"),
+        "the control write to the guest's own /data/misc failed, so the DENIED lines prove nothing\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
     for (guest, _host) in &inputs {
         assert!(
             stdout.contains(&format!("READ {guest}")),
