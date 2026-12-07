@@ -302,6 +302,8 @@ non-primary package; if it cannot, the foreground scenario is blocked, not faked
 
 ## 10. Open questions for the owner (architecture only)
 
+**Owner decisions (2026-12-07):** Q1 A (real second app process; the OV3 spike decides, fallback B with a documented limit), Q2 A (relay real app events plus module-built notification events; no scripted emit), Q3 A (one bound service, extras reported `not_bound`), Q4 A (reuse `acos_service_ctl` and `assert_windows`, extend `status`/`list_events`).
+
 **Q1. How is "the other app being inspected" modelled?**
 - A) **A real second package/process in the session** (`extra_apks`, service spawned by the bind).
   Pros: real `AccessibilityNodeInfo` from a real `ViewRootImpl`, AOSP-faithful, exactly the Gaten
