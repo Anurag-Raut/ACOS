@@ -173,8 +173,23 @@ steps:
       text: {exact: "clicks: 2"}
       bounds: [42, 612, 175, 663]
 
+  # ---- re-open the soft input after the rotations ------------------------
+  # Each rotate recreates the Activity, and AOSP's `ImeVisibilityStateComputer`
+  # (API 34) hides the soft input when a new window gains focus with
+  # `SOFT_INPUT_STATE_UNSPECIFIED` and `adjustPan` (no scroll container, so
+  # `ViewRootImpl` picks PAN, not RESIZE): `startInput hid the soft input
+  # (reason=HIDE_UNSPECIFIED_WINDOW ...)` in the launcher log (GATENBACK3).
+  # So the keyboard typed into above is gone by here, exactly as on a device.
+  # Without this tap the first Back below would reach the Activity and finish
+  # the task (`window-gone`), and the `key ... settle: content` step could not
+  # bind its tree to pixels (`NO_FRESH_FRAME`). Tapping the restored,
+  # focused field shows the soft input again, so the layer order is the one the
+  # next comment describes.
+  - tap:
+      selector: {id: input}
+
   # ---- Back hides the soft input (AOSP layer order) -----------------------
-  # The IME is up (the field above was typed into). The framework's
+  # The IME is up (the field above was just tapped). The framework's
   # `ImeInputStage` consumes this press: the keyboard goes away, the Activity is
   # not paused and no frame is owed. `settle: content` is the tree rule for that
   # claim (the same setting `back-layers-ime` uses for the same layer): the
@@ -182,6 +197,11 @@ steps:
   - key:
       key: back
       settle: content
+
+  # The IME took that Back: the Activity is still resumed and showing its state.
+  - assert_text:
+      selector: {id: result}
+      text: {exact: "clicks: 2"}
 
   # ---- back destroys the activity ---------------------------------------
   # The framework's own finish path (IActivityClientController.onBackPressed ->
