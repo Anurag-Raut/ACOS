@@ -51,9 +51,9 @@ five targets, not six. `acos-art build-image` takes about 7 s here.
   The before/after comparison then covers only what the guest did in the second
   run. This replaces the single-file `acos.properties` refresh and works from any
   stale warm cache.
-* The `boot.art` target is mandatory: when the host has no image the test builds one
-  into its scratch dir with `acos-art build-image` (a host that cannot build one is a
-  `require_prereq` failure, never a silent narrowing).
+* The `boot.art` target is mandatory: the test builds an image into its scratch dir
+  with `acos-art build-image` (see the review follow-up below; a host that cannot is
+  a loud failure, never a silent narrowing).
 * Positive control: the guest also writes `/data/misc/canary-control` (a path the
   sandbox legitimately leaves writable) and the test requires `CONTROL-WROTE`, so the
   `DENIED` lines are known to be sandbox refusals and not a canary that cannot write
@@ -91,3 +91,38 @@ Mutation runs (all reverted):
   linked from the main checkout, `cleanup`, `launch_hang` and `r3_crash_evidence`
   pass.
 * `tools/verify/check-layout.sh`: ok.
+
+## Review follow-up (PR #42)
+
+The test must never pass vacuously, so the first version was tightened:
+
+* **boot.art prerequisite and build failure.** The prerequisite is now checked
+  directly (`dex2oat64` in the sysroot, via `require_prereq`). `acos-art build-image`
+  must then succeed: a failure, a timeout or a missing `boot.art` is an `assert!`
+  whose message carries the full build-image stdout and stderr.
+* **Image never shared.** The image is always built fresh into the test's scratch dir
+  (about 7 s), never taken from `.cache/art/data/img` or `.cache/art-exp`. A regression
+  that let the guest write it cannot damage a shared image, and the files are mode
+  0644, so only the sandbox (bwrap bind plus Landlock) refuses the write.
+* **More canary targets.** `/system/framework/framework.jar` and
+  `/apex/com.android.art/javalib/core-oj.jar` (separate read-only mounts) are now
+  guest targets with host-side md5 comparison (six targets became eight, plus the
+  control write).
+* **No silent None.** A javac or d8 spawn error goes through `require_prereq(false, ..)`;
+  scratch I/O uses `expect()`; a missing `classes.dex` after a successful d8 is an
+  `assert!`. Every `None` path is now a loud prerequisite failure or a counted skip.
+* **Timeout and cleanup.** `build-image` runs under `Reaper::wait_or_kill` (300 s,
+  output to a scratch log). A `ScratchGuard` drop guard removes the scratch dir (copy
+  of `/data`, image) even when the test panics.
+
+Mutation re-run (sysroot copied to `.cache/sysroot-mut` and selected with
+`ACOS_ART_SYSROOT`, so the shared sysroot was never at risk; reverted and deleted):
+the apex module bind made writable and `/apex/com.android.art` added to
+`landlock::READ_WRITE_ROOTS` makes the test fail with
+`the guest was not denied write access to /apex/com.android.art/javalib/core-oj.jar`
+(`WROTE /apex/com.android.art/javalib/core-oj.jar`, `CONTROL-WROTE`). The analogous
+`/system` mutation broke `build-image` itself (exit 2), which now fails the test loudly
+with the build log instead of passing.
+
+Results after the follow-up: `cargo test -p acos-art --test cleanup` 9 passed
+(fixtures/build linked from the main checkout), `tools/verify/check-layout.sh` ok.
