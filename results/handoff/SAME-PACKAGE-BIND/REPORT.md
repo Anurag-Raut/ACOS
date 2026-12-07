@@ -94,3 +94,38 @@ Unmodified main binary: `same-package-bind` FAILS at `p4.not brought up => conne
 Failing identically on unmodified main (unrelated, not touched): `a11y-probe` (`installed=2`
 vs the scenario's `installed=1`), `gaten-bubble-overlay` and `gaten-word-lookup`
 (`GUEST_EXITED`), `jobs-offline-sync` (guest exit 127).
+
+## Review follow-up (AOSP ActiveServices review of PR #43)
+
+1. Rebinding one `IServiceConnection` from plain to `BIND_AUTO_CREATE` now upgrades the stored
+   connection (`auto_create |= ...`), so the bring-up that follows (immediate `ensure_running`,
+   or the process-attach flush via `waiting_for_process`/`assign_process`) happens and the
+   service is torn down by `isServiceNeededLocked` rules. Tests:
+   `rebinding_a_connection_with_auto_create_brings_the_service_up`,
+   `rebinding_with_auto_create_before_the_process_exists_waits_for_its_attach`.
+2. `unbind` no longer returns early for a connection kept dead for one service: it forgets the
+   dead entry and then releases every record the connection is bound to
+   (`unbindServiceLocked` drops all `ConnectionRecord`s). Tests:
+   `unbind_reaches_a_live_service_even_when_the_connection_is_dead_for_another`,
+   `unbind_releases_every_service_a_connection_is_bound_to`.
+3. `process_died(tag)` also removes connections whose client process (the tag in the connection
+   binder) died, with the `removeConnectionLocked` bring-down/disconnect logic (no notices to the
+   dead client's other connections), prunes `dead_connections` owned by it, keeps connections of
+   surviving clients of a dead service as dead until their own unbind, and returns the binders
+   no longer held so `host.rs` releases their ledger reference. Tests:
+   `a_dead_client_drops_its_connection_and_brings_an_unneeded_service_down`,
+   `a_dead_client_leaves_a_service_another_client_still_keeps_up`,
+   `a_dead_client_forgets_connections_kept_dead_for_it`.
+4. `AmsState::bind_service` only creates/increments `services[key].bind_count` for
+   `BIND_AUTO_CREATE` binds (`PendingBind.auto_create`; `unbind_service` releases all binds of a
+   connection and decrements only auto-create ones), so a plain bind no longer blocks
+   `process_has_work`/MPROC5c idle cleanup. Test: `only_auto_create_binds_count_as_bound_services`.
+5. `SameBindProbe` implements `onBindingDied`; the scenario asserts 0 in p3 and 1 in p4 (a dead
+   notice reaches `onServiceDisconnected` then `onBindingDied` in `LoadedApk.doConnected`), and p4
+   waits on the callbacks instead of a fixed 500 ms sleep.
+
+Re-run: `cargo test -p acos-services --no-fail-fast` 1003 passed, 0 failed (356 lib); acos-mcp
+doc tests, `modules_doc`, `check-layout.sh` ok; scenarios `same-package-bind` pass,
+`same-package-bind-wrong` fail `ASSERTION_FAILED` (expected), `gms-absent` pass,
+`gms-absent-wrong` fail `ASSERTION_FAILED` (expected), `mproc8-bind-only`, `mproc3-two-process`
+(the MPROC5c idle-kill scenario), `binderpid`, `gaten-bubble`, `jobs-run-scripted` pass.

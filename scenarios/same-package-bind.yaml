@@ -17,7 +17,8 @@
 #       (`bringUpServiceLocked` is only reached with the flag); a later BIND_AUTO_CREATE
 #       bind brings it up and answers BOTH connections; when the last BIND_AUTO_CREATE
 #       connection leaves the service is brought down (`isServiceNeededLocked`) and the
-#       remaining plain connection hears onServiceDisconnected (`bringDownServiceLocked`);
+#       remaining plain connection hears onServiceDisconnected + onBindingDied
+#       (`bringDownServiceLocked`);
 #   p5  a class the package does not declare resolves to nothing: bindService is false and
 #       no callback ever comes (the honest-absent answer scenarios/gms-absent.yaml relies on).
 # `startService` of a service is not delivered to the guest yet (no onCreate/onStartCommand);
@@ -80,6 +81,9 @@ steps:
       text: {contains: "p3.onServiceDisconnected callbacks => 0"}
   - assert_text:
       selector: {id: report}
+      text: {contains: "p3.onBindingDied callbacks => 0"}
+  - assert_text:
+      selector: {id: report}
       text: {contains: "p4.bindService(no auto_create) => true"}
   - assert_text:
       selector: {id: report}
@@ -93,6 +97,9 @@ steps:
   - assert_text:
       selector: {id: report}
       text: {contains: "p4.plain onServiceDisconnected => 1"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "p4.plain onBindingDied => 1"}
   - assert_text:
       selector: {id: report}
       text: {contains: "p5.bindService(undeclared class) => false"}
