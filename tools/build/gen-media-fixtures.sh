@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT="${1:-$ROOT/fixtures/build/media}"
+OUT="${OUT%/}"
 
 if ! command -v ffmpeg >/dev/null 2>&1; then
     echo "gen-media-fixtures: ffmpeg not found; media-playback-probe assets are not generated" >&2
@@ -11,7 +12,7 @@ fi
 
 ENCODERS="$(ffmpeg -hide_banner -encoders 2>/dev/null || true)"
 for enc in libx264 aac pcm_s16le; do
-    if ! grep -qw "$enc" <<<"$ENCODERS"; then
+    if ! awk -v e="$enc" '$2==e{f=1} END{exit !f}' <<<"$ENCODERS"; then
         echo "gen-media-fixtures: this ffmpeg has no $enc encoder; install an ffmpeg build with libx264 and aac" >&2
         exit 4
     fi

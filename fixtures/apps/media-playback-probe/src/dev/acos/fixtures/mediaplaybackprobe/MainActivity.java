@@ -1078,6 +1078,7 @@ public final class MainActivity extends Activity {
             android.opengl.EGLContext ctx = null;
             android.opengl.EGLSurface pbuf = null;
             SurfaceTexture st = null;
+            Surface surface = null;
             MediaPlayer mp = null;
             try {
                 dpy = android.opengl.EGL14.eglGetDisplay(android.opengl.EGL14.EGL_DEFAULT_DISPLAY);
@@ -1117,7 +1118,8 @@ public final class MainActivity extends Activity {
                         new java.util.concurrent.atomic.AtomicBoolean();
                 mp = new MediaPlayer();
                 mp.setDataSource(asset("video-only.mp4").getAbsolutePath());
-                mp.setSurface(new Surface(st));
+                surface = new Surface(st);
+                mp.setSurface(surface);
                 mp.setOnCompletionListener(m -> done.set(true));
                 mp.setOnErrorListener((m, what, extra) -> {
                     log("SURFTEX error what=" + what + " extra=" + extra);
@@ -1140,7 +1142,19 @@ public final class MainActivity extends Activity {
                     }
                 }
                 boolean completed = done.get() && !failed.get();
-                while (avail.get() > updated) {
+                if (!completed) {
+                    try {
+                        mp.stop();
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        mp.release();
+                    } catch (Throwable ignored) {
+                    }
+                    mp = null;
+                }
+                int frames = avail.get();
+                while (updated < frames) {
                     st.updateTexImage();
                     updated++;
                     lastTs = st.getTimestamp();
@@ -1148,11 +1162,11 @@ public final class MainActivity extends Activity {
                 int glErr = android.opengl.GLES20.glGetError();
                 if (!completed) {
                     log("SURFTEX err=" + (failed.get() ? "playbackError" : "timeout")
-                            + " frames=" + avail.get() + " updated=" + updated + " glErr=" + glErr);
+                            + " frames=" + frames + " updated=" + updated + " glErr=" + glErr);
                 } else if (updated != avail.get()) {
                     log("SURFTEX err=frameGap frames=" + avail.get() + " updated=" + updated);
                 } else {
-                    log("SURFTEX frames=" + avail.get() + " updated=" + updated + " lastTs=" + lastTs
+                    log("SURFTEX frames=" + frames + " updated=" + updated + " lastTs=" + lastTs
                             + " glErr=" + glErr);
                 }
             } catch (Throwable t) {
@@ -1164,8 +1178,33 @@ public final class MainActivity extends Activity {
                     } catch (Throwable ignored) {
                     }
                 }
+                if (surface != null) {
+                    try {
+                        surface.release();
+                    } catch (Throwable ignored) {
+                    }
+                }
                 if (st != null) {
-                    st.release();
+                    try {
+                        st.release();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (dpy != null) {
+                    try {
+                        android.opengl.EGL14.eglMakeCurrent(dpy,
+                                android.opengl.EGL14.EGL_NO_SURFACE,
+                                android.opengl.EGL14.EGL_NO_SURFACE,
+                                android.opengl.EGL14.EGL_NO_CONTEXT);
+                        if (pbuf != null) {
+                            android.opengl.EGL14.eglDestroySurface(dpy, pbuf);
+                        }
+                        if (ctx != null) {
+                            android.opengl.EGL14.eglDestroyContext(dpy, ctx);
+                        }
+                        android.opengl.EGL14.eglTerminate(dpy);
+                    } catch (Throwable ignored) {
+                    }
                 }
                 log("SURFTEX_DONE");
             }

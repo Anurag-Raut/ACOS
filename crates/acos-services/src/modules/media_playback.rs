@@ -1177,7 +1177,12 @@ impl MediaPlaybackState {
         state: &str,
         config: Option<(bool, bool, i32, i32)>,
     ) {
-        if let Some(existing) = self.codec_clients.iter_mut().find(|c| c.id == id) {
+        let owner_pid = acos_parcel::calling_pid();
+        if let Some(existing) = self
+            .codec_clients
+            .iter_mut()
+            .find(|c| c.id == id && c.owner_pid == owner_pid)
+        {
             if !name.is_empty() {
                 existing.name = name;
             }
@@ -1204,7 +1209,7 @@ impl MediaPlaybackState {
         let (is_encoder, is_hardware, width, height) = config.unwrap_or((false, false, 0, 0));
         self.codec_clients.push(CodecClientRecord {
             id,
-            owner_pid: acos_parcel::calling_pid(),
+            owner_pid,
             pid,
             uid,
             name,
@@ -1227,7 +1232,14 @@ fn encode_wav_bytes(pcm: &[u8], format: PcmFormat) -> Vec<u8> {
     let tag: u16 = if format.is_float { 3 } else { 1 };
     let fmt_len: u32 = if format.is_float { 18 } else { 16 };
     let fact_len: u32 = if format.is_float { 12 } else { 0 };
-    let riff_len = 4 + (8 + fmt_len) + fact_len + 8 + data_len;
+    let pad = data_len & 1;
+    let riff_len = 4u32
+        .saturating_add(8)
+        .saturating_add(fmt_len)
+        .saturating_add(fact_len)
+        .saturating_add(8)
+        .saturating_add(data_len)
+        .saturating_add(pad);
     let mut out = Vec::with_capacity(12 + 8 + fmt_len as usize + fact_len as usize + 8 + pcm.len());
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&riff_len.to_le_bytes());
@@ -1250,6 +1262,9 @@ fn encode_wav_bytes(pcm: &[u8], format: PcmFormat) -> Vec<u8> {
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_len.to_le_bytes());
     out.extend_from_slice(&pcm[..data_len as usize]);
+    if pad == 1 {
+        out.push(0);
+    }
     out
 }
 
@@ -1999,9 +2014,6 @@ impl ServiceObject for AudioServiceNode {
                 vec![Value::Int(gain)]
             }
             _ => {
-                if st.take_injected_error("audio_service").is_some() {
-                    return Err(unsupported(interface, method.code, &method.name));
-                }
                 return Err(unsupported(interface, method.code, &method.name));
             }
         };
@@ -3395,14 +3407,10 @@ impl Module for MediaPlaybackModule {
                 };
                 if !matches!(
                     target,
-                    "create_track"
-                        | "get_output"
-                        | "focus"
-                        | "start"
-                        | "audio_service"
+                    "create_track" | "get_output" | "focus" | "start"
                 ) {
                     return Err(rejected(format!(
-                        "inject_error: unsupported target {target:?}; valid targets: create_track, get_output, focus, start, audio_service (codec, player and extractor run inside the guest process and cannot be failed from the Session Controller)"
+                        "inject_error: unsupported target {target:?}; valid targets: create_track, get_output, focus, start (codec, player and extractor run inside the guest process and cannot be failed from the Session Controller)"
                     )));
                 }
                 let clear = match map.get("clear") {
@@ -4481,6 +4489,53 @@ mod tests {
     }
 
     #[test]
+    fn codec_client_ids_are_scoped_to_the_owning_process() {
+        let state = Arc::new(Mutex::new(MediaPlaybackState::new(Profile::Real)));
+        let as_pid = |pid: i32, name: &str, st: &str| {
+            acos_parcel::push_calling_identity(10_100, pid);
+            lock(&state).upsert_codec_client(7, 1, 10_100, name.into(), st, None);
+            acos_parcel::registry::pop_calling_identity();
+        };
+        as_pid(4242, "c2.android.avc.decoder", "created");
+        as_pid(4343, "c2.android.aac.decoder", "started");
+        {
+            let st = lock(&state);
+            assert_eq!(st.codec_clients.len(), 2);
+            assert_eq!(st.codecs_json()["active_count"], 2);
+        }
+        let mut rm = ResourceManagerService { state: Arc::clone(&state) };
+        assert!(rm.process_died(4242).is_empty());
+        {
+            let st = lock(&state);
+            let codecs = st.codecs_json();
+            assert_eq!(codecs["active_count"], 1);
+            assert_eq!(codecs["active"][0]["name"], "c2.android.aac.decoder");
+        }
+        as_pid(4444, "c2.android.vp9.decoder", "created");
+        let st = lock(&state);
+        assert_eq!(st.codec_clients.len(), 3);
+        assert_eq!(st.codecs_json()["active_count"], 2);
+        let reborn = st.codec_clients.iter().find(|c| c.owner_pid == 4444).unwrap();
+        assert_eq!(reborn.name, "c2.android.vp9.decoder");
+        assert_eq!(reborn.state, "created");
+        let dead = st.codec_clients.iter().find(|c| c.owner_pid == 4242).unwrap();
+        assert_eq!(dead.state, "removed");
+        assert_eq!(dead.name, "c2.android.avc.decoder");
+    }
+
+    #[test]
+    fn wav_encoder_pads_odd_length_data_chunks() {
+        let wav = encode_wav_bytes(&[1u8, 2, 3], fmt(8_000, 1, 8, false));
+        assert_eq!(wav.len(), 44 + 3 + 1);
+        let riff = u32::from_le_bytes([wav[4], wav[5], wav[6], wav[7]]) as usize;
+        assert_eq!(riff, wav.len() - 8);
+        let data_len = u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]);
+        assert_eq!(data_len, 3);
+        assert_eq!(&wav[44..47], &[1u8, 2, 3]);
+        assert_eq!(wav[47], 0);
+    }
+
+    #[test]
     fn codec_client_records_die_with_their_process() {
         let state = Arc::new(Mutex::new(MediaPlaybackState::new(Profile::Real)));
         acos_parcel::push_calling_identity(10_100, 4242);
@@ -4531,7 +4586,7 @@ mod tests {
     #[test]
     fn inject_error_rejects_targets_nothing_consumes() {
         let (mut reg, mut host) = attached(Profile::Real);
-        for target in ["codec", "player", "extractor", "bogus"] {
+        for target in ["codec", "player", "extractor", "audio_service", "bogus"] {
             let err = reg
                 .control(&mut host, MODULE_ID, "inject_error", &json!({ "target": target }))
                 .expect_err("target must be rejected");
@@ -4539,7 +4594,7 @@ mod tests {
         }
         let status = reg.control(&mut host, MODULE_ID, "status", &json!({})).unwrap();
         assert_eq!(status["injected_errors"], json!({}));
-        for target in ["create_track", "get_output", "focus", "start", "audio_service"] {
+        for target in ["create_track", "get_output", "focus", "start"] {
             reg.control(&mut host, MODULE_ID, "inject_error", &json!({ "target": target }))
                 .unwrap();
         }
