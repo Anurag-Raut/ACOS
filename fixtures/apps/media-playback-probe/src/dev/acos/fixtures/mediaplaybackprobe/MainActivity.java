@@ -1155,10 +1155,8 @@ public final class MainActivity extends Activity {
                     log("SURFTEX frames=" + avail.get() + " updated=" + updated + " lastTs=" + lastTs
                             + " glErr=" + glErr);
                 }
-                log("SURFTEX_DONE");
             } catch (Throwable t) {
                 log("SURFTEX err=" + errOf(t));
-                log("SURFTEX_DONE");
             } finally {
                 if (mp != null) {
                     try {
@@ -1169,6 +1167,7 @@ public final class MainActivity extends Activity {
                 if (st != null) {
                     st.release();
                 }
+                log("SURFTEX_DONE");
             }
         });
     }
