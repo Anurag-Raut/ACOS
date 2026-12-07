@@ -2387,7 +2387,7 @@ public final class LaunchMain {
     static void applyWindow(final int windowingMode,
             final int l, final int t, final int r, final int b,
             final int al, final int atPx, final int ar, final int ab, final String target) {
-        final int mwBits = android.content.pm.ActivityInfo.CONFIG_SCREEN_SIZE;
+        int mwBits = android.content.pm.ActivityInfo.CONFIG_SCREEN_SIZE;
         try {
             Object thread = sThread;
             if (thread == null) throw new IllegalStateException("no ActivityThread");
@@ -2421,6 +2421,7 @@ public final class LaunchMain {
             // appBounds px to dp (AOSP TaskFragment.java:2360); never recompute
             // the task rectangle guest-side.
             float density = 2.625f;
+            Configuration currentCfg = null;
             try {
                 Object act = get(record, "activity");
                 if (act != null) {
@@ -2431,11 +2432,36 @@ public final class LaunchMain {
                             && res.getDisplayMetrics().density > 0f) {
                         density = res.getDisplayMetrics().density;
                     }
+                    if (res != null) {
+                        currentCfg = res.getConfiguration();
+                    }
                 }
             } catch (Throwable ignored) {
             }
             int widthDp = Math.max(1, (int) ((ar - al) / density + 0.5f));
             int heightDp = Math.max(1, (int) ((ab - atPx) / density + 0.5f));
+            Configuration displayCfg = null;
+            try {
+                Object cc = get(thread, "mConfigurationController");
+                if (cc != null) {
+                    displayCfg = (Configuration) cc.getClass()
+                            .getMethod("getConfiguration").invoke(cc);
+                }
+            } catch (Throwable ignored) {
+            }
+            if (displayCfg == null) displayCfg = displayConfiguration();
+            int nextSmallest = windowingMode == 5
+                    ? Math.min(widthDp, heightDp) : displayCfg.smallestScreenWidthDp;
+            int nextOrientation = windowingMode == 5
+                    ? (widthDp <= heightDp ? Configuration.ORIENTATION_PORTRAIT
+                            : Configuration.ORIENTATION_LANDSCAPE)
+                    : displayCfg.orientation;
+            if (currentCfg != null && currentCfg.smallestScreenWidthDp != nextSmallest) {
+                mwBits |= android.content.pm.ActivityInfo.CONFIG_SMALLEST_SCREEN_SIZE;
+            }
+            if (currentCfg != null && currentCfg.orientation != nextOrientation) {
+                mwBits |= android.content.pm.ActivityInfo.CONFIG_ORIENTATION;
+            }
 
             // Activity override Configuration ONLY: leave smallestScreenWidthDp,
             // screenLayout, orientation, and densityDpi undefined so they inherit
@@ -2448,6 +2474,10 @@ public final class LaunchMain {
             }
             overrideConfig.screenWidthDp = widthDp;
             overrideConfig.screenHeightDp = heightDp;
+            if (windowingMode == 5) {
+                overrideConfig.smallestScreenWidthDp = nextSmallest;
+                overrideConfig.orientation = nextOrientation;
+            }
             Object wc = get(overrideConfig, "windowConfiguration");
             if (wc != null) {
                 android.graphics.Rect bounds = new android.graphics.Rect(l, t, r, b);
@@ -2474,7 +2504,8 @@ public final class LaunchMain {
                             + unwrap(err));
                 }
             }
-            boolean relaunch = (handled & mwBits) != mwBits;
+            final int changeBits = mwBits;
+            boolean relaunch = (handled & changeBits) != changeBits;
             String rung;
             Class<?> atCls = Class.forName("android.app.ActivityThread");
             Object windowInfo = newWindowInfo();
@@ -2504,7 +2535,7 @@ public final class LaunchMain {
                 Object tx = ctxCls.getMethod("obtain", iatCls, IBinder.class)
                         .invoke(null, sClient, token);
                 int prevBits = rotationBitsStatic;
-                rotationBitsStatic = mwBits;
+                rotationBitsStatic = changeBits;
                 Object item;
                 try {
                     item = obtainRelaunchItem(relaunchCls, token, mergedConfig, windowInfo);
@@ -2611,6 +2642,14 @@ public final class LaunchMain {
         }
         overrideConfig.screenWidthDp = Math.max(1, (int) ((ar - al) / density + 0.5f));
         overrideConfig.screenHeightDp = Math.max(1, (int) ((ab - atPx) / density + 0.5f));
+        if (windowingMode == 5) {
+            overrideConfig.smallestScreenWidthDp =
+                    Math.min(overrideConfig.screenWidthDp, overrideConfig.screenHeightDp);
+            overrideConfig.orientation =
+                    overrideConfig.screenWidthDp <= overrideConfig.screenHeightDp
+                            ? Configuration.ORIENTATION_PORTRAIT
+                            : Configuration.ORIENTATION_LANDSCAPE;
+        }
         Object wc = get(overrideConfig, "windowConfiguration");
         if (wc != null) {
             wc.getClass().getMethod("setBounds", android.graphics.Rect.class)

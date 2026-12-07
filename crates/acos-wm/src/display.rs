@@ -611,7 +611,9 @@ impl DisplaySpec {
     /// and pixel `bounds`.
     #[must_use]
     pub fn task_record(&self, task_id: i32, windowing_mode: i32, bounds: RectI) -> TaskRecord {
-        let app_bounds = if in_multi_window_mode(windowing_mode) {
+        let app_bounds = if windowing_mode == WINDOWING_MODE_FREEFORM {
+            bounds
+        } else if in_multi_window_mode(windowing_mode) {
             self.task_app_bounds(bounds)
         } else {
             self.window_frame()
@@ -622,6 +624,58 @@ impl DisplaySpec {
             bounds,
             app_bounds,
         }
+    }
+
+    #[must_use]
+    pub fn dp_to_px(&self, dp: i32) -> i32 {
+        ((dp.max(0) as i64 * self.density_dpi.max(1) as i64 + 159) / 160) as i32
+    }
+
+    #[must_use]
+    pub fn freeform_min_size_px(&self) -> i32 {
+        self.dp_to_px(MIN_FREEFORM_TASK_DP)
+    }
+
+    pub fn validate_freeform_bounds(&self, bounds: RectI) -> Result<RectI, String> {
+        if bounds.left >= bounds.right || bounds.top >= bounds.bottom {
+            return Err(format!(
+                "freeform bounds [{}, {}, {}, {}] are empty or inverted; need left < right and top < bottom",
+                bounds.left, bounds.top, bounds.right, bounds.bottom
+            ));
+        }
+        let frame = self.frame;
+        if bounds.left < frame.left
+            || bounds.top < frame.top
+            || bounds.right > frame.right
+            || bounds.bottom > frame.bottom
+        {
+            return Err(format!(
+                "freeform bounds [{}, {}, {}, {}] leave the display frame [{}, {}, {}, {}]",
+                bounds.left,
+                bounds.top,
+                bounds.right,
+                bounds.bottom,
+                frame.left,
+                frame.top,
+                frame.right,
+                frame.bottom
+            ));
+        }
+        let min = self.freeform_min_size_px();
+        if bounds.width() < min || bounds.height() < min {
+            return Err(format!(
+                "freeform bounds [{}, {}, {}, {}] are {}x{} px; the minimal resizable task size is \
+                 {MIN_FREEFORM_TASK_DP}dp = {min}px per side at {} dpi",
+                bounds.left,
+                bounds.top,
+                bounds.right,
+                bounds.bottom,
+                bounds.width(),
+                bounds.height(),
+                self.density_dpi
+            ));
+        }
+        Ok(bounds)
     }
 
     /// `InsetsSourceControl` surface positions from the dumpsys `Control map`:
@@ -661,6 +715,8 @@ pub const WINDOWING_MODE_PINNED: i32 = 2;
 pub const WINDOWING_MODE_FREEFORM: i32 = 5;
 /// `android.app.WindowConfiguration.WINDOWING_MODE_MULTI_WINDOW` (split screen on API 34).
 pub const WINDOWING_MODE_MULTI_WINDOW: i32 = 6;
+
+pub const MIN_FREEFORM_TASK_DP: i32 = 220;
 
 /// `WindowConfiguration.inMultiWindowMode(int)` (AOSP r75 `WindowConfiguration.java:742`).
 #[must_use]

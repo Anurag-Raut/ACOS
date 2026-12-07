@@ -1,6 +1,6 @@
 # MULTIWIN3 (slice 1): real multi-window single-task split on the ART engine.
 #
-# Drives `two-activity.apk` (declares `configChanges="orientation|screenSize|keyboardHidden"`):
+# Drives `two-activity.apk` (MainActivity declares `configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden"`):
 #   1. Starts fullscreen (`isInMultiWindowMode() == false`, DecorView [0,0,1080,2400],
 #      `mw_state` fills to bottom of content [42, 612, 1038, 2295]).
 #   2. `service_ctl` `multiwindow.enter_split {position: "top", ratio: 0.5}`:
@@ -62,7 +62,7 @@ steps:
 
   - assert_text:
       selector: {id: mw_state}
-      text: {exact: "mw=false isInMW=false dp=411x914 mw_cb=0"}
+      text: {exact: "mw=false isInMW=false dp=411x914 sw=411 mw_cb=0"}
       bounds: [42, 612, 1038, 2295]
 
   # ---- enter_split top 0.5 ----------------------------------------------
@@ -92,7 +92,7 @@ steps:
 
   - assert_text:
       selector: {id: mw_state}
-      text: {exact: "mw=true isInMW=true dp=411x408 mw_cb=1"}
+      text: {exact: "mw=true isInMW=true dp=411x408 sw=411 mw_cb=1"}
       bounds: [42, 612, 1038, 1158]
 
   # ---- resize 0.35 ------------------------------------------------------
@@ -122,7 +122,7 @@ steps:
 
   - assert_text:
       selector: {id: mw_state}
-      text: {exact: "mw=true isInMW=true dp=411x271 mw_cb=1"}
+      text: {exact: "mw=true isInMW=true dp=411x271 sw=411 mw_cb=1"}
       bounds: [42, 612, 1038, 798]
 
   # ---- exit -> fullscreen -----------------------------------------------
@@ -151,7 +151,7 @@ steps:
 
   - assert_text:
       selector: {id: mw_state}
-      text: {exact: "mw=false isInMW=false dp=411x914 mw_cb=2"}
+      text: {exact: "mw=false isInMW=false dp=411x914 sw=411 mw_cb=2"}
       bounds: [42, 612, 1038, 2295]
 
   - assert_no_crash:

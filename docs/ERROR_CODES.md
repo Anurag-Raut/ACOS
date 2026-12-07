@@ -50,7 +50,7 @@ Consequences ACOS reproduces deliberately:
 | Code | Meaning | Component | Exit |
 |---|---|---|---|
 | `UNSUPPORTED_ANDROID_API` | The native engine lacks a required `android.*` API or behaviour. | acos-vm | 70 / 1 |
-| `UNSUPPORTED_ACTIVITY_NOT_RESIZABLE` | `multiwindow.enter_split` named an activity whose manifest declares `android:resizeableActivity="false"`; AOSP never puts it in split screen, so nothing moves and the activity stays full-screen. The message names `<pkg>/<class>`. | acos-services (`multiwindow`) | 1 |
+| `UNSUPPORTED_ACTIVITY_NOT_RESIZABLE` | `multiwindow.enter_split` or `multiwindow.enter_freeform` named (or would resize) an activity whose manifest declares `android:resizeableActivity="false"` (directly or through an `activity-alias`); AOSP never puts it in split screen or freeform, so nothing moves and the activity stays full-screen. The message names `<pkg>/<class>`. | acos-services (`multiwindow`) | 1 |
 | `UNSUPPORTED_JAVA_API` | The native engine lacks a required Java/library API. | acos-vm | 70 / 1 |
 | `UNSUPPORTED_BYTECODE` | A Dalvik opcode or bytecode feature is not implemented. | acos-vm | 70 / 1 |
 | `UNSUPPORTED_NATIVE_SYMBOL` | A required native (ELF/Bionic/JNI) symbol is not implemented. | acos-native-loader / acos-vm | 70 / 1 |
