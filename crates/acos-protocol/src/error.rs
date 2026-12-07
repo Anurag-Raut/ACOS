@@ -954,12 +954,24 @@ impl std::str::FromStr for ErrorCode {
 #[error("unknown ACOS error code: {0}")]
 pub struct UnknownErrorCode(pub String);
 
+/// `details.task_finished: true` on a `NO_FRESH_FRAME` marks the failure that
+/// follows an input whose delivered window was the app's last one.
+pub const TASK_FINISHED_DETAIL: &str = "task_finished";
+
+/// The hint of [`ProtocolError::no_frame_after_task_finished`].
+pub const NO_FRAME_TASK_FINISHED_HINT: &str = "The app's last window closed after this input \
+    (host_window_removed); nothing is drawn after that, so a retry cannot produce a frame. Use a \
+    `back: {}` / window-gone step for the input that finishes the task, or assert that the app \
+    finished.";
+
 /// A structured error: stable code, human message, next action, retryability,
 /// and the failure class derived from the code.
 ///
 /// Deserialization fills `hint`, `retryable` and `class` from the code when a
 /// producer omitted them, so an older envelope can never decode to a code with
-/// the wrong owner.
+/// the wrong owner. A producer that states them keeps them: the one case is
+/// `NO_FRESH_FRAME` after the app's last window closed, which is a
+/// non-retryable `assertion` failure instead of the code's `infra_timeout`.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct ProtocolError {
     /// The stable machine code.
@@ -987,6 +999,8 @@ impl<'de> Deserialize<'de> for ProtocolError {
         struct Wire {
             code: ErrorCode,
             #[serde(default)]
+            class: Option<ErrorClass>,
+            #[serde(default)]
             message: Option<String>,
             #[serde(default)]
             hint: Option<String>,
@@ -998,7 +1012,7 @@ impl<'de> Deserialize<'de> for ProtocolError {
         let wire = Wire::deserialize(deserializer)?;
         Ok(ProtocolError {
             code: wire.code,
-            class: wire.code.class(),
+            class: wire.class.unwrap_or_else(|| wire.code.class()),
             message: wire.message.unwrap_or_default(),
             hint: wire.hint.unwrap_or_else(|| wire.code.hint().to_string()),
             retryable: wire.retryable.unwrap_or_else(|| wire.code.retryable()),
@@ -1024,6 +1038,30 @@ impl ProtocolError {
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
         self.hint = hint.into();
         self
+    }
+
+    /// Override the code's default failure class for one situation.
+    pub fn with_class(mut self, class: ErrorClass) -> Self {
+        self.class = class;
+        self
+    }
+
+    /// Override the code's default retryability for one situation.
+    pub fn with_retryable(mut self, retryable: bool) -> Self {
+        self.retryable = retryable;
+        self
+    }
+
+    /// `NO_FRESH_FRAME` because the input just delivered removed the app's last
+    /// window (`handled_evidence.source: host_window_removed`): nothing is drawn
+    /// after that, so no retry can produce a frame. The code stays
+    /// `NO_FRESH_FRAME` and the step still fails; only the class
+    /// (`assertion`), the retryability (`false`) and the hint change.
+    pub fn no_frame_after_task_finished(message: impl Into<String>) -> Self {
+        ProtocolError::new(ErrorCode::NoFreshFrame, message)
+            .with_class(ErrorClass::Assertion)
+            .with_retryable(false)
+            .with_hint(NO_FRAME_TASK_FINISHED_HINT)
     }
 
     /// Attach structured detail for machine-side triage.
@@ -1290,6 +1328,28 @@ mod tests {
         assert_eq!(err.class, ErrorClass::HostGuard);
         assert!(err.retryable, "HOST_DISK_FULL is retryable");
         assert!(!err.hint.is_empty());
+    }
+
+    #[test]
+    fn no_frame_after_the_last_window_closed_is_a_non_retryable_assertion() {
+        let plain = ProtocolError::new(ErrorCode::NoFreshFrame, "no frame");
+        assert_eq!(plain.class, ErrorClass::InfraTimeout);
+        assert!(plain.retryable);
+
+        let finished = ProtocolError::no_frame_after_task_finished("no frame");
+        assert_eq!(finished.code, ErrorCode::NoFreshFrame);
+        assert_eq!(finished.class, ErrorClass::Assertion);
+        assert!(!finished.retryable);
+        assert!(finished.hint.contains("host_window_removed"));
+        assert_eq!(finished.hint, NO_FRAME_TASK_FINISHED_HINT);
+        assert_eq!(finished.status(), plain.status(), "the step still fails");
+
+        let json = serde_json::to_value(&finished).unwrap();
+        assert_eq!(json["code"], "NO_FRESH_FRAME");
+        assert_eq!(json["class"], "assertion");
+        assert_eq!(json["retryable"], false);
+        let back: ProtocolError = serde_json::from_value(json).unwrap();
+        assert_eq!(back, finished, "the class survives the wire");
     }
 
     #[test]

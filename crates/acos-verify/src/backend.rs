@@ -1070,6 +1070,19 @@ impl BackendError {
                 hint,
                 details,
             } => {
+                let task_finished = *code == ErrorCode::NoFreshFrame
+                    && details
+                        .as_ref()
+                        .and_then(|details| details.get(acos_protocol::TASK_FINISHED_DETAIL))
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true);
+                if task_finished {
+                    let error = ProtocolError::no_frame_after_task_finished(detail.clone());
+                    return match details {
+                        Some(details) => error.with_details(details.clone()),
+                        None => error,
+                    };
+                }
                 let error = ProtocolError::new(*code, detail.clone());
                 let error = match hint {
                     Some(hint) => error.with_hint(hint.clone()),
@@ -1809,6 +1822,62 @@ mod tests {
             .expect("Row 99 is in the list");
         assert_eq!(report.attempts, 1);
         assert_eq!(report.frame_seq, observation.frame.frame_seq);
+    }
+
+    #[test]
+    fn a_missing_frame_marked_task_finished_is_a_non_retryable_assertion() {
+        let finished = BackendError::Protocol {
+            code: ErrorCode::NoFreshFrame,
+            detail: "C1 has stored no buffer yet".to_string(),
+            hint: Some("Wait for a new frame, then retry.".to_string()),
+            details: Some(serde_json::json!({
+                "task_finished": true,
+                "handled_source": "host_window_removed",
+            })),
+        };
+        let protocol = finished.to_protocol_error();
+        assert_eq!(protocol.code, ErrorCode::NoFreshFrame);
+        assert_eq!(protocol.class, acos_protocol::error::ErrorClass::Assertion);
+        assert!(!protocol.retryable);
+        assert_eq!(protocol.hint, acos_protocol::NO_FRAME_TASK_FINISHED_HINT);
+        assert_eq!(protocol.details.unwrap()["task_finished"], true);
+        assert_eq!(finished.status(), Status::Error);
+
+        for plain in [
+            BackendError::Protocol {
+                code: ErrorCode::NoFreshFrame,
+                detail: "C1 has stored no buffer yet".to_string(),
+                hint: None,
+                details: Some(serde_json::json!({"task_finished": false})),
+            },
+            BackendError::Protocol {
+                code: ErrorCode::NoFreshFrame,
+                detail: "C1 has stored no buffer yet".to_string(),
+                hint: None,
+                details: None,
+            },
+            BackendError::Error {
+                code: ErrorCode::NoFreshFrame,
+                detail: "LIVE_FRAME_UNAVAILABLE".to_string(),
+            },
+        ] {
+            let protocol = plain.to_protocol_error();
+            assert_eq!(protocol.code, ErrorCode::NoFreshFrame);
+            assert_eq!(
+                protocol.class,
+                acos_protocol::error::ErrorClass::InfraTimeout
+            );
+            assert!(protocol.retryable);
+            assert_ne!(protocol.hint, acos_protocol::NO_FRAME_TASK_FINISHED_HINT);
+        }
+
+        let other = BackendError::Protocol {
+            code: ErrorCode::Timeout,
+            detail: "deadline".to_string(),
+            hint: None,
+            details: Some(serde_json::json!({"task_finished": true})),
+        };
+        assert!(other.to_protocol_error().retryable, "only NO_FRESH_FRAME is refined");
     }
 
     #[test]
