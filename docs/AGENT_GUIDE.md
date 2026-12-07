@@ -622,7 +622,7 @@ must see the sensors.
 `media.playback` lets an app play real audio and video. It is `off` by default
 (0 ms, 0 MiB: nothing is loaded, `MediaCodecList` is empty, `MediaPlayer` and
 `MediaExtractor` fail in well under a second). Attach it **at launch**
-(`acos launch app.apk --service media.playback:real`, or `services:` in a
+(`acos launch app.apk --engine art --service media.playback:real`, or `services:` in a
 scenario); a hot attach is refused because the codec bridge is loaded into the
 guest at launch.
 
@@ -646,9 +646,9 @@ agent script focus, volume and errors (`fidelity` says which one you got).
 | `audio` | `{drain?}` | per-track PCM accounting: frames, non-silent frames, head position, RMS, SHA-256 |
 | `focus` | `{action}` or `{change}` | send an audio-focus change to the current owner |
 | `set_volume` | `{stream, index}` | change a stream volume and broadcast `VOLUME_CHANGED_ACTION` |
-| `inject_error` | `{target, code?, clear?}` | make the next call of that kind fail |
+| `inject_error` | `{target, code?, clear?}` | make the next `create_track`, `get_output`, `focus`, `start` or `audio_service` call fail; `codec`, `player` and `extractor` are rejected because they run inside the guest |
 | `set_frame` | `{source, count?}` | `scripted` only: count synthetic video frames |
-| `capture_audio` | `{path, track_id?}` | `real` only: write the captured PCM as a WAV |
+| `capture_audio` | `{path, track_id?}` | `real` only: write the captured PCM as a WAV (IEEE-float WAV for float tracks); without `track_id` it is refused when the captured tracks differ in sample rate, channels or sample type, so pass `track_id` then |
 | `events` / `reset` | `{limit?}` / none | the ordered event log / clear the counters |
 
 ```

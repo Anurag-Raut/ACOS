@@ -546,15 +546,25 @@ public final class MainActivity extends Activity {
 
     private File asset(String name) throws IOException {
         File f = new File(getFilesDir(), name);
-        if (f.exists() && f.length() > 0) {
-            return f;
-        }
-        try (InputStream in = getAssets().open(name);
-                FileOutputStream out = new FileOutputStream(f)) {
-            byte[] buf = new byte[8192];
-            int n;
-            while ((n = in.read(buf)) > 0) {
-                out.write(buf, 0, n);
+        File tmp = File.createTempFile("asset", ".part", getFilesDir());
+        boolean published = false;
+        try {
+            try (InputStream in = getAssets().open(name);
+                    FileOutputStream out = new FileOutputStream(tmp)) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                }
+                out.getFD().sync();
+            }
+            if (tmp.length() == 0 || !tmp.renameTo(f)) {
+                throw new IOException("could not publish " + name);
+            }
+            published = true;
+        } finally {
+            if (!published) {
+                tmp.delete();
             }
         }
         return f;
@@ -637,6 +647,8 @@ public final class MainActivity extends Activity {
                 boolean inEos = false;
                 boolean outEos = false;
                 long outBytes = 0;
+                long pcmWritten = 0;
+                int writeErr = 0;
                 int peak = 0;
                 int outBuffers = 0;
                 long deadline = System.nanoTime() + 20_000_000_000L;
@@ -672,15 +684,39 @@ public final class MainActivity extends Activity {
                                 }
                             }
                             Log.i(TAG, "DBG aac out " + pcm.length);
-                            track.write(pcm, 0, pcm.length);
                             outBytes += pcm.length;
                             outBuffers++;
+                            int off = 0;
+                            while (off < pcm.length && System.nanoTime() < deadline) {
+                                int w = track.write(pcm, off, pcm.length - off,
+                                        AudioTrack.WRITE_NON_BLOCKING);
+                                if (w < 0) {
+                                    writeErr = w;
+                                    break;
+                                }
+                                if (w == 0) {
+                                    Thread.sleep(5);
+                                } else {
+                                    off += w;
+                                    pcmWritten += w;
+                                }
+                            }
+                            if (off < pcm.length && writeErr == 0) {
+                                writeErr = -1000;
+                            }
                         }
                         codec.releaseOutputBuffer(oidx, false);
                         if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                             outEos = true;
                         }
+                        if (writeErr != 0) {
+                            break;
+                        }
                     }
+                }
+                if (writeErr != 0) {
+                    throw new IllegalStateException("AudioTrack write failed code=" + writeErr
+                            + " written=" + pcmWritten + " of=" + outBytes);
                 }
                 try {
                     Thread.sleep(60);
@@ -690,6 +726,7 @@ public final class MainActivity extends Activity {
                 track.stop();
                 log("AACDEC codec=" + name + " adtsFrames=" + frames.size() + " fed=" + fed
                         + " outBuffers=" + outBuffers + " outBytes=" + outBytes
+                        + " written=" + pcmWritten
                         + " peak=" + peak + " eos=" + outEos + " head=" + head);
             } catch (Throwable t) {
                 log("AACDEC err=" + errOf(t));
@@ -950,39 +987,54 @@ public final class MainActivity extends Activity {
     }
 
     private void playAv(String file, String tag) {
-        mainHandler.post(() -> {
-            try {
-                long wait = System.nanoTime() + 5_000_000_000L;
-                while (videoSurface == null && System.nanoTime() < wait) {
-                    Thread.sleep(20);
+        final boolean needsSurface = !file.endsWith(".wav");
+        final long wait = System.nanoTime() + 5_000_000_000L;
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (needsSurface && videoSurface == null) {
+                    if (System.nanoTime() < wait) {
+                        mainHandler.postDelayed(this, 20);
+                    } else {
+                        log(tag + " err=no-surface");
+                    }
+                    return;
                 }
-                final MediaPlayer mp = new MediaPlayer();
-                player = mp;
-                mp.setAudioAttributes(new AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                        .build());
-                mp.setDataSource(asset(file).getAbsolutePath());
-                mp.setSurface(videoSurface);
-                mp.setOnPreparedListener(m -> {
-                    log(tag + " prepared w=" + m.getVideoWidth() + " h=" + m.getVideoHeight()
-                            + " dur=" + m.getDuration());
-                    m.start();
-                });
-                mp.setOnCompletionListener(m -> {
-                    log(tag + " completion pos=" + m.getCurrentPosition());
-                    m.release();
-                });
-                mp.setOnVideoSizeChangedListener((m, w, h) -> log(tag + " size=" + w + "x" + h));
-                mp.setOnErrorListener((m, what, extra) -> {
-                    log(tag + " error what=" + what + " extra=" + extra);
-                    return true;
-                });
-                mp.prepareAsync();
-            } catch (Throwable t) {
-                log(tag + " err=" + errOf(t));
+                startAv(file, tag, needsSurface);
             }
         });
+    }
+
+    private void startAv(String file, String tag, boolean needsSurface) {
+        try {
+            final MediaPlayer mp = new MediaPlayer();
+            player = mp;
+            mp.setAudioAttributes(new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                    .build());
+            mp.setDataSource(asset(file).getAbsolutePath());
+            if (needsSurface) {
+                mp.setSurface(videoSurface);
+            }
+            mp.setOnPreparedListener(m -> {
+                log(tag + " prepared w=" + m.getVideoWidth() + " h=" + m.getVideoHeight()
+                        + " dur=" + m.getDuration());
+                m.start();
+            });
+            mp.setOnCompletionListener(m -> {
+                log(tag + " completion pos=" + m.getCurrentPosition());
+                m.release();
+            });
+            mp.setOnVideoSizeChangedListener((m, w, h) -> log(tag + " size=" + w + "x" + h));
+            mp.setOnErrorListener((m, what, extra) -> {
+                log(tag + " error what=" + what + " extra=" + extra);
+                return true;
+            });
+            mp.prepareAsync();
+        } catch (Throwable t) {
+            log(tag + " err=" + errOf(t));
+        }
     }
 
     private void playVideoView() {
@@ -1059,14 +1111,18 @@ public final class MainActivity extends Activity {
                 final java.util.concurrent.atomic.AtomicInteger avail =
                         new java.util.concurrent.atomic.AtomicInteger();
                 st.setOnFrameAvailableListener(x -> avail.incrementAndGet());
-                final boolean[] done = new boolean[1];
+                final java.util.concurrent.atomic.AtomicBoolean done =
+                        new java.util.concurrent.atomic.AtomicBoolean();
+                final java.util.concurrent.atomic.AtomicBoolean failed =
+                        new java.util.concurrent.atomic.AtomicBoolean();
                 mp = new MediaPlayer();
                 mp.setDataSource(asset("video-only.mp4").getAbsolutePath());
                 mp.setSurface(new Surface(st));
-                mp.setOnCompletionListener(m -> done[0] = true);
+                mp.setOnCompletionListener(m -> done.set(true));
                 mp.setOnErrorListener((m, what, extra) -> {
                     log("SURFTEX error what=" + what + " extra=" + extra);
-                    done[0] = true;
+                    failed.set(true);
+                    done.set(true);
                     return true;
                 });
                 mp.prepare();
@@ -1074,7 +1130,7 @@ public final class MainActivity extends Activity {
                 int updated = 0;
                 long lastTs = 0;
                 long deadline = System.nanoTime() + 15_000_000_000L;
-                while (!done[0] && System.nanoTime() < deadline) {
+                while (!done.get() && System.nanoTime() < deadline) {
                     if (avail.get() > updated) {
                         st.updateTexImage();
                         updated++;
@@ -1083,8 +1139,22 @@ public final class MainActivity extends Activity {
                         Thread.sleep(5);
                     }
                 }
-                log("SURFTEX frames=" + avail.get() + " updated=" + updated + " lastTs=" + lastTs
-                        + " glErr=" + android.opengl.GLES20.glGetError());
+                boolean completed = done.get() && !failed.get();
+                while (avail.get() > updated) {
+                    st.updateTexImage();
+                    updated++;
+                    lastTs = st.getTimestamp();
+                }
+                int glErr = android.opengl.GLES20.glGetError();
+                if (!completed) {
+                    log("SURFTEX err=" + (failed.get() ? "playbackError" : "timeout")
+                            + " frames=" + avail.get() + " updated=" + updated + " glErr=" + glErr);
+                } else if (updated != avail.get()) {
+                    log("SURFTEX err=frameGap frames=" + avail.get() + " updated=" + updated);
+                } else {
+                    log("SURFTEX frames=" + avail.get() + " updated=" + updated + " lastTs=" + lastTs
+                            + " glErr=" + glErr);
+                }
                 log("SURFTEX_DONE");
             } catch (Throwable t) {
                 log("SURFTEX err=" + errOf(t));

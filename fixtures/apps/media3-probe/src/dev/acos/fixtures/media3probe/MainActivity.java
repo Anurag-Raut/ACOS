@@ -66,14 +66,25 @@ public final class MainActivity extends Activity {
     private Uri fileUri() {
         try {
             File f = new File(getFilesDir(), "sample.mp4");
-            if (!f.exists() || f.length() == 0) {
+            File tmp = File.createTempFile("sample", ".part", getFilesDir());
+            boolean published = false;
+            try {
                 try (InputStream in = getAssets().open("sample.mp4");
-                        FileOutputStream out = new FileOutputStream(f)) {
+                        FileOutputStream out = new FileOutputStream(tmp)) {
                     byte[] buf = new byte[8192];
                     int n;
                     while ((n = in.read(buf)) > 0) {
                         out.write(buf, 0, n);
                     }
+                    out.getFD().sync();
+                }
+                if (tmp.length() == 0 || !tmp.renameTo(f)) {
+                    throw new java.io.IOException("could not publish sample.mp4");
+                }
+                published = true;
+            } finally {
+                if (!published) {
+                    tmp.delete();
                 }
             }
             return Uri.fromFile(f);

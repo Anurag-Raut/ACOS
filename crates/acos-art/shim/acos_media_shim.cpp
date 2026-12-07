@@ -123,6 +123,8 @@ pthread_mutex_t g_init_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 pthread_mutex_t g_traits_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t g_extract_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 pthread_mutex_t g_mps_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+pthread_mutex_t g_dl_init_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t g_stagefright_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 
 bool g_codec2_ready = false;
 bool g_extractors_loaded = false;
@@ -135,14 +137,24 @@ void* g_stagefright = nullptr;
 dlopen_fn_t g_real_dlopen = nullptr;
 inc_strong_fn_t g_inc_strong = nullptr;
 
+bool g_dl_helpers_ready = false;
+
 void init_dl_helpers() {
-    if (!g_real_dlopen) {
-        g_real_dlopen = reinterpret_cast<dlopen_fn_t>(dlsym(RTLD_NEXT, "dlopen"));
+    if (__atomic_load_n(&g_dl_helpers_ready, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&g_dl_init_lock);
+    if (!g_dl_helpers_ready) {
+        if (!g_real_dlopen) {
+            g_real_dlopen = reinterpret_cast<dlopen_fn_t>(dlsym(RTLD_NEXT, "dlopen"));
+        }
+        if (!g_inc_strong) {
+            g_inc_strong = reinterpret_cast<inc_strong_fn_t>(
+                dlsym(RTLD_DEFAULT, "_ZNK7android7RefBase9incStrongEPKv"));
+        }
+        if (g_real_dlopen && g_inc_strong) {
+            __atomic_store_n(&g_dl_helpers_ready, true, __ATOMIC_RELEASE);
+        }
     }
-    if (!g_inc_strong) {
-        g_inc_strong = reinterpret_cast<inc_strong_fn_t>(
-            dlsym(RTLD_DEFAULT, "_ZNK7android7RefBase9incStrongEPKv"));
-    }
+    pthread_mutex_unlock(&g_dl_init_lock);
 }
 
 void inc_strong_obj(void* obj, const void* id) {
@@ -154,12 +166,18 @@ void inc_strong_obj(void* obj, const void* id) {
 }
 
 void* stagefright_handle() {
-    if (g_stagefright) return g_stagefright;
+    void* handle = __atomic_load_n(&g_stagefright, __ATOMIC_ACQUIRE);
+    if (handle) return handle;
     init_dl_helpers();
-    if (g_real_dlopen) {
-        g_stagefright = g_real_dlopen("/system/lib64/libstagefright.so", RTLD_NOW | RTLD_GLOBAL);
+    if (!g_real_dlopen) return nullptr;
+    pthread_mutex_lock(&g_stagefright_lock);
+    handle = g_stagefright;
+    if (!handle) {
+        handle = g_real_dlopen("/system/lib64/libstagefright.so", RTLD_NOW | RTLD_GLOBAL);
+        __atomic_store_n(&g_stagefright, handle, __ATOMIC_RELEASE);
     }
-    return g_stagefright;
+    pthread_mutex_unlock(&g_stagefright_lock);
+    return handle;
 }
 
 void preload_swcodec_apex() {

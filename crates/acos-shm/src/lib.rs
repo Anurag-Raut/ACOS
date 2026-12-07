@@ -27,6 +27,24 @@ fn map_word(fd: impl AsFd, offset: u64) -> io::Result<(Mapping, usize)> {
             "futex word offset is not 4-byte aligned",
         ));
     }
+    let fd = fd.as_fd();
+    let seals = rustix::fs::fcntl_get_seals(fd).map_err(io::Error::from)?;
+    if !seals.contains(rustix::fs::SealFlags::SHRINK) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "shared region is not sealed against shrinking",
+        ));
+    }
+    let size = rustix::fs::fstat(fd).map_err(io::Error::from)?.st_size;
+    let end = offset
+        .checked_add(4)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "futex word offset overflows"))?;
+    if u64::try_from(size).map_or(true, |size| size < end) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "futex word lies beyond the end of the shared region",
+        ));
+    }
     let page = offset & !(PAGE - 1);
     let within = (offset - page) as usize;
     let ptr = unsafe {
@@ -73,10 +91,40 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn backing() -> File {
-        let fd = rustix::fs::memfd_create("acos-shm-test", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        let fd = rustix::fs::memfd_create(
+            "acos-shm-test",
+            rustix::fs::MemfdFlags::CLOEXEC | rustix::fs::MemfdFlags::ALLOW_SEALING,
+        )
+        .unwrap();
         let f = File::from(fd);
         f.set_len(8192).unwrap();
+        rustix::fs::fcntl_add_seals(&f, rustix::fs::SealFlags::SHRINK).unwrap();
         f
+    }
+
+    #[test]
+    fn unsealed_region_is_refused_instead_of_mapped() {
+        let fd = rustix::fs::memfd_create("acos-shm-unsealed", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        let f = File::from(fd);
+        f.set_len(8192).unwrap();
+        assert!(set_bit_and_wake(&f, 8, 1, 1).is_err());
+        assert!(wake(&f, 8, 1).is_err());
+    }
+
+    #[test]
+    fn word_beyond_the_region_is_rejected() {
+        let f = backing();
+        assert!(set_bit_and_wake(&f, 8192, 1, 1).is_err());
+        assert!(wake(&f, 8192 - 4 + 4, 1).is_err());
+        assert!(wake(&f, 8188, 1).is_ok());
+    }
+
+    #[test]
+    fn guest_cannot_shrink_a_sealed_region_under_the_mapping() {
+        let f = backing();
+        let guest = f.try_clone().unwrap();
+        assert!(guest.set_len(0).is_err());
+        assert!(set_bit_and_wake(&f, 8, 1, 1).unwrap());
     }
 
     #[test]
