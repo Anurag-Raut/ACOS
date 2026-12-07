@@ -193,11 +193,18 @@ build_provider_apk() {
 }
 
 build_media_playback_probe() {
-    local media_dir="$ROOT/fixtures/build/media"
-    if "$ROOT/tools/build/gen-media-fixtures.sh" "$media_dir"; then
+    local targeted="${1:-}"
+    local media_dir="$ROOT/fixtures/build/media/media-playback-probe"
+    local rc=0
+    "$ROOT/tools/build/gen-media-fixtures.sh" "$media_dir" || rc=$?
+    if [ "$rc" -eq 0 ]; then
         build_apk media-playback-probe "$media_dir:assets"
-    else
+    elif [ "$rc" -eq 3 ] && [ -z "$targeted" ]; then
+        echo "build-apps: [media-playback-probe] ffmpeg missing: building without media assets (off/scripted probes only)" >&2
         build_apk media-playback-probe
+    else
+        echo "build-apps: [media-playback-probe] media fixture generation failed (exit $rc); the real-profile scenarios need the generated assets, so no APK was built" >&2
+        exit 1
     fi
 }
 
@@ -212,7 +219,7 @@ if [ -n "${ACOS_APP_ONLY:-}" ]; then
             # the broker's request interception.
             build_apk "$app" "$APPS_DIR/webview-probe/assets:assets"
         elif [ "$app" = "media-playback-probe" ]; then
-            build_media_playback_probe
+            build_media_playback_probe targeted
         elif [ "$app" = "camerax-probe" ]; then
             "$ROOT/tools/build/build-camerax-probe.sh"
         else

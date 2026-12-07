@@ -3,9 +3,14 @@
 # Build fixtures/apps/media3-probe (an ExoPlayer / AndroidX Media3 oracle app)
 # into fixtures/build/apps/media3-probe.apk without Gradle.
 #
-# The Media3 jars are never committed: they are copied from the host Gradle cache
-# (`~/.gradle/caches`, media3 1.9.0) into `.cache/media3-oracle/libs` on first use.
-# Override the source with ACOS_MEDIA3_GRADLE_CACHE.
+# The Media3 jars are never committed: on first use each pinned 1.9.0 module is
+# staged into `.cache/media3-oracle/libs` from the host Gradle cache
+# (`~/.gradle/caches`, override with ACOS_MEDIA3_GRADLE_CACHE). The script takes
+# `jars/classes.jar` from a transformed-artifact entry when one exists, and
+# otherwise extracts `classes.jar` from the pinned
+# `media3-<module>-1.9.0.aar` found under `modules-2` (populate the cache once
+# with any Gradle build that resolves androidx.media3 1.9.0, or point
+# ACOS_MEDIA3_GRADLE_CACHE at a directory holding those AARs).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -41,18 +46,30 @@ for t in "$AAPT2" "$D8" "$ZIPALIGN" "$APKSIGNER"; do
 done
 [ -f "$ANDROID_JAR" ] || die "android.jar not found: $ANDROID_JAR"
 
+MEDIA3_MODULES="common exoplayer exoplayer-hls extractor container datasource decoder database"
+DEP_JARS="guava-31.1-android.jar failureaccess-1.0.1.jar annotation-jvm-1.9.1.jar collection-1.1.0.jar"
+
 stage_libs() {
     mkdir -p "$LIBS"
-    local mod jar
-    for mod in common exoplayer exoplayer-hls extractor container datasource decoder database; do
-        if ls "$LIBS"/media3-$mod-*.jar >/dev/null 2>&1; then continue; fi
+    local mod jar aar
+    for mod in $MEDIA3_MODULES; do
+        if [ -s "$LIBS/media3-$mod-1.9.0.jar" ]; then continue; fi
         jar="$(find "$GRADLE_CACHE" -path "*media3-$mod-1.9.0/jars/classes.jar" 2>/dev/null | head -1)"
-        [ -n "$jar" ] || die "media3-$mod 1.9.0 classes.jar not found under $GRADLE_CACHE"
-        cp "$jar" "$LIBS/media3-$mod-1.9.0.jar"
+        if [ -n "$jar" ]; then
+            cp "$jar" "$LIBS/media3-$mod-1.9.0.jar"
+            continue
+        fi
+        aar="$(find "$GRADLE_CACHE" -name "media3-$mod-1.9.0.aar" 2>/dev/null | head -1)"
+        [ -n "$aar" ] || die "media3-$mod 1.9.0 not found under $GRADLE_CACHE (neither jars/classes.jar nor media3-$mod-1.9.0.aar); see the header of this script"
+        python3 -I - "$aar" "$LIBS/media3-$mod-1.9.0.jar" <<'PY' || die "could not extract classes.jar from $aar"
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z, open(sys.argv[2], "wb") as out:
+    out.write(z.read("classes.jar"))
+PY
     done
     local dep pat
-    for pat in "guava-31.1-android.jar" "failureaccess-1.0.1.jar" "annotation-jvm-1.9.1.jar" "collection-1.1.0.jar"; do
-        if [ -f "$LIBS/$pat" ]; then continue; fi
+    for pat in $DEP_JARS; do
+        if [ -s "$LIBS/$pat" ]; then continue; fi
         dep="$(find "$GRADLE_CACHE/modules-2" -name "$pat" 2>/dev/null | head -1)"
         [ -n "$dep" ] || die "$pat not found under $GRADLE_CACHE/modules-2"
         cp "$dep" "$LIBS/$pat"
@@ -72,8 +89,9 @@ if [ ! -f "$KEYSTORE" ]; then
         || die "keytool failed to create $KEYSTORE"
 fi
 
-"$ROOT/tools/build/gen-media-fixtures.sh" "$ROOT/fixtures/build/media" >/dev/null \
-    || die "ffmpeg is required to generate the oracle media"
+MEDIA_DIR="$ROOT/fixtures/build/media/media3-probe"
+"$ROOT/tools/build/gen-media-fixtures.sh" "$MEDIA_DIR" >/dev/null \
+    || die "could not generate the oracle media (needs ffmpeg with libx264 and aac)"
 
 rm -rf "$WORK"
 mkdir -p "$WORK"/{compiled,gen,classes,dex}
@@ -83,18 +101,20 @@ mkdir -p "$WORK"/{compiled,gen,classes,dex}
     --manifest "$APP_DIR/AndroidManifest.xml" -R "$WORK/compiled/app.zip" \
     --java "$WORK/gen" --min-sdk-version 26 --target-sdk-version 34 --auto-add-overlay
 
-CP="$ANDROID_JAR:$(find "$LIBS" -name '*.jar' | sort | paste -sd: -)"
+STAGED_JARS=()
+for mod in $MEDIA3_MODULES; do STAGED_JARS+=("$LIBS/media3-$mod-1.9.0.jar"); done
+for pat in $DEP_JARS; do STAGED_JARS+=("$LIBS/$pat"); done
+CP="$ANDROID_JAR:$(IFS=:; echo "${STAGED_JARS[*]}")"
 # shellcheck disable=SC2046
 javac --release 11 -encoding UTF-8 -cp "$CP" -d "$WORK/classes" \
     $(find "$APP_DIR/src" "$WORK/gen" -name '*.java')
 (cd "$WORK/classes" && jar cf "$WORK/app-classes.jar" .)
 
-# shellcheck disable=SC2046
 "$D8" --lib "$ANDROID_JAR" --min-api 26 --output "$WORK/dex" \
-    "$WORK/app-classes.jar" $(find "$LIBS" -name '*.jar' | sort)
+    "$WORK/app-classes.jar" "${STAGED_JARS[@]}"
 
 python3 "$ROOT/tools/build/apk_append.py" "$WORK/base.apk" "$WORK/dex:." \
-    "$ROOT/fixtures/build/media/sample.mp4:assets/sample.mp4"
+    "$MEDIA_DIR/sample.mp4:assets/sample.mp4"
 
 rm -f "$OUT" "$WORK/aligned.apk"
 "$ZIPALIGN" -f 4 "$WORK/base.apk" "$WORK/aligned.apk"

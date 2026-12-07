@@ -3,7 +3,9 @@ name: media-corrupt-bitstream-wrong
 description: >-
   Negative control: random bytes fed to the stock H.264 decoder decode no
   frame, so wrongly asserting the module saw video frames must fail with
-  ASSERTION_FAILED.
+  ASSERTION_FAILED. The zero-frame prerequisite is a wait_for, so a probe that
+  decoded frames or never ran fails with TIMEOUT and the declared
+  ASSERTION_FAILED can only come from the wrong has_video_frames claim.
 app: fixtures/build/apps/media-playback-probe.apk
 engine: art
 fallback: forbid
@@ -38,9 +40,9 @@ steps:
   - wait_for:
       selector: {text: {contains: "CORRUPT_DONE"}}
       timeout_ms: 40000
-  - assert_text:
-      selector: {id: status}
-      text: {regex: "CORRUPT codec=c2.android.avc.decoder units=6 fed=6 frames=0"}
+  - wait_for:
+      selector: {text: {contains: "CORRUPT codec=c2.android.avc.decoder units=6 fed=6 frames=0"}}
+      timeout_ms: 10000
   - service_ctl:
       module: media.playback
       op: status

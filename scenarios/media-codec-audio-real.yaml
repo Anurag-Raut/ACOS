@@ -40,7 +40,7 @@ steps:
       timeout_ms: 40000
   - assert_text:
       selector: {id: status}
-      text: {regex: "AACDEC codec=c2.android.aac.decoder adtsFrames=[1-9][0-9]* fed=[1-9][0-9]* outBuffers=[1-9][0-9]* outBytes=[1-9][0-9]{5,} peak=[1-9][0-9]{3,} eos=true head=[1-9][0-9]*"}
+      text: {regex: "AACDEC codec=c2.android.aac.decoder adtsFrames=[1-9][0-9]* fed=[1-9][0-9]* outBuffers=[1-9][0-9]* outBytes=[1-9][0-9]{5,} written=[1-9][0-9]{5,} peak=[1-9][0-9]{3,} eos=true head=[1-9][0-9]*"}
   - service_ctl:
       module: media.playback
       op: status

@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use crate::ams::{Extra, IntentFacts};
 use crate::error::{Result, ServiceError};
 use crate::exception::write_no_exception;
-use crate::host::{CallResult, NodeRegistrar, PendingDelivery, ServiceHost, ServiceObject};
+use crate::host::{CallResult, CompositorSlot, NodeRegistrar, PendingDelivery, ServiceHost, ServiceObject};
 use crate::module::{
     AttachMode, Budget, ControlOp, Module, ModuleConfig, ModuleManifest, ModuleReport, Profile,
     SecurityClass, ServiceProvide,
@@ -332,15 +332,23 @@ struct AudioTrackRecord {
 
 const MAX_TRACK_CAPTURED_PCM_BYTES: usize = 512 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PcmFormat {
+    sample_rate: i32,
+    channels: usize,
+    bits_per_sample: usize,
+    is_float: bool,
+    frame_size: usize,
+}
+
 #[derive(Debug)]
 struct PcmCapture {
     record_wav: bool,
     hasher: Sha256,
     wav_ring: VecDeque<u8>,
     dropped_bytes: u64,
-    sample_rate: i32,
-    channels: usize,
-    bits_per_sample: usize,
+    format: Option<PcmFormat>,
+    mixed_formats: bool,
 }
 
 impl PcmCapture {
@@ -350,9 +358,8 @@ impl PcmCapture {
             hasher: Sha256::new(),
             wav_ring: VecDeque::new(),
             dropped_bytes: 0,
-            sample_rate: 44_100,
-            channels: 1,
-            bits_per_sample: 16,
+            format: None,
+            mixed_formats: false,
         }
     }
 
@@ -360,32 +367,27 @@ impl PcmCapture {
         self.hasher = Sha256::new();
         self.wav_ring.clear();
         self.dropped_bytes = 0;
+        self.format = None;
+        self.mixed_formats = false;
     }
 
-    fn record(&mut self, bytes: &[u8], sample_rate: i32, channels: usize, bits_per_sample: usize) {
+    fn record(&mut self, bytes: &[u8], format: PcmFormat) {
         self.hasher.update(bytes);
         if !self.record_wav || bytes.is_empty() {
             return;
         }
-        self.sample_rate = sample_rate.max(1);
-        self.channels = channels.max(1);
-        self.bits_per_sample = bits_per_sample.max(8);
-        if bytes.len() >= MAX_CAPTURED_PCM_BYTES {
-            let overflow = self.wav_ring.len() as u64
-                + (bytes.len() - MAX_CAPTURED_PCM_BYTES) as u64;
-            self.dropped_bytes = self.dropped_bytes.saturating_add(overflow);
-            self.wav_ring.clear();
-            self.wav_ring.extend(&bytes[bytes.len() - MAX_CAPTURED_PCM_BYTES..]);
-            return;
+        match self.format {
+            Some(current) if current != format => self.mixed_formats = true,
+            _ => {}
         }
-        while self.wav_ring.len() + bytes.len() > MAX_CAPTURED_PCM_BYTES {
-            if self.wav_ring.pop_front().is_some() {
-                self.dropped_bytes = self.dropped_bytes.saturating_add(1);
-            } else {
-                break;
-            }
-        }
-        self.wav_ring.extend(bytes);
+        self.format = Some(format);
+        push_ring_bounded(
+            &mut self.wav_ring,
+            &mut self.dropped_bytes,
+            bytes,
+            MAX_CAPTURED_PCM_BYTES,
+            format.frame_size,
+        );
     }
 
     fn sha256_hex(&self) -> String {
@@ -393,7 +395,16 @@ impl PcmCapture {
     }
 }
 
-fn push_ring_bounded(ring: &mut VecDeque<u8>, dropped: &mut u64, bytes: &[u8], cap: usize) {
+fn push_ring_bounded(
+    ring: &mut VecDeque<u8>,
+    dropped: &mut u64,
+    bytes: &[u8],
+    cap: usize,
+    frame_size: usize,
+) {
+    let frame = frame_size.max(1);
+    let cap = cap - cap % frame;
+    let bytes = &bytes[..bytes.len() - bytes.len() % frame];
     if bytes.is_empty() || cap == 0 {
         return;
     }
@@ -404,12 +415,12 @@ fn push_ring_bounded(ring: &mut VecDeque<u8>, dropped: &mut u64, bytes: &[u8], c
         ring.extend(&bytes[bytes.len() - cap..]);
         return;
     }
-    while ring.len() + bytes.len() > cap {
-        if ring.pop_front().is_some() {
-            *dropped = dropped.saturating_add(1);
-        } else {
-            break;
-        }
+    let excess = (ring.len() + bytes.len()).saturating_sub(cap);
+    if excess > 0 {
+        let evict = excess.div_ceil(frame) * frame;
+        let evict = evict.min(ring.len());
+        ring.drain(..evict);
+        *dropped = dropped.saturating_add(evict as u64);
     }
     ring.extend(bytes);
 }
@@ -480,6 +491,16 @@ impl AudioTrackRecord {
         }
     }
 
+    fn pcm_format(&self) -> PcmFormat {
+        PcmFormat {
+            sample_rate: self.sample_rate.max(1),
+            channels: self.channels.max(1),
+            bits_per_sample: self.bits_per_sample.max(8),
+            is_float: self.is_float_pcm,
+            frame_size: self.frame_size.max(1),
+        }
+    }
+
     fn ingest_pcm_bytes(&mut self, capture: &mut PcmCapture, bytes: &[u8]) {
         if bytes.is_empty() || self.frame_size == 0 {
             return;
@@ -490,18 +511,14 @@ impl AudioTrackRecord {
         }
         let valid_bytes = &bytes[..frames * self.frame_size];
         self.pcm_hasher.update(valid_bytes);
-        capture.record(
-            valid_bytes,
-            self.sample_rate,
-            self.channels,
-            self.bits_per_sample,
-        );
+        capture.record(valid_bytes, self.pcm_format());
         if capture.record_wav {
             push_ring_bounded(
                 &mut self.captured_pcm,
                 &mut self.captured_pcm_dropped,
                 valid_bytes,
                 MAX_TRACK_CAPTURED_PCM_BYTES,
+                self.frame_size,
             );
         }
         for frame in valid_bytes.chunks_exact(self.frame_size) {
@@ -805,6 +822,7 @@ impl Default for OutputAttrSummary {
 #[derive(Debug, Clone)]
 struct CodecClientRecord {
     id: i64,
+    owner_pid: i32,
     pid: i32,
     uid: i32,
     name: String,
@@ -1150,10 +1168,6 @@ impl MediaPlaybackState {
         })
     }
 
-    fn status_json(&self) -> JsonValue {
-        self.status_json_with_video(0)
-    }
-
     fn upsert_codec_client(
         &mut self,
         id: i64,
@@ -1190,6 +1204,7 @@ impl MediaPlaybackState {
         let (is_encoder, is_hardware, width, height) = config.unwrap_or((false, false, 0, 0));
         self.codec_clients.push(CodecClientRecord {
             id,
+            owner_pid: acos_parcel::calling_pid(),
             pid,
             uid,
             name,
@@ -1202,26 +1217,36 @@ impl MediaPlaybackState {
     }
 }
 
-fn encode_wav_bytes(pcm: &[u8], sample_rate: i32, channels: usize, bits_per_sample: usize) -> Vec<u8> {
-    let sr = u32::try_from(sample_rate.max(1)).unwrap_or(44_100);
-    let ch = u16::try_from(channels.max(1)).unwrap_or(1);
-    let bps = u16::try_from(bits_per_sample.max(8)).unwrap_or(16);
+fn encode_wav_bytes(pcm: &[u8], format: PcmFormat) -> Vec<u8> {
+    let sr = u32::try_from(format.sample_rate.max(1)).unwrap_or(44_100);
+    let ch = u16::try_from(format.channels.max(1)).unwrap_or(1);
+    let bps = u16::try_from(format.bits_per_sample.max(8)).unwrap_or(16);
     let block_align = ch.saturating_mul(bps / 8).max(1);
     let byte_rate = sr.saturating_mul(u32::from(block_align));
     let data_len = u32::try_from(pcm.len()).unwrap_or(u32::MAX);
-    let riff_len = 36u32.saturating_add(data_len);
-    let mut out = Vec::with_capacity(44 + pcm.len());
+    let tag: u16 = if format.is_float { 3 } else { 1 };
+    let fmt_len: u32 = if format.is_float { 18 } else { 16 };
+    let fact_len: u32 = if format.is_float { 12 } else { 0 };
+    let riff_len = 4 + (8 + fmt_len) + fact_len + 8 + data_len;
+    let mut out = Vec::with_capacity(12 + 8 + fmt_len as usize + fact_len as usize + 8 + pcm.len());
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&riff_len.to_le_bytes());
     out.extend_from_slice(b"WAVE");
     out.extend_from_slice(b"fmt ");
-    out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&fmt_len.to_le_bytes());
+    out.extend_from_slice(&tag.to_le_bytes());
     out.extend_from_slice(&ch.to_le_bytes());
     out.extend_from_slice(&sr.to_le_bytes());
     out.extend_from_slice(&byte_rate.to_le_bytes());
     out.extend_from_slice(&block_align.to_le_bytes());
     out.extend_from_slice(&bps.to_le_bytes());
+    if format.is_float {
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(b"fact");
+        out.extend_from_slice(&4u32.to_le_bytes());
+        let frames = u32::try_from(pcm.len() / usize::from(block_align)).unwrap_or(u32::MAX);
+        out.extend_from_slice(&frames.to_le_bytes());
+    }
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_len.to_le_bytes());
     out.extend_from_slice(&pcm[..data_len as usize]);
@@ -2192,7 +2217,7 @@ impl AudioFlingerService {
             return Ok(true);
         }
 
-        let cblk_pfd = ParcelFd::memfd_sized("acos-audiotrack-cblk", cblk_bytes as u64)
+        let cblk_pfd = ParcelFd::memfd_sealed_sized("acos-audiotrack-cblk", cblk_bytes as u64)
             .map_err(|e| ServiceError::Internal(format!("memfd_sized failed: {e}")))?;
         let cblk_file = File::from(cblk_pfd.into_owned());
         let volume_lr: u32 = 0xe000_e000;
@@ -2921,13 +2946,13 @@ fn read_client_config_parcel(data: &mut Parcel) -> Option<(i32, i32, i64, String
     let is_hardware = data.read_bool().ok().unwrap_or(false);
     let width = data.read_int32().ok().unwrap_or(0);
     let height = data.read_int32().ok().unwrap_or(0);
-    let _ts = data.read_int64().ok().unwrap_or(0);
-    let cfg_id = data.read_int64().ok().unwrap_or(_client_info.2);
+    let _timestamp = data.read_int64().ok().unwrap_or(0);
+    let _metrics_id = data.read_int64().ok().unwrap_or(0);
     data.set_data_position(end);
     Some((
         _client_info.0,
         _client_info.1,
-        cfg_id,
+        _client_info.2,
         _client_info.3,
         is_encoder,
         is_hardware,
@@ -3037,6 +3062,27 @@ impl ServiceObject for ResourceManagerService {
             _ => Err(unsupported(interface, code, format!("tx_{code}"))),
         }
     }
+
+    fn process_died(&mut self, pid: i32) -> Vec<BinderId> {
+        if pid <= 0 {
+            return Vec::new();
+        }
+        let mut st = lock(&self.state);
+        let mut gone = Vec::new();
+        for client in &mut st.codec_clients {
+            if client.owner_pid == pid && client.state != "removed" {
+                client.state = "removed".to_string();
+                gone.push((client.id, client.name.clone()));
+            }
+        }
+        for (id, name) in gone {
+            st.push_event(
+                "codec_removed",
+                json!({ "id": id, "name": name, "reason": "owner_died" }),
+            );
+        }
+        Vec::new()
+    }
 }
 
 struct UnsupportedSubservice {
@@ -3065,6 +3111,7 @@ impl ServiceObject for UnsupportedSubservice {
 
 pub struct MediaPlaybackModule {
     state: Option<Arc<Mutex<MediaPlaybackState>>>,
+    compositor: Option<CompositorSlot>,
     profile: Profile,
 }
 
@@ -3079,6 +3126,7 @@ impl MediaPlaybackModule {
     pub fn new() -> Self {
         Self {
             state: None,
+            compositor: None,
             profile: Profile::Off,
         }
     }
@@ -3179,6 +3227,7 @@ impl Module for MediaPlaybackModule {
             }),
         );
         self.state = Some(state);
+        self.compositor = Some(host.compositor_slot());
         self.profile = profile;
         Ok(())
     }
@@ -3195,6 +3244,7 @@ impl Module for MediaPlaybackModule {
             st.capture.clear();
             st.codec_clients.clear();
         }
+        self.compositor = None;
         self.profile = Profile::Off;
         Ok(())
     }
@@ -3350,11 +3400,10 @@ impl Module for MediaPlaybackModule {
                         | "focus"
                         | "start"
                         | "audio_service"
-                        | "codec"
-                        | "player"
-                        | "extractor"
                 ) {
-                    return Err(rejected(format!("inject_error: unknown target {target:?}")));
+                    return Err(rejected(format!(
+                        "inject_error: unsupported target {target:?}; valid targets: create_track, get_output, focus, start, audio_service (codec, player and extractor run inside the guest process and cannot be failed from the Session Controller)"
+                    )));
                 }
                 let clear = match map.get("clear") {
                     None => false,
@@ -3437,7 +3486,7 @@ impl Module for MediaPlaybackModule {
                             .ok_or_else(|| rejected("capture_audio: `track_id` must be integer"))?,
                     ),
                 };
-                let (pcm_bytes, sr, ch, bps, truncated) = {
+                let (pcm_bytes, format, truncated) = {
                     let mut st = lock(&shared);
                     if st.profile != Profile::Real {
                         return Err(rejected("capture_audio is only supported in real profile"));
@@ -3448,25 +3497,25 @@ impl Module for MediaPlaybackModule {
                             return Err(rejected(format!("capture_audio: unknown track_id {tid}")));
                         };
                         let bytes: Vec<u8> = track.captured_pcm.iter().copied().collect();
-                        (
-                            bytes,
-                            track.sample_rate,
-                            track.channels,
-                            track.bits_per_sample,
-                            track.captured_pcm_dropped > 0,
-                        )
+                        (bytes, track.pcm_format(), track.captured_pcm_dropped > 0)
                     } else {
+                        if st.capture.mixed_formats {
+                            return Err(rejected(
+                                "capture_audio: captured tracks differ in sample rate, channel count or sample type; pass `track_id`",
+                            ));
+                        }
                         let bytes: Vec<u8> = st.capture.wav_ring.iter().copied().collect();
-                        (
-                            bytes,
-                            st.capture.sample_rate,
-                            st.capture.channels,
-                            st.capture.bits_per_sample,
-                            st.capture.dropped_bytes > 0,
-                        )
+                        let format = st.capture.format.unwrap_or(PcmFormat {
+                            sample_rate: 44_100,
+                            channels: 1,
+                            bits_per_sample: 16,
+                            is_float: false,
+                            frame_size: 2,
+                        });
+                        (bytes, format, st.capture.dropped_bytes > 0)
                     }
                 };
-                let wav = encode_wav_bytes(&pcm_bytes, sr, ch, bps);
+                let wav = encode_wav_bytes(&pcm_bytes, format);
                 let out_path = std::path::Path::new(path_str);
                 if let Some(parent) = out_path.parent() {
                     if !parent.as_os_str().is_empty() {
@@ -3477,15 +3526,15 @@ impl Module for MediaPlaybackModule {
                 }
                 std::fs::write(out_path, &wav)
                     .map_err(|e| rejected(format!("capture_audio: write failed: {e}")))?;
-                let frame_size = (ch * (bps / 8)).max(1);
                 Ok(json!({
                     "path": path_str,
                     "bytes": wav.len(),
                     "pcm_bytes": pcm_bytes.len(),
-                    "sample_rate": sr,
-                    "channels": ch,
-                    "bits_per_sample": bps,
-                    "frames": pcm_bytes.len() / frame_size,
+                    "sample_rate": format.sample_rate,
+                    "channels": format.channels,
+                    "bits_per_sample": format.bits_per_sample,
+                    "sample_format": if format.is_float { "float" } else { "pcm" },
+                    "frames": pcm_bytes.len() / format.frame_size.max(1),
                     "truncated": truncated,
                 }))
             }
@@ -3525,10 +3574,14 @@ impl Module for MediaPlaybackModule {
         let mut report = ModuleReport::of(manifest_ref(), self.profile);
         report.budget = profile_budget(self.profile);
         if self.profile.is_attached() {
+            let host_video_frames = self
+                .compositor
+                .as_ref()
+                .map_or(0, CompositorSlot::video_frames_posted);
             let details = self
                 .state
                 .as_ref()
-                .map(|s| lock(s).status_json());
+                .map(|s| lock(s).status_json_with_video(host_video_frames));
             report.reason = Some(match self.profile {
                 Profile::Real => "real(swcodec,null-audio-sink): in-process APEX Codec2/Extractor/MediaPlayer bridge and AudioFlinger/AudioTrack PCM sink active".to_string(),
                 Profile::Scripted => "scripted: simulated audio policy/flinger/track sink and focus".to_string(),
@@ -4348,5 +4401,160 @@ mod tests {
         assert!(validate_static_region(&file, 0, 3, 4).is_err());
         assert_eq!(validate_static_region(&file, 0, 4, 4).unwrap(), (0, 4));
         assert_eq!(validate_static_region(&file, 0, 7, 4).unwrap(), (0, 7));
+    }
+
+    #[test]
+    fn guest_cannot_truncate_the_shared_cblk() {
+        let (mut reg, mut host) = attached(Profile::Real);
+        let track = create_track(&mut host, 0);
+        let cblk = track_cblk(&mut host, track.binder);
+        assert!(cblk.set_len(0).is_err());
+        assert!(cblk.set_len(8).is_err());
+        write_fifo(&cblk, &pattern_pcm(64), 64);
+        track_tx(&mut host, track.binder, TX_TRACK_START);
+        let metrics = reg
+            .control(&mut host, MODULE_ID, "audio", &json!({ "drain": true }))
+            .unwrap();
+        assert_eq!(metrics["frames_written"], 64);
+    }
+
+    fn fmt(sample_rate: i32, channels: usize, bits: usize, is_float: bool) -> PcmFormat {
+        PcmFormat {
+            sample_rate,
+            channels,
+            bits_per_sample: bits,
+            is_float,
+            frame_size: channels * (bits / 8),
+        }
+    }
+
+    #[test]
+    fn capture_rings_keep_whole_frames_when_evicting() {
+        let mut ring = VecDeque::new();
+        let mut dropped = 0u64;
+        let input: Vec<u8> = (0..2_097_156u32).map(|i| (i % 251) as u8).collect();
+        push_ring_bounded(&mut ring, &mut dropped, &input, MAX_CAPTURED_PCM_BYTES, 6);
+        assert_eq!(ring.len() % 6, 0);
+        assert_eq!(ring.len(), MAX_CAPTURED_PCM_BYTES - MAX_CAPTURED_PCM_BYTES % 6);
+        let tail = &input[input.len() - ring.len()..];
+        assert!(ring.iter().copied().eq(tail.iter().copied()));
+        assert_eq!(dropped as usize, input.len() - ring.len());
+
+        let mut small = VecDeque::new();
+        let mut small_dropped = 0u64;
+        for _ in 0..200 {
+            push_ring_bounded(&mut small, &mut small_dropped, &[7u8; 6 * 1000], 512 * 1024, 6);
+            assert_eq!(small.len() % 6, 0);
+            assert!(small.len() <= 512 * 1024);
+        }
+    }
+
+    #[test]
+    fn capture_flags_mixed_formats_and_clears_with_reset() {
+        let mut capture = PcmCapture::new(true);
+        capture.record(&[0u8; 8], fmt(44_100, 1, 16, false));
+        assert!(!capture.mixed_formats);
+        capture.record(&[0u8; 8], fmt(44_100, 1, 16, false));
+        assert!(!capture.mixed_formats);
+        capture.record(&[0u8; 8], fmt(48_000, 2, 16, false));
+        assert!(capture.mixed_formats);
+        capture.clear();
+        assert!(!capture.mixed_formats);
+        assert!(capture.format.is_none());
+    }
+
+    #[test]
+    fn float_pcm_wav_declares_ieee_float() {
+        let pcm: Vec<u8> = [0.5f32, -0.25f32].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let wav = encode_wav_bytes(&pcm, fmt(48_000, 1, 32, true));
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(u16::from_le_bytes([wav[20], wav[21]]), 3);
+        assert_eq!(u32::from_le_bytes([wav[16], wav[17], wav[18], wav[19]]), 18);
+        assert_eq!(u16::from_le_bytes([wav[34], wav[35]]), 32);
+        let riff = u32::from_le_bytes([wav[4], wav[5], wav[6], wav[7]]) as usize;
+        assert_eq!(riff, wav.len() - 8);
+        assert_eq!(&wav[wav.len() - pcm.len() - 8..wav.len() - pcm.len() - 4], b"data");
+        assert_eq!(&wav[wav.len() - pcm.len()..], pcm.as_slice());
+        let int_wav = encode_wav_bytes(&[0u8; 4], fmt(44_100, 1, 16, false));
+        assert_eq!(u16::from_le_bytes([int_wav[20], int_wav[21]]), 1);
+        assert_eq!(int_wav.len(), 44 + 4);
+    }
+
+    #[test]
+    fn codec_client_records_die_with_their_process() {
+        let state = Arc::new(Mutex::new(MediaPlaybackState::new(Profile::Real)));
+        acos_parcel::push_calling_identity(10_100, 4242);
+        lock(&state).upsert_codec_client(7, 1, 10_100, "c2.android.avc.decoder".into(), "created", None);
+        acos_parcel::registry::pop_calling_identity();
+        acos_parcel::push_calling_identity(10_101, 4343);
+        lock(&state).upsert_codec_client(8, 2, 10_101, "c2.android.aac.decoder".into(), "started", None);
+        acos_parcel::registry::pop_calling_identity();
+        let mut rm = ResourceManagerService { state: Arc::clone(&state) };
+        assert!(rm.process_died(0).is_empty());
+        assert_eq!(lock(&state).codecs_json()["active_count"], 2);
+        assert!(rm.process_died(4242).is_empty());
+        let codecs = lock(&state).codecs_json();
+        assert_eq!(codecs["active_count"], 1);
+        assert_eq!(codecs["active"][0]["id"], 8);
+    }
+
+    #[test]
+    fn client_config_parcel_is_keyed_by_the_client_info_id() {
+        let mut p = Parcel::new();
+        p.write_parcelable_marker(true);
+        write_parcelable_sized(&mut p, |p| {
+            p.write_parcelable_marker(true);
+            write_parcelable_sized(p, |p| {
+                p.write_int32(11);
+                p.write_int32(10_100);
+                p.write_int64(777);
+                p.write_string16("c2.android.avc.decoder").unwrap();
+                Ok(())
+            })?;
+            p.write_int32(0);
+            p.write_bool(false);
+            p.write_bool(false);
+            p.write_int32(64);
+            p.write_int32(64);
+            p.write_int64(5);
+            p.write_int64(999_999);
+            Ok(())
+        })
+        .unwrap();
+        p.set_data_position(0);
+        let (_, _, id, name, _, _, w, h) = read_client_config_parcel(&mut p).unwrap();
+        assert_eq!(id, 777);
+        assert_eq!(name, "c2.android.avc.decoder");
+        assert_eq!((w, h), (64, 64));
+    }
+
+    #[test]
+    fn inject_error_rejects_targets_nothing_consumes() {
+        let (mut reg, mut host) = attached(Profile::Real);
+        for target in ["codec", "player", "extractor", "bogus"] {
+            let err = reg
+                .control(&mut host, MODULE_ID, "inject_error", &json!({ "target": target }))
+                .expect_err("target must be rejected");
+            assert!(err.to_string().contains("unsupported target"), "{err}");
+        }
+        let status = reg.control(&mut host, MODULE_ID, "status", &json!({})).unwrap();
+        assert_eq!(status["injected_errors"], json!({}));
+        for target in ["create_track", "get_output", "focus", "start", "audio_service"] {
+            reg.control(&mut host, MODULE_ID, "inject_error", &json!({ "target": target }))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn report_uses_the_same_video_frame_count_as_status() {
+        let (mut reg, mut host) = attached(Profile::Scripted);
+        reg.control(&mut host, MODULE_ID, "set_frame", &json!({ "source": "test_pattern", "count": 3 }))
+            .unwrap();
+        let status = reg.control(&mut host, MODULE_ID, "status", &json!({})).unwrap();
+        let report = reg.reports().into_iter().find(|r| r.id == MODULE_ID).unwrap();
+        let details = report.details.unwrap();
+        assert_eq!(status["video_frames_rendered"], 3);
+        assert_eq!(details["video_frames_rendered"], status["video_frames_rendered"]);
+        assert_eq!(details["has_video_frames"], true);
     }
 }
