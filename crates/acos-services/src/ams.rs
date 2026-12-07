@@ -3289,14 +3289,18 @@ impl AmsState {
         &mut self,
         connection: u64,
         intent: &IntentFacts,
-        _flags: i64,
+        flags: i64,
     ) -> Result<Option<u64>> {
         let Some(component) = self.manifests.find_service(intent) else {
             self.note_gms_probe_intent(intent);
             return Ok(None);
         };
         // MPROC4 step 3b: a bound service's code runs in its package's process.
-        self.request_process(&component.package, &component.class, "bindService");
+        // Only `BIND_AUTO_CREATE` brings the service (and so its process) up
+        // (`ActiveServices.bindServiceLocked`).
+        if flags & crate::service_bind::BIND_AUTO_CREATE != 0 {
+            self.request_process(&component.package, &component.class, "bindService");
+        }
         let key = format!("{}/{}", component.package, component.class);
         self.services
             .entry(key)
