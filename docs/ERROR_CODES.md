@@ -177,7 +177,9 @@ match the string. `acos-art` exits 2 for all of them.
 `ProtocolError` carries `class` next to `code`/`retryable`/`hint`. The class is
 derived from the code (`ErrorCode::class()`), always serialized, and restored
 from the code on deserialization, so a code can never serialize with the wrong
-owner. Values:
+owner. The one exception is `NO_FRESH_FRAME` with `details.task_finished: true`
+(the input removed the app's last window): it is class `assertion` with
+`retryable: false`, on construction and on deserialization. Values:
 
 | `class` | Owner | Examples |
 |---|---|---|
