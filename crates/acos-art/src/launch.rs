@@ -4290,8 +4290,7 @@ impl ProbeState {
         }
     }
 
-    /// The tag this state treats as foreground (diagnostics/tests).
-    #[cfg(test)]
+    /// The tag this state treats as foreground.
     fn published_top(&self) -> u32 {
         self.top_process.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -5001,6 +5000,48 @@ fn command_ack_probe(
             None
         }
     })
+}
+
+/// The recipient process's newest sample **if it proves the `sent` WINDOW
+/// commands were applied** (its `window_cmd` counter, read at the start of the
+/// sample's tree walk, covers them and none failed). `by_process` only moves
+/// forward, so a sample read after an acknowledged one is at least as new.
+fn window_reply_sample(
+    state: &Arc<std::sync::Mutex<ProbeState>>,
+    recipient: u32,
+    sent: u64,
+    failed_seen: u64,
+) -> Option<ProbeSample> {
+    command_ack_probe(state, recipient)
+        .filter(|sample| window_ack(sample, sent, failed_seen) == WindowAck::Applied)
+}
+
+/// Bind a control reply to a post-apply sample (MULTIWINDOW_PLAN: a control
+/// reply never answers with a stale tree).
+///
+/// `tree` and `probe_seq` always describe the **recipient** process, the only
+/// process whose sample is proven to postdate the command. `tree_process`
+/// names it. When the foreground process is another one, its newest sample may
+/// predate the command and no counter proves otherwise, so its tree is not
+/// attached; `foreground_process` names it and a later `observe` serves its
+/// tree.
+fn attach_window_reply_tree(
+    reply: &mut serde_json::Value,
+    sample: ProbeSample,
+    recipient: u32,
+    foreground: u32,
+) {
+    if let Some(obj) = reply.as_object_mut() {
+        obj.insert("probe_seq".to_string(), serde_json::json!(sample.seq));
+        obj.insert("tree".to_string(), sample.tree);
+        obj.insert("tree_process".to_string(), serde_json::json!(recipient));
+        if foreground != recipient {
+            obj.insert(
+                "foreground_process".to_string(),
+                serde_json::json!(foreground),
+            );
+        }
+    }
 }
 
 /// The newest guest `ACOSUNSUPPORTED` marker and its ordinal.
@@ -11250,8 +11291,20 @@ fn interactive_serve(
                                             window_failed_seen,
                                         ) {
                                             WindowAck::Applied => {
+                                                // The reply's tree comes from
+                                                // the acknowledging process's
+                                                // own post-apply sample, never
+                                                // the foreground process's
+                                                // newest one (which may predate
+                                                // the command).
                                                 fresh = Some(
-                                                    latest_probe(probe_state).unwrap_or(sample),
+                                                    window_reply_sample(
+                                                        probe_state,
+                                                        0,
+                                                        window_cmds_sent,
+                                                        window_failed_seen,
+                                                    )
+                                                    .unwrap_or(sample),
                                                 );
                                                 break;
                                             }
@@ -11289,13 +11342,11 @@ fn interactive_serve(
                                 } else if let Some(failed_reply) = cmd_failed {
                                     failed_reply
                                 } else if let Some(sample) = fresh {
-                                    if let Some(obj) = reply.as_object_mut() {
-                                        obj.insert(
-                                            "probe_seq".to_string(),
-                                            serde_json::json!(sample.seq),
-                                        );
-                                        obj.insert("tree".to_string(), sample.tree);
-                                    }
+                                    let foreground = probe_state
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .published_top();
+                                    attach_window_reply_tree(&mut reply, sample, 0, foreground);
                                     reply
                                 } else {
                                     serde_json::json!({
@@ -13905,6 +13956,85 @@ mod probe_line_tests {
         assert!(ack.seq < foreground.seq);
         assert_eq!(window_ack(&ack, 1, 0), WindowAck::Applied);
         assert!(command_ack_probe(&state, 7).is_none());
+    }
+
+    /// A WINDOW command acknowledged by the recipient (process 0) while another
+    /// process is foreground and has not published since before the command:
+    /// the reply must carry the recipient's post-apply tree, never the stale
+    /// foreground one, and say which process it describes.
+    #[test]
+    fn window_reply_tree_is_post_apply_not_the_stale_foreground_sample() {
+        let atms_top = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let state = Arc::new(std::sync::Mutex::new(ProbeState::for_session(Arc::clone(
+            &atms_top,
+        ))));
+        let feed = |line: &str, tag: u32| {
+            drain_stdout_lines(
+                std::io::Cursor::new(line.as_bytes().to_vec()),
+                4096,
+                Arc::clone(&state),
+                None,
+                tag,
+            );
+        };
+        // Pre-command: the recipient had not applied anything yet.
+        feed(
+            "ACOSPROBE {\"seq\":1,\"window_cmd\":{\"done\":0,\"failed\":0},\"tree\":{\"nodes\":[],\"window\":\"primary-before\"}}\n",
+            0,
+        );
+        // The foreground process published before the command and stays silent.
+        feed(
+            "ACOSPROBE {\"seq\":2,\"tree\":{\"nodes\":[],\"window\":\"secondary-stale\"}}\n",
+            3,
+        );
+        atms_top.store(3, std::sync::atomic::Ordering::Relaxed);
+        // Not acknowledged yet: no reply sample.
+        assert!(window_reply_sample(&state, 0, 1, 0).is_none());
+        // The recipient acknowledges with a post-apply sample.
+        feed(
+            "ACOSPROBE {\"seq\":3,\"window_cmd\":{\"done\":1,\"failed\":0},\"tree\":{\"nodes\":[],\"window\":\"primary-after\"}}\n",
+            0,
+        );
+        let stale = latest_probe(&state).expect("foreground sample");
+        assert_eq!(stale.tree["window"], "secondary-stale", "the old selection");
+        let sample = window_reply_sample(&state, 0, 1, 0).expect("post-apply sample");
+        assert_eq!(sample.tree["window"], "primary-after");
+
+        let mut reply = serde_json::json!({"ok": true, "cmd": "services"});
+        let foreground = state.lock().unwrap().published_top();
+        attach_window_reply_tree(&mut reply, sample, 0, foreground);
+        assert_eq!(reply["tree"]["window"], "primary-after");
+        assert_eq!(reply["tree_process"], 0);
+        assert_eq!(reply["foreground_process"], 3);
+        let seq = reply["probe_seq"].as_u64().expect("probe_seq");
+        assert!(seq > stale.seq, "the bound sample postdates the stale one");
+    }
+
+    /// A failed acknowledgement never binds a reply, and when the recipient is
+    /// the foreground process the reply names no foreground override.
+    #[test]
+    fn window_reply_sample_requires_an_applied_ack() {
+        let state = Arc::new(std::sync::Mutex::new(ProbeState::for_session(Arc::new(
+            std::sync::atomic::AtomicU32::new(0),
+        ))));
+        drain_stdout_lines(
+            std::io::Cursor::new(
+                "ACOSPROBE {\"seq\":1,\"window_cmd\":{\"done\":1,\"failed\":1},\"tree\":{\"nodes\":[]}}\n"
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            4096,
+            Arc::clone(&state),
+            None,
+            0,
+        );
+        assert!(window_reply_sample(&state, 0, 1, 0).is_none(), "failed ack");
+        assert!(window_reply_sample(&state, 0, 2, 1).is_none(), "pending ack");
+        let sample = window_reply_sample(&state, 0, 1, 1).expect("applied, nothing new failed");
+        let mut reply = serde_json::json!({"ok": true});
+        attach_window_reply_tree(&mut reply, sample, 0, 0);
+        assert_eq!(reply["tree_process"], 0);
+        assert!(reply.get("foreground_process").is_none());
     }
 
     /// Teeth for the W32 misinterpretation: a two-window sample is larger than
