@@ -1,0 +1,54 @@
+version: 1
+name: media-codec-audio-real
+description: >-
+  media-playback-probe on ART with `media.playback:real`: raw ADTS AAC frames
+  from the APK assets go straight into the stock c2.android.aac.decoder (no
+  MediaExtractor), the decoded PCM is written to an AudioTrack, and the module
+  reports non-silent PCM.
+app: fixtures/build/apps/media-playback-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: media.playback
+    profile: real
+expectation: pass
+budgets:
+  memory_mib: 640
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.mediaplaybackprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "READY mediaplaybackprobe"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "AacDec"}}
+  - wait_for:
+      selector: {text: {contains: "AACDEC codec="}}
+      timeout_ms: 40000
+  - assert_text:
+      selector: {id: status}
+      text: {regex: "AACDEC codec=c2.android.aac.decoder adtsFrames=[1-9][0-9]* fed=[1-9][0-9]* outBuffers=[1-9][0-9]* outBytes=[1-9][0-9]{5,} peak=[1-9][0-9]{3,} eos=true head=[1-9][0-9]*"}
+  - service_ctl:
+      module: media.playback
+      op: status
+      args: {}
+      expect:
+        ok: true
+        value:
+          has_audio_frames: true
+          has_non_silent_audio: true
+          head_advanced: true
+          fidelity: "real(swcodec,null-audio-sink)"

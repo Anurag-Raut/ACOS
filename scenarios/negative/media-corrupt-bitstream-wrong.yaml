@@ -1,0 +1,51 @@
+version: 1
+name: media-corrupt-bitstream-wrong
+description: >-
+  Negative control: random bytes fed to the stock H.264 decoder decode no
+  frame, so wrongly asserting the module saw video frames must fail with
+  ASSERTION_FAILED.
+app: fixtures/build/apps/media-playback-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: media.playback
+    profile: real
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 640
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.mediaplaybackprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "READY mediaplaybackprobe"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Corrupt"}}
+  - wait_for:
+      selector: {text: {contains: "CORRUPT_DONE"}}
+      timeout_ms: 40000
+  - assert_text:
+      selector: {id: status}
+      text: {regex: "CORRUPT codec=c2.android.avc.decoder units=6 fed=6 frames=0"}
+  - service_ctl:
+      module: media.playback
+      op: status
+      args: {}
+      expect:
+        ok: true
+        value:
+          has_video_frames: true

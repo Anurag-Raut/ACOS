@@ -192,6 +192,15 @@ build_provider_apk() {
     "$ROOT/tools/build/build-webview-provider.sh" --out "$BUILD_DIR/$name.apk"
 }
 
+build_media_playback_probe() {
+    local media_dir="$ROOT/fixtures/build/media"
+    if "$ROOT/tools/build/gen-media-fixtures.sh" "$media_dir"; then
+        build_apk media-playback-probe "$media_dir:assets"
+    else
+        build_apk media-playback-probe
+    fi
+}
+
 # K5b: `ACOS_APP_ONLY="a b"` builds just the named fixtures, so one app can be
 # iterated without rebuilding the whole corpus.
 if [ -n "${ACOS_APP_ONLY:-}" ]; then
@@ -202,6 +211,8 @@ if [ -n "${ACOS_APP_ONLY:-}" ]; then
             # WV6: the probe serves its page from its own APK assets through
             # the broker's request interception.
             build_apk "$app" "$APPS_DIR/webview-probe/assets:assets"
+        elif [ "$app" = "media-playback-probe" ]; then
+            build_media_playback_probe
         elif [ "$app" = "camerax-probe" ]; then
             "$ROOT/tools/build/build-camerax-probe.sh"
         else
@@ -339,7 +350,10 @@ build_apk clip-probe
 # real MediaSession/MediaController app.
 build_apk wifi-probe
 build_apk media-probe
-build_apk media-playback-probe
+# media-playback-probe plays real H.264/AAC/WAV media. The assets are generated
+# at build time (ffmpeg, tools/build/gen-media-fixtures.sh), never committed;
+# without ffmpeg the APK is built with no assets and its media scenarios fail.
+build_media_playback_probe
 
 # location-probe is the MODLOC fixture: it shows `getLastKnownLocation`, live
 # updates from a scripted track and the geocoder state on screen, so a scenario

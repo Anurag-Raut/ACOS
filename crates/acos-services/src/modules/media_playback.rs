@@ -57,6 +57,8 @@ const CBLK_FLAG_FUTEX_WAKE: u32 = 0x100;
 const MAX_EVENTS: usize = 128;
 const MAX_TRANSFER_BYTES: usize = 16 * 1024 * 1024;
 const MAX_RETAINED_RELEASED_TRACKS: usize = 32;
+const MAX_CAPTURED_PCM_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CODEC_CLIENTS: usize = 64;
 const EX_SERVICE_SPECIFIC: i32 = -8;
 const STATUS_NO_INIT: i32 = -19;
 const STATUS_BAD_VALUE: i32 = -22;
@@ -69,7 +71,15 @@ const STREAM_MUSIC: i32 = 3;
 
 const TX_METRICS_SUBMIT_BUFFER: u32 = 1;
 
+const TX_RM_CONFIG: u32 = 1;
+const TX_RM_ADD_RESOURCE: u32 = 2;
+const TX_RM_REMOVE_RESOURCE: u32 = 3;
+const TX_RM_REMOVE_CLIENT: u32 = 4;
 const TX_RM_RECLAIM_RESOURCE: u32 = 5;
+const TX_RM_NOTIFY_CLIENT_CREATED: u32 = 10;
+const TX_RM_NOTIFY_CLIENT_STARTED: u32 = 11;
+const TX_RM_NOTIFY_CLIENT_STOPPED: u32 = 12;
+const TX_RM_NOTIFY_CLIENT_CONFIG_CHANGED: u32 = 13;
 const TX_RM_MAX: u32 = 13;
 
 const TX_AF_CREATE_TRACK: u32 = 1;
@@ -112,6 +122,8 @@ const TX_AP_GET_STREAM_VOLUME_INDEX: u32 = 19;
 const TX_AP_GET_STRATEGY_FOR_STREAM: u32 = 24;
 const TX_AP_GET_DEVICES_FOR_ATTRIBUTES: u32 = 25;
 const TX_AP_IS_STREAM_ACTIVE: u32 = 31;
+const TX_AP_GET_OFFLOAD_SUPPORT: u32 = 41;
+const TX_AP_IS_DIRECT_OUTPUT_SUPPORTED: u32 = 42;
 const TX_AP_LIST_AUDIO_PORTS: u32 = 43;
 const TX_AP_LIST_DECLARED_DEVICE_PORTS: u32 = 44;
 const TX_AP_GET_AUDIO_PORT: u32 = 45;
@@ -180,9 +192,13 @@ pub const SERVICES: &[ServiceProvide] = &[
     },
 ];
 
-const CONTROL_OPS: [ControlOp; 7] = [
+const CONTROL_OPS: [ControlOp; 10] = [
     ControlOp {
         name: "status",
+        args: "none",
+    },
+    ControlOp {
+        name: "codecs",
         args: "none",
     },
     ControlOp {
@@ -202,6 +218,14 @@ const CONTROL_OPS: [ControlOp; 7] = [
         args: "{target: string, code?: i32, clear?: bool}",
     },
     ControlOp {
+        name: "set_frame",
+        args: "{source: string, pattern?: string, path?: string, base64?: string, width?: u32, height?: u32, count?: u64}",
+    },
+    ControlOp {
+        name: "capture_audio",
+        args: "{path: string, track_id?: u32}",
+    },
+    ControlOp {
         name: "events",
         args: "optional {limit?: usize}",
     },
@@ -215,7 +239,7 @@ fn manifest_ref() -> &'static ModuleManifest {
     static MANIFEST: ModuleManifest = ModuleManifest {
         id: MODULE_ID,
         version: "1.0.0",
-        summary: "AudioPolicy/AudioFlinger/AudioService/AudioTrack PCM sink; media.player/extractor/aaudio remain unsupported in M3b",
+        summary: "In-process APEX Codec2/Extractor/MediaPlayer bridge, AudioFlinger/AudioPolicy/AudioTrack PCM sink, and Surface/GLES video frame accounting",
         services: SERVICES,
         replaces: &[AUDIO_SERVICE_NAME],
         process_initializers: &[],
@@ -231,7 +255,7 @@ fn manifest_ref() -> &'static ModuleManifest {
             ram_mib: 4,
             startup_ms: 15,
         },
-        attach: AttachMode::Hot,
+        attach: AttachMode::AtLaunch,
         controls: &CONTROL_OPS,
         security: SecurityClass::InProcess,
     };
@@ -301,7 +325,93 @@ struct AudioTrackRecord {
     sum_sq: f64,
     sample_count: u64,
     pcm_hasher: Sha256,
+    captured_pcm: VecDeque<u8>,
+    captured_pcm_dropped: u64,
     last_tick_at: Option<Instant>,
+}
+
+const MAX_TRACK_CAPTURED_PCM_BYTES: usize = 512 * 1024;
+
+#[derive(Debug)]
+struct PcmCapture {
+    record_wav: bool,
+    hasher: Sha256,
+    wav_ring: VecDeque<u8>,
+    dropped_bytes: u64,
+    sample_rate: i32,
+    channels: usize,
+    bits_per_sample: usize,
+}
+
+impl PcmCapture {
+    fn new(record_wav: bool) -> Self {
+        Self {
+            record_wav,
+            hasher: Sha256::new(),
+            wav_ring: VecDeque::new(),
+            dropped_bytes: 0,
+            sample_rate: 44_100,
+            channels: 1,
+            bits_per_sample: 16,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.hasher = Sha256::new();
+        self.wav_ring.clear();
+        self.dropped_bytes = 0;
+    }
+
+    fn record(&mut self, bytes: &[u8], sample_rate: i32, channels: usize, bits_per_sample: usize) {
+        self.hasher.update(bytes);
+        if !self.record_wav || bytes.is_empty() {
+            return;
+        }
+        self.sample_rate = sample_rate.max(1);
+        self.channels = channels.max(1);
+        self.bits_per_sample = bits_per_sample.max(8);
+        if bytes.len() >= MAX_CAPTURED_PCM_BYTES {
+            let overflow = self.wav_ring.len() as u64
+                + (bytes.len() - MAX_CAPTURED_PCM_BYTES) as u64;
+            self.dropped_bytes = self.dropped_bytes.saturating_add(overflow);
+            self.wav_ring.clear();
+            self.wav_ring.extend(&bytes[bytes.len() - MAX_CAPTURED_PCM_BYTES..]);
+            return;
+        }
+        while self.wav_ring.len() + bytes.len() > MAX_CAPTURED_PCM_BYTES {
+            if self.wav_ring.pop_front().is_some() {
+                self.dropped_bytes = self.dropped_bytes.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        self.wav_ring.extend(bytes);
+    }
+
+    fn sha256_hex(&self) -> String {
+        format_hex(&self.hasher.clone().finalize())
+    }
+}
+
+fn push_ring_bounded(ring: &mut VecDeque<u8>, dropped: &mut u64, bytes: &[u8], cap: usize) {
+    if bytes.is_empty() || cap == 0 {
+        return;
+    }
+    if bytes.len() >= cap {
+        let overflow = ring.len() as u64 + (bytes.len() - cap) as u64;
+        *dropped = dropped.saturating_add(overflow);
+        ring.clear();
+        ring.extend(&bytes[bytes.len() - cap..]);
+        return;
+    }
+    while ring.len() + bytes.len() > cap {
+        if ring.pop_front().is_some() {
+            *dropped = dropped.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    ring.extend(bytes);
 }
 
 impl AudioTrackRecord {
@@ -333,6 +443,8 @@ impl AudioTrackRecord {
         self.sum_sq = 0.0;
         self.sample_count = 0;
         self.pcm_hasher = Sha256::new();
+        self.captured_pcm.clear();
+        self.captured_pcm_dropped = 0;
     }
 
     fn release_resources(&mut self) {
@@ -342,6 +454,7 @@ impl AudioTrackRecord {
         }
         self.cblk_file = None;
         self.static_file = None;
+        self.captured_pcm.clear();
         self.state = TrackState::Released;
     }
 
@@ -355,7 +468,7 @@ impl AudioTrackRecord {
         Some((cloned, *offset, expected))
     }
 
-    fn finish_static_capture(&mut self, capture: &mut Sha256, result: std::io::Result<Vec<u8>>) {
+    fn finish_static_capture(&mut self, capture: &mut PcmCapture, result: std::io::Result<Vec<u8>>) {
         match result {
             Ok(bytes) => {
                 self.ingest_pcm_bytes(capture, &bytes);
@@ -367,7 +480,7 @@ impl AudioTrackRecord {
         }
     }
 
-    fn ingest_pcm_bytes(&mut self, capture: &mut Sha256, bytes: &[u8]) {
+    fn ingest_pcm_bytes(&mut self, capture: &mut PcmCapture, bytes: &[u8]) {
         if bytes.is_empty() || self.frame_size == 0 {
             return;
         }
@@ -377,7 +490,20 @@ impl AudioTrackRecord {
         }
         let valid_bytes = &bytes[..frames * self.frame_size];
         self.pcm_hasher.update(valid_bytes);
-        capture.update(valid_bytes);
+        capture.record(
+            valid_bytes,
+            self.sample_rate,
+            self.channels,
+            self.bits_per_sample,
+        );
+        if capture.record_wav {
+            push_ring_bounded(
+                &mut self.captured_pcm,
+                &mut self.captured_pcm_dropped,
+                valid_bytes,
+                MAX_TRACK_CAPTURED_PCM_BYTES,
+            );
+        }
         for frame in valid_bytes.chunks_exact(self.frame_size) {
             let mut frame_non_silent = false;
             let bps = self.bits_per_sample / 8;
@@ -452,7 +578,7 @@ impl AudioTrackRecord {
         }
     }
 
-    fn pump(&mut self, capture: &mut Sha256) {
+    fn pump(&mut self, capture: &mut PcmCapture) {
         if self.state != TrackState::Playing || self.cblk_file.is_none() {
             return;
         }
@@ -505,7 +631,7 @@ impl AudioTrackRecord {
         (linear, frames_read)
     }
 
-    fn pump_stream(&mut self, capture: &mut Sha256) {
+    fn pump_stream(&mut self, capture: &mut PcmCapture) {
         if self.frame_count == 0 || !self.frame_count.is_power_of_two() {
             return;
         }
@@ -538,9 +664,8 @@ impl AudioTrackRecord {
         self.server_head = self.server_head.wrapping_add(advanced);
         self.write_cblk_u32(CBLK_OFF_SERVER, self.server_head);
         self.head_advanced = true;
-        let futex = self.read_cblk_u32(CBLK_OFF_FUTEX);
-        if futex & 1 == 0 {
-            self.write_cblk_u32(CBLK_OFF_FUTEX, futex | 1);
+        if let Some(file) = self.cblk_file.as_ref() {
+            let _ = acos_shm::set_bit_and_wake(file, CBLK_OFF_FUTEX, 1, 1);
         }
         let flags = self.read_cblk_u32(CBLK_OFF_FLAGS);
         if flags & CBLK_FLAG_FUTEX_WAKE != 0 {
@@ -677,6 +802,35 @@ impl Default for OutputAttrSummary {
     }
 }
 
+#[derive(Debug, Clone)]
+struct CodecClientRecord {
+    id: i64,
+    pid: i32,
+    uid: i32,
+    name: String,
+    state: String,
+    is_encoder: bool,
+    is_hardware: bool,
+    width: i32,
+    height: i32,
+}
+
+impl CodecClientRecord {
+    fn to_json(&self) -> JsonValue {
+        json!({
+            "id": self.id,
+            "pid": self.pid,
+            "uid": self.uid,
+            "name": self.name,
+            "state": self.state,
+            "is_encoder": self.is_encoder,
+            "is_hardware": self.is_hardware,
+            "width": self.width,
+            "height": self.height,
+        })
+    }
+}
+
 #[derive(Debug)]
 struct MediaPlaybackState {
     profile: Profile,
@@ -706,8 +860,12 @@ struct MediaPlaybackState {
     pending_broadcasts: Vec<IntentFacts>,
     last_attr: OutputAttrSummary,
     active_outputs: i32,
-    capture_hasher: Sha256,
+    capture: PcmCapture,
     retired: RetiredTotals,
+    codec_clients: Vec<CodecClientRecord>,
+    video_frames_baseline: u64,
+    scripted_video_frames: u64,
+    scripted_frame_source: Option<JsonValue>,
 }
 
 impl MediaPlaybackState {
@@ -749,8 +907,12 @@ impl MediaPlaybackState {
             pending_broadcasts: Vec::new(),
             last_attr: OutputAttrSummary::default(),
             active_outputs: 0,
-            capture_hasher: Sha256::new(),
+            capture: PcmCapture::new(profile == Profile::Real),
             retired: RetiredTotals::default(),
+            codec_clients: Vec::new(),
+            video_frames_baseline: 0,
+            scripted_video_frames: 0,
+            scripted_frame_source: None,
         }
     }
 
@@ -759,11 +921,13 @@ impl MediaPlaybackState {
         for track in &mut self.tracks {
             track.clear_stats();
         }
-        self.capture_hasher = Sha256::new();
+        self.capture.clear();
         self.retired = RetiredTotals::default();
         self.events.clear();
         self.sound_effects.clear();
         self.injected_errors.clear();
+        self.scripted_video_frames = 0;
+        self.scripted_frame_source = None;
     }
 
     fn release_track(&mut self, track_id: u32) -> bool {
@@ -856,11 +1020,11 @@ impl MediaPlaybackState {
     fn pump_playing(&mut self) {
         let Self {
             tracks,
-            capture_hasher,
+            capture,
             ..
         } = self;
         for track in tracks.iter_mut() {
-            track.pump(capture_hasher);
+            track.pump(capture);
         }
     }
 
@@ -901,7 +1065,7 @@ impl MediaPlaybackState {
                 active_tracks += 1;
             }
         }
-        let combined_sha256 = format_hex(&self.capture_hasher.clone().finalize());
+        let combined_sha256 = self.capture.sha256_hex();
         let tracks_json: Vec<JsonValue> = self.tracks.iter().map(AudioTrackRecord::to_json).collect();
         json!({
             "fidelity": fidelity_label(self.profile),
@@ -923,8 +1087,35 @@ impl MediaPlaybackState {
         })
     }
 
-    fn status_json(&self) -> JsonValue {
+    fn video_frames_rendered(&self, host_video_frames: u64) -> u64 {
+        let host_delta = host_video_frames.saturating_sub(self.video_frames_baseline);
+        host_delta.saturating_add(self.scripted_video_frames)
+    }
+
+    fn codecs_json(&self) -> JsonValue {
+        let active: Vec<JsonValue> = self
+            .codec_clients
+            .iter()
+            .filter(|c| c.state != "removed")
+            .map(CodecClientRecord::to_json)
+            .collect();
+        json!({
+            "fidelity": fidelity_label(self.profile),
+            "active_count": active.len(),
+            "active": active,
+            "seen_total": self.codec_clients.len(),
+        })
+    }
+
+    fn status_json_with_video(&self, host_video_frames: u64) -> JsonValue {
         let audio = self.audio_metrics_json();
+        let video_frames = self.video_frames_rendered(host_video_frames);
+        let active_codecs: Vec<JsonValue> = self
+            .codec_clients
+            .iter()
+            .filter(|c| c.state != "removed")
+            .map(CodecClientRecord::to_json)
+            .collect();
         let focus_owner = self.focus_stack.last().map(|f| {
             json!({
                 "client_id": f.client_id,
@@ -943,12 +1134,98 @@ impl MediaPlaybackState {
             "focus_stack_len": self.focus_stack.len(),
             "events_count": self.events.len(),
             "injected_errors": self.injected_errors,
+            "audio_tracks": audio["active_tracks"],
+            "audio_focus_owner": focus_owner,
+            "frames_written": audio["frames_written"],
+            "non_silent_frames": audio["non_silent_frames"],
+            "rms_db": audio["rms_db"],
             "has_audio_frames": audio["has_audio_frames"],
             "has_non_silent_audio": audio["has_non_silent_audio"],
             "head_advanced": audio["head_advanced"],
+            "video_frames_rendered": video_frames,
+            "has_video_frames": video_frames > 0,
+            "has_at_least_3_video_frames": video_frames >= 3,
+            "codecs": active_codecs,
             "audio": audio,
         })
     }
+
+    fn status_json(&self) -> JsonValue {
+        self.status_json_with_video(0)
+    }
+
+    fn upsert_codec_client(
+        &mut self,
+        id: i64,
+        pid: i32,
+        uid: i32,
+        name: String,
+        state: &str,
+        config: Option<(bool, bool, i32, i32)>,
+    ) {
+        if let Some(existing) = self.codec_clients.iter_mut().find(|c| c.id == id) {
+            if !name.is_empty() {
+                existing.name = name;
+            }
+            existing.state = state.to_string();
+            if let Some((is_encoder, is_hardware, width, height)) = config {
+                existing.is_encoder = is_encoder;
+                existing.is_hardware = is_hardware;
+                if width > 0 {
+                    existing.width = width;
+                }
+                if height > 0 {
+                    existing.height = height;
+                }
+            }
+            return;
+        }
+        if self.codec_clients.len() >= MAX_CODEC_CLIENTS {
+            if let Some(pos) = self.codec_clients.iter().position(|c| c.state == "removed") {
+                self.codec_clients.remove(pos);
+            } else {
+                self.codec_clients.remove(0);
+            }
+        }
+        let (is_encoder, is_hardware, width, height) = config.unwrap_or((false, false, 0, 0));
+        self.codec_clients.push(CodecClientRecord {
+            id,
+            pid,
+            uid,
+            name,
+            state: state.to_string(),
+            is_encoder,
+            is_hardware,
+            width,
+            height,
+        });
+    }
+}
+
+fn encode_wav_bytes(pcm: &[u8], sample_rate: i32, channels: usize, bits_per_sample: usize) -> Vec<u8> {
+    let sr = u32::try_from(sample_rate.max(1)).unwrap_or(44_100);
+    let ch = u16::try_from(channels.max(1)).unwrap_or(1);
+    let bps = u16::try_from(bits_per_sample.max(8)).unwrap_or(16);
+    let block_align = ch.saturating_mul(bps / 8).max(1);
+    let byte_rate = sr.saturating_mul(u32::from(block_align));
+    let data_len = u32::try_from(pcm.len()).unwrap_or(u32::MAX);
+    let riff_len = 36u32.saturating_add(data_len);
+    let mut out = Vec::with_capacity(44 + pcm.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_len.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&ch.to_le_bytes());
+    out.extend_from_slice(&sr.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&bps.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend_from_slice(&pcm[..data_len as usize]);
+    out
 }
 
 fn lock(state: &Arc<Mutex<MediaPlaybackState>>) -> MutexGuard<'_, MediaPlaybackState> {
@@ -959,7 +1236,7 @@ fn lock(state: &Arc<Mutex<MediaPlaybackState>>) -> MutexGuard<'_, MediaPlaybackS
 
 fn fidelity_label(profile: Profile) -> &'static str {
     match profile {
-        Profile::Real => "real(audio-sink)",
+        Profile::Real => "real(swcodec,null-audio-sink)",
         Profile::Scripted => "scripted",
         Profile::Stub => "stub",
         Profile::Off => "off",
@@ -1467,6 +1744,21 @@ impl ServiceObject for AudioServiceNode {
             }
             "isMusicActive" => vec![Value::Bool(st.is_music_active())],
             "isVolumeFixed" => vec![Value::Bool(false)],
+            "isSpatializerEnabled"
+            | "isSpatializerAvailable"
+            | "isSpatializerAvailableForDevice"
+            | "canBeSpatialized"
+            | "hasHeadTracker"
+            | "isHeadTrackerEnabled"
+            | "isHeadTrackerAvailable" => vec![Value::Bool(false)],
+            "getSpatializerImmersiveAudioLevel" => vec![Value::Int(0)],
+            "registerSpatializerCallback"
+            | "unregisterSpatializerCallback"
+            | "registerSpatializerHeadTrackingCallback"
+            | "unregisterSpatializerHeadTrackingCallback"
+            | "registerHeadTrackerAvailableCallback"
+            | "registerSpatializerOutputCallback"
+            | "unregisterSpatializerOutputCallback" => Vec::new(),
             "isMicrophoneMuted" => vec![Value::Bool(false)],
             "setMicrophoneMute" | "setMicrophoneMuteFromSwitch" => Vec::new(),
             "getMode" => vec![Value::Int(st.mode)],
@@ -1942,6 +2234,8 @@ impl AudioFlingerService {
             sum_sq: 0.0,
             sample_count: 0,
             pcm_hasher: Sha256::new(),
+            captured_pcm: VecDeque::new(),
+            captured_pcm_dropped: 0,
             last_tick_at: None,
         };
         st.tracks.push(track_record);
@@ -2210,7 +2504,7 @@ impl ServiceObject for AudioTrackNode {
                 let mut st = lock(&self.state);
                 let MediaPlaybackState {
                     tracks,
-                    capture_hasher,
+                    capture,
                     ..
                 } = &mut *st;
                 if let Some(track) = tracks
@@ -2218,10 +2512,10 @@ impl ServiceObject for AudioTrackNode {
                     .find(|t| t.id == self.track_id && t.state != TrackState::Released)
                 {
                     if let Some(result) = captured {
-                        track.finish_static_capture(capture_hasher, result);
+                        track.finish_static_capture(capture, result);
                     }
                     track.state = TrackState::Playing;
-                    track.pump(capture_hasher);
+                    track.pump(capture);
                 }
                 st.push_event("track_start", json!({ "track_id": self.track_id }));
                 write_status_ok(reply);
@@ -2235,14 +2529,14 @@ impl ServiceObject for AudioTrackNode {
                 };
                 let MediaPlaybackState {
                     tracks,
-                    capture_hasher,
+                    capture,
                     ..
                 } = &mut *st;
                 if let Some(track) = tracks
                     .iter_mut()
                     .find(|t| t.id == self.track_id && t.state != TrackState::Released)
                 {
-                    track.pump(capture_hasher);
+                    track.pump(capture);
                     track.state = next;
                 }
                 st.push_event(kind, json!({ "track_id": self.track_id }));
@@ -2265,11 +2559,11 @@ impl ServiceObject for AudioTrackNode {
             TX_TRACK_SIGNAL => {
                 let MediaPlaybackState {
                     tracks,
-                    capture_hasher,
+                    capture,
                     ..
                 } = &mut *st;
                 if let Some(track) = tracks.iter_mut().find(|t| t.id == self.track_id) {
-                    track.pump(capture_hasher);
+                    track.pump(capture);
                 }
                 write_status_ok(reply);
             }
@@ -2277,11 +2571,11 @@ impl ServiceObject for AudioTrackNode {
                 let mut pos = 0i32;
                 let MediaPlaybackState {
                     tracks,
-                    capture_hasher,
+                    capture,
                     ..
                 } = &mut *st;
                 if let Some(track) = tracks.iter_mut().find(|t| t.id == self.track_id) {
-                    track.pump(capture_hasher);
+                    track.pump(capture);
                     pos = track.server_head as i32;
                 }
                 let now_ns = std::time::SystemTime::now()
@@ -2395,6 +2689,14 @@ impl ServiceObject for AudioPolicyService {
                 let mut st = lock(&self.state);
                 st.mode = phone_state;
                 write_status_ok(reply);
+            }
+            TX_AP_GET_OFFLOAD_SUPPORT => {
+                write_status_ok(reply);
+                reply.write_int32(0);
+            }
+            TX_AP_IS_DIRECT_OUTPUT_SUPPORTED => {
+                write_status_ok(reply);
+                reply.write_bool(false);
             }
             TX_AP_GET_PHONE_STATE => {
                 let mode = lock(&self.state).mode;
@@ -2569,6 +2871,71 @@ impl ServiceObject for MediaMetricsService {
     }
 }
 
+fn read_client_info_parcel(data: &mut Parcel) -> Option<(i32, i32, i64, String)> {
+    let first = data.read_int32().ok()?;
+    let size = if first == 1 {
+        let maybe_size = data.read_int32().ok()?;
+        if maybe_size >= 4 {
+            maybe_size
+        } else {
+            return None;
+        }
+    } else if first >= 4 {
+        first
+    } else {
+        return None;
+    };
+    let end = data
+        .data_position()
+        .saturating_add((size as usize).saturating_sub(4))
+        .min(data.data_size());
+    let pid = data.read_int32().ok()?;
+    let uid = data.read_int32().ok()?;
+    let id = data.read_int64().ok()?;
+    let name = data.read_string16().ok()?.unwrap_or_default();
+    data.set_data_position(end);
+    Some((pid, uid, id, name))
+}
+
+fn read_client_config_parcel(data: &mut Parcel) -> Option<(i32, i32, i64, String, bool, bool, i32, i32)> {
+    let first = data.read_int32().ok()?;
+    let size = if first == 1 {
+        let maybe_size = data.read_int32().ok()?;
+        if maybe_size >= 4 {
+            maybe_size
+        } else {
+            return None;
+        }
+    } else if first >= 4 {
+        first
+    } else {
+        return None;
+    };
+    let end = data
+        .data_position()
+        .saturating_add((size as usize).saturating_sub(4))
+        .min(data.data_size());
+    let _client_info = read_client_info_parcel(data)?;
+    let _codec_type = data.read_int32().ok().unwrap_or(0);
+    let is_encoder = data.read_bool().ok().unwrap_or(false);
+    let is_hardware = data.read_bool().ok().unwrap_or(false);
+    let width = data.read_int32().ok().unwrap_or(0);
+    let height = data.read_int32().ok().unwrap_or(0);
+    let _ts = data.read_int64().ok().unwrap_or(0);
+    let cfg_id = data.read_int64().ok().unwrap_or(_client_info.2);
+    data.set_data_position(end);
+    Some((
+        _client_info.0,
+        _client_info.1,
+        cfg_id,
+        _client_info.3,
+        is_encoder,
+        is_hardware,
+        width,
+        height,
+    ))
+}
+
 struct ResourceManagerService {
     state: Arc<Mutex<MediaPlaybackState>>,
 }
@@ -2586,23 +2953,89 @@ impl ServiceObject for ResourceManagerService {
         &mut self,
         interface: &str,
         code: u32,
-        _data: &mut Parcel,
+        data: &mut Parcel,
         reply: &mut Parcel,
     ) -> Result<bool> {
         if interface != RESOURCE_MANAGER_DESCRIPTOR {
             return Ok(false);
         }
-        if lock(&self.state).detached {
+        let mut st = lock(&self.state);
+        if st.detached {
             return Err(unsupported(interface, code, "detached"));
         }
-        if (1..=TX_RM_MAX).contains(&code) {
-            write_status_ok(reply);
-            if code == TX_RM_RECLAIM_RESOURCE {
-                reply.write_bool(true);
+        match code {
+            TX_RM_NOTIFY_CLIENT_CREATED => {
+                if let Some((pid, uid, id, name)) = read_client_info_parcel(data) {
+                    st.upsert_codec_client(id, pid, uid, name.clone(), "created", None);
+                    st.push_event("codec_created", json!({ "id": id, "name": name }));
+                }
+                write_status_ok(reply);
+                Ok(true)
             }
-            return Ok(true);
+            TX_RM_NOTIFY_CLIENT_STARTED => {
+                if let Some((pid, uid, id, name, enc, hw, w, h)) = read_client_config_parcel(data) {
+                    st.upsert_codec_client(
+                        id,
+                        pid,
+                        uid,
+                        name.clone(),
+                        "started",
+                        Some((enc, hw, w, h)),
+                    );
+                    st.push_event(
+                        "codec_started",
+                        json!({ "id": id, "name": name, "width": w, "height": h }),
+                    );
+                }
+                write_status_ok(reply);
+                Ok(true)
+            }
+            TX_RM_NOTIFY_CLIENT_CONFIG_CHANGED => {
+                if let Some((pid, uid, id, name, enc, hw, w, h)) = read_client_config_parcel(data) {
+                    st.upsert_codec_client(
+                        id,
+                        pid,
+                        uid,
+                        name,
+                        "started",
+                        Some((enc, hw, w, h)),
+                    );
+                }
+                write_status_ok(reply);
+                Ok(true)
+            }
+            TX_RM_NOTIFY_CLIENT_STOPPED => {
+                if let Some((pid, uid, id, name, enc, hw, w, h)) = read_client_config_parcel(data) {
+                    st.upsert_codec_client(
+                        id,
+                        pid,
+                        uid,
+                        name.clone(),
+                        "stopped",
+                        Some((enc, hw, w, h)),
+                    );
+                    st.push_event("codec_stopped", json!({ "id": id, "name": name }));
+                }
+                write_status_ok(reply);
+                Ok(true)
+            }
+            TX_RM_REMOVE_CLIENT => {
+                if let Some((pid, uid, id, name)) = read_client_info_parcel(data) {
+                    st.upsert_codec_client(id, pid, uid, name.clone(), "removed", None);
+                    st.push_event("codec_removed", json!({ "id": id, "name": name }));
+                }
+                write_status_ok(reply);
+                Ok(true)
+            }
+            TX_RM_CONFIG | TX_RM_ADD_RESOURCE | TX_RM_REMOVE_RESOURCE..=TX_RM_MAX => {
+                write_status_ok(reply);
+                if code == TX_RM_RECLAIM_RESOURCE {
+                    reply.write_bool(true);
+                }
+                Ok(true)
+            }
+            _ => Err(unsupported(interface, code, format!("tx_{code}"))),
         }
-        Err(unsupported(interface, code, format!("tx_{code}")))
     }
 }
 
@@ -2759,6 +3192,8 @@ impl Module for MediaPlaybackModule {
             }
             st.tracks.clear();
             st.focus_stack.clear();
+            st.capture.clear();
+            st.codec_clients.clear();
         }
         self.profile = Profile::Off;
         Ok(())
@@ -2774,7 +3209,13 @@ impl Module for MediaPlaybackModule {
             "status" => {
                 let map = as_optional_object(args, "status")?;
                 ensure_only_keys(map, &[], "status")?;
-                Ok(lock(&shared).status_json())
+                let host_video_frames = host.compositor_video_frames_posted();
+                Ok(lock(&shared).status_json_with_video(host_video_frames))
+            }
+            "codecs" => {
+                let map = as_optional_object(args, "codecs")?;
+                ensure_only_keys(map, &[], "codecs")?;
+                Ok(lock(&shared).codecs_json())
             }
             "audio" => {
                 let map = as_optional_object(args, "audio")?;
@@ -2904,7 +3345,14 @@ impl Module for MediaPlaybackModule {
                 };
                 if !matches!(
                     target,
-                    "create_track" | "get_output" | "focus" | "start" | "audio_service"
+                    "create_track"
+                        | "get_output"
+                        | "focus"
+                        | "start"
+                        | "audio_service"
+                        | "codec"
+                        | "player"
+                        | "extractor"
                 ) {
                     return Err(rejected(format!("inject_error: unknown target {target:?}")));
                 }
@@ -2933,6 +3381,114 @@ impl Module for MediaPlaybackModule {
                     "cleared": clear,
                 }))
             }
+            "set_frame" => {
+                let map = as_optional_object(args, "set_frame")?;
+                ensure_only_keys(
+                    map,
+                    &["source", "pattern", "path", "base64", "width", "height", "count"],
+                    "set_frame",
+                )?;
+                let Some(source) = map.get("source").and_then(JsonValue::as_str) else {
+                    return Err(rejected("set_frame: requires string `source`"));
+                };
+                if !matches!(source, "test_pattern" | "path" | "base64") {
+                    return Err(rejected(format!("set_frame: unknown source {source:?}")));
+                }
+                let count = match map.get("count") {
+                    None => 1u64,
+                    Some(v) => v
+                        .as_u64()
+                        .filter(|c| (1..=1000).contains(c))
+                        .ok_or_else(|| rejected("set_frame: `count` must be 1..=1000"))?,
+                };
+                let host_video_frames = host.compositor_video_frames_posted();
+                let mut st = lock(&shared);
+                if st.profile != Profile::Scripted {
+                    return Err(rejected("set_frame is only supported in scripted profile"));
+                }
+                st.scripted_video_frames = st.scripted_video_frames.saturating_add(count);
+                st.scripted_frame_source = Some(JsonValue::Object(map.clone()));
+                let total = st.video_frames_rendered(host_video_frames);
+                st.push_event(
+                    "set_frame",
+                    json!({ "source": source, "count": count, "video_frames_rendered": total }),
+                );
+                Ok(json!({
+                    "source": source,
+                    "count": count,
+                    "video_frames_rendered": total,
+                    "has_video_frames": total > 0,
+                }))
+            }
+            "capture_audio" => {
+                let map = as_optional_object(args, "capture_audio")?;
+                ensure_only_keys(map, &["path", "track_id"], "capture_audio")?;
+                let Some(path_str) = map.get("path").and_then(JsonValue::as_str) else {
+                    return Err(rejected("capture_audio: requires string `path`"));
+                };
+                if path_str.is_empty() {
+                    return Err(rejected("capture_audio: `path` must not be empty"));
+                }
+                let requested_track = match map.get("track_id") {
+                    None => None,
+                    Some(v) => Some(
+                        v.as_u64()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .ok_or_else(|| rejected("capture_audio: `track_id` must be integer"))?,
+                    ),
+                };
+                let (pcm_bytes, sr, ch, bps, truncated) = {
+                    let mut st = lock(&shared);
+                    if st.profile != Profile::Real {
+                        return Err(rejected("capture_audio is only supported in real profile"));
+                    }
+                    st.pump_playing();
+                    if let Some(tid) = requested_track {
+                        let Some(track) = st.tracks.iter().find(|t| t.id == tid) else {
+                            return Err(rejected(format!("capture_audio: unknown track_id {tid}")));
+                        };
+                        let bytes: Vec<u8> = track.captured_pcm.iter().copied().collect();
+                        (
+                            bytes,
+                            track.sample_rate,
+                            track.channels,
+                            track.bits_per_sample,
+                            track.captured_pcm_dropped > 0,
+                        )
+                    } else {
+                        let bytes: Vec<u8> = st.capture.wav_ring.iter().copied().collect();
+                        (
+                            bytes,
+                            st.capture.sample_rate,
+                            st.capture.channels,
+                            st.capture.bits_per_sample,
+                            st.capture.dropped_bytes > 0,
+                        )
+                    }
+                };
+                let wav = encode_wav_bytes(&pcm_bytes, sr, ch, bps);
+                let out_path = std::path::Path::new(path_str);
+                if let Some(parent) = out_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent).map_err(|e| {
+                            rejected(format!("capture_audio: mkdir failed: {e}"))
+                        })?;
+                    }
+                }
+                std::fs::write(out_path, &wav)
+                    .map_err(|e| rejected(format!("capture_audio: write failed: {e}")))?;
+                let frame_size = (ch * (bps / 8)).max(1);
+                Ok(json!({
+                    "path": path_str,
+                    "bytes": wav.len(),
+                    "pcm_bytes": pcm_bytes.len(),
+                    "sample_rate": sr,
+                    "channels": ch,
+                    "bits_per_sample": bps,
+                    "frames": pcm_bytes.len() / frame_size,
+                    "truncated": truncated,
+                }))
+            }
             "events" => {
                 let map = as_optional_object(args, "events")?;
                 ensure_only_keys(map, &["limit"], "events")?;
@@ -2953,12 +3509,14 @@ impl Module for MediaPlaybackModule {
             "reset" => {
                 let map = as_optional_object(args, "reset")?;
                 ensure_only_keys(map, &[], "reset")?;
+                let host_video_frames = host.compositor_video_frames_posted();
                 let mut st = lock(&shared);
                 st.reset();
+                st.video_frames_baseline = host_video_frames;
                 Ok(json!({ "reset": true }))
             }
             other => Err(rejected(format!(
-                "unknown control op {other:?}; valid ops: status, audio, focus, set_volume, inject_error, events, reset"
+                "unknown control op {other:?}; valid ops: status, codecs, audio, focus, set_volume, inject_error, set_frame, capture_audio, events, reset"
             ))),
         }
     }
@@ -2972,7 +3530,7 @@ impl Module for MediaPlaybackModule {
                 .as_ref()
                 .map(|s| lock(s).status_json());
             report.reason = Some(match self.profile {
-                Profile::Real => "real(audio-sink): AudioFlinger/AudioPolicy/AudioTrack sink active; codec/extractor/player/aaudio remain unsupported".to_string(),
+                Profile::Real => "real(swcodec,null-audio-sink): in-process APEX Codec2/Extractor/MediaPlayer bridge and AudioFlinger/AudioTrack PCM sink active".to_string(),
                 Profile::Scripted => "scripted: simulated audio policy/flinger/track sink and focus".to_string(),
                 Profile::Stub => "stub: fixed answers only; focus always granted without tracking, createTrack answers NO_INIT (no PCM sink, no live descriptors)".to_string(),
                 Profile::Off => unreachable!(),
@@ -3050,7 +3608,7 @@ mod tests {
             .find(|r| r.id == MODULE_ID)
             .unwrap();
         assert!(rep.attached);
-        assert!(rep.reason.unwrap().starts_with("real(audio-sink):"));
+        assert!(rep.reason.unwrap().starts_with("real(swcodec,null-audio-sink):"));
 
         let audio_mod = host.check_service(AUDIO_SERVICE_NAME).unwrap().unwrap();
         let mut p_mod = build_focus_req();
@@ -3582,6 +4140,53 @@ mod tests {
         let metrics = reg.control(&mut host, MODULE_ID, "audio", &json!({})).unwrap();
         assert_eq!(metrics["frames_written"], 32);
         assert_eq!(metrics["tracks"][0]["server_head"], 96);
+    }
+
+    #[test]
+    fn spatializer_queries_answer_unavailable_and_callbacks_register() {
+        let state = Arc::new(Mutex::new(MediaPlaybackState::new(Profile::Real)));
+        let mut node = AudioServiceNode::new(Arc::clone(&state));
+        for name in ["isSpatializerEnabled", "isSpatializerAvailable", "canBeSpatialized"] {
+            let out = node
+                .call(AUDIO_SERVICE_DESCRIPTOR, &method(name), &[])
+                .unwrap();
+            assert!(
+                matches!(out.reply.as_slice(), [Value::Bool(false)]),
+                "{name} must answer false, got {:?}",
+                out.reply
+            );
+        }
+        let level = node
+            .call(AUDIO_SERVICE_DESCRIPTOR, &method("getSpatializerImmersiveAudioLevel"), &[])
+            .unwrap();
+        assert!(matches!(level.reply.as_slice(), [Value::Int(0)]));
+        let reg = node
+            .call(AUDIO_SERVICE_DESCRIPTOR, &method("registerSpatializerCallback"), &[])
+            .unwrap();
+        assert!(reg.reply.is_empty());
+    }
+
+    #[test]
+    fn manifest_attaches_at_launch_because_the_codec_bridge_loads_at_launch() {
+        assert_eq!(manifest_ref().attach, AttachMode::AtLaunch);
+    }
+
+    #[test]
+    fn codecs_op_reports_only_observed_codec_clients() {
+        let (mut reg, mut host) = attached(Profile::Real);
+        let before = reg.control(&mut host, MODULE_ID, "codecs", &json!({})).unwrap();
+        assert_eq!(before["active_count"], 0);
+        assert!(before.get("available").is_none());
+        {
+            let state = Arc::new(Mutex::new(MediaPlaybackState::new(Profile::Real)));
+            let mut st = lock(&state);
+            st.upsert_codec_client(7, 2, 10000, "c2.android.avc.decoder".into(), "started", Some((false, false, 64, 64)));
+            let j = st.codecs_json();
+            assert_eq!(j["active_count"], 1);
+            assert_eq!(j["active"][0]["name"], "c2.android.avc.decoder");
+            st.upsert_codec_client(7, 2, 10000, String::new(), "removed", None);
+            assert_eq!(st.codecs_json()["active_count"], 0);
+        }
     }
 
     #[test]
