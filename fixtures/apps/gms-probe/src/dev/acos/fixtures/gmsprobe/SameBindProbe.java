@@ -31,6 +31,7 @@ public class SameBindProbe {
     static final class Conn implements ServiceConnection {
         volatile boolean connected;
         volatile int disconnected;
+        volatile int died;
         volatile IBinder binder;
 
         public void onServiceConnected(ComponentName n, IBinder s) {
@@ -42,6 +43,11 @@ public class SameBindProbe {
         public void onServiceDisconnected(ComponentName n) {
             disconnected++;
             Log.i(TAG, "onServiceDisconnected " + n.getShortClassName());
+        }
+
+        public void onBindingDied(ComponentName n) {
+            died++;
+            Log.i(TAG, "onBindingDied " + n.getShortClassName());
         }
     }
 
@@ -109,6 +115,7 @@ public class SameBindProbe {
             waitFor(() -> SameBindService.destroyed > 0, WAIT_MS, () -> {
                 line("p3.after last unbind => " + counts());
                 line("p3.onServiceDisconnected callbacks => " + (c1.disconnected + c2.disconnected));
+                line("p3.onBindingDied callbacks => " + (c1.died + c2.died));
                 phase4();
             });
         }, 1000);
@@ -128,12 +135,13 @@ public class SameBindProbe {
                 line("p4.after auto_create bind => plain connected=" + c4.connected
                         + " auto connected=" + c5.connected + " " + counts());
                 ctx.unbindService(c5);
-                waitFor(() -> SameBindService.destroyed > 0, WAIT_MS, () -> handler.postDelayed(() -> {
+                waitFor(() -> SameBindService.destroyed > 0 && c4.disconnected > 0 && c4.died > 0, WAIT_MS, () -> {
                     line("p4.after last auto_create unbind => " + counts());
                     line("p4.plain onServiceDisconnected => " + c4.disconnected);
+                    line("p4.plain onBindingDied => " + c4.died);
                     ctx.unbindService(c4);
                     phase5();
-                }, 500));
+                });
             });
         }, 1500);
     }
