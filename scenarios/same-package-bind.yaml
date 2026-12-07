@@ -1,0 +1,113 @@
+# bindService to a Service of the caller's OWN package (SAME-PACKAGE-BIND): the
+# connection is answered, and the service follows AOSP's ActiveServices lifecycle.
+#
+# Reported from the Play Services work: "bindService to a same-package service returned
+# true but onServiceConnected never arrived". It does arrive (phase p1: create, onBind,
+# onServiceConnected within the same frame batch); the lines below pin that, plus the
+# `ActiveServices` rules around it, with the fixture `gms-probe` run in `mode=samebind`
+# (`SameBindProbe`), one `name => result` line each:
+#   p1  bindService(BIND_AUTO_CREATE) creates the service, calls onBind once and answers
+#       onServiceConnected;
+#   p2  a second connection to the running service is answered at once with the same
+#       binder and does not call onBind again (`bindServiceLocked`: `b.intent.received`);
+#   p3  unbinding one of two connections leaves the service alone; unbinding the last
+#       calls onUnbind + onDestroy, and no onServiceDisconnected (that callback is only
+#       for a service that dies or is brought down under a still-bound client);
+#   p4  bindService WITHOUT BIND_AUTO_CREATE returns true but brings nothing up
+#       (`bringUpServiceLocked` is only reached with the flag); a later BIND_AUTO_CREATE
+#       bind brings it up and answers BOTH connections; when the last BIND_AUTO_CREATE
+#       connection leaves the service is brought down (`isServiceNeededLocked`) and the
+#       remaining plain connection hears onServiceDisconnected (`bringDownServiceLocked`);
+#   p5  a class the package does not declare resolves to nothing: bindService is false and
+#       no callback ever comes (the honest-absent answer scenarios/gms-absent.yaml relies on).
+# `startService` of a service is not delivered to the guest yet (no onCreate/onStartCommand);
+# started-service interplay is therefore not asserted here.
+# The negative twin is scenarios/negative/same-package-bind-wrong.yaml.
+version: 1
+name: same-package-bind
+description: >-
+  gms-probe (mode=samebind) on ART: bindService to the app's own service connects
+  (onServiceConnected), a second connection reuses the binder, unbind destroys the service
+  with the last connection, BIND_AUTO_CREATE off brings nothing up, and an undeclared class
+  binds false.
+app: fixtures/build/apps/gms-probe.apk
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 640
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.gmsprobe/.MainActivity
+      extras:
+        mode: samebind
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "SBDONE"}}
+      timeout_ms: 60000
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "p1.bindService(auto_create) => true"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "p1.onServiceConnected => true binder=true"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "p1.service => create=1 bind=1 unbind=0 destroy=0 start=0"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "p2.second onServiceConnected => true sameBinder=true"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "p2.service => create=1 bind=1 unbind=0 destroy=0 start=0"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "p3.after first unbind (still bound) => create=1 bind=1 unbind=0 destroy=0 start=0"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "p3.after last unbind => create=1 bind=1 unbind=1 destroy=1 start=0"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "p3.onServiceDisconnected callbacks => 0"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "p4.bindService(no auto_create) => true"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "p4.not brought up => connected=false create=0 bind=0 unbind=0 destroy=0 start=0"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "p4.after auto_create bind => plain connected=true auto connected=true create=1 bind=1 unbind=0 destroy=0 start=0"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "p4.after last auto_create unbind => create=1 bind=1 unbind=1 destroy=1 start=0"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "p4.plain onServiceDisconnected => 1"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "p5.bindService(undeclared class) => false"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "p5.undeclared connected => false"}
+  - assert_log:
+      since_previous_step: false
+      timeout_ms: 5000
+      ordered: true
+      patterns:
+        - '^service onCreate$'
+        - '^service onBind$'
+        - '^onServiceConnected \.SameBindService$'
+        - '^service onUnbind$'
+        - '^service onDestroy$'
+  - assert_no_crash:
+      timeout_ms: 5000
