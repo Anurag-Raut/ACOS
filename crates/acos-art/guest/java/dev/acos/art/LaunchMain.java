@@ -1373,11 +1373,14 @@ public final class LaunchMain {
      * never draw into their own nodes) is never attached, so the animator throws
      * `Cannot start this animator on a detached view!`. `mForceSoftware` is the
      * framework's own switch for "RenderThread ripple animations disabled"
-     * (`RippleForeground.draw` then takes `drawSoftware` on any canvas).
+     * (`RippleForeground.draw` then takes `drawSoftware` on any canvas). The
+     * style is only forced when that switch is available: without it the solid
+     * path would re-create the crash, so the stock style is left alone.
      */
     static boolean sRippleFieldsResolved = false;
     static java.lang.reflect.Field sRippleStateField = null;
     static java.lang.reflect.Field sRippleStyleField = null;
+    static java.lang.reflect.Method sRippleForceSoftwareMethod = null;
     static java.lang.reflect.Field sRippleForceSoftwareField = null;
 
     static void ensureRippleFields() {
@@ -1392,12 +1395,44 @@ public final class LaunchMain {
             styleField.setAccessible(true);
             sRippleStateField = stateField;
             sRippleStyleField = styleField;
-            java.lang.reflect.Field forceSoftware =
-                    android.graphics.drawable.RippleDrawable.class.getDeclaredField("mForceSoftware");
-            forceSoftware.setAccessible(true);
-            sRippleForceSoftwareField = forceSoftware;
+        } catch (Throwable t) {
+            System.out.println("ACOSLAUNCH MARK ripple-style-fields unavailable " + unwrap(t));
+        }
+        try {
+            java.lang.reflect.Method setter =
+                    android.graphics.drawable.RippleDrawable.class.getDeclaredMethod(
+                            "setForceSoftware", boolean.class);
+            setter.setAccessible(true);
+            sRippleForceSoftwareMethod = setter;
         } catch (Throwable ignored) {
         }
+        if (sRippleForceSoftwareMethod == null) {
+            try {
+                java.lang.reflect.Field forceSoftware =
+                        android.graphics.drawable.RippleDrawable.class.getDeclaredField(
+                                "mForceSoftware");
+                forceSoftware.setAccessible(true);
+                sRippleForceSoftwareField = forceSoftware;
+            } catch (Throwable t) {
+                System.out.println("ACOSLAUNCH MARK ripple-force-software unavailable "
+                        + "(ripple style left as the framework set it) " + unwrap(t));
+            }
+        }
+    }
+
+    static boolean forceRippleSoftware(android.graphics.drawable.RippleDrawable d) {
+        try {
+            if (sRippleForceSoftwareMethod != null) {
+                sRippleForceSoftwareMethod.invoke(d, Boolean.TRUE);
+                return true;
+            }
+            if (sRippleForceSoftwareField != null) {
+                sRippleForceSoftwareField.setBoolean(d, true);
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
     }
 
     static void quietDrawableRipples(android.graphics.drawable.Drawable d, int depth) {
@@ -1405,14 +1440,12 @@ public final class LaunchMain {
         try {
             if (d instanceof android.graphics.drawable.RippleDrawable) {
                 ensureRippleFields();
-                if (sRippleStateField != null && sRippleStyleField != null) {
+                if (forceRippleSoftware((android.graphics.drawable.RippleDrawable) d)
+                        && sRippleStateField != null && sRippleStyleField != null) {
                     Object state = sRippleStateField.get(d);
                     if (state != null && sRippleStyleField.getInt(state) != 0) {
                         sRippleStyleField.setInt(state, 0);
                     }
-                }
-                if (sRippleForceSoftwareField != null) {
-                    sRippleForceSoftwareField.setBoolean(d, true);
                 }
             } else if (d instanceof android.graphics.drawable.DrawableWrapper) {
                 quietDrawableRipples(

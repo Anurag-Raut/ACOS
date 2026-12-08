@@ -58,18 +58,43 @@ Two items of that commit interact:
    `RenderNode.isAttached()` is false: `IllegalStateException: Cannot start this animator on a
    detached view!` at the tap on "Floating button" (step 15). The full stack (90 frames, read with a
    temporary depth bump) runs from Compose (`a1.f.invoke`) through `View.draw` to
-   `RippleForeground.drawHardware`. Fix: the same pass also sets the framework's own
-   `RippleDrawable.mForceSoftware` ("RenderThread animations disabled"), so the ripple takes
+   `RippleForeground.drawHardware`. Fix: the same pass also calls the framework's own
+   `RippleDrawable.setForceSoftware(true)` ("RenderThread animations disabled"), so the ripple takes
    `drawSoftware` on any canvas.
 2. Item 2 installs a default `UncaughtExceptionHandler`, so an uncaught exception on a background
    thread now ends the process as on a device. With the ripple fixed, `gaten-word-lookup` died on
    Gaten's `GoogleApiHandler` thread: `unsupported Android API: IActivityManager code 131
    (getMyMemoryState)`. That gap always existed (it used to kill only the thread). Fix: AOSP
-   `ActivityManagerService.getMyMemoryState` is answered for the caller's process (`atms.rs`; the
-   `RunningAppProcessInfo` wire spec completed in `parcelable.rs` from `ActivityManager.java:3909-3946`):
-   process name, pid, uid and package from the process record found by the kernel pid; foreground/top
-   importance while the process owns an activity, started-service importance otherwise (ACOS has no
-   OOM adjuster; stated in the code comment).
+   `ActivityManagerService.getMyMemoryState` is answered for the caller's process
+   (`atms.rs` `running_app_process_info`; the `RunningAppProcessInfo` wire spec completed in
+   `parcelable.rs` from `ActivityManager.java:3909-3946`, including a new
+   `FieldOp::StaticComponentName` for the static `ComponentName.writeToParcel` form, so a read never
+   desyncs on a non-null `importanceReasonComponent`). Per `ProcessList.fillInProcMemInfoLOSP`:
+   - the only flag ACOS reports is `FLAG_HAS_ACTIVITIES` (1<<2), set while the process owns a
+     non-finished, non-destroyed activity (the synthetic fixture record never counts); bit 0 is
+     `FLAG_CANT_SAVE_STATE`, not a foreground flag;
+   - ACOS has no OOM adjuster, so the process state comes from what the host tracks: a started or
+     resumed activity is `TOP` (importance 100), a started or bound service of the package is
+     `SERVICE` (300), otherwise `CACHED_ACTIVITY` (still has an activity) or `CACHED_EMPTY` (both 400);
+   - `isFocused` only for the process owning the resumed activity (top app);
+   - the caller is found by its kernel pid, falling back to the primary process only when the pid
+     is 0; an unknown non-zero pid gets the default-constructed `RunningAppProcessInfo` (AOSP
+     `if (proc != null)` leaves `outState` untouched), never another process's data.
+
+## Review follow-ups (PR #45)
+
+1. Flags: `1 | 4` was wrong (bit 0 is `FLAG_CANT_SAVE_STATE`); only `FLAG_HAS_ACTIVITIES` is set.
+2. Process state: finished, destroyed and fixture activities no longer count; backgrounded
+   (stopped) processes are cached and unfocused; focus is for the top process only; unknown pids no
+   longer fall back to the primary process. Tests in `tests/my_memory_state.rs`: fresh process,
+   resumed, backgrounded, finished/destroyed, two processes (focus), unknown pid.
+3. `LaunchMain.java`: `ensureRippleFields` resolves `RippleDrawable.setForceSoftware(boolean)`
+   (field `mForceSoftware` as fallback). `STYLE_SOLID` is forced only after software forcing
+   succeeded on that drawable; if neither is available the stock style is left alone and a single
+   `ACOSLAUNCH MARK ripple-force-software unavailable` line is printed.
+4. `parcelable.rs`: `FieldOp::StaticComponentName` models both forms (null: one null String16;
+   non-null: package + class). `tests/k2_r3.rs` round-trips a non-null component and asserts all 16
+   fields decode.
 
 ## Results (final build of this branch)
 
@@ -80,9 +105,13 @@ pass: `a11y-probe` (15 steps), `jobs-offline-sync` (15), `gaten-bubble-overlay` 
 `negative/jobs-off-wrong` error (`INVALID_ARGUMENT`, its declared `expect_error`).
 
 Unit tests (`cargo test --no-fail-fast -p acos-services -p acos-art --lib --tests`, fixtures
-built): 1330 passed, 2 failed. Both failures reproduce identically on unmodified `origin/main`:
+built, first pass): 1330 passed, 2 failed. Both failures reproduce identically on unmodified `origin/main`:
 `acos-art cleanup::guest_cannot_overwrite_boot_art_or_the_classpath` (the derived `classpath` input
 hash changes during the canary run) and `acos-services apk_facts_cache::cache_matches_fresh_reads_and_invalidates_on_change`
 (needs `dialogs-menus.apk` from `tools/build/build-dogfood-apps.sh`). Not touched here. New tests: two in
 `spike_net`, `tests/k2_r3.rs::running_app_process_info_has_the_image_field_order`, and
 `tests/my_memory_state.rs` (2).
+
+After the review follow-ups: `gaten-bubble-overlay` (28 steps), `gaten-word-lookup` (64),
+`gaten-bubble` (14) and `a11y-probe` (15) pass; `my_memory_state` (6), `k2_r3` (5), `parcelable`
+(15), `w28_intent_filter`, `displayinfo_api34` and the `spike_net` unit tests pass; `check-layout` ok.
