@@ -1191,6 +1191,19 @@ impl A11yState {
         })
     }
 
+    /// `true` when `package` is the session's own (launched) application.
+    #[must_use]
+    pub fn is_primary_package(&self, package: &str) -> bool {
+        self.pms.as_ref().is_some_and(|pms| {
+            pms.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .primary()
+                .app
+                .package_name
+                == package
+        })
+    }
+
     /// Drain the process starts the bind asked for.
     pub fn take_spawn_requests(&mut self) -> Vec<(String, String)> {
         std::mem::take(&mut self.spawn_requests)
