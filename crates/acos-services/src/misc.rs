@@ -251,6 +251,16 @@ pub struct A11yState {
     /// The host's reference is what keeps a client's node rooted between
     /// `addClient` and `removeClient`; a detach releases whatever is left.
     pub refs: crate::refs::GuestRefs,
+    /// Processes the bind needs started (`package`, service class): AOSP's
+    /// `ActivityManagerService.startProcessLocked` for a bound service whose
+    /// package has no process. The host drains it into the activity manager's
+    /// spawn requests, which the launcher owns.
+    pub spawn_requests: Vec<(String, String)>,
+    /// Components a process start was already requested for, so a retry per
+    /// drain never becomes a spawn storm. Cleared on unbind.
+    pub spawn_requested: Vec<String>,
+    /// The component whose bind waits for its process to attach.
+    pub awaiting_process: Option<String>,
 }
 
 /// One `dispatchGesture` request, as the module served it.
@@ -385,6 +395,9 @@ impl A11yState {
             last_screenshot_ms: None,
             gestures: Vec::new(),
             screenshots: Vec::new(),
+            spawn_requests: Vec::new(),
+            spawn_requested: Vec::new(),
+            awaiting_process: None,
         }
     }
 
@@ -1046,6 +1059,29 @@ impl A11yState {
                 format!("{package}/{class}")
             })
             .collect()
+    }
+
+    /// `true` when an installed package declares the service `class` of
+    /// `package`.
+    #[must_use]
+    pub fn service_installed(&self, package: &str, class: &str) -> bool {
+        let Some(pms) = &self.pms else {
+            return false;
+        };
+        let pms = pms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pms.packages.iter().any(|installed| {
+            installed
+                .services
+                .iter()
+                .any(|s| s.name == class && s.package_name == package)
+        })
+    }
+
+    /// Drain the process starts the bind asked for.
+    pub fn take_spawn_requests(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.spawn_requests)
     }
 
     /// Record the app process's `IApplicationThread` (`attachApplication`).

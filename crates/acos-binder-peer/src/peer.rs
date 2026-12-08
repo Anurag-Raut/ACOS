@@ -913,14 +913,18 @@ impl Peer {
     /// while handling frames (`startActivity`, `startService`, `bindService` to a
     /// package with no process).
     pub fn take_spawn_requests(&mut self) -> Vec<acos_services::ams::ProcessSpawnRequest> {
+        let mut requests = self.host.take_accessibility_spawn_requests();
         let Ok(object) = self.host.ensure("android.app.IActivityTaskManager") else {
-            return Vec::new();
+            return requests;
         };
-        object
-            .as_any_mut()
-            .and_then(|any| any.downcast_mut::<acos_services::atms::AtmsService>())
-            .map(acos_services::atms::AtmsService::take_spawn_requests)
-            .unwrap_or_default()
+        requests.extend(
+            object
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<acos_services::atms::AtmsService>())
+                .map(acos_services::atms::AtmsService::take_spawn_requests)
+                .unwrap_or_default(),
+        );
+        requests
     }
 
     /// MPROC4 step 3b: the activity manager's process list
