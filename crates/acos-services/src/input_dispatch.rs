@@ -127,6 +127,12 @@ pub struct InputDispatch {
     removals: u64,
     /// `(removals value, token)` for every removal, oldest first.
     removed: Vec<(u64, BinderId)>,
+    /// The display position of the window the gesture being published is
+    /// routed to. `MotionEvent.getRawX/getRawY` are display coordinates, so the
+    /// raw transform carries the window-local point **plus** this origin, while
+    /// the window transform keeps the local point. `(0, 0)` for a window at the
+    /// display origin and for callers that publish by token alone.
+    raw_origin: (f32, f32),
 }
 
 impl InputDispatch {
@@ -337,8 +343,8 @@ impl InputDispatch {
             );
             event.transform.tx = sample.x;
             event.transform.ty = sample.y;
-            event.raw_transform.tx = sample.x;
-            event.raw_transform.ty = sample.y;
+            event.raw_transform.tx = sample.x + self.raw_origin.0;
+            event.raw_transform.ty = sample.y + self.raw_origin.1;
             match publisher.publish_motion(&event) {
                 Ok(dispatch) => {
                     self.events.push(InputEvent::Published {
@@ -396,8 +402,8 @@ impl InputDispatch {
         );
         down.transform.tx = x;
         down.transform.ty = y;
-        down.raw_transform.tx = x;
-        down.raw_transform.ty = y;
+        down.raw_transform.tx = x + self.raw_origin.0;
+        down.raw_transform.ty = y + self.raw_origin.1;
         let down_dispatch = match publisher.publish_motion(&down) {
             Ok(d) => d,
             Err(e) => {
@@ -530,8 +536,8 @@ impl InputDispatch {
         );
         event.transform.tx = lx0;
         event.transform.ty = ly0;
-        event.raw_transform.tx = lx0;
-        event.raw_transform.ty = ly0;
+        event.raw_transform.tx = lx0 + self.raw_origin.0;
+        event.raw_transform.ty = ly0 + self.raw_origin.1;
         event.pointers = pointers
             .iter()
             .enumerate()
@@ -1118,7 +1124,14 @@ impl InputHost {
             let Some(target) = self.touch_target(x, y) else {
                 return Err(no_touch_target(x, y));
             };
-            return self.tap_window(target.token, target.x, target.y, ack_wait);
+            let gesture = {
+                let mut dispatch = lock(&self.state);
+                dispatch.raw_origin = (target.origin.0 as f32, target.origin.1 as f32);
+                let gesture = dispatch.inject_tap(target.token, target.x, target.y);
+                dispatch.raw_origin = (0.0, 0.0);
+                gesture?
+            };
+            return self.collect(&target.token, &gesture, ack_wait);
         }
         let (token, gesture) = lock(&self.state)
             .publish_on_live(|dispatch, token| dispatch.inject_tap(token, x, y))?;
@@ -1169,8 +1182,13 @@ impl InputHost {
                 to.0 - target.origin.0 as f32,
                 to.1 - target.origin.1 as f32,
             );
-            let gesture = lock(&self.state)
-                .inject_swipe(target.token, local_from, local_to, duration)?;
+            let gesture = {
+                let mut dispatch = lock(&self.state);
+                dispatch.raw_origin = (target.origin.0 as f32, target.origin.1 as f32);
+                let gesture = dispatch.inject_swipe(target.token, local_from, local_to, duration);
+                dispatch.raw_origin = (0.0, 0.0);
+                gesture?
+            };
             return self.collect(&target.token, &gesture, ack_wait);
         }
         let (token, gesture) = lock(&self.state).publish_on_live(|dispatch, token| {
@@ -1251,9 +1269,14 @@ impl InputHost {
                 .iter()
                 .map(|&(id, x, y)| (id, x - origin.0 as f32, y - origin.1 as f32))
                 .collect();
-            let gesture = lock(&self.state)
-                .inject_motion_frame(token, action, down_time, event_time, &local)
-                .map_err(|err| (err, false))?;
+            let gesture = {
+                let mut dispatch = lock(&self.state);
+                dispatch.raw_origin = (origin.0 as f32, origin.1 as f32);
+                let gesture =
+                    dispatch.inject_motion_frame(token, action, down_time, event_time, &local);
+                dispatch.raw_origin = (0.0, 0.0);
+                gesture.map_err(|err| (err, false))?
+            };
             ((token, origin), local, gesture)
         } else if self.stack.is_some() {
             let (hit_x, hit_y) = hit_point.unwrap_or((pointers[0].1, pointers[0].2));
@@ -1264,9 +1287,19 @@ impl InputHost {
                 .iter()
                 .map(|&(id, x, y)| (id, x - target.origin.0 as f32, y - target.origin.1 as f32))
                 .collect();
-            let gesture = lock(&self.state)
-                .inject_motion_frame(target.token, action, down_time, event_time, &local)
-                .map_err(|err| (err, false))?;
+            let gesture = {
+                let mut dispatch = lock(&self.state);
+                dispatch.raw_origin = (target.origin.0 as f32, target.origin.1 as f32);
+                let gesture = dispatch.inject_motion_frame(
+                    target.token,
+                    action,
+                    down_time,
+                    event_time,
+                    &local,
+                );
+                dispatch.raw_origin = (0.0, 0.0);
+                gesture.map_err(|err| (err, false))?
+            };
             *pinned_target = Some((target.token, target.origin));
             ((target.token, target.origin), local, gesture)
         } else {

@@ -1,0 +1,71 @@
+version: 1
+name: a11y-overlay-basic
+description: >-
+  The overlay service's windows are real windows above the inspected app: the
+  window list names two accessibility overlays owned by the service's process
+  over the app's window, a tap on the bubble reaches the service and not the
+  app, and a tap outside the bubble goes through to the app.
+app: fixtures/build/apps/a11y-target.apk
+extra_apks:
+  - fixtures/build/apps/a11y-bubble.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+expectation: pass
+budgets: {memory_mib: 1536, wall_ms: 240000}
+services:
+  - id: accessibility
+    profile: real
+    config:
+      enable: []
+steps:
+  - launch: {activity: dev.acos.fixtures.a11ytarget/.MainActivity, clear_state: true}
+  - service_ctl:
+      module: accessibility
+      op: status
+      expect:
+        id: accessibility
+        op: status
+        value: {enabled: false, service_bound: false, bound_services: [], not_bound: []}
+  - service_ctl:
+      module: accessibility
+      op: enable
+      args: {"services": ["dev.acos.fixtures.a11ybubble/.BubbleService"]}
+  - assert_log:
+      tag: ACOSOVL
+      patterns:
+        - "bubble_added type=2032 token=set"
+      timeout_ms: 90000
+  - wait: {ms: 2500}
+  - service_ctl:
+      module: accessibility
+      op: status
+      expect:
+        id: accessibility
+        op: status
+        value:
+          service_bound: true
+          bound_services: [dev.acos.fixtures.a11ybubble/.BubbleService]
+          not_bound: []
+          windows:
+            - {type: 4, process: 1, touchable: true, focusable: false, package: dev.acos.fixtures.a11ybubble}
+            - {type: 4, process: 1, touchable: true, focusable: false, package: dev.acos.fixtures.a11ybubble}
+            - {type: 1, process: 0, touchable: true, focusable: true, focused: true, package: dev.acos.fixtures.a11ytarget}
+  - tap: {x: 120, y: 508, settle: content, settle_timeout_ms: 8000, expect_change: false}
+  - assert_log:
+      tag: ACOSOVL
+      patterns:
+        - "bubble_down raw=120,508"
+        - "bubble_tap"
+      timeout_ms: 60000
+  - assert_text:
+      selector: {id: touch_count}
+      text: {exact: "target touches=0"}
+  - tap: {x: 540, y: 700, settle: content, settle_timeout_ms: 8000}
+  - assert_text:
+      selector: {id: touch_count}
+      text: {exact: "target touches=1"}
+      timeout_ms: 20000

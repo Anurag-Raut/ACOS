@@ -75,6 +75,8 @@ pub struct A11yWindow {
     /// The window is the active one (AOSP: the focused one while no touch
     /// interaction is in progress).
     pub active: bool,
+    /// The raw `LayoutParams.flags` the window was added with.
+    pub flags: i32,
 }
 
 /// One interaction request relayed to an app's
@@ -370,6 +372,11 @@ pub struct A11yWindowChange {
     /// `AccessibilityEvent.WINDOWS_CHANGE_*` mask.
     pub changes: i32,
 }
+
+/// `WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE`.
+const FLAG_NOT_FOCUSABLE: i32 = 0x8;
+/// `WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE`.
+const FLAG_NOT_TOUCHABLE: i32 = 0x10;
 
 /// Keep the event log bounded; an always-on UI sends thousands of events.
 const MAX_EVENTS: usize = 256;
@@ -830,6 +837,10 @@ impl A11yState {
                 serde_json::json!({"type": t, "count": n})
             }).collect::<Vec<_>>(),
             "service_bound": self.bound_service.is_some(),
+            "bound_services": self.bound_service.iter().map(|b| b.component.clone()).collect::<Vec<_>>(),
+            "not_bound": self.not_bound_services().into_iter().map(|(component, reason)| {
+                serde_json::json!({"component": component, "reason": reason})
+            }).collect::<Vec<_>>(),
             "windows": self.window_list_readonly().into_iter().map(|w| serde_json::json!({
                 "id": w.id,
                 "window": format!("{:#x}", w.window),
@@ -838,6 +849,10 @@ impl A11yState {
                 "bounds": [w.frame.0, w.frame.1, w.frame.2, w.frame.3],
                 "focused": w.focused,
                 "active": w.active,
+                "flags": w.flags,
+                "touchable": w.flags & FLAG_NOT_TOUCHABLE == 0,
+                "focusable": w.flags & FLAG_NOT_FOCUSABLE == 0,
+                "process": crate::atms::process_tag_of(w.window),
                 "package": w.package,
                 "connection": w.connection.map(|c| format!("{c:#x}")),
             })).collect::<Vec<_>>(),
@@ -923,7 +938,7 @@ impl A11yState {
             let wms = windows
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let entries: Vec<(u64, i32, (i32, i32, i32, i32))> = wms
+            let entries: Vec<(u64, i32, i32, (i32, i32, i32, i32))> = wms
                 .wm
                 .layer_stack()
                 .ordered()
@@ -932,6 +947,7 @@ impl A11yState {
                     (
                         entry.window,
                         entry.type_,
+                        entry.flags,
                         (
                             entry.frame.left,
                             entry.frame.top,
@@ -946,7 +962,7 @@ impl A11yState {
         let count = i32::try_from(entries.len()).unwrap_or(i32::MAX);
         let mut out = Vec::with_capacity(entries.len());
         // `ordered()` is bottom-first; AOSP reports topmost first.
-        for (index, (window, type_, frame)) in entries.into_iter().rev().enumerate() {
+        for (index, (window, type_, flags, frame)) in entries.into_iter().rev().enumerate() {
             let id = self.window_id_for(window);
             let record = self.connections.iter().find(|c| c.window == window);
             let is_focused = focused == Some(window);
@@ -960,6 +976,7 @@ impl A11yState {
                 frame,
                 focused: is_focused,
                 active: is_focused,
+                flags,
             });
         }
         out
@@ -1033,7 +1050,7 @@ impl A11yState {
             let wms = windows
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let entries: Vec<(u64, i32, (i32, i32, i32, i32))> = wms
+            let entries: Vec<(u64, i32, i32, (i32, i32, i32, i32))> = wms
                 .wm
                 .layer_stack()
                 .ordered()
@@ -1042,6 +1059,7 @@ impl A11yState {
                     (
                         entry.window,
                         entry.type_,
+                        entry.flags,
                         (
                             entry.frame.left,
                             entry.frame.top,
@@ -1055,7 +1073,7 @@ impl A11yState {
         };
         let count = i32::try_from(entries.len()).unwrap_or(i32::MAX);
         let mut out = Vec::with_capacity(entries.len());
-        for (index, (window, type_, frame)) in entries.into_iter().rev().enumerate() {
+        for (index, (window, type_, flags, frame)) in entries.into_iter().rev().enumerate() {
             let id = self
                 .window_ids
                 .iter()
@@ -1074,6 +1092,7 @@ impl A11yState {
                 frame,
                 focused: is_focused,
                 active: is_focused,
+                flags,
             });
         }
         out
@@ -1104,6 +1123,23 @@ impl A11yState {
             self.interactions.remove(0);
         }
         self.interactions.push(interaction);
+    }
+
+    /// The enabled services this session does not bind, each with the reason.
+    ///
+    /// ACOS binds one accessibility service per session (the first enabled
+    /// one); every further enabled service is reported here instead of being
+    /// ignored, so an agent never reads a half-bound set as a bound one.
+    #[must_use]
+    pub fn not_bound_services(&self) -> Vec<(String, &'static str)> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        self.enabled_services
+            .iter()
+            .skip(1)
+            .map(|component| (component.clone(), "single-service limit"))
+            .collect()
     }
 
     /// The accessibility services the **installed package** declares.
