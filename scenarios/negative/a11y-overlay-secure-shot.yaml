@@ -32,7 +32,6 @@ steps:
         - "connected class=BubbleService"
         - "bubble_added type=2032 token=set"
       timeout_ms: 90000
-  - wait: {ms: 2500}
   - tap: {selector: {id: open_secure}}
   - wait_for: {selector: {text: {exact: "secure-target"}}, timeout_ms: 30000}
   - wait: {ms: 1500}

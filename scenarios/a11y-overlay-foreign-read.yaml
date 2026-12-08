@@ -37,7 +37,6 @@ steps:
         - "connected class=BubbleService"
         - "bubble_added type=2032 token=set"
       timeout_ms: 90000
-  - wait: {ms: 2500}
   - service_ctl:
       module: accessibility
       op: status

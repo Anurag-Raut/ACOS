@@ -34,7 +34,6 @@ steps:
       patterns:
         - "bubble_added type=2032 token=set"
       timeout_ms: 90000
-  - wait: {ms: 2500}
   - tap: {x: 120, y: 508, settle: content, settle_timeout_ms: 8000, expect_change: false}
   - assert_log:
       tag: ACOSOVL

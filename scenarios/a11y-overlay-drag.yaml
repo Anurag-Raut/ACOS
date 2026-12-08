@@ -31,7 +31,6 @@ steps:
       patterns:
         - "bubble_added type=2032 token=set"
       timeout_ms: 90000
-  - wait: {ms: 2500}
   - swipe:
       from: {x: 120, y: 508}
       to: {x: 520, y: 808}

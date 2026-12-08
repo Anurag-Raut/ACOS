@@ -1,6 +1,7 @@
 # Accessibility overlay windows (`TYPE_ACCESSIBILITY_OVERLAY`) plan
 
-Status: **spec only**, owner decisions open (section 10). Roadmap item: Tier 3 #8 (`docs/ROADMAP.md`).
+Status: **implemented** (OV0-OV8 and OV10, owner decisions Q1-Q4 all A, section 10; OV9, the Gaten
+scenarios, is not built, see section 14). Roadmap item: Tier 3 #8 (`docs/ROADMAP.md`).
 Written 2026-12-07 against `origin/main` 68d3d5b3a by reading code, tests, scenarios and the
 checked-in handoff reports. **Nothing here was re-run**: no ART session, no build. Every
 "works today" claim cites the test or scenario that pins it and the handoff report that measured
@@ -400,3 +401,41 @@ slices, OV3 the only uncertain one); **L** if OV3 requires binder-peer changes.
   `results/handoff/GATENBOOT2/README.md` §6 for the exact command).
 - After editing this doc: `cargo test -p acos-mcp --test documentation_args`,
   `tools/verify/check-layout.sh`.
+
+## 14. As built (deviations from this plan, measured)
+
+- **OV3 spike: cross-process callbacks work on the existing peer.** A service in package A
+  (`extra_apks`, its process started by the bind alone) reads package B's windows: window list, a
+  601-node tree walked node by node, a 100-node text search (about 52 KiB in one reply) and the
+  screenshot. No peer or driver change was needed; the work was the spawn request on bind
+  (`ProcessSpawnRequest` with reason `bindService`, drained also on control and idle turns of the
+  serve loop), the retry at `attachApplication`, and reading the service's
+  `<accessibility-service>` block from **its own** APK (it read the primary's before).
+- **One real transport limit:** the guest binder driver and the peer refuse a transaction above
+  256 KiB (`E3G_MAX_FRAME` / `MAX_FRAME`). A text search that matches 600 nodes answers one 315 KiB
+  list; the target cannot send it and the service times out after 5 s. Pinned by the negative
+  `a11y-overlay-oversized-reply`; the fix is a larger frame plus socket buffers (host `wmem_max`
+  dependent) or fragmentation, and is not part of this feature.
+- **Events:** the old decoder read the `writeTypedObject` presence marker as the event type. The
+  real event bytes are now kept (up to 64 KiB, no binder objects), filtered with AOSP's
+  `wantsEventLocked` and delivered with the connection id patched; a service without
+  `canRetrieveWindowContent` gets the source cleared. `notificationTimeout` coalescing is not
+  modelled. `TYPE_NOTIFICATION_STATE_CHANGED` is built by `system.notifications` from the real
+  `Notification` payload.
+- **Observation:** the UI tree and `assert_windows` come from the foreground process's probe, so a
+  service process's overlay is not in them; scenarios read `status.windows[]` (host truth, with
+  `process`, `flags`, `touchable`, `focusable`) and use `settle: content` for taps and swipes on such
+  an overlay (strict settle waits for a draw in the foreground process).
+- **Input (G6):** `MotionEvent.getRawX/getRawY` were window-local; they are display coordinates now
+  (the window transform keeps the local point). A handler that relayouts on every `MOVE` makes the
+  guest batch the stream and keeps only the first sample's position (the pointer axes read as
+  zero in this image, the position rides in the transform); the fixture moves its window on `UP`.
+  The "overlay takes input a moment later" wait (`wait: 2500` in the Gaten scenario) is not
+  needed for a service process's overlay: three runs tapped the bubble right after its
+  `bubble_added` log line and the tap reached it every time (a measurement of this fixture, not a
+  proof for Gaten's in-process bubble).
+- **Not done:** the end-to-end `BadTokenException` negative. A rejected overlay add from an
+  activity context reaches the app as a `NullPointerException` thrown between the add reply and
+  the result check in `ViewRootImpl.setView` (root cause not found; the host-side refusal is pinned
+  by `tests/moda11y5_overlay.rs`). OV9 (Gaten scenarios) needs a refreshed APK and the red
+  `gaten-bubble-overlay` fixed first.
