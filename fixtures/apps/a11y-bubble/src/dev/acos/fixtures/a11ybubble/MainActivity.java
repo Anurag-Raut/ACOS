@@ -34,6 +34,7 @@ public class MainActivity extends Activity {
                 result = "no_token added=true";
             } catch (Throwable failure) {
                 result = "no_token added=false error=" + failure.getClass().getSimpleName();
+                Log.i(BubbleService.TAG, "no_token trace " + Log.getStackTraceString(failure));
             }
             Log.i(BubbleService.TAG, result);
             status.setText(result);

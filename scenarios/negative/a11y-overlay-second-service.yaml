@@ -1,0 +1,38 @@
+version: 1
+name: negative-a11y-overlay-second-service
+description: >-
+  The claim that both enabled services are bound must never pass: the session
+  binds one, and the second is reported as not bound.
+app: fixtures/build/apps/a11y-target.apk
+extra_apks:
+  - fixtures/build/apps/a11y-bubble.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 1536, wall_ms: 240000}
+services:
+  - id: accessibility
+    profile: real
+    config:
+      enable: []
+steps:
+  - launch: {activity: dev.acos.fixtures.a11ytarget/.MainActivity, clear_state: true}
+  - service_ctl:
+      module: accessibility
+      op: enable
+      args: {"services": ["dev.acos.fixtures.a11ybubble/.BubbleService", "dev.acos.fixtures.a11ybubble/.NoCapService"]}
+  - assert_log:
+      tag: ACOSOVL
+      patterns:
+        - "connected class=BubbleService"
+      timeout_ms: 90000
+  - assert_log:
+      tag: ACOSOVL
+      patterns:
+        - "connected class=NoCapService"
+      timeout_ms: 15000

@@ -143,15 +143,13 @@ public class BubbleService extends AccessibilityService {
                     if (!dragging && Math.abs(dx) + Math.abs(dy) > 24f) {
                         dragging = true;
                     }
-                    if (dragging) {
-                        bubbleParams.x = startX + (int) dx;
-                        bubbleParams.y = startY + (int) dy;
-                        windowManager.updateViewLayout(bubble, bubbleParams);
-                    }
                     return true;
                 }
                 case MotionEvent.ACTION_UP:
                     if (dragging) {
+                        bubbleParams.x = startX + (int) (event.getRawX() - downX);
+                        bubbleParams.y = startY + (int) (event.getRawY() - downY);
+                        windowManager.updateViewLayout(bubble, bubbleParams);
                         Log.i(TAG, "bubble_drag_end x=" + bubbleParams.x + " y=" + bubbleParams.y);
                     } else {
                         Log.i(TAG, "bubble_tap");

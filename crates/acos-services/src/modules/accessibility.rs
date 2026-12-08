@@ -21,23 +21,55 @@
 //! | `addClient` | a client id plus the oneway `setState(int)` the app needs to make `isEnabled()` true |
 //! | `getInstalledAccessibilityServiceList` | the configured services as `AccessibilityServiceInfo` (the install happens after module attach) |
 //! | `getEnabledAccessibilityServiceList` | the same list when the module is enabled, empty otherwise |
-//! | `sendAccessibilityEvent` | recorded (type + time, bounded log) — decoded by `codec::read_args_override` because the event parcel has no codec |
+//! | `sendAccessibilityEvent` | the event is recorded (type, time, delivered or the reason it was not) and relayed to the bound service (`a11y_event`) |
 //! | `addAccessibilityInteractionConnection` | recorded (window, connection, package) |
 //! | `removeAccessibilityInteractionConnection` | removes the record |
 //! | `interrupt` | recorded |
 //!
-//! # Honest limits (this is the first slice)
+//! # What a bound service gets
 //!
-//! The service is **not bound** yet. AOSP's `AccessibilityManagerService` binds
-//! the app's `AccessibilityService` and calls
-//! `IAccessibilityServiceClient.init(IAccessibilityServiceConnection, ...)`;
-//! ACOS's ART path has no system-initiated bind (`IApplicationThread.scheduleBindService`
-//! delivery plus `IActivityManager.publishService` plus the connection surface
-//! and the interaction-connection round trip). The module says so in its report
-//! (`service_bound: false`) instead of pretending `onServiceConnected` ran.
-//! `takeScreenshot`, `dispatchGesture` and `performGlobalAction` are therefore
-//! not reachable from a service yet either; the module refuses them with a
-//! structured error naming the missing bind, never a silent success.
+//! The enable set (`Settings.Secure`) drives a real system-initiated bind
+//! (`a11y_bind`): `scheduleCreateService` + `scheduleBindService`, the app's
+//! `publishService`, then `IAccessibilityServiceClient.init(connection,
+//! connectionId, windowToken)`, so `onServiceConnected` runs in the app. The
+//! service may live in **any installed package**: when its package has no
+//! process the bind starts one (a service process, no activity) and the create +
+//! bind follow at attach, as `ActivityManagerService` does.
+//!
+//! * **Windows and nodes.** `getWindows`, `getRootInActiveWindow`, the node
+//!   queries and `performAccessibilityAction` are relayed to the window's own
+//!   `IAccessibilityInteractionConnection`, in this process or another one, gated
+//!   by the capabilities the service's `<accessibility-service>` block declares.
+//! * **Events.** The events the apps send are filtered on the host with AOSP's
+//!   rules (event types, package names, importance, data sensitivity, the cache
+//!   exception) and delivered with the service's connection id; the
+//!   notifications module builds `TYPE_NOTIFICATION_STATE_CHANGED`. `list_events`
+//!   and `status` say what was delivered and why anything was not.
+//! * **Overlays.** The service owns the `TYPE_ACCESSIBILITY_OVERLAY` window token
+//!   (`init`'s third argument); WMS refuses that window type on any other token.
+//! * **Screenshots and gestures.** `takeScreenshot` (composited frame, 333 ms
+//!   interval, `FLAG_SECURE` refusal) and paced `dispatchGesture`.
+//!
+//! # Honest limits
+//!
+//! * One service is bound per session (the first enabled one); every further
+//!   enabled service is listed in `status.not_bound`.
+//! * `performGlobalAction` is served for BACK (a real key on the focused window);
+//!   HOME, RECENTS and NOTIFICATIONS are refused with the system app they need.
+//!   The `global_action` control op never performs anything: it refuses with the
+//!   reason.
+//! * `notificationTimeout` coalescing is not modelled: events are delivered at
+//!   once. An app event that carries binder objects (a `Notification` posted by an
+//!   app, not by the notifications module) is counted `unsupported_payload`.
+//! * A binder transaction is at most 256 KiB (`MAX_FRAME`): a single node-list
+//!   answer above that is lost and the service times out (a text search that
+//!   matches hundreds of nodes). Smaller answers, and trees walked node by node,
+//!   cross processes.
+//! * `enable` is a settings write, as `adb shell settings put` would be, not the
+//!   Settings consent screen.
+//! * The UI tree and `assert_windows` describe the foreground process; windows a
+//!   service process owns are read from `status.windows` (`process`, `flags`,
+//!   `touchable`, `focusable`).
 
 use std::sync::{Arc, Mutex};
 
@@ -69,11 +101,11 @@ const CONTROL_OPS: [ControlOp; 5] = [
     },
     ControlOp {
         name: "global_action",
-        args: "{\"action\": \"BACK\"|\"HOME\"|\"RECENTS\"|\"NOTIFICATIONS\"} — performed through the session's input path",
+        args: "{\"action\": \"BACK\"|\"HOME\"|\"RECENTS\"|\"NOTIFICATIONS\"} — always refuses with the reason and performs nothing; a bound service's own performGlobalAction(BACK) is the one that presses Back",
     },
     ControlOp {
         name: "status",
-        args: "none — the module's full honest state (enabled, connections, event counts)",
+        args: "none — the module's full honest state: enabled and bound services, not_bound (single-service limit), windows (process, flags, touchable, focusable), delivered and dropped event counters, screenshots, gestures, unsupported",
     },
 ];
 
@@ -81,7 +113,7 @@ fn manifest_ref() -> &'static ModuleManifest {
     static MANIFEST: ModuleManifest = ModuleManifest {
         id: MODULE_ID,
         version: "0.1.0",
-        summary: "AccessibilityManagerService state: enable services via secure settings, client state, event/interaction records (service binding not yet)",
+        summary: "AccessibilityManagerService: enable services via secure settings, bind one service (any installed package), relay app events and window/node reads, overlay token, screenshots and gestures",
         services: &[ServiceProvide {
             name: "accessibility",
             descriptor: "android.view.accessibility.IAccessibilityManager",
@@ -374,6 +406,8 @@ impl Module for AccessibilityModule {
                             .into()
                     } else if !state.enabled {
                         "accessibility is off, so no service is bound".into()
+                    } else if let Some(component) = &state.awaiting_process {
+                        format!("{component}'s process was requested and has not attached yet; the create + bind follow at attach")
                     } else {
                         "no bind yet: it starts when the app's AccessibilityManager calls addClient and attachApplication named its IApplicationThread"
                             .into()
@@ -383,7 +417,7 @@ impl Module for AccessibilityModule {
             report.details = Some(details);
             if self.profile.is_attached() {
                 report.reason = Some(
-                    "real: settings, client state, service lists, event and interaction records, system-initiated bind (scheduleCreateService + scheduleBindService -> publishService -> IAccessibilityServiceClient.init); the interaction surface (getWindows, node queries, gestures, screenshot) is not implemented yet"
+                    "real: settings, client state, service lists, system-initiated bind of one service (starting its process when needed), window and node reads, app and notification events, overlay token, paced gestures and screenshots; extra enabled services are reported not_bound"
                         .into(),
                 );
             }

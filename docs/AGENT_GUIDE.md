@@ -988,6 +988,70 @@ session's artifacts (`<artifacts>/screenshots/`), so it is reachable from any cw
 On a placeholder frame (window exists, app content never mounted) the answer is
 `NO_FRESH_FRAME`, never a splash PNG presented as the app.
 
+### Accessibility services and overlays (`accessibility`)
+
+The `accessibility` module is `off` by default and costs nothing then: the app's
+`AccessibilityManager.isEnabled()` is false, so apps send no accessibility events
+and register no interaction connection. Attach it (`real`, `hot`) and **enable**
+a service, which is what the Settings switch does (a `Settings.Secure` write, not
+the consent screen), and the module binds it like `AccessibilityManagerService`:
+the service's `onServiceConnected` runs in the app, and it may live in **any
+installed package**. A service whose package has no process gets one from the
+bind alone (a service process, no activity), so a service in an `extra_apks`
+package reading the app under test is the normal two-package case.
+
+```
+services: [{id: accessibility, profile: real, config: {enable: []}}]
+acos_service_ctl {"module": "accessibility", "op": "enable",
+                  "args": {"services": ["pkg.of.service/.MyAccessibilityService"]}}
+acos_service_ctl {"module": "accessibility", "op": "status"}
+acos_service_ctl {"module": "accessibility", "op": "list_events", "args": {"type": 32}}
+acos_service_ctl {"module": "accessibility", "op": "disable"}
+```
+
+What a bound service gets, and how to see it:
+
+* **Overlay windows.** `TYPE_ACCESSIBILITY_OVERLAY` is accepted only on the token
+  the bind handed the service (`init`); any other context gets
+  `BadTokenException`. Overlays sit above apps (layer 31) and a tap goes to the
+  topmost touchable window under the point, so a tap on a bubble reaches the
+  service and a tap beside it reaches the app. `status.windows[]` lists every
+  window of the session with `type` (4 = accessibility overlay), `process`
+  (which guest process owns it), `flags`, `touchable`, `focusable`, `bounds`.
+  `assert_windows` and the UI tree describe the **foreground process only**: the
+  overlay of a service process is read from `status.windows[]`.
+* **Reading other apps.** `getWindows()`, `getRootInActiveWindow()`, node
+  queries and `performAccessibilityAction` go to the window's own interaction
+  connection, in the same or in another process, gated by the capabilities the
+  service declares (`canRetrieveWindowContent` plus
+  `flagRetrieveInteractiveWindows` for the window list). A service without them
+  gets the AOSP refusal (an empty window list, `null` nodes), never the data.
+  A single answer larger than 256 KiB (a text search matching hundreds of nodes)
+  is lost and the service times out; walking the tree node by node is not.
+* **Events.** The events apps send reach `onAccessibilityEvent` after AOSP's
+  filter (event-type mask, package names, importance, data sensitivity), with the
+  service's connection id. `system.notifications` builds
+  `TYPE_NOTIFICATION_STATE_CHANGED` for the notifications it posts. `list_events`
+  rows say `delivered` or `dropped_by` (`not_bound`, `event_types`,
+  `package_names`, `not_important`, `data_sensitive`, `unsupported_payload`,
+  `malformed`), and `{"type": T}` adds `for_type {seen, any_delivered,
+  dropped_by}`. `notificationTimeout` coalescing is not modelled: events arrive at
+  once.
+* **Screenshots and gestures.** `takeScreenshot` returns the composited frame
+  (333 ms between requests; a `FLAG_SECURE` window answers the secure-window
+  error code) and `dispatchGesture` is paced over the stroke's own timeline.
+* **One service.** The first enabled service binds; every further one is listed
+  in `status.not_bound` with `reason: "single-service limit"`.
+* **Refused, not faked.** `performGlobalAction` presses Back; HOME, RECENTS and
+  NOTIFICATIONS are refused naming the system app they need. The `global_action`
+  control op always refuses with that reason.
+
+Pitfalls: tapping or swiping on an overlay owned by a service process cannot be
+settled by the app's own draw, so give such a step `settle: content`; a handler
+that re-lays the overlay out on every `MOVE` makes the guest batch the stream and
+only the first sample's position survives, so move the window on `ACTION_UP` (or
+read `getRawX()` at `UP`).
+
 ### React Native Metro dev loop (`dev_server`, `assert_tree`, `assert_js_error`)
 
 A scenario can drive a **run-owned** host Metro server alongside a debug React
