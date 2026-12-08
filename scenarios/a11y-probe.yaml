@@ -197,6 +197,11 @@ steps:
         - "screenshot_result kind=display status=4"
         - "screenshot_result kind=secure status=6"
         - "screenshot_pixel unavailable=hardware_bitmap_needs_egl"
+      # The secure-window request is the probe's last step: it runs on the
+      # service's own worker, after the gestures, so the line is a wait, not a
+      # sample (the app's events now reach the service, which shifts the probe's
+      # timeline by a few hundred ms).
+      timeout_ms: 30000
   # A11YPACE: this tap's effect is *asynchronous* — the button's listener hands
   # `performGlobalAction` to the probe's own worker thread (`a11y-back`), the
   # host publishes the BACK key when that call arrives, and the guest's main

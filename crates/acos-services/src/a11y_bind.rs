@@ -259,6 +259,15 @@ pub fn plan_bind(state: &mut A11yState) -> Result<Vec<PendingDelivery>> {
                 "no installed package declares the service {component}"
             )));
         }
+        // The session's own app always has a process (it is the launch), and
+        // its bind waits for the app's own `addClient`, which comes after its
+        // first window: a bind planned at attach would create the service in the
+        // middle of the launch. Only another package needs a process started.
+        if state.is_primary_package(package) {
+            return Err(rejected(format!(
+                "no IApplicationThread yet for {package}: attachApplication has not arrived, so the bind has no target"
+            )));
+        }
         state.awaiting_process = Some(component.clone());
         if !state
             .spawn_requested
