@@ -61,10 +61,11 @@
 //! * `notificationTimeout` coalescing is not modelled: events are delivered at
 //!   once. An app event that carries binder objects (a `Notification` posted by an
 //!   app, not by the notifications module) is counted `unsupported_payload`.
-//! * A binder transaction is at most 256 KiB (`MAX_FRAME`): a single node-list
-//!   answer above that is lost and the service times out (a text search that
-//!   matches hundreds of nodes). Smaller answers, and trees walked node by node,
-//!   cross processes.
+//! * A binder transaction is at most Android's buffer (about 1 MiB, half for a
+//!   one-way one): bigger frames cross the socket as fragments, and a transaction
+//!   over the limit fails with `TransactionTooLargeException` on the sender, as on
+//!   a device. A service reading a screen whose node list is bigger than that
+//!   still times out (the target's callback is one-way).
 //! * `enable` is a settings write, as `adb shell settings put` would be, not the
 //!   Settings consent screen.
 //! * The UI tree and `assert_windows` describe the foreground process; windows a

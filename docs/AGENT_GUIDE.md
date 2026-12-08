@@ -1026,8 +1026,10 @@ What a bound service gets, and how to see it:
   service declares (`canRetrieveWindowContent` plus
   `flagRetrieveInteractiveWindows` for the window list). A service without them
   gets the AOSP refusal (an empty window list, `null` nodes), never the data.
-  A single answer larger than 256 KiB (a text search matching hundreds of nodes)
-  is lost and the service times out; walking the tree node by node is not.
+  A binder transaction is limited as on Android (about 1 MiB, half of that
+  one-way): a 315 KiB node list crosses processes, a bigger one fails on the
+  sender with `TransactionTooLargeException` and a service waiting for it times
+  out after 5 s, exactly as on a device.
 * **Events.** The events apps send reach `onAccessibilityEvent` after AOSP's
   filter (event-type mask, package names, importance, data sensitivity), with the
   service's connection id. `system.notifications` builds

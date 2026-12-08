@@ -86,6 +86,20 @@
 
 #define BINDER_VM_SIZE (1024 * 1024 - 2 * 4096)
 #define E3G_MAX_FRAME (256 * 1024)
+// A transaction bigger than one message is sent as fragments (see
+// `acos_binder_peer::protocol`): the first message keeps the header with the
+// total sizes and `E3G_F_FRAG` ORed into its type, the rest are
+// `E3G_F_FRAG_NEXT`. One message never exceeds the socket send buffer
+// (`net.core.wmem_max`, 208 KiB on a stock host).
+#define E3G_MAX_SINGLE (128 * 1024)
+#define E3G_FRAG_CHUNK (128 * 1024)
+#define E3G_F_FRAG 0x100u
+#define E3G_F_FRAG_NEXT 0x200u
+// Android's binder buffer (1 MiB less two pages) less this driver's own page and
+// alignment slack; a one-way transaction may use half of it, as in the kernel.
+// A bigger one is `BR_FAILED_REPLY` (`TransactionTooLargeException` in Java).
+#define E3G_MAX_TXN (1024 * 1024 - 3 * 4096 - 64)
+#define E3G_MAX_TXN_ONEWAY ((E3G_MAX_TXN / 2) & ~7)
 #define E3G_MAX_FD 16
 #define E3G_MAX_SLOT 32
 // A session registers one local node per callback object (the tail-probe
@@ -1030,36 +1044,17 @@ static int xform_objects(uint8_t* data, size_t dsize, uint8_t* offs, size_t osiz
 #include "txn_heap.h"
 
 // -------------------------------------------------------------- socket frames
-static int send_frame(uint32_t type, uint32_t seq, uint32_t code, uint32_t flags, uint64_t target,
-                      const void* data, size_t dsize, const void* offs, size_t osize, int* fds,
-                      int nfds) {
-    struct fhdr h = {0};
-    h.type = type;
-    h.seq = seq;
-    h.code = code;
-    h.flags = flags;
-    h.target = target;
-    h.data_size = dsize;
-    h.offsets_size = osize;
-    // v4: this driver's own identity. The guest's `getpid()` is namespace-local
-    // (`--unshare-pid`) and its euid is the sandbox uid, so the peer derives the
-    // caller from the accepted socket and the activity manager instead; these
-    // fields are evidence/diagnostics, never the peer's source of truth.
-    h.sender_pid = (uint32_t)getpid();
-    h.sender_euid = (uint32_t)geteuid();
-    struct iovec iov[3];
+static pthread_mutex_t g_send_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static int send_message(struct fhdr* h, const void* body, size_t blen, int* fds, int nfds) {
+    struct iovec iov[2];
     int niov = 0;
-    iov[niov].iov_base = &h;
-    iov[niov].iov_len = sizeof(h);
+    iov[niov].iov_base = h;
+    iov[niov].iov_len = sizeof(*h);
     niov++;
-    if (dsize) {
-        iov[niov].iov_base = (void*)data;
-        iov[niov].iov_len = dsize;
-        niov++;
-    }
-    if (osize) {
-        iov[niov].iov_base = (void*)offs;
-        iov[niov].iov_len = osize;
+    if (blen) {
+        iov[niov].iov_base = (void*)body;
+        iov[niov].iov_len = blen;
         niov++;
     }
     struct msghdr msg = {0};
@@ -1085,6 +1080,97 @@ static int send_frame(uint32_t type, uint32_t seq, uint32_t code, uint32_t flags
         return -1;
     }
     return 0;
+}
+
+static int send_frame(uint32_t type, uint32_t seq, uint32_t code, uint32_t flags, uint64_t target,
+                      const void* data, size_t dsize, const void* offs, size_t osize, int* fds,
+                      int nfds) {
+    struct fhdr h = {0};
+    h.type = type;
+    h.seq = seq;
+    h.code = code;
+    h.flags = flags;
+    h.target = target;
+    h.data_size = dsize;
+    h.offsets_size = osize;
+    // v4: this driver's own identity. The guest's `getpid()` is namespace-local
+    // (`--unshare-pid`) and its euid is the sandbox uid, so the peer derives the
+    // caller from the accepted socket and the activity manager instead; these
+    // fields are evidence/diagnostics, never the peer's source of truth.
+    h.sender_pid = (uint32_t)getpid();
+    h.sender_euid = (uint32_t)geteuid();
+    if (dsize + osize > E3G_MAX_TXN) {
+        WARN("transaction too large (%zu/%zu)", dsize, osize);
+        return -1;
+    }
+    // One lock for every send: the fragments of one frame must stay together.
+    pthread_mutex_lock(&g_send_mu);
+    int rc;
+    if (dsize + osize <= E3G_MAX_SINGLE) {
+        struct iovec iov[3];
+        int niov = 0;
+        iov[niov].iov_base = &h;
+        iov[niov].iov_len = sizeof(h);
+        niov++;
+        if (dsize) {
+            iov[niov].iov_base = (void*)data;
+            iov[niov].iov_len = dsize;
+            niov++;
+        }
+        if (osize) {
+            iov[niov].iov_base = (void*)offs;
+            iov[niov].iov_len = osize;
+            niov++;
+        }
+        struct msghdr msg = {0};
+        msg.msg_iov = iov;
+        msg.msg_iovlen = (size_t)niov;
+        char cbuf[CMSG_SPACE(sizeof(int) * E3G_MAX_FD)];
+        memset(cbuf, 0, sizeof(cbuf));
+        if (nfds > 0) {
+            msg.msg_control = cbuf;
+            msg.msg_controllen = CMSG_SPACE(sizeof(int) * (size_t)nfds);
+            struct cmsghdr* c = CMSG_FIRSTHDR(&msg);
+            c->cmsg_level = SOL_SOCKET;
+            c->cmsg_type = SCM_RIGHTS;
+            c->cmsg_len = CMSG_LEN(sizeof(int) * (size_t)nfds);
+            memcpy(CMSG_DATA(c), fds, sizeof(int) * (size_t)nfds);
+        }
+        ssize_t n;
+        do {
+            n = sendmsg(g.sock, &msg, MSG_NOSIGNAL);
+        } while (n < 0 && errno == EINTR);
+        if (n < 0) WARN("sendmsg failed: %s", strerror(errno));
+        rc = n < 0 ? -1 : 0;
+    } else {
+        size_t total = dsize + osize;
+        uint8_t* payload = malloc(total);
+        if (payload == NULL) {
+            pthread_mutex_unlock(&g_send_mu);
+            WARN("fragment buffer allocation failed (%zu bytes)", total);
+            return -1;
+        }
+        if (dsize) memcpy(payload, data, dsize);
+        if (osize) memcpy(payload + dsize, offs, osize);
+        rc = 0;
+        for (size_t sent = 0; sent < total && rc == 0;) {
+            size_t chunk = total - sent < E3G_FRAG_CHUNK ? total - sent : E3G_FRAG_CHUNK;
+            if (sent == 0) {
+                struct fhdr first = h;
+                first.type = type | E3G_F_FRAG;
+                rc = send_message(&first, payload, chunk, fds, nfds);
+            } else {
+                struct fhdr next = {0};
+                next.type = E3G_F_FRAG_NEXT;
+                next.data_size = chunk;
+                rc = send_message(&next, payload + sent, chunk, NULL, 0);
+            }
+            sent += chunk;
+        }
+        free(payload);
+    }
+    pthread_mutex_unlock(&g_send_mu);
+    return rc;
 }
 
 static int read_full(int fd, void* buf, size_t n) {
@@ -1139,7 +1225,8 @@ static void* reader_main(void* arg) {
             return NULL;
         }
         memcpy(&h, buf, sizeof(h));
-        if (h.data_size + h.offsets_size + sizeof(h) > (uint64_t)n) {
+        int fragmented = (h.type & E3G_F_FRAG) != 0;
+        if (!fragmented && h.data_size + h.offsets_size + sizeof(h) > (uint64_t)n) {
             WARN("truncated frame: need %llu got %zd",
                  (unsigned long long)(h.data_size + h.offsets_size + sizeof(h)), n);
             return NULL;
@@ -1153,6 +1240,58 @@ static void* reader_main(void* arg) {
                 memcpy(fds, CMSG_DATA(c), sizeof(int) * (size_t)cnt);
                 nfds = cnt;
             }
+        }
+        if (fragmented) {
+            // The first message names the totals and carries the first chunk;
+            // the sender holds its send lock until the last one, so the next
+            // messages on this socket are this frame's continuation.
+            uint64_t total = h.data_size + h.offsets_size;
+            size_t have = (size_t)n - sizeof(h);
+            if (total > E3G_MAX_TXN || total <= E3G_MAX_SINGLE || have > total) {
+                WARN("bad fragmented frame: total %llu first chunk %zu",
+                     (unsigned long long)total, have);
+                return NULL;
+            }
+            uint8_t* acc = malloc((size_t)total + 16);
+            if (acc == NULL) {
+                WARN("fragment reassembly allocation failed (%llu bytes)",
+                     (unsigned long long)total);
+                return NULL;
+            }
+            memcpy(acc, buf + sizeof(h), have);
+            while (have < total) {
+                char ncbuf[CMSG_SPACE(sizeof(int) * E3G_MAX_FD)];
+                struct iovec niov = {buf, cap};
+                struct msghdr nmsg = {0};
+                nmsg.msg_iov = &niov;
+                nmsg.msg_iovlen = 1;
+                nmsg.msg_control = ncbuf;
+                nmsg.msg_controllen = sizeof(ncbuf);
+                ssize_t m;
+                do {
+                    m = recvmsg(g.sock, &nmsg, MSG_WAITALL);
+                } while (m < 0 && errno == EINTR);
+                struct fhdr nh;
+                if ((size_t)m < sizeof(nh)) {
+                    WARN("peer socket closed inside a fragmented frame (%zd)", m);
+                    free(acc);
+                    return NULL;
+                }
+                memcpy(&nh, buf, sizeof(nh));
+                if (nh.type != E3G_F_FRAG_NEXT || (size_t)m - sizeof(nh) != nh.data_size ||
+                    have + nh.data_size > total) {
+                    WARN("fragment out of sequence (type 0x%x, %llu bytes)", nh.type,
+                         (unsigned long long)nh.data_size);
+                    free(acc);
+                    return NULL;
+                }
+                memcpy(acc + have, buf + sizeof(nh), (size_t)nh.data_size);
+                have += (size_t)nh.data_size;
+            }
+            h.type &= ~E3G_F_FRAG;
+            dispatch_frame(h.type, &h, acc, fds, nfds);
+            free(acc);
+            continue;
         }
         dispatch_frame(h.type, &h, buf + sizeof(h), fds, nfds);
     }
@@ -1350,9 +1489,14 @@ static void driver_init(int fd) {
 static int emit_transaction(const struct binder_transaction_data* tr, int is_reply, uint32_t seq) {
     size_t dsize = (size_t)tr->data_size;
     size_t osize = (size_t)tr->offsets_size;
-    if (dsize + 16 > E3G_MAX_FRAME || osize > E3G_MAX_FRAME) {
-        WARN("transaction too large (%zu/%zu)", dsize, osize);
-        return -1;
+    // The kernel driver fails a transaction that does not fit the receiver's
+    // binder buffer with `BR_FAILED_REPLY` (`TransactionTooLargeException` for a
+    // parcel over 200 KiB), and a one-way one only gets half of that buffer.
+    size_t limit = (!is_reply && (tr->flags & TF_ONE_WAY)) ? E3G_MAX_TXN_ONEWAY : E3G_MAX_TXN;
+    if (dsize + osize > limit) {
+        WARN("FAILED_TRANSACTION: transaction too large (%zu data + %zu offsets, limit %zu)",
+             dsize, osize, limit);
+        return -2;
     }
     uint8_t* data = malloc(dsize + 16);
     uint8_t* offs = malloc(osize + 16);
@@ -1648,7 +1792,15 @@ static void handle_commands(const uint8_t* wbuf, size_t wsize) {
                     }
                     seq = T.reply_to_seq;
                     T.have_reply_to = 0;
-                    emit_transaction(&tr, 1, seq);
+                    if (emit_transaction(&tr, 1, seq) == -2) {
+                        // The caller is waiting for this reply: answer it with a
+                        // failure status, and fail the replier's own call.
+                        uint32_t status = (uint32_t)-2147483646;
+                        send_frame(F_REP, seq, status, TF_STATUS_CODE, 0, &status,
+                                   sizeof(status), NULL, 0, NULL, 0);
+                        pend_cmd(BR_FAILED_REPLY);
+                        break;
+                    }
                 } else {
                     seq = __sync_add_and_fetch(&g_seq, 1);
                     if (tr.target.ptr == 0 && tr.target.handle == 0) {
@@ -1673,7 +1825,17 @@ static void handle_commands(const uint8_t* wbuf, size_t wsize) {
                         pthread_mutex_unlock(&g.mu);
                         T.reply_seq = (int)seq;
                     }
-                    emit_transaction(&tr, 0, seq);
+                    if (emit_transaction(&tr, 0, seq) == -2) {
+                        if (!(tr.flags & TF_ONE_WAY)) {
+                            pthread_mutex_lock(&g.mu);
+                            struct slot* failed = slot_for(seq);
+                            if (failed != NULL) failed->used = 0;
+                            pthread_mutex_unlock(&g.mu);
+                            T.reply_seq = -1;
+                        }
+                        pend_cmd(BR_FAILED_REPLY);
+                        break;
+                    }
                 }
                 pend_cmd(BR_TRANSACTION_COMPLETE);
                 break;
@@ -1708,7 +1870,17 @@ static void handle_commands(const uint8_t* wbuf, size_t wsize) {
                     pthread_mutex_unlock(&g.mu);
                     T.reply_seq = (int)seq;
                 }
-                emit_transaction(&tr, is_reply, seq);
+                if (emit_transaction(&tr, is_reply, seq) == -2) {
+                    if (!is_reply && !(tr.flags & TF_ONE_WAY)) {
+                        pthread_mutex_lock(&g.mu);
+                        struct slot* failed = slot_for(seq);
+                        if (failed != NULL) failed->used = 0;
+                        pthread_mutex_unlock(&g.mu);
+                        T.reply_seq = -1;
+                    }
+                    pend_cmd(BR_FAILED_REPLY);
+                    break;
+                }
                 pend_cmd(BR_TRANSACTION_COMPLETE);
                 break;
             }

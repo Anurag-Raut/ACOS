@@ -29,6 +29,21 @@ public class MainActivity extends Activity {
                 alive.setText("alive pings=" + pings);
             }
         });
+        final TextView hugeStatus = (TextView) findViewById(R.id.huge_status);
+        findViewById(R.id.send_huge).setOnClickListener(v -> {
+            String result;
+            try {
+                startActivity(new android.content.Intent(this, MainActivity.class)
+                        .putExtra("blob", new byte[2 * 1024 * 1024]));
+                result = "huge_send ok";
+            } catch (Throwable failure) {
+                Throwable cause = failure.getCause();
+                result = "huge_send error=" + failure.getClass().getSimpleName()
+                        + (cause == null ? "" : " cause=" + cause.getClass().getSimpleName());
+            }
+            Log.i(BubbleService.TAG, result);
+            hugeStatus.setText(result);
+        });
         findViewById(R.id.add_no_token).setOnClickListener(v -> {
             String result;
             try {

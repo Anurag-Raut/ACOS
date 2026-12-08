@@ -411,11 +411,19 @@ slices, OV3 the only uncertain one); **L** if OV3 requires binder-peer changes.
   (`ProcessSpawnRequest` with reason `bindService`, drained also on control and idle turns of the
   serve loop), the retry at `attachApplication`, and reading the service's
   `<accessibility-service>` block from **its own** APK (it read the primary's before).
-- **One real transport limit:** the guest binder driver and the peer refuse a transaction above
-  256 KiB (`E3G_MAX_FRAME` / `MAX_FRAME`). A text search that matches 600 nodes answers one 315 KiB
-  list; the target cannot send it and the service times out after 5 s. Pinned by the negative
-  `a11y-overlay-oversized-reply`; the fix is a larger frame plus socket buffers (host `wmem_max`
-  dependent) or fragmentation, and is not part of this feature.
+- **Transport limit, lifted (follow-up):** the guest binder driver (`E3G_MAX_FRAME`) and the peer
+  (`MAX_FRAME`) refused a transaction above 256 KiB, so a text search matching 600 nodes (one 315
+  KiB list) was lost and the service timed out. Transactions now go up to Android's buffer
+  (`BINDER_VM_SIZE` less bookkeeping, `MAX_TXN`/`E3G_MAX_TXN`, half of it one-way) and the socket
+  carries them as fragments of at most 128 KiB, so the limit does not depend on the host's
+  `net.core.wmem_max` (208 KiB stock): the first message keeps the header with the total sizes and
+  `F_FRAG` in its type, continuations are `F_FRAG_NEXT`, one send lock keeps a frame's fragments
+  together, descriptors ride on the first. A transaction over the limit is `BR_FAILED_REPLY` (a
+  failed one-way or sync call, a failure status to the caller of a too-large reply), which libbinder
+  turns into `TransactionTooLargeException` for a parcel over 200 KiB. The 600-row search now
+  returns all 600 rows (`a11y-overlay-large-tree`); a 2 MiB `startActivity` extra fails with
+  `RuntimeException` caused by `TransactionTooLargeException` and the app survives
+  (`a11y-overlay-too-large`, negative `a11y-overlay-oversized-reply`).
 - **Events:** the old decoder read the `writeTypedObject` presence marker as the event type. The
   real event bytes are now kept (up to 64 KiB, no binder objects), filtered with AOSP's
   `wantsEventLocked` and delivered with the connection id patched; a service without
@@ -434,8 +442,10 @@ slices, OV3 the only uncertain one); **L** if OV3 requires binder-peer changes.
   needed for a service process's overlay: three runs tapped the bubble right after its
   `bubble_added` log line and the tap reached it every time (a measurement of this fixture, not a
   proof for Gaten's in-process bubble).
-- **Not done:** the end-to-end `BadTokenException` negative. A rejected overlay add from an
-  activity context reaches the app as a `NullPointerException` thrown between the add reply and
-  the result check in `ViewRootImpl.setView` (root cause not found; the host-side refusal is pinned
-  by `tests/moda11y5_overlay.rs`). OV9 (Gaten scenarios) needs a refreshed APK and the red
-  `gaten-bubble-overlay` fixed first.
+- **Rejected overlay add (follow-up, fixed):** the `addToDisplay` failure codes were positive
+  (`ADD_BAD_APP_TOKEN = 1`, ...). `WindowManagerGlobal`'s are negative and `ViewRootImpl.setView`
+  throws on `res < ADD_OKAY`, so the app read `1` as success with a flag bit, built an input
+  receiver on an uninitialised channel and died with a `NullPointerException` on the next
+  traversal. The codes are `WindowManagerGlobal`'s now; the app gets `BadTokenException`, may catch
+  it, and keeps running (`a11y-overlay-bad-token`, negative `a11y-overlay-no-token`).
+- **Not done:** OV9, see the report.
