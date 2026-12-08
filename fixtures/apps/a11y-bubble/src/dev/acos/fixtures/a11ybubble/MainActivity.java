@@ -19,6 +19,16 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.main);
         final TextView status = (TextView) findViewById(R.id.status);
+        final TextView alive = (TextView) findViewById(R.id.alive);
+        findViewById(R.id.ping).setOnClickListener(new android.view.View.OnClickListener() {
+            private int pings;
+
+            @Override
+            public void onClick(android.view.View v) {
+                pings++;
+                alive.setText("alive pings=" + pings);
+            }
+        });
         findViewById(R.id.add_no_token).setOnClickListener(v -> {
             String result;
             try {
@@ -34,7 +44,6 @@ public class MainActivity extends Activity {
                 result = "no_token added=true";
             } catch (Throwable failure) {
                 result = "no_token added=false error=" + failure.getClass().getSimpleName();
-                Log.i(BubbleService.TAG, "no_token trace " + Log.getStackTraceString(failure));
             }
             Log.i(BubbleService.TAG, result);
             status.setText(result);

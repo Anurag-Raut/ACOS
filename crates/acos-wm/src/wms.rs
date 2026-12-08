@@ -34,16 +34,19 @@ pub type SessionId = u64;
 /// Default primary task id (matches `acos_services::atms::ActivityRecord::task_id`).
 pub const DEFAULT_TASK_ID: i32 = 10;
 
-/// `IWindowSession.ADD_OKAY`.
+/// `WindowManagerGlobal.ADD_OKAY` (the `addToDisplay` result codes are
+/// `WindowManagerGlobal`'s: success is `>= 0`, every failure is **negative**, and
+/// `ViewRootImpl.setView` throws on `res < ADD_OKAY`; a positive code reads as a
+/// success carrying flag bits).
 pub const ADD_OKAY: i32 = 0;
-/// `ADD_BAD_APP_TOKEN`.
-pub const ADD_BAD_APP_TOKEN: i32 = 1;
-/// `ADD_BAD_SUBWINDOW_TOKEN`.
-pub const ADD_BAD_SUBWINDOW_TOKEN: i32 = 2;
-/// `ADD_NOT_APP_TOKEN`.
-pub const ADD_NOT_APP_TOKEN: i32 = 3;
-/// `ADD_DUPLICATE_ADD`.
-pub const ADD_DUPLICATE_ADD: i32 = 5;
+/// `WindowManagerGlobal.ADD_BAD_APP_TOKEN` (`BadTokenException`).
+pub const ADD_BAD_APP_TOKEN: i32 = -1;
+/// `WindowManagerGlobal.ADD_BAD_SUBWINDOW_TOKEN` (`BadTokenException`).
+pub const ADD_BAD_SUBWINDOW_TOKEN: i32 = -2;
+/// `WindowManagerGlobal.ADD_NOT_APP_TOKEN` (`BadTokenException`).
+pub const ADD_NOT_APP_TOKEN: i32 = -3;
+/// `WindowManagerGlobal.ADD_DUPLICATE_ADD` (`BadTokenException`).
+pub const ADD_DUPLICATE_ADD: i32 = -5;
 
 /// `IWindowSession.RELAYOUT_RES_FIRST_TIME`.
 pub const RELAYOUT_RES_FIRST_TIME: i32 = 1;
