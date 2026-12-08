@@ -97,15 +97,17 @@ fn service_config_from_apk(
     state: &mut A11yState,
     package: &str,
     meta_data: &[crate::pms::MetaDataEntry],
-) -> Option<crate::a11y_config::A11yServiceConfig> {
-    let resource_id = meta_data.iter().find_map(|entry| match entry.value {
+) -> (Option<crate::a11y_config::A11yServiceConfig>, Vec<String>) {
+    let Some(resource_id) = meta_data.iter().find_map(|entry| match entry.value {
         crate::pms::MetaDataValue::Reference(id)
             if entry.name == crate::a11y_config::SERVICE_META_DATA =>
         {
             Some(id)
         }
         _ => None,
-    })?;
+    }) else {
+        return (None, Vec::new());
+    };
     let apk_path = match state.pms.as_ref() {
         Some(pms) => {
             let pms = pms
@@ -122,7 +124,7 @@ fn service_config_from_apk(
             state
                 .unsupported
                 .push("accessibility meta-data: no package manager".into());
-            return None;
+            return (None, Vec::new());
         }
     };
     let apk = match crate::apk_facts::open_shared(&apk_path) {
@@ -132,16 +134,16 @@ fn service_config_from_apk(
                 "accessibility meta-data: open {}: {error}",
                 apk_path.display()
             ));
-            return None;
+            return (None, Vec::new());
         }
     };
-    match crate::a11y_config::A11yServiceConfig::from_apk(&apk, resource_id) {
-        Ok(config) => Some(config),
+    match crate::a11y_config::A11yServiceConfig::from_apk_with_package_names(&apk, resource_id) {
+        Ok((config, names)) => (Some(config), names),
         Err(error) => {
             state.unsupported.push(format!(
                 "accessibility meta-data @{resource_id:#010x}: {error}"
             ));
-            None
+            (None, Vec::new())
         }
     }
 }
@@ -317,7 +319,8 @@ pub fn plan_bind(state: &mut A11yState) -> Result<Vec<PendingDelivery>> {
     // android:resource="@xml/…"/>` -> the APK's resource table -> the zip entry
     // -> binary XML. A service that declares no block keeps capabilities 0,
     // which is exactly the answer `AccessibilitySecurityPolicy` gives it.
-    let config = service_config_from_apk(state, package, &service_info.meta_data);
+    let (config, package_names) = service_config_from_apk(state, package, &service_info.meta_data);
+    state.service_package_names = package_names;
     if let Some(config) = config {
         // The `AccessibilityServiceInfo` the service reads back from
         // `getServiceInfo()` is the one parsed from that block in AOSP
@@ -1434,6 +1437,7 @@ impl ServiceObject for A11yConnectionNode {
                 // half (the window is known / active) always holds here and the
                 // content capability is the gate. AOSP answers `null` — the
                 // client sees "no node", not an exception.
+                state.service_uses_cache = true;
                 if !state.can_retrieve_window_content() {
                     state.unsupported.push(format!("{name} denied"));
                     crate::exception::write_no_exception(reply);
@@ -1457,6 +1461,7 @@ impl ServiceObject for A11yConnectionNode {
             }
             "getWindows" => {
                 crate::trace::line("ACOSA11Y getWindows enter");
+                state.service_uses_cache = true;
                 // `AccessibilitySecurityPolicy.canRetrieveWindowsLocked`
                 // (`AbstractAccessibilityServiceConnection.getWindows`): a
                 // service without the content capability + interactive-windows
@@ -1789,6 +1794,8 @@ pub fn accessibility_info_for(
 pub fn plan_unbind(state: &mut A11yState) -> Vec<PendingDelivery> {
     state.awaiting_process = None;
     state.spawn_requested.clear();
+    state.service_uses_cache = false;
+    state.service_package_names.clear();
     let bound = state.bound_service.take();
     let pending = state.pending_bind.take();
     let (component, token) = match (&bound, &pending) {

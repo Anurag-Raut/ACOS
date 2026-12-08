@@ -1,0 +1,41 @@
+version: 1
+name: negative-a11y-overlay-event-filtered
+description: >-
+  The claim that a service subscribed to typeViewClicked only heard the target's
+  TYPE_WINDOW_STATE_CHANGED must never pass: its eventTypes mask excludes the
+  event, so the system does not deliver it.
+app: fixtures/build/apps/a11y-target.apk
+extra_apks:
+  - fixtures/build/apps/a11y-bubble.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 1536, wall_ms: 240000}
+services:
+  - id: accessibility
+    profile: real
+    config:
+      enable: []
+steps:
+  - launch: {activity: dev.acos.fixtures.a11ytarget/.MainActivity, clear_state: true}
+  - service_ctl:
+      module: accessibility
+      op: enable
+      args: {"services": ["dev.acos.fixtures.a11ybubble/.ClickOnlyService"]}
+  - assert_log:
+      tag: ACOSOVL
+      patterns:
+        - "connected class=ClickOnlyService"
+      timeout_ms: 90000
+  - tap: {selector: {id: open_second}}
+  - wait_for: {selector: {text: {exact: "second-target"}}, timeout_ms: 30000}
+  - assert_log:
+      tag: ACOSOVL
+      patterns:
+        - "event type=32 pkg=dev.acos.fixtures.a11ytarget cls=dev.acos.fixtures.a11ytarget.SecondActivity"
+      timeout_ms: 15000

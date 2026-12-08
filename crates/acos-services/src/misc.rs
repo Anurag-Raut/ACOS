@@ -22,12 +22,16 @@ use crate::value::{Bundle, Parcelable, RawFdValue, Value};
 // ---------------------------------------------------------------------------
 
 /// One recorded `IAccessibilityManager.sendAccessibilityEvent` call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct A11yEvent {
     /// `AccessibilityEvent.getEventType()` (`TYPE_VIEW_CLICKED` = 1, ...).
     pub event_type: i32,
     /// `AccessibilityEvent.getEventTime()` (0 when the event was not decoded).
     pub event_time: i64,
+    /// The event reached the bound service's `onAccessibilityEvent`.
+    pub delivered: bool,
+    /// Why it did not (`a11y_event::drop`), when `delivered` is false.
+    pub dropped_by: Option<&'static str>,
 }
 
 /// One registered `IAccessibilityInteractionConnection`.
@@ -261,6 +265,16 @@ pub struct A11yState {
     pub spawn_requested: Vec<String>,
     /// The component whose bind waits for its process to attach.
     pub awaiting_process: Option<String>,
+    /// `AbstractAccessibilityServiceConnection.mUsesAccessibilityCache`: set by
+    /// the service's first node query, it makes cache-critical events reach the
+    /// service even when its `eventTypes` do not list them.
+    pub service_uses_cache: bool,
+    /// The `android:packageNames` the bound service declared (empty: all).
+    pub service_package_names: Vec<String>,
+    /// Events delivered to the bound service, by type.
+    pub delivered_counts: std::collections::BTreeMap<i32, u32>,
+    /// Events not delivered, by `a11y_event::drop` reason.
+    pub dropped_counts: std::collections::BTreeMap<&'static str, u32>,
 }
 
 /// One `dispatchGesture` request, as the module served it.
@@ -398,6 +412,10 @@ impl A11yState {
             spawn_requests: Vec::new(),
             spawn_requested: Vec::new(),
             awaiting_process: None,
+            service_uses_cache: false,
+            service_package_names: Vec::new(),
+            delivered_counts: std::collections::BTreeMap::new(),
+            dropped_counts: std::collections::BTreeMap::new(),
         }
     }
 
@@ -691,15 +709,67 @@ impl A11yState {
         }
     }
 
-    /// Record one event (bounded).
+    /// Record one event (bounded) with the outcome of its relay.
     pub fn record_event(&mut self, event_type: i32, event_time: i64) {
+        self.record_event_outcome(event_type, event_time, None);
+    }
+
+    /// Record one event and whether (and why not) the bound service got it.
+    pub fn record_event_outcome(
+        &mut self,
+        event_type: i32,
+        event_time: i64,
+        dropped_by: Option<&'static str>,
+    ) {
         if self.events.len() >= MAX_EVENTS {
             self.events.remove(0);
+        }
+        let delivered = dropped_by.is_none() && event_type >= 0;
+        if event_type >= 0 {
+            match dropped_by {
+                None => *self.delivered_counts.entry(event_type).or_insert(0) += 1,
+                Some(reason) => *self.dropped_counts.entry(reason).or_insert(0) += 1,
+            }
         }
         self.events.push(A11yEvent {
             event_type,
             event_time,
+            delivered,
+            dropped_by: if event_type >= 0 { dropped_by } else { None },
         });
+    }
+
+    /// The event filter of the bound service: what it set with
+    /// `setServiceInfo` since it connected, else what its meta-data declared.
+    #[must_use]
+    pub fn event_filter(&self) -> crate::a11y_event::EventFilter {
+        let mut event_types = self.service_config.map_or(0, |c| c.event_types);
+        let mut flags = self.service_config.map_or(0, |c| c.flags);
+        let mut package_names = self.service_package_names.clone();
+        if let Some(crate::value::Value::Parcelable(crate::value::Parcelable::Ordered {
+            values,
+            ..
+        })) = self
+            .bound_service
+            .as_ref()
+            .and_then(|bound| bound.service_info.as_ref())
+        {
+            if let Some(types) = values.first().and_then(Value::as_int) {
+                event_types = types;
+            }
+            if let Some(Value::StringArray(names)) = values.get(1) {
+                package_names = names.iter().flatten().flatten().cloned().collect();
+            }
+            if let Some(f) = values.get(6).and_then(Value::as_int) {
+                flags = f;
+            }
+        }
+        crate::a11y_event::EventFilter {
+            event_types,
+            package_names,
+            flags,
+            can_retrieve_content: self.can_retrieve_window_content(),
+        }
     }
 
     /// Queue one `TYPE_WINDOWS_CHANGED` event for the bound service.
@@ -750,6 +820,12 @@ impl A11yState {
                 "package": c.package,
             })).collect::<Vec<_>>(),
             "event_count": self.events.len(),
+            "events_delivered": self.delivered_counts.iter().map(|(t, n)| {
+                serde_json::json!({"type": t, "count": n})
+            }).collect::<Vec<_>>(),
+            "events_dropped": self.dropped_counts.iter().map(|(reason, n)| {
+                serde_json::json!({"reason": reason, "count": n})
+            }).collect::<Vec<_>>(),
             "event_types": self.event_counts().into_iter().map(|(t, n)| {
                 serde_json::json!({"type": t, "count": n})
             }).collect::<Vec<_>>(),
@@ -1465,14 +1541,20 @@ impl ServiceObject for A11yService {
                 })
             }
             "sendAccessibilityEvent" => {
-                // Decoded by the `read_args_override` in `codec.rs`: the event
-                // parcel is not modelled, only its type and time.
+                // Decoded by the `read_args_override` in `codec.rs`: the type,
+                // the time and the event's own bytes (kept so the bound service
+                // gets the real payload).
                 let event_type = args.first().and_then(Value::as_int).unwrap_or(0);
                 let event_time = args.get(1).and_then(Value::as_long).unwrap_or(0);
-                state.record_event(event_type, event_time);
+                let bytes = match args.get(2) {
+                    Some(Value::ByteArray(Some(bytes))) => Some(bytes.clone()),
+                    _ => None,
+                };
+                let verdict = crate::a11y_event::relay(&mut state, bytes.as_deref(), event_type);
+                state.record_event_outcome(event_type, event_time, verdict.dropped_by);
                 Ok(CallResult {
                     reply: Vec::new(),
-                    deliveries: Vec::new(),
+                    deliveries: verdict.delivery.into_iter().collect(),
                 })
             }
             "addAccessibilityInteractionConnection" => {
