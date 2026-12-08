@@ -21,6 +21,13 @@ services:
     profile: real
     config:
       enable: []
+  - id: system.permissions
+    profile: real
+    config:
+      grant:
+        - android.permission.POST_NOTIFICATIONS
+  - id: system.notifications
+    profile: real
 steps:
   - launch: {activity: dev.acos.fixtures.a11ytarget/.MainActivity, clear_state: true}
   - service_ctl:
@@ -39,6 +46,24 @@ steps:
       patterns:
         - "event type=32 pkg=dev.acos.fixtures.a11ytarget cls=dev.acos.fixtures.a11ytarget.SecondActivity"
       timeout_ms: 30000
+  - key: {key: back}
+  - wait_for: {selector: {text: {exact: "hello-target"}}, timeout_ms: 30000}
+  - tap: {selector: {id: notify}}
+  - assert_log:
+      tag: ACOSOVL
+      patterns:
+        - "event type=64 pkg=dev.acos.fixtures.a11ytarget cls=android.app.Notification"
+        - "notification_event pkg=dev.acos.fixtures.a11ytarget data=android.app.Notification"
+      timeout_ms: 30000
+  - service_ctl:
+      module: accessibility
+      op: list_events
+      args: {"type": 64}
+      expect:
+        id: accessibility
+        op: list_events
+        value:
+          for_type: {type: 64, seen: true, any_delivered: true, dropped_by: []}
   - service_ctl:
       module: accessibility
       op: list_events

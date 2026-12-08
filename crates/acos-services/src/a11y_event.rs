@@ -308,6 +308,103 @@ pub fn relay(state: &mut A11yState, bytes: Option<&[u8]>, event_type: i32) -> Ve
     }
 }
 
+/// `Notification`'s class name, as `writeParcelable` and `setClassName` use it.
+const NOTIFICATION_CLASS: &str = "android.app.Notification";
+
+fn write_plain_text(parcel: &mut Parcel, text: Option<&str>) -> Result<()> {
+    parcel.write_int32(1);
+    parcel.write_string8_opt(text)?;
+    Ok(())
+}
+
+/// The `TYPE_NOTIFICATION_STATE_CHANGED` event
+/// `NotificationManagerService.sendAccessibilityEvent` builds when a
+/// notification is posted: the posting package, `android.app.Notification` as
+/// the class, and the `Notification` itself as the parcelable data, delivered to
+/// the bound service when its filter wants it.
+///
+/// Built by the module that owns the notification (`system.notifications`),
+/// because in AOSP it is `system_server` that originates it; nothing is sent
+/// when accessibility is off or no service is bound.
+pub fn relay_notification(
+    state: &mut A11yState,
+    package: &str,
+    notification: &crate::value::Parcelable,
+    event_time: i64,
+) -> Verdict {
+    let dropped = |reason| Verdict {
+        delivery: None,
+        dropped_by: Some(reason),
+    };
+    let Some(bound) = state.bound_service.clone() else {
+        return dropped(drop::NOT_BOUND);
+    };
+    let view = EventView {
+        event_type: TYPE_NOTIFICATION_STATE_CHANGED,
+        package: Some(package.to_string()),
+        event_time,
+        properties: 0,
+        connection_offset: 0,
+        source_offset: None,
+        source_window: Some(UNDEFINED_WINDOW_ID),
+        class_name: Some(NOTIFICATION_CLASS.to_string()),
+    };
+    let filter = state.event_filter();
+    let wants_reason = not_wanted(&filter, &view);
+    let required_for_cache = state.service_uses_cache
+        && CACHE_CRITICAL_EVENTS_MASK & TYPE_NOTIFICATION_STATE_CHANGED != 0;
+    if wants_reason.is_some() && !required_for_cache {
+        return dropped(wants_reason.unwrap_or(drop::EVENT_TYPES));
+    }
+    let mut data = Parcel::new();
+    let built = (|| -> Result<()> {
+        data.write_interface_token(crate::a11y_bind::SERVICE_CLIENT)?;
+        data.write_int32(1);
+        data.write_int32(1);
+        data.write_int32(TYPE_NOTIFICATION_STATE_CHANGED);
+        for _ in 0..5 {
+            data.write_int32(0);
+        }
+        write_plain_text(&mut data, Some(package))?;
+        data.write_int64(event_time);
+        data.write_int32(if filter.can_retrieve_content {
+            bound.connection_id
+        } else {
+            -1
+        });
+        data.write_int32(0);
+        for value in [-1, -1, -1, -1, 0, 0, -1, -1, 0, 0, -1, -1] {
+            data.write_int32(value);
+        }
+        write_plain_text(&mut data, Some(NOTIFICATION_CLASS))?;
+        write_plain_text(&mut data, None)?;
+        write_plain_text(&mut data, None)?;
+        data.write_string16(NOTIFICATION_CLASS)?;
+        crate::parcelable::write_payload(&mut data, notification)?;
+        data.write_int32(0);
+        data.write_int32(UNDEFINED_WINDOW_ID);
+        data.write_int64(UNDEFINED_NODE_ID);
+        data.write_int32(-1);
+        data.write_int32(0);
+        data.write_int32(0);
+        data.write_int32(i32::from(wants_reason.is_none()));
+        Ok(())
+    })();
+    if built.is_err() {
+        return dropped(drop::MALFORMED);
+    }
+    Verdict {
+        delivery: Some(PendingDelivery {
+            target: BinderId(bound.binder),
+            interface: crate::a11y_bind::SERVICE_CLIENT.to_string(),
+            code: crate::a11y_bind::SERVICE_CLIENT_ON_ACCESSIBILITY_EVENT,
+            method: "onAccessibilityEvent".into(),
+            data,
+        }),
+        dropped_by: None,
+    }
+}
+
 /// Decode `IAccessibilityManager.sendAccessibilityEvent`'s argument parcel (the
 /// position is after the interface token): the event type and time, the event
 /// bytes when they can be relayed, and a flag for "no event at all".
