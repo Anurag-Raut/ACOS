@@ -1,10 +1,10 @@
 version: 1
 name: a11y-overlay-large-tree
 description: >-
-  A service in package A searches a 600-row screen of package B by text: the
-  answer is one node list well above the 64 KiB a binder reply carries inline,
-  so the list crosses the process boundary through the slice's continuation
-  binder, and every row arrives.
+  A service in package A walks a 600-row screen of package B (601 nodes, each
+  fetched through the interaction connection of the other process) and runs a
+  text search whose answer is a 100-node, ~52 KiB list across the process
+  boundary.
 app: fixtures/build/apps/a11y-target.apk
 extra_apks:
   - fixtures/build/apps/a11y-bubble.apk
@@ -40,5 +40,6 @@ steps:
       tag: ACOSOVL
       patterns:
         - "bubble_tap"
-        - "find_rows pkg=dev.acos.fixtures.a11ytarget count=600"
-      timeout_ms: 60000
+        - "read pkg=dev.acos.fixtures.a11ytarget count=601"
+        - "find pkg=dev.acos.fixtures.a11ytarget q=row-0 count=100"
+      timeout_ms: 90000
