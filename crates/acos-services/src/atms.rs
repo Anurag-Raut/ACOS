@@ -3098,6 +3098,67 @@ impl ServiceObject for AtmsService {
                 let token = binder_u64(args.first());
                 vec![Value::Int(state.task_for_token(token))]
             }
+            // `ActivityManagerService.getMyMemoryState`: fills the caller's own
+            // `RunningAppProcessInfo` (`ProcessList.fillInProcMemInfoLOSP`). ACOS has
+            // no OOM adjuster, so the importance is the one the process's role
+            // implies: foreground/top while it owns an activity, otherwise a
+            // started-service process. The caller is found by its kernel pid.
+            (AtmsInterface::ActivityManager, "getMyMemoryState") => {
+                let pid = acos_parcel::calling_pid();
+                let process = state
+                    .processes
+                    .iter()
+                    .find(|p| p.pid == pid && pid != 0)
+                    .or_else(|| state.process(PRIMARY_PROCESS_TAG));
+                let Some(process) = process else {
+                    return Ok(CallResult {
+                        reply: vec![Value::Cond {
+                            present: false,
+                            values: Vec::new(),
+                        }],
+                        deliveries: Vec::new(),
+                    });
+                };
+                let has_activities = state
+                    .activities
+                    .iter()
+                    .any(|a| process_tag_of(a.token) == process.tag);
+                // ActivityManager.RunningAppProcessInfo: FLAG_FOREGROUND = 1,
+                // FLAG_HAS_ACTIVITIES = 4; IMPORTANCE_FOREGROUND = 100,
+                // IMPORTANCE_SERVICE = 300; ActivityManager.PROCESS_STATE_TOP = 2,
+                // PROCESS_STATE_SERVICE = 10.
+                let (flags, importance, process_state) = if has_activities {
+                    (1 | 4, 100, 2)
+                } else {
+                    (0, 300, 10)
+                };
+                let package = process.package_name.clone();
+                let info = Parcelable::ordered(
+                    "android.app.ActivityManager$RunningAppProcessInfo",
+                    vec![
+                        Value::Str(Some(package.clone())),
+                        Value::Int(process.pid),
+                        Value::Int(process.uid),
+                        Value::StringArray(Some(vec![Some(package)])),
+                        Value::StringArray(None),
+                        Value::Int(flags),
+                        Value::Int(0),
+                        Value::Int(importance),
+                        Value::Int(0),
+                        Value::Int(0),
+                        Value::Int(0),
+                        Value::Str(None),
+                        Value::Int(0),
+                        Value::Int(process_state),
+                        Value::Int(i32::from(has_activities)),
+                        Value::Long(0),
+                    ],
+                );
+                vec![Value::Cond {
+                    present: true,
+                    values: vec![Value::Parcelable(info)],
+                }]
+            }
             (AtmsInterface::ClientController, "getRequestedOrientation") => {
                 vec![Value::Int(-1)]
             }
