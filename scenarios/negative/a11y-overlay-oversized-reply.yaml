@@ -1,0 +1,46 @@
+version: 1
+name: negative-a11y-overlay-oversized-reply
+description: >-
+  A text search over the 600-row screen answers one node list of about 315 KiB.
+  The guest binder driver and the peer carry a transaction of at most 256 KiB
+  (`E3G_MAX_FRAME`/`MAX_FRAME`), so the target's callback cannot be sent and the
+  service times out with no result. The claim that all 600 rows arrive must
+  never pass until that transport limit is lifted; the scenario pins the gap.
+app: fixtures/build/apps/a11y-target.apk
+extra_apks:
+  - fixtures/build/apps/a11y-bubble.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 1536, wall_ms: 240000}
+services:
+  - id: accessibility
+    profile: real
+    config:
+      enable: []
+steps:
+  - launch: {activity: dev.acos.fixtures.a11ytarget/.MainActivity, clear_state: true}
+  - tap: {selector: {id: open_big}}
+  - wait_for: {selector: {text: {contains: "row-000"}}, timeout_ms: 30000}
+  - service_ctl:
+      module: accessibility
+      op: enable
+      args: {"services": ["dev.acos.fixtures.a11ybubble/.BubbleService"]}
+  - assert_log:
+      tag: ACOSOVL
+      patterns:
+        - "bubble_added type=2032 token=set"
+      timeout_ms: 30000
+  - wait: {ms: 2500}
+  - tap: {x: 120, y: 508, settle: content, settle_timeout_ms: 8000, expect_change: false}
+  - assert_log:
+      tag: ACOSOVL
+      patterns:
+        - "bubble_tap"
+        - "find pkg=dev.acos.fixtures.a11ytarget q=row- count=600"
+      timeout_ms: 30000

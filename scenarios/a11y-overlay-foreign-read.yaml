@@ -38,10 +38,25 @@ steps:
         - "bubble_added type=2032 token=set"
       timeout_ms: 90000
   - wait: {ms: 2500}
+  - service_ctl:
+      module: accessibility
+      op: status
+      expect:
+        id: accessibility
+        op: status
+        value:
+          service_bound: true
+          windows:
+            - {type: 4, package: dev.acos.fixtures.a11ybubble}
+            - {type: 4, package: dev.acos.fixtures.a11ybubble}
+            - {type: 1, package: dev.acos.fixtures.a11ytarget, focused: true}
   - tap: {x: 120, y: 508, settle: content, settle_timeout_ms: 8000, expect_change: false}
   - assert_log:
       tag: ACOSOVL
       patterns:
         - "bubble_tap"
-        - "read pkg=dev.acos.fixtures.a11ytarget texts=\\[.*hello-target.*\\] windows=3"
+        - "read pkg=dev.acos.fixtures.a11ytarget count=\\d+ texts=\\[.*hello-target.*\\] windows=3"
+        - "find pkg=dev.acos.fixtures.a11ytarget q=hello-target count=1"
+        - "read_password pkg=dev.acos.fixtures.a11ytarget nodes=1 text=\\[[^a-zA-Z0-9]+\\]"
+        - "screenshot status=0 width=1080 height=2400"
       timeout_ms: 60000

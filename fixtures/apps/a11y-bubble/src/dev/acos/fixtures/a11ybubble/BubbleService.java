@@ -184,12 +184,11 @@ public class BubbleService extends AccessibilityService {
                 List<String> head = texts.subList(0, Math.min(texts.size(), 12));
                 Log.i(TAG, "read pkg=" + root.getPackageName() + " count=" + texts.size()
                         + " texts=" + head + " windows=" + windows.size());
-                List<AccessibilityNodeInfo> rows = root.findAccessibilityNodeInfosByText("row-");
-                List<AccessibilityNodeInfo> hello = root.findAccessibilityNodeInfosByText("hello-target");
-                Log.i(TAG, "find_hello pkg=" + root.getPackageName() + " count="
-                        + (hello == null ? -1 : hello.size()));
-                Log.i(TAG, "find_rows pkg=" + root.getPackageName() + " count="
-                        + (rows == null ? -1 : rows.size()));
+                for (String query : new String[] {"hello-target", "row-0", "row-"}) {
+                    List<AccessibilityNodeInfo> found = root.findAccessibilityNodeInfosByText(query);
+                    Log.i(TAG, "find pkg=" + root.getPackageName() + " q=" + query + " count="
+                            + (found == null ? -1 : found.size()));
+                }
                 Log.i(TAG, "read_password pkg=" + root.getPackageName() + " nodes="
                         + passwords.size() + " text=" + passwords);
             }
