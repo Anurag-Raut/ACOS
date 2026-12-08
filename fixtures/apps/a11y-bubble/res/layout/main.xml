@@ -25,6 +25,19 @@
         android:layout_height="wrap_content"
         android:text="ping" />
 
+    <TextView
+        android:id="@+id/huge_status"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:textSize="20sp"
+        android:text="huge idle" />
+
+    <Button
+        android:id="@+id/send_huge"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="send 2 MiB" />
+
     <Button
         android:id="@+id/add_no_token"
         android:layout_width="match_parent"

@@ -15,6 +15,21 @@
 //! u32 sender_pid   (was `reserved` in v3; see [`PROTOCOL_VERSION`])
 //! u32 sender_euid
 //! ```
+//!
+//! # Fragments
+//!
+//! A frame whose data plus offsets exceed [`MAX_SINGLE`] is sent as fragments,
+//! because one `SOCK_SEQPACKET` message cannot exceed the socket send buffer
+//! (`net.core.wmem_max`, 208 KiB on a stock host). The first message keeps the
+//! real header (with the **total** `data_size` and `offsets_size`) and its type
+//! ORed with [`F_FRAG`]; its body is the first chunk of `data ++ offsets`, and
+//! the descriptors ride on it. Every further message is an [`F_FRAG_NEXT`] whose
+//! `data_size` is the chunk length. The sender holds one lock for the whole
+//! sequence, so fragments of two frames never interleave, and the receiver
+//! reassembles before it hands the frame on. A frame that fits in one message
+//! is sent exactly as before. The largest transaction is [`MAX_TXN`], Android's
+//! binder buffer (`1 MiB - 2 pages`) less this transport's own bookkeeping; a
+//! one-way transaction may use half of it, as the kernel driver allows.
 use std::io;
 use std::mem;
 use std::os::fd::RawFd;
@@ -96,8 +111,23 @@ pub const RSP_DEAD: u32 = 0x8000_0000;
 
 /// Size of the fixed frame header (`struct fhdr`).
 pub const HEADER_SIZE: usize = 48;
-/// Largest parcel data/offset block accepted in one frame.
+/// Largest parcel data/offset block accepted in one message.
 pub const MAX_FRAME: usize = 256 * 1024;
+/// Largest data + offsets sent as one message; anything bigger is fragmented.
+pub const MAX_SINGLE: usize = 128 * 1024;
+/// The size of each fragment's body.
+pub const FRAG_CHUNK: usize = 128 * 1024;
+/// Type bit on the first message of a fragmented frame.
+pub const F_FRAG: u32 = 0x100;
+/// A continuation message of a fragmented frame.
+pub const F_FRAG_NEXT: u32 = 0x200;
+/// Largest data + offsets of one transaction: the binder buffer Android gives a
+/// process (`BINDER_VM_SIZE`, 1 MiB less two pages) less the page this
+/// transport keeps back and its alignment slack. A larger one is
+/// `TransactionTooLargeException` on the sender.
+pub const MAX_TXN: usize = 1024 * 1024 - 3 * 4096 - 64;
+/// Largest one-way transaction: half the binder buffer, as in the kernel.
+pub const MAX_TXN_ONEWAY: usize = (MAX_TXN / 2) & !7;
 /// Largest number of file descriptors carried by one frame.
 pub const MAX_FDS: usize = 16;
 
@@ -279,29 +309,36 @@ fn decode_header(h: &[u8; HEADER_SIZE]) -> (Frame, usize, usize) {
     )
 }
 
-/// Send one frame on `fd`.
-pub fn write_frame(fd: RawFd, f: &Frame) -> io::Result<()> {
-    let h = encode_header(f);
-    let mut iov = [
-        libc::iovec {
-            iov_base: h.as_ptr() as *mut libc::c_void,
-            iov_len: h.len(),
-        },
-        libc::iovec {
-            iov_base: f.data.as_ptr() as *mut libc::c_void,
-            iov_len: f.data.len(),
-        },
-        libc::iovec {
-            iov_base: f.offs.as_ptr() as *mut libc::c_void,
-            iov_len: f.offs.len(),
-        },
-    ];
+/// Serialises every send, so the fragments of one frame stay together.
+static SEND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+thread_local! {
+    /// One receive buffer per reading thread, allocated once: a read must not
+    /// zero a quarter of a megabyte per frame.
+    static RECV_BUF: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn header_of(
+    ty: u32,
+    f: &Frame,
+    data_size: usize,
+    offsets_size: usize,
+) -> [u8; HEADER_SIZE] {
+    let mut h = encode_header(f);
+    h[0..4].copy_from_slice(&ty.to_le_bytes());
+    h[24..32].copy_from_slice(&(data_size as u64).to_le_bytes());
+    h[32..40].copy_from_slice(&(offsets_size as u64).to_le_bytes());
+    h
+}
+
+fn send_message(fd: RawFd, iov: &mut [libc::iovec], fds: &[RawFd]) -> io::Result<()> {
     let mut msg: libc::msghdr = unsafe { mem::zeroed() };
     msg.msg_iov = iov.as_mut_ptr();
-    msg.msg_iovlen = 3;
+    msg.msg_iovlen = iov.len() as _;
     let mut cbuf = [0u8; 256];
-    if !f.fds.is_empty() {
-        if f.fds.len() > MAX_FDS {
+    if !fds.is_empty() {
+        if fds.len() > MAX_FDS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "too many fds in one frame",
@@ -309,18 +346,18 @@ pub fn write_frame(fd: RawFd, f: &Frame) -> io::Result<()> {
         }
         msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
         msg.msg_controllen = unsafe {
-            libc::CMSG_SPACE((f.fds.len() * mem::size_of::<RawFd>()) as libc::c_uint) as usize
+            libc::CMSG_SPACE((fds.len() * mem::size_of::<RawFd>()) as libc::c_uint) as usize
         };
         unsafe {
             let c = libc::CMSG_FIRSTHDR(&msg);
             (*c).cmsg_level = libc::SOL_SOCKET;
             (*c).cmsg_type = libc::SCM_RIGHTS;
             (*c).cmsg_len =
-                libc::CMSG_LEN((f.fds.len() * mem::size_of::<RawFd>()) as libc::c_uint) as usize;
+                libc::CMSG_LEN((fds.len() * mem::size_of::<RawFd>()) as libc::c_uint) as usize;
             std::ptr::copy_nonoverlapping(
-                f.fds.as_ptr() as *const u8,
+                fds.as_ptr() as *const u8,
                 libc::CMSG_DATA(c),
-                f.fds.len() * mem::size_of::<RawFd>(),
+                fds.len() * mem::size_of::<RawFd>(),
             );
         }
     }
@@ -336,13 +373,71 @@ pub fn write_frame(fd: RawFd, f: &Frame) -> io::Result<()> {
     }
 }
 
-/// Receive one frame from `fd`.
-///
-/// On `SOCK_SEQPACKET` one `recvmsg` returns the whole frame (and the
-/// `SCM_RIGHTS` descriptors). On a stream socket the remainder is read with
-/// `read_exact`; the transport script uses seqpacket, tests may use a stream.
-pub fn read_frame(fd: RawFd) -> io::Result<Frame> {
-    let mut buf = vec![0u8; HEADER_SIZE + MAX_FRAME];
+/// Send one frame on `fd`, fragmented when it does not fit one message (see the
+/// module docs). A frame above [`MAX_TXN`] is refused, never truncated.
+pub fn write_frame(fd: RawFd, f: &Frame) -> io::Result<()> {
+    let total = f.data.len() + f.offs.len();
+    if total > MAX_TXN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("transaction too large ({total} bytes, limit {MAX_TXN})"),
+        ));
+    }
+    let _guard = SEND_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if total <= MAX_SINGLE {
+        let h = encode_header(f);
+        let mut iov = [
+            libc::iovec {
+                iov_base: h.as_ptr() as *mut libc::c_void,
+                iov_len: h.len(),
+            },
+            libc::iovec {
+                iov_base: f.data.as_ptr() as *mut libc::c_void,
+                iov_len: f.data.len(),
+            },
+            libc::iovec {
+                iov_base: f.offs.as_ptr() as *mut libc::c_void,
+                iov_len: f.offs.len(),
+            },
+        ];
+        return send_message(fd, &mut iov, &f.fds);
+    }
+    let mut payload = Vec::with_capacity(total);
+    payload.extend_from_slice(&f.data);
+    payload.extend_from_slice(&f.offs);
+    let mut sent = 0;
+    while sent < total {
+        let end = (sent + FRAG_CHUNK).min(total);
+        let chunk = &payload[sent..end];
+        let (h, fds): ([u8; HEADER_SIZE], &[RawFd]) = if sent == 0 {
+            (header_of(f.ty | F_FRAG, f, f.data.len(), f.offs.len()), &f.fds)
+        } else {
+            (header_of(F_FRAG_NEXT, f, chunk.len(), 0), &[])
+        };
+        let mut iov = [
+            libc::iovec {
+                iov_base: h.as_ptr() as *mut libc::c_void,
+                iov_len: h.len(),
+            },
+            libc::iovec {
+                iov_base: chunk.as_ptr() as *mut libc::c_void,
+                iov_len: chunk.len(),
+            },
+        ];
+        send_message(fd, &mut iov, fds)?;
+        sent = end;
+    }
+    Ok(())
+}
+
+struct Received {
+    n: usize,
+    fds: Vec<RawFd>,
+}
+
+fn recv_message(fd: RawFd, buf: &mut [u8]) -> io::Result<Received> {
     let mut cbuf = [0u8; 256];
     let mut iov = libc::iovec {
         iov_base: buf.as_mut_ptr() as *mut libc::c_void,
@@ -363,12 +458,6 @@ pub fn read_frame(fd: RawFd) -> io::Result<Frame> {
             return Err(e);
         }
     };
-    if n < HEADER_SIZE {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            format!("short frame ({n} bytes)"),
-        ));
-    }
     let mut fds = Vec::new();
     unsafe {
         let mut c = libc::CMSG_FIRSTHDR(&msg);
@@ -387,9 +476,79 @@ pub fn read_frame(fd: RawFd) -> io::Result<Frame> {
             c = libc::CMSG_NXTHDR(&msg, c);
         }
     }
+    Ok(Received { n, fds })
+}
+
+/// Receive one frame from `fd`, reassembling fragments (see the module docs).
+///
+/// On `SOCK_SEQPACKET` one `recvmsg` returns one whole message (and the
+/// `SCM_RIGHTS` descriptors). On a stream socket the remainder is read with
+/// `read_exact`; the transport script uses seqpacket, tests may use a stream.
+pub fn read_frame(fd: RawFd) -> io::Result<Frame> {
+    RECV_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < HEADER_SIZE + MAX_FRAME {
+            buf.resize(HEADER_SIZE + MAX_FRAME, 0);
+        }
+        read_frame_in(fd, &mut buf)
+    })
+}
+
+fn read_frame_in(fd: RawFd, buf: &mut [u8]) -> io::Result<Frame> {
+    let first = recv_message(fd, buf)?;
+    let n = first.n;
+    if n < HEADER_SIZE {
+        close_fds(&first.fds);
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("short frame ({n} bytes)"),
+        ));
+    }
     let (mut f, dsize, osize) = decode_header(buf[..HEADER_SIZE].try_into().expect("header"));
+    let fragmented = f.ty & F_FRAG != 0;
+    if fragmented {
+        f.ty &= !F_FRAG;
+        let total = dsize.saturating_add(osize);
+        if total > MAX_TXN || total <= MAX_SINGLE || n - HEADER_SIZE > total {
+            close_fds(&first.fds);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("bad fragmented frame ({total} bytes, first chunk {})", n - HEADER_SIZE),
+            ));
+        }
+        let mut acc = Vec::with_capacity(total);
+        acc.extend_from_slice(&buf[HEADER_SIZE..n]);
+        while acc.len() < total {
+            let next = recv_message(fd, buf)?;
+            close_fds(&next.fds);
+            if next.n < HEADER_SIZE {
+                close_fds(&first.fds);
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "short fragment",
+                ));
+            }
+            let (cont, csize, _) = decode_header(buf[..HEADER_SIZE].try_into().expect("header"));
+            if cont.ty != F_FRAG_NEXT
+                || next.n - HEADER_SIZE != csize
+                || acc.len() + csize > total
+            {
+                close_fds(&first.fds);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "fragment out of sequence",
+                ));
+            }
+            acc.extend_from_slice(&buf[HEADER_SIZE..next.n]);
+        }
+        f.offs = acc.split_off(dsize);
+        f.data = acc;
+        f.fds = first.fds;
+        return Ok(f);
+    }
     let total = HEADER_SIZE + dsize + osize;
     if total > buf.len() {
+        close_fds(&first.fds);
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("oversized frame ({total} bytes)"),
@@ -407,8 +566,16 @@ pub fn read_frame(fd: RawFd) -> io::Result<Frame> {
     }
     f.data = buf[HEADER_SIZE..HEADER_SIZE + dsize].to_vec();
     f.offs = buf[HEADER_SIZE + dsize..total].to_vec();
-    f.fds = fds;
+    f.fds = first.fds;
     Ok(f)
+}
+
+fn close_fds(fds: &[RawFd]) {
+    for &fd in fds {
+        if fd >= 0 {
+            unsafe { libc::close(fd) };
+        }
+    }
 }
 
 /// Close the descriptors a frame carries.
@@ -636,5 +803,112 @@ mod tests {
     fn a_hello_name_is_bounded() {
         let f = Frame::hello(1, &"n".repeat(MAX_PROCESS_NAME * 4));
         assert_eq!(f.data.len(), MAX_PROCESS_NAME);
+    }
+}
+
+#[cfg(test)]
+mod fragment_tests {
+    use super::*;
+
+    fn pair() -> (RawFd, RawFd) {
+        let mut fds = [0 as RawFd; 2];
+        let rc = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0);
+        (fds[0], fds[1])
+    }
+
+    fn frame(data: usize, offs: usize) -> Frame {
+        let mut f = Frame::plain(
+            F_TXN,
+            7,
+            9,
+            0,
+            0x1234,
+            (0..data).map(|i| (i % 251) as u8).collect(),
+        );
+        f.offs = (0..offs).map(|i| (i % 13) as u8).collect();
+        f.sender_pid = 11;
+        f.sender_euid = 12;
+        f
+    }
+
+    fn roundtrip(data: usize, offs: usize) -> Frame {
+        let (a, b) = pair();
+        let sent = frame(data, offs);
+        let writer = std::thread::spawn(move || {
+            write_frame(a, &sent).expect("write");
+            a
+        });
+        let got = read_frame(b).expect("read");
+        let a = writer.join().expect("writer");
+        unsafe {
+            libc::close(a);
+            libc::close(b);
+        }
+        got
+    }
+
+    #[test]
+    fn frames_of_every_size_up_to_the_limit_round_trip() {
+        for (data, offs) in [
+            (0, 0),
+            (1000, 16),
+            (MAX_SINGLE, 0),
+            (MAX_SINGLE + 1, 0),
+            (FRAG_CHUNK * 2, 24),
+            (315 * 1024, 8),
+            (MAX_TXN - 64, 64),
+        ] {
+            let got = roundtrip(data, offs);
+            let want = frame(data, offs);
+            assert_eq!(
+                (got.ty, got.seq, got.code, got.target),
+                (F_TXN, 7, 9, 0x1234)
+            );
+            assert_eq!((got.sender_pid, got.sender_euid), (11, 12));
+            assert_eq!(got.data, want.data, "data {data}+{offs}");
+            assert_eq!(got.offs, want.offs, "offsets {data}+{offs}");
+        }
+    }
+
+    #[test]
+    fn a_frame_above_the_binder_buffer_is_refused_not_truncated() {
+        let (a, b) = pair();
+        let err = write_frame(a, &frame(MAX_TXN, 8)).expect_err("too large");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        unsafe {
+            libc::close(a);
+            libc::close(b);
+        }
+    }
+
+    #[test]
+    fn descriptors_ride_on_the_first_fragment() {
+        let (a, b) = pair();
+        let mut sent = frame(400 * 1024, 8);
+        let mut pipe = [0 as RawFd; 2];
+        assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+        sent.fds = vec![pipe[0]];
+        let writer = std::thread::spawn(move || {
+            write_frame(a, &sent).expect("write");
+            a
+        });
+        let got = read_frame(b).expect("read");
+        let a = writer.join().expect("writer");
+        assert_eq!(got.fds.len(), 1);
+        close_frame_fds(&got);
+        unsafe {
+            libc::close(pipe[0]);
+            libc::close(pipe[1]);
+            libc::close(a);
+            libc::close(b);
+        }
     }
 }
