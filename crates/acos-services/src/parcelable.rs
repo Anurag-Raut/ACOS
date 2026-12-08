@@ -1340,7 +1340,30 @@ pub static SPECS: &[ParcelableSpec] = &[
     },
     ParcelableSpec {
         class: "android.app.ActivityManager$RunningAppProcessInfo",
-        fields: &[FieldOp::Int, FieldOp::Str16],
+        // `RunningAppProcessInfo.writeToParcel` (API 34): processName, pid, uid,
+        // pkgList, pkgDeps, flags, lastTrimLevel, importance, lru,
+        // importanceReasonCode, importanceReasonPid, the *static*
+        // `ComponentName.writeToParcel` (a null component is a single null
+        // String16; ACOS only ever reports none), importanceReasonImportance,
+        // processState, isFocused (int), lastActivityTime.
+        fields: &[
+            FieldOp::Str16,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::StringArray,
+            FieldOp::StringArray,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Str16,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Long,
+        ],
         verification: Verification::Curated,
     },
     // `android.app.servertransaction.ClientTransaction.writeToParcel`, from the

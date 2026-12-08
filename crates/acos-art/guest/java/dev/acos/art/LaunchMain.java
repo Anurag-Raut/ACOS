@@ -1365,10 +1365,20 @@ public final class LaunchMain {
      * Switching `mState.mRippleStyle` to `STYLE_SOLID` (0) preserves the
      * `RippleDrawable` instance (never breaking callers that cast
      * `getBackground()`) and renders via pure software `drawSolid(Canvas)`.
+     *
+     * The solid path starts a `RenderNodeAnimator` on the canvas's own
+     * `RenderNode` whenever the canvas is a `RecordingCanvas`, and a `RenderNode`
+     * that is not a view's (Jetpack Compose draws an `AndroidView` subtree into
+     * its own recording canvas under a software window, so the subtree's views
+     * never draw into their own nodes) is never attached, so the animator throws
+     * `Cannot start this animator on a detached view!`. `mForceSoftware` is the
+     * framework's own switch for "RenderThread ripple animations disabled"
+     * (`RippleForeground.draw` then takes `drawSoftware` on any canvas).
      */
     static boolean sRippleFieldsResolved = false;
     static java.lang.reflect.Field sRippleStateField = null;
     static java.lang.reflect.Field sRippleStyleField = null;
+    static java.lang.reflect.Field sRippleForceSoftwareField = null;
 
     static void ensureRippleFields() {
         if (sRippleFieldsResolved) return;
@@ -1382,6 +1392,10 @@ public final class LaunchMain {
             styleField.setAccessible(true);
             sRippleStateField = stateField;
             sRippleStyleField = styleField;
+            java.lang.reflect.Field forceSoftware =
+                    android.graphics.drawable.RippleDrawable.class.getDeclaredField("mForceSoftware");
+            forceSoftware.setAccessible(true);
+            sRippleForceSoftwareField = forceSoftware;
         } catch (Throwable ignored) {
         }
     }
@@ -1396,6 +1410,9 @@ public final class LaunchMain {
                     if (state != null && sRippleStyleField.getInt(state) != 0) {
                         sRippleStyleField.setInt(state, 0);
                     }
+                }
+                if (sRippleForceSoftwareField != null) {
+                    sRippleForceSoftwareField.setBoolean(d, true);
                 }
             } else if (d instanceof android.graphics.drawable.DrawableWrapper) {
                 quietDrawableRipples(

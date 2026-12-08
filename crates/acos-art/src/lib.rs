@@ -2108,6 +2108,7 @@ impl<'a> Sandbox<'a> {
                                 spike_net::SESSION_ID_ENV
                             )));
                         };
+                        spike_net::netd_bin_resolved().map_err(Error::Layout)?;
                         return Ok(spike_net::relay_wrap(&a, id));
                     }
                 }
