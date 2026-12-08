@@ -29,6 +29,8 @@
 #   fixtures/build/apps/settings.apk   (LAUNCHER2: minimal Settings stub system app)
 #   fixtures/build/apps/settings-probe.apk (LAUNCHER2: Settings intent probe)
 #   fixtures/build/apps/jobs-probe.apk (JOBS: JobScheduler/AlarmManager state, framework-only)
+#   fixtures/build/apps/a11y-bubble.apk (A11YOV: accessibility overlay service)
+#   fixtures/build/apps/a11y-target.apk (A11YOV: the inspected app)
 #
 #
 # `tools/verify/run-matrix.sh` calls this script with ACOS_APP_ONLY for any scenario
@@ -315,6 +317,13 @@ build_apk pms-parcel
 # AccessibilityManager state (enabled + installed/enabled lists) and sends a
 # real event through IAccessibilityManager.sendAccessibilityEvent.
 build_apk a11y-probe
+# a11y-bubble + a11y-target (A11YOV): the accessibility-overlay pair. The bubble
+# is an AccessibilityService APK that owns TYPE_ACCESSIBILITY_OVERLAY windows and
+# reads other apps' windows; the target is the inspected app (own package and
+# process). Scenarios launch the target and install the bubble as an extra APK,
+# so the service's process exists only because the system bound it.
+build_apk a11y-bubble
+build_apk a11y-target
 # a11y-names-probe (PARITYFIX F1): one view per React Native accessibility shape
 # (hint + label EditText, text-only, text + description, labelled container,
 # delegate-composed description) so the published accessible name is pinned to
