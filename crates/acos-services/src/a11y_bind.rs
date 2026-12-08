@@ -95,6 +95,7 @@ fn apply_service_config(
 /// module's `unsupported` list), never with invented ones.
 fn service_config_from_apk(
     state: &mut A11yState,
+    package: &str,
     meta_data: &[crate::pms::MetaDataEntry],
 ) -> Option<crate::a11y_config::A11yServiceConfig> {
     let resource_id = meta_data.iter().find_map(|entry| match entry.value {
@@ -106,12 +107,17 @@ fn service_config_from_apk(
         _ => None,
     })?;
     let apk_path = match state.pms.as_ref() {
-        Some(pms) => pms
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .primary()
-            .apk_path
-            .clone(),
+        Some(pms) => {
+            let pms = pms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pms.packages
+                .iter()
+                .find(|installed| installed.app.package_name == package)
+                .unwrap_or_else(|| pms.primary())
+                .apk_path
+                .clone()
+        }
         None => {
             state
                 .unsupported
@@ -240,11 +246,31 @@ pub fn plan_bind(state: &mut A11yState) -> Result<Vec<PendingDelivery>> {
     } else {
         class.to_string()
     };
-    let app_thread = state.app_thread_for(package).ok_or_else(|| {
-        rejected(format!(
-            "no IApplicationThread yet for {package}: attachApplication has not arrived, so the bind has no target"
-        ))
-    })?;
+    let Some(app_thread) = state.app_thread_for(package) else {
+        // AOSP's `ActivityManagerService.bindServiceLocked` starts the service's
+        // process when its package has none (`startProcessLocked`), and
+        // `attachApplicationLocked` then runs `realStartServiceLocked`. The bind
+        // is the only thing that starts it: record the need once, and the retry
+        // after the process attaches plans the create + bind.
+        if !state.service_installed(package, &class) {
+            return Err(rejected(format!(
+                "no installed package declares the service {component}"
+            )));
+        }
+        state.awaiting_process = Some(component.clone());
+        if !state
+            .spawn_requested
+            .iter()
+            .any(|requested| crate::misc::same_component(requested, &component))
+        {
+            state.spawn_requested.push(component.clone());
+            state
+                .spawn_requests
+                .push((package.to_string(), class.clone()));
+        }
+        return Ok(Vec::new());
+    };
+    state.awaiting_process = None;
     let (service_info, app_info) = {
         let pms = state.pms.as_ref().ok_or_else(|| {
             rejected("no package manager: the installed service record cannot be read")
@@ -291,7 +317,7 @@ pub fn plan_bind(state: &mut A11yState) -> Result<Vec<PendingDelivery>> {
     // android:resource="@xml/…"/>` -> the APK's resource table -> the zip entry
     // -> binary XML. A service that declares no block keeps capabilities 0,
     // which is exactly the answer `AccessibilitySecurityPolicy` gives it.
-    let config = service_config_from_apk(state, &service_info.meta_data);
+    let config = service_config_from_apk(state, package, &service_info.meta_data);
     if let Some(config) = config {
         // The `AccessibilityServiceInfo` the service reads back from
         // `getServiceInfo()` is the one parsed from that block in AOSP
@@ -1761,6 +1787,8 @@ pub fn accessibility_info_for(
 /// leaving the token behind would let a later, unrelated window inherit the
 /// overlay authority of a service that is no longer enabled.
 pub fn plan_unbind(state: &mut A11yState) -> Vec<PendingDelivery> {
+    state.awaiting_process = None;
+    state.spawn_requested.clear();
     let bound = state.bound_service.take();
     let pending = state.pending_bind.take();
     let (component, token) = match (&bound, &pending) {
@@ -1829,6 +1857,26 @@ pub const SCHEDULE_UNBIND_SERVICE: u32 = 12;
 /// `IApplicationThread.scheduleStopService(IBinder)`.
 pub const SCHEDULE_STOP_SERVICE: u32 = 4;
 
+/// `ActivityManagerService.attachApplicationLocked` -> `realStartServiceLocked`
+/// for a bind that waited for its process: once the service's package has an
+/// `IApplicationThread`, plan the create + bind. A pull on every drain, like the
+/// settings observer, and a no-op while nothing waits.
+fn retry_waiting_bind(state: &mut A11yState) -> Vec<PendingDelivery> {
+    if state.awaiting_process.is_none() || state.bound_service.is_some() {
+        return Vec::new();
+    }
+    match plan_bind(state) {
+        Ok(deliveries) => deliveries,
+        Err(error) => {
+            let reason = format!("bind not started: {error}");
+            if !state.unsupported.contains(&reason) {
+                state.unsupported.push(reason);
+            }
+            Vec::new()
+        }
+    }
+}
+
 /// `AccessibilityManagerService.onUserStateChangedLocked` →
 /// `readConfigurationForUserStateLocked` → `setEnabledServices` →
 /// `bindServices`.
@@ -1892,7 +1940,7 @@ pub fn sync_enabled_services(state: &mut A11yState) -> Vec<PendingDelivery> {
         && enabled == state.enabled
         && services == state.enabled_services
     {
-        return Vec::new();
+        return retry_waiting_bind(state);
     }
     // Compare against what the clients were last told, not against the
     // already-updated table/record: a touch-exploration-only change or a

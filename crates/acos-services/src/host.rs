@@ -3908,6 +3908,29 @@ impl ServiceHost {
         out
     }
 
+    /// The process starts an accessibility bind asked for
+    /// (`ActivityManagerService.startProcessLocked` for a service whose package
+    /// has no process). The launcher owns processes, so the request is handed to
+    /// it as a `bindService` spawn: the process is a service process with no
+    /// activity, started by the bind alone.
+    pub fn take_accessibility_spawn_requests(&mut self) -> Vec<crate::ams::ProcessSpawnRequest> {
+        let Some(a11y) = self.a11y.as_ref().and_then(std::sync::Weak::upgrade) else {
+            return Vec::new();
+        };
+        let requests = a11y
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_spawn_requests();
+        requests
+            .into_iter()
+            .map(|(package, class)| crate::ams::ProcessSpawnRequest {
+                component: format!("{package}/{class}"),
+                package,
+                reason: "bindService".into(),
+            })
+            .collect()
+    }
+
     /// `AccessibilityManagerService`'s settings observer, as a pull.
     ///
     /// AOSP learns that `Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES` /

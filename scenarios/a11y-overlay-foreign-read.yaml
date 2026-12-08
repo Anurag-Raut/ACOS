@@ -1,0 +1,47 @@
+version: 1
+name: a11y-overlay-foreign-read
+description: >-
+  An accessibility service in package A (a11y-bubble, an extra APK whose process
+  exists only because the system bound the service) owns overlay windows and
+  reads the window of a different app (a11y-target, package B, its own
+  process): the node tree crosses two guest processes through the interaction
+  connection, and the overlay sits above the inspected app.
+app: fixtures/build/apps/a11y-target.apk
+extra_apks:
+  - fixtures/build/apps/a11y-bubble.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+expectation: pass
+budgets: {memory_mib: 1536, wall_ms: 240000}
+services:
+  - id: accessibility
+    profile: real
+    config:
+      enable: []
+steps:
+  - launch: {activity: dev.acos.fixtures.a11ytarget/.MainActivity, clear_state: true}
+  - assert_text:
+      selector: {id: label}
+      text: {exact: "hello-target"}
+  - service_ctl:
+      module: accessibility
+      op: enable
+      args: {"services": ["dev.acos.fixtures.a11ybubble/.BubbleService"]}
+  - assert_log:
+      tag: ACOSOVL
+      patterns:
+        - "connected class=BubbleService"
+        - "bubble_added type=2032 token=set"
+      timeout_ms: 90000
+  - wait: {ms: 2500}
+  - tap: {x: 120, y: 508, settle: content, settle_timeout_ms: 8000, expect_change: false}
+  - assert_log:
+      tag: ACOSOVL
+      patterns:
+        - "bubble_tap"
+        - "read pkg=dev.acos.fixtures.a11ytarget texts=\\[.*hello-target.*\\] windows=3"
+      timeout_ms: 60000

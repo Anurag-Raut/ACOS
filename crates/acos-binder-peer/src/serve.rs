@@ -223,6 +223,7 @@ pub fn serve_with_control(
             write_tagged(peer, &conns, flushed, &mut outcome, dbg);
             let ticked = peer.tick();
             write_tagged(peer, &conns, ticked, &mut outcome, dbg);
+            drain_spawns(peer, spawns.as_mut(), &mut outcome);
             if let Some(notify) = change {
                 notify();
             }
@@ -235,6 +236,7 @@ pub fn serve_with_control(
             write_tagged(peer, &conns, flushed, &mut outcome, dbg);
             let ticked = peer.tick();
             write_tagged(peer, &conns, ticked, &mut outcome, dbg);
+            drain_spawns(peer, spawns.as_mut(), &mut outcome);
             if let Some(notify) = change {
                 notify();
             }
@@ -448,6 +450,23 @@ pub fn serve_with_control(
             }
             let _ = std::io::stderr().flush();
         }
+    }
+}
+
+/// Hand the launcher the process starts a control op or an idle drain recorded
+/// (an accessibility bind whose service package has no process): the same
+/// requests a frame turn drains, for the turns that carry no guest frame.
+fn drain_spawns(peer: &mut Peer, spawns: Option<&mut SpawnSink<'_>>, outcome: &mut ServeOutcome) {
+    let Some(sink) = spawns else {
+        return;
+    };
+    for request in peer.take_spawn_requests() {
+        outcome.spawns_requested += 1;
+        eprintln!(
+            "acos-binder-peer: {} needs a process for {} ({})",
+            request.package, request.component, request.reason
+        );
+        sink(request);
     }
 }
 
