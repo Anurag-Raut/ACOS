@@ -12,6 +12,19 @@
         android:textSize="20sp"
         android:text="bubble idle" />
 
+    <TextView
+        android:id="@+id/alive"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:textSize="20sp"
+        android:text="alive pings=0" />
+
+    <Button
+        android:id="@+id/ping"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="ping" />
+
     <Button
         android:id="@+id/add_no_token"
         android:layout_width="match_parent"
