@@ -65,7 +65,7 @@ const CONTROL_OPS: [ControlOp; 5] = [
     },
     ControlOp {
         name: "list_events",
-        args: "{\"limit\": N} — the recent a11y events (newest last, default 50)",
+        args: "{\"limit\": N, \"type\": T} — the recent a11y events the apps sent (newest last, default 50), each with `delivered` and, when the bound service did not get it, `dropped_by` (not_bound, event_types, package_names, not_important, data_sensitive, unsupported_payload, malformed); `type` filters to one event type and adds `for_type` {seen, any_delivered, dropped_by}",
     },
     ControlOp {
         name: "global_action",
@@ -279,17 +279,38 @@ impl Module for AccessibilityModule {
                     .and_then(Value::as_u64)
                     .unwrap_or(50)
                     .min(256) as usize;
+                let wanted_type = args.get("type").and_then(Value::as_i64);
                 let state = state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let start = state.events.len().saturating_sub(limit);
-                Ok(json!({
+                let shown: Vec<&crate::misc::A11yEvent> = state
+                    .events
+                    .iter()
+                    .filter(|event| wanted_type.map_or(true, |t| i64::from(event.event_type) == t))
+                    .collect();
+                let start = shown.len().saturating_sub(limit);
+                let mut reply = json!({
                     "count": state.events.len(),
-                    "events": state.events[start..].iter().map(|event| json!({
+                    "events": shown[start..].iter().map(|event| json!({
                         "type": event.event_type,
                         "time": event.event_time,
+                        "delivered": event.delivered,
+                        "dropped_by": event.dropped_by,
                     })).collect::<Vec<_>>(),
-                }))
+                });
+                if let Some(wanted) = wanted_type {
+                    let mut reasons: Vec<&str> =
+                        shown.iter().filter_map(|event| event.dropped_by).collect();
+                    reasons.sort_unstable();
+                    reasons.dedup();
+                    reply["for_type"] = json!({
+                        "type": wanted,
+                        "seen": !shown.is_empty(),
+                        "any_delivered": shown.iter().any(|event| event.delivered),
+                        "dropped_by": reasons,
+                    });
+                }
+                Ok(reply)
             }
             "global_action" => {
                 let action = args
@@ -639,6 +660,7 @@ mod tests {
         let mut data = acos_parcel::Parcel::new();
         data.write_interface_token("android.view.accessibility.IAccessibilityManager")
             .unwrap();
+        data.write_int32(1); // writeTypedObject presence marker
         data.write_int32(1); // isSealed
         data.write_int32(1); // TYPE_VIEW_CLICKED
         data.write_int32(0); // userId

@@ -103,6 +103,15 @@ impl A11yServiceConfig {
     /// service whose declaration cannot be read has **no** capabilities, never
     /// invented ones.
     pub fn from_apk(apk: &Apk, resource_id: u32) -> Result<Self> {
+        Self::from_apk_with_package_names(apk, resource_id).map(|(config, _)| config)
+    }
+
+    /// [`Self::from_apk`] plus the `android:packageNames` list the block
+    /// declares (comma separated; empty means every package).
+    pub fn from_apk_with_package_names(
+        apk: &Apk,
+        resource_id: u32,
+    ) -> Result<(Self, Vec<String>)> {
         let table = apk
             .resources()
             .map_err(|e| ServiceError::Internal(format!("resources.arsc: {e}")))?
@@ -126,7 +135,15 @@ impl A11yServiceConfig {
         // "@integer/x"`) is resolved through the same table, one level deep —
         // AAPT inlines plain literals, which is the normal case.
         config.resolve_references(&table, &document);
-        Ok(config)
+        let names = match document.root.attribute("packageNames").map(|a| &a.value) {
+            Some(TypedValue::String(list)) => list
+                .split(',')
+                .map(|name| name.trim().to_string())
+                .filter(|name| !name.is_empty())
+                .collect(),
+            _ => Vec::new(),
+        };
+        Ok((config, names))
     }
 
     /// Read the block from an already-parsed binary XML document.
