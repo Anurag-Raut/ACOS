@@ -32,10 +32,9 @@ const PROPERTY_IMPORTANT: i32 = 1 << 9;
 const PROPERTY_DATA_SENSITIVE: i32 = 1 << 10;
 /// `AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS`.
 pub const FLAG_INCLUDE_NOT_IMPORTANT_VIEWS: i32 = 1 << 1;
-/// `AccessibilityServiceInfo.FLAG_REQUEST_ACCESSIBILITY_BUTTON`-sibling used by
-/// the system for tools: `isAccessibilityTool` is not parsed, so a data
-/// sensitive event is never delivered.
+/// `AccessibilityWindowInfo.UNDEFINED_WINDOW_ID`.
 const UNDEFINED_WINDOW_ID: i32 = -1;
+/// `AccessibilityNodeInfo.UNDEFINED_NODE_ID`.
 const UNDEFINED_NODE_ID: i64 = ((i32::MAX as i64) << 32) | i32::MAX as i64;
 /// `Parcel.VAL_CHARSEQUENCE`.
 const VAL_CHARSEQUENCE: i32 = 10;
@@ -205,10 +204,7 @@ pub fn not_wanted(filter: &EventFilter, view: &EventView) -> Option<&'static str
         return Some(drop::EVENT_TYPES);
     }
     let window_defined = view.source_window != Some(UNDEFINED_WINDOW_ID);
-    if window_defined
-        && !view.important()
-        && filter.flags & FLAG_INCLUDE_NOT_IMPORTANT_VIEWS == 0
-    {
+    if window_defined && !view.important() && filter.flags & FLAG_INCLUDE_NOT_IMPORTANT_VIEWS == 0 {
         return Some(drop::NOT_IMPORTANT);
     }
     if view.data_sensitive() {
@@ -525,7 +521,13 @@ mod tests {
         let no_window = EventView::parse(&no_window).expect("parse");
         assert_eq!(not_wanted(&filter(32), &no_window), None);
 
-        let sensitive = sample_event(32, "pkg.a", "C", 5, PROPERTY_IMPORTANT | PROPERTY_DATA_SENSITIVE);
+        let sensitive = sample_event(
+            32,
+            "pkg.a",
+            "C",
+            5,
+            PROPERTY_IMPORTANT | PROPERTY_DATA_SENSITIVE,
+        );
         let sensitive = EventView::parse(&sensitive).expect("parse");
         assert_eq!(
             not_wanted(&filter(32), &sensitive),
@@ -539,10 +541,14 @@ mod tests {
         let view = EventView::parse(&bytes).expect("parse");
         let mut data = service_event(&bytes, &view, 9, true, true).expect("event");
         data.set_data_position(0);
-        data.enforce_interface(crate::a11y_bind::SERVICE_CLIENT).unwrap();
+        data.enforce_interface(crate::a11y_bind::SERVICE_CLIENT)
+            .unwrap();
         assert_eq!(data.read_int32().unwrap(), 1);
         let body = data.read_raw_bytes(bytes.len()).unwrap();
-        assert_eq!(&body[view.connection_offset..view.connection_offset + 4], &9i32.to_le_bytes());
+        assert_eq!(
+            &body[view.connection_offset..view.connection_offset + 4],
+            &9i32.to_le_bytes()
+        );
         let mut expected = bytes.clone();
         expected[view.connection_offset..view.connection_offset + 4]
             .copy_from_slice(&9i32.to_le_bytes());
@@ -556,13 +562,17 @@ mod tests {
         let view = EventView::parse(&bytes).expect("parse");
         let mut data = service_event(&bytes, &view, 9, false, true).expect("event");
         data.set_data_position(0);
-        data.enforce_interface(crate::a11y_bind::SERVICE_CLIENT).unwrap();
+        data.enforce_interface(crate::a11y_bind::SERVICE_CLIENT)
+            .unwrap();
         data.read_int32().unwrap();
         let body = data.read_raw_bytes(bytes.len()).unwrap();
         let again = EventView::parse(&body).expect("parse");
         assert_eq!(again.source_window, Some(UNDEFINED_WINDOW_ID));
         let offset = again.source_offset.unwrap();
-        assert_eq!(&body[offset + 4..offset + 12], &UNDEFINED_NODE_ID.to_le_bytes());
+        assert_eq!(
+            &body[offset + 4..offset + 12],
+            &UNDEFINED_NODE_ID.to_le_bytes()
+        );
         assert_eq!(
             &body[view.connection_offset..view.connection_offset + 4],
             &(-1i32).to_le_bytes()
