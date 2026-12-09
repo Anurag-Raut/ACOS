@@ -108,6 +108,11 @@ pub enum FieldOp {
     /// A `writeParcelableList` argument: an int count then each element's
     /// class name + payload (`ClientTransaction.mCallbacks`).
     ParcelableList(&'static str),
+    /// The *static* `ComponentName.writeToParcel(ComponentName, Parcel)`: a null
+    /// component is one null `String16` (no presence word), a non-null one is
+    /// the package then the class as two `String16`s. The value is a
+    /// `ComponentName` parcelable, or [`Parcelable::Null`] for the null form.
+    StaticComponentName,
     /// A field ACOS does not model; reads/writes a `null` of the given kind.
     IgnoredNamed(&'static str),
     /// A field ACOS does not model; reads/writes a `false` presence marker.
@@ -1340,7 +1345,30 @@ pub static SPECS: &[ParcelableSpec] = &[
     },
     ParcelableSpec {
         class: "android.app.ActivityManager$RunningAppProcessInfo",
-        fields: &[FieldOp::Int, FieldOp::Str16],
+        // `RunningAppProcessInfo.writeToParcel` (API 34): processName, pid, uid,
+        // pkgList, pkgDeps, flags, lastTrimLevel, importance, lru,
+        // importanceReasonCode, importanceReasonPid, the *static*
+        // `ComponentName.writeToParcel` (a null component is a single null
+        // String16, a non-null one two), importanceReasonImportance,
+        // processState, isFocused (int), lastActivityTime.
+        fields: &[
+            FieldOp::Str16,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::StringArray,
+            FieldOp::StringArray,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::StaticComponentName,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Long,
+        ],
         verification: Verification::Curated,
     },
     // `android.app.servertransaction.ClientTransaction.writeToParcel`, from the
@@ -3053,6 +3081,16 @@ fn read_field(field: FieldOp, parcel: &mut Parcel) -> Result<Value> {
         }
         FieldOp::Unsupported(class) => return Err(unsupported(class)),
 
+        FieldOp::StaticComponentName => match parcel.read_string16()? {
+            None => Value::Parcelable(Parcelable::Null),
+            Some(package) => {
+                let class = parcel.read_string16()?;
+                Value::Parcelable(Parcelable::ordered(
+                    COMPONENT_CLASS,
+                    vec![Value::Str(Some(package)), Value::Str(class)],
+                ))
+            }
+        },
         FieldOp::Icon => Value::Parcelable(read_icon(parcel)?),
         FieldOp::ArraySet => {
             let n = parcel.read_int32()?;
@@ -3504,6 +3542,19 @@ fn write_field(field: FieldOp, parcel: &mut Parcel, value: &Value) -> Result<()>
             _ => return Err(bad(format!("expected counted typed list, got {value:?}"))),
         },
         FieldOp::Unsupported(class) => return Err(unsupported(class)),
+        FieldOp::StaticComponentName => match value {
+            Value::Parcelable(Parcelable::Null) | Value::Skipped => parcel.write_string16_opt(None)?,
+            other => {
+                let component = expect_parcelable(other)?;
+                let fields = component
+                    .fields()
+                    .ok_or_else(|| bad("expected a ComponentName with fields"))?;
+                let package = fields.first().ok_or_else(|| bad("ComponentName package"))?;
+                let class = fields.get(1).ok_or_else(|| bad("ComponentName class"))?;
+                parcel.write_string16_opt(expect_str(package)?)?;
+                parcel.write_string16_opt(expect_str(class)?)?;
+            }
+        },
         FieldOp::Icon => {
             let payload = expect_parcelable(value)?;
             write_icon(parcel, payload)?;
@@ -5472,6 +5523,7 @@ fn field_matches(field: FieldOp, call: &str) -> bool {
         // helper, which the scanner records as a nested `writeToParcel` call.
         FieldOp::ArraySet => call == "writeArraySet",
         FieldOp::Icon => call == "writeParcelable",
+        FieldOp::StaticComponentName => call == "writeString" || call == "writeParcelable",
         FieldOp::Cutout => call == "writeParcelable",
         FieldOp::CountedNested(_) | FieldOp::Counted(_) => call == "writeInt",
         FieldOp::ValueList => call == "writeList",
@@ -5590,6 +5642,7 @@ fn field_consumes(field: FieldOp, calls: &[String]) -> usize {
                 _ => 1,
             }
         }
+        FieldOp::StaticComponentName => usize::from(first == "writeString" || first == "writeParcelable"),
         FieldOp::Address => {
             if first != "writeByteArray" {
                 return 0;

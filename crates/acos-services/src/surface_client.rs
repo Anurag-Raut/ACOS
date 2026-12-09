@@ -700,6 +700,7 @@ pub struct SurfaceState {
     destroyed_layers: u64,
     /// Stored buffers dropped with their layer (evidence: memfds released).
     released_buffers: u64,
+    video_frames_posted: u64,
     /// The display C1 composites onto (`DisplayState.layerStackSpaceRect`).
     ///
     /// SurfaceFlinger clips every layer to the display viewport; a window whose
@@ -734,8 +735,14 @@ impl SurfaceState {
             destroyed: std::collections::HashSet::new(),
             destroyed_layers: 0,
             released_buffers: 0,
+            video_frames_posted: 0,
             display,
         }
+    }
+
+    #[must_use]
+    pub fn video_frames_posted(&self) -> u64 {
+        self.video_frames_posted
     }
 
     /// Layers dropped by [`SurfaceState::destroy_layer_tree`] so far.
@@ -879,8 +886,8 @@ impl SurfaceState {
     /// `(owner, id)` key, the stale entry is replaced with the new buffer.
     /// Returns the assigned monotonic `cache_gen` (`0` when not cached).
     fn cache_buffer(state: &mut SurfaceState, owner: BinderId, meta: &GraphicBufferMeta) -> u64 {
-        const MAX_CACHED_BUFFERS: usize = 16;
-        const MAX_CACHED_BUFFERS_TOTAL: usize = 64;
+        const MAX_CACHED_BUFFERS: usize = 64;
+        const MAX_CACHED_BUFFERS_TOTAL: usize = 512;
         if meta.id == 0 {
             return 0;
         }
@@ -2344,12 +2351,16 @@ fn apply_layer_state(
             if record.posted_frames.len() > 32 {
                 record.posted_frames.remove(0);
             }
+            let is_video_layer = is_yuv420(cached_format);
             let stats = state.stats.entry(handle.0).or_default();
             stats.posted.push(buffer.frame_number as i64);
             stats.frame_ready.push(buffer.frame_number as i64);
             if stats.posted.len() > 32 {
                 stats.posted.remove(0);
                 stats.frame_ready.remove(0);
+            }
+            if is_video_layer {
+                state.video_frames_posted = state.video_frames_posted.saturating_add(1);
             }
         }
     } else if let Some(record) = state.layers.get_mut(&handle.0) {
@@ -4126,6 +4137,42 @@ mod yuv_tests {
 
     fn state() -> SurfaceState {
         SurfaceState::new(BinderId(0), Vec::new(), DisplayDescriptor::reference())
+    }
+
+    #[test]
+    fn yuv_buffers_count_as_video_frames_and_rgba_buffers_do_not() {
+        let mut s = state();
+        let rgba = vec![0u8; 8 * 8 * 4];
+        post(&mut s, 1, 0, (8, 8, 8, 1), &rgba);
+        assert_eq!(s.video_frames_posted(), 0);
+        let yuv = planar(HAL_PIXEL_FORMAT_YV12, 16, 16, 16, 2);
+        post(&mut s, 2, 0, (16, 16, 16, HAL_PIXEL_FORMAT_YV12), &yuv);
+        post(&mut s, 3, 0, (16, 16, 16, HAL_PIXEL_FORMAT_YCBCR_420_888), &yuv);
+        assert_eq!(s.video_frames_posted(), 2);
+    }
+
+    #[test]
+    fn buffer_cache_keeps_a_codec_sized_working_set_per_owner() {
+        let mut s = state();
+        let owner = BinderId(9);
+        let make = |id: u64| GraphicBufferMeta {
+            fd: file_with(&[0u8; 16]),
+            width: 2,
+            height: 2,
+            stride: 2,
+            format: 1,
+            id,
+            usage: 0,
+        };
+        for id in 1..=40u64 {
+            assert_ne!(SurfaceState::cache_buffer(&mut s, owner, &make(id)), 0);
+        }
+        for id in 1..=40u64 {
+            assert!(
+                s.buffer_cache.contains_key(&(owner, id)),
+                "buffer {id} was evicted while the client still owns it"
+            );
+        }
     }
 
     #[test]

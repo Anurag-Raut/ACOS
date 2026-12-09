@@ -46,6 +46,22 @@ impl ParcelFd {
         Ok(fd)
     }
 
+    pub fn memfd_sealed_sized(name: &str, len: u64) -> Result<Self, ParcelError> {
+        let fd = rustix::fs::memfd_create(
+            name,
+            rustix::fs::MemfdFlags::CLOEXEC | rustix::fs::MemfdFlags::ALLOW_SEALING,
+        )
+        .map_err(|e| ParcelError::Fd(format!("memfd_create({name}): {e}")))?;
+        rustix::fs::ftruncate(&fd, len)
+            .map_err(|e| ParcelError::Fd(format!("ftruncate({name}, {len}): {e}")))?;
+        rustix::fs::fcntl_add_seals(
+            &fd,
+            rustix::fs::SealFlags::SHRINK | rustix::fs::SealFlags::GROW | rustix::fs::SealFlags::SEAL,
+        )
+        .map_err(|e| ParcelError::Fd(format!("fcntl_add_seals({name}): {e}")))?;
+        Ok(Self { fd })
+    }
+
     /// Duplicate a borrowed descriptor so the parcel owns its own copy.
     pub fn dup(fd: BorrowedFd<'_>) -> Result<Self, ParcelError> {
         let owned = rustix::io::dup(fd).map_err(|e| ParcelError::Fd(format!("dup: {e}")))?;
@@ -92,6 +108,22 @@ mod tests {
         let mut out = Vec::new();
         file.read_to_end(&mut out).unwrap();
         assert_eq!(out, b"hello memfd");
+    }
+
+    #[test]
+    fn sealed_memfd_refuses_shrink_grow_and_resealing() {
+        use std::os::unix::fs::FileExt;
+        let owned = ParcelFd::memfd_sealed_sized("acos-parcel-sealed", 4096).unwrap();
+        let dup = owned.try_clone().unwrap();
+        let file = std::fs::File::from(owned.into_owned());
+        file.write_all_at(b"ok", 0).unwrap();
+        let guest = std::fs::File::from(dup.into_owned());
+        assert!(guest.set_len(0).is_err());
+        assert!(guest.set_len(8192).is_err());
+        assert_eq!(file.metadata().unwrap().len(), 4096);
+        let seals = rustix::fs::fcntl_get_seals(&file).unwrap();
+        assert!(seals.contains(rustix::fs::SealFlags::SHRINK));
+        assert!(rustix::fs::fcntl_add_seals(&file, rustix::fs::SealFlags::WRITE).is_err());
     }
 
     #[test]

@@ -223,7 +223,7 @@ then
 fi
 
 # ---- build (guarded, release unless --profile debug) ----
-BUILD_ARGS=(-p acos-cli -p acos-art)
+BUILD_ARGS=(-p acos-cli -p acos-art -p acos-netd)
 [ "$PROFILE" = release ] && BUILD_ARGS=(--release "${BUILD_ARGS[@]}")
 if [ "$NO_BUILD" -eq 0 ]; then
     if ! CARGO_TARGET_DIR="$TARGET_DIR" "$ROOT/tools/guard/guarded.sh" --mem 8G --time 900 -- \

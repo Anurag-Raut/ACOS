@@ -597,6 +597,27 @@ mod tests {
         assert!(!is_known_art_code("SOMETHING_NEW"));
     }
 
+    /// The art reply `NO_FRESH_FRAME` is the plain frame-missing failure: an
+    /// infrastructure timeout class, retryable, with the wait-and-retry hint.
+    /// Only the engine's own record that an input removed the app's last window
+    /// turns it into the non-retryable task-finished failure.
+    #[test]
+    fn a_plain_missing_frame_stays_a_retryable_infra_timeout() {
+        let dir = std::env::temp_dir().join(format!("acos-nff-plain-{}", std::process::id()));
+        for code in ["NO_FRESH_FRAME", "NO_LIVE_FRAME", "POST_RESUME_NOT_READY"] {
+            let error = art_error(code, "C1 has stored no buffer yet", &dir);
+            assert_eq!(error.code, ErrorCode::NoFreshFrame, "{code}");
+            assert_eq!(error.class, acos_protocol::error::ErrorClass::InfraTimeout);
+            assert!(error.retryable, "{code}");
+            assert_ne!(error.hint, acos_protocol::NO_FRAME_TASK_FINISHED_HINT);
+            assert!(error
+                .details
+                .as_ref()
+                .is_some_and(|details| details.get(acos_protocol::TASK_FINISHED_DETAIL).is_none()));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// ABIGATE: an ABI refusal before the guest keeps its inventory where the
     /// documented contract puts it (`details.apk_abis`, `details.host_abi`,
     /// `details.libs_sample`), maps to `UNSUPPORTED_ABI` rather than

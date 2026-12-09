@@ -31,9 +31,15 @@ steps:
   - launch:
       activity: dev.acos.fixtures.a11yprobe/.MainActivity
       clear_state: true
+  # installed=2: the probe's manifest declares two BIND_ACCESSIBILITY_SERVICE
+  # services (A11yProbeService and the capability-less A11yBareService), and
+  # AccessibilityManagerService.getInstalledAccessibilityServiceList
+  # (AccessibilityManagerService.java:2294-2310) returns every one the package
+  # manager resolves for the AccessibilityService intent. Only the probe's own
+  # service is enabled, so enabled_list stays 1.
   - assert_text:
       selector: {id: status}
-      text: {contains: "a11y enabled=true installed=1 enabled_list=1"}
+      text: {contains: "a11y enabled=true installed=2 enabled_list=1"}
   - tap:
       selector: {id: send}
   - assert_text:

@@ -316,6 +316,7 @@ dependencies = [
  "acos-parcel",
  "acos-protocol",
  "acos-sfgeom",
+ "acos-shm",
  "acos-test-support",
  "acos-wm",
  "image",
@@ -332,6 +333,13 @@ name = "acos-sfgeom"
 version = "0.4.1"
 dependencies = [
  "cc",
+]
+
+[[package]]
+name = "acos-shm"
+version = "0.4.1"
+dependencies = [
+ "rustix",
 ]
 
 [[package]]

@@ -483,7 +483,7 @@ pub fn build_help_topic(
         {
             "category": "evidence / fidelity problems",
             "codes": ["NO_FRESH_FRAME", "UNVERIFIED_FIDELITY", "ARTIFACTS_INVALID", "UNSAFE_PATH"],
-            "action": "Wait for a new frame, use after_seq/after_cause, re-run at a qualifying fidelity, and write artifacts inside the artifacts directory."
+            "action": "Wait for a new frame, use after_seq/after_cause, re-run at a qualifying fidelity, and write artifacts inside the artifacts directory. A NO_FRESH_FRAME with retryable=false and details.task_finished=true means the input closed the app's last window: do not retry, use a `back: {}` (window-gone) step or assert the app finished."
         },
         {
             "category": "invalid input",
