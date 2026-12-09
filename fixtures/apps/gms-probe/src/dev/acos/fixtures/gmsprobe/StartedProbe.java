@@ -7,13 +7,6 @@ import android.os.Handler;
 import android.util.Log;
 import android.widget.TextView;
 
-/**
- * startService / stopService / stopSelf for a Service of the caller's OWN package, with AOSP's
- * ActiveServices rules (started and bound interplay, stopSelf start ids, startForegroundService).
- * One {@code name => result} line per observation; {@code STDONE} ends mode {@code started}
- * (the service is left running with onStartCommand returning START_REDELIVER_INTENT), and
- * {@code FGREADY} / {@code FGDONE} bracket mode {@code startedfg} (a tap on the report continues).
- */
 public class StartedProbe {
     private static final String TAG = "AcosStartedProbe";
     private static final int WAIT_MS = 20000;
@@ -147,12 +140,18 @@ public class StartedProbe {
         StartedService.reset();
         ctx.startService(svc("hold", "notsticky"));
         waitFor(() -> StartedService.started >= 1, WAIT_MS, () -> {
-            ctx.startService(svc("selfresult", "notsticky"));
-            waitFor(() -> StartedService.destroyed > 0, WAIT_MS, () -> {
-                line("g.stopSelfResult(stale startId) => " + (StartedService.selfStale == 0 ? "false" : "true"));
-                line("g.stopSelfResult(last startId) => " + (StartedService.selfLast == 1 ? "true" : "false"));
-                line("g.state => " + state());
-                phaseH();
+            ctx.startService(svc("stale", "notsticky"));
+            waitFor(() -> StartedService.started >= 2, WAIT_MS, () -> {
+                handler.postDelayed(() -> {
+                    line("g.stopSelfResult(stale startId) => " + (StartedService.selfStale == 1 ? "true" : "false"));
+                    line("g.after stale stopSelfResult => " + state());
+                    ctx.startService(svc("last", "notsticky"));
+                    waitFor(() -> StartedService.destroyed > 0, WAIT_MS, () -> {
+                        line("g.stopSelfResult(last startId) => " + (StartedService.selfLast == 1 ? "true" : "false"));
+                        line("g.state => " + state());
+                        phaseH();
+                    });
+                }, 1000);
             });
         });
     }

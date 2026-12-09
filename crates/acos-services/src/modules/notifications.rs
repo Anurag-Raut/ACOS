@@ -573,22 +573,24 @@ impl NotificationsService {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The system side of `Service.stopForeground` and of a foreground service
-    /// going away (`ServiceRecord.cancelNotification`): the notification stops
-    /// being a foreground-service notification (so the app can cancel it) and, with
-    /// `remove`, is cancelled.
-    pub fn stop_foreground(&mut self, package: &str, id: i32, remove: bool) {
+    pub fn stop_foreground(&mut self, package: &str, id: i32, remove: bool, clear_ongoing: bool) {
         let mut store = self.store();
+        if remove {
+            store
+                .posted
+                .retain(|p| !(p.package == package && p.id == id && p.tag.is_none()));
+            return;
+        }
         for posted in store
             .posted
             .iter_mut()
-            .filter(|p| p.package == package && p.id == id)
+            .filter(|p| p.package == package && p.id == id && p.tag.is_none())
         {
             posted.foreground_service = false;
             posted.flags &= !FLAG_FOREGROUND_SERVICE;
-        }
-        if remove {
-            store.cancel(package, None, id);
+            if clear_ongoing {
+                posted.flags &= !FLAG_ONGOING_EVENT;
+            }
         }
     }
 }

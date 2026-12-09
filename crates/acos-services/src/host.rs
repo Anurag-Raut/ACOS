@@ -2039,16 +2039,22 @@ impl ServiceHost {
         let Some(state) = self.ams_state() else {
             return;
         };
-        let (deliveries, released) = {
+        let (deliveries, released, effects) = {
             let mut state = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.ams.host_services.starts_process_died(tag);
-            match state.ams.host_services.process_died(tag) {
+            let died = match state.ams.host_services.process_died(tag) {
                 Ok((deliveries, released)) => (Ok(deliveries), released),
                 Err(error) => (Err(error), Vec::new()),
-            }
+            };
+            state.ams.drop_stopped_started_services();
+            let effects = state.ams.host_services.starts.take_effects();
+            (died.0, died.1, effects)
         };
+        for effect in effects {
+            self.apply_foreground_effect(effect);
+        }
         for connection in released {
             self.release_binder(BinderId(connection));
         }
@@ -3962,17 +3968,6 @@ impl ServiceHost {
         out
     }
 
-    /// AOSP `ActiveServices.realStartServiceLocked` + `sendServiceArgsLocked` (and
-    /// `bringDownServiceIfNeededLocked` after a stop) for every started service.
-    ///
-    /// `startService`, `stopService`, `Service.stopSelf*` and a fired
-    /// `PendingIntent` only record into the started-service table
-    /// ([`crate::service_start`]); this pull, run wherever the session drains its
-    /// deliveries (after every transaction and control op), turns the table into
-    /// `scheduleCreateService`/`scheduleServiceArgs`/`scheduleStopService` for the
-    /// owning process once that process is attached. The table, the package manager
-    /// and the node registry are three owners, so the work is planned under the
-    /// table's lock, resolved outside it and applied under it again.
     fn take_started_service_deliveries(&mut self) -> Vec<PendingDelivery> {
         if !self.host_side_services {
             return Vec::new();
@@ -3981,11 +3976,12 @@ impl ServiceHost {
             return Vec::new();
         };
         let now = std::time::Instant::now();
-        let (processes, work) = {
-            let state = state
+        let (processes, work, retired) = {
+            let mut state = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.ams.host_services.starts.is_idle() {
+            let retired = state.ams.host_services.take_retired_tokens();
+            if state.ams.host_services.starts.is_idle() && retired.is_empty() {
                 return Vec::new();
             }
             let processes: Vec<crate::service_start::ProcessHandle> = state
@@ -4000,8 +3996,11 @@ impl ServiceHost {
                 })
                 .collect();
             let work = state.ams.host_services.plan_starts(&processes, now);
-            (processes, work)
+            (processes, work, retired)
         };
+        for token in retired {
+            self.drop_dynamic_node(BinderId(token));
+        }
         let mut services = std::collections::BTreeMap::new();
         let mut tokens = std::collections::BTreeMap::new();
         for item in &work {
@@ -4011,40 +4010,39 @@ impl ServiceHost {
             };
             services.insert(key.clone(), record);
             if item.needs_token {
-                let token = self.node_registrar().register(
+                let token = self.register_dynamic(
                     "android.app.ServiceToken",
                     Box::new(crate::service_bind::ServiceToken),
                 );
                 tokens.insert(key, token);
             }
         }
-        let (deliveries, effects) = {
+        let (deliveries, effects, unused_tokens) = {
             let mut state = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let applied = state
+            let deliveries = state
                 .ams
                 .host_services
                 .apply_starts(&processes, &services, &tokens, now);
             let effects = state.ams.host_services.starts.take_effects();
-            (applied, effects)
+            state.ams.drop_stopped_started_services();
+            let unused: Vec<BinderId> = tokens
+                .values()
+                .copied()
+                .filter(|token| state.ams.host_services.by_token(token.0).is_none())
+                .collect();
+            (deliveries, effects, unused)
         };
+        for token in unused_tokens {
+            self.drop_dynamic_node(token);
+        }
         for effect in effects {
             self.apply_foreground_effect(effect);
         }
-        match deliveries {
-            Ok(deliveries) => deliveries,
-            Err(error) => {
-                eprintln!("acos-services: started services could not be delivered: {error}");
-                Vec::new()
-            }
-        }
+        deliveries
     }
 
-    /// `ServiceRecord.postNotification` / `cancelForegroundNotificationLocked`:
-    /// the foreground-service notification goes to whichever
-    /// `INotificationManager` the session runs (the recorder `core` installs, or
-    /// `system.notifications` when attached).
     fn apply_foreground_effect(&mut self, effect: crate::service_start::ForegroundEffect) {
         use crate::service_start::ForegroundEffect;
         const NOTIFICATION_MANAGER: &str = "android.app.INotificationManager";
@@ -4080,11 +4078,12 @@ impl ServiceHost {
                 package,
                 id,
                 remove,
+                clear_ongoing,
             } => {
                 if let Some(service) = object.as_any_mut().and_then(|any| {
                     any.downcast_mut::<crate::modules::notifications::NotificationsService>()
                 }) {
-                    service.stop_foreground(&package, id, remove);
+                    service.stop_foreground(&package, id, remove, clear_ongoing);
                     return;
                 }
                 if !remove {
@@ -4107,8 +4106,6 @@ impl ServiceHost {
         }
     }
 
-    /// The started services and their diagnostics (`services status`), or `None`
-    /// when the session has none to report.
     pub fn started_services_status(&mut self) -> Option<serde_json::Value> {
         if !self.host_side_services {
             return None;

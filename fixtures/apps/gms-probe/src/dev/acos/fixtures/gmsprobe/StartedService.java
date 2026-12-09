@@ -9,11 +9,6 @@ import android.os.Binder;
 import android.os.IBinder;
 import android.util.Log;
 
-/**
- * The probe's started service. Every {@code startService} intent carries {@code cmd}
- * (what onStartCommand does) and {@code ret} (what it returns), so StartedProbe can drive
- * start / stopSelf / stopSelfResult / startForeground / return-value cases from outside.
- */
 public class StartedService extends Service {
     static final String TAG = "AcosStarted";
     static volatile int created, destroyed, bound, unbound, started, lastStartId, lastFlags;
@@ -42,9 +37,10 @@ public class StartedService extends Service {
         lastCmd = cmd;
         Log.i(TAG, "started onStartCommand id=" + startId + " flags=" + flags + " cmd=" + cmd);
         if ("stopself".equals(cmd)) {
-            stopSelf(startId);
-        } else if ("selfresult".equals(cmd)) {
+            stopSelf();
+        } else if ("stale".equals(cmd)) {
             selfStale = stopSelfResult(startId - 1) ? 1 : 0;
+        } else if ("last".equals(cmd)) {
             selfLast = stopSelfResult(startId) ? 1 : 0;
         } else if ("fg".equals(cmd)) {
             NotificationManager nm = getSystemService(NotificationManager.class);

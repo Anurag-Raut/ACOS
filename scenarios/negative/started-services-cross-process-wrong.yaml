@@ -43,10 +43,15 @@ steps:
       selector: {id: start_svc_b}
   - assert_log:
       since_previous_step: false
-      timeout_ms: 15000
+      timeout_ms: 60000
       ordered: true
       patterns:
         - '^ACOSPROBE a start-svc-b => dev\.acos\.fixtures\.procb/\.StartedService$'
         - '^ACOSPROBE b process-start pid=[1-9][0-9]* pkg=dev\.acos\.fixtures\.procb$'
         - '^ACOSPROBE b started-create pid=[1-9][0-9]*$'
+        - '^ACOSPROBE b started-command id=1 flags=0 cmd=hello pid=[1-9][0-9]*$'
+  - assert_log:
+      since_previous_step: false
+      timeout_ms: 5000
+      patterns:
         - '^ACOSPROBE b started-command id=2 flags=1 cmd=hello pid=[1-9][0-9]*$'
