@@ -13019,6 +13019,11 @@ fn service_request(
                     }
                 }
             }
+            if let Some(started) = peer.host_mut().started_services_status() {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert("started_services".into(), started);
+                }
+            }
             Ok(body)
         }
         "attach" => {

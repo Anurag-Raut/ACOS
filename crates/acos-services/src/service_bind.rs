@@ -66,7 +66,7 @@ pub const APP_THREAD: &str = "android.app.IApplicationThread";
 pub const SERVICE_CONNECTION: &str = "android.app.IServiceConnection";
 /// `ActivityThread.PROCESS_STATE_TOP`: the state AMS reports for a bind it is
 /// about to deliver.
-const PROCESS_STATE_TOP: i32 = 2;
+pub(crate) const PROCESS_STATE_TOP: i32 = 2;
 
 /// `Context.BIND_AUTO_CREATE` in the `bindService` flags.
 pub const BIND_AUTO_CREATE: i64 = 0x0001;
@@ -182,6 +182,10 @@ pub struct HostServices {
     /// the `ConnectionRecord` in `mServiceConnections`) until the client calls
     /// `unbindService`, which is what drops the host's reference on them.
     dead_connections: Vec<u64>,
+    /// The started-service half of the services this table runs
+    /// ([`crate::service_start`]): a service somebody started is not brought down
+    /// when its last connection leaves.
+    pub starts: crate::service_start::StartTable,
 }
 
 impl HostServices {
@@ -401,7 +405,9 @@ impl HostServices {
             // real answer, never a guessed success.
             let record = &mut self.services[index];
             let deliveries = connected_deliveries(record, 0, false)?;
-            self.services.remove(index);
+            if !self.starts.is_started(&record.package, &record.class) {
+                self.services.remove(index);
+            }
             return Ok(Some(deliveries));
         }
         let record = &mut self.services[index];
@@ -468,13 +474,39 @@ impl HostServices {
         if !record.connections.is_empty() && !(was_auto_create && !needed) {
             return (Vec::new(), None);
         }
+        let started = self.starts.is_started(&record.package, &record.class);
+        let thread = record.app_thread;
+        if started {
+            let mut out = Vec::new();
+            if record.connections.is_empty() && record.created && record.bound && thread != 0 {
+                let intent =
+                    bind_intent_for(&record.package, &record.class, &record.intent_filter);
+                if let Ok(data) = request(
+                    SCHEDULE_UNBIND_SERVICE,
+                    vec![
+                        Value::Binder(Some(BinderId(record.token))),
+                        Value::Parcelable(intent),
+                    ],
+                ) {
+                    out.push(PendingDelivery {
+                        target: BinderId(thread),
+                        interface: APP_THREAD.to_string(),
+                        code: SCHEDULE_UNBIND_SERVICE,
+                        method: "scheduleUnbindService".into(),
+                        data,
+                    });
+                }
+                record.bound = false;
+                record.binder = 0;
+            }
+            return (out, None);
+        }
         let mut out = Vec::new();
         for remaining in record.connections.iter().filter(|c| alive(c.binder)) {
             if let Ok(delivery) = connected_delivery_for(record, remaining.binder, 0, true) {
                 out.push(delivery);
             }
         }
-        let thread = record.app_thread;
         if thread != 0 {
             let intent = bind_intent_for(&record.package, &record.class, &record.intent_filter);
             if record.created {
@@ -508,6 +540,7 @@ impl HostServices {
             }
         }
         let gone = self.services.remove(index);
+        self.starts.forget(&gone.package, &gone.class);
         for remaining in gone.connections.iter().filter(|c| alive(c.binder)) {
             if !self.dead_connections.contains(&remaining.binder) {
                 self.dead_connections.push(remaining.binder);
@@ -716,7 +749,7 @@ fn component_name(package: &str, class: &str) -> Parcelable {
 }
 
 /// `CompatibilityInfo`'s default instance (four scalars, both scales 1.0).
-fn default_compat_info() -> Parcelable {
+pub(crate) fn default_compat_info() -> Parcelable {
     Parcelable::ordered(
         "android.content.res.CompatibilityInfo",
         vec![
@@ -729,7 +762,7 @@ fn default_compat_info() -> Parcelable {
 }
 
 /// A `PendingDelivery` payload for an `IApplicationThread` call.
-fn request(code: u32, args: Vec<Value>) -> Result<Parcel> {
+pub(crate) fn request(code: u32, args: Vec<Value>) -> Result<Parcel> {
     let method =
         acos_aidl::lookup(APP_THREAD, code).ok_or_else(|| ServiceError::UnsupportedAndroidApi {
             interface: APP_THREAD.to_string(),
