@@ -1,0 +1,610 @@
+#include <android/log.h>
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+enum c2_status_t : int32_t {
+    C2_OK = 0,
+    C2_NOT_FOUND = -2,
+};
+
+namespace android {
+
+struct C2Component {
+    struct Traits {
+        std::string name;
+        uint32_t domain;
+        uint32_t kind;
+        uint32_t rank;
+        std::string mediaType;
+        std::vector<std::string> aliases;
+    };
+};
+
+struct Codec2Client {
+    struct Listener;
+    struct Component;
+    struct Interface;
+    struct InputSurface;
+    struct ComponentTraits {
+        std::string name;
+        uint32_t domain;
+        uint32_t kind;
+        uint32_t rank;
+        std::string mediaType;
+        std::string owner;
+        std::vector<std::string> aliases;
+    };
+
+    static const std::vector<std::string>& GetServiceNames();
+    static std::shared_ptr<Codec2Client> _CreateFromIndex(size_t index);
+    static std::shared_ptr<Codec2Client> CreateFromService(const char* name, bool waitForService);
+    static std::vector<std::shared_ptr<Codec2Client>> CreateFromAllServices();
+    static c2_status_t ForAllServices(
+        const std::string& key,
+        size_t numberOfRetryLeft,
+        std::function<c2_status_t(const std::shared_ptr<Codec2Client>&)> fn);
+    static const std::vector<ComponentTraits>& ListComponents();
+    static int32_t CreateComponentByName(
+        const char* componentName,
+        const std::shared_ptr<Listener>& listener,
+        std::shared_ptr<Component>* component,
+        std::shared_ptr<Codec2Client>* outputClient,
+        size_t numberOfRetryLeft);
+    static std::shared_ptr<Interface> CreateInterfaceByName(
+        const char* interfaceName,
+        std::shared_ptr<Codec2Client>* outputClient,
+        size_t numberOfRetryLeft);
+    static std::shared_ptr<InputSurface> CreateInputSurface(const char* serviceName);
+    const std::string& getServiceName() const;
+};
+
+namespace hardware {
+namespace media {
+namespace c2 {
+namespace V1_0 {
+struct IComponentStore {
+    int32_t registerAsService(const std::string& serviceName);
+};
+}
+namespace V1_1 {
+struct IComponentStore {
+    int32_t registerAsService(const std::string& serviceName);
+};
+}
+namespace V1_2 {
+struct IComponentStore {
+    int32_t registerAsService(const std::string& serviceName);
+};
+}
+}
+}
+}
+
+}
+
+namespace {
+
+typedef void* (*dlopen_fn_t)(const char*, int);
+typedef void (*inc_strong_fn_t)(const void*, const void*);
+typedef void (*register_codec_services_fn_t)();
+typedef std::shared_ptr<void> (*get_platform_store_fn_t)();
+typedef void (*set_preferred_store_fn_t)(std::shared_ptr<void>);
+typedef std::vector<std::shared_ptr<const android::C2Component::Traits>> (*c2_list_components_fn_t)(void*);
+typedef void (*hidl_store_ctor_fn_t)(void*, const std::shared_ptr<void>&);
+typedef void (*hidl_get_cfg_fn_t)(void*, const void*);
+typedef void (*codec2_client_ctor_fn_t)(void*, void* const*, void* const*, size_t);
+typedef int32_t (*client_create_comp_fn_t)(
+    void*,
+    const std::string&,
+    const std::shared_ptr<android::Codec2Client::Listener>&,
+    std::shared_ptr<android::Codec2Client::Component>*);
+typedef int32_t (*client_create_iface_fn_t)(
+    void*,
+    const std::string&,
+    std::shared_ptr<android::Codec2Client::Interface>*);
+typedef int32_t (*client_create_input_surf_fn_t)(
+    void*,
+    std::shared_ptr<android::Codec2Client::InputSurface>*);
+typedef void* (*sp_ret_fn_t)(void**);
+typedef void* (*extractor_create_fn_t)(void**, void* const*, const char*);
+typedef void (*load_extractors_fn_t)();
+typedef void (*mps_ctor_fn_t)(void*);
+
+pthread_mutex_t g_init_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+pthread_mutex_t g_traits_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t g_extract_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+pthread_mutex_t g_mps_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+pthread_mutex_t g_dl_init_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t g_stagefright_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+
+bool g_codec2_ready = false;
+bool g_extractors_loaded = false;
+void* g_hidl_store = nullptr;
+std::shared_ptr<android::Codec2Client>* g_client_sp = nullptr;
+std::vector<android::Codec2Client::ComponentTraits>* g_traits_cache = nullptr;
+void* g_mps = nullptr;
+void* g_stagefright = nullptr;
+
+dlopen_fn_t g_real_dlopen = nullptr;
+inc_strong_fn_t g_inc_strong = nullptr;
+
+bool g_dl_helpers_ready = false;
+
+dlopen_fn_t real_dlopen() {
+    return __atomic_load_n(&g_real_dlopen, __ATOMIC_ACQUIRE);
+}
+
+inc_strong_fn_t inc_strong_fn() {
+    return __atomic_load_n(&g_inc_strong, __ATOMIC_ACQUIRE);
+}
+
+void init_dl_helpers() {
+    if (__atomic_load_n(&g_dl_helpers_ready, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&g_dl_init_lock);
+    if (!__atomic_load_n(&g_dl_helpers_ready, __ATOMIC_ACQUIRE)) {
+        if (!real_dlopen()) {
+            __atomic_store_n(
+                &g_real_dlopen,
+                reinterpret_cast<dlopen_fn_t>(dlsym(RTLD_NEXT, "dlopen")),
+                __ATOMIC_RELEASE);
+        }
+        if (!inc_strong_fn()) {
+            __atomic_store_n(
+                &g_inc_strong,
+                reinterpret_cast<inc_strong_fn_t>(
+                    dlsym(RTLD_DEFAULT, "_ZNK7android7RefBase9incStrongEPKv")),
+                __ATOMIC_RELEASE);
+        }
+        if (real_dlopen() && inc_strong_fn()) {
+            __atomic_store_n(&g_dl_helpers_ready, true, __ATOMIC_RELEASE);
+        }
+    }
+    pthread_mutex_unlock(&g_dl_init_lock);
+}
+
+void inc_strong_obj(void* obj, const void* id) {
+    inc_strong_fn_t inc = inc_strong_fn();
+    if (!obj || !inc) return;
+    void* vtable = *reinterpret_cast<void**>(obj);
+    int64_t vbase_off = *reinterpret_cast<const int64_t*>(
+        reinterpret_cast<const char*>(vtable) - 0x18);
+    inc(reinterpret_cast<char*>(obj) + vbase_off, id);
+}
+
+void* stagefright_handle() {
+    void* handle = __atomic_load_n(&g_stagefright, __ATOMIC_ACQUIRE);
+    if (handle) return handle;
+    init_dl_helpers();
+    dlopen_fn_t open_fn = real_dlopen();
+    if (!open_fn) return nullptr;
+    pthread_mutex_lock(&g_stagefright_lock);
+    handle = __atomic_load_n(&g_stagefright, __ATOMIC_ACQUIRE);
+    if (!handle) {
+        handle = open_fn("/system/lib64/libstagefright.so", RTLD_NOW | RTLD_GLOBAL);
+        __atomic_store_n(&g_stagefright, handle, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_stagefright_lock);
+    return handle;
+}
+
+void preload_swcodec_apex() {
+    init_dl_helpers();
+    dlopen_fn_t open_fn = real_dlopen();
+    if (!open_fn) return;
+    static const char* const kLibs[] = {
+        "/apex/com.android.media.swcodec/lib64/libcodec2.so",
+        "/apex/com.android.media.swcodec/lib64/libsfplugin_ccodec_utils.so",
+        "/apex/com.android.media.swcodec/lib64/libcodec2_vndk.so",
+        "/apex/com.android.media.swcodec/lib64/libcodec2_soft_common.so",
+        "/apex/com.android.media.swcodec/lib64/libstagefright_bufferqueue_helper_novndk.so",
+        "/apex/com.android.media.swcodec/lib64/libstagefright_enc_common.so",
+        "/apex/com.android.media.swcodec/lib64/libstagefright_amrnb_common.so",
+        "/apex/com.android.media.swcodec/lib64/libstagefright_flacdec.so",
+        "/apex/com.android.media.swcodec/lib64/libopus.so",
+        "/apex/com.android.media.swcodec/lib64/libvpx.so",
+        "/apex/com.android.media.swcodec/lib64/libcodec2_hidl@1.0.so",
+        "/apex/com.android.media.swcodec/lib64/libcodec2_hidl@1.1.so",
+        "/apex/com.android.media.swcodec/lib64/libcodec2_hidl@1.2.so",
+        "/apex/com.android.media.swcodec/lib64/libmedia_codecserviceregistrant.so",
+    };
+    for (const char* path : kLibs) {
+        open_fn(path, RTLD_NOW | RTLD_GLOBAL);
+    }
+}
+
+void ensure_registered() {
+    if (__atomic_load_n(&g_codec2_ready, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&g_init_lock);
+    if (g_codec2_ready) {
+        pthread_mutex_unlock(&g_init_lock);
+        return;
+    }
+    preload_swcodec_apex();
+
+    auto reg_fn = reinterpret_cast<register_codec_services_fn_t>(
+        dlsym(RTLD_DEFAULT, "RegisterCodecServices"));
+    if (reg_fn) {
+        reg_fn();
+    }
+
+    if (!g_hidl_store) {
+        auto get_store = reinterpret_cast<get_platform_store_fn_t>(
+            dlsym(RTLD_DEFAULT, "_ZN7android31GetCodec2PlatformComponentStoreEv"));
+        auto set_pref = reinterpret_cast<set_preferred_store_fn_t>(
+            dlsym(RTLD_DEFAULT, "_ZN7android32SetPreferredCodec2ComponentStoreENSt3__110shared_ptrI16C2ComponentStoreEE"));
+        auto store_ctor = reinterpret_cast<hidl_store_ctor_fn_t>(
+            dlsym(RTLD_DEFAULT, "_ZN7android8hardware5media2c24V1_25utils14ComponentStoreC1ERKNSt3__110shared_ptrI16C2ComponentStoreEE"));
+        if (get_store && store_ctor) {
+            std::shared_ptr<void> c2_store = get_store();
+            if (c2_store) {
+                if (set_pref) {
+                    set_pref(c2_store);
+                }
+                void* mem = ::operator new(0x140);
+                memset(mem, 0, 0x140);
+                store_ctor(mem, c2_store);
+                inc_strong_obj(mem, &g_hidl_store);
+                g_hidl_store = mem;
+            }
+        }
+    }
+
+    if (g_hidl_store && !g_client_sp) {
+        auto get_cfg = reinterpret_cast<hidl_get_cfg_fn_t>(
+            dlsym(RTLD_DEFAULT, "_ZN7android8hardware5media2c24V1_25utils14ComponentStore15getConfigurableEv"));
+        auto client_ctor = reinterpret_cast<codec2_client_ctor_fn_t>(
+            dlsym(RTLD_DEFAULT, "_ZN7android12Codec2ClientC1ERKNS_2spINS_8hardware5media2c24V1_015IComponentStoreEEERKNS1_INS5_13IConfigurableEEEm"));
+        if (get_cfg && client_ctor) {
+            alignas(16) unsigned char ret_buf[64];
+            memset(ret_buf, 0, sizeof(ret_buf));
+            get_cfg(ret_buf, g_hidl_store);
+            ret_buf[0x20] = 1;
+            void* cfg = *reinterpret_cast<void**>(ret_buf + 0x28);
+            if (cfg) {
+                inc_strong_obj(cfg, &cfg);
+            }
+            void* client_mem = ::operator new(0x80);
+            memset(client_mem, 0, 0x80);
+            client_ctor(client_mem, &g_hidl_store, &cfg, 0);
+            g_client_sp = new std::shared_ptr<android::Codec2Client>(
+                reinterpret_cast<android::Codec2Client*>(client_mem),
+                [](android::Codec2Client*) {});
+        }
+    }
+
+    __atomic_store_n(&g_codec2_ready, true, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_init_lock);
+}
+
+void ensure_extractors_loaded() {
+    pthread_mutex_lock(&g_extract_lock);
+    if (!g_extractors_loaded) {
+        void* sf = stagefright_handle();
+        auto load_fn = reinterpret_cast<load_extractors_fn_t>(
+            sf ? dlsym(sf, "_ZN7android21MediaExtractorFactory14LoadExtractorsEv")
+               : dlsym(RTLD_DEFAULT, "_ZN7android21MediaExtractorFactory14LoadExtractorsEv"));
+        if (load_fn) {
+            load_fn();
+        }
+        g_extractors_loaded = true;
+    }
+    pthread_mutex_unlock(&g_extract_lock);
+}
+
+void* ensure_mps() {
+    pthread_mutex_lock(&g_mps_lock);
+    if (g_mps) {
+        pthread_mutex_unlock(&g_mps_lock);
+        return g_mps;
+    }
+    ensure_registered();
+    ensure_extractors_loaded();
+    init_dl_helpers();
+    if (dlopen_fn_t open_fn = real_dlopen()) {
+        open_fn("/system/lib64/libmediaplayerservice.so", RTLD_NOW | RTLD_GLOBAL);
+    }
+    auto ctor = reinterpret_cast<mps_ctor_fn_t>(
+        dlsym(RTLD_DEFAULT, "_ZN7android18MediaPlayerServiceC1Ev"));
+    if (ctor) {
+        void* mem = ::operator new(0x200);
+        memset(mem, 0, 0x200);
+        ctor(mem);
+        inc_strong_obj(mem, &g_mps);
+        g_mps = mem;
+    }
+    pthread_mutex_unlock(&g_mps_lock);
+    return g_mps;
+}
+
+}
+
+extern "C" void* dlopen(const char* filename, int flags) {
+    init_dl_helpers();
+    dlopen_fn_t open_fn = real_dlopen();
+    if (!open_fn) return nullptr;
+    if (filename && strncmp(filename, "libcodec2_soft_", 15) == 0 && strchr(filename, '/') == nullptr) {
+        ensure_registered();
+        char buf[512];
+        int n = snprintf(buf, sizeof(buf), "/apex/com.android.media.swcodec/lib64/%s", filename);
+        if (n > 0 && static_cast<size_t>(n) < sizeof(buf)) {
+            return open_fn(buf, flags);
+        }
+    }
+    return open_fn(filename, flags);
+}
+
+extern "C" void* acos_mcl_get_instance(void** out_sp)
+    __asm__("_ZN7android14MediaCodecList11getInstanceEv");
+extern "C" void* acos_mcl_get_instance(void** out_sp) {
+    ensure_registered();
+    void* sf = stagefright_handle();
+    auto fn = reinterpret_cast<sp_ret_fn_t>(
+        sf ? dlsym(sf, "_ZN7android14MediaCodecList16getLocalInstanceEv")
+           : dlsym(RTLD_NEXT, "_ZN7android14MediaCodecList16getLocalInstanceEv"));
+    if (fn) {
+        return fn(out_sp);
+    }
+    if (out_sp) *out_sp = nullptr;
+    return out_sp;
+}
+
+extern "C" void* acos_mcl_get_local_instance(void** out_sp)
+    __asm__("_ZN7android14MediaCodecList16getLocalInstanceEv");
+extern "C" void* acos_mcl_get_local_instance(void** out_sp) {
+    ensure_registered();
+    void* sf = stagefright_handle();
+    auto fn = reinterpret_cast<sp_ret_fn_t>(
+        sf ? dlsym(sf, "_ZN7android14MediaCodecList16getLocalInstanceEv")
+           : dlsym(RTLD_NEXT, "_ZN7android14MediaCodecList16getLocalInstanceEv"));
+    if (fn) {
+        return fn(out_sp);
+    }
+    if (out_sp) *out_sp = nullptr;
+    return out_sp;
+}
+
+extern "C" void* acos_extractor_create(void** out_sp, void* const* source, const char* mime)
+    __asm__("_ZN7android21MediaExtractorFactory6CreateERKNS_2spINS_10DataSourceEEEPKc");
+extern "C" void* acos_extractor_create(void** out_sp, void* const* source, const char* mime) {
+    ensure_extractors_loaded();
+    void* sf = stagefright_handle();
+    auto fn = reinterpret_cast<extractor_create_fn_t>(
+        sf ? dlsym(sf, "_ZN7android21MediaExtractorFactory6CreateERKNS_2spINS_10DataSourceEEEPKc")
+           : dlsym(RTLD_NEXT, "_ZN7android21MediaExtractorFactory6CreateERKNS_2spINS_10DataSourceEEEPKc"));
+    if (fn) {
+        return fn(out_sp, source, mime);
+    }
+    if (out_sp) *out_sp = nullptr;
+    return out_sp;
+}
+
+extern "C" void* acos_extractor_create_from_service(void** out_sp, void* const* source, const char* mime)
+    __asm__("_ZN7android21MediaExtractorFactory17CreateFromServiceERKNS_2spINS_10DataSourceEEEPKc");
+extern "C" void* acos_extractor_create_from_service(void** out_sp, void* const* source, const char* mime) {
+    ensure_extractors_loaded();
+    void* sf = stagefright_handle();
+    auto fn = reinterpret_cast<extractor_create_fn_t>(
+        sf ? dlsym(sf, "_ZN7android21MediaExtractorFactory17CreateFromServiceERKNS_2spINS_10DataSourceEEEPKc")
+           : dlsym(RTLD_NEXT, "_ZN7android21MediaExtractorFactory17CreateFromServiceERKNS_2spINS_10DataSourceEEEPKc"));
+    if (fn) {
+        return fn(out_sp, source, mime);
+    }
+    if (out_sp) *out_sp = nullptr;
+    return out_sp;
+}
+
+extern "C" void* acos_get_mps(void** out_sp)
+    __asm__("_ZN7android19IMediaDeathNotifier21getMediaPlayerServiceEv");
+extern "C" void* acos_get_mps(void** out_sp) {
+    void* mps = ensure_mps();
+    if (out_sp) {
+        *out_sp = mps;
+        if (mps) {
+            init_dl_helpers();
+            inc_strong_obj(mps, out_sp);
+        }
+    }
+    return out_sp;
+}
+
+extern "C" void* acos_mmr_get_service(void** out_sp)
+    __asm__("_ZN7android22MediaMetadataRetriever10getServiceEv");
+extern "C" void* acos_mmr_get_service(void** out_sp) {
+    void* mps = ensure_mps();
+    if (out_sp) {
+        *out_sp = mps;
+        if (mps) {
+            init_dl_helpers();
+            inc_strong_obj(mps, out_sp);
+        }
+    }
+    return out_sp;
+}
+
+extern "C" void* acos_hidl_get_raw_service(void** out_sp, const std::string* descriptor,
+                                           const std::string* instance, bool, bool)
+    __asm__("_ZN7android8hardware7details21getRawServiceInternalERKNSt3__112basic_stringIcNS2_11char_traitsIcEENS2_9allocatorIcEEEESA_bb");
+extern "C" void* acos_hidl_get_raw_service(void** out_sp, const std::string* descriptor,
+                                           const std::string* instance, bool, bool) {
+    __android_log_print(ANDROID_LOG_WARN, "AcosMedia", "hidl service %s/%s requested: no hwservicemanager",
+                        descriptor ? descriptor->c_str() : "?", instance ? instance->c_str() : "?");
+    if (out_sp) *out_sp = nullptr;
+    return out_sp;
+}
+
+extern "C" int acos_player_invoke(void* self, const void* request, void* reply)
+    __asm__("_ZN7android18MediaPlayerService6Client6invokeERKNS_6ParcelEPS2_");
+extern "C" int acos_player_invoke(void* self, const void* request, void* reply) {
+    typedef bool (*enforce_fn_t)(const void*, const char16_t*, size_t, void*);
+    typedef int (*invoke_fn_t)(void*, const void*, void*);
+    static const char16_t kDescriptor[] = u"android.media.IMediaPlayer";
+    auto enforce = reinterpret_cast<enforce_fn_t>(
+        dlsym(RTLD_DEFAULT, "_ZNK7android6Parcel16enforceInterfaceEPKDsmPNS_14IPCThreadStateE"));
+    auto fn = reinterpret_cast<invoke_fn_t>(
+        dlsym(RTLD_NEXT, "_ZN7android18MediaPlayerService6Client6invokeERKNS_6ParcelEPS2_"));
+    if (!fn) return -38;
+    typedef int (*set_pos_fn_t)(const void*, size_t);
+    auto set_pos = reinterpret_cast<set_pos_fn_t>(dlsym(RTLD_DEFAULT, "_ZNK7android6Parcel15setDataPositionEm"));
+    if (set_pos) set_pos(request, 0);
+    if (enforce && !enforce(request, kDescriptor, sizeof(kDescriptor) / sizeof(char16_t) - 1, nullptr)) {
+        return -1;
+    }
+    return fn(self, request, reply);
+}
+
+namespace android {
+
+int32_t hardware::media::c2::V1_0::IComponentStore::registerAsService(const std::string&) {
+    return 0;
+}
+
+int32_t hardware::media::c2::V1_1::IComponentStore::registerAsService(const std::string&) {
+    return 0;
+}
+
+int32_t hardware::media::c2::V1_2::IComponentStore::registerAsService(const std::string&) {
+    if (!g_hidl_store) {
+        init_dl_helpers();
+        inc_strong_obj(this, &g_hidl_store);
+        g_hidl_store = this;
+    }
+    return 0;
+}
+
+const std::vector<std::string>& Codec2Client::GetServiceNames() {
+    ensure_registered();
+    static std::vector<std::string>* names = new std::vector<std::string>{"software"};
+    return *names;
+}
+
+std::shared_ptr<Codec2Client> Codec2Client::_CreateFromIndex(size_t index) {
+    ensure_registered();
+    if (index == 0 && g_client_sp) {
+        return *g_client_sp;
+    }
+    return nullptr;
+}
+
+std::shared_ptr<Codec2Client> Codec2Client::CreateFromService(const char* name, bool) {
+    ensure_registered();
+    if (!g_client_sp) return nullptr;
+    if (!name || strcmp(name, "software") == 0 || strcmp(name, "default") == 0) {
+        return *g_client_sp;
+    }
+    return nullptr;
+}
+
+std::vector<std::shared_ptr<Codec2Client>> Codec2Client::CreateFromAllServices() {
+    ensure_registered();
+    std::vector<std::shared_ptr<Codec2Client>> out;
+    if (g_client_sp && *g_client_sp) {
+        out.push_back(*g_client_sp);
+    }
+    return out;
+}
+
+c2_status_t Codec2Client::ForAllServices(
+    const std::string&,
+    size_t,
+    std::function<c2_status_t(const std::shared_ptr<Codec2Client>&)> fn) {
+    ensure_registered();
+    if (!g_client_sp || !*g_client_sp) {
+        return C2_NOT_FOUND;
+    }
+    return fn(*g_client_sp);
+}
+
+const std::vector<Codec2Client::ComponentTraits>& Codec2Client::ListComponents() {
+    ensure_registered();
+    pthread_mutex_lock(&g_traits_lock);
+    if (!g_traits_cache) {
+        auto* list = new std::vector<ComponentTraits>();
+        auto get_store = reinterpret_cast<get_platform_store_fn_t>(
+            dlsym(RTLD_DEFAULT, "_ZN7android31GetCodec2PlatformComponentStoreEv"));
+        auto list_fn = reinterpret_cast<c2_list_components_fn_t>(
+            dlsym(RTLD_DEFAULT, "_ZN7android24C2PlatformComponentStore14listComponentsEv"));
+        if (get_store && list_fn) {
+            std::shared_ptr<void> store = get_store();
+            if (store) {
+                auto items = list_fn(store.get());
+                list->reserve(items.size());
+                for (const auto& t : items) {
+                    if (!t) continue;
+                    ComponentTraits ct;
+                    ct.name = t->name;
+                    ct.domain = t->domain;
+                    ct.kind = t->kind;
+                    ct.rank = t->rank;
+                    ct.mediaType = t->mediaType;
+                    ct.owner = "software";
+                    ct.aliases = t->aliases;
+                    list->push_back(std::move(ct));
+                }
+            }
+        }
+        g_traits_cache = list;
+    }
+    pthread_mutex_unlock(&g_traits_lock);
+    return *g_traits_cache;
+}
+
+int32_t Codec2Client::CreateComponentByName(
+    const char* componentName,
+    const std::shared_ptr<Listener>& listener,
+    std::shared_ptr<Component>* component,
+    std::shared_ptr<Codec2Client>* outputClient,
+    size_t) {
+    ensure_registered();
+    if (!g_client_sp || !*g_client_sp || !componentName) return -2;
+    auto fn = reinterpret_cast<client_create_comp_fn_t>(
+        dlsym(RTLD_DEFAULT, "_ZN7android12Codec2Client15createComponentERKNSt3__112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEERKNS1_10shared_ptrINS0_8ListenerEEEPNSA_INS0_9ComponentEEE"));
+    if (!fn) return -2;
+    if (outputClient) {
+        *outputClient = *g_client_sp;
+    }
+    return fn(g_client_sp->get(), std::string(componentName), listener, component);
+}
+
+std::shared_ptr<Codec2Client::Interface> Codec2Client::CreateInterfaceByName(
+    const char* interfaceName,
+    std::shared_ptr<Codec2Client>* outputClient,
+    size_t) {
+    ensure_registered();
+    std::shared_ptr<Interface> iface;
+    if (!g_client_sp || !*g_client_sp || !interfaceName) return iface;
+    auto fn = reinterpret_cast<client_create_iface_fn_t>(
+        dlsym(RTLD_DEFAULT, "_ZN7android12Codec2Client15createInterfaceERKNSt3__112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEEPNS1_10shared_ptrINS0_9InterfaceEEE"));
+    if (!fn) return iface;
+    if (outputClient) {
+        *outputClient = *g_client_sp;
+    }
+    fn(g_client_sp->get(), std::string(interfaceName), &iface);
+    return iface;
+}
+
+std::shared_ptr<Codec2Client::InputSurface> Codec2Client::CreateInputSurface(const char*) {
+    ensure_registered();
+    std::shared_ptr<InputSurface> surface;
+    if (!g_client_sp || !*g_client_sp) return surface;
+    auto fn = reinterpret_cast<client_create_input_surf_fn_t>(
+        dlsym(RTLD_DEFAULT, "_ZN7android12Codec2Client18createInputSurfaceEPNSt3__110shared_ptrINS0_12InputSurfaceEEE"));
+    if (!fn) return surface;
+    fn(g_client_sp->get(), &surface);
+    return surface;
+}
+
+const std::string& Codec2Client::getServiceName() const {
+    static std::string* s = new std::string("software");
+    return *s;
+}
+
+}

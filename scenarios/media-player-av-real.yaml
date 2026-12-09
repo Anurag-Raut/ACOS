@@ -1,0 +1,86 @@
+version: 1
+name: media-player-av-real
+description: >-
+  media-playback-probe on ART with `media.playback:real`: MediaExtractor demuxes
+  sample.mp4, MediaMetadataRetriever returns duration, 64x64 and a non-black
+  frame, MediaPlayer plays the H.264/AAC MP4 to completion on a SurfaceView, a
+  VideoView does the same, and an audio-only WAV plays through the audio sink.
+app: fixtures/build/apps/media-playback-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: media.playback
+    profile: real
+expectation: pass
+budgets:
+  memory_mib: 640
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.mediaplaybackprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "READY mediaplaybackprobe"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Mp4Ex"}}
+  - wait_for:
+      selector: {text: {contains: "MP4EX "}}
+      timeout_ms: 40000
+  - assert_text:
+      selector: {id: status}
+      text: {regex: "MP4EX tracks=2 video/avc 64x64 audio/mp4a-latm 44100 samples0=[1-9][0-9]* bytes0=[1-9][0-9]*"}
+  - tap:
+      selector: {text: {exact: "Mmr"}}
+  - wait_for:
+      selector: {text: {contains: "MMR "}}
+      timeout_ms: 40000
+  - assert_text:
+      selector: {id: status}
+      text: {regex: "MMR dur=[0-9]{4} w=64 h=64 mime=video/mp4 frame=64x64 nonBlack=true"}
+  - tap:
+      selector: {text: {exact: "PlayAV"}}
+  - wait_for:
+      selector: {text: {contains: "PLAYAV completion"}}
+      timeout_ms: 60000
+  - assert_text:
+      selector: {id: status}
+      text: {regex: "PLAYAV prepared w=64 h=64 dur=[0-9]+"}
+  - service_ctl:
+      module: media.playback
+      op: status
+      args: {}
+      expect:
+        ok: true
+        value:
+          has_video_frames: true
+          has_audio_frames: true
+          has_non_silent_audio: true
+          has_at_least_3_video_frames: true
+  - tap:
+      selector: {text: {exact: "VideoView"}}
+  - wait_for:
+      selector: {text: {contains: "VIDEOVIEW completion"}}
+      timeout_ms: 60000
+  - assert_text:
+      selector: {id: status}
+      text: {regex: "VIDEOVIEW prepared w=64 h=64 dur=[0-9]+"}
+  - tap:
+      selector: {text: {exact: "PlayWav"}}
+  - wait_for:
+      selector: {text: {contains: "PLAYWAV completion"}}
+      timeout_ms: 60000
+  - assert_text:
+      selector: {id: status}
+      text: {regex: "PLAYWAV prepared w=0 h=0 dur=2000"}

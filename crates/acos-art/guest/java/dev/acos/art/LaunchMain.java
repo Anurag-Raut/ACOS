@@ -5820,7 +5820,9 @@ public final class LaunchMain {
             for (String n : new String[] {
                     "register_android_opengl_jni_EGL14",
                     "register_android_opengl_jni_EGL15",
-                    "register_android_opengl_jni_GLES20"}) {
+                    "register_android_opengl_jni_GLES20",
+                    "register_android_graphics_SurfaceTexture",
+                    "register_android_view_TextureView"}) {
                 int rc;
                 try {
                     rc = RenderNat.register(n);

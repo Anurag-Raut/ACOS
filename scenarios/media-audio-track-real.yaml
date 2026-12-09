@@ -4,8 +4,8 @@ description: >-
   media-playback-probe on ART with `media.playback:real`: verifies real
   AudioManager queries/focus, real AudioTrack MODE_STREAM and MODE_STATIC
   440 Hz PCM sine playback over memfd FIFO, PCM metrics + SHA-256 via
-  service_ctl audio, fidelity `real(audio-sink)`, and honest fast-fail on
-  unsupported MediaCodec/MediaExtractor/MediaPlayer.
+  service_ctl audio, fidelity `real(swcodec,null-audio-sink)`, and that the
+  stock codec list, MediaExtractor and MediaPlayer answer instead of stalling.
 app: fixtures/build/apps/media-playback-probe.apk
 engine: art
 fallback: forbid
@@ -81,7 +81,7 @@ steps:
       expect:
         ok: true
         value:
-          fidelity: "real(audio-sink)"
+          fidelity: "real(swcodec,null-audio-sink)"
           has_audio_frames: true
           has_non_silent_audio: true
           head_advanced: true
@@ -90,10 +90,10 @@ steps:
       selector: {text: {exact: "Codecs"}}
   - wait_for:
       selector: {text: {contains: "CODECS codecs="}}
-      timeout_ms: 15000
+      timeout_ms: 30000
   - assert_text:
       selector: {id: status}
-      text: {contains: "codecs=0"}
+      text: {regex: "CODECS codecs=[1-9][0-9]* listErr=none .* dec=ok:c2.android.avc.decoder"}
 
   - tap:
       selector: {text: {exact: "Extractor"}}
@@ -102,7 +102,7 @@ steps:
       timeout_ms: 15000
   - assert_text:
       selector: {id: status}
-      text: {contains: "EXTRACTOR fast=true"}
+      text: {regex: "EXTRACTOR fast=true ms=[0-9]+ res=ok:tracks=1"}
 
   - tap:
       selector: {text: {exact: "Player"}}
@@ -111,4 +111,4 @@ steps:
       timeout_ms: 15000
   - assert_text:
       selector: {id: status}
-      text: {contains: "PLAYER fast=true"}
+      text: {regex: "PLAYER fast=true ms=[0-9]+ res=ok:dur=[0-9]+"}

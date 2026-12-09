@@ -103,11 +103,11 @@ pub const MAX_FDS: usize = 16;
 
 /// `IBinder::PING_TRANSACTION` (`B_PACK_CHARS('_','P','N','G')` on the wire).
 pub const PING_TRANSACTION: u32 = 0x5F50_4E47;
-/// `IBinder::INTERFACE_TRANSACTION` (`B_PACK_CHARS('_','I','N','T')`). The reply
+/// `IBinder::INTERFACE_TRANSACTION` (`B_PACK_CHARS('_','N','T','F')`). The reply
 /// is a single `String16`: the node's AIDL descriptor. `libbinder`'s generated
 /// `asInterface` for the native AIDL backends (`android.gui.*`, which have no
 /// `acos-aidl` table) asks for it before dispatching any interface call.
-pub const INTERFACE_TRANSACTION: u32 = 0x5F49_4E54;
+pub const INTERFACE_TRANSACTION: u32 = 0x5F4E_5446;
 /// The tag of the primary (launched) app process. Every session has it; a
 /// second process gets 1..=[`MAX_PROCESS_TAG`].
 pub const TAG_PRIMARY: u32 = 0;
@@ -523,6 +523,16 @@ pub fn accept(fd: RawFd) -> io::Result<RawFd> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pack_chars(c: [u8; 4]) -> u32 {
+        u32::from_be_bytes(c)
+    }
+
+    #[test]
+    fn special_transaction_codes_match_ibinder_b_pack_chars() {
+        assert_eq!(PING_TRANSACTION, pack_chars(*b"_PNG"));
+        assert_eq!(INTERFACE_TRANSACTION, pack_chars(*b"_NTF"));
+    }
 
     #[test]
     fn header_is_48_bytes_and_round_trips() {
