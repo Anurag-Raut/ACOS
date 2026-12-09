@@ -63,6 +63,107 @@ fn memory_info_has_the_image_field_order() {
 }
 
 #[test]
+fn running_app_process_info_has_the_image_field_order() {
+    let info = Parcelable::ordered(
+        "android.app.ActivityManager$RunningAppProcessInfo",
+        vec![
+            Value::Str(Some("com.example".into())),
+            Value::Int(42),
+            Value::Int(10_001),
+            Value::StringArray(Some(vec![Some("com.example".into())])),
+            Value::StringArray(None),
+            Value::Int(5),
+            Value::Int(0),
+            Value::Int(100),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Parcelable(Parcelable::Null),
+            Value::Int(0),
+            Value::Int(2),
+            Value::Int(1),
+            Value::Long(0),
+        ],
+    );
+    let reply = round_trip(
+        "android.app.IActivityManager",
+        "getMyMemoryState",
+        vec![Value::Cond {
+            present: true,
+            values: vec![Value::Parcelable(info)],
+        }],
+    );
+    let Value::Cond { present, values } = &reply[0] else {
+        panic!("expected the out-parameter conditional");
+    };
+    assert!(*present);
+    let decoded = values[0].as_parcelable().expect("parcelable");
+    assert_eq!(
+        decoded.class(),
+        Some("android.app.ActivityManager$RunningAppProcessInfo")
+    );
+    let fields = decoded.fields().expect("ordered fields");
+    assert_eq!(fields.len(), 16);
+    assert_eq!(fields[1].as_int(), Some(42));
+    assert_eq!(fields[2].as_int(), Some(10_001));
+    assert_eq!(fields[7].as_int(), Some(100));
+}
+
+#[test]
+fn running_app_process_info_round_trips_a_non_null_importance_component() {
+    let component = Parcelable::ordered(
+        "android.content.ComponentName",
+        vec![
+            Value::Str(Some("com.example".into())),
+            Value::Str(Some("com.example.Service".into())),
+        ],
+    );
+    let info = Parcelable::ordered(
+        "android.app.ActivityManager$RunningAppProcessInfo",
+        vec![
+            Value::Str(Some("com.example".into())),
+            Value::Int(42),
+            Value::Int(10_001),
+            Value::StringArray(None),
+            Value::StringArray(None),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(300),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Parcelable(component),
+            Value::Int(0),
+            Value::Int(10),
+            Value::Int(0),
+            Value::Long(77),
+        ],
+    );
+    let reply = round_trip(
+        "android.app.IActivityManager",
+        "getMyMemoryState",
+        vec![Value::Cond {
+            present: true,
+            values: vec![Value::Parcelable(info)],
+        }],
+    );
+    let Value::Cond { values, .. } = &reply[0] else {
+        panic!("expected the out-parameter conditional");
+    };
+    let fields = values[0]
+        .as_parcelable()
+        .and_then(Parcelable::fields)
+        .expect("ordered fields");
+    assert_eq!(fields.len(), 16, "a read never desyncs on the two-string form");
+    assert_eq!(
+        fields[11].as_parcelable().and_then(Parcelable::class),
+        Some("android.content.ComponentName")
+    );
+    assert_eq!(fields[13].as_int(), Some(10));
+    assert_eq!(fields[15], Value::Long(77));
+}
+
+#[test]
 fn install_source_info_has_the_image_field_order() {
     let info = Parcelable::ordered(
         "android.content.pm.InstallSourceInfo",

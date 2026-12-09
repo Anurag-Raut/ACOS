@@ -907,6 +907,139 @@ impl AtmsState {
         }
     }
 
+    /// The activities `tag` owns that stock AMS still counts
+    /// (`WindowProcessController.hasActivities`): not finished or destroyed, and
+    /// never the synthetic fixture record.
+    fn process_live_activities(&self, tag: u32) -> impl Iterator<Item = &ActivityRecord> {
+        self.activities.iter().filter(move |a| {
+            a.token != FIXTURE_ACTIVITY_TOKEN
+                && process_tag_of(a.token) == tag
+                && !a.finished
+                && a.lifecycle != ActivityLifecycle::Destroyed
+        })
+    }
+
+    /// The process hosting the resumed activity (`mService.getTopApp()`).
+    fn top_process_tag(&self) -> Option<u32> {
+        let resumed = |a: &&ActivityRecord| {
+            a.token != FIXTURE_ACTIVITY_TOKEN
+                && !a.finished
+                && a.lifecycle == ActivityLifecycle::Resumed
+        };
+        let published = self
+            .top_process
+            .as_ref()
+            .map(|top| top.load(std::sync::atomic::Ordering::Relaxed));
+        if let Some(tag) = published {
+            if self
+                .activities
+                .iter()
+                .filter(resumed)
+                .any(|a| process_tag_of(a.token) == tag)
+            {
+                return Some(tag);
+            }
+        }
+        self.activities
+            .iter()
+            .filter(resumed)
+            .last()
+            .map(|a| process_tag_of(a.token))
+    }
+
+    /// `ProcessList.fillInProcMemInfoLOSP` for `process`, or the
+    /// default-constructed `RunningAppProcessInfo` when there is none.
+    ///
+    /// ACOS has no OOM adjuster, so the process state is derived from what the
+    /// host does track: an activity that is started or resumed is `TOP`
+    /// (AOSP: "all activities that are visible to the user"), a started or bound
+    /// service of the package is `SERVICE`, anything else is cached
+    /// (`CACHED_ACTIVITY` while it still has an activity, `CACHED_EMPTY`
+    /// otherwise). `procStateToImportance` then gives 100, 300 and 400.
+    fn running_app_process_info(&self, process: Option<&ProcessRecord>) -> Parcelable {
+        // ActivityManager.RunningAppProcessInfo.FLAG_HAS_ACTIVITIES.
+        const FLAG_HAS_ACTIVITIES: i32 = 1 << 2;
+        // ProcessStateEnum.
+        const STATE_TOP: i32 = 2;
+        const STATE_IMPORTANT_FOREGROUND: i32 = 6;
+        const STATE_SERVICE: i32 = 10;
+        const STATE_CACHED_ACTIVITY: i32 = 16;
+        const STATE_CACHED_EMPTY: i32 = 19;
+        // RunningAppProcessInfo.IMPORTANCE_*.
+        const IMPORTANCE_FOREGROUND: i32 = 100;
+        const IMPORTANCE_SERVICE: i32 = 300;
+        const IMPORTANCE_CACHED: i32 = 400;
+        let class = "android.app.ActivityManager$RunningAppProcessInfo";
+        let Some(process) = process else {
+            return Parcelable::ordered(
+                class,
+                vec![
+                    Value::Str(None),
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::StringArray(None),
+                    Value::StringArray(None),
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::Int(IMPORTANCE_FOREGROUND),
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::Parcelable(Parcelable::Null),
+                    Value::Int(0),
+                    Value::Int(STATE_IMPORTANT_FOREGROUND),
+                    Value::Int(0),
+                    Value::Long(0),
+                ],
+            );
+        };
+        let has_activities = self.process_live_activities(process.tag).next().is_some();
+        let live = self.process_live_activities(process.tag).any(|a| {
+            matches!(
+                a.lifecycle,
+                ActivityLifecycle::Started | ActivityLifecycle::Resumed
+            )
+        });
+        let (importance, process_state) = if live {
+            (IMPORTANCE_FOREGROUND, STATE_TOP)
+        } else if self
+            .ams
+            .services
+            .values()
+            .any(|s| s.package == process.package_name && (s.started || s.bind_count > 0))
+        {
+            (IMPORTANCE_SERVICE, STATE_SERVICE)
+        } else if has_activities {
+            (IMPORTANCE_CACHED, STATE_CACHED_ACTIVITY)
+        } else {
+            (IMPORTANCE_CACHED, STATE_CACHED_EMPTY)
+        };
+        let flags = if has_activities { FLAG_HAS_ACTIVITIES } else { 0 };
+        let focused = self.top_process_tag() == Some(process.tag);
+        let package = process.package_name.clone();
+        Parcelable::ordered(
+            class,
+            vec![
+                Value::Str(Some(package.clone())),
+                Value::Int(process.pid),
+                Value::Int(process.uid),
+                Value::StringArray(Some(vec![Some(package)])),
+                Value::StringArray(None),
+                Value::Int(flags),
+                Value::Int(0),
+                Value::Int(importance),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Parcelable(Parcelable::Null),
+                Value::Int(0),
+                Value::Int(process_state),
+                Value::Int(i32::from(focused)),
+                Value::Long(0),
+            ],
+        )
+    }
+
     /// MPROC5c: mark `tag` as having just held the foreground.
     pub fn mark_process_active(&mut self, tag: u32) {
         if let Some(record) = self.processes.iter_mut().find(|p| p.tag == tag) {
@@ -3097,6 +3230,24 @@ impl ServiceObject for AtmsService {
             (AtmsInterface::ClientController, "getTaskForActivity") => {
                 let token = binder_u64(args.first());
                 vec![Value::Int(state.task_for_token(token))]
+            }
+            // `ActivityManagerService.getMyMemoryState`: fills the caller's own
+            // `RunningAppProcessInfo` (`ProcessList.fillInProcMemInfoLOSP`). The
+            // caller is found by its kernel pid; a caller the host has no record of
+            // leaves `outState` as the framework constructed it (AOSP
+            // `if (proc != null)`), which is the default-constructed info below.
+            (AtmsInterface::ActivityManager, "getMyMemoryState") => {
+                let pid = acos_parcel::calling_pid();
+                let process = if pid == 0 {
+                    state.process(PRIMARY_PROCESS_TAG)
+                } else {
+                    state.processes.iter().find(|p| p.pid == pid)
+                };
+                let info = state.running_app_process_info(process);
+                vec![Value::Cond {
+                    present: true,
+                    values: vec![Value::Parcelable(info)],
+                }]
             }
             (AtmsInterface::ClientController, "getRequestedOrientation") => {
                 vec![Value::Int(-1)]

@@ -105,6 +105,7 @@ pub fn guest_source_dir() -> PathBuf {
 }
 /// The substrate shim source (`dev.acos.art.RenderNat`'s JNI side).
 pub const RENDER_SHIM_SOURCE: &str = include_str!("../shim/render_shim.c");
+pub const MEDIA_SHIM_SOURCE: &str = include_str!("../shim/acos_media_shim.cpp");
 
 /// Guest class that does the inflate/layout/draw.
 pub const GUEST_CLASS: &str = "dev.acos.art.AppMain";
@@ -1494,6 +1495,82 @@ pub fn build_render_shim(root: &ArtRoot) -> Result<PathBuf> {
         Ok(())
     })?;
     let installed = crate::build_cache::install(&built, &["libacosart.so"], &dir)?;
+    Ok(installed[0].clone())
+}
+
+pub fn build_media_shim(root: &ArtRoot) -> Result<PathBuf> {
+    let dir = root.data.join("shim");
+    let clang = ndk_clang()?;
+    let clangxx = PathBuf::from(format!("{}++", clang.display()));
+    if !clangxx.is_file() {
+        return Err(Error::Tool(format!(
+            "NDK clang++ not found at {}",
+            clangxx.display()
+        )));
+    }
+    let sysroot_libcpp = root.sysroot.join("system/lib64/libc++.so");
+    if !sysroot_libcpp.is_file() {
+        return Err(Error::Layout(format!(
+            "sysroot libc++.so not found at {}",
+            sysroot_libcpp.display()
+        )));
+    }
+    let config_site_src = clang
+        .parent()
+        .and_then(|b| b.parent())
+        .map(|p| p.join("sysroot/usr/include/c++/v1/__config_site"))
+        .ok_or_else(|| Error::Tool("cannot locate NDK sysroot __config_site".into()))?;
+    let site_text = fs::read_to_string(&config_site_src).map_err(|e| {
+        Error::Tool(format!("reading {}: {e}", config_site_src.display()))
+    })?;
+    let patched_site = site_text.replace(
+        "_LIBCPP_ABI_NAMESPACE __ndk1",
+        "_LIBCPP_ABI_NAMESPACE __1",
+    );
+    let key = crate::build_cache::digest(&[
+        b"acos-art/media-shim/v1",
+        MEDIA_SHIM_SOURCE.as_bytes(),
+        patched_site.as_bytes(),
+        crate::build_cache::file_id(&clangxx).as_bytes(),
+        crate::build_cache::file_id(&sysroot_libcpp).as_bytes(),
+    ]);
+    let built = crate::build_cache::ensure(&key, &["libacos_media.so"], |stage| {
+        let src = stage.join("acos_media_shim.cpp");
+        let inc = stage.join("inc");
+        fs::create_dir_all(&inc)?;
+        fs::write(inc.join("__config_site"), &patched_site)?;
+        fs::write(&src, MEDIA_SHIM_SOURCE)?;
+        let out = stage.join("libacos_media.so");
+        let st = Command::new(&clangxx)
+            .args([
+                "-std=c++17",
+                "-O2",
+                "-fPIC",
+                "-shared",
+                "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_NONE",
+                "-nostdlib++",
+                "-isystem",
+            ])
+            .arg(&inc)
+            .arg("-o")
+            .arg(&out)
+            .arg(&src)
+            .arg(&sysroot_libcpp)
+            .args(["-ldl", "-llog", "-Wl,--no-undefined"])
+            .status()
+            .map_err(|e| Error::Tool(format!("running {}: {e}", clangxx.display())))?;
+        if !st.success() {
+            return Err(Error::Tool(format!(
+                "{} failed to build {}",
+                clangxx.display(),
+                src.display()
+            )));
+        }
+        let _ = fs::remove_file(&src);
+        let _ = fs::remove_dir_all(&inc);
+        Ok(())
+    })?;
+    let installed = crate::build_cache::install(&built, &["libacos_media.so"], &dir)?;
     Ok(installed[0].clone())
 }
 
