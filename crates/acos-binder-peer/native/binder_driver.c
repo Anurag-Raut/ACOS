@@ -1044,6 +1044,11 @@ static int xform_objects(uint8_t* data, size_t dsize, uint8_t* offs, size_t osiz
 #include "txn_heap.h"
 
 // -------------------------------------------------------------- socket frames
+static void close_fds(const int* fds, int nfds) {
+    for (int i = 0; i < nfds; i++)
+        if (fds[i] >= 0) close(fds[i]);
+}
+
 static pthread_mutex_t g_send_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static int send_message(struct fhdr* h, const void* body, size_t blen, int* fds, int nfds) {
@@ -1219,18 +1224,13 @@ static void* reader_main(void* arg) {
         do {
             n = recvmsg(g.sock, &msg, MSG_WAITALL);
         } while (n < 0 && errno == EINTR);
-        if ((size_t)n < sizeof(h)) {
+        if (n < 0 || (size_t)n < sizeof(h)) {
             if (n <= 0) WARN("peer socket closed (%zd)", n);
             else WARN("short frame %zd", n);
             return NULL;
         }
         memcpy(&h, buf, sizeof(h));
         int fragmented = (h.type & E3G_F_FRAG) != 0;
-        if (!fragmented && h.data_size + h.offsets_size + sizeof(h) > (uint64_t)n) {
-            WARN("truncated frame: need %llu got %zd",
-                 (unsigned long long)(h.data_size + h.offsets_size + sizeof(h)), n);
-            return NULL;
-        }
         int fds[E3G_MAX_FD];
         int nfds = 0;
         for (struct cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
@@ -1241,21 +1241,34 @@ static void* reader_main(void* arg) {
                 nfds = cnt;
             }
         }
+        if (!fragmented && (h.data_size > (uint64_t)n || h.offsets_size > (uint64_t)n ||
+                            h.data_size + h.offsets_size + sizeof(h) > (uint64_t)n)) {
+            WARN("truncated frame: sizes %llu/%llu got %zd", (unsigned long long)h.data_size,
+                 (unsigned long long)h.offsets_size, n);
+            close_fds(fds, nfds);
+            return NULL;
+        }
         if (fragmented) {
-            // The first message names the totals and carries the first chunk;
-            // the sender holds its send lock until the last one, so the next
-            // messages on this socket are this frame's continuation.
+            if (h.data_size > E3G_MAX_TXN || h.offsets_size > E3G_MAX_TXN) {
+                WARN("bad fragmented frame: sizes %llu/%llu", (unsigned long long)h.data_size,
+                     (unsigned long long)h.offsets_size);
+                close_fds(fds, nfds);
+                return NULL;
+            }
             uint64_t total = h.data_size + h.offsets_size;
             size_t have = (size_t)n - sizeof(h);
-            if (total > E3G_MAX_TXN || total <= E3G_MAX_SINGLE || have > total) {
+            if (total > E3G_MAX_TXN || total <= E3G_MAX_SINGLE || have > total ||
+                (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
                 WARN("bad fragmented frame: total %llu first chunk %zu",
                      (unsigned long long)total, have);
+                close_fds(fds, nfds);
                 return NULL;
             }
             uint8_t* acc = malloc((size_t)total + 16);
             if (acc == NULL) {
                 WARN("fragment reassembly allocation failed (%llu bytes)",
                      (unsigned long long)total);
+                close_fds(fds, nfds);
                 return NULL;
             }
             memcpy(acc, buf + sizeof(h), have);
@@ -1271,18 +1284,30 @@ static void* reader_main(void* arg) {
                 do {
                     m = recvmsg(g.sock, &nmsg, MSG_WAITALL);
                 } while (m < 0 && errno == EINTR);
-                struct fhdr nh;
-                if ((size_t)m < sizeof(nh)) {
+                if (m < 0 || (size_t)m < sizeof(struct fhdr)) {
                     WARN("peer socket closed inside a fragmented frame (%zd)", m);
                     free(acc);
+                    close_fds(fds, nfds);
                     return NULL;
                 }
+                for (struct cmsghdr* c = CMSG_FIRSTHDR(&nmsg); c; c = CMSG_NXTHDR(&nmsg, c)) {
+                    if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+                        int stray = (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+                        int sfds[E3G_MAX_FD];
+                        if (stray > E3G_MAX_FD) stray = E3G_MAX_FD;
+                        memcpy(sfds, CMSG_DATA(c), sizeof(int) * (size_t)stray);
+                        close_fds(sfds, stray);
+                    }
+                }
+                struct fhdr nh;
                 memcpy(&nh, buf, sizeof(nh));
-                if (nh.type != E3G_F_FRAG_NEXT || (size_t)m - sizeof(nh) != nh.data_size ||
-                    have + nh.data_size > total) {
+                if (nh.type != E3G_F_FRAG_NEXT || nh.data_size == 0 ||
+                    (size_t)m - sizeof(nh) != nh.data_size || nh.data_size > total - have ||
+                    (nmsg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
                     WARN("fragment out of sequence (type 0x%x, %llu bytes)", nh.type,
                          (unsigned long long)nh.data_size);
                     free(acc);
+                    close_fds(fds, nfds);
                     return NULL;
                 }
                 memcpy(acc + have, buf + sizeof(nh), (size_t)nh.data_size);
@@ -1871,6 +1896,11 @@ static void handle_commands(const uint8_t* wbuf, size_t wsize) {
                     T.reply_seq = (int)seq;
                 }
                 if (emit_transaction(&tr, is_reply, seq) == -2) {
+                    if (is_reply) {
+                        uint32_t status = (uint32_t)-2147483646;
+                        send_frame(F_REP, seq, status, TF_STATUS_CODE, 0, &status,
+                                   sizeof(status), NULL, 0, NULL, 0);
+                    }
                     if (!is_reply && !(tr.flags & TF_ONE_WAY)) {
                         pthread_mutex_lock(&g.mu);
                         struct slot* failed = slot_for(seq);

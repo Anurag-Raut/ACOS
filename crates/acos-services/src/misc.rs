@@ -273,6 +273,7 @@ pub struct A11yState {
     pub service_uses_cache: bool,
     /// The `android:packageNames` the bound service declared (empty: all).
     pub service_package_names: Vec<String>,
+    pub drop_connection_node: bool,
     /// Events delivered to the bound service, by type.
     pub delivered_counts: std::collections::BTreeMap<i32, u32>,
     /// Events not delivered, by `a11y_event::drop` reason.
@@ -421,6 +422,7 @@ impl A11yState {
             awaiting_process: None,
             service_uses_cache: false,
             service_package_names: Vec::new(),
+            drop_connection_node: false,
             delivered_counts: std::collections::BTreeMap::new(),
             dropped_counts: std::collections::BTreeMap::new(),
         }
@@ -541,6 +543,88 @@ impl A11yState {
         if let Some(bound) = self.bound_service.take() {
             self.refs.release(acos_parcel::BinderId(bound.binder));
         }
+        self.reset_bind_state();
+    }
+
+    fn reset_bind_state(&mut self) {
+        self.pending_bind = None;
+        self.awaiting_process = None;
+        self.spawn_requests.clear();
+        self.spawn_requested.clear();
+        self.service_config = None;
+        self.service_package_names.clear();
+        self.service_uses_cache = false;
+        self.drop_connection_node = true;
+    }
+
+    pub fn process_died(
+        &mut self,
+        tag: u32,
+        owned_binders: &[acos_parcel::BinderId],
+    ) -> (bool, Vec<acos_parcel::BinderId>) {
+        let owned = |binder: u64| {
+            owned_binders.iter().any(|b| b.0 == binder)
+                || (binder & crate::host::GUEST_BINDER_TAG != 0
+                    && crate::atms::process_tag_of(binder) == tag)
+        };
+        let mut drop_node = false;
+        let pending_dead = self
+            .pending_bind
+            .as_ref()
+            .and_then(|pending| self.app_thread_for(&pending.package))
+            .is_some_and(owned);
+        if pending_dead {
+            self.pending_bind = None;
+            drop_node = true;
+        }
+        if self.bound_service.as_ref().is_some_and(|b| owned(b.binder)) {
+            if let Some(bound) = self.bound_service.take() {
+                self.release_overlay_token(bound.window_token);
+                self.refs.release(acos_parcel::BinderId(bound.binder));
+            }
+            self.service_config = None;
+            self.service_package_names.clear();
+            self.service_uses_cache = false;
+            drop_node = true;
+        }
+        if drop_node {
+            self.awaiting_process = None;
+            self.spawn_requests.clear();
+            self.spawn_requested.clear();
+        }
+        self.app_threads.retain(|_, thread| !owned(*thread));
+        if self.app_thread.is_some_and(owned) {
+            self.app_thread = self.app_threads.values().next().copied();
+        }
+        let dead_clients: Vec<u64> = self.clients.iter().copied().filter(|c| owned(*c)).collect();
+        self.clients.retain(|c| !owned(*c));
+        for client in dead_clients {
+            self.refs.release(acos_parcel::BinderId(client));
+        }
+        let dead_connections: Vec<u64> = self
+            .connections
+            .iter()
+            .filter(|c| owned(c.connection) || owned(c.window))
+            .map(|c| c.connection)
+            .collect();
+        for connection in &dead_connections {
+            self.refs.release(acos_parcel::BinderId(*connection));
+        }
+        let dead_windows: Vec<u64> = self
+            .connections
+            .iter()
+            .filter(|c| owned(c.connection) || owned(c.window))
+            .map(|c| c.window)
+            .collect();
+        self.connections
+            .retain(|c| !(owned(c.connection) || owned(c.window)));
+        for window in dead_windows {
+            self.forget_window(window);
+        }
+        if drop_node {
+            self.drop_connection_node = true;
+        }
+        (drop_node, self.refs.drain_released())
     }
 
     /// `IWindowManager.addWindowToken(token, TYPE_ACCESSIBILITY_OVERLAY)`:

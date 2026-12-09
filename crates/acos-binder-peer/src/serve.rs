@@ -270,6 +270,17 @@ pub fn serve_with_control(
                                 &tv as *const _ as *const libc::c_void,
                                 std::mem::size_of::<libc::timeval>() as libc::socklen_t,
                             );
+                            let send_tv = libc::timeval {
+                                tv_sec: 5,
+                                tv_usec: 0,
+                            };
+                            libc::setsockopt(
+                                fd,
+                                libc::SOL_SOCKET,
+                                libc::SO_SNDTIMEO,
+                                &send_tv as *const _ as *const libc::c_void,
+                                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+                            );
                         }
                         // BINDERPID: the kernel's answer for who this is. It is
                         // read once, at accept, because that is the only moment
@@ -429,7 +440,12 @@ pub fn serve_with_control(
                         out.ty, out.seq, out.code
                     );
                     close_frame_fds(&out);
-                    close_conn(peer, &mut conns, index - 1, &mut outcome);
+                    if let Some(position) = conns.iter().position(|c| c.tag == Some(dest)) {
+                        close_conn(peer, &mut conns, position, &mut outcome);
+                        if position < index {
+                            index -= 1;
+                        }
+                    }
                     break;
                 }
                 outcome.frames_out += 1;

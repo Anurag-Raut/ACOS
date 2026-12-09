@@ -95,8 +95,8 @@ fn driver_delivers_callbacks_and_answers_dead_nodes() {
         .filter(|line| line.starts_with("ok "))
         .count();
     assert!(
-        checks >= 18,
-        "driver test ran {checks} checks, expected at least 18:\n{stdout}"
+        checks >= 31,
+        "driver test ran {checks} checks, expected at least 31:\n{stdout}"
     );
     assert!(
         stdout.lines().any(|line| line == "RESULT failures=0"),

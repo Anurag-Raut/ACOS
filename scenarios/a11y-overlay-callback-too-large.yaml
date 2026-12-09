@@ -1,0 +1,50 @@
+version: 1
+name: a11y-overlay-callback-too-large
+description: >-
+  A text search over a 1400-row screen of another package answers one node
+  list of about 735 KiB through a one-way callback. That is above half the
+  binder buffer, so the target's transaction fails as on Android and the
+  service gets no result after its 5 s wait, while the 100-node search of the
+  same screen (about 52 KiB) works.
+app: fixtures/build/apps/a11y-target.apk
+extra_apks:
+  - fixtures/build/apps/a11y-bubble.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+expectation: pass
+budgets: {memory_mib: 1536, wall_ms: 240000}
+services:
+  - id: accessibility
+    profile: real
+    config:
+      enable: []
+steps:
+  - launch: {activity: dev.acos.fixtures.a11ytarget/.MainActivity, clear_state: true}
+  - tap: {selector: {id: open_huge}}
+  - wait_for: {selector: {text: {contains: "row-0000"}}, timeout_ms: 30000}
+  - service_ctl:
+      module: accessibility
+      op: enable
+      args: {"services": ["dev.acos.fixtures.a11ybubble/.BubbleService"]}
+  - assert_log:
+      tag: ACOSOVL
+      patterns:
+        - "bubble_added type=2032 token=set"
+      timeout_ms: 90000
+  - tap: {x: 120, y: 508, settle: content, settle_timeout_ms: 8000, expect_change: false}
+  - assert_log:
+      tag: ACOSOVL
+      patterns:
+        - "bubble_tap"
+        - "read pkg=dev.acos.fixtures.a11ytarget count=1401"
+        - "find pkg=dev.acos.fixtures.a11ytarget q=row-00 count=100"
+      timeout_ms: 90000
+  - assert_log:
+      tag: ACOSOVL
+      patterns:
+        - "find pkg=dev.acos.fixtures.a11ytarget q=row- count=0"
+      timeout_ms: 90000

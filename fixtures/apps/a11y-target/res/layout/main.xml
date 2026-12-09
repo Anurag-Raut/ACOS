@@ -52,6 +52,12 @@
         android:text="open big" />
 
     <Button
+        android:id="@+id/open_huge"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="open huge" />
+
+    <Button
         android:id="@+id/notify"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"

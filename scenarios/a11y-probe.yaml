@@ -127,6 +127,11 @@ steps:
         - "windows2 overlay=true"
   # The observe tree (the host's own layer policy, not the guest's claim): the
   # overlay is a real window in the LAYER1 stack, tagged with its kind.
+  - assert_log:
+      tag: AcosA11yProbe
+      patterns:
+        - "secure_overlay added=false removed=true"
+      timeout_ms: 60000
   - assert_windows:
       order: [application, accessibility_overlay]
       types: [TYPE_BASE_APPLICATION, TYPE_ACCESSIBILITY_OVERLAY]

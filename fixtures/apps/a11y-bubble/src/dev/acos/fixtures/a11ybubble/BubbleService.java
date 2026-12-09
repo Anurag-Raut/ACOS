@@ -57,7 +57,7 @@ public class BubbleService extends AccessibilityService {
             TextView bubbleView = new TextView(this);
             bubbleView.setText("bubble");
             bubbleView.setGravity(Gravity.CENTER);
-            bubbleView.setBackgroundColor(Color.argb(200, 255, 80, 0));
+            bubbleView.setBackgroundColor(Color.rgb(255, 80, 0));
             bubbleParams = params(160, 160, 40, 300,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                             | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL);
@@ -182,7 +182,7 @@ public class BubbleService extends AccessibilityService {
                 List<String> head = texts.subList(0, Math.min(texts.size(), 12));
                 Log.i(TAG, "read pkg=" + root.getPackageName() + " count=" + texts.size()
                         + " texts=" + head + " windows=" + windows.size());
-                for (String query : new String[] {"hello-target", "row-0", "row-"}) {
+                for (String query : new String[] {"hello-target", "row-00", "row-"}) {
                     List<AccessibilityNodeInfo> found = root.findAccessibilityNodeInfosByText(query);
                     Log.i(TAG, "find pkg=" + root.getPackageName() + " q=" + query + " count="
                             + (found == null ? -1 : found.size()));
@@ -236,14 +236,32 @@ public class BubbleService extends AccessibilityService {
     public void onAccessibilityEvent(AccessibilityEvent event) {
         CharSequence pkg = event.getPackageName();
         CharSequence cls = event.getClassName();
+        String source = "n/a";
+        if (pkg != null && !getPackageName().contentEquals(pkg)
+                && event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            AccessibilityNodeInfo node = event.getSource();
+            source = String.valueOf(node != null);
+        }
         Log.i(TAG, "event type=" + event.getEventType()
                 + " pkg=" + pkg + " cls=" + cls
-                + " texts=" + event.getText());
+                + " texts=" + event.getText() + " source=" + source);
         if (event.getEventType() == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) {
             Object data = event.getParcelableData();
+            String title = "null";
+            String text = "null";
+            if (data instanceof android.app.Notification) {
+                android.os.Bundle extras = ((android.app.Notification) data).extras;
+                title = String.valueOf(extras.getCharSequence(android.app.Notification.EXTRA_TITLE));
+                text = String.valueOf(extras.getCharSequence(android.app.Notification.EXTRA_TEXT));
+            }
             Log.i(TAG, "notification_event pkg=" + pkg + " data="
-                    + (data == null ? "null" : data.getClass().getName()));
+                    + (data == null ? "null" : data.getClass().getName())
+                    + " title=" + title + " text=" + text);
         }
+        onEvent(event);
+    }
+
+    void onEvent(AccessibilityEvent event) {
     }
 
     @Override

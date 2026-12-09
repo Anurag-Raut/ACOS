@@ -22,5 +22,6 @@
         <activity android:name=".SecondActivity" android:exported="true" />
         <activity android:name=".SecureActivity" android:exported="true" />
         <activity android:name=".BigActivity" android:exported="true" />
+        <activity android:name=".HugeActivity" android:exported="true" />
     </application>
 </manifest>

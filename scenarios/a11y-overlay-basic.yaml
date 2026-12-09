@@ -53,6 +53,12 @@ steps:
             - {type: 4, process: 1, touchable: true, focusable: false, package: dev.acos.fixtures.a11ybubble}
             - {type: 4, process: 1, touchable: true, focusable: false, package: dev.acos.fixtures.a11ybubble}
             - {type: 1, process: 0, touchable: true, focusable: true, focused: true, package: dev.acos.fixtures.a11ytarget}
+  - assert_region:
+      x: 50
+      y: 440
+      w: 30
+      h: 20
+      hash: "01ac3e0d03eaf359edc2efb8eda24d077a6666f0a0f4a215aed775788e3a9e4c"
   - tap: {x: 120, y: 508, settle: content, settle_timeout_ms: 8000, expect_change: false}
   - assert_log:
       tag: ACOSOVL

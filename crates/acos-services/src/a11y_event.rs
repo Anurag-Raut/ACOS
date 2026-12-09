@@ -38,6 +38,8 @@ const UNDEFINED_WINDOW_ID: i32 = -1;
 const UNDEFINED_NODE_ID: i64 = ((i32::MAX as i64) << 32) | i32::MAX as i64;
 /// `Parcel.VAL_CHARSEQUENCE`.
 const VAL_CHARSEQUENCE: i32 = 10;
+const VAL_STRING: i32 = 0;
+const VAL_NULL: i32 = -1;
 /// The largest event parcel relayed (an event is a few hundred bytes).
 pub const MAX_EVENT_BYTES: usize = 64 * 1024;
 
@@ -161,17 +163,30 @@ impl EventView {
             return;
         }
         for _ in 0..count {
-            if parcel.read_int32().ok() != Some(VAL_CHARSEQUENCE)
-                || read_char_sequence(parcel).is_none()
-            {
+            let Ok(tag) = parcel.read_int32() else {
+                return;
+            };
+            let read = match tag {
+                VAL_CHARSEQUENCE => read_char_sequence(parcel).is_some(),
+                VAL_STRING => parcel.read_string16().is_ok(),
+                VAL_NULL => true,
+                _ => false,
+            };
+            if !read {
                 return;
             }
         }
         let offset = parcel.data_position();
-        if let Ok(window) = parcel.read_int32() {
-            self.source_offset = Some(offset);
-            self.source_window = Some(window);
-        }
+        let (Ok(window), Ok(_node), Ok(_display), Ok(_sealed)) = (
+            parcel.read_int32(),
+            parcel.read_int64(),
+            parcel.read_int32(),
+            parcel.read_int32(),
+        ) else {
+            return;
+        };
+        self.source_offset = Some(offset);
+        self.source_window = Some(window);
     }
 
     /// `AccessibilityRecord.isImportantForAccessibility`.
@@ -231,15 +246,29 @@ fn service_event(
     wants: bool,
 ) -> Option<Parcel> {
     let mut event = bytes.to_vec();
-    if can_retrieve_content {
-        event[view.connection_offset..view.connection_offset + 4]
-            .copy_from_slice(&connection_id.to_le_bytes());
-    } else {
-        let offset = view.source_offset?;
-        event[offset..offset + 4].copy_from_slice(&UNDEFINED_WINDOW_ID.to_le_bytes());
-        event[offset + 4..offset + 12].copy_from_slice(&UNDEFINED_NODE_ID.to_le_bytes());
+    let connection = view.connection_offset..view.connection_offset.checked_add(4)?;
+    if connection.end > event.len() {
+        return None;
     }
-    // AMS seals every event it delivers.
+    if can_retrieve_content {
+        event[connection].copy_from_slice(&connection_id.to_le_bytes());
+    } else {
+        event[connection].copy_from_slice(&(-1i32).to_le_bytes());
+        let offset = view.source_offset?;
+        let end = offset.checked_add(12)?;
+        if end > event.len() {
+            return None;
+        }
+        event[offset..offset + 4].copy_from_slice(&UNDEFINED_WINDOW_ID.to_le_bytes());
+        event[offset + 4..end].copy_from_slice(&UNDEFINED_NODE_ID.to_le_bytes());
+    }
+    if let Some(offset) = view.source_offset {
+        let sealed = offset.checked_add(16)?;
+        if sealed + 4 > event.len() {
+            return None;
+        }
+        event[sealed..sealed + 4].copy_from_slice(&1i32.to_le_bytes());
+    }
     event[0..4].copy_from_slice(&1i32.to_le_bytes());
     let mut data = Parcel::new();
     data.write_interface_token(crate::a11y_bind::SERVICE_CLIENT)
@@ -381,7 +410,7 @@ pub fn relay_notification(
         data.write_int32(UNDEFINED_WINDOW_ID);
         data.write_int64(UNDEFINED_NODE_ID);
         data.write_int32(-1);
-        data.write_int32(0);
+        data.write_int32(1);
         data.write_int32(0);
         data.write_int32(i32::from(wants_reason.is_none()));
         Ok(())
@@ -444,6 +473,24 @@ mod tests {
         window: i32,
         properties: i32,
     ) -> Vec<u8> {
+        sample_event_texts(
+            event_type,
+            package,
+            class_name,
+            window,
+            properties,
+            &[Some(Some("label"))],
+        )
+    }
+
+    fn sample_event_texts(
+        event_type: i32,
+        package: &str,
+        class_name: &str,
+        window: i32,
+        properties: i32,
+        texts: &[Option<Option<&str>>],
+    ) -> Vec<u8> {
         let mut p = Parcel::new();
         p.write_int32(1);
         p.write_int32(event_type);
@@ -461,9 +508,20 @@ mod tests {
         push_text(&mut p, None);
         push_text(&mut p, None);
         p.write_int32(-1);
-        p.write_int32(1);
-        p.write_int32(VAL_CHARSEQUENCE);
-        push_text(&mut p, Some("label"));
+        p.write_int32(texts.len() as i32);
+        for text in texts {
+            match text {
+                Some(Some(value)) => {
+                    p.write_int32(VAL_CHARSEQUENCE);
+                    push_text(&mut p, Some(value));
+                }
+                Some(None) => {
+                    p.write_int32(VAL_STRING);
+                    p.write_string16("plain").unwrap();
+                }
+                None => p.write_int32(VAL_NULL),
+            }
+        }
         p.write_int32(window);
         p.write_int64(77);
         p.write_int32(0);
@@ -552,6 +610,8 @@ mod tests {
         let mut expected = bytes.clone();
         expected[view.connection_offset..view.connection_offset + 4]
             .copy_from_slice(&9i32.to_le_bytes());
+        let tail = view.source_offset.expect("source") + 16;
+        expected[tail..tail + 4].copy_from_slice(&1i32.to_le_bytes());
         assert_eq!(body, expected);
         assert_eq!(data.read_int32().unwrap(), 1);
     }
@@ -583,5 +643,82 @@ mod tests {
     fn a_truncated_event_is_malformed_not_delivered() {
         let bytes = sample_event(32, "pkg.a", "C", 5, PROPERTY_IMPORTANT);
         assert!(EventView::parse(&bytes[..20]).is_none());
+    }
+
+    #[test]
+    fn text_lists_with_strings_charsequences_and_nulls_decode() {
+        let texts = [Some(Some("a")), Some(None), None, Some(Some("b"))];
+        let bytes = sample_event_texts(32, "pkg.a", "C", 9, PROPERTY_IMPORTANT, &texts);
+        let view = EventView::parse(&bytes).expect("parse");
+        assert_eq!(view.source_window, Some(9));
+        assert!(view.source_offset.is_some());
+        let only_null = sample_event_texts(32, "pkg.a", "C", 4, PROPERTY_IMPORTANT, &[None]);
+        assert_eq!(
+            EventView::parse(&only_null).expect("parse").source_window,
+            Some(4)
+        );
+        let empty = sample_event_texts(32, "pkg.a", "C", 3, PROPERTY_IMPORTANT, &[]);
+        assert_eq!(
+            EventView::parse(&empty).expect("parse").source_window,
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn a_parcel_cut_inside_the_source_ids_has_no_source_and_never_panics() {
+        let bytes = sample_event(32, "pkg.a", "C", 5, PROPERTY_IMPORTANT);
+        let full = EventView::parse(&bytes).expect("parse");
+        let window_end = full.source_offset.expect("source") + 4;
+        for cut in [window_end, window_end + 4, window_end + 7] {
+            let view = EventView::parse(&bytes[..cut]).expect("prefix parses");
+            assert_eq!(view.source_offset, None, "cut at {cut}");
+            assert!(service_event(&bytes[..cut], &view, 9, false, true).is_none());
+        }
+        let sealed_cut = full.source_offset.expect("source") + 16;
+        assert!(EventView::parse(&bytes[..sealed_cut])
+            .expect("prefix")
+            .source_offset
+            .is_none());
+        let mut forged = full.clone();
+        forged.source_offset = Some(bytes.len() - 2);
+        assert!(service_event(&bytes, &forged, 9, false, true).is_none());
+        forged.connection_offset = bytes.len();
+        assert!(service_event(&bytes, &forged, 9, true, true).is_none());
+    }
+
+    #[test]
+    fn a_delivered_event_is_sealed_in_its_record_too() {
+        let bytes = sample_event(32, "pkg.a", "C", 5, PROPERTY_IMPORTANT);
+        let view = EventView::parse(&bytes).expect("parse");
+        let tail = view.source_offset.expect("source") + 16;
+        assert_eq!(&bytes[tail..tail + 4], &0i32.to_le_bytes());
+        for content in [true, false] {
+            let mut data = service_event(&bytes, &view, 9, content, true).expect("event");
+            data.set_data_position(0);
+            data.enforce_interface(crate::a11y_bind::SERVICE_CLIENT)
+                .unwrap();
+            data.read_int32().unwrap();
+            let body = data.read_raw_bytes(bytes.len()).unwrap();
+            assert_eq!(&body[0..4], &1i32.to_le_bytes());
+            assert_eq!(&body[tail..tail + 4], &1i32.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn a_service_without_content_access_never_sees_the_guest_connection_id() {
+        let mut bytes = sample_event(32, "pkg.a", "C", 5, PROPERTY_IMPORTANT);
+        let view = EventView::parse(&bytes).expect("parse");
+        bytes[view.connection_offset..view.connection_offset + 4]
+            .copy_from_slice(&777i32.to_le_bytes());
+        let mut data = service_event(&bytes, &view, 9, false, true).expect("event");
+        data.set_data_position(0);
+        data.enforce_interface(crate::a11y_bind::SERVICE_CLIENT)
+            .unwrap();
+        data.read_int32().unwrap();
+        let body = data.read_raw_bytes(bytes.len()).unwrap();
+        assert_eq!(
+            &body[view.connection_offset..view.connection_offset + 4],
+            &(-1i32).to_le_bytes()
+        );
     }
 }
