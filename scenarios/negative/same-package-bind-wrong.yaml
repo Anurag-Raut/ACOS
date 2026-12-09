@@ -1,0 +1,42 @@
+# Negative control for scenarios/same-package-bind.yaml: the same fixture and run, but the
+# scenario claims that a bindService WITHOUT BIND_AUTO_CREATE already brought the service up
+# and connected (the pre-fix ACOS answer). ACOS must not agree, so the run must FAIL with
+# ASSERTION_FAILED, never pass; a missing onServiceConnected would fail the positive
+# scenario the same way (its first assertion is the one asserted true here).
+version: 1
+name: same-package-bind-wrong
+description: >-
+  gms-probe (mode=samebind) on ART, asserting that a BIND_AUTO_CREATE-less bindService
+  connected and created the service on its own. Must fail with ASSERTION_FAILED: ACOS
+  follows AOSP's ActiveServices and does not bring the service up for it.
+app: fixtures/build/apps/gms-probe.apk
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 640
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.gmsprobe/.MainActivity
+      extras:
+        mode: samebind
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "SBDONE"}}
+      timeout_ms: 60000
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "p1.onServiceConnected => true binder=true"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "p4.not brought up => connected=true create=1 bind=1 unbind=0 destroy=0 start=0"}
