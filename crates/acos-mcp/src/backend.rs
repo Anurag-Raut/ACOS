@@ -1002,8 +1002,9 @@ fn envelope_from_captured(
 
 /// Convert a raw `acos --json` object into a validated protocol envelope.
 ///
-/// The CLI's error objects do not carry `hint`/`retryable`, so the envelope is
-/// rebuilt through the protocol constructors rather than deserialized.
+/// The CLI's error object is deserialized as a `ProtocolError`, so the hint and
+/// retryability it states reach the agent (an object without them, or with an
+/// unknown code, is rebuilt through the protocol constructors).
 pub fn envelope_from_cli_value(value: &Value, fallback_id: &str, command: CommandName) -> Envelope {
     let request_id = value
         .get("request_id")
@@ -1028,21 +1029,36 @@ pub fn envelope_from_cli_value(value: &Value, fallback_id: &str, command: Comman
     let mut envelope = if ok {
         Envelope::pass(request_id, backend, fidelity, metrics)
     } else {
-        let code = value
-            .pointer("/error/code")
-            .and_then(Value::as_str)
-            .and_then(ErrorCode::from_str_opt)
-            .unwrap_or(ErrorCode::Internal);
-        let message = value
-            .pointer("/error/message")
-            .and_then(Value::as_str)
-            .unwrap_or("the acos backend reported an error");
-        let mut error = ProtocolError::new(code, message);
-        if let Some(details) = value.pointer("/error/details") {
-            if !details.is_null() {
-                error = error.with_details(details.clone());
+        let stated = value
+            .get("error")
+            .filter(|error| error.is_object())
+            .and_then(|error| serde_json::from_value::<ProtocolError>(error.clone()).ok());
+        let error = match stated {
+            Some(mut error) => {
+                if error.message.is_empty() {
+                    error.message = "the acos backend reported an error".to_string();
+                }
+                error
             }
-        }
+            None => {
+                let code = value
+                    .pointer("/error/code")
+                    .and_then(Value::as_str)
+                    .and_then(ErrorCode::from_str_opt)
+                    .unwrap_or(ErrorCode::Internal);
+                let message = value
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("the acos backend reported an error");
+                let mut error = ProtocolError::new(code, message);
+                if let Some(details) = value.pointer("/error/details") {
+                    if !details.is_null() {
+                        error = error.with_details(details.clone());
+                    }
+                }
+                error
+            }
+        };
         Envelope::failure(request_id, backend, fidelity, error, metrics)
     };
 
@@ -1369,6 +1385,57 @@ mod tests {
         let error = env.error().unwrap();
         assert_eq!(error.code, ErrorCode::UnsupportedJavaApi);
         assert!(!error.hint.is_empty());
+    }
+
+    /// The CLI states the class, retryability and hint of an error that is not
+    /// the code's default (`NO_FRESH_FRAME` after the app's last window closed);
+    /// the MCP envelope must carry them, not rebuild the code's defaults.
+    #[test]
+    fn cli_error_envelope_keeps_the_task_finished_classification() {
+        let finished = json!({
+            "request_id": "req_3",
+            "ok": false,
+            "status": "error",
+            "backend": "acos-native",
+            "fidelity": "art-reference",
+            "error": {
+                "code": "NO_FRESH_FRAME",
+                "class": "assertion",
+                "message": "acos-art: NO_FRESH_FRAME: C1 has stored no buffer yet",
+                "hint": acos_protocol::NO_FRAME_TASK_FINISHED_HINT,
+                "retryable": false,
+                "details": {"task_finished": true, "handled_source": "host_window_removed"}
+            },
+            "metrics": {"wall_ms": 1}
+        });
+        let env = envelope_from_cli_value(&finished, "fallback", CommandName::Verify);
+        let error = env.error().unwrap();
+        assert_eq!(error.code, ErrorCode::NoFreshFrame);
+        assert_eq!(error.class, acos_protocol::error::ErrorClass::Assertion);
+        assert!(!error.retryable);
+        assert_eq!(error.hint, acos_protocol::NO_FRAME_TASK_FINISHED_HINT);
+        assert_eq!(error.details.as_ref().unwrap()["task_finished"], true);
+        let wire = serde_json::to_value(error).unwrap();
+        assert_eq!(wire["class"], "assertion");
+        assert_eq!(wire["retryable"], false);
+
+        let plain = json!({
+            "request_id": "req_4",
+            "ok": false,
+            "status": "error",
+            "error": {
+                "code": "NO_FRESH_FRAME",
+                "class": "infra_timeout",
+                "message": "acos-art: NO_FRESH_FRAME: C1 has stored no buffer yet",
+                "retryable": true
+            },
+            "metrics": {"wall_ms": 1}
+        });
+        let env = envelope_from_cli_value(&plain, "fallback", CommandName::Verify);
+        let error = env.error().unwrap();
+        assert_eq!(error.class, acos_protocol::error::ErrorClass::InfraTimeout);
+        assert!(error.retryable);
+        assert_ne!(error.hint, acos_protocol::NO_FRAME_TASK_FINISHED_HINT);
     }
 
     /// FB4: the MCP `acos_verify` tool runs the CLI, so the run-owns-its-dir
