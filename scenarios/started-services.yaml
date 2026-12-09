@@ -13,9 +13,10 @@
 #       destroys it;
 #   e   started, then bound: stopService answers true but a BOUND service stays up until the last
 #       BIND_AUTO_CREATE connection leaves (then onUnbind + onDestroy);
-#   f   Service.stopSelf(startId) destroys the service;
-#   g   stopSelfResult with a stale startId answers false and keeps the service, with the last
-#       startId it answers true and destroys it (stopServiceTokenLocked: getLastStartId);
+#   f   Service.stopSelf() destroys the service;
+#   g   stopSelfResult with a stale startId answers false and keeps the service (still alive a
+#       second later), with the last startId it answers true and destroys it
+#       (stopServiceTokenLocked: getLastStartId);
 #   h   a service left running, whose onStartCommand returned START_REDELIVER_INTENT: the
 #       `core` control `started_services` (the same diagnostics `acos_services status` carries)
 #       reports it started, with start id 1, the recorded result and stopIfKilled;
@@ -106,10 +107,13 @@ steps:
       text: {contains: "g.stopSelfResult(stale startId) => false"}
   - assert_text:
       selector: {id: report}
+      text: {contains: "g.after stale stopSelfResult => create=1 bind=0 unbind=0 start=2 destroy=0 lastStartId=2 flags=0 cmd=stale"}
+  - assert_text:
+      selector: {id: report}
       text: {contains: "g.stopSelfResult(last startId) => true"}
   - assert_text:
       selector: {id: report}
-      text: {contains: "g.state => create=1 bind=0 unbind=0 start=2 destroy=1 lastStartId=2 flags=0 cmd=selfresult"}
+      text: {contains: "g.state => create=1 bind=0 unbind=0 start=3 destroy=1 lastStartId=3 flags=0 cmd=last"}
   - assert_text:
       selector: {id: report}
       text: {contains: "h.running with START_REDELIVER_INTENT => create=1 bind=0 unbind=0 start=1 destroy=0 lastStartId=1 flags=0 cmd=keep"}

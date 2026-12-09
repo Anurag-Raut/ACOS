@@ -168,7 +168,7 @@ pub struct HostServices {
     /// Live/starting bound services.
     pub services: Vec<BoundService>,
     /// Next `bindSeq` (AOSP's monotonic bind sequence).
-    next_bind_seq: i64,
+    pub(crate) next_bind_seq: i64,
     /// The session runs **real app processes**, so the host performs AOSP's
     /// `ActiveServices` work (create/bind/publish/unbind) instead of leaving the
     /// bind to the in-process runtime. Set by the ART launcher
@@ -181,10 +181,9 @@ pub struct HostServices {
     /// they heard `connected(name, null, true)` and stay registered (AOSP keeps
     /// the `ConnectionRecord` in `mServiceConnections`) until the client calls
     /// `unbindService`, which is what drops the host's reference on them.
-    dead_connections: Vec<u64>,
-    /// The started-service half of the services this table runs
-    /// ([`crate::service_start`]): a service somebody started is not brought down
-    /// when its last connection leaves.
+    pub(crate) dead_connections: Vec<u64>,
+    stopping_tokens: Vec<(u64, Option<u32>)>,
+    retired_tokens: Vec<u64>,
     pub starts: crate::service_start::StartTable,
 }
 
@@ -278,9 +277,12 @@ impl HostServices {
             {
                 existing.auto_create |= auto_create;
             }
+            if !record.bound {
+                record.intent_filter = BoundIntentFilter::from_facts(intent);
+            }
             let mut out = Vec::new();
             let existing_token = BinderId(record.token);
-            if let Some((tag, thread)) = app_thread.filter(|_| auto_create) {
+            if let Some((tag, thread)) = app_thread.filter(|_| auto_create || record.created) {
                 out.extend(ensure_running(
                     record,
                     existing_token,
@@ -406,7 +408,8 @@ impl HostServices {
             let record = &mut self.services[index];
             let deliveries = connected_deliveries(record, 0, false)?;
             if !self.starts.is_started(&record.package, &record.class) {
-                self.services.remove(index);
+                let gone = self.services.remove(index);
+                self.retired_tokens.push(gone.token);
             }
             return Ok(Some(deliveries));
         }
@@ -474,79 +477,88 @@ impl HostServices {
         if !record.connections.is_empty() && !(was_auto_create && !needed) {
             return (Vec::new(), None);
         }
-        let started = self.starts.is_started(&record.package, &record.class);
-        let thread = record.app_thread;
-        if started {
+        if self.starts.is_started(&record.package, &record.class) {
             let mut out = Vec::new();
-            if record.connections.is_empty() && record.created && record.bound && thread != 0 {
-                let intent =
-                    bind_intent_for(&record.package, &record.class, &record.intent_filter);
-                if let Ok(data) = request(
-                    SCHEDULE_UNBIND_SERVICE,
-                    vec![
-                        Value::Binder(Some(BinderId(record.token))),
-                        Value::Parcelable(intent),
-                    ],
-                ) {
-                    out.push(PendingDelivery {
-                        target: BinderId(thread),
-                        interface: APP_THREAD.to_string(),
-                        code: SCHEDULE_UNBIND_SERVICE,
-                        method: "scheduleUnbindService".into(),
-                        data,
-                    });
+            if record.connections.is_empty() && record.created && record.bound {
+                let thread = record.app_thread;
+                if thread != 0 {
+                    if let Ok(delivery) = unbind_delivery(record, thread) {
+                        out.push(delivery);
+                    }
                 }
                 record.bound = false;
                 record.binder = 0;
             }
             return (out, None);
         }
+        let (out, gone) = self.bring_down(index, &alive);
+        (out, Some(gone))
+    }
+
+    pub(crate) fn bring_down(
+        &mut self,
+        index: usize,
+        alive: &dyn Fn(u64) -> bool,
+    ) -> (Vec<PendingDelivery>, BoundService) {
+        let record = &self.services[index];
         let mut out = Vec::new();
         for remaining in record.connections.iter().filter(|c| alive(c.binder)) {
             if let Ok(delivery) = connected_delivery_for(record, remaining.binder, 0, true) {
                 out.push(delivery);
             }
         }
-        if thread != 0 {
-            let intent = bind_intent_for(&record.package, &record.class, &record.intent_filter);
-            if record.created {
-                if let Ok(data) = request(
-                    SCHEDULE_UNBIND_SERVICE,
-                    vec![
-                        Value::Binder(Some(BinderId(record.token))),
-                        Value::Parcelable(intent),
-                    ],
-                ) {
-                    out.push(PendingDelivery {
-                        target: BinderId(thread),
-                        interface: APP_THREAD.to_string(),
-                        code: SCHEDULE_UNBIND_SERVICE,
-                        method: "scheduleUnbindService".into(),
-                        data,
-                    });
+        let thread = record.app_thread;
+        if thread != 0 && record.created {
+            if record.bound {
+                if let Ok(delivery) = unbind_delivery(record, thread) {
+                    out.push(delivery);
                 }
-                if let Ok(data) = request(
-                    SCHEDULE_STOP_SERVICE,
-                    vec![Value::Binder(Some(BinderId(record.token)))],
-                ) {
-                    out.push(PendingDelivery {
-                        target: BinderId(thread),
-                        interface: APP_THREAD.to_string(),
-                        code: SCHEDULE_STOP_SERVICE,
-                        method: "scheduleStopService".into(),
-                        data,
-                    });
-                }
+            }
+            if let Ok(data) = request(
+                SCHEDULE_STOP_SERVICE,
+                vec![Value::Binder(Some(BinderId(record.token)))],
+            ) {
+                out.push(PendingDelivery {
+                    target: BinderId(thread),
+                    interface: APP_THREAD.to_string(),
+                    code: SCHEDULE_STOP_SERVICE,
+                    method: "scheduleStopService".into(),
+                    data,
+                });
             }
         }
         let gone = self.services.remove(index);
         self.starts.forget(&gone.package, &gone.class);
+        self.stopping_tokens.push((gone.token, gone.owner_tag));
         for remaining in gone.connections.iter().filter(|c| alive(c.binder)) {
             if !self.dead_connections.contains(&remaining.binder) {
                 self.dead_connections.push(remaining.binder);
             }
         }
-        (out, Some(gone))
+        (out, gone)
+    }
+
+    pub(crate) fn retire_stopped_token(&mut self, token: u64) {
+        if let Some(index) = self.stopping_tokens.iter().position(|(t, _)| *t == token) {
+            self.stopping_tokens.remove(index);
+            self.retired_tokens.push(token);
+        }
+    }
+
+    pub(crate) fn retire_tokens_of_process(&mut self, tag: u32) {
+        let mut index = 0;
+        while index < self.stopping_tokens.len() {
+            if self.stopping_tokens[index].1 == Some(tag) {
+                let (token, _) = self.stopping_tokens.remove(index);
+                self.retired_tokens.push(token);
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    pub fn take_retired_tokens(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.retired_tokens)
     }
 
     /// A process died.
@@ -585,6 +597,7 @@ impl HostServices {
                 .connections
                 .retain(|c| crate::atms::process_tag_of(c.binder) != tag);
             out.extend(connected_deliveries(&record, 0, true)?);
+            self.retired_tokens.push(record.token);
             for remaining in &record.connections {
                 if !self.dead_connections.contains(&remaining.binder) {
                     self.dead_connections.push(remaining.binder);
@@ -596,6 +609,7 @@ impl HostServices {
         }
         self.dead_connections
             .retain(|c| crate::atms::process_tag_of(*c) != tag);
+        self.retire_tokens_of_process(tag);
         let released = candidates
             .into_iter()
             .filter(|c| !self.holds_connection(*c))
@@ -620,7 +634,7 @@ impl HostServices {
 }
 
 /// AOSP `realStartServiceLocked`: create the service (once), then bind it.
-fn ensure_running(
+pub(crate) fn ensure_running(
     record: &mut BoundService,
     token_binder: BinderId,
     tag: u32,
@@ -684,6 +698,24 @@ fn ensure_running(
     Ok(out)
 }
 
+fn unbind_delivery(record: &BoundService, thread: u64) -> Result<PendingDelivery> {
+    let intent = bind_intent_for(&record.package, &record.class, &record.intent_filter);
+    let data = request(
+        SCHEDULE_UNBIND_SERVICE,
+        vec![
+            Value::Binder(Some(BinderId(record.token))),
+            Value::Parcelable(intent),
+        ],
+    )?;
+    Ok(PendingDelivery {
+        target: BinderId(thread),
+        interface: APP_THREAD.to_string(),
+        code: SCHEDULE_UNBIND_SERVICE,
+        method: "scheduleUnbindService".into(),
+        data,
+    })
+}
+
 fn connected_delivery_for(
     record: &BoundService,
     connection_binder: u64,
@@ -724,7 +756,7 @@ fn connected_deliveries(
     Ok(out)
 }
 
-fn bind_intent_for(package: &str, class: &str, filter: &BoundIntentFilter) -> Parcelable {
+pub(crate) fn bind_intent_for(package: &str, class: &str, filter: &BoundIntentFilter) -> Parcelable {
     client_transaction::intent_payload_with_data(
         filter.action.as_deref(),
         filter.data.as_deref(),

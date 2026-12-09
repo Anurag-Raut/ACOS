@@ -5,12 +5,6 @@ import android.content.Intent;
 import android.os.IBinder;
 import android.util.Log;
 
-/**
- * STARTSVC: a started service that lives in the second process. proc-a starts and stops it with
- * `startService` / `stopService`; its process exists only because of that start. Each lifecycle
- * call is one `ACOSPROBE b started-*` line with this process's pid, so a start that reached
- * another process cannot be mistaken for a local one.
- */
 public class StartedService extends Service {
     private static final String TAG = "AcosProcB";
 

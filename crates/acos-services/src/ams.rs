@@ -3253,9 +3253,6 @@ impl AmsState {
         self.start_service_as(intent, false, None)
     }
 
-    /// [`Self::start_service`] with `startForegroundService`'s promise
-    /// (`requireForeground`) and the calling process, which the host-side
-    /// started-service table records ([`crate::service_start`]).
     pub fn start_service_as(
         &mut self,
         intent: &IntentFacts,
@@ -3288,11 +3285,8 @@ impl AmsState {
         Ok(Some((component.package, component.class)))
     }
 
-    /// `stopService`: stop a started service. Returns whether the service is
-    /// live (`true`, AOSP's `1`) — started **or** bound, since
-    /// `ActiveServices.stopServiceLocked` answers `1` for any running
-    /// `ServiceRecord` and `0` (`false`) when none exists or the intent does not
-    /// resolve. A bound service keeps running until it is unbound.
+    /// `stopService`: stop a started service. Returns whether anything stopped
+    /// (`false`, AOSP's `0`, also when the service does not resolve).
     pub fn stop_service(&mut self, intent: &IntentFacts) -> Result<bool> {
         let Some(component) = self.manifests.find_service(intent) else {
             self.note_gms_probe_intent(intent);
@@ -3311,8 +3305,18 @@ impl AmsState {
         Ok(true)
     }
 
-    /// `ActiveServices.stopServiceTokenLocked`: `Service.stopSelf*`. `None` when
-    /// the token names no live service.
+    pub fn drop_stopped_started_services(&mut self) {
+        for (package, class) in self.host_services.starts.take_stopped() {
+            let key = format!("{package}/{class}");
+            if let Some(service) = self.services.get_mut(&key) {
+                service.started = false;
+                if service.bind_count == 0 {
+                    self.services.remove(&key);
+                }
+            }
+        }
+    }
+
     pub fn stop_service_token(&mut self, token: u64, start_id: i32) -> Option<bool> {
         let (package, class) = self
             .host_services
@@ -4016,11 +4020,10 @@ pub fn dispatch_with_caller(
         }
         "serviceDoneExecuting" => {
             // `ActivityThread` reports the end of a service lifecycle call
-            // (`SERVICE_DONE_EXECUTING_*`) here. `onStartCommand`'s result is the
-            // one answer the started-service table keeps
-            // (`ActiveServices.serviceDoneExecutingLocked`); the other callbacks
-            // need no bookkeeping. A system-initiated accessibility bind runs it
-            // right after `Service.onCreate`.
+            // (`SERVICE_DONE_EXECUTING_*`) here; AOSP's AMS has nothing left to
+            // do for a service it started, so the call is a no-op with a void
+            // reply. A system-initiated accessibility bind runs it right after
+            // `Service.onCreate`.
             let int = |i: usize| value(i).and_then(Value::as_int).unwrap_or(0);
             if let Some(token) = value(0).and_then(Value::as_binder) {
                 state
@@ -4710,9 +4713,6 @@ mod tests {
         assert!(!state.stop_service(&intent).expect("second stop"));
     }
 
-    /// `startService` answers the component for a resolved service and records the
-    /// start in the host-side table only when that table is enabled; an unresolved
-    /// component stays `null` and records nothing.
     #[test]
     fn start_service_records_into_the_host_table_only_when_enabled() {
         let mut state = AmsState::new();
@@ -4745,9 +4745,6 @@ mod tests {
         assert!(state.stop_service(&missing).map(|stopped| !stopped).unwrap());
     }
 
-    /// `stopService` answers `true` for a running service even when a bind keeps
-    /// it up (`stopServiceLocked` returns 1 for any live `ServiceRecord`), and the
-    /// service only goes when the last bind leaves.
     #[test]
     fn stop_service_on_a_bound_service_answers_true_and_keeps_it() {
         let mut state = AmsState::new();

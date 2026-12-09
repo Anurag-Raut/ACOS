@@ -102,11 +102,8 @@ impl CoreModule {
     }
 }
 
-/// `core` accepts no control op that changes behaviour: it is the
-/// implementation, and a control that changed AMS/PMS behaviour behind the
-/// agent's back would be a fake session. The one op is a read: the started
-/// services the session runs (`ActiveServices`, STARTSVC) and the diagnostics
-/// about what ACOS does not model for them.
+/// `core` accepts no control ops: it is the implementation, and a control that
+/// changed AMS/PMS behaviour behind the agent's back would be a fake session.
 const CONTROLS: [ControlOp; 1] = [ControlOp {
     name: "started_services",
     args: "none (read-only): started/foreground services, start ids, onStartCommand results and events",

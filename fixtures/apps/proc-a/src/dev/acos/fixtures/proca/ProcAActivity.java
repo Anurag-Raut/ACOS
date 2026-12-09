@@ -252,7 +252,6 @@ public class ProcAActivity extends Activity {
         return intent;
     }
 
-    /** `startService` to B's started service: the start alone spawns B's process. */
     private void startSvcB() {
         ComponentName cn = startService(svcB("hello"));
         Log.i(TAG, "ACOSPROBE a start-svc-b => " + (cn == null ? "null" : cn.flattenToShortString()));
