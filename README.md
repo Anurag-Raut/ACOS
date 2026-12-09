@@ -1,45 +1,310 @@
-# ACOS — Agent-Native Android Execution Runtime
+<div align="center">
 
-ACOS runs real Android APKs (API 34, x86_64) on Linux for AI coding agents without booting a full Android VM per session. Stock Google ART (`dalvikvm64`), `framework.jar`, `libandroid_runtime`, CPU Skia (`libhwui`), and native `.so` libraries execute inside an unprivileged `bwrap` sandbox; userspace `/dev/binder` (`artshim.so`) routes system calls to a lightweight per-session Rust **Session Controller** (`acos-services` + `acos-wm`), while heavy shared resources—read-only framework/DEX/font pages, real internet egress (`acos-netd`), and headless Chromium WebView (`acos-webview`)—run **once per Host** and scale cleanly to 20+ parallel Sessions (~0.6–0.9 GiB total vs ~64.5 GiB for 20 stock emulators).
+# ACOS
 
-## Documentation
+**An agent-native Android execution and verification runtime on Linux.**
 
-- **[`docs/README.md`](docs/README.md)** — Single source of truth for all current ACOS documentation.
-- **[`docs/internals/overview.md`](docs/internals/overview.md)** — Current architecture: AOSP vs ACOS cut, Host vs Session resource split, Host-shared concurrency model, and measured scaling.
-- **[`docs/internals/glossary.md`](docs/internals/glossary.md)** — Canonical vocabulary (**Host**, **Session**, **Session Controller**, **Guest App Process**, **Module**).
-- **[`docs/internals/decisions.md`](docs/internals/decisions.md)** — Curated active architectural decisions (full ADR log in [`DECISIONS.md`](DECISIONS.md)).
-- **[`AGENTS.md`](AGENTS.md)** — Entrypoint for coding agents and contributors (crate map, doc rules, verification commands).
-- **[`docs/AGENT_GUIDE.md`](docs/AGENT_GUIDE.md)** & **[`docs/MCP.md`](docs/MCP.md)** — Agent guide (also served via `acos_help`) and closed-schema MCP contract.
-- **[`docs/MODULES.md`](docs/MODULES.md)** — Generated registry of `core` and all 23 attachable Android service modules.
-- **[`legacy/docs/`](legacy/docs/README.md)** — Frozen historical archive (pre-ART Rust VM and dated planning snapshots).
+Run real Android APKs (API 34, `x86_64`) on stock Google ART in milliseconds — without booting a VM, guest kernel, or emulator per session.
 
-## Quick start
+[![Release](https://img.shields.io/github/v/tag/Anurag-Raut/ACOS?label=version&sort=semver&style=flat-square)](https://github.com/Anurag-Raut/ACOS/tags)
+[![Platform](https://img.shields.io/badge/platform-Linux%20x86__64%20%C2%B7%20API%2034-blue?style=flat-square)](docs/INSTALL.md)
+[![Rust](https://img.shields.io/badge/rust-1.90%2B-orange?style=flat-square)](Cargo.toml)
+[![MCP](https://img.shields.io/badge/MCP-stdio%20server-6e40c9?style=flat-square)](docs/MCP.md)
+[![License](https://img.shields.io/badge/license-Apache--2.0-green?style=flat-square)](Cargo.toml)
 
-```bash
-# 1. Enable the shared compiler cache and test env (see docs/DEV_WORKFLOW.md)
-source tools/dev/agent-env.sh
-export CARGO_TARGET_DIR="$PWD/.cache/target"
+[Quickstart](#quickstart) •
+[Benchmarks](#benchmarks) •
+[Architecture](#how-it-works) •
+[MCP & Agents](#using-acos-with-ai-agents-mcp) •
+[Modules](#attachable-service-modules) •
+[Docs](#documentation)
 
-# 2. Build the CLI and MCP server
-tools/guard/guarded.sh --mem 4G --time 900 -- cargo build --release -p acos-cli -p acos-mcp
+</div>
 
-# 3. Check Host readiness (boot image, bwrap, pasta, chrome-headless-shell)
-"$CARGO_TARGET_DIR/release/acos" doctor --json
+---
 
-# 4. Run a scenario on real ART
-tools/guard/guarded.sh --mem 4G --time 300 -- "$CARGO_TARGET_DIR/release/acos" verify \
-  --apk fixtures/build/apps/counter.apk --scenario scenarios/counter.yaml --json
+AI coding agents need fast, deterministic, parallel Android execution to build and verify mobile apps. Booting a full QEMU Android emulator takes tens of seconds and ~3.5 GiB of RAM per instance — making parallel agent loops impractical on a single machine.
+
+**ACOS** keeps everything inside the Android app process **stock AOSP** (`dalvikvm64`, `framework.jar`, `libandroid_runtime`, CPU Skia `libhwui`, Bionic, and app native `.so` libraries) and replaces everything behind `/dev/binder` with a lightweight, per-session Rust **Session Controller**. Heavy cross-session infrastructure runs **once per Host**, letting 20+ isolated Android Sessions run concurrently in under **1 GiB of RAM**.
+
+## Why ACOS?
+
+- **Real ART, zero VM overhead** — Executes real stock Android 14 (API 34) binaries inside unprivileged Linux `bwrap` namespaces with seccomp and Landlock. No QEMU, no `/dev/kvm`, no kernel modules, and no root.
+- **Built for parallel agents** — Amortizes read-only AOSP pages (~190 MiB once), real internet egress (`acos-netd`), and headless Chromium WebView (`acos-webview`) once per **Host**, scaling to **20 parallel Sessions in 0.63–0.91 GiB total RAM**.
+- **Honest verification, zero false passes** — Closed-schema MCP tools, content-aware settle guarantees, structured `ErrorCode`s, explicit module fidelity labels (`real` / `scripted` / `stub`), and auditable `verdict.json` evidence bundles.
+- **Pay-for-what-you-use system services** — Boots with a minimal `core` bundle plus **31 opt-in attachable modules** (`off` by default = `0 ms` / `0 MiB` overhead) spanning networking, WebView, Camera2/CameraX, Audio, Multi-window, WorkManager/JobScheduler, Permissions, Notifications, Sensors, Location, Keystore, and more.
+- **Live interactive view** — Inspect or drive any live Session in a local browser with `acos view` (full-res interactive control for live sessions; watch-only for `acos verify`; single-atomic-load zero overhead when nobody is watching).
+
+---
+
+## Benchmarks
+
+ACOS vs. stock Android Emulator (API 34 `x86_64` `google_apis`, 2048 MiB / 4 vCPU, KVM + SwiftShader):
+
+| Metric | Stock Android Emulator | ACOS | Improvement |
+|---|---:|---:|---:|
+| Cold boot → first app frame | 13,632 ms | **4,079 ms** | **3.3× faster** |
+| Warm launch → settled UI tree (strict / fast) | 5,005 ms | **301 ms** / **147 ms** | **16.6×** (34× fast) |
+| Install → APK ready | 1,359 ms | **10 ms** | **136× faster** |
+| UI tree read (strict / fast) | 1,928 ms | **41.7 ms** / **0.63 ms** | **46× faster** |
+| Fresh PNG screenshot | 527 ms | **12.1 ms** | **43× faster** |
+| Tap → settled (strict / fast) | 1,931 ms | **948 ms** / **24.8 ms** | **2.0×** (78× fast) |
+| Memory per Session (N=1 PSS) | 3,578 MiB | **241 MiB** | **14.8× lighter** |
+| Memory per Session (multi-N PSS) | 3,454 MiB *(N=4)* | **55.6 MiB** *(N=10)* | **62× lighter** |
+| Total RAM for 20 parallel Sessions | ~64.5 GiB *(OOM)* | **0.91 GiB** Exec / **0.63 GiB** Zygote | **70×–102× lighter** |
+| Idle CPU (N=1 / N=10, % of 1 core) | 13.1% / *N/A* | **0.22%** / **1.96%** | **~60× lower** |
+| Throughput (verified tasks / GiB-min) | 2.54 *(N=4)* | **62.84** *(N=10)* | **24.7× higher** |
+| Isolation & privileges | KVM VM (`/dev/kvm`) | Unprivileged `bwrap` + seccomp + Landlock | No root / no VM |
+
+<sub>
+Sources: <a href="results/metrics/README.md"><code>results/metrics/README.md</code></a> (ACOS measured on <code>v0.4.1</code> RELGATE6/RELGATE5 — 12/12 emulator-gate metrics better, 0 worse; <code>v0.6.3</code>–<code>v0.6.4</code> inherit this baseline with the <code>0 ms / 0 MiB</code> off-path invariant verified), <a href="BENCHMARKS.md"><code>BENCHMARKS.md</code></a> §13.4, and <code>DENSITY20</code> in <a href="docs/internals/overview.md"><code>docs/internals/overview.md</code></a>.
+</sub>
+
+---
+
+## How It Works
+
+ACOS makes a clean architectural cut at `/dev/binder`. Inside each **Session**, an unprivileged `bwrap` sandbox runs stock `dalvikvm64` with `artshim.so` (`LD_PRELOAD`), which intercepts `/dev/binder` (`open`/`ioctl`/`mmap`) in userspace and tunnels transactions over a Unix socket to a per-session Rust **Session Controller** (`acos-services` + C1 software compositor `acos-wm`). Read-only AOSP artifacts and heavy infrastructure live once on the **Host** and are safely shared across concurrent Sessions.
+
+```mermaid
+flowchart TB
+  subgraph Host["Linux Host (1 per machine)"]
+    subgraph Shared["Host-Shared Layer (allocated once, shared across all Sessions)"]
+      RO["Read-Only AOSP Page Pool (~190 MiB once)\nframework.jar, boot-framework.art/.oat, libart, libhwui, fonts"]
+      NETD["acos-netd (~26 MiB once, opt-in)\n1 pasta + relay netns, per-session netns/veth ACLs"]
+      WV["acos-webview (~130-140 MiB lazy once, opt-in)\n1 chrome-headless-shell, isolated BrowserContext + fair queue"]
+      GLES["angle-swiftshader RO .so (0 MiB when unused)\nCPU OpenGL ES 3.1 inside guest"]
+    end
+
+    subgraph S1["Session 1 (isolated virtual device)"]
+      SC1["Session Controller (~4.5 MiB)\nacos-services + acos-wm (C1) + acos-binder-peer"]
+      APP1["Guest App Process (~37 MiB Exec / ~23 MiB Zygote)\nbwrap + seccomp + Landlock · dalvikvm64 + artshim.so + APK"]
+      APP1 <-->|"Unix socket (userspace /dev/binder)"| SC1
+    end
+
+    subgraph S2["Session N (isolated virtual device)"]
+      SC2["Session Controller (~4.5 MiB)\nacos-services + acos-wm (C1) + acos-binder-peer"]
+      APP2["Guest App Process (~37 MiB Exec / ~23 MiB Zygote)\nbwrap + seccomp + Landlock · dalvikvm64 + artshim.so + APK"]
+      APP2 <-->|"Unix socket (userspace /dev/binder)"| SC2
+    end
+
+    RO -. "lock-free page cache mmap" .-> APP1
+    RO -. "lock-free page cache mmap" .-> APP2
+    SC1 <--> NETD
+    SC2 <--> NETD
+    SC1 <--> WV
+    SC2 <--> WV
+  end
 ```
 
-See [`docs/INSTALL.md`](docs/INSTALL.md) for installation and image extraction, and [`docs/AGENT_QUICKSTART.md`](docs/AGENT_QUICKSTART.md) for the interactive MCP workflow (`acos_launch` → `acos_observe_tree` → `acos_tap`/`acos_text` → `acos_verify`).
+Explore the interactive, offline concept map in [`docs/explorer/explorer.html`](docs/explorer/explorer.html) or read the full breakdown in [`docs/internals/overview.md`](docs/internals/overview.md).
 
-## Host safety (ADR-0018)
+---
 
-Host RAM must never exceed 90% (target ≤ 85%). Wrap heavy builds, tests, and guest runs with `tools/guard/guarded.sh`:
+## Quickstart
+
+### Prerequisites
+
+- **OS:** Linux `x86_64` with unprivileged user namespaces (`bwrap`), `systemd-run` (for user memory cgroups)
+- **Toolchain:** Rust `1.90+`, JDK 17+ (`java`/`javac`)
+- **Android SDK & NDK:** API 34 system image (`system-images;android-34;google_apis;x86_64`), `platforms/android-34`, `build-tools` (`aapt2`, `d8`), and NDK (`x86_64-linux-android34-clang`)
+- **Optional (only for opt-in modules):** pinned static `pasta` for `network: real` and `chrome-headless-shell` for `webview: real` (see [`docs/INSTALL.md`](docs/INSTALL.md))
+
+### 1. Extract the API-34 runtime & install
+
+Clone the repository, extract the unprivileged AOSP API-34 runtime (boot classpath, sysroot, fonts, and WebView provider), build/install to `~/.local` with MCP registration, and run preflight checks:
+
+```bash
+git clone https://github.com/Anurag-Raut/ACOS.git
+cd ACOS
+tools/fetch/extract-bootclasspath.sh
+tools/release/install.sh --prefix ~/.local --register-mcp
+acos doctor
+```
+
+<details>
+<summary>Running directly from a source checkout (contributors & development)</summary>
+
+Enable the shared `sccache` compiler cache, build the CLI and MCP server inside the Host RAM guard, build sample fixture APKs, and verify a fixture scenario:
+
+```bash
+source tools/dev/agent-env.sh
+export CARGO_TARGET_DIR="$PWD/.cache/target"
+tools/guard/guarded.sh --mem 4G --time 900 -- \
+  cargo build --release -p acos-cli -p acos-mcp
+tools/build/build-apps.sh
+"$CARGO_TARGET_DIR/release/acos" doctor --json
+tools/guard/guarded.sh --mem 4G --time 300 -- \
+  "$CARGO_TARGET_DIR/release/acos" verify scenarios/counter.yaml --json
+```
+
+See [`docs/DEV_WORKFLOW.md`](docs/DEV_WORKFLOW.md) for the full contributor setup.
+
+</details>
+
+### 2. Run a declarative YAML verification scenario
+
+ACOS scenarios verify real UI state, pixel captures, lifecycle logs, and module behavior in one reproducible run (excerpt from [`scenarios/counter.yaml`](scenarios/counter.yaml)):
+
+```yaml
+version: 1
+name: counter
+app: fixtures/build/apps/counter.apk
+api_level: 34
+steps:
+  - launch: { activity: dev.acos.fixtures.counter/.MainActivity, clear_state: true }
+  - wait_for: { selector: { id: count }, timeout_ms: 5000 }
+  - assert_text: { selector: { id: count }, text: { exact: "0" } }
+  - tap: { selector: { id: inc } }
+  - assert_text: { selector: { id: count }, text: { exact: "1" } }
+  - assert_log: { tag: AcosCounter, patterns: ['^increment value=1$'] }
+  - capture: { name: after-inc1, format: png, fresh: true }
+```
+
+```bash
+acos verify scenarios/counter.yaml --artifacts out/counter --json
+```
+
+Every run produces a structured `verdict.json`, per-step JSON records, and referenced PNG captures.
+
+### 3. Drive an interactive Session & watch live
+
+Start a persistent real-ART Session in the background daemon, inspect the UI tree, interact, capture screenshots, watch live in your browser (`127.0.0.1` + token), and tear down when done:
+
+```bash
+acos launch fixtures/build/apps/counter.apk --engine art --keep --json
+acos observe --tree --json
+acos tap --id inc --json
+acos observe --screenshot out/after-tap.png --json
+acos logs --tag AcosCounter --json
+acos view
+acos session destroy --json
+```
+
+---
+
+## Using ACOS with AI Agents (MCP)
+
+`acos-mcp` is a stdio [Model Context Protocol](https://modelcontextprotocol.io) server backed by real ART sessions by default. Agents use a closed-schema tool loop:
+
+```text
+acos_doctor → acos_inspect → acos_launch → acos_observe_tree → acos_tap / acos_text / acos_key → acos_logs → acos_verify → acos_destroy
+```
+
+### Register with Claude Code (one command)
+
+```bash
+tools/release/register-mcp.sh
+```
+
+### Generic MCP client config (Cursor, Claude Desktop, Cline, etc.)
+
+```json
+{
+  "mcpServers": {
+    "acos": {
+      "command": "/home/you/.local/bin/acos-mcp",
+      "args": [],
+      "env": {
+        "ACOS_BIN": "/home/you/.local/bin/acos",
+        "ACOS_ALLOWED_ROOTS": "/home/you"
+      }
+    }
+  }
+}
+```
+
+Key design properties for agents:
+- **Closed schemas** — Unknown arguments are rejected (`INVALID_ARGUMENT`), never silently ignored.
+- **Built-in self-guidance** — Agents can call `acos_help` (or `acos guide` on CLI) to fetch the embedded operating manual and error-code playbook on demand.
+- **Path confinement** — All APK/scenario paths must be absolute and canonicalize inside `ACOS_ALLOWED_ROOTS`.
+- **Honest verdicts** — `status: "pass"` requires execution plus on-disk evidence; missing APIs return structured `UNSUPPORTED_ANDROID_API` naming the exact module and attach call.
+
+See [`docs/AGENT_GUIDE.md`](docs/AGENT_GUIDE.md), [`docs/AGENT_QUICKSTART.md`](docs/AGENT_QUICKSTART.md), and [`docs/MCP.md`](docs/MCP.md).
+
+---
+
+## Attachable Service Modules
+
+Every system service outside the always-on `core` bundle is an opt-in **Module** registered in `ModuleRegistry::standard()`. Modules default to `off` (`0 ms` boot / `0 MiB` RAM) and declare their attach timing (`at-launch` or `hot`) and fidelity profile (`real`, `scripted`, or `stub`).
+
+| Category | Modules |
+|---|---|
+| **Core (always on)** | `core` *(AMS, ATMS, PMS, WMS, IME, Content, Settings, Clipboard, Display, SurfaceFlinger seam)* |
+| **Network & Web** | `network` *(`real`, Host-shared `acos-netd` + `pasta`, offline/delay/loss/hostport controls)*, `webview` *(`real`, Host-shared `acos-webview` + `chrome-headless-shell`)*, `net.wifi`, `net.telephony` |
+| **System UI & Windowing** | `system.permissions` *(`real` + lazy `permissioncontroller`)*, `system.notifications` *(`real` + lazy `systemui` shade & `PendingIntent`s)*, `multiwindow` *(`real` split-screen & freeform)*, `accessibility` *(`real`)*, `system.launcher` *(`real`)*, `system.settings` *(`real`)* |
+| **Media & Hardware** | `hw.camera` *(Camera2 & AndroidX CameraX 1.3.4, scripted frame injection)*, `media.playback` *(APEX Codec2/Extractor/MediaPlayer, AudioTrack PCM, Surface/GLES video)*, `media.session`, `sensors`, `location` *(fixes, tracks, geocoder)*, `hw.bluetooth`, `hw.biometric`, `feedback.vibrator`, `hw.usb` |
+| **Background & Security** | `system.jobs` *(JobScheduler, AlarmManager, WorkManager 2.9.1)*, `system.battery` *(sticky broadcasts & power/storage state)*, `security.keystore` *(software `AndroidKeyStore` JCA)* |
+| **Honest Off-by-Default** | `system.dropbox`, `hw.nfc`, `system.wallpaper`, `system.print`, `system.search`, `system.usage`, `system.dpm`, `system.role`, `geo.country` |
+
+Attach modules at launch (`--service network:real --service hw.camera:scripted`) or live on a running Session (`acos_services`), and drive them via `acos_service_ctl` or scenario `service_ctl:` steps. Full generated reference: [`docs/MODULES.md`](docs/MODULES.md).
+
+---
+
+## Support Matrix & Honest Limits
+
+| Area | Status | Notes |
+|---|---|---|
+| **Java / Kotlin Android Views** | Supported | Reference path on stock API-34 ART (`art-reference`). |
+| **NDK / JNI (`x86_64`)** | Supported | Runs real `.so` binaries inside the guest sandbox. |
+| **React Native** | Supported | Runs natively on real ART; includes Metro `dev_server` scenario step & Fast Refresh. |
+| **WebView / CameraX / WorkManager** | Supported | Host-shared Chromium WebView, CameraX 1.3.4, and WorkManager 2.9.1 verified end-to-end. |
+| **OpenGL ES 3.1 (EGL)** | Supported (CPU) | `angle-swiftshader` CPU Vulkan ICD on by default (`0 MiB` when unused). |
+| **ARM-only APKs** | Unsupported | Rejected up front with `UNSUPPORTED_ABI` (Linux `x86_64` API 34 only). |
+| **Google Play Services (GMS)** | Absent by default | Answers like a phone without GMS (never faked); probes reported via `gms_probed`. |
+| **Hardware Bitmaps in Views** | Unsupported | Window canvas is software Skia; read back to `ARGB_8888` or disable hardware bitmaps in image loaders. |
+| **Flutter** | Deferred | Structurally recognized; no driver verdict coverage yet. |
+
+See [`docs/AGENT_GUIDE.md`](docs/AGENT_GUIDE.md) (`limits`) and [`docs/ERROR_CODES.md`](docs/ERROR_CODES.md) for the complete contract.
+
+---
+
+## Security & Host Safety
+
+- **Fail-closed confinement** — Guest processes execute inside unprivileged `bwrap` namespaces (user/mount/pid/net), seccomp-bpf filters, Landlock filesystem rules, and per-session memory cgroups. Confinement **cannot be disabled via environment variables** ([`docs/SECURITY.md`](docs/SECURITY.md)).
+- **Network isolation** — `AF_INET`/`AF_INET6` is blocked by seccomp unless `network: real` is explicitly attached; when attached, netfilter ACLs block host loopback, RFC1918, link-local, and CGNAT ranges unless explicitly opted in.
+- **Host RAM safety (ADR-0018)** — Heavy builds, test suites, and parallel runs are wrapped in `tools/guard/guarded.sh` (with `tools/guard/ramguard.sh` for parallel waves) to enforce an 85% target / 90% ceiling on Host RAM.
 
 ```bash
 tools/guard/guarded.sh --mem 4G --time 900 -- cargo test -p acos-services
 tools/guard/guarded.sh --mem 4G --time 900 -- cargo clippy --workspace -- -D warnings
 ```
 
-During parallel waves, run `tools/guard/ramguard.sh &` to enforce the Host RAM ceiling. Details: [`docs/DEV_WORKFLOW.md`](docs/DEV_WORKFLOW.md), [`docs/SECURITY.md`](docs/SECURITY.md), and [`DECISIONS.md`](DECISIONS.md) (ADR-0018).
+---
+
+## Documentation
+
+[`docs/README.md`](docs/README.md) is the single source of truth for all current ACOS documentation.
+
+| Document | Purpose |
+|---|---|
+| [`docs/internals/overview.md`](docs/internals/overview.md) | Architecture: Binder cut, Host vs. Session split, concurrency model, and scaling |
+| [`docs/explorer/explorer.html`](docs/explorer/explorer.html) | Interactive single-file architecture explorer (open locally in any browser) |
+| [`docs/internals/glossary.md`](docs/internals/glossary.md) | Canonical vocabulary (**Host**, **Session**, **Session Controller**, **Module**, **Settle**) |
+| [`docs/internals/decisions.md`](docs/internals/decisions.md) | Curated active ADRs (full append-only log in [`DECISIONS.md`](DECISIONS.md)) |
+| [`docs/INSTALL.md`](docs/INSTALL.md) | Installation, `ACOS_HOME`, boot image extraction, `pasta`, and WebView provider |
+| [`docs/AGENT_GUIDE.md`](docs/AGENT_GUIDE.md) | Complete operating guide for AI agents (also served via `acos_help` / `acos guide`) |
+| [`docs/AGENT_QUICKSTART.md`](docs/AGENT_QUICKSTART.md) | Step-by-step launch → observe → act → verify walkthrough |
+| [`docs/MCP.md`](docs/MCP.md) | MCP server setup, path confinement, and closed-schema tool reference |
+| [`docs/MODULES.md`](docs/MODULES.md) | Generated registry of `core` and all 31 attachable modules & controls |
+| [`docs/LIVE_VIEW.md`](docs/LIVE_VIEW.md) | Live stream protocol v1 and interactive `acos view` browser hub |
+| [`docs/SECURITY.md`](docs/SECURITY.md) | Confinement invariants and auditable `ACOS_*` knobs |
+| [`results/metrics/README.md`](results/metrics/README.md) | Per-release metrics ledger and emulator comparison |
+| [`AGENTS.md`](AGENTS.md) | Contributor & coding-agent entrypoint (crate map, commit policy, verification rules) |
+| [`legacy/docs/README.md`](legacy/docs/README.md) | Frozen historical archive (pre-ART Rust VM track) |
+
+---
+
+## Contributing
+
+Read [`AGENTS.md`](AGENTS.md) and [`docs/DEV_WORKFLOW.md`](docs/DEV_WORKFLOW.md) before opening a PR. Before pushing, verify doc contracts and repo layout:
+
+```bash
+tools/verify/check-layout.sh
+tools/guard/guarded.sh --mem 4G --time 600 -- cargo test -p acos-mcp --test docs --test guide --test documentation_args
+tools/guard/guarded.sh --mem 4G --time 600 -- cargo test -p acos-services --test modules_doc
+```
+
+## License
+
+ACOS is licensed under the **Apache-2.0** license (see [`Cargo.toml`](Cargo.toml)). Optional network transport `pasta` is distributed as a separate, unlinked executable under `GPL-2.0-or-later` (see [`docs/INSTALL.md`](docs/INSTALL.md)).
