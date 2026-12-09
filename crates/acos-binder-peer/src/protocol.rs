@@ -128,6 +128,7 @@ pub const F_FRAG_NEXT: u32 = 0x200;
 pub const MAX_TXN: usize = 1024 * 1024 - 3 * 4096 - 64;
 /// Largest one-way transaction: half the binder buffer, as in the kernel.
 pub const MAX_TXN_ONEWAY: usize = (MAX_TXN / 2) & !7;
+pub const MAX_FRAGMENTS: usize = 512;
 /// Largest number of file descriptors carried by one frame.
 pub const MAX_FDS: usize = 16;
 
@@ -377,10 +378,15 @@ fn send_message(fd: RawFd, iov: &mut [libc::iovec], fds: &[RawFd]) -> io::Result
 /// module docs). A frame above [`MAX_TXN`] is refused, never truncated.
 pub fn write_frame(fd: RawFd, f: &Frame) -> io::Result<()> {
     let total = f.data.len() + f.offs.len();
-    if total > MAX_TXN {
+    let limit = if f.flags & TF_ONE_WAY != 0 && matches!(f.ty, F_REQ | F_TXN) {
+        MAX_TXN_ONEWAY
+    } else {
+        MAX_TXN
+    };
+    if total > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("transaction too large ({total} bytes, limit {MAX_TXN})"),
+            format!("transaction too large ({total} bytes, limit {limit})"),
         ));
     }
     let _guard = SEND_LOCK
@@ -458,6 +464,7 @@ fn recv_message(fd: RawFd, buf: &mut [u8]) -> io::Result<Received> {
             return Err(e);
         }
     };
+    let truncated = msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0;
     let mut fds = Vec::new();
     unsafe {
         let mut c = libc::CMSG_FIRSTHDR(&msg);
@@ -475,6 +482,10 @@ fn recv_message(fd: RawFd, buf: &mut [u8]) -> io::Result<Received> {
             }
             c = libc::CMSG_NXTHDR(&msg, c);
         }
+    }
+    if truncated {
+        close_fds(&fds);
+        return Err(invalid("a message was truncated (MSG_TRUNC or MSG_CTRUNC)"));
     }
     Ok(Received { n, fds })
 }
@@ -494,79 +505,116 @@ pub fn read_frame(fd: RawFd) -> io::Result<Frame> {
     })
 }
 
+struct FdGuard(Vec<RawFd>);
+
+impl FdGuard {
+    fn disarm(mut self) -> Vec<RawFd> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for FdGuard {
+    fn drop(&mut self) {
+        close_fds(&self.0);
+    }
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+fn mid_frame(error: io::Error) -> io::Error {
+    match error.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+            invalid("timed out inside a fragmented frame")
+        }
+        _ => error,
+    }
+}
+
 fn read_frame_in(fd: RawFd, buf: &mut [u8]) -> io::Result<Frame> {
     let first = recv_message(fd, buf)?;
     let n = first.n;
+    let guard = FdGuard(first.fds);
     if n < HEADER_SIZE {
-        close_fds(&first.fds);
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             format!("short frame ({n} bytes)"),
         ));
     }
     let (mut f, dsize, osize) = decode_header(buf[..HEADER_SIZE].try_into().expect("header"));
-    let fragmented = f.ty & F_FRAG != 0;
-    if fragmented {
+    if f.ty == F_FRAG_NEXT {
+        return Err(invalid("a continuation fragment without a first fragment"));
+    }
+    let total = dsize
+        .checked_add(osize)
+        .ok_or_else(|| invalid("frame sizes overflow"))?;
+    let limit = if f.flags & TF_ONE_WAY != 0 && matches!(f.ty & !F_FRAG, F_REQ | F_TXN) {
+        MAX_TXN_ONEWAY
+    } else {
+        MAX_TXN
+    };
+    if total > limit {
+        return Err(invalid(format!("transaction too large ({total} bytes, limit {limit})")));
+    }
+    if f.ty & F_FRAG != 0 {
         f.ty &= !F_FRAG;
-        let total = dsize.saturating_add(osize);
-        if total > MAX_TXN || total <= MAX_SINGLE || n - HEADER_SIZE > total {
-            close_fds(&first.fds);
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("bad fragmented frame ({total} bytes, first chunk {})", n - HEADER_SIZE),
-            ));
+        let first_chunk = n - HEADER_SIZE;
+        if total <= MAX_SINGLE || first_chunk > total {
+            return Err(invalid(format!(
+                "bad fragmented frame ({total} bytes, first chunk {first_chunk})"
+            )));
         }
         let mut acc = Vec::with_capacity(total);
         acc.extend_from_slice(&buf[HEADER_SIZE..n]);
+        let mut fragments = 1usize;
         while acc.len() < total {
-            let next = recv_message(fd, buf)?;
-            close_fds(&next.fds);
+            fragments += 1;
+            if fragments > MAX_FRAGMENTS {
+                return Err(invalid("too many fragments"));
+            }
+            let next = recv_message(fd, buf).map_err(mid_frame)?;
+            let _next_fds = FdGuard(next.fds);
             if next.n < HEADER_SIZE {
-                close_fds(&first.fds);
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "short fragment",
                 ));
             }
             let (cont, csize, _) = decode_header(buf[..HEADER_SIZE].try_into().expect("header"));
+            let end = acc.len().checked_add(csize);
             if cont.ty != F_FRAG_NEXT
+                || csize == 0
                 || next.n - HEADER_SIZE != csize
-                || acc.len() + csize > total
+                || end.is_none_or(|end| end > total)
             {
-                close_fds(&first.fds);
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "fragment out of sequence",
-                ));
+                return Err(invalid("fragment out of sequence"));
             }
             acc.extend_from_slice(&buf[HEADER_SIZE..next.n]);
         }
         f.offs = acc.split_off(dsize);
         f.data = acc;
-        f.fds = first.fds;
+        f.fds = guard.disarm();
         return Ok(f);
     }
-    let total = HEADER_SIZE + dsize + osize;
-    if total > buf.len() {
-        close_fds(&first.fds);
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("oversized frame ({total} bytes)"),
-        ));
+    let whole = HEADER_SIZE
+        .checked_add(total)
+        .ok_or_else(|| invalid("frame sizes overflow"))?;
+    if whole > buf.len() {
+        return Err(invalid(format!("oversized frame ({whole} bytes)")));
     }
-    if total > n {
-        // Stream fallback: finish the frame with plain reads.
+    if whole > n {
         use std::io::Read;
-        let mut rest = vec![0u8; total - n];
+        let mut rest = vec![0u8; whole - n];
         let mut stream = unsafe {
             <std::os::unix::net::UnixStream as std::os::fd::FromRawFd>::from_raw_fd(libc::dup(fd))
         };
-        stream.read_exact(&mut rest)?;
-        buf[n..total].copy_from_slice(&rest);
+        stream.read_exact(&mut rest).map_err(mid_frame)?;
+        buf[n..whole].copy_from_slice(&rest);
     }
     f.data = buf[HEADER_SIZE..HEADER_SIZE + dsize].to_vec();
-    f.offs = buf[HEADER_SIZE + dsize..total].to_vec();
-    f.fds = first.fds;
+    f.offs = buf[HEADER_SIZE + dsize..whole].to_vec();
+    f.fds = guard.disarm();
     Ok(f)
 }
 
@@ -920,5 +968,191 @@ mod fragment_tests {
             libc::close(a);
             libc::close(b);
         }
+    }
+}
+
+#[cfg(test)]
+mod fragment_hardening_tests {
+    use super::*;
+
+    fn pair() -> (RawFd, RawFd) {
+        let mut fds = [0 as RawFd; 2];
+        let rc = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0);
+        (fds[0], fds[1])
+    }
+
+    fn raw(fd: RawFd, ty: u32, flags: u32, data_size: u64, offs_size: u64, body: &[u8]) {
+        let mut h = [0u8; HEADER_SIZE];
+        h[0..4].copy_from_slice(&ty.to_le_bytes());
+        h[12..16].copy_from_slice(&flags.to_le_bytes());
+        h[24..32].copy_from_slice(&data_size.to_le_bytes());
+        h[32..40].copy_from_slice(&offs_size.to_le_bytes());
+        let mut msg = h.to_vec();
+        msg.extend_from_slice(body);
+        let sent = unsafe { libc::send(fd, msg.as_ptr().cast(), msg.len(), 0) };
+        assert_eq!(sent as usize, msg.len());
+    }
+
+    fn close_pair(a: RawFd, b: RawFd) {
+        unsafe {
+            libc::close(a);
+            libc::close(b);
+        }
+    }
+
+    #[test]
+    fn a_zero_byte_continuation_is_refused_not_looped_on() {
+        let (a, b) = pair();
+        let total = MAX_SINGLE + 10;
+        raw(a, F_TXN | F_FRAG, 0, total as u64, 0, &vec![1u8; 1000]);
+        raw(a, F_FRAG_NEXT, 0, 0, 0, &[]);
+        let err = read_frame(b).expect_err("zero-byte fragment");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        close_pair(a, b);
+    }
+
+    #[test]
+    fn a_stray_continuation_as_a_first_message_is_refused() {
+        let (a, b) = pair();
+        raw(a, F_FRAG_NEXT, 0, 8, 0, &[0u8; 8]);
+        let err = read_frame(b).expect_err("stray continuation");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        close_pair(a, b);
+    }
+
+    #[test]
+    fn a_continuation_that_overruns_the_total_is_refused() {
+        let (a, b) = pair();
+        let total = MAX_SINGLE + 10;
+        raw(a, F_TXN | F_FRAG, 0, total as u64, 0, &vec![1u8; total - 4]);
+        raw(a, F_FRAG_NEXT, 0, 100, 0, &[0u8; 100]);
+        assert!(read_frame(b).is_err());
+        close_pair(a, b);
+    }
+
+    #[test]
+    fn a_timeout_inside_a_fragmented_frame_closes_the_stream_as_invalid_data() {
+        let (a, b) = pair();
+        let tv = libc::timeval {
+            tv_sec: 0,
+            tv_usec: 50_000,
+        };
+        unsafe {
+            libc::setsockopt(
+                b,
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                (&tv as *const libc::timeval).cast(),
+                mem::size_of::<libc::timeval>() as libc::socklen_t,
+            );
+        }
+        let total = MAX_SINGLE + 10;
+        raw(a, F_TXN | F_FRAG, 0, total as u64, 0, &vec![1u8; 1000]);
+        let err = read_frame(b).expect_err("the rest never comes");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        close_pair(a, b);
+    }
+
+    #[test]
+    fn a_failed_fragmented_read_closes_the_descriptors_it_received() {
+        let (a, b) = pair();
+        let mut pipe = [0 as RawFd; 2];
+        assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+        let total = MAX_SINGLE + 10;
+        let mut h = [0u8; HEADER_SIZE];
+        h[0..4].copy_from_slice(&(F_TXN | F_FRAG).to_le_bytes());
+        h[24..32].copy_from_slice(&(total as u64).to_le_bytes());
+        let mut iov = [libc::iovec {
+            iov_base: h.as_mut_ptr().cast(),
+            iov_len: h.len(),
+        }];
+        let mut cbuf = [0u8; 64];
+        let mut msg: libc::msghdr = unsafe { mem::zeroed() };
+        msg.msg_iov = iov.as_mut_ptr();
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf.as_mut_ptr().cast();
+        msg.msg_controllen = unsafe { libc::CMSG_SPACE(4) } as usize;
+        unsafe {
+            let c = libc::CMSG_FIRSTHDR(&msg);
+            (*c).cmsg_level = libc::SOL_SOCKET;
+            (*c).cmsg_type = libc::SCM_RIGHTS;
+            (*c).cmsg_len = libc::CMSG_LEN(4) as usize;
+            std::ptr::copy_nonoverlapping(pipe.as_ptr().cast::<u8>(), libc::CMSG_DATA(c), 4);
+            assert!(libc::sendmsg(a, &msg, 0) > 0);
+        }
+        unsafe { libc::close(a) };
+        assert!(read_frame(b).is_err());
+        unsafe { libc::close(pipe[0]) };
+        let mut poll = libc::pollfd {
+            fd: pipe[1],
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        unsafe { libc::poll(&mut poll, 1, 0) };
+        assert!(
+            poll.revents & libc::POLLERR != 0,
+            "the received descriptor was leaked (the pipe still has a reader)"
+        );
+        unsafe {
+            libc::close(b);
+            libc::close(pipe[1]);
+        }
+    }
+
+    #[test]
+    fn a_one_way_transaction_is_limited_to_half_the_buffer() {
+        let (a, b) = pair();
+        let mut f = Frame::plain(F_TXN, 1, 2, TF_ONE_WAY, 3, vec![0u8; MAX_TXN_ONEWAY + 8]);
+        let err = write_frame(a, &f).expect_err("one-way too large");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        f.flags = 0;
+        let writer = std::thread::spawn(move || {
+            write_frame(a, &f).expect("a sync frame of the same size is fine");
+            a
+        });
+        assert_eq!(read_frame(b).expect("read").data.len(), MAX_TXN_ONEWAY + 8);
+        let a = writer.join().unwrap();
+        close_pair(a, b);
+    }
+
+    #[test]
+    fn a_received_one_way_frame_above_the_limit_is_refused() {
+        let (a, b) = pair();
+        let total = MAX_TXN_ONEWAY + 8;
+        raw(a, F_TXN | F_FRAG, TF_ONE_WAY, total as u64, 0, &vec![0u8; 1000]);
+        assert_eq!(
+            read_frame(b).expect_err("too large").kind(),
+            io::ErrorKind::InvalidData
+        );
+        close_pair(a, b);
+    }
+
+    #[test]
+    fn sizes_that_overflow_are_refused() {
+        let (a, b) = pair();
+        raw(a, F_TXN, 0, u64::MAX, 16, &[]);
+        assert_eq!(
+            read_frame(b).expect_err("overflow").kind(),
+            io::ErrorKind::InvalidData
+        );
+        close_pair(a, b);
+    }
+
+    #[test]
+    fn a_truncated_message_is_refused() {
+        let (a, b) = pair();
+        raw(a, F_TXN, 0, 8, 0, &vec![0u8; 8192]);
+        let mut small = vec![0u8; 4096];
+        let err = read_frame_in(b, &mut small).expect_err("truncated");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        close_pair(a, b);
     }
 }

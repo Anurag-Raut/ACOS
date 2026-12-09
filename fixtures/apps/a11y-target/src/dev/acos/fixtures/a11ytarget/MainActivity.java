@@ -33,6 +33,8 @@ public class MainActivity extends Activity {
                 v -> startActivity(new Intent(this, SecureActivity.class)));
         findViewById(R.id.open_big).setOnClickListener(
                 v -> startActivity(new Intent(this, BigActivity.class)));
+        findViewById(R.id.open_huge).setOnClickListener(
+                v -> startActivity(new Intent(this, HugeActivity.class)));
         findViewById(R.id.notify).setOnClickListener(v -> postNotification());
         final TextView count = (TextView) findViewById(R.id.touch_count);
         findViewById(R.id.pad).setOnTouchListener((view, event) -> {

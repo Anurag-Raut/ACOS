@@ -572,7 +572,7 @@ fn windows_changed_event(connection_id: i32, window_id: i32, changes: i32) -> Re
     data.write_int32(window_id); // mSourceWindowId
     data.write_int64(UNDEFINED_NODE_ID); // mSourceNodeId
     data.write_int32(-1); // mSourceDisplayId (Display.INVALID_DISPLAY)
-    data.write_int32(0); // record mSealed
+    data.write_int32(1); // record mSealed
     data.write_int32(0); // record count
                          // `in boolean serviceWantsEvent`: the service asked for window changes or
                          // not; a cache-critical event is delivered either way, and `true` is what
@@ -1802,9 +1802,11 @@ pub fn accessibility_info_for(
 /// overlay authority of a service that is no longer enabled.
 pub fn plan_unbind(state: &mut A11yState) -> Vec<PendingDelivery> {
     state.awaiting_process = None;
+    state.spawn_requests.clear();
     state.spawn_requested.clear();
     state.service_uses_cache = false;
     state.service_package_names.clear();
+    state.drop_connection_node = true;
     let bound = state.bound_service.take();
     let pending = state.pending_bind.take();
     let (component, token) = match (&bound, &pending) {
@@ -1980,7 +1982,8 @@ pub fn sync_enabled_services(state: &mut A11yState) -> Vec<PendingDelivery> {
         .bound_service
         .as_ref()
         .map(|bound| bound.component.clone())
-        .or_else(|| state.pending_bind.as_ref().map(|bind| bind.component.clone()));
+        .or_else(|| state.pending_bind.as_ref().map(|bind| bind.component.clone()))
+        .or_else(|| state.awaiting_process.clone());
     let mut deliveries = Vec::new();
     if let Some(bound) = bound {
         let matches = keep

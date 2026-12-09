@@ -66,6 +66,13 @@
 //!   over the limit fails with `TransactionTooLargeException` on the sender, as on
 //!   a device. A service reading a screen whose node list is bigger than that
 //!   still times out (the target's callback is one-way).
+//! * `isAccessibilityTool` is not parsed from the service's meta-data, so an event
+//!   marked data sensitive is never delivered (`dropped_by: data_sensitive`); AOSP
+//!   delivers it to accessibility tools (`AbstractAccessibilityServiceConnection
+//!   .wantsEventLocked`).
+//! * When the process of the bound service dies the service is unbound, its
+//!   windows, connections and references are dropped and `status.service_bound`
+//!   turns false; it is bound again only when the enable set changes.
 //! * `enable` is a settings write, as `adb shell settings put` would be, not the
 //!   Settings consent screen.
 //! * The UI tree and `assert_windows` describe the foreground process; windows a
@@ -98,7 +105,7 @@ const CONTROL_OPS: [ControlOp; 5] = [
     },
     ControlOp {
         name: "list_events",
-        args: "{\"limit\": N, \"type\": T} — the recent a11y events the apps sent (newest last, default 50), each with `delivered` and, when the bound service did not get it, `dropped_by` (not_bound, event_types, package_names, not_important, data_sensitive, unsupported_payload, malformed); `type` filters to one event type and adds `for_type` {seen, any_delivered, dropped_by}",
+        args: "{\"limit\": N, \"type\": T, \"dropped_by\": \"reason\"} — the recent a11y events the apps sent (newest last, default 50), each with `delivered` and, when the bound service did not get it, `dropped_by` (not_bound, event_types, package_names, not_important, data_sensitive, unsupported_payload, malformed); `type` filters to one event type and adds `for_type` {seen, any_delivered, dropped_by}; `dropped_by` keeps only the events dropped for that reason",
     },
     ControlOp {
         name: "global_action",
@@ -313,6 +320,7 @@ impl Module for AccessibilityModule {
                     .unwrap_or(50)
                     .min(256) as usize;
                 let wanted_type = args.get("type").and_then(Value::as_i64);
+                let wanted_reason = args.get("dropped_by").and_then(Value::as_str);
                 let state = state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -320,6 +328,7 @@ impl Module for AccessibilityModule {
                     .events
                     .iter()
                     .filter(|event| wanted_type.map_or(true, |t| i64::from(event.event_type) == t))
+                    .filter(|event| wanted_reason.map_or(true, |r| event.dropped_by == Some(r)))
                     .collect();
                 let start = shown.len().saturating_sub(limit);
                 let mut reply = json!({

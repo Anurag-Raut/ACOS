@@ -25,7 +25,7 @@ services:
 steps:
   - launch: {activity: dev.acos.fixtures.a11ytarget/.MainActivity, clear_state: true}
   - tap: {selector: {id: open_big}}
-  - wait_for: {selector: {text: {contains: "row-000"}}, timeout_ms: 30000}
+  - wait_for: {selector: {text: {contains: "row-0000"}}, timeout_ms: 30000}
   - service_ctl:
       module: accessibility
       op: enable
@@ -41,6 +41,6 @@ steps:
       patterns:
         - "bubble_tap"
         - "read pkg=dev.acos.fixtures.a11ytarget count=601"
-        - "find pkg=dev.acos.fixtures.a11ytarget q=row-0 count=100"
+        - "find pkg=dev.acos.fixtures.a11ytarget q=row-00 count=100"
         - "find pkg=dev.acos.fixtures.a11ytarget q=row- count=600"
       timeout_ms: 90000

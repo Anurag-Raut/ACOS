@@ -36,5 +36,11 @@ steps:
   - assert_log:
       tag: ACOSOVL
       patterns:
+        - "bubble_tap"
+        - "read pkg=dev.acos.fixtures.a11ytarget count=\\d+ texts=\\[.*hello-target.*\\]"
+      timeout_ms: 60000
+  - assert_log:
+      tag: ACOSOVL
+      patterns:
         - "read pkg=dev.acos.fixtures.a11ytarget count=\\d+ texts=\\[.*bye-target.*\\]"
       timeout_ms: 20000

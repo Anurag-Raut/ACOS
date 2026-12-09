@@ -39,5 +39,11 @@ steps:
   - assert_log:
       tag: ACOSOVL
       patterns:
+        - "bubble_tap"
+        - "screenshot status=6"
+      timeout_ms: 60000
+  - assert_log:
+      tag: ACOSOVL
+      patterns:
         - "screenshot status=0"
       timeout_ms: 20000

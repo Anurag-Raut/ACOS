@@ -44,7 +44,7 @@ steps:
   - assert_log:
       tag: ACOSOVL
       patterns:
-        - "event type=32 pkg=dev.acos.fixtures.a11ytarget cls=dev.acos.fixtures.a11ytarget.SecondActivity"
+        - "event type=32 pkg=dev.acos.fixtures.a11ytarget cls=dev.acos.fixtures.a11ytarget.SecondActivity texts=\\[.*\\] source=true"
       timeout_ms: 30000
   - key: {key: back}
   - wait_for: {selector: {text: {exact: "hello-target"}}, timeout_ms: 30000}
@@ -53,7 +53,7 @@ steps:
       tag: ACOSOVL
       patterns:
         - "event type=64 pkg=dev.acos.fixtures.a11ytarget cls=android.app.Notification"
-        - "notification_event pkg=dev.acos.fixtures.a11ytarget data=android.app.Notification"
+        - "notification_event pkg=dev.acos.fixtures.a11ytarget data=android.app.Notification title=target-title text=target-text"
       timeout_ms: 30000
   - service_ctl:
       module: accessibility

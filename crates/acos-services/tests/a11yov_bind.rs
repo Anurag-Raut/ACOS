@@ -133,3 +133,106 @@ fn an_event_with_no_bound_service_is_a_counted_drop() {
     assert_eq!(state.dropped_counts.get(drop::NOT_BOUND), Some(&1));
     assert_eq!(state.events.last().unwrap().delivered, false);
 }
+
+const GUEST: u64 = 1 << 32;
+
+fn guest(tag: u64, n: u64) -> u64 {
+    GUEST | (tag << 34) | n
+}
+
+fn bound_state(state: &mut A11yState) {
+    state.set_app_thread_for_package(PRIMARY, guest(0, 2));
+    state.set_app_thread_for_package(SERVICE_PACKAGE, guest(1, 2));
+    state.enable_services(&[COMPONENT.to_string()]).unwrap();
+    let plan = a11y_bind::plan_bind(state).expect("plan");
+    assert_eq!(plan.len(), 2);
+    let pending = state.pending_bind.clone().expect("pending");
+    state.bind_service(&pending, guest(1, 3), 1, 0xf1, 0x1a11_0000_0000_0001);
+    state.pending_bind = None;
+    state.register_overlay_token(0x1a11_0000_0000_0001);
+    state.clients.push(guest(0, 9));
+    state.clients.push(guest(1, 9));
+    state.refs.hold(acos_parcel::BinderId(guest(1, 9)));
+    state.connections.push(acos_services::misc::A11yConnection {
+        window: guest(1, 20),
+        connection: guest(1, 21),
+        package: SERVICE_PACKAGE.to_string(),
+    });
+    state.connections.push(acos_services::misc::A11yConnection {
+        window: guest(0, 20),
+        connection: guest(0, 21),
+        package: PRIMARY.to_string(),
+    });
+}
+
+#[test]
+fn the_death_of_the_service_process_unbinds_it_and_keeps_the_other_process() {
+    let (_host, state) = state_with_two_packages();
+    let mut state = state.lock().unwrap();
+    bound_state(&mut state);
+    assert!(state.to_json()["service_bound"].as_bool().unwrap());
+
+    let (drop_node, released) = state.process_died(1, &[]);
+    assert!(drop_node);
+    assert!(released.iter().any(|b| b.0 == guest(1, 3)));
+    let json = state.to_json();
+    assert_eq!(json["service_bound"], false);
+    assert!(state.bound_service.is_none());
+    assert!(state.pending_bind.is_none());
+    assert!(state.awaiting_process.is_none());
+    assert!(state.spawn_requests.is_empty() && state.spawn_requested.is_empty());
+    assert_eq!(state.app_thread_for(SERVICE_PACKAGE), None);
+    assert_eq!(state.app_thread_for(PRIMARY), Some(guest(0, 2)));
+    assert_eq!(state.clients, vec![guest(0, 9)]);
+    assert_eq!(state.connections.len(), 1);
+    assert_eq!(state.connections[0].package, PRIMARY);
+    assert!(!state.refs.holds(acos_parcel::BinderId(guest(1, 9))));
+
+    let verdict = relay(&mut state, Some(&[0u8; 64]), 32);
+    assert!(verdict.delivery.is_none());
+    assert_eq!(verdict.dropped_by, Some(drop::NOT_BOUND));
+}
+
+#[test]
+fn the_death_of_an_unrelated_process_changes_nothing() {
+    let (_host, state) = state_with_two_packages();
+    let mut state = state.lock().unwrap();
+    bound_state(&mut state);
+    let (drop_node, _released) = state.process_died(5, &[]);
+    assert!(!drop_node);
+    assert!(state.bound_service.is_some());
+    assert_eq!(state.clients.len(), 2);
+}
+
+#[test]
+fn an_unbind_while_the_process_is_awaited_forgets_the_request() {
+    let (_host, state) = state_with_two_packages();
+    let mut state = state.lock().unwrap();
+    state.set_app_thread_for_package(PRIMARY, guest(0, 2));
+    state.enable_services(&[COMPONENT.to_string()]).unwrap();
+    a11y_bind::plan_bind(&mut state).expect("plan");
+    assert!(state.awaiting_process.is_some());
+    let unbind = a11y_bind::plan_unbind(&mut state);
+    assert!(unbind.is_empty());
+    assert!(state.awaiting_process.is_none());
+    assert!(state.spawn_requests.is_empty());
+    assert!(state.drop_connection_node);
+}
+
+#[test]
+fn disable_resets_every_bind_spawn_and_filter_field() {
+    let (_host, state) = state_with_two_packages();
+    let mut state = state.lock().unwrap();
+    bound_state(&mut state);
+    state.awaiting_process = Some(COMPONENT.to_string());
+    state.spawn_requests.push(("p".into(), "c".into()));
+    state.spawn_requested.push(COMPONENT.to_string());
+    state.service_uses_cache = true;
+    state.service_package_names.push("x".into());
+    state.disable();
+    assert!(state.bound_service.is_none() && state.pending_bind.is_none());
+    assert!(state.awaiting_process.is_none());
+    assert!(state.spawn_requests.is_empty() && state.spawn_requested.is_empty());
+    assert!(state.service_config.is_none());
+    assert!(!state.service_uses_cache && state.service_package_names.is_empty());
+}

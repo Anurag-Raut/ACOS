@@ -3,7 +3,7 @@ name: a11y-overlay-filtered
 description: >-
   A service that subscribed to typeViewClicked only does not hear the target's
   window-state events, and the module says so: the type-32 events the target
-  sent are listed as not delivered, dropped by `event_types` (the one sent before the service bound is `not_bound`), and the service's
+  sent are listed as not delivered, dropped by `event_types`, and the service's
   log has no such event.
 app: fixtures/build/apps/a11y-target.apk
 extra_apks:
@@ -42,4 +42,13 @@ steps:
         id: accessibility
         op: list_events
         value:
-          for_type: {type: 32, seen: true, any_delivered: false, dropped_by: [event_types, not_bound]}
+          for_type: {type: 32, seen: true, any_delivered: false}
+  - service_ctl:
+      module: accessibility
+      op: list_events
+      args: {"type": 32, "dropped_by": "event_types"}
+      expect:
+        id: accessibility
+        op: list_events
+        value:
+          for_type: {type: 32, seen: true, any_delivered: false, dropped_by: [event_types]}
