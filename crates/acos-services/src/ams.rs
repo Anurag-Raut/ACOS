@@ -1881,6 +1881,9 @@ pub struct PendingBind {
     pub class: String,
     /// The service binder (a real `Binder`; `0` when the service returned null).
     pub binder: u64,
+    /// Bound with `Context.BIND_AUTO_CREATE`: only such a bind counts as live work
+    /// for the process's idle cleanup (`isServiceNeededLocked`).
+    pub auto_create: bool,
 }
 
 /// A process the launcher must start (MPROC4 step 3b).
@@ -3289,24 +3292,29 @@ impl AmsState {
         &mut self,
         connection: u64,
         intent: &IntentFacts,
-        _flags: i64,
+        flags: i64,
     ) -> Result<Option<u64>> {
         let Some(component) = self.manifests.find_service(intent) else {
             self.note_gms_probe_intent(intent);
             return Ok(None);
         };
         // MPROC4 step 3b: a bound service's code runs in its package's process.
-        self.request_process(&component.package, &component.class, "bindService");
-        let key = format!("{}/{}", component.package, component.class);
-        self.services
-            .entry(key)
-            .and_modify(|s| s.bind_count += 1)
-            .or_insert(ServiceRecord {
-                package: component.package.clone(),
-                class: component.class.clone(),
-                started: false,
-                bind_count: 1,
-            });
+        // Only `BIND_AUTO_CREATE` brings the service (and so its process) up
+        // (`ActiveServices.bindServiceLocked`).
+        let auto_create = flags & crate::service_bind::BIND_AUTO_CREATE != 0;
+        if auto_create {
+            self.request_process(&component.package, &component.class, "bindService");
+            let key = format!("{}/{}", component.package, component.class);
+            self.services
+                .entry(key)
+                .and_modify(|s| s.bind_count += 1)
+                .or_insert(ServiceRecord {
+                    package: component.package.clone(),
+                    class: component.class.clone(),
+                    started: false,
+                    bind_count: 1,
+                });
+        }
         // The service binder is named by the runtime's real `Binder`; ACOS's
         // VM-free layer names it with a stable synthetic id derived from the
         // connection so a delivery can be matched. The runtime replaces it with
@@ -3317,6 +3325,7 @@ impl AmsState {
             package: component.package,
             class: component.class,
             binder,
+            auto_create,
         });
         Ok(Some(binder))
     }
@@ -3374,19 +3383,22 @@ impl AmsState {
 
     /// `unbindService`: drop one connection. Returns whether one was released.
     pub fn unbind_service(&mut self, connection: u64) -> bool {
-        let Some(pending) = self
-            .pending_binds
-            .iter()
-            .position(|p| p.connection == connection)
-        else {
+        let (released, kept): (Vec<PendingBind>, Vec<PendingBind>) = std::mem::take(
+            &mut self.pending_binds,
+        )
+        .into_iter()
+        .partition(|p| p.connection == connection);
+        self.pending_binds = kept;
+        if released.is_empty() {
             return false;
-        };
-        let pending = self.pending_binds.remove(pending);
-        let key = format!("{}/{}", pending.package, pending.class);
-        if let Some(service) = self.services.get_mut(&key) {
-            service.bind_count = service.bind_count.saturating_sub(1);
-            if service.bind_count == 0 && !service.started {
-                self.services.remove(&key);
+        }
+        for pending in released.into_iter().filter(|p| p.auto_create) {
+            let key = format!("{}/{}", pending.package, pending.class);
+            if let Some(service) = self.services.get_mut(&key) {
+                service.bind_count = service.bind_count.saturating_sub(1);
+                if service.bind_count == 0 && !service.started {
+                    self.services.remove(&key);
+                }
             }
         }
         true
@@ -4607,6 +4619,31 @@ mod tests {
         assert!(state.stop_service(&intent).expect("stop"));
         assert!(!state.services.contains_key(&key));
         assert!(!state.stop_service(&intent).expect("second stop"));
+    }
+
+    /// Only a `BIND_AUTO_CREATE` bind is live work for the idle cleanup
+    /// (`process_has_work` reads `bind_count`): a plain bind neither spawns a
+    /// process nor counts, and unbinding it leaves the count alone.
+    #[test]
+    fn only_auto_create_binds_count_as_bound_services() {
+        let mut state = AmsState::new();
+        state.manifests = db_with_fixture();
+        let intent = IntentFacts::explicit(
+            "dev.acos.fixtures.svcprovider",
+            "dev.acos.fixtures.svcprovider.EchoService",
+        );
+        let key = "dev.acos.fixtures.svcprovider/dev.acos.fixtures.svcprovider.EchoService";
+
+        state.bind_service(0x1, &intent, 0).unwrap().expect("plain");
+        assert!(!state.services.contains_key(key), "a plain bind is no live work");
+        assert!(state.take_spawn_requests().is_empty());
+
+        state.bind_service(0x2, &intent, 1).unwrap().expect("auto");
+        assert_eq!(state.services[key].bind_count, 1);
+        assert!(state.unbind_service(0x1));
+        assert_eq!(state.services[key].bind_count, 1, "a plain unbind leaves the count");
+        assert!(state.unbind_service(0x2));
+        assert!(!state.services.contains_key(key));
     }
 
     /// AOSP `ActiveServices.retrieveServiceLocked` returns `null` for a service that

@@ -1741,6 +1741,12 @@ impl ServiceHost {
                     .and_then(crate::value::Value::as_binder)
                     .map(|b| b.0)
                     .unwrap_or(0);
+                let auto_create = args
+                    .get(5)
+                    .and_then(crate::value::Value::as_long)
+                    .unwrap_or(0)
+                    & crate::service_bind::BIND_AUTO_CREATE
+                    != 0;
                 let Some(state) = self.ams_state() else {
                     return;
                 };
@@ -1793,8 +1799,9 @@ impl ServiceHost {
                         &service_info,
                         &app_info,
                         target,
+                        auto_create,
                     );
-                    if target.is_none() && result.is_ok() {
+                    if auto_create && target.is_none() && result.is_ok() {
                         state
                             .ams
                             .request_process(&resolved.package, &resolved.class, "bindService");
@@ -2006,10 +2013,14 @@ impl ServiceHost {
             let mut state = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let deliveries = state.ams.host_services.process_died(tag);
-            (deliveries, Vec::<u64>::new())
+            match state.ams.host_services.process_died(tag) {
+                Ok((deliveries, released)) => (Ok(deliveries), released),
+                Err(error) => (Err(error), Vec::new()),
+            }
         };
-        let _ = released;
+        for connection in released {
+            self.release_binder(BinderId(connection));
+        }
         match deliveries {
             Ok(deliveries) => {
                 for delivery in &deliveries {
