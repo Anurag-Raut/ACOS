@@ -15,14 +15,46 @@ system bound the service) reads the windows of package B (`a11y-target`, the lau
 | 601 nodes of a 600-row screen, one `getChild` per node (prefetch chunks) | works |
 | text search answered by 100 nodes (one ~52 KiB reply) | works |
 | `takeScreenshot` | works (1080x2400, status 0; secure window status 6) |
-| text search answered by 600 nodes (one ~315 KiB reply) | **lost**: the service times out after 5 s |
+| text search answered by 600 nodes (one ~315 KiB reply) | works after the follow-up (fragmented frames); lost before it (256 KiB frame cap) |
 
-The one failure is a transport limit, not callback forwarding: the guest binder driver
-(`E3G_MAX_FRAME`) and the peer (`MAX_FRAME`) refuse a transaction above 256 KiB, and the target's
-`catch (RemoteException)` ignores it ("the other side will time out"). Cost to lift it: raise both
-constants and the seqpacket buffers (host `wmem_max` dependent: 4 MiB here, 208 KiB stock) or
-fragment frames; a protocol change, not done here. Pinned as the negative
-`a11y-overlay-oversized-reply` so it cannot be called working.
+The one failure found was a transport limit, not callback forwarding: the guest binder driver
+(`E3G_MAX_FRAME`) and the peer (`MAX_FRAME`) refused a transaction above 256 KiB. Fixed in the
+follow-up below.
+
+## Follow-up (coordinator items 1-3)
+
+1. **Rejected overlay add (fixed, root cause found).** `acos-wm` returned the `addToDisplay` failure
+   codes as positive numbers (`ADD_BAD_APP_TOKEN = 1`, `ADD_NOT_APP_TOKEN = 3`, `ADD_DUPLICATE_ADD = 5`).
+   `WindowManagerGlobal`'s are negative and `ViewRootImpl.setView` throws on `res < ADD_OKAY`, so the
+   app read `1` as success plus a flag bit, built a `WindowInputEventReceiver` on the uninitialised
+   channel ("InputChannel is not initialized") and died with an NPE on the next traversal
+   (`InsetsState.calculateInsets` on the empty rejected state). The codes are `WindowManagerGlobal`'s
+   now (`crates/acos-wm/src/wms.rs`); the app gets `BadTokenException`. New positive
+   `a11y-overlay-bad-token` (exception caught, a following tap still reaches the app, stack is the
+   app window only) and the negative `a11y-overlay-no-token` (fails at the `assert_text`, pinned
+   `ASSERTION_FAILED`).
+2. **Frame limit (done, contained in binder-peer + driver).** `E3G_MAX_FRAME`/`MAX_FRAME` stay the
+   per-message bound; a transaction is now up to Android's buffer (`MAX_TXN`, `BINDER_VM_SIZE` less
+   3 pages; half of it one-way) and is sent as fragments of at most 128 KiB, so nothing depends on
+   `net.core.wmem_max` (208 KiB stock; 4 MiB here). Header carries total sizes and `F_FRAG` on the
+   first message, `F_FRAG_NEXT` continuations, one send lock per side keeps a frame's fragments
+   together, fds ride on the first. Over the limit: `BR_FAILED_REPLY` for sync and one-way calls and
+   a failure status to the caller of a too-large reply; the framework turns it into
+   `TransactionTooLargeException`. Tests: 3 new `protocol::fragment_tests` (round trip at 0 / 1 KB /
+   128 KiB / +1 / 256 KiB / 315 KiB / `MAX_TXN`, refusal above `MAX_TXN`, fds on the first fragment).
+   Scenarios: `a11y-overlay-large-tree` now also expects the 600-node, ~315 KiB search to return all
+   600; new `a11y-overlay-too-large` (2 MiB `startActivity` extra: `RuntimeException` caused by
+   `TransactionTooLargeException`, app alive); `negative/a11y-overlay-oversized-reply` now claims the
+   2 MiB send succeeded and must fail. Risk left: a 2 MiB extra reaches the framework as
+   `RuntimeException(cause TransactionTooLargeException)` as on a device for `startActivity`; other
+   call sites are not enumerated.
+3. **OV9 (Gaten).** PR #45 is not merged. I merged `origin/fix/main-red-scenarios` (ba12477cd) into a
+   throwaway local branch (`tmp-ov9`, never pushed, deleted) and ran with my branch's build:
+   `gaten-bubble-overlay` **pass** (28 steps), `gaten-word-lookup` **pass** (64 steps), `a11y-probe`
+   **pass** (15 steps, installed=2 from PR #45). The cached Gaten APK (f344272) was used, not
+   refreshed; no new Gaten scenarios were written (`gaten-bubble-drag`, `gaten-bubble-foreground`
+   of the plan stay unbuilt: they need a refreshed APK). So OV9 is verified as "Gaten's bubble and
+   word-lookup scenarios keep passing with the overlay changes", not extended.
 
 ## Slices
 
@@ -37,7 +69,7 @@ fragment frames; a protocol change, not done here. Pinned as the negative
 | OV6 diagnostics | done | `delivered`/`dropped_by` rows, `for_type`, delivered/dropped counters, `windows[]` gain `process`, `flags`, `touchable`, `focusable`, `bound_services`, `not_bound` |
 | OV7 touch | done | touch-through, display-space `getRawX/Y` fix, drag from the overlay, touch-consumed negative |
 | OV8 screenshot/secure/unbind + negatives | done | 7 of the 8 planned negatives plus the oversized-reply one |
-| OV9 Gaten scenarios | not done | needs a refreshed Gaten APK and the red `gaten-bubble-overlay` fixed first (separate agent) |
+| OV9 Gaten scenarios | verified, not extended | `gaten-bubble-overlay` and `gaten-word-lookup` pass with PR #45 merged locally; new Gaten scenarios not written (need a refreshed APK) |
 | OV10 | partly | explorer + decisions done; no `results/metrics/vX.Y.Z.md` (the lead cuts the release); cost below |
 
 ### OV1 findings
@@ -59,12 +91,6 @@ fragment frames; a protocol change, not done here. Pinned as the negative
 * `assert_windows` and the UI tree describe the foreground process. A service process's overlay is
   not in them, so scenarios read `status.windows[]` (host truth). Taps and swipes on such an overlay
   need `settle: content` (strict settle waits for a draw in the foreground process).
-* A rejected overlay add from an activity context kills the app with a `NullPointerException`
-  between the add reply and the `BadTokenException` (`ViewRootImpl.setView`, `mAdded` still true,
-  `WindowManagerGlobal.addView` masks it). The host refusal is correct and unit-pinned; the
-  end-to-end negative `a11y-overlay-no-token` ended in `GUEST_EXITED` instead of an assertion, so it
-  is not shipped. A fully populated `InsetsState` and a compat scale of 1 on the rejection were
-  tried: no effect; root cause not found.
 * Same-process service plus a click event is a 5 s main-thread stall: the now-delivered
   `TYPE_VIEW_CLICKED` makes `AccessibilityCache` refresh a cached node synchronously (AOSP code).
   `a11y-probe`'s service dropped `typeViewClicked`; documented in the fixture and the AGENT_GUIDE.
@@ -101,3 +127,20 @@ collections). Module on with a bound service in another package: peak cgroup mem
 only, `a11y-overlay-module-off`) vs 67 MiB (service process, 2 overlays, reads,
 `a11y-overlay-basic`); single runs, not a controlled benchmark (the ADR-0028 pooled bench was not
 run).
+
+## Final verification (follow-up build, PR #45 merged locally for the run only)
+
+Pass: `a11y-overlay-{basic,foreign-read,large-tree,events,filtered,drag,screenshot,unbind,second-service,bad-token,too-large}`;
+`a11y-probe`, `a11y-screenshot-wrap`, `a11y-names`, `gaten-bubble-overlay`, `gaten-word-lookup`,
+`mproc1-multi-package`, `mproc3-two-process`, `mproc8-bind-only`, `touchdisp-gesture`,
+`multiwindow-{split,freeform,two-activity}`, `back-layers`, `notif-perm-granted`, `counter`,
+`form-validation`.
+Negatives, all failing at the intended step with the pinned `ASSERTION_FAILED`:
+`a11y-overlay-{oversized-reply,no-token,event-filtered,module-off,no-capability,wrong-text,secure-shot,second-service,touch-consumed}`.
+Red on the PR #45 baseline too (same step, twice each, with and without my changes), so not mine:
+`multi-activity` (step 13 `assert_log`), `hello-views` (step 23 `key`, `NO_FRESH_FRAME`).
+Cargo: `acos-services`, `acos-binder-peer`, `acos-wm` all pass (`apk_facts_cache` needs the fixture APKs
+copied from the main checkout); `acos-art`: `cleanup::guest_cannot_overwrite_boot_art_or_the_classpath`
+fails identically on the PR #45 baseline (shared `libartshim.so` hash changes during the canary run),
+`cleanup::r1_watchdog...` needs the dex corpus (`tools/build/build-fixtures.sh`), not built here;
+`acos-mcp` docs/guide/documentation_args, `modules_doc`, `check-layout` pass.

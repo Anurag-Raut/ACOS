@@ -448,4 +448,7 @@ slices, OV3 the only uncertain one); **L** if OV3 requires binder-peer changes.
   receiver on an uninitialised channel and died with a `NullPointerException` on the next
   traversal. The codes are `WindowManagerGlobal`'s now; the app gets `BadTokenException`, may catch
   it, and keeps running (`a11y-overlay-bad-token`, negative `a11y-overlay-no-token`).
-- **Not done:** OV9, see the report.
+- **OV9:** with PR #45 merged locally (not pushed) `gaten-bubble-overlay` (28 steps), `gaten-word-lookup`
+  (64) and `a11y-probe` (15) pass on this branch's build against the cached Gaten APK. The plan's new
+  Gaten scenarios (`gaten-bubble-drag`, `gaten-bubble-foreground`) are not written: they need a refreshed
+  APK.
