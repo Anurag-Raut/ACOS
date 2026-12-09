@@ -6,6 +6,9 @@
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.GET_ACCOUNTS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <queries>
         <package android:name="com.google.android.gms" />
         <package android:name="com.android.vending" />
@@ -21,6 +24,8 @@
             </intent-filter>
         </activity>
         <service android:name=".SameBindService" android:exported="false" />
+        <service android:name=".StartedService" android:exported="false"
+            android:foregroundServiceType="dataSync" />
         <!-- Controls: the probe's own service and receiver MUST resolve, so the
              "absent" answers for GMS cannot be an everything-is-null stub. -->
         <service android:name=".EchoService" android:exported="false">

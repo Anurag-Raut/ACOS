@@ -1,0 +1,41 @@
+# Negative control for scenarios/started-services.yaml: the same fixture and run, but the scenario
+# claims that stopService destroyed a service that is still BOUND (destroy=1 right after
+# stopService, before the last connection left). AOSP keeps a bound service up
+# (isServiceNeededLocked), and ACOS follows it, so the run must FAIL with ASSERTION_FAILED, never
+# pass. The first assertion is the positive scenario's own and must hold.
+version: 1
+name: started-services-wrong
+description: >-
+  gms-probe (mode=started) on ART, asserting that stopService destroyed a still-bound service.
+  Must fail with ASSERTION_FAILED: a bound service survives stopService until it is unbound.
+app: fixtures/build/apps/gms-probe.apk
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 640
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.gmsprobe/.MainActivity
+      extras:
+        mode: started
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "STDONE"}}
+      timeout_ms: 90000
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "a.state => create=1 bind=0 unbind=0 start=1 destroy=0 lastStartId=1 flags=0 cmd=first"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "e.after stopService (still bound) => create=1 bind=1 unbind=0 start=1 destroy=1"}

@@ -3223,7 +3223,11 @@ impl AmsState {
                     .map_err(|e| e.to_string()),
                 crate::pending_intent::TYPE_SERVICE
                 | crate::pending_intent::TYPE_FOREGROUND_SERVICE => self
-                    .start_service(&intent)
+                    .start_service_as(
+                        &intent,
+                        record.kind == crate::pending_intent::TYPE_FOREGROUND_SERVICE,
+                        None,
+                    )
                     .map(|_| 0)
                     .map_err(|e| e.to_string()),
                 other => Err(format!("unmodelled sender type {other}")),
@@ -3246,12 +3250,31 @@ impl AmsState {
     /// service did not resolve): `ContextImpl.startServiceCommon` hands it
     /// back unchanged, so the app sees `null`, not an exception.
     pub fn start_service(&mut self, intent: &IntentFacts) -> Result<Option<(String, String)>> {
+        self.start_service_as(intent, false, None)
+    }
+
+    /// [`Self::start_service`] with `startForegroundService`'s promise
+    /// (`requireForeground`) and the calling process, which the host-side
+    /// started-service table records ([`crate::service_start`]).
+    pub fn start_service_as(
+        &mut self,
+        intent: &IntentFacts,
+        fg_required: bool,
+        caller_tag: Option<u32>,
+    ) -> Result<Option<(String, String)>> {
         let Some(component) = self.manifests.find_service(intent) else {
             self.note_gms_probe_intent(intent);
             return Ok(None);
         };
         // MPROC4 step 3b: the service's code runs in its package's process.
         self.request_process(&component.package, &component.class, "startService");
+        self.host_services.record_start(
+            &component.package,
+            &component.class,
+            intent,
+            fg_required,
+            caller_tag,
+        );
         let key = format!("{}/{}", component.package, component.class);
         self.services
             .entry(key)
@@ -3265,8 +3288,11 @@ impl AmsState {
         Ok(Some((component.package, component.class)))
     }
 
-    /// `stopService`: stop a started service. Returns whether anything stopped
-    /// (`false`, AOSP's `0`, also when the service does not resolve).
+    /// `stopService`: stop a started service. Returns whether the service is
+    /// live (`true`, AOSP's `1`) — started **or** bound, since
+    /// `ActiveServices.stopServiceLocked` answers `1` for any running
+    /// `ServiceRecord` and `0` (`false`) when none exists or the intent does not
+    /// resolve. A bound service keeps running until it is unbound.
     pub fn stop_service(&mut self, intent: &IntentFacts) -> Result<bool> {
         let Some(component) = self.manifests.find_service(intent) else {
             self.note_gms_probe_intent(intent);
@@ -3276,12 +3302,33 @@ impl AmsState {
         let Some(service) = self.services.get_mut(&key) else {
             return Ok(false);
         };
-        let stopped = service.started;
         service.started = false;
         if service.bind_count == 0 {
             self.services.remove(&key);
         }
-        Ok(stopped)
+        self.host_services
+            .record_stop(&component.package, &component.class);
+        Ok(true)
+    }
+
+    /// `ActiveServices.stopServiceTokenLocked`: `Service.stopSelf*`. `None` when
+    /// the token names no live service.
+    pub fn stop_service_token(&mut self, token: u64, start_id: i32) -> Option<bool> {
+        let (package, class) = self
+            .host_services
+            .by_token(token)
+            .map(|s| (s.package.clone(), s.class.clone()))?;
+        let stopped = self.host_services.stop_service_token(token, start_id)?;
+        if stopped {
+            let key = format!("{package}/{class}");
+            if let Some(service) = self.services.get_mut(&key) {
+                service.started = false;
+                if service.bind_count == 0 {
+                    self.services.remove(&key);
+                }
+            }
+        }
+        Some(stopped)
     }
 
     /// `bindService`: resolve the service and queue `connected(connection, binder)`.
@@ -3929,10 +3976,13 @@ pub fn dispatch_with_caller(
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
             }
-            vec![Value::TypedObject(match state.start_service(&intent)? {
-                Some((package, class)) => component_name_parcelable(&package, &class),
-                None => Parcelable::Null,
-            })]
+            let fg_required = value(3).and_then(Value::as_bool).unwrap_or(false);
+            vec![Value::TypedObject(
+                match state.start_service_as(&intent, fg_required, caller_tag)? {
+                    Some((package, class)) => component_name_parcelable(&package, &class),
+                    None => Parcelable::Null,
+                },
+            )]
         }
         "stopService" => {
             let mut intent = intent(1)?;
@@ -3966,11 +4016,50 @@ pub fn dispatch_with_caller(
         }
         "serviceDoneExecuting" => {
             // `ActivityThread` reports the end of a service lifecycle call
-            // (`SERVICE_DONE_EXECUTING_*`) here; AOSP's AMS has nothing left to
-            // do for a service it started, so the call is a no-op with a void
-            // reply. A system-initiated accessibility bind runs it right after
-            // `Service.onCreate`.
+            // (`SERVICE_DONE_EXECUTING_*`) here. `onStartCommand`'s result is the
+            // one answer the started-service table keeps
+            // (`ActiveServices.serviceDoneExecutingLocked`); the other callbacks
+            // need no bookkeeping. A system-initiated accessibility bind runs it
+            // right after `Service.onCreate`.
+            let int = |i: usize| value(i).and_then(Value::as_int).unwrap_or(0);
+            if let Some(token) = value(0).and_then(Value::as_binder) {
+                state
+                    .host_services
+                    .service_done_executing(token.0, int(1), int(2), int(3));
+            }
             Vec::new()
+        }
+        "stopServiceToken" if state.host_services.enabled => {
+            let token = value(1)
+                .and_then(Value::as_binder)
+                .map(|b| b.0)
+                .unwrap_or(0);
+            let start_id = value(2).and_then(Value::as_int).unwrap_or(-1);
+            vec![Value::Bool(
+                state.stop_service_token(token, start_id).unwrap_or(false),
+            )]
+        }
+        "setServiceForeground" if state.host_services.enabled => {
+            let token = value(1)
+                .and_then(Value::as_binder)
+                .map(|b| b.0)
+                .unwrap_or(0);
+            let int = |i: usize| value(i).and_then(Value::as_int).unwrap_or(0);
+            state.host_services.set_service_foreground(
+                token,
+                int(2),
+                value(3).and_then(Value::as_parcelable).cloned(),
+                int(4),
+                int(5),
+            )?;
+            Vec::new()
+        }
+        "getForegroundServiceType" if state.host_services.enabled => {
+            let token = value(1)
+                .and_then(Value::as_binder)
+                .map(|b| b.0)
+                .unwrap_or(0);
+            vec![Value::Int(state.host_services.foreground_service_type(token))]
         }
         "unbindService" => {
             let connection = value(0)
@@ -4619,6 +4708,61 @@ mod tests {
         assert!(state.stop_service(&intent).expect("stop"));
         assert!(!state.services.contains_key(&key));
         assert!(!state.stop_service(&intent).expect("second stop"));
+    }
+
+    /// `startService` answers the component for a resolved service and records the
+    /// start in the host-side table only when that table is enabled; an unresolved
+    /// component stays `null` and records nothing.
+    #[test]
+    fn start_service_records_into_the_host_table_only_when_enabled() {
+        let mut state = AmsState::new();
+        state.manifests = db_with_fixture();
+        let intent = IntentFacts::explicit(
+            "dev.acos.fixtures.svcprovider",
+            "dev.acos.fixtures.svcprovider.EchoService",
+        );
+        state.start_service(&intent).expect("start").expect("resolves");
+        assert!(state.host_services.starts.is_idle(), "the in-process runtime owns its starts");
+
+        state.host_services.enabled = true;
+        state
+            .start_service_as(&intent, true, Some(0))
+            .expect("start")
+            .expect("resolves");
+        let record = state
+            .host_services
+            .starts
+            .record(
+                "dev.acos.fixtures.svcprovider",
+                "dev.acos.fixtures.svcprovider.EchoService",
+            )
+            .expect("recorded");
+        assert!(record.start_requested && record.foreground.required);
+        assert_eq!(record.last_start_id, 1);
+
+        let missing = IntentFacts::explicit("com.google.android.gms", "com.google.android.gms.Nope");
+        assert_eq!(state.start_service_as(&missing, false, Some(0)).unwrap(), None);
+        assert!(state.stop_service(&missing).map(|stopped| !stopped).unwrap());
+    }
+
+    /// `stopService` answers `true` for a running service even when a bind keeps
+    /// it up (`stopServiceLocked` returns 1 for any live `ServiceRecord`), and the
+    /// service only goes when the last bind leaves.
+    #[test]
+    fn stop_service_on_a_bound_service_answers_true_and_keeps_it() {
+        let mut state = AmsState::new();
+        state.manifests = db_with_fixture();
+        let intent = IntentFacts::explicit(
+            "dev.acos.fixtures.svcprovider",
+            "dev.acos.fixtures.svcprovider.EchoService",
+        );
+        let key = "dev.acos.fixtures.svcprovider/dev.acos.fixtures.svcprovider.EchoService";
+        state.start_service(&intent).unwrap();
+        state.bind_service(0xabc, &intent, 1).unwrap();
+        assert!(state.stop_service(&intent).unwrap());
+        assert!(state.services.contains_key(key), "still bound");
+        assert!(state.unbind_service(0xabc));
+        assert!(!state.services.contains_key(key));
     }
 
     /// Only a `BIND_AUTO_CREATE` bind is live work for the idle cleanup

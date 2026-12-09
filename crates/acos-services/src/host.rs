@@ -2013,6 +2013,7 @@ impl ServiceHost {
             let mut state = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.ams.host_services.starts_process_died(tag);
             match state.ams.host_services.process_died(tag) {
                 Ok((deliveries, released)) => (Ok(deliveries), released),
                 Err(error) => (Err(error), Vec::new()),
@@ -3916,7 +3917,170 @@ impl ServiceHost {
             .unwrap_or_default();
         out.extend(self.take_manifest_receiver_deliveries());
         out.extend(self.take_accessibility_deliveries());
+        out.extend(self.take_started_service_deliveries());
         out
+    }
+
+    /// AOSP `ActiveServices.realStartServiceLocked` + `sendServiceArgsLocked` (and
+    /// `bringDownServiceIfNeededLocked` after a stop) for every started service.
+    ///
+    /// `startService`, `stopService`, `Service.stopSelf*` and a fired
+    /// `PendingIntent` only record into the started-service table
+    /// ([`crate::service_start`]); this pull, run wherever the session drains its
+    /// deliveries (after every transaction and control op), turns the table into
+    /// `scheduleCreateService`/`scheduleServiceArgs`/`scheduleStopService` for the
+    /// owning process once that process is attached. The table, the package manager
+    /// and the node registry are three owners, so the work is planned under the
+    /// table's lock, resolved outside it and applied under it again.
+    fn take_started_service_deliveries(&mut self) -> Vec<PendingDelivery> {
+        if !self.host_side_services {
+            return Vec::new();
+        }
+        let Some(state) = self.ams_state() else {
+            return Vec::new();
+        };
+        let now = std::time::Instant::now();
+        let (processes, work) = {
+            let state = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.ams.host_services.starts.is_idle() {
+                return Vec::new();
+            }
+            let processes: Vec<crate::service_start::ProcessHandle> = state
+                .processes
+                .iter()
+                .filter_map(|p| {
+                    p.app_thread.map(|thread| crate::service_start::ProcessHandle {
+                        tag: p.tag,
+                        package: p.package_name.clone(),
+                        thread,
+                    })
+                })
+                .collect();
+            let work = state.ams.host_services.plan_starts(&processes, now);
+            (processes, work)
+        };
+        let mut services = std::collections::BTreeMap::new();
+        let mut tokens = std::collections::BTreeMap::new();
+        for item in &work {
+            let key = format!("{}/{}", item.package, item.class);
+            let Some(record) = self.service_record(&item.package, &item.class) else {
+                continue;
+            };
+            services.insert(key.clone(), record);
+            if item.needs_token {
+                let token = self.node_registrar().register(
+                    "android.app.ServiceToken",
+                    Box::new(crate::service_bind::ServiceToken),
+                );
+                tokens.insert(key, token);
+            }
+        }
+        let (deliveries, effects) = {
+            let mut state = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let applied = state
+                .ams
+                .host_services
+                .apply_starts(&processes, &services, &tokens, now);
+            let effects = state.ams.host_services.starts.take_effects();
+            (applied, effects)
+        };
+        for effect in effects {
+            self.apply_foreground_effect(effect);
+        }
+        match deliveries {
+            Ok(deliveries) => deliveries,
+            Err(error) => {
+                eprintln!("acos-services: started services could not be delivered: {error}");
+                Vec::new()
+            }
+        }
+    }
+
+    /// `ServiceRecord.postNotification` / `cancelForegroundNotificationLocked`:
+    /// the foreground-service notification goes to whichever
+    /// `INotificationManager` the session runs (the recorder `core` installs, or
+    /// `system.notifications` when attached).
+    fn apply_foreground_effect(&mut self, effect: crate::service_start::ForegroundEffect) {
+        use crate::service_start::ForegroundEffect;
+        const NOTIFICATION_MANAGER: &str = "android.app.INotificationManager";
+        let Ok(object) = self.ensure(NOTIFICATION_MANAGER) else {
+            return;
+        };
+        match effect {
+            ForegroundEffect::Post {
+                package,
+                id,
+                notification,
+            } => {
+                let Some(method) =
+                    acos_aidl::lookup_by_name(NOTIFICATION_MANAGER, "enqueueNotificationWithTag")
+                else {
+                    return;
+                };
+                let args = [
+                    crate::value::Value::Str(Some(package.clone())),
+                    crate::value::Value::Str(Some(package.clone())),
+                    crate::value::Value::Str(None),
+                    crate::value::Value::Int(id),
+                    crate::value::Value::Parcelable(notification),
+                    crate::value::Value::Int(0),
+                ];
+                if let Err(error) = object.call(NOTIFICATION_MANAGER, method, &args) {
+                    eprintln!(
+                        "acos-services: the foreground notification of {package} ({id}) was not posted: {error}"
+                    );
+                }
+            }
+            ForegroundEffect::Release {
+                package,
+                id,
+                remove,
+            } => {
+                if let Some(service) = object.as_any_mut().and_then(|any| {
+                    any.downcast_mut::<crate::modules::notifications::NotificationsService>()
+                }) {
+                    service.stop_foreground(&package, id, remove);
+                    return;
+                }
+                if !remove {
+                    return;
+                }
+                let Some(method) =
+                    acos_aidl::lookup_by_name(NOTIFICATION_MANAGER, "cancelNotificationWithTag")
+                else {
+                    return;
+                };
+                let args = [
+                    crate::value::Value::Str(Some(package.clone())),
+                    crate::value::Value::Str(Some(package)),
+                    crate::value::Value::Str(None),
+                    crate::value::Value::Int(id),
+                    crate::value::Value::Int(0),
+                ];
+                let _ = object.call(NOTIFICATION_MANAGER, method, &args);
+            }
+        }
+    }
+
+    /// The started services and their diagnostics (`services status`), or `None`
+    /// when the session has none to report.
+    pub fn started_services_status(&mut self) -> Option<serde_json::Value> {
+        if !self.host_side_services {
+            return None;
+        }
+        let state = self.ams_state()?;
+        let state = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let table = &state.ams.host_services;
+        if table.starts.is_idle() && table.starts.events().is_empty() {
+            return None;
+        }
+        Some(table.started_services_json(std::time::Instant::now()))
     }
 
     /// `AccessibilityManagerService`'s settings observer, as a pull.

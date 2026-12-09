@@ -1,0 +1,150 @@
+# startService / stopService / Service.stopSelf* for a Service of the caller's OWN package
+# (STARTSVC): the guest's real ActivityThread gets scheduleCreateService then
+# scheduleServiceArgs (onStartCommand with an incrementing startId), and the host follows
+# AOSP's ActiveServices lifecycle rules.
+#
+# Fixture `gms-probe`, launch extra `mode=started` (StartedProbe + StartedService), one
+# `name => result` line per observation:
+#   a   startService returns the ComponentName; onCreate once, onStartCommand startId 1, flags 0;
+#   b   a second start reuses the instance: no second onCreate, startId 2;
+#   c   stopService answers true and onDestroy runs; stopping again answers false;
+#   d   bound, then started: no second onCreate; the last unbind of a STARTED service calls
+#       onUnbind but not onDestroy (isServiceNeededLocked: startRequested); stopService then
+#       destroys it;
+#   e   started, then bound: stopService answers true but a BOUND service stays up until the last
+#       BIND_AUTO_CREATE connection leaves (then onUnbind + onDestroy);
+#   f   Service.stopSelf(startId) destroys the service;
+#   g   stopSelfResult with a stale startId answers false and keeps the service, with the last
+#       startId it answers true and destroys it (stopServiceTokenLocked: getLastStartId);
+#   h   a service left running, whose onStartCommand returned START_REDELIVER_INTENT: the
+#       `core` control `started_services` (the same diagnostics `acos_services status` carries)
+#       reports it started, with start id 1, the recorded result and stopIfKilled;
+#   i   startService / stopService of an undeclared class: null / false (the honest-absent
+#       answer scenarios/gms-absent.yaml relies on).
+# The negative twin is scenarios/negative/started-services-wrong.yaml.
+version: 1
+name: started-services
+description: >-
+  gms-probe (mode=started) on ART: startService creates the service and delivers onStartCommand
+  with startId 1, 2; stopService, stopSelf and stopSelfResult destroy it by AOSP's rules; a started
+  service survives the last unbind, a bound one survives stopService; undeclared classes stay
+  null/false; the started-service diagnostics report the running service.
+app: fixtures/build/apps/gms-probe.apk
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+services:
+  - id: core
+    profile: real
+expectation: pass
+budgets:
+  memory_mib: 640
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.gmsprobe/.MainActivity
+      extras:
+        mode: started
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "STDONE"}}
+      timeout_ms: 90000
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "a.startService => ComponentInfo{dev.acos.fixtures.gmsprobe/dev.acos.fixtures.gmsprobe.StartedService}"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "a.state => create=1 bind=0 unbind=0 start=1 destroy=0 lastStartId=1 flags=0 cmd=first"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "b.state => create=1 bind=0 unbind=0 start=2 destroy=0 lastStartId=2 flags=0 cmd=second"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "c.stopService => true"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "c.state => create=1 bind=0 unbind=0 start=2 destroy=1 lastStartId=2 flags=0 cmd=second"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "c.stopService again => false"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "d.bound then started => create=1 bind=1 unbind=0 start=1 destroy=0 lastStartId=1 flags=0 cmd=bound-then-started"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "d.after last unbind (started) => create=1 bind=1 unbind=1 start=1 destroy=0"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "d.stopService => true"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "d.after stopService => create=1 bind=1 unbind=1 start=1 destroy=1"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "e.started then bound => create=1 bind=1 unbind=0 start=1 destroy=0"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "e.stopService => true"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "e.after stopService (still bound) => create=1 bind=1 unbind=0 start=1 destroy=0"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "e.after last unbind => create=1 bind=1 unbind=1 start=1 destroy=1"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "f.stopSelf => create=1 bind=0 unbind=0 start=1 destroy=1 lastStartId=1 flags=0 cmd=stopself"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "g.stopSelfResult(stale startId) => false"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "g.stopSelfResult(last startId) => true"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "g.state => create=1 bind=0 unbind=0 start=2 destroy=1 lastStartId=2 flags=0 cmd=selfresult"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "h.running with START_REDELIVER_INTENT => create=1 bind=0 unbind=0 start=1 destroy=0 lastStartId=1 flags=0 cmd=keep"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "i.startService(undeclared class) => null"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "i.stopService(undeclared class) => false"}
+  - service_ctl:
+      module: core
+      op: started_services
+      expect:
+        value:
+          components:
+            - component: dev.acos.fixtures.gmsprobe/dev.acos.fixtures.gmsprobe.StartedService
+              started: true
+              created: true
+              bound_connections: 0
+              last_start_id: 1
+              pending_starts: 0
+              start_command_result: START_REDELIVER_INTENT
+              stop_if_killed: true
+              foreground:
+                active: false
+                required: false
+          events: []
+  - assert_log:
+      since_previous_step: false
+      timeout_ms: 5000
+      ordered: true
+      patterns:
+        - '^started onCreate$'
+        - '^started onStartCommand id=1 flags=0 cmd=first$'
+        - '^started onStartCommand id=2 flags=0 cmd=second$'
+        - '^started onDestroy$'
+  - assert_no_crash:
+      timeout_ms: 5000
