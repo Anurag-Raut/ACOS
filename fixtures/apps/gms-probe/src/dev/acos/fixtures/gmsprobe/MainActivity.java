@@ -68,6 +68,10 @@ public class MainActivity extends Activity {
         super.onCreate(b);
         setContentView(R.layout.main);
         report = (TextView) findViewById(R.id.report);
+        if ("samebind".equals(getIntent().getStringExtra("mode"))) {
+            new SameBindProbe(this, report).start();
+            return;
+        }
         final PackageManager pm = getPackageManager();
         final Context c = this;
         final String own = getPackageName();

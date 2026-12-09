@@ -67,6 +67,7 @@ pub use diff::{
 pub use envelope::{Backend, Envelope, EnvelopeError, Evidence, Fidelity, Metrics, Status};
 pub use error::{
     ErrorCode, ProtocolError, UnknownErrorCode, ALL_ERROR_CODES, EXISTING_CRATE_CODES,
+    NO_FRAME_TASK_FINISHED_HINT, TASK_FINISHED_DETAIL,
 };
 pub use events::{
     seq_is_strictly_increasing, Event, EventBody, EventKind, LifecycleState, LogLevel,

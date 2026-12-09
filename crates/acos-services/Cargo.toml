@@ -16,6 +16,7 @@ acos-netd-ctl = { path = "../acos-netd-ctl" }
 acos-parcel = { path = "../acos-parcel" }
 acos-protocol = { path = "../acos-protocol" }
 acos-sfgeom = { path = "../acos-sfgeom" }
+acos-shm = { path = "../acos-shm" }
 acos-wm = { path = "../acos-wm" }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 rustix = { version = "1.1", features = ["net", "time"] }

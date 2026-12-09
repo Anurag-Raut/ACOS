@@ -264,6 +264,42 @@ pub fn netd_bin() -> std::ffi::OsString {
     std::ffi::OsString::from("acos-netd")
 }
 
+/// The `acos-netd` binary the relay arm will exec, or the reason it cannot.
+///
+/// The relay arm spawns the binary by name, so a host that never built it used
+/// to surface as the guest's `exit 127` (`exec: acos-netd: not found`). This
+/// resolves it the way the spawn will and names the fix instead.
+pub fn netd_bin_resolved() -> Result<std::ffi::OsString, String> {
+    check_netd_bin(netd_bin(), std::env::var_os("PATH"))
+}
+
+fn check_netd_bin(
+    bin: std::ffi::OsString,
+    search_path: Option<std::ffi::OsString>,
+) -> Result<std::ffi::OsString, String> {
+    let path = Path::new(&bin);
+    let found = if path.components().count() > 1 {
+        is_executable_file(path)
+    } else {
+        search_path
+            .is_some_and(|paths| std::env::split_paths(&paths).any(|d| is_executable_file(&d.join(path))))
+    };
+    if found {
+        Ok(bin)
+    } else {
+        Err(format!(
+            "the relay arm needs the `acos-netd` binary and `{}` is not an executable file or on PATH: \
+             build it with `cargo build -p acos-netd` (next to `acos`/`acos-art`), or set ACOS_NETD_BIN",
+            path.display()
+        ))
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
 /// The relay arm's command: `acos-netd run <name> -- <bwrap argv...>`.
 ///
 /// Why a proxy process instead of asking the supervisor from here: the guest is
@@ -642,6 +678,26 @@ pub fn dns_socket_env_path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_netd_binary_is_named_not_left_to_exit_127() {
+        let bin = PathBuf::from("/nonexistent-acos-dir/acos-netd");
+        let err = check_netd_bin(bin.clone().into_os_string(), None)
+            .expect_err("a path that does not exist cannot resolve");
+        assert!(err.contains("cargo build -p acos-netd"), "{err}");
+        assert!(err.contains(&bin.display().to_string()), "{err}");
+        let bare = check_netd_bin("acos-netd-not-installed".into(), Some("/usr/bin:/bin".into()))
+            .expect_err("a bare name absent from PATH cannot resolve");
+        assert!(bare.contains("acos-netd-not-installed"), "{bare}");
+    }
+
+    #[test]
+    fn a_netd_binary_on_the_search_path_resolves() {
+        assert_eq!(
+            check_netd_bin("sh".into(), Some("/usr/bin:/bin".into())),
+            Ok("sh".into())
+        );
+    }
 
     /// The shim installs every LAN range, verifies it rule by rule, and only
     /// then starts the guest: an unguarded session is not possible.

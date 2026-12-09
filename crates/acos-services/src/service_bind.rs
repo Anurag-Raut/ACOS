@@ -21,6 +21,16 @@
 //! [`crate::client_transaction::intent`]), the service binder is the app's own
 //! `Binder`, and every payload the host does not know is a structured error.
 //!
+//! ## `BIND_AUTO_CREATE`
+//!
+//! Only a connection bound with `Context.BIND_AUTO_CREATE` brings the service up
+//! (`bindServiceLocked` reaches `bringUpServiceLocked` for it alone) and keeps it
+//! up (`isServiceNeededLocked`). A plain connection is recorded and answered
+//! when something else brings the service up; when the last auto-create
+//! connection leaves, the service is brought down and the plain connections hear
+//! `connected(name, null, true)` (`onServiceDisconnected`). `startService` is not
+//! modelled in this table: a started service is not delivered to the guest.
+//!
 //! ## The service binder crosses processes
 //!
 //! The binder `Service.onBind` returns lives in B's process, so its
@@ -58,6 +68,9 @@ pub const SERVICE_CONNECTION: &str = "android.app.IServiceConnection";
 /// about to deliver.
 const PROCESS_STATE_TOP: i32 = 2;
 
+/// `Context.BIND_AUTO_CREATE` in the `bindService` flags.
+pub const BIND_AUTO_CREATE: i64 = 0x0001;
+
 /// `IApplicationThread.scheduleCreateService(IBinder, ServiceInfo,
 /// CompatibilityInfo, int)` (API 34 AIDL order, verified against the image).
 pub const SCHEDULE_CREATE_SERVICE: u32 = 3;
@@ -76,6 +89,10 @@ pub const CONNECTED: u32 = 1;
 pub struct ServiceConnection {
     /// The caller's `IServiceConnection` binder (an app binder, process-tagged).
     pub binder: u64,
+    /// The caller bound with `Context.BIND_AUTO_CREATE`: only such a connection
+    /// brings the service up and keeps it up
+    /// (`ServiceRecord.hasAutoCreateConnections`).
+    pub auto_create: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -160,6 +177,11 @@ pub struct HostServices {
     /// Binds refused because the accounting could not be kept (bounded, and
     /// never silently guessed).
     pub refused: u64,
+    /// Connections whose service was brought down while they were still bound:
+    /// they heard `connected(name, null, true)` and stay registered (AOSP keeps
+    /// the `ConnectionRecord` in `mServiceConnections`) until the client calls
+    /// `unbindService`, which is what drops the host's reference on them.
+    dead_connections: Vec<u64>,
 }
 
 impl HostServices {
@@ -191,9 +213,11 @@ impl HostServices {
 
     #[must_use]
     pub fn holds_connection(&self, connection: u64) -> bool {
-        self.services
-            .iter()
-            .any(|s| s.connections.iter().any(|c| c.binder == connection))
+        self.dead_connections.contains(&connection)
+            || self
+                .services
+                .iter()
+                .any(|s| s.connections.iter().any(|c| c.binder == connection))
     }
 
     /// Register a caller's bind and return the deliveries that bring the
@@ -206,6 +230,10 @@ impl HostServices {
     ///   spawn an activity launch uses.
     /// * `service_info`/`app_info` come from the package manager, so the payload
     ///   is the framework's own `ServiceInfo.writeToParcel` shape.
+    /// * `auto_create` is `Context.BIND_AUTO_CREATE`: without it AOSP
+    ///   (`bindServiceLocked`) only records the connection and answers `true`;
+    ///   the service is not brought up for it, and the connection is answered
+    ///   when something else brings the service up and `publishService` runs.
     #[allow(clippy::too_many_arguments)]
     pub fn bind(
         &mut self,
@@ -216,6 +244,7 @@ impl HostServices {
         service_info: &ServiceInfo,
         app_info: &AppInfo,
         app_thread: Option<(u32, u64)>,
+        auto_create: bool,
     ) -> Result<Vec<PendingDelivery>> {
         if !self.enabled {
             // The in-process runtime owns its binds (`AmsState::pending_binds`);
@@ -229,17 +258,25 @@ impl HostServices {
                 detail: "a null IServiceConnection cannot be bound".into(),
             });
         }
+        self.dead_connections.retain(|c| *c != connection);
         let key = format!("{}/{}", resolved.package, resolved.class);
         if let Some(record) = self.services.iter_mut().find(|s| s.key() == key) {
             let is_new = !record.connections.iter().any(|c| c.binder == connection);
             if is_new {
-                record
-                    .connections
-                    .push(ServiceConnection { binder: connection });
+                record.connections.push(ServiceConnection {
+                    binder: connection,
+                    auto_create,
+                });
+            } else if let Some(existing) = record
+                .connections
+                .iter_mut()
+                .find(|c| c.binder == connection)
+            {
+                existing.auto_create |= auto_create;
             }
             let mut out = Vec::new();
             let existing_token = BinderId(record.token);
-            if let Some((tag, thread)) = app_thread {
+            if let Some((tag, thread)) = app_thread.filter(|_| auto_create) {
                 out.extend(ensure_running(
                     record,
                     existing_token,
@@ -264,7 +301,10 @@ impl HostServices {
             package: resolved.package.clone(),
             class: resolved.class.clone(),
             token: token_binder.0,
-            connections: vec![ServiceConnection { binder: connection }],
+            connections: vec![ServiceConnection {
+                binder: connection,
+                auto_create,
+            }],
             created: false,
             bound: false,
             binder: 0,
@@ -274,7 +314,7 @@ impl HostServices {
             intent_filter: BoundIntentFilter::from_facts(intent),
         };
         let mut out = Vec::new();
-        if let Some((tag, thread)) = app_thread {
+        if let Some((tag, thread)) = app_thread.filter(|_| auto_create) {
             out.extend(ensure_running(
                 &mut record,
                 token_binder,
@@ -299,7 +339,11 @@ impl HostServices {
     pub fn waiting_for_process(&self, package: &str) -> Vec<(String, String)> {
         self.services
             .iter()
-            .filter(|s| s.package == package && s.owner_tag.is_none())
+            .filter(|s| {
+                s.package == package
+                    && s.owner_tag.is_none()
+                    && s.connections.iter().any(|c| c.auto_create)
+            })
             .map(|s| (s.package.clone(), s.class.clone()))
             .collect()
     }
@@ -318,11 +362,12 @@ impl HostServices {
         service_info: &ServiceInfo,
         app_info: &AppInfo,
     ) -> Result<Vec<PendingDelivery>> {
-        let Some(record) = self
-            .services
-            .iter_mut()
-            .find(|s| s.package == package && s.class == class && s.owner_tag.is_none())
-        else {
+        let Some(record) = self.services.iter_mut().find(|s| {
+            s.package == package
+                && s.class == class
+                && s.owner_tag.is_none()
+                && s.connections.iter().any(|c| c.auto_create)
+        }) else {
             return Ok(Vec::new());
         };
         let token = BinderId(record.token);
@@ -366,22 +411,69 @@ impl HostServices {
 
     /// `unbindService(connection)`: drop one caller.
     ///
-    /// Returns the deliveries that tell the app to unbind/stop the service (only
-    /// when the last connection left) and the records that are gone.
+    /// The service is brought down (`bringDownServiceLocked`) when the last
+    /// connection left, or when the leaving connection was a `BIND_AUTO_CREATE`
+    /// one and no other `BIND_AUTO_CREATE` connection remains
+    /// (`isServiceNeededLocked`). Connections still bound then hear
+    /// `connected(name, null, true)` and stay registered as dead until their own
+    /// `unbindService`; the app is told to unbind and stop the service.
+    ///
+    /// Returns the deliveries for that and the records that are gone.
+    ///
+    /// One `IServiceConnection` can be bound to several services (and may still
+    /// be registered as dead for a service that was brought down): AOSP's
+    /// `unbindServiceLocked` drops every `ConnectionRecord` of it, so all of them
+    /// are released here.
     pub fn unbind(&mut self, connection: u64) -> (Vec<PendingDelivery>, Vec<BoundService>) {
-        let Some(index) = self
+        self.release_connection(connection, None)
+    }
+
+    /// `removeConnectionLocked` for every record of `connection`. `dead_client` is
+    /// the process tag of a client that died: its other connections get no
+    /// notices and are not kept as dead.
+    fn release_connection(
+        &mut self,
+        connection: u64,
+        dead_client: Option<u32>,
+    ) -> (Vec<PendingDelivery>, Vec<BoundService>) {
+        self.dead_connections.retain(|c| *c != connection);
+        let mut out = Vec::new();
+        let mut gone_all = Vec::new();
+        while let Some(index) = self
             .services
             .iter()
             .position(|s| s.connections.iter().any(|c| c.binder == connection))
-        else {
-            return (Vec::new(), Vec::new());
-        };
+        {
+            let (deliveries, gone) = self.release_connection_of(index, connection, dead_client);
+            out.extend(deliveries);
+            gone_all.extend(gone);
+        }
+        (out, gone_all)
+    }
+
+    fn release_connection_of(
+        &mut self,
+        index: usize,
+        connection: u64,
+        dead_client: Option<u32>,
+    ) -> (Vec<PendingDelivery>, Option<BoundService>) {
+        let alive = |binder: u64| dead_client != Some(crate::atms::process_tag_of(binder));
         let record = &mut self.services[index];
+        let was_auto_create = record
+            .connections
+            .iter()
+            .any(|c| c.binder == connection && c.auto_create);
         record.connections.retain(|c| c.binder != connection);
-        if !record.connections.is_empty() {
-            return (Vec::new(), Vec::new());
+        let needed = record.connections.iter().any(|c| c.auto_create);
+        if !record.connections.is_empty() && !(was_auto_create && !needed) {
+            return (Vec::new(), None);
         }
         let mut out = Vec::new();
+        for remaining in record.connections.iter().filter(|c| alive(c.binder)) {
+            if let Ok(delivery) = connected_delivery_for(record, remaining.binder, 0, true) {
+                out.push(delivery);
+            }
+        }
         let thread = record.app_thread;
         if thread != 0 {
             let intent = bind_intent_for(&record.package, &record.class, &record.intent_filter);
@@ -416,27 +508,66 @@ impl HostServices {
             }
         }
         let gone = self.services.remove(index);
-        (out, vec![gone])
+        for remaining in gone.connections.iter().filter(|c| alive(c.binder)) {
+            if !self.dead_connections.contains(&remaining.binder) {
+                self.dead_connections.push(remaining.binder);
+            }
+        }
+        (out, Some(gone))
     }
 
-    /// A process died: every caller of its services hears
-    /// `connected(name, null, true)` (which `LoadedApk` maps to
-    /// `onServiceDisconnected`), and the records go.
-    pub fn process_died(&mut self, tag: u32) -> Result<Vec<PendingDelivery>> {
-        let doomed: Vec<usize> = self
-            .services
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.owner_tag == Some(tag))
-            .map(|(i, _)| i)
-            .collect();
+    /// A process died.
+    ///
+    /// * Every caller of a service it hosted hears `connected(name, null, true)`
+    ///   (which `LoadedApk` maps to `onServiceDisconnected`), the record goes, and
+    ///   the callers stay registered as dead until their own `unbindService`.
+    /// * Every connection it held as a client is removed like
+    ///   `ActiveServices.removeConnectionLocked` does when a client dies
+    ///   (`cleanUpApplicationRecordLocked`): a service nobody needs any more is
+    ///   brought down, and connections kept as dead for it are forgotten.
+    ///
+    /// Returns the deliveries and the connection binders the table no longer
+    /// holds, whose host reference the caller must release.
+    pub fn process_died(&mut self, tag: u32) -> Result<(Vec<PendingDelivery>, Vec<u64>)> {
+        let held_by_client = |services: &Self| -> Vec<u64> {
+            let mut out: Vec<u64> = services
+                .connection_binders()
+                .into_iter()
+                .filter(|b| crate::atms::process_tag_of(*b) == tag)
+                .collect();
+            out.sort_unstable();
+            out.dedup();
+            out
+        };
+        let candidates = held_by_client(self);
         let mut out = Vec::new();
-        for index in doomed.into_iter().rev() {
-            let record = &mut self.services[index];
-            out.extend(connected_deliveries(record, 0, true)?);
-            self.services.remove(index);
+        let mut index = 0;
+        while index < self.services.len() {
+            if self.services[index].owner_tag != Some(tag) {
+                index += 1;
+                continue;
+            }
+            let mut record = self.services.remove(index);
+            record
+                .connections
+                .retain(|c| crate::atms::process_tag_of(c.binder) != tag);
+            out.extend(connected_deliveries(&record, 0, true)?);
+            for remaining in &record.connections {
+                if !self.dead_connections.contains(&remaining.binder) {
+                    self.dead_connections.push(remaining.binder);
+                }
+            }
         }
-        Ok(out)
+        for connection in &candidates {
+            out.extend(self.release_connection(*connection, Some(tag)).0);
+        }
+        self.dead_connections
+            .retain(|c| crate::atms::process_tag_of(*c) != tag);
+        let released = candidates
+            .into_iter()
+            .filter(|c| !self.holds_connection(*c))
+            .collect();
+        Ok((out, released))
     }
 
     /// Every connection binder the table still holds (the host's reference
@@ -447,6 +578,7 @@ impl HostServices {
             .services
             .iter()
             .flat_map(|s| s.connections.iter().map(|c| c.binder))
+            .chain(self.dead_connections.iter().copied())
             .collect();
         out.sort_unstable();
         out.dedup();
@@ -529,11 +661,8 @@ fn connected_delivery_for(
     data.write_interface_token(SERVICE_CONNECTION)
         .map_err(|e| ServiceError::Internal(format!("connected: token: {e}")))?;
     data.write_int32(1);
-    crate::parcelable::write_payload(
-        &mut data,
-        &component_name(&record.package, &record.class),
-    )
-    .map_err(|e| ServiceError::Internal(format!("connected: component: {e}")))?;
+    crate::parcelable::write_payload(&mut data, &component_name(&record.package, &record.class))
+        .map_err(|e| ServiceError::Internal(format!("connected: component: {e}")))?;
     data.write_strong_binder(BinderId(binder));
     data.write_int32(i32::from(dead));
     Ok(PendingDelivery {
@@ -686,6 +815,7 @@ mod tests {
                 &info,
                 &app,
                 Some((1, 0x0000_0001_0000_0002)),
+                true,
             )
             .expect("bind");
         assert_eq!(out.len(), 2, "scheduleCreateService + scheduleBindService");
@@ -736,6 +866,7 @@ mod tests {
                 &info,
                 &app,
                 None,
+                true,
             )
             .expect("bind");
         assert!(
@@ -784,9 +915,10 @@ mod tests {
                 &info,
                 &app,
                 Some((1, 0x0000_0001_0000_0002)),
+                true,
             )
             .expect("bind");
-        let out = services.process_died(1).expect("death");
+        let (out, _) = services.process_died(1).expect("death");
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].target.0, 0x0000_0001_0000_0007);
         // dead = true is the last int of the `connected` parcel.
@@ -816,6 +948,7 @@ mod tests {
                 &info,
                 &app,
                 Some((1, 0x0000_0001_0000_0002)),
+                true,
             )
             .expect("bind");
         let (deliveries, gone) = services.unbind(0x0000_0001_0000_0007);
@@ -850,6 +983,7 @@ mod tests {
                 &info,
                 &app,
                 Some((1, 0x0000_0001_0000_0002)),
+                true,
             )
             .expect("bind");
         assert!(out.is_empty(), "the VM runtime owns its own binds");
@@ -883,6 +1017,7 @@ mod tests {
                 &info,
                 &app,
                 Some((0, app_thread)),
+                true,
             )
             .expect("bind");
         assert_eq!(out.len(), 2);
@@ -937,6 +1072,7 @@ mod tests {
                 &info,
                 &app,
                 Some((0, app_thread)),
+                true,
             )
             .expect("bind 1");
         assert_eq!(first.len(), 2);
@@ -954,6 +1090,7 @@ mod tests {
                 &info,
                 &app,
                 Some((0, app_thread)),
+                true,
             )
             .expect("bind 2");
         assert_eq!(second.len(), 1);
@@ -989,7 +1126,7 @@ mod tests {
         let conn1 = 0x0000_0001_0000_0007;
         let conn2 = 0x0000_0001_0000_0008;
         assert!(services
-            .bind(&resolved, token1, conn1, &facts(), &info, &app, None)
+            .bind(&resolved, token1, conn1, &facts(), &info, &app, None, true)
             .expect("bind 1")
             .is_empty());
         let app_thread = 0x0000_0002_0000_0002;
@@ -1002,6 +1139,7 @@ mod tests {
                 &info,
                 &app,
                 Some((1, app_thread)),
+                true,
             )
             .expect("bind 2");
         assert_eq!(out.len(), 2);
@@ -1014,5 +1152,534 @@ mod tests {
             .expect("publish")
             .expect("owned");
         assert_eq!(connected.len(), 2);
+    }
+
+    fn resolved() -> DeclaredComponent {
+        DeclaredComponent {
+            package: "dev.acos.fixtures.procb".into(),
+            class: "dev.acos.fixtures.procb.EchoService".into(),
+            exported: true,
+            launch_mode: 0,
+            filters: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_bind_without_auto_create_creates_nothing_and_waits_for_no_process() {
+        let mut services = HostServices::new();
+        services.enabled = true;
+        let (info, app) = service_info();
+        let token = BinderId(0x0000_0200_0000_0030);
+        let out = services
+            .bind(
+                &resolved(),
+                token,
+                0x0000_0001_0000_0007,
+                &facts(),
+                &info,
+                &app,
+                Some((1, 0x0000_0001_0000_0002)),
+                false,
+            )
+            .expect("bind");
+        assert!(
+            out.is_empty(),
+            "no create, no bind without BIND_AUTO_CREATE"
+        );
+        assert!(services.holds_connection(0x0000_0001_0000_0007));
+        assert!(!services.services[0].created);
+        assert!(services
+            .waiting_for_process("dev.acos.fixtures.procb")
+            .is_empty());
+        let flushed = services
+            .assign_process(
+                1,
+                0x0000_0001_0000_0002,
+                "dev.acos.fixtures.procb",
+                "dev.acos.fixtures.procb.EchoService",
+                &info,
+                &app,
+            )
+            .expect("assign");
+        assert!(
+            flushed.is_empty(),
+            "a process attach does not create it either"
+        );
+    }
+
+    #[test]
+    fn an_auto_create_bind_brings_up_a_service_a_plain_bind_was_waiting_on() {
+        let mut services = HostServices::new();
+        services.enabled = true;
+        let (info, app) = service_info();
+        let app_thread = 0x0000_0001_0000_0002;
+        let plain = 0x0000_0001_0000_0007;
+        let auto = 0x0000_0001_0000_0008;
+        let token = BinderId(0x0000_0200_0000_0031);
+        services
+            .bind(
+                &resolved(),
+                token,
+                plain,
+                &facts(),
+                &info,
+                &app,
+                Some((1, app_thread)),
+                false,
+            )
+            .expect("plain bind");
+        let out = services
+            .bind(
+                &resolved(),
+                BinderId(0x0000_0200_0000_0032),
+                auto,
+                &facts(),
+                &info,
+                &app,
+                Some((1, app_thread)),
+                true,
+            )
+            .expect("auto bind");
+        assert_eq!(out.len(), 2, "scheduleCreateService + scheduleBindService");
+        assert_eq!(out[0].code, SCHEDULE_CREATE_SERVICE);
+        assert_eq!(out[1].code, SCHEDULE_BIND_SERVICE);
+        let connected = services
+            .publish_service(token.0, 0x0000_0001_0000_0009)
+            .expect("publish")
+            .expect("owned");
+        let mut targets: Vec<u64> = connected.iter().map(|d| d.target.0).collect();
+        targets.sort_unstable();
+        assert_eq!(
+            targets,
+            vec![plain, auto],
+            "both connections hear connected"
+        );
+    }
+
+    #[test]
+    fn the_last_auto_create_unbind_brings_the_service_down_and_disconnects_the_plain_bind() {
+        let mut services = HostServices::new();
+        services.enabled = true;
+        let (info, app) = service_info();
+        let app_thread = 0x0000_0001_0000_0002;
+        let plain = 0x0000_0001_0000_0007;
+        let auto = 0x0000_0001_0000_0008;
+        let token = BinderId(0x0000_0200_0000_0033);
+        services
+            .bind(
+                &resolved(),
+                token,
+                plain,
+                &facts(),
+                &info,
+                &app,
+                Some((1, app_thread)),
+                false,
+            )
+            .expect("plain bind");
+        services
+            .bind(
+                &resolved(),
+                token,
+                auto,
+                &facts(),
+                &info,
+                &app,
+                Some((1, app_thread)),
+                true,
+            )
+            .expect("auto bind");
+        services
+            .publish_service(token.0, 0x0000_0001_0000_0009)
+            .expect("publish");
+
+        let (deliveries, gone) = services.unbind(plain);
+        assert!(
+            deliveries.is_empty(),
+            "a plain connection never keeps or stops it"
+        );
+        assert!(gone.is_empty());
+
+        services
+            .bind(
+                &resolved(),
+                token,
+                plain,
+                &facts(),
+                &info,
+                &app,
+                Some((1, app_thread)),
+                false,
+            )
+            .expect("plain bind again");
+        let (deliveries, gone) = services.unbind(auto);
+        assert_eq!(
+            deliveries.iter().map(|d| d.code).collect::<Vec<_>>(),
+            vec![CONNECTED, SCHEDULE_UNBIND_SERVICE, SCHEDULE_STOP_SERVICE]
+        );
+        assert_eq!(deliveries[0].target.0, plain);
+        let bytes = deliveries[0].data.marshall();
+        assert_eq!(bytes[bytes.len() - 4..], [1, 0, 0, 0], "dead = true");
+        assert_eq!(gone.len(), 1);
+        assert!(services.services.is_empty());
+        assert!(
+            services.holds_connection(plain),
+            "the dead connection stays registered until its own unbindService"
+        );
+        let (later, none) = services.unbind(plain);
+        assert!(later.is_empty() && none.is_empty());
+        assert!(!services.holds_connection(plain));
+    }
+
+    fn resolved_class(class: &str) -> DeclaredComponent {
+        DeclaredComponent {
+            class: class.into(),
+            ..resolved()
+        }
+    }
+
+    /// A guest binder of client process `tag`: bit 32 marks a guest binder, bits
+    /// 34..40 the process (the peer's `PROC_SHIFT`).
+    fn client_binder(tag: u64, n: u64) -> u64 {
+        (1 << 32) | (tag << 34) | n
+    }
+
+    fn is_dead_notice(d: &PendingDelivery) -> bool {
+        let bytes = d.data.marshall();
+        d.method == "connected" && bytes[bytes.len() - 4..] == [1, 0, 0, 0]
+    }
+
+    #[test]
+    fn rebinding_a_connection_with_auto_create_brings_the_service_up() {
+        let mut services = HostServices::new();
+        services.enabled = true;
+        let (info, app) = service_info();
+        let app_thread = 0x0000_0001_0000_0002;
+        let connection = client_binder(0, 7);
+        let token = BinderId(0x0000_0200_0000_0040);
+        let first = services
+            .bind(
+                &resolved(),
+                token,
+                connection,
+                &facts(),
+                &info,
+                &app,
+                Some((1, app_thread)),
+                false,
+            )
+            .expect("plain bind");
+        assert!(first.is_empty());
+        let rebound = services
+            .bind(
+                &resolved(),
+                token,
+                connection,
+                &facts(),
+                &info,
+                &app,
+                Some((1, app_thread)),
+                true,
+            )
+            .expect("auto bind of the same connection");
+        assert_eq!(
+            rebound.iter().map(|d| d.code).collect::<Vec<_>>(),
+            vec![SCHEDULE_CREATE_SERVICE, SCHEDULE_BIND_SERVICE],
+            "the same connection now keeps the service up"
+        );
+        assert!(services.services[0].connections[0].auto_create);
+        assert_eq!(services.services[0].connections.len(), 1);
+        let (down, gone) = services.unbind(connection);
+        assert_eq!(
+            down.iter().map(|d| d.code).collect::<Vec<_>>(),
+            vec![SCHEDULE_UNBIND_SERVICE, SCHEDULE_STOP_SERVICE]
+        );
+        assert_eq!(gone.len(), 1);
+    }
+
+    #[test]
+    fn rebinding_with_auto_create_before_the_process_exists_waits_for_its_attach() {
+        let mut services = HostServices::new();
+        services.enabled = true;
+        let (info, app) = service_info();
+        let connection = client_binder(0, 7);
+        let token = BinderId(0x0000_0200_0000_0041);
+        services
+            .bind(
+                &resolved(),
+                token,
+                connection,
+                &facts(),
+                &info,
+                &app,
+                None,
+                false,
+            )
+            .expect("plain bind");
+        assert!(services
+            .waiting_for_process("dev.acos.fixtures.procb")
+            .is_empty());
+        services
+            .bind(
+                &resolved(),
+                token,
+                connection,
+                &facts(),
+                &info,
+                &app,
+                None,
+                true,
+            )
+            .expect("auto bind of the same connection");
+        assert_eq!(
+            services
+                .waiting_for_process("dev.acos.fixtures.procb")
+                .len(),
+            1
+        );
+        let flushed = services
+            .assign_process(
+                1,
+                0x0000_0001_0000_0002,
+                "dev.acos.fixtures.procb",
+                "dev.acos.fixtures.procb.EchoService",
+                &info,
+                &app,
+            )
+            .expect("assign");
+        assert_eq!(flushed.len(), 2);
+    }
+
+    #[test]
+    fn unbind_reaches_a_live_service_even_when_the_connection_is_dead_for_another() {
+        let mut services = HostServices::new();
+        services.enabled = true;
+        let (info, app) = service_info();
+        let thread = Some((1, 0x0000_0001_0000_0002));
+        let (s1, s2) = (
+            resolved_class("dev.acos.fixtures.procb.S1"),
+            resolved_class("dev.acos.fixtures.procb.S2"),
+        );
+        let shared = client_binder(0, 7);
+        let keeper = client_binder(0, 8);
+        services
+            .bind(
+                &s1,
+                BinderId(0x0000_0200_0000_0050),
+                keeper,
+                &facts(),
+                &info,
+                &app,
+                thread,
+                true,
+            )
+            .expect("s1 auto");
+        services
+            .bind(
+                &s1,
+                BinderId(0x0000_0200_0000_0050),
+                shared,
+                &facts(),
+                &info,
+                &app,
+                thread,
+                false,
+            )
+            .expect("s1 plain");
+        services
+            .bind(
+                &s2,
+                BinderId(0x0000_0200_0000_0051),
+                shared,
+                &facts(),
+                &info,
+                &app,
+                thread,
+                true,
+            )
+            .expect("s2 auto");
+        let (down, gone) = services.unbind(keeper);
+        assert!(down.iter().any(is_dead_notice), "shared hears s1 died");
+        assert_eq!(gone.len(), 1);
+        assert!(services.holds_connection(shared));
+
+        let (down, gone) = services.unbind(shared);
+        assert_eq!(
+            down.iter().map(|d| d.code).collect::<Vec<_>>(),
+            vec![SCHEDULE_UNBIND_SERVICE, SCHEDULE_STOP_SERVICE],
+            "the live service s2 is unbound and stopped"
+        );
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].class, "dev.acos.fixtures.procb.S2");
+        assert!(services.services.is_empty());
+        assert!(!services.holds_connection(shared));
+    }
+
+    #[test]
+    fn unbind_releases_every_service_a_connection_is_bound_to() {
+        let mut services = HostServices::new();
+        services.enabled = true;
+        let (info, app) = service_info();
+        let thread = Some((1, 0x0000_0001_0000_0002));
+        let shared = client_binder(0, 7);
+        for (n, class) in ["dev.acos.fixtures.procb.S1", "dev.acos.fixtures.procb.S2"]
+            .into_iter()
+            .enumerate()
+        {
+            services
+                .bind(
+                    &resolved_class(class),
+                    BinderId(0x0000_0200_0000_0060 + n as u64),
+                    shared,
+                    &facts(),
+                    &info,
+                    &app,
+                    thread,
+                    true,
+                )
+                .expect("bind");
+        }
+        let (down, gone) = services.unbind(shared);
+        assert_eq!(down.len(), 4, "unbind + stop for each of the two services");
+        assert_eq!(gone.len(), 2);
+        assert!(services.services.is_empty());
+    }
+
+    #[test]
+    fn a_dead_client_drops_its_connection_and_brings_an_unneeded_service_down() {
+        let mut services = HostServices::new();
+        services.enabled = true;
+        let (info, app) = service_info();
+        let thread = Some((1, 0x0000_0001_0000_0002));
+        let dying_auto = client_binder(2, 7);
+        let survivor_plain = client_binder(3, 8);
+        let token = BinderId(0x0000_0200_0000_0070);
+        services
+            .bind(
+                &resolved(),
+                token,
+                dying_auto,
+                &facts(),
+                &info,
+                &app,
+                thread,
+                true,
+            )
+            .expect("auto");
+        services
+            .bind(
+                &resolved(),
+                token,
+                survivor_plain,
+                &facts(),
+                &info,
+                &app,
+                thread,
+                false,
+            )
+            .expect("plain");
+        services
+            .publish_service(token.0, 0x0000_0001_0000_0009)
+            .expect("publish");
+
+        let (out, released) = services.process_died(2).expect("client death");
+        assert_eq!(
+            out.iter().map(|d| d.code).collect::<Vec<_>>(),
+            vec![CONNECTED, SCHEDULE_UNBIND_SERVICE, SCHEDULE_STOP_SERVICE]
+        );
+        assert_eq!(out[0].target.0, survivor_plain);
+        assert!(is_dead_notice(&out[0]));
+        assert_eq!(released, vec![dying_auto]);
+        assert!(services.services.is_empty());
+        assert!(
+            services.holds_connection(survivor_plain),
+            "dead until its own unbind"
+        );
+        assert!(!services.holds_connection(dying_auto));
+    }
+
+    #[test]
+    fn a_dead_client_leaves_a_service_another_client_still_keeps_up() {
+        let mut services = HostServices::new();
+        services.enabled = true;
+        let (info, app) = service_info();
+        let thread = Some((1, 0x0000_0001_0000_0002));
+        let dying = client_binder(2, 7);
+        let staying = client_binder(3, 8);
+        let token = BinderId(0x0000_0200_0000_0071);
+        services
+            .bind(
+                &resolved(),
+                token,
+                dying,
+                &facts(),
+                &info,
+                &app,
+                thread,
+                true,
+            )
+            .expect("dying");
+        services
+            .bind(
+                &resolved(),
+                token,
+                staying,
+                &facts(),
+                &info,
+                &app,
+                thread,
+                true,
+            )
+            .expect("staying");
+        let (out, released) = services.process_died(2).expect("client death");
+        assert!(out.is_empty(), "the service is still needed: {out:?}");
+        assert_eq!(released, vec![dying]);
+        assert_eq!(services.services.len(), 1);
+        assert!(services.holds_connection(staying));
+    }
+
+    #[test]
+    fn a_dead_client_forgets_connections_kept_dead_for_it() {
+        let mut services = HostServices::new();
+        services.enabled = true;
+        let (info, app) = service_info();
+        let thread = Some((1, 0x0000_0001_0000_0002));
+        let auto = client_binder(3, 8);
+        let plain_of_dying = client_binder(2, 7);
+        let token = BinderId(0x0000_0200_0000_0072);
+        services
+            .bind(
+                &resolved(),
+                token,
+                auto,
+                &facts(),
+                &info,
+                &app,
+                thread,
+                true,
+            )
+            .expect("auto");
+        services
+            .bind(
+                &resolved(),
+                token,
+                plain_of_dying,
+                &facts(),
+                &info,
+                &app,
+                thread,
+                false,
+            )
+            .expect("plain");
+        let _ = services.unbind(auto);
+        assert!(
+            services.holds_connection(plain_of_dying),
+            "dead, not yet unbound"
+        );
+        let (out, released) = services.process_died(2).expect("client death");
+        assert!(out.is_empty());
+        assert_eq!(released, vec![plain_of_dying]);
+        assert!(!services.holds_connection(plain_of_dying));
+        assert!(services.connection_binders().is_empty());
     }
 }

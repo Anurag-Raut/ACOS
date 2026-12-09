@@ -608,6 +608,36 @@ struct ServiceEntry {
     object: Option<Box<dyn ServiceObject>>,
 }
 
+#[derive(Clone, Default)]
+pub struct CompositorSlot(
+    std::sync::Arc<
+        std::sync::Mutex<
+            Option<std::sync::Arc<std::sync::Mutex<crate::surface_client::SurfaceState>>>,
+        >,
+    >,
+);
+
+impl CompositorSlot {
+    fn set(&self, compositor: std::sync::Arc<std::sync::Mutex<crate::surface_client::SurfaceState>>) {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(compositor);
+    }
+
+    fn get(&self) -> Option<std::sync::Arc<std::sync::Mutex<crate::surface_client::SurfaceState>>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    #[must_use]
+    pub fn video_frames_posted(&self) -> u64 {
+        self.get()
+            .map(|c| {
+                c.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .video_frames_posted()
+            })
+            .unwrap_or(0)
+    }
+}
+
 /// The dispatcher.
 pub struct ServiceHost {
     /// `Arc` because a service that must mint a **fresh** binder handle while
@@ -733,7 +763,7 @@ pub struct ServiceHost {
     wms: Option<std::sync::Arc<std::sync::Mutex<crate::wms::WmsState>>>,
     /// Compositor-client state (`SurfaceState`), published when the compositor
     /// installs so process teardown drops the dead process's cached buffers.
-    compositor: Option<std::sync::Arc<std::sync::Mutex<crate::surface_client::SurfaceState>>>,
+    compositor: CompositorSlot,
     /// MULTIWIN3 (ADR-0029, 2026-11-18 amendment — option A): typed host → guest
     /// commands queued by a module's `control` op. The launcher loop drains this
     /// outbox after each `services` request, writes each command to the owning
@@ -940,7 +970,7 @@ impl ServiceHost {
             overwrites: Vec::new(),
             delivery_wake: None,
             wms: None,
-            compositor: None,
+            compositor: CompositorSlot::default(),
             guest_commands: Vec::new(),
             prompts: None,
             jobs: None,
@@ -1741,6 +1771,12 @@ impl ServiceHost {
                     .and_then(crate::value::Value::as_binder)
                     .map(|b| b.0)
                     .unwrap_or(0);
+                let auto_create = args
+                    .get(5)
+                    .and_then(crate::value::Value::as_long)
+                    .unwrap_or(0)
+                    & crate::service_bind::BIND_AUTO_CREATE
+                    != 0;
                 let Some(state) = self.ams_state() else {
                     return;
                 };
@@ -1793,8 +1829,9 @@ impl ServiceHost {
                         &service_info,
                         &app_info,
                         target,
+                        auto_create,
                     );
-                    if target.is_none() && result.is_ok() {
+                    if auto_create && target.is_none() && result.is_ok() {
                         state
                             .ams
                             .request_process(&resolved.package, &resolved.class, "bindService");
@@ -2006,10 +2043,14 @@ impl ServiceHost {
             let mut state = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let deliveries = state.ams.host_services.process_died(tag);
-            (deliveries, Vec::<u64>::new())
+            match state.ams.host_services.process_died(tag) {
+                Ok((deliveries, released)) => (Ok(deliveries), released),
+                Err(error) => (Err(error), Vec::new()),
+            }
         };
-        let _ = released;
+        for connection in released {
+            self.release_binder(BinderId(connection));
+        }
         match deliveries {
             Ok(deliveries) => {
                 for delivery in &deliveries {
@@ -2203,7 +2244,17 @@ impl ServiceHost {
         &mut self,
         compositor: std::sync::Arc<std::sync::Mutex<crate::surface_client::SurfaceState>>,
     ) {
-        self.compositor = Some(compositor);
+        self.compositor.set(compositor);
+    }
+
+    #[must_use]
+    pub fn compositor_video_frames_posted(&self) -> u64 {
+        self.compositor.video_frames_posted()
+    }
+
+    #[must_use]
+    pub fn compositor_slot(&self) -> CompositorSlot {
+        self.compositor.clone()
     }
 
     /// Release every compositor `BufferCache` entry owned by process `tag` or
@@ -2213,13 +2264,14 @@ impl ServiceHost {
         tag: u32,
         owned_binders: &[BinderId],
     ) -> usize {
-        let Some(compositor) = &self.compositor else {
+        let Some(compositor) = self.compositor.get() else {
             return 0;
         };
-        compositor
+        let released = compositor
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .release_process_buffers(tag, owned_binders)
+            .release_process_buffers(tag, owned_binders);
+        released
     }
 
     /// The package manager's `ServiceInfo`/`AppInfo` for `package`'s `class`

@@ -1,0 +1,57 @@
+version: 1
+name: media-codec-video-surface-real
+description: >-
+  media-playback-probe on ART with `media.playback:real`: raw Annex-B H.264
+  access units go straight into the stock c2.android.avc.decoder configured with
+  a SurfaceView Surface; the decoded YV12 frames are composited by C1 and the
+  SurfaceView region shows the testsrc colour bars (not black).
+app: fixtures/build/apps/media-playback-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: media.playback
+    profile: real
+expectation: pass
+budgets:
+  memory_mib: 640
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.mediaplaybackprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "READY mediaplaybackprobe"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "AvcSurf"}}
+  - wait_for:
+      selector: {text: {contains: "AVCSURF_DONE"}}
+      timeout_ms: 40000
+  - assert_text:
+      selector: {id: status}
+      text: {regex: "AVCSURF codec=c2.android.avc.decoder units=20 fed=20 frames=20 fmt=64x64 luma=[0-9]+..[0-9]+ eos=true"}
+  - assert_region:
+      x: 24
+      y: 1640
+      w: 100
+      h: 100
+      min_distinct_colors: 6
+  - service_ctl:
+      module: media.playback
+      op: status
+      args: {}
+      expect:
+        ok: true
+        value:
+          has_video_frames: true

@@ -5777,6 +5777,44 @@ mod region_tests {
         );
     }
 
+    /// A frame-bound read that finds no frame after an input removed the app's
+    /// last window fails the step as before (same code, same status); only the
+    /// class, retryability and hint say that retrying cannot help.
+    #[test]
+    fn a_step_with_no_frame_after_the_task_finished_fails_non_retryably() {
+        let finished = BackendError::Protocol {
+            code: ErrorCode::NoFreshFrame,
+            detail: "acos-art: NO_FRESH_FRAME: C1 has stored no buffer yet".to_string(),
+            hint: None,
+            details: Some(serde_json::json!({
+                "task_finished": true,
+                "handled_source": "host_window_removed",
+            })),
+        };
+        let exec = StepExec::backend_error(&finished, "acos-art-session", "key");
+        let error = exec.error.expect("the step still fails");
+        assert_eq!(error.code, ErrorCode::NoFreshFrame);
+        assert_eq!(exec.status, Status::Error);
+        assert_eq!(error.class, acos_protocol::error::ErrorClass::Assertion);
+        assert!(!error.retryable);
+        assert!(error.hint.contains("host_window_removed"));
+        let details = error.details.expect("details");
+        assert_eq!(details["task_finished"], true);
+        assert_eq!(details["context"], "key");
+
+        let plain = BackendError::Protocol {
+            code: ErrorCode::NoFreshFrame,
+            detail: "acos-art: NO_FRESH_FRAME: C1 has stored no buffer yet".to_string(),
+            hint: None,
+            details: Some(serde_json::json!({"art_code": "NO_FRESH_FRAME"})),
+        };
+        let exec = StepExec::backend_error(&plain, "acos-art-session", "key");
+        let error = exec.error.expect("the step fails");
+        assert_eq!(exec.status, Status::Error);
+        assert_eq!(error.class, acos_protocol::error::ErrorClass::InfraTimeout);
+        assert!(error.retryable);
+    }
+
     /// REL3I3: a press that removes the window it was delivered to cannot be
     /// acked (the dialog's `InputEventReceiver` is disposed first), so the host's
     /// removal is the evidence: `handled: true` from `host_window_removed`, and

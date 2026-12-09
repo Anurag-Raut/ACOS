@@ -5714,12 +5714,18 @@ fn art_error(
         object.insert("trust".into(), json!(trust.as_str()));
         object.insert("evidence_label".into(), json!(EVIDENCE_NO_GUEST));
     }
-    let is_frame_error = protocol.code == ErrorCode::NoFreshFrame;
+    let task_finished = protocol.code == ErrorCode::NoFreshFrame
+        && details
+            .get(acos_protocol::TASK_FINISHED_DETAIL)
+            .and_then(Value::as_bool)
+            == Some(true);
+    let is_frame_error = protocol.code == ErrorCode::NoFreshFrame && !task_finished;
     let mut error = ProtocolError::new(protocol.code, protocol.message.clone())
         .with_details(details)
         .with_hint(protocol.hint.clone());
     if !is_frame_error {
         error.retryable = protocol.retryable;
+        error.class = protocol.class;
     }
     let envelope = Envelope::failure(
         request_id,
@@ -6866,6 +6872,37 @@ mod tests {
             }
             other => panic!("expected NO_FRESH_FRAME, got {other:?}"),
         }
+    }
+
+    /// The serve reply keeps the engine's own class and retryability for a
+    /// `NO_FRESH_FRAME` that follows an input removing the app's last window,
+    /// and keeps the code's defaults for every other missing frame.
+    #[test]
+    fn the_serve_reply_keeps_the_task_finished_classification() {
+        use acos_protocol::error::ErrorClass;
+        let finished = BackendError::Protocol {
+            code: ErrorCode::NoFreshFrame,
+            detail: "acos-art: NO_FRESH_FRAME: C1 has stored no buffer yet".to_string(),
+            hint: None,
+            details: Some(json!({"task_finished": true})),
+        };
+        let envelope = art_error("r1", Some("s1"), Trust::Trusted, &finished);
+        let error = envelope.error().expect("an error envelope");
+        assert_eq!(error.code, ErrorCode::NoFreshFrame);
+        assert_eq!(error.class, ErrorClass::Assertion);
+        assert!(!error.retryable);
+        assert_eq!(error.hint, acos_protocol::NO_FRAME_TASK_FINISHED_HINT);
+
+        let plain = BackendError::Protocol {
+            code: ErrorCode::NoFreshFrame,
+            detail: "acos-art: NO_FRESH_FRAME: C1 has stored no buffer yet".to_string(),
+            hint: None,
+            details: None,
+        };
+        let envelope = art_error("r2", Some("s1"), Trust::Trusted, &plain);
+        let error = envelope.error().expect("an error envelope");
+        assert_eq!(error.class, ErrorClass::InfraTimeout);
+        assert!(error.retryable);
     }
 
     /// FB2: a launch that reached only the window skeleton is `blocked` with

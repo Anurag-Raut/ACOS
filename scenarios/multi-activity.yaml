@@ -25,14 +25,19 @@ capabilities:
   - ui.text
   - input
   - storage
-# BACKSETTLE: green. Two Backs for the same reason as `hello-views`: the message
-# field was typed into, so the soft input is up and AOSP gives the first Back to
-# the IME (the keyboard hides, SecondActivity stays resumed). The second Back is
-# the claim this scenario is about - SecondActivity finishes, MainActivity below
-# is restarted and resumed, and the lifecycle order is the AOSP one from
+# One Back. The message field is typed into on MainActivity, so the soft input
+# is up there, but SecondActivity's window takes focus with no focused editor
+# (`SOFT_INPUT_STATE_UNSPECIFIED`, adjustPan), and AOSP's
+# `ImeVisibilityStateComputer` hides the keyboard on that focus change
+# (`startInput hid the soft input (reason=HIDE_UNSPECIFIED_WINDOW ...)` in the
+# launcher log, GATENBACK3). So the first Back already reaches SecondActivity:
+# it finishes, MainActivity below is restarted and resumed, and the lifecycle
+# order is the AOSP one from
 # fixtures/reference/multi-activity/art-api34-x86_64/lifecycle-summary.txt
 # (Second.onPause -> Main.onStart -> Main.onResume -> Second.onStop ->
-# Second.onDestroy).
+# Second.onDestroy). An earlier version of this file spent a first `key: back`
+# on the keyboard (BACKSETTLE, before GATENBACK3); that press now finishes
+# SecondActivity itself and the next Back would finish MainActivity too.
 expectation: pass
 budgets:
   memory_mib: 512
@@ -92,13 +97,6 @@ steps:
       name: second-activity
       format: png
       fresh: true
-
-  # ---- the soft input takes the first Back (AOSP layer order) ------------
-  # The field above was typed into, so the IME is up: this press hides the
-  # keyboard and never reaches SecondActivity (no lifecycle, no frame).
-  - key:
-      key: back
-      settle: content
 
   # ---- Back returns to MainActivity through the back stack ---------------
   # The framework's own Back (IActivityClientController.onBackPressed ->

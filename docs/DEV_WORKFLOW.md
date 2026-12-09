@@ -59,6 +59,8 @@ tools/guard/guarded.sh --mem 4G --time 300 -- "$CARGO_TARGET_DIR/debug/acos" ver
   --json
 ```
 
+Scenarios that attach `network: real` (`needs_env: [pasta]`) also need the relay supervisor binary next to `acos`: `cargo build -p acos-cli -p acos-art -p acos-netd`. Without it the launch fails with a `sysroot layout error` naming `acos-netd` (`tools/verify/run-matrix.sh` builds it). The Gaten scenarios run the prebuilt `.cache/gaten/gaten-dev-*-x86_64-release-unsigned.apk` from the shared cache (`tools/dev/agent-env.sh` links it); `tools/build/build-apps.sh` does not build it. Fixture APKs that tests and scenarios read from `fixtures/build/` come from `tools/build/build-apps.sh` (`ACOS_APP_ONLY="a b"` builds a subset), `tools/build/build-fixtures.sh` and `tools/build/build-dogfood-apps.sh`.
+
 Interactive agent sessions (launch → observe → tap/type → verify → close) keep one persistent Session alive over MCP via `acos-mcp`. See [`AGENT_QUICKSTART.md`](AGENT_QUICKSTART.md) and [`AGENT_GUIDE.md`](AGENT_GUIDE.md).
 
 To watch live Sessions in a browser (zero overhead when no viewer is attached; ADR-0027):

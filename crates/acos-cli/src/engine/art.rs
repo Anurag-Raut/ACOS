@@ -294,6 +294,11 @@ pub struct ArtSession {
     proven_empty: bool,
     /// Host-observed delivery of the most recent input action.
     last_input: Option<InputDelivery>,
+    /// How many tree replies this session has bound as its cached frame, and
+    /// the count when the most recent input command was sent: a cached tree is
+    /// post-input evidence only when the first exceeds the second.
+    trees_bound: u64,
+    trees_bound_at_input: u64,
     /// `(dx, dy)` from display/screen coordinates to the input channel's
     /// window-local convention, measured from the probe's `bounds_on_screen`
     /// minus `bounds` (normally the status-bar inset). This is the **first**
@@ -2412,6 +2417,8 @@ impl ArtSession {
             reported_group: Some(_pid as i32),
             proven_empty: false,
             last_input: None,
+            trees_bound: 0,
+            trees_bound_at_input: 0,
             input_offset: (0, 0),
             window_offsets: HashMap::new(),
             session_start_ms: 0,
@@ -3763,6 +3770,7 @@ impl ArtSession {
         timing: &mut InputTiming,
     ) -> Result<(), BackendError> {
         let gesture = request.clone();
+        self.trees_bound_at_input = self.trees_bound;
         match self.command_raw(request) {
             Ok(reply) => {
                 timing.guest_ms = started.elapsed().as_millis() as u64;
@@ -3882,7 +3890,7 @@ impl ArtSession {
                 // the step (and every observation it backs) records the rule
                 // that actually justified it.
                 if self.settle_mode == "content" {
-                    let report = self.content_settle()?;
+                    let report = self.content_settle_after_input()?;
                     self.last_input_settle = Some(report.clone());
                     self.bound_settle = Some(report.clone());
                     if let Some(input) = self.last_input.as_mut() {
@@ -3938,7 +3946,7 @@ impl ArtSession {
                 // rule. Before this, a content action that recovered returned a
                 // strict/fast record and only failed closed by accident.
                 if self.settle_mode == "content" {
-                    let report = self.content_settle()?;
+                    let report = self.content_settle_after_input()?;
                     self.last_input_settle = Some(report.clone());
                     self.bound_settle = Some(report.clone());
                     if let Some(input) = self.last_input.as_mut() {
@@ -4190,6 +4198,7 @@ impl ArtSession {
             self.last_pixel = Some(frame.clone());
         }
         self.cached = Some(frame);
+        self.trees_bound += 1;
         // FB2c: the placeholder label describes the frame it was bound to. A
         // later traversal that binds app content clears it, so a sticky report
         // can never block a launch/screenshot of an app that has since mounted.
@@ -5104,6 +5113,74 @@ impl ArtSession {
                 Err(error)
             }
         }
+    }
+
+    /// `content_settle` for an input step. When the input just removed the
+    /// app's last window, the traversal that binds pixels has no frame to bind
+    /// (nothing is drawn once the task is finished), and the `NO_FRESH_FRAME`
+    /// it raises is marked `details.task_finished` so the verdict reports a
+    /// non-retryable failure instead of an infrastructure timeout.
+    fn content_settle_after_input(&mut self) -> Result<serde_json::Value, BackendError> {
+        let error = match self.content_settle() {
+            Ok(report) => return Ok(report),
+            Err(error) => error,
+        };
+        match error {
+            BackendError::Protocol {
+                code: ErrorCode::NoFreshFrame,
+                detail,
+                hint,
+                details,
+            } if self.input_finished_the_task() => {
+                let mut details = match details {
+                    Some(serde_json::Value::Object(map)) => map,
+                    Some(other) => {
+                        let mut map = serde_json::Map::new();
+                        map.insert("detail".to_string(), other);
+                        map
+                    }
+                    None => serde_json::Map::new(),
+                };
+                details.insert(
+                    acos_protocol::TASK_FINISHED_DETAIL.to_string(),
+                    serde_json::json!(true),
+                );
+                if let Some(input) = self.last_input.as_ref() {
+                    let source = acos_protocol::ui::handled_source(
+                        input.published,
+                        input.acks.len(),
+                        input.acks.iter().any(|ack| ack.handled),
+                        input.window_removed,
+                    );
+                    details.insert(
+                        "handled_source".to_string(),
+                        serde_json::to_value(source).unwrap_or(serde_json::Value::Null),
+                    );
+                }
+                Err(BackendError::Protocol {
+                    code: ErrorCode::NoFreshFrame,
+                    detail,
+                    hint,
+                    details: Some(serde_json::Value::Object(details)),
+                })
+            }
+            other => Err(other),
+        }
+    }
+
+    /// The last input was delivered, the host recorded the removal of the window
+    /// it went to, and a traversal taken after that input shows an empty window
+    /// forest: no windows and no nodes (a probe tree without a `windows` block
+    /// also has an empty window list, so the nodes must be empty too).
+    fn input_finished_the_task(&self) -> bool {
+        self.last_input
+            .as_ref()
+            .is_some_and(|input| input.delivered && input.window_removed)
+            && self.trees_bound > self.trees_bound_at_input
+            && self
+                .cached
+                .as_ref()
+                .is_some_and(|frame| frame.tree.windows.is_empty() && frame.tree.nodes.is_empty())
     }
 
     fn content_settle_loop(
@@ -8731,6 +8808,170 @@ pub(crate) mod tests {
         perms.set_mode(0o755);
         std::fs::set_permissions(&script, perms).unwrap();
         script
+    }
+
+    /// A fake `acos-art` for an input that may finish the app's last window: the
+    /// `key` reply records (or not) the delivered window's removal, fast
+    /// traversals answer `fast_tree` with a rising `probe_seq`, and the
+    /// pixel-binding traversal has no buffer to capture (`NO_FRESH_FRAME`).
+    /// With `stale` only the first fast traversal (the one before the input)
+    /// answers; every later one is `NO_FRESH_FRAME` too.
+    fn task_finished_art_binary(
+        dir: &Path,
+        window_removed: bool,
+        fast_tree: &str,
+        stale: bool,
+    ) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("fake-acos-art-task-finished.sh");
+        let mut body = String::new();
+        body.push_str("#!/bin/sh\n");
+        body.push_str(
+            "echo '{\"ok\":true,\"cmd\":\"ready\",\"package\":\"dev.test\",\
+             \"activity\":\"dev.test/.Main\",\"width\":1080,\"height\":2400,\
+             \"density\":420}'\n",
+        );
+        body.push_str("probe=0\n");
+        body.push_str("while IFS= read -r line; do\n");
+        body.push_str("  case \"$line\" in\n");
+        body.push_str("    *'\"cmd\":\"key\"'*)\n");
+        body.push_str(&format!(
+            "      echo '{{\"ok\":true,\"cmd\":\"key\",\"gesture\":{{\"seqs\":[1,2],\
+             \"acks\":[],\"window_removed\":{window_removed}}}}}'\n"
+        ));
+        body.push_str("      ;;\n");
+        body.push_str("    *'\"cmd\":\"tree\"'*'\"pixels\":false'*)\n");
+        body.push_str("      probe=$((probe+1))\n");
+        if stale {
+            body.push_str("      if [ \"$probe\" -gt 1 ]; then\n");
+            body.push_str(
+                "        echo '{\"ok\":false,\"cmd\":\"tree\",\"code\":\"NO_FRESH_FRAME\",\
+                 \"error\":\"C1 has stored no buffer yet\"}'\n",
+            );
+            body.push_str("        continue\n");
+            body.push_str("      fi\n");
+        }
+        body.push_str(&format!(
+            "      echo '{{\"ok\":true,\"cmd\":\"tree\",\"frame_seq\":1,\"probe_seq\":'\"$probe\"',\
+             \"tree\":{fast_tree}}}'\n"
+        ));
+        body.push_str("      ;;\n");
+        body.push_str("    *'\"cmd\":\"tree\"'*)\n");
+        body.push_str(
+            "      echo '{\"ok\":false,\"cmd\":\"tree\",\"code\":\"NO_FRESH_FRAME\",\
+             \"error\":\"C1 has stored no buffer yet\"}'\n",
+        );
+        body.push_str("      ;;\n");
+        body.push_str("    *'\"cmd\":\"close\"'*)\n");
+        body.push_str("      echo '{\"ok\":true,\"cmd\":\"close\"}'\n");
+        body.push_str("      exit 0\n");
+        body.push_str("      ;;\n");
+        body.push_str("    *)\n");
+        body.push_str(
+            "      echo '{\"ok\":false,\"code\":\"UNSUPPORTED_ANDROID_API\",\"error\":\"unsupported\"}'\n",
+        );
+        body.push_str("      ;;\n");
+        body.push_str("  esac\n");
+        body.push_str("done\n");
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        script
+    }
+
+    const EMPTY_FOREST: &str = "{\"nodes\":[],\"windows\":[]}";
+    const NO_WINDOWS_BLOCK_EMPTY: &str = "{\"nodes\":[]}";
+    const ONE_NODE_NO_WINDOWS_BLOCK: &str = "{\"nodes\":[{\"class\":\"android.widget.TextView\",\
+         \"text\":\"still here\",\"bounds\":\"[0,0][10,10]\"}]}";
+
+    /// What a content-settled key press reports with this fake guest, as the
+    /// verdict's protocol error plus the engine's failure.
+    fn key_after_fake_guest(
+        apk_dir: &Path,
+        window_removed: bool,
+        fast_tree: &str,
+        stale: bool,
+    ) -> acos_protocol::ProtocolError {
+        let apk = apk_dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        std::env::set_var(
+            "ACOS_ART_BIN",
+            &task_finished_art_binary(apk_dir, window_removed, fast_tree, stale),
+        );
+        let mut session = ArtSession::start(&apk, apk_dir).expect("fake session starts");
+        if stale {
+            session
+                .request_tree_with("fast", false)
+                .expect("a pre-input tree is cached");
+        }
+        session.set_settle_mode("content");
+        let error = session
+            .key_code_i32(4)
+            .expect_err("no frame can be bound after the key press");
+        let _ = session.close();
+        error.to_protocol_error()
+    }
+
+    fn assert_marked(protocol: &acos_protocol::ProtocolError) {
+        assert_eq!(protocol.code, ErrorCode::NoFreshFrame);
+        assert!(!protocol.retryable, "{protocol:?}");
+        assert_eq!(protocol.class, acos_protocol::error::ErrorClass::Assertion);
+        assert_eq!(protocol.hint, acos_protocol::NO_FRAME_TASK_FINISHED_HINT);
+        let details = protocol.details.as_ref().expect("details");
+        assert_eq!(details["task_finished"], true);
+        assert_eq!(details["handled_source"], "host_window_removed");
+    }
+
+    fn assert_plain(protocol: &acos_protocol::ProtocolError) {
+        assert_eq!(protocol.code, ErrorCode::NoFreshFrame);
+        assert!(protocol.retryable, "{protocol:?}");
+        assert_eq!(
+            protocol.class,
+            acos_protocol::error::ErrorClass::InfraTimeout
+        );
+        assert!(protocol
+            .details
+            .as_ref()
+            .is_none_or(|details| details.get("task_finished").is_none()));
+    }
+
+    /// A content-settled input that removed the app's last window has no frame
+    /// to bind, and says so: `NO_FRESH_FRAME` marked `task_finished`, which the
+    /// verdict reports as a non-retryable assertion failure. Every other missing
+    /// frame stays the retryable infra timeout.
+    #[test]
+    fn a_missing_frame_after_the_last_window_closed_is_marked_task_finished() {
+        let dir = scratch_dir("task-finished");
+        let _art_bin_guard = art_bin_env_lock();
+
+        // The window forest is provably empty (`windows: []`, no nodes).
+        assert_marked(&key_after_fake_guest(&dir, true, EMPTY_FOREST, false));
+        // A probe tree that carries no `windows` block at all reads as an empty
+        // window list, but with no nodes either nothing is left on screen.
+        assert_marked(&key_after_fake_guest(
+            &dir,
+            true,
+            NO_WINDOWS_BLOCK_EMPTY,
+            false,
+        ));
+
+        // No window removal: the same missing frame is the plain timeout.
+        assert_plain(&key_after_fake_guest(&dir, false, EMPTY_FOREST, false));
+        // A window was removed, but the app still shows nodes (a dismissed
+        // dialog over a live activity, in a tree without a `windows` block).
+        assert_plain(&key_after_fake_guest(
+            &dir,
+            true,
+            ONE_NODE_NO_WINDOWS_BLOCK,
+            false,
+        ));
+        // The only cached tree is from before the input (every post-input
+        // traversal failed), so it proves nothing about the state after it.
+        assert_plain(&key_after_fake_guest(&dir, true, EMPTY_FOREST, true));
+
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A refused input must be settled from the engine's own bound captures:

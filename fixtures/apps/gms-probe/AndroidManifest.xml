@@ -20,6 +20,7 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <service android:name=".SameBindService" android:exported="false" />
         <!-- Controls: the probe's own service and receiver MUST resolve, so the
              "absent" answers for GMS cannot be an everything-is-null stub. -->
         <service android:name=".EchoService" android:exported="false">
