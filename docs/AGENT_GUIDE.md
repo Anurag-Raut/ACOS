@@ -617,6 +617,55 @@ no batching/FIFO (`maxBatchReportLatencyNs` is accepted and ignored); and a
 (`SystemSensorManager` caches it per process), so attach at launch when the app
 must see the sensors.
 
+### Media playback (`media.playback`)
+
+`media.playback` lets an app play real audio and video. It is `off` by default
+(0 ms, 0 MiB: nothing is loaded, `MediaCodecList` is empty, `MediaPlayer` and
+`MediaExtractor` fail in well under a second). Attach it **at launch**
+(`acos launch app.apk --engine art --service media.playback:real`, or `services:` in a
+scenario); a hot attach is refused because the codec bridge is loaded into the
+guest at launch.
+
+`real` runs the stock API-34 software codecs and extractors **inside the Guest
+App Process**: a small bridge library (`libacos_media.so`) answers the codec
+service lookups locally, so `MediaCodecList` lists the `c2.android.*`
+decoders, `MediaCodec` decodes AVC/HEVC/VP8/VP9/AV1/AAC/MP3/Opus/Vorbis/FLAC,
+`MediaExtractor` and `MediaMetadataRetriever` open MP4/MKV/OGG/WAV/FLAC/MP3/AAC,
+and `MediaPlayer`, `VideoView` and AndroidX Media3 `ExoPlayer` play files and
+HTTP/HLS streams (HTTP needs `network:real`). Decoded video reaches a
+`SurfaceView` and is composited by C1 (YV12/I420 are converted to RGBA), so
+`assert_region` sees real pixels; decoded audio goes to the module's null
+audio sink, which counts and hashes the PCM instead of playing it. `stub` and
+`scripted` have no decoders: they only answer audio-service queries and let an
+agent script focus, volume and errors (`fidelity` says which one you got).
+
+| control op | arguments | effect |
+|---|---|---|
+| `status` | none | fidelity, audio frames and non-silence, `has_video_frames`, `video_frames_rendered`, active codecs |
+| `codecs` | none | the codec instances apps created (observed through the resource manager), never a declared catalogue |
+| `audio` | `{drain?}` | per-track PCM accounting: frames, non-silent frames, head position, RMS, SHA-256 |
+| `focus` | `{action}` or `{change}` | send an audio-focus change to the current owner |
+| `set_volume` | `{stream, index}` | change a stream volume and broadcast `VOLUME_CHANGED_ACTION` |
+| `inject_error` | `{target, code?, clear?}` | make the next `create_track`, `get_output`, `focus` or `start` call fail; `codec`, `player`, `extractor` and `audio_service` are rejected because they run inside the guest |
+| `set_frame` | `{source, count?}` | `scripted` only: count synthetic video frames |
+| `capture_audio` | `{path, track_id?}` | `real` only: write the captured PCM as a WAV (IEEE-float WAV for float tracks); without `track_id` it is refused when the captured tracks differ in sample rate, channels or sample type, so pass `track_id` then |
+| `events` / `reset` | `{limit?}` / none | the ordered event log / clear the counters |
+
+```
+acos verify scenarios/media-player-av-real.yaml --engine art --json        # MediaPlayer + VideoView + extractor
+acos verify scenarios/media-codec-video-surface-real.yaml --engine art --json   # H.264 -> SurfaceView pixels
+acos verify scenarios/negative/media-corrupt-bitstream-wrong.yaml --engine art --json   # must fail
+```
+
+Honest limits: software decoders only (no hardware codecs, no `MediaDrm` /
+Widevine: `MediaDrm` throws `UnsupportedSchemeException`, never fake frames);
+no microphone capture or `AudioRecord`; no real speaker, so audio is judged by
+the PCM counters, not by listening; a `TextureView` is not hardware accelerated
+in ACOS windows (they are software-rendered), so it shows nothing, while a
+`SurfaceTexture` consumer with an EGL context works; the first video frame
+after a `strict` settle needs the stream to be paused or finished, because a
+playing video keeps changing the screen.
+
 ### Location (`location`)
 
 **Feeding a scripted module (`service_ctl`).** A `scripted` module is driven by

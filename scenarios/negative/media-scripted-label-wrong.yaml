@@ -2,7 +2,7 @@ version: 1
 name: media-scripted-label-wrong
 description: >-
   Negative control: when `media.playback` is attached as `scripted`, asserting
-  that status reports `fidelity: real(audio-sink)` must fail with ASSERTION_FAILED.
+  that status reports `fidelity: real(swcodec,null-audio-sink)` must fail with ASSERTION_FAILED.
 app: fixtures/build/apps/media-playback-probe.apk
 engine: art
 fallback: forbid
@@ -40,4 +40,4 @@ steps:
         ok: true
         op: status
         value:
-          fidelity: "real(audio-sink)"
+          fidelity: "real(swcodec,null-audio-sink)"
