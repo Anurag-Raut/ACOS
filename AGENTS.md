@@ -40,6 +40,7 @@ Use these exact terms across code, docs, and commit messages (see [`docs/interna
 | `crates/acos-verify` | Scenario parser and verifier |
 | `crates/acos-apk` / `crates/acos-dex` | Static APK (ZIP, AXML, `resources.arsc`, signing) and DEX 035–039 parsers |
 | `crates/acos-sfgeom` / `crates/acos-sqlite` / `crates/acos-test-support` | AOSP SurfaceFlinger geometry helpers, vendored SQLite boundary, shared test utilities |
+| `crates/acos-shm` | The one `unsafe` seam for `acos-services` (`forbid(unsafe_code)`): a futex wake on a shared memfd control block, so a blocking `AudioTrack.write` makes progress |
 
 ### Frozen legacy crates (do not add features)
 

@@ -218,6 +218,10 @@ it.
   return a frame with `frame_seq > N`. A capture with `after_cause: req_X` may
   only return a frame caused by `req_X`.
 * A stale frame must produce `NO_FRESH_FRAME` (retryable), never an older image.
+  The one exception is a missing frame after an input removed the app's last
+  window (`handled_evidence.source: host_window_removed`): nothing is drawn
+  after the task finished, so the same code carries class `assertion`,
+  `retryable: false` and `details.task_finished: true`, and the step still fails.
 * `meaningful: false` frames (blank/placeholder) must never satisfy a UI
   assertion or screenshot assertion.
 * UI assertions record the `frame_seq` they inspected; the verdict links it to
@@ -1740,7 +1744,10 @@ a pass.
 **Evidence / fidelity problems** — `NO_FRESH_FRAME`, `UNVERIFIED_FIDELITY`,
 `ARTIFACTS_INVALID`, `UNSAFE_PATH`. Wait for a new frame after the action, use
 `after_seq`/`after_cause`, re-run on a qualifying fidelity, and write artifacts
-inside the artifacts directory. If the verdict says pass but the evidence is
+inside the artifacts directory. A `NO_FRESH_FRAME` with `error.retryable: false`
+and `details.task_finished: true` is not an infrastructure hiccup: the input
+closed the app's last window, so do not retry; use a `back: {}` (window-gone)
+step or assert that the app finished. If the verdict says pass but the evidence is
 missing, the pass is invalid: rerun, do not patch `verdict.json`.
 
 **Invalid input** — `INVALID_SCENARIO`, `INVALID_ARGUMENT`, `ISOLATION_UNAVAILABLE`,

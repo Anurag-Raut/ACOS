@@ -721,6 +721,8 @@ struct SecondaryShared {
     /// Value to forward as `ACOS_ART_KEYSTORE` (from `security.keystore` module
     /// spec or legacy env fallback when the module spec omits it).
     keystore_env: Option<String>,
+    media_shim: Option<PathBuf>,
+    media_session_props: Option<PathBuf>,
 }
 
 impl SecondaryShared {
@@ -786,14 +788,28 @@ impl SecondaryShared {
         sb.ro_bind(&self.gralloc, "/data/libacoshw.so");
         sb.ro_bind(&self.driver, "/data/lib/libacos_binder_driver.so");
         sb.ro_bind(&self.root.data.join("seccomp"), "/data/seccomp");
+        if let Some(ref media_shim) = self.media_shim {
+            sb.ro_bind(media_shim, "/data/shim/libacos_media.so");
+        }
+        if let Some(ref media_props) = self.media_session_props {
+            sb.ro_bind(media_props, "/data/acos.properties");
+        }
         // The **same** sockets directory as the primary (both guests write to
         // the session's logd) and the **same** peer socket file.
         sb.rw_bind(&self.sockets, "/dev/socket");
         sb.rw_bind(&self.sock, "/data/acos-launch.sock");
-        sb.env(
-            "LD_PRELOAD",
-            "/data/shim/libartshim.so:/data/app/libacosart.so:/data/libacoshw.so:/data/lib/libacos_binder_driver.so",
-        );
+        if self.media_shim.is_some() {
+            sb.env(
+                "LD_PRELOAD",
+                "/data/shim/libartshim.so:/data/shim/libacos_media.so:/data/app/libacosart.so:/data/libacoshw.so:/data/lib/libacos_binder_driver.so",
+            );
+            sb.env("ACOS_MEDIA_CODECS", "1");
+        } else {
+            sb.env(
+                "LD_PRELOAD",
+                "/data/shim/libartshim.so:/data/app/libacosart.so:/data/libacoshw.so:/data/lib/libacos_binder_driver.so",
+            );
+        }
         sb.env("ACOSART_LOAD", "libandroid_runtime.so");
         sb.env("E3G_SOCK", "/data/acos-launch.sock");
         // MPROC2/MPROC4: this process names itself in the driver's handshake, so
@@ -1706,6 +1722,10 @@ pub(crate) fn launch_session(
     // the provider APK (below) and binds this session's gate socket; the shared
     // broker still starts only on the guest's first connect.
     let webview_real = acos_services::modules::webview::broker_requested(&module_specs);
+    let media_playback_real = module_specs.iter().any(|s| {
+        s.id == acos_services::modules::media_playback::MODULE_ID
+            && s.profile == acos_services::module::Profile::Real
+    });
     // WV4: this session's WebView socket directory (`wv/`, mounted at
     // `/run/acos` by the sandbox). Resolved and length-checked before the guest
     // exists: a `sun_path` overflow must read as a launch error naming the
@@ -2033,6 +2053,25 @@ pub(crate) fn launch_session(
     install_session_panic_hook(&out);
 
     crate::Props::for_launch()?.write(&root.data.join(crate::props::PROPS_FILE))?;
+    let (media_shim, media_session_props) = if media_playback_real {
+        if session_dir.is_some() || std::env::var_os("ACOS_ZYGOTE_APP").is_some() {
+            return Err(Error::Layout(
+                "media.playback:real needs the exec launch path: the zygote seams \
+                 (ACOS_ZYGOTE_SESSION, ACOS_ZYGOTE_APP) do not carry the codec bridge"
+                    .into(),
+            ));
+        }
+        let shim = crate::app::build_media_shim(root)?;
+        let mut props = crate::Props::for_launch()?;
+        props.set("acos.media.codecs", "1");
+        props.set("debug.stagefright.c2-poolmask", "655360");
+        props.set("media.stagefright.extractremote", "false");
+        let props_path = run.path().join(crate::props::PROPS_FILE);
+        props.write(&props_path)?;
+        (Some(shim), Some(props_path))
+    } else {
+        (None, None)
+    };
     // W43: sockets live in a short runtime dir, never under the caller's data
     // path (a long `--data`/task name must not turn into a bind() failure).
     let sockets = match &session_dir {
@@ -2727,6 +2766,8 @@ pub(crate) fn launch_session(
             .chain(extras.iter().map(|e| (e.staged.clone(), e.guest_path.clone())))
             .collect(),
         keystore_env: keystore_env.clone(),
+        media_shim: media_shim.clone(),
+        media_session_props: media_session_props.clone(),
     };
     let mut secondary_pool = SecondaryPool::new(
         secondary_specs,
@@ -2856,10 +2897,24 @@ pub(crate) fn launch_session(
             );
         }
     }
-    sb.env(
-        "LD_PRELOAD",
-        "/data/shim/libartshim.so:/data/app/libacosart.so:/data/libacoshw.so:/data/lib/libacos_binder_driver.so",
-    );
+    if let Some(ref media_shim) = media_shim {
+        sb.ro_bind(media_shim, "/data/shim/libacos_media.so");
+    }
+    if let Some(ref media_props) = media_session_props {
+        sb.ro_bind(media_props, "/data/acos.properties");
+    }
+    if media_shim.is_some() {
+        sb.env(
+            "LD_PRELOAD",
+            "/data/shim/libartshim.so:/data/shim/libacos_media.so:/data/app/libacosart.so:/data/libacoshw.so:/data/lib/libacos_binder_driver.so",
+        );
+        sb.env("ACOS_MEDIA_CODECS", "1");
+    } else {
+        sb.env(
+            "LD_PRELOAD",
+            "/data/shim/libartshim.so:/data/app/libacosart.so:/data/libacoshw.so:/data/lib/libacos_binder_driver.so",
+        );
+    }
     sb.env("ACOSART_LOAD", "libandroid_runtime.so");
     sb.env("E3G_SOCK", "/data/acos-launch.sock");
     // MPROC2 step 3a: the primary app process names itself in the driver's

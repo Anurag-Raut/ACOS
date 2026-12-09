@@ -1,0 +1,14 @@
+[package]
+name = "acos-shm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Safe cross-process shared-memory futex wake over a memfd, the one unsafe seam acos-services (forbid(unsafe_code)) needs for Android shared-memory control blocks."
+
+[dependencies]
+rustix = { version = "1.1", features = ["fs", "mm", "thread", "time"] }
+
+[lib]
+name = "acos_shm"
+path = "src/lib.rs"
