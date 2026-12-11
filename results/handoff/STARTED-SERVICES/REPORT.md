@@ -169,3 +169,11 @@ stop, `forget` violation.
 New unit tests: never-started plain bind retires its token, null `onBind` lifecycle, missing package
 record, foreground timeout of a bound service, dead owner, dead client, `forget` with and without a
 running service.
+
+## Third review round (Neon, head 4f78e1dd1)
+
+* M1: a `publishService` that arrives while the binding is not bound (after the last unbind of a started
+  service) is ignored, so it no longer leaves a stale published binder for the next client.
+* M2: a `delivery_failed` for a service that never ran clears `start_requested` and the foreground promise,
+  drops the start record and marks it stopped, so it no longer counts as live service work.
+* M3: `service_is_live` (and so `stopService`) ignores an uncreated, never-started plain-bound record.

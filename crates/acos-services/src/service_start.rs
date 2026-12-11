@@ -554,7 +554,7 @@ impl HostServices {
             || self
                 .services
                 .iter()
-                .any(|s| s.package == package && s.class == class)
+                .any(|s| s.package == package && s.class == class && s.created)
     }
 
     #[must_use]
@@ -677,6 +677,7 @@ impl HostServices {
             }
         };
         let token = BinderId(staged.token);
+        let ran = staged.created;
         let mut bind_seq = self.next_bind_seq;
         let mut out = Vec::new();
         let built = (|| -> Result<()> {
@@ -736,12 +737,19 @@ impl HostServices {
             Ok(delivery) => delivery,
             Err(error) => {
                 record.pending_starts.clear();
+                if !ran {
+                    record.start_requested = false;
+                    record.foreground.required = false;
+                }
                 let component = record.key();
                 self.starts.note(
                     component,
                     "delivery_failed",
                     format!("the start could not be delivered to the service's process: {error}"),
                 );
+                if !ran {
+                    self.starts.forget(package, class);
+                }
                 return Vec::new();
             }
         };
@@ -1055,9 +1063,8 @@ mod tests {
         let out = apply(&mut services);
         assert!(out.is_empty());
         assert!(services.services.is_empty(), "no instance was created");
-        let record = services.starts.record(PKG, CLASS).expect("record");
-        assert!(record.pending_starts.is_empty());
-        assert!(record.delivered_starts.is_empty());
+        assert!(services.starts.record(PKG, CLASS).is_none());
+        assert!(!services.service_is_live(PKG, CLASS));
         let kinds: Vec<&str> = services.starts.events().iter().map(|e| e.kind).collect();
         assert_eq!(kinds, ["delivery_failed"]);
 
@@ -1715,8 +1722,13 @@ mod tests {
         let empty_tokens = BTreeMap::new();
         let out = services.apply_starts(&process(), &empty_info, &empty_tokens, Instant::now());
         assert!(out.is_empty());
-        let record = services.starts.record(PKG, CLASS).expect("record");
-        assert!(record.pending_starts.is_empty());
+        assert!(services.starts.record(PKG, CLASS).is_none());
+        assert!(!services.service_is_live(PKG, CLASS));
+        assert!(!services.package_has_service_work(PKG));
+        assert_eq!(
+            services.starts.take_stopped(),
+            [(PKG.to_string(), CLASS.to_string())]
+        );
         let kinds: Vec<&str> = services.starts.events().iter().map(|e| e.kind).collect();
         assert_eq!(kinds, ["delivery_failed"]);
         services.apply_starts(&process(), &empty_info, &empty_tokens, Instant::now());
@@ -1803,5 +1815,34 @@ mod tests {
         assert!(ams.pending_binds.is_empty());
         assert!(!ams.services.contains_key(&key));
         assert!(!ams.service_work_for_package(PKG));
+    }
+
+    #[test]
+    fn a_late_publish_after_the_last_unbind_of_a_started_service_is_ignored() {
+        let mut services = table();
+        services.record_start(PKG, CLASS, &intent(), false, None);
+        apply(&mut services);
+        bind(&mut services, CONN_A, true, &intent());
+        let first = 0x0000_0001_0000_0021;
+        services.publish_service(TOKEN, first).expect("publish");
+        services.unbind(CONN_A);
+        let late = services.publish_service(TOKEN, first).expect("late publish");
+        assert_eq!(late.map(|d| d.len()), Some(0));
+        let record = services.by_token(TOKEN).expect("instance");
+        assert!(!record.published);
+        assert_eq!(record.binder, 0);
+        let out = bind(&mut services, CONN_B, true, &intent());
+        assert_eq!(methods(&out), ["scheduleBindService"]);
+    }
+
+    #[test]
+    fn a_plain_bound_never_started_uncreated_service_is_not_live_for_stop_service() {
+        let mut services = table();
+        bind(&mut services, CONN_A, false, &intent());
+        assert!(!services.service_is_live(PKG, CLASS));
+        assert!(!services.package_has_service_work(PKG));
+        services.record_start(PKG, CLASS, &intent(), false, None);
+        apply(&mut services);
+        assert!(services.service_is_live(PKG, CLASS));
     }
 }

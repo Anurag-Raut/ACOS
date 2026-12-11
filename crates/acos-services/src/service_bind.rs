@@ -413,6 +413,9 @@ impl HostServices {
             return Ok(Some(connected_deliveries(record, 0, false)?));
         }
         let record = &mut self.services[index];
+        if !record.bound {
+            return Ok(Some(Vec::new()));
+        }
         record.binder = binder;
         record.published = true;
         Ok(Some(connected_deliveries(record, binder, false)?))
