@@ -138,6 +138,7 @@ pub struct BoundService {
     pub bound: bool,
     /// The binder `Service.onBind` returned (`0` until `publishService`).
     pub binder: u64,
+    pub published: bool,
     /// The process tag that owns the service, once it attached.
     pub owner_tag: Option<u32>,
     /// The owner's `IApplicationThread` (the delivery target for
@@ -293,7 +294,7 @@ impl HostServices {
                     &mut self.next_bind_seq,
                 )?);
             }
-            if is_new && record.binder != 0 {
+            if is_new && record.published {
                 out.push(connected_delivery_for(
                     record,
                     connection,
@@ -314,6 +315,7 @@ impl HostServices {
             created: false,
             bound: false,
             binder: 0,
+            published: false,
             owner_tag: None,
             app_thread: 0,
             bind_seq: 0,
@@ -406,15 +408,13 @@ impl HostServices {
             // `connected(name, null, false)`, i.e. `onNullBinding`. That is a
             // real answer, never a guessed success.
             let record = &mut self.services[index];
-            let deliveries = connected_deliveries(record, 0, false)?;
-            if !self.starts.is_started(&record.package, &record.class) {
-                let gone = self.services.remove(index);
-                self.retired_tokens.push(gone.token);
-            }
-            return Ok(Some(deliveries));
+            record.binder = 0;
+            record.published = true;
+            return Ok(Some(connected_deliveries(record, 0, false)?));
         }
         let record = &mut self.services[index];
         record.binder = binder;
+        record.published = true;
         Ok(Some(connected_deliveries(record, binder, false)?))
     }
 
@@ -488,6 +488,7 @@ impl HostServices {
                 }
                 record.bound = false;
                 record.binder = 0;
+                record.published = false;
             }
             return (out, None);
         }
@@ -508,6 +509,7 @@ impl HostServices {
             }
         }
         let thread = record.app_thread;
+        let mut stop_queued = false;
         if thread != 0 && record.created {
             if record.bound {
                 if let Ok(delivery) = unbind_delivery(record, thread) {
@@ -525,11 +527,16 @@ impl HostServices {
                     method: "scheduleStopService".into(),
                     data,
                 });
+                stop_queued = true;
             }
         }
         let gone = self.services.remove(index);
         self.starts.forget(&gone.package, &gone.class);
-        self.stopping_tokens.push((gone.token, gone.owner_tag));
+        if stop_queued {
+            self.stopping_tokens.push((gone.token, gone.owner_tag));
+        } else {
+            self.retired_tokens.push(gone.token);
+        }
         for remaining in gone.connections.iter().filter(|c| alive(c.binder)) {
             if !self.dead_connections.contains(&remaining.binder) {
                 self.dead_connections.push(remaining.binder);

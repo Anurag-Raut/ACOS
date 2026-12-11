@@ -3293,16 +3293,51 @@ impl AmsState {
             return Ok(false);
         };
         let key = format!("{}/{}", component.package, component.class);
-        let Some(service) = self.services.get_mut(&key) else {
-            return Ok(false);
+        let live = if self.host_services.enabled {
+            self.host_services
+                .service_is_live(&component.package, &component.class)
+        } else {
+            self.services.contains_key(&key)
         };
-        service.started = false;
-        if service.bind_count == 0 {
-            self.services.remove(&key);
+        if !live {
+            return Ok(false);
+        }
+        if let Some(service) = self.services.get_mut(&key) {
+            service.started = false;
+            if service.bind_count == 0 {
+                self.services.remove(&key);
+            }
         }
         self.host_services
             .record_stop(&component.package, &component.class);
         Ok(true)
+    }
+
+    #[must_use]
+    pub fn service_work_for_package(&self, package: &str) -> bool {
+        if self.host_services.enabled {
+            return self.host_services.package_has_service_work(package);
+        }
+        self.services
+            .values()
+            .any(|s| s.package == package && (s.started || s.bind_count > 0))
+    }
+
+    pub fn drop_binds_of_client(&mut self, tag: u32) {
+        let (dead, kept): (Vec<PendingBind>, Vec<PendingBind>) =
+            std::mem::take(&mut self.pending_binds)
+                .into_iter()
+                .partition(|p| crate::atms::process_tag_of(p.connection) == tag);
+        self.pending_binds = kept;
+        for pending in dead.into_iter().filter(|p| p.auto_create) {
+            let key = format!("{}/{}", pending.package, pending.class);
+            if let Some(service) = self.services.get_mut(&key) {
+                service.bind_count = service.bind_count.saturating_sub(1);
+                if service.bind_count == 0 && !service.started {
+                    self.services.remove(&key);
+                }
+            }
+        }
     }
 
     pub fn drop_stopped_started_services(&mut self) {
