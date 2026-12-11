@@ -21,23 +21,10 @@
 //! | `addClient` | a client id plus the oneway `setState(int)` the app needs to make `isEnabled()` true |
 //! | `getInstalledAccessibilityServiceList` | the configured services as `AccessibilityServiceInfo` (the install happens after module attach) |
 //! | `getEnabledAccessibilityServiceList` | the same list when the module is enabled, empty otherwise |
-//! | `sendAccessibilityEvent` | recorded (type + time, bounded log) — decoded by `codec::read_args_override` because the event parcel has no codec |
+//! | `sendAccessibilityEvent` | recorded (type, time, delivered or why not) and relayed to the bound service (`a11y_event`) |
 //! | `addAccessibilityInteractionConnection` | recorded (window, connection, package) |
 //! | `removeAccessibilityInteractionConnection` | removes the record |
 //! | `interrupt` | recorded |
-//!
-//! # Honest limits (this is the first slice)
-//!
-//! The service is **not bound** yet. AOSP's `AccessibilityManagerService` binds
-//! the app's `AccessibilityService` and calls
-//! `IAccessibilityServiceClient.init(IAccessibilityServiceConnection, ...)`;
-//! ACOS's ART path has no system-initiated bind (`IApplicationThread.scheduleBindService`
-//! delivery plus `IActivityManager.publishService` plus the connection surface
-//! and the interaction-connection round trip). The module says so in its report
-//! (`service_bound: false`) instead of pretending `onServiceConnected` ran.
-//! `takeScreenshot`, `dispatchGesture` and `performGlobalAction` are therefore
-//! not reachable from a service yet either; the module refuses them with a
-//! structured error naming the missing bind, never a silent success.
 
 use std::sync::{Arc, Mutex};
 
@@ -65,15 +52,15 @@ const CONTROL_OPS: [ControlOp; 5] = [
     },
     ControlOp {
         name: "list_events",
-        args: "{\"limit\": N} — the recent a11y events (newest last, default 50)",
+        args: "{\"limit\": N, \"type\": T, \"dropped_by\": \"reason\"} — the recent a11y events the apps sent (newest last, default 50), each with `delivered` and, when the bound service did not get it, `dropped_by` (not_bound, event_types, package_names, not_important, data_sensitive, unsupported_payload, unsupported_record, malformed); `type` filters to one event type and adds `for_type` {seen, any_delivered, dropped_by}; `dropped_by` keeps only the events dropped for that reason",
     },
     ControlOp {
         name: "global_action",
-        args: "{\"action\": \"BACK\"|\"HOME\"|\"RECENTS\"|\"NOTIFICATIONS\"} — performed through the session's input path",
+        args: "{\"action\": \"BACK\"|\"HOME\"|\"RECENTS\"|\"NOTIFICATIONS\"} — always refuses with the reason and performs nothing; a bound service's own performGlobalAction(BACK) is the one that presses Back",
     },
     ControlOp {
         name: "status",
-        args: "none — the module's full honest state (enabled, connections, event counts)",
+        args: "none — the module's full honest state: enabled and bound services, not_bound (single-service limit), windows (process, flags, touchable, focusable), delivered and dropped event counters, screenshots, gestures, unsupported",
     },
 ];
 
@@ -81,7 +68,7 @@ fn manifest_ref() -> &'static ModuleManifest {
     static MANIFEST: ModuleManifest = ModuleManifest {
         id: MODULE_ID,
         version: "0.1.0",
-        summary: "AccessibilityManagerService state: enable services via secure settings, client state, event/interaction records (service binding not yet)",
+        summary: "AccessibilityManagerService: enable services via secure settings, bind one service (any installed package), relay app events and window/node reads, overlay token, screenshots and gestures",
         services: &[ServiceProvide {
             name: "accessibility",
             descriptor: "android.view.accessibility.IAccessibilityManager",
@@ -279,17 +266,40 @@ impl Module for AccessibilityModule {
                     .and_then(Value::as_u64)
                     .unwrap_or(50)
                     .min(256) as usize;
+                let wanted_type = args.get("type").and_then(Value::as_i64);
+                let wanted_reason = args.get("dropped_by").and_then(Value::as_str);
                 let state = state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let start = state.events.len().saturating_sub(limit);
-                Ok(json!({
+                let shown: Vec<&crate::misc::A11yEvent> = state
+                    .events
+                    .iter()
+                    .filter(|event| wanted_type.map_or(true, |t| i64::from(event.event_type) == t))
+                    .filter(|event| wanted_reason.map_or(true, |r| event.dropped_by == Some(r)))
+                    .collect();
+                let start = shown.len().saturating_sub(limit);
+                let mut reply = json!({
                     "count": state.events.len(),
-                    "events": state.events[start..].iter().map(|event| json!({
+                    "events": shown[start..].iter().map(|event| json!({
                         "type": event.event_type,
                         "time": event.event_time,
+                        "delivered": event.delivered,
+                        "dropped_by": event.dropped_by,
                     })).collect::<Vec<_>>(),
-                }))
+                });
+                if let Some(wanted) = wanted_type {
+                    let mut reasons: Vec<&str> =
+                        shown.iter().filter_map(|event| event.dropped_by).collect();
+                    reasons.sort_unstable();
+                    reasons.dedup();
+                    reply["for_type"] = json!({
+                        "type": wanted,
+                        "seen": !shown.is_empty(),
+                        "any_delivered": shown.iter().any(|event| event.delivered),
+                        "dropped_by": reasons,
+                    });
+                }
+                Ok(reply)
             }
             "global_action" => {
                 let action = args
@@ -353,6 +363,8 @@ impl Module for AccessibilityModule {
                             .into()
                     } else if !state.enabled {
                         "accessibility is off, so no service is bound".into()
+                    } else if let Some(component) = &state.awaiting_process {
+                        format!("{component}'s process was requested and has not attached yet; the create + bind follow at attach")
                     } else {
                         "no bind yet: it starts when the app's AccessibilityManager calls addClient and attachApplication named its IApplicationThread"
                             .into()
@@ -362,7 +374,7 @@ impl Module for AccessibilityModule {
             report.details = Some(details);
             if self.profile.is_attached() {
                 report.reason = Some(
-                    "real: settings, client state, service lists, event and interaction records, system-initiated bind (scheduleCreateService + scheduleBindService -> publishService -> IAccessibilityServiceClient.init); the interaction surface (getWindows, node queries, gestures, screenshot) is not implemented yet"
+                    "real: settings, client state, service lists, system-initiated bind of one service (starting its process when needed), window and node reads, app and notification events, overlay token, paced gestures and screenshots; extra enabled services are reported not_bound"
                         .into(),
                 );
             }
@@ -639,6 +651,7 @@ mod tests {
         let mut data = acos_parcel::Parcel::new();
         data.write_interface_token("android.view.accessibility.IAccessibilityManager")
             .unwrap();
+        data.write_int32(1);
         data.write_int32(1); // isSealed
         data.write_int32(1); // TYPE_VIEW_CLICKED
         data.write_int32(0); // userId

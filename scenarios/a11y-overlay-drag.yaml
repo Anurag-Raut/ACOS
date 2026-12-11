@@ -1,0 +1,78 @@
+version: 1
+name: a11y-overlay-drag
+description: >-
+  A host swipe that starts on the bubble is routed to the overlay window, not to
+  the app under it: the service sees display-space raw coordinates, the bubble
+  moves by the swipe's distance (its pixels are at the new position and gone from the old one), and the app's touch counter stays at zero.
+app: fixtures/build/apps/a11y-target.apk
+extra_apks:
+  - fixtures/build/apps/a11y-bubble.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+expectation: pass
+budgets: {memory_mib: 1536, wall_ms: 240000}
+services:
+  - id: accessibility
+    profile: real
+    config:
+      enable: []
+steps:
+  - launch: {activity: dev.acos.fixtures.a11ytarget/.MainActivity, clear_state: true}
+  - service_ctl:
+      module: accessibility
+      op: enable
+      args: {"services": ["dev.acos.fixtures.a11ybubble/.BubbleService"]}
+  - assert_log:
+      tag: ACOSOVL
+      patterns:
+        - "bubble_added type=2032 token=set"
+      timeout_ms: 90000
+  - assert_region:
+      x: 50
+      y: 440
+      w: 30
+      h: 20
+      hash: "01ac3e0d03eaf359edc2efb8eda24d077a6666f0a0f4a215aed775788e3a9e4c"
+  - swipe:
+      from: {x: 120, y: 508}
+      to: {x: 520, y: 808}
+      duration_ms: 400
+      settle: content
+      settle_timeout_ms: 20000
+  - capture: {name: after-drag, format: png}
+  - assert_region:
+      x: 450
+      y: 740
+      w: 30
+      h: 20
+      hash: "01ac3e0d03eaf359edc2efb8eda24d077a6666f0a0f4a215aed775788e3a9e4c"
+  - assert_region:
+      x: 50
+      y: 440
+      w: 30
+      h: 20
+      hash: "d30438314c75722263dde654ab220ddad5b78aa9821a174d84d6afee200341c4"
+  - assert_log:
+      tag: ACOSOVL
+      patterns:
+        - "bubble_down raw=120,508"
+        - "bubble_drag_end x=440 y=600"
+      timeout_ms: 60000
+  - service_ctl:
+      module: accessibility
+      op: status
+      expect:
+        id: accessibility
+        op: status
+        value:
+          windows:
+            - {type: 4, process: 1, bounds: [40, 828, 200, 988]}
+            - {type: 4, process: 1, bounds: [440, 728, 600, 888]}
+            - {type: 1, process: 0}
+  - assert_text:
+      selector: {id: touch_count}
+      text: {exact: "target touches=0"}

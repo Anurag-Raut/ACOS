@@ -333,6 +333,8 @@ build_apk pms-parcel
 # AccessibilityManager state (enabled + installed/enabled lists) and sends a
 # real event through IAccessibilityManager.sendAccessibilityEvent.
 build_apk a11y-probe
+build_apk a11y-bubble
+build_apk a11y-target
 # a11y-names-probe (PARITYFIX F1): one view per React Native accessibility shape
 # (hint + label EditText, text-only, text + description, labelled container,
 # delegate-composed description) so the published accessible name is pinned to

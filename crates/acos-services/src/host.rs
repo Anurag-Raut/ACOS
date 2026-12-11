@@ -2037,6 +2037,18 @@ impl ServiceHost {
                 self.release_binder(binder);
             }
         }
+        if let Some(a11y) = self.a11y.as_ref().and_then(std::sync::Weak::upgrade) {
+            let (drop_node, released) = a11y
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .process_died(tag, owned_binders);
+            if drop_node {
+                self.drop_accessibility_connection_node();
+            }
+            for binder in released {
+                self.release_binder(binder);
+            }
+        }
         if !self.host_side_services {
             return;
         }
@@ -2385,6 +2397,14 @@ impl ServiceHost {
     /// (the service-side accessibility AIDL is not in the decoded set), so it
     /// answers through [`ServiceObject::call`] with the method names it knows
     /// and a structured refusal otherwise.
+    pub fn drop_accessibility_connection_node(&mut self) {
+        if let Some(node) = self.a11y_connection.take() {
+            self.binder_descriptors.remove(&node.0);
+            self.registry.remove(node);
+            self.dynamic.remove(&node.0);
+        }
+    }
+
     pub fn accessibility_connection_node(&mut self) -> BinderId {
         if let Some(binder) = self.a11y_connection {
             return binder;
@@ -2392,6 +2412,10 @@ impl ServiceHost {
         let Some(state) = self.a11y.as_ref().and_then(std::sync::Weak::upgrade) else {
             return BinderId(0);
         };
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drop_connection_node = false;
         let binder = self.register_dynamic(
             crate::a11y_bind::SERVICE_CONNECTION,
             Box::new(crate::a11y_bind::A11yConnectionNode::new(state)),
@@ -3977,6 +4001,24 @@ impl ServiceHost {
         out
     }
 
+    pub fn take_accessibility_spawn_requests(&mut self) -> Vec<crate::ams::ProcessSpawnRequest> {
+        let Some(a11y) = self.a11y.as_ref().and_then(std::sync::Weak::upgrade) else {
+            return Vec::new();
+        };
+        let requests = a11y
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_spawn_requests();
+        requests
+            .into_iter()
+            .map(|(package, class)| crate::ams::ProcessSpawnRequest {
+                component: format!("{package}/{class}"),
+                package,
+                reason: "bindService".into(),
+            })
+            .collect()
+    }
+
     fn take_started_service_deliveries(&mut self) -> Vec<PendingDelivery> {
         if !self.host_side_services {
             return Vec::new();
@@ -4142,13 +4184,30 @@ impl ServiceHost {
     /// every transaction and control op, exactly the point the settings write
     /// becomes visible to the system.
     fn take_accessibility_deliveries(&mut self) -> Vec<PendingDelivery> {
-        self.entries
+        let deliveries = self
+            .entries
             .get_mut("android.view.accessibility.IAccessibilityManager")
             .and_then(|entry| entry.object.as_mut())
             .and_then(|object| object.as_any_mut())
             .and_then(|any| any.downcast_mut::<crate::misc::A11yService>())
             .map(crate::misc::A11yService::sync_from_settings)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let stale = self
+            .a11y
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|a11y| {
+                std::mem::take(
+                    &mut a11y
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .drop_connection_node,
+                )
+            });
+        if stale {
+            self.drop_accessibility_connection_node();
+        }
+        deliveries
     }
 
     /// `ActivityThread.handleReceiver` for every manifest `<receiver>` a

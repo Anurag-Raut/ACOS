@@ -564,6 +564,7 @@ impl Default for NotificationsModule {
 /// The `INotificationManager` face, over the shared store.
 pub struct NotificationsService {
     store: Arc<Mutex<NotificationStore>>,
+    a11y: Option<Arc<Mutex<crate::misc::A11yState>>>,
 }
 
 impl NotificationsService {
@@ -633,6 +634,7 @@ impl ServiceObject for NotificationsService {
         };
         let int =
             |index: usize| -> i32 { args.get(index).and_then(WireValue::as_int).unwrap_or(0) };
+        let mut event_deliveries = Vec::new();
         let reply = match method.name.as_str() {
             // `enqueueNotificationWithTag(String pkg, String opPkg, String tag,
             //  int id, Notification notification, int userId)`
@@ -649,6 +651,7 @@ impl ServiceObject for NotificationsService {
                         detail: "arg 4 is the android.app.Notification payload".into(),
                     })?;
                 let facts = decode_notification(payload)?;
+                let package_for_event = package.clone();
                 let mut store = self.store();
                 // The gate is per package: a notification posted for a package
                 // other than the session's app is judged by that app's state,
@@ -675,6 +678,27 @@ impl ServiceObject for NotificationsService {
                     content_sender: facts.content_sender,
                     foreground_service: facts.flags & FLAG_FOREGROUND_SERVICE != 0,
                 });
+                drop(store);
+                if let Some(a11y) = &self.a11y {
+                    let mut a11y = a11y
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if a11y.enabled {
+                        let time = crate::misc::A11yState::uptime_ms();
+                        let verdict = crate::a11y_event::relay_notification(
+                            &mut a11y,
+                            &package_for_event,
+                            payload,
+                            time,
+                        );
+                        a11y.record_event_outcome(
+                            crate::a11y_event::TYPE_NOTIFICATION_STATE_CHANGED,
+                            time,
+                            verdict.dropped_by,
+                        );
+                        event_deliveries.extend(verdict.delivery);
+                    }
+                }
                 Vec::new()
             }
             // `cancelNotificationWithTag(String pkg, String opPkg, String tag,
@@ -850,7 +874,7 @@ impl ServiceObject for NotificationsService {
         };
         Ok(CallResult {
             reply,
-            deliveries: Vec::new(),
+            deliveries: event_deliveries,
         })
     }
 }
@@ -918,9 +942,11 @@ impl Module for NotificationsModule {
         // reaches `call`; the descriptor is the one `core` registered, which is
         // what makes the takeover an overwrite `end_scope` restores.
         let service_store = Arc::clone(&store);
+        let service_a11y = host.accessibility_state();
         host.register(SERVICE_NAME, DESCRIPTOR, move |_wiring| {
             Box::new(NotificationsService {
                 store: Arc::clone(&service_store),
+                a11y: service_a11y.clone(),
             }) as Box<dyn ServiceObject>
         });
         self.store = Some(store);
@@ -1310,6 +1336,7 @@ mod tests {
     fn get_notification_delegate_returns_null_string() {
         let mut svc = NotificationsService {
             store: Arc::new(Mutex::new(NotificationStore::new("com.example.app"))),
+            a11y: None,
         };
         let method = acos_aidl::MethodInfo {
             code: 139,
@@ -1335,6 +1362,7 @@ mod tests {
     fn set_notification_delegate_round_trips_through_get() {
         let mut svc = NotificationsService {
             store: Arc::new(Mutex::new(NotificationStore::new("com.example.app"))),
+            a11y: None,
         };
         let get = acos_aidl::lookup_by_name(DESCRIPTOR, "getNotificationDelegate")
             .expect("AIDL getNotificationDelegate");

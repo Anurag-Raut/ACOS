@@ -1,0 +1,28 @@
+version: 1
+name: negative-a11y-overlay-no-token
+description: >-
+  The claim that an accessibility overlay window was added from an activity
+  context must never pass: that context holds no accessibility overlay token, so
+  the window manager refuses the add and the app sees BadTokenException.
+app: fixtures/build/apps/a11y-bubble.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 1024, wall_ms: 120000}
+services:
+  - id: accessibility
+    profile: real
+    config:
+      enable: []
+steps:
+  - launch: {activity: dev.acos.fixtures.a11ybubble/.MainActivity, clear_state: true}
+  - tap: {selector: {id: add_no_token}}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "no_token added=true"}
+      timeout_ms: 10000

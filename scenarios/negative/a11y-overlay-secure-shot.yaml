@@ -1,0 +1,49 @@
+version: 1
+name: negative-a11y-overlay-secure-shot
+description: >-
+  The claim that a screenshot taken over a FLAG_SECURE activity succeeded must
+  never pass: the request is refused with the secure-window code.
+app: fixtures/build/apps/a11y-target.apk
+extra_apks:
+  - fixtures/build/apps/a11y-bubble.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 1536, wall_ms: 240000}
+services:
+  - id: accessibility
+    profile: real
+    config:
+      enable: []
+steps:
+  - launch: {activity: dev.acos.fixtures.a11ytarget/.MainActivity, clear_state: true}
+  - service_ctl:
+      module: accessibility
+      op: enable
+      args: {"services": ["dev.acos.fixtures.a11ybubble/.BubbleService"]}
+  - assert_log:
+      tag: ACOSOVL
+      patterns:
+        - "connected class=BubbleService"
+        - "bubble_added type=2032 token=set"
+      timeout_ms: 90000
+  - tap: {selector: {id: open_secure}}
+  - wait_for: {selector: {text: {exact: "secure-target"}}, timeout_ms: 30000}
+  - wait: {ms: 1500}
+  - tap: {x: 120, y: 508, settle: content, settle_timeout_ms: 8000, expect_change: false}
+  - assert_log:
+      tag: ACOSOVL
+      patterns:
+        - "bubble_tap"
+        - "screenshot status=6"
+      timeout_ms: 60000
+  - assert_log:
+      tag: ACOSOVL
+      patterns:
+        - "screenshot status=0"
+      timeout_ms: 20000

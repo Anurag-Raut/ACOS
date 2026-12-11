@@ -34,16 +34,11 @@ pub type SessionId = u64;
 /// Default primary task id (matches `acos_services::atms::ActivityRecord::task_id`).
 pub const DEFAULT_TASK_ID: i32 = 10;
 
-/// `IWindowSession.ADD_OKAY`.
 pub const ADD_OKAY: i32 = 0;
-/// `ADD_BAD_APP_TOKEN`.
-pub const ADD_BAD_APP_TOKEN: i32 = 1;
-/// `ADD_BAD_SUBWINDOW_TOKEN`.
-pub const ADD_BAD_SUBWINDOW_TOKEN: i32 = 2;
-/// `ADD_NOT_APP_TOKEN`.
-pub const ADD_NOT_APP_TOKEN: i32 = 3;
-/// `ADD_DUPLICATE_ADD`.
-pub const ADD_DUPLICATE_ADD: i32 = 5;
+pub const ADD_BAD_APP_TOKEN: i32 = -1;
+pub const ADD_BAD_SUBWINDOW_TOKEN: i32 = -2;
+pub const ADD_NOT_APP_TOKEN: i32 = -3;
+pub const ADD_DUPLICATE_ADD: i32 = -5;
 
 /// `IWindowSession.RELAYOUT_RES_FIRST_TIME`.
 pub const RELAYOUT_RES_FIRST_TIME: i32 = 1;

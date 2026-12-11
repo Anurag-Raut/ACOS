@@ -223,6 +223,7 @@ pub fn serve_with_control(
             write_tagged(peer, &conns, flushed, &mut outcome, dbg);
             let ticked = peer.tick();
             write_tagged(peer, &conns, ticked, &mut outcome, dbg);
+            drain_spawns(peer, spawns.as_mut(), &mut outcome);
             if let Some(notify) = change {
                 notify();
             }
@@ -235,6 +236,7 @@ pub fn serve_with_control(
             write_tagged(peer, &conns, flushed, &mut outcome, dbg);
             let ticked = peer.tick();
             write_tagged(peer, &conns, ticked, &mut outcome, dbg);
+            drain_spawns(peer, spawns.as_mut(), &mut outcome);
             if let Some(notify) = change {
                 notify();
             }
@@ -266,6 +268,17 @@ pub fn serve_with_control(
                                 libc::SOL_SOCKET,
                                 libc::SO_RCVTIMEO,
                                 &tv as *const _ as *const libc::c_void,
+                                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+                            );
+                            let send_tv = libc::timeval {
+                                tv_sec: 5,
+                                tv_usec: 0,
+                            };
+                            libc::setsockopt(
+                                fd,
+                                libc::SOL_SOCKET,
+                                libc::SO_SNDTIMEO,
+                                &send_tv as *const _ as *const libc::c_void,
                                 std::mem::size_of::<libc::timeval>() as libc::socklen_t,
                             );
                         }
@@ -330,7 +343,15 @@ pub fn serve_with_control(
                     if e.kind() == io::ErrorKind::UnexpectedEof
                         || e.kind() == io::ErrorKind::ConnectionReset =>
                 {
-                    close_conn(peer, &mut conns, index - 1, &mut outcome);
+                    drop_conn(
+                        peer,
+                        &mut conns,
+                        &mut fds,
+                        base,
+                        index - 1,
+                        &mut index,
+                        &mut outcome,
+                    );
                     continue;
                 }
                 Err(e)
@@ -341,7 +362,15 @@ pub fn serve_with_control(
                 }
                 Err(e) => {
                     eprintln!("acos-binder-peer: read_frame: {e}");
-                    close_conn(peer, &mut conns, index - 1, &mut outcome);
+                    drop_conn(
+                        peer,
+                        &mut conns,
+                        &mut fds,
+                        base,
+                        index - 1,
+                        &mut index,
+                        &mut outcome,
+                    );
                     continue;
                 }
             };
@@ -375,7 +404,15 @@ pub fn serve_with_control(
                         let refusal = refuse_frame(frame.code, &reason);
                         let _ = write_frame(conns[index - 1].fd, &refusal);
                         close_frame_fds(&refusal);
-                        close_conn(peer, &mut conns, index - 1, &mut outcome);
+                        drop_conn(
+                            peer,
+                            &mut conns,
+                            &mut fds,
+                            base,
+                            index - 1,
+                            &mut index,
+                            &mut outcome,
+                        );
                         continue;
                     }
                 },
@@ -407,52 +444,35 @@ pub fn serve_with_control(
             if dbg {
                 eprintln!("peer-trace: process {tag}: handle -> {} frames", outs.len());
             }
-            for (dest, out) in outs {
-                let Some(target_fd) = conns.iter().find(|c| c.tag == Some(dest)).map(|c| c.fd)
-                else {
-                    outcome.unroutable += 1;
-                    eprintln!(
-                        "acos-binder-peer: UNSUPPORTED_ANDROID_API: delivery to process {dest} \
-                         dropped (no such connection)"
-                    );
-                    close_frame_fds(&out);
-                    continue;
-                };
-                let mut out = out;
-                peer.stamp_sender(&mut out);
-                if let Err(e) = write_frame(target_fd, &out) {
-                    eprintln!(
-                        "peer-trace: write_frame FAILED for process {dest}: {e} \
-                         (ty={} seq={} code={})",
-                        out.ty, out.seq, out.code
-                    );
-                    close_frame_fds(&out);
-                    close_conn(peer, &mut conns, index - 1, &mut outcome);
-                    break;
-                }
-                outcome.frames_out += 1;
-                if out.ty == crate::protocol::F_DEATH {
-                    outcome.deaths += 1;
-                }
-                if dbg {
-                    eprintln!(
-                        "peer-trace: process {dest}: out ty={} seq={} code={} data={} offs={}",
-                        out.ty,
-                        out.seq,
-                        out.code,
-                        out.data.len(),
-                        out.offs.len()
-                    );
-                }
-                close_frame_fds(&out);
-            }
+            deliver_outs(
+                peer,
+                &mut conns,
+                &mut fds,
+                base,
+                &mut index,
+                outs,
+                &mut outcome,
+                dbg,
+            );
             let _ = std::io::stderr().flush();
         }
     }
 }
 
-/// Write frames the peer produced outside a frame turn (the idle tick) to the
-/// connection their tag names.
+fn drain_spawns(peer: &mut Peer, spawns: Option<&mut SpawnSink<'_>>, outcome: &mut ServeOutcome) {
+    let Some(sink) = spawns else {
+        return;
+    };
+    for request in peer.take_spawn_requests() {
+        outcome.spawns_requested += 1;
+        eprintln!(
+            "acos-binder-peer: {} needs a process for {} ({})",
+            request.package, request.component, request.reason
+        );
+        sink(request);
+    }
+}
+
 fn write_tagged(
     peer: &mut Peer,
     conns: &[Conn],
@@ -518,6 +538,77 @@ fn resolve_tag(peer: &mut Peer, conn: &mut Conn, frame: &Frame) -> Result<u32, T
 }
 
 /// Close one connection and drop what its process owned.
+fn drop_conn(
+    peer: &mut Peer,
+    conns: &mut Vec<Conn>,
+    fds: &mut Vec<libc::pollfd>,
+    base: usize,
+    position: usize,
+    index: &mut usize,
+    outcome: &mut ServeOutcome,
+) {
+    close_conn(peer, conns, position, outcome);
+    if base + position < fds.len() {
+        fds.remove(base + position);
+    }
+    if position < *index {
+        *index -= 1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deliver_outs(
+    peer: &mut Peer,
+    conns: &mut Vec<Conn>,
+    fds: &mut Vec<libc::pollfd>,
+    base: usize,
+    index: &mut usize,
+    outs: Vec<(u32, crate::protocol::Frame)>,
+    outcome: &mut ServeOutcome,
+    dbg: bool,
+) {
+    for (dest, out) in outs {
+        let Some(target_fd) = conns.iter().find(|c| c.tag == Some(dest)).map(|c| c.fd) else {
+            outcome.unroutable += 1;
+            eprintln!(
+                "acos-binder-peer: UNSUPPORTED_ANDROID_API: delivery to process {dest} \
+                 dropped (no such connection)"
+            );
+            close_frame_fds(&out);
+            continue;
+        };
+        let mut out = out;
+        peer.stamp_sender(&mut out);
+        if let Err(e) = write_frame(target_fd, &out) {
+            eprintln!(
+                "peer-trace: write_frame FAILED for process {dest}: {e} \
+                 (ty={} seq={} code={})",
+                out.ty, out.seq, out.code
+            );
+            close_frame_fds(&out);
+            if let Some(position) = conns.iter().position(|c| c.tag == Some(dest)) {
+                drop_conn(peer, conns, fds, base, position, index, outcome);
+            }
+            continue;
+        }
+        outcome.frames_out += 1;
+        if out.ty == crate::protocol::F_DEATH {
+            outcome.deaths += 1;
+        }
+        if dbg {
+            eprintln!(
+                "peer-trace: process {dest}: out ty={} seq={} code={} data={} offs={}",
+                out.ty,
+                out.seq,
+                out.code,
+                out.data.len(),
+                out.offs.len()
+            );
+        }
+        close_frame_fds(&out);
+    }
+}
+
 fn close_conn(peer: &mut Peer, conns: &mut Vec<Conn>, index: usize, outcome: &mut ServeOutcome) {
     let conn = conns.remove(index);
     unsafe { libc::close(conn.fd) };
@@ -602,4 +693,121 @@ pub fn refuse_frame(tag: u32, reason: &TagRefusal) -> Frame {
     );
     f.code = tag;
     f
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{read_frame, Frame, F_TXN};
+
+    fn pair() -> (RawFd, RawFd) {
+        let mut fds = [0 as RawFd; 2];
+        let rc = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0);
+        (fds[0], fds[1])
+    }
+
+    fn frame(seq: u32) -> Frame {
+        Frame::plain(F_TXN, seq, 1, 0, 0, vec![seq as u8; 16])
+    }
+
+    #[test]
+    fn a_write_failure_to_one_destination_still_delivers_the_others_and_keeps_the_poll_set_aligned()
+    {
+        let mut peer = Peer::new();
+        let (host0, guest0) = pair();
+        let (host1, guest1) = pair();
+        let (host2, guest2) = pair();
+        let mut conns = vec![
+            Conn {
+                fd: host0,
+                tag: Some(0),
+                name: String::new(),
+                pid: 0,
+            },
+            Conn {
+                fd: host1,
+                tag: Some(1),
+                name: String::new(),
+                pid: 0,
+            },
+            Conn {
+                fd: host2,
+                tag: Some(2),
+                name: String::new(),
+                pid: 0,
+            },
+        ];
+        let base = 1;
+        let mut fds: Vec<libc::pollfd> = std::iter::once(libc::pollfd {
+            fd: -1,
+            events: 0,
+            revents: 0,
+        })
+        .chain(conns.iter().map(|c| libc::pollfd {
+            fd: c.fd,
+            events: libc::POLLIN,
+            revents: 0,
+        }))
+        .collect();
+        unsafe { libc::close(guest1) };
+        let mut outcome = ServeOutcome::default();
+        let mut index = 3;
+        let outs = vec![
+            (2, frame(1)),
+            (1, frame(2)),
+            (0, frame(3)),
+            (1, frame(4)),
+            (2, frame(5)),
+        ];
+        let started = std::time::Instant::now();
+        deliver_outs(
+            &mut peer,
+            &mut conns,
+            &mut fds,
+            base,
+            &mut index,
+            outs,
+            &mut outcome,
+            false,
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+
+        assert_eq!(
+            conns.iter().map(|c| c.tag).collect::<Vec<_>>(),
+            vec![Some(0), Some(2)]
+        );
+        assert_eq!(fds.len(), base + conns.len());
+        for (position, conn) in conns.iter().enumerate() {
+            assert_eq!(
+                fds[base + position].fd,
+                conn.fd,
+                "poll entry {position} follows its connection"
+            );
+        }
+        assert_eq!(index, 2);
+        assert_eq!(outcome.frames_out, 3);
+        assert_eq!(
+            outcome.unroutable, 1,
+            "the later frame for the closed process is dropped"
+        );
+        assert_eq!(outcome.closed, 1);
+
+        assert_eq!(read_frame(guest2).expect("first frame for 2").seq, 1);
+        assert_eq!(read_frame(guest2).expect("last frame for 2").seq, 5);
+        assert_eq!(read_frame(guest0).expect("frame for 0").seq, 3);
+        unsafe {
+            libc::close(guest0);
+            libc::close(guest2);
+            libc::close(host0);
+            libc::close(host2);
+        }
+    }
 }

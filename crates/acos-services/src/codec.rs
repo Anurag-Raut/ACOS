@@ -86,16 +86,13 @@ pub fn read_args_override(
         ("android.content.pm.IPackageManager", IPACKAGE_MANAGER_NOTIFY_DEX_LOAD) => {
             Ok(Some(read_notify_dex_load(parcel)?))
         }
-        // ADR-0029: `sendAccessibilityEvent(AccessibilityEvent, int)` is
-        // oneway. The event parcel has no codec (it nests a record list), and
-        // the module only needs the type: `isSealed` then `eventType` are the
-        // first two ints of `AccessibilityEvent.writeToParcel`. Consume the
-        // rest opaquely so the event is recorded instead of rejected.
         ("android.view.accessibility.IAccessibilityManager", 2) => {
-            let _sealed = parcel.read_int32()?;
-            let event_type = parcel.read_int32()?;
-            skip_remaining(parcel);
-            Ok(Some(vec![Value::Int(event_type), Value::Long(0)]))
+            let (event_type, event_time, bytes) = crate::a11y_event::read_send_args(parcel)?;
+            Ok(Some(vec![
+                Value::Int(event_type),
+                Value::Long(event_time),
+                Value::ByteArray(bytes),
+            ]))
         }
         // K2: `ParceledListSlice<NotificationChannel>` is the last argument of
         // the notification create calls. Decode it with the real
