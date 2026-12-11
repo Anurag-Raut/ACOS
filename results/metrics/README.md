@@ -8,36 +8,33 @@ committed"); the cited `.md` reports are the record.
 Per-release snapshots: [`v0.3.0`](v0.3.0.md) · [`v0.4.0`](v0.4.0.md) · [`v0.4.1`](v0.4.1.md) ·
 [`v0.6.3`](v0.6.3.md) · [`v0.6.4`](v0.6.4.md)
 
-## Latest comparison: stock emulator vs Waydroid vs ACOS
+## Latest comparison: stock emulator vs ACOS
 
 - **Stock Android Emulator (Measured):** [`results/handoff/METRICS-REFRESH/REPORT.md`](../handoff/METRICS-REFRESH/REPORT.md) §5
   (2026-12-09 `run-emubench.sh` rerun; raw `emubench-2026-12-09.json` archived outside git;
   emulator 35.6.11.0, API 34 x86_64 `google_apis`, 2048 MiB / 4 vCPU, SwiftShader, KVM; median of ≥5 reps,
   except N=2 where 3 of 5 reps succeeded and 2 failed with `raw screencap short`, and idle CPU (`n=3`)).
-- **Waydroid (Architectural Reference — not emubench-measured on this host):** no Waydroid benchmark
-  artifact exists in the repo (Waydroid appears only as the source of the Mesa/minigbm GPU method,
-  `results/handoff/GPUSPIKE/README.md`). Its cells describe the architecture only; no number is given.
 - **ACOS (Measured):** [`results/handoff/METRICS-REFRESH/REPORT.md`](../handoff/METRICS-REFRESH/REPORT.md) §3
   (`origin/main` `c5baf3c9d` arm of the 2026-12-09 interleaved A/B vs `v0.4.1`, release build, 3 interleaved reps;
   strict = median of per-rep p50s, fast M4/M6/M8 = ADR-0028 5%-trimmed mean `n=120`; `m9_apk_ready_ms` from
   `install` phase `n=5`).
 
-| # | Metric | Stock emulator (measured, 2026-12-09) | Waydroid (architectural ref) | ACOS (measured, `main` `c5baf3c9d`) |
-|---:|---|---:|---|---:|
-| 1 | Cold boot → first app frame | 13880.7 ms (`REPORT.md` §5.1) | full Android userspace boot in an LXC container — not measured | 4132.80 ms (`m3_cold_start_ms`, noisy cold phase; `REPORT.md` §3.2) |
-| 2 | Warm launch → settled tree (strict) / fast settle | 4736.7 ms / no fast-settle route (`REPORT.md` §5.1) | `am start` + `uiautomator` route, as the emulator — not measured | 301.19 ms / 157.24 ms (`REPORT.md` §3.1–3.2) |
-| 3 | Install → APK ready | 1158.2 ms (`adb install`, first install; `REPORT.md` §5.1) | `pm install` + dexopt inside the container — not measured | 10.0 ms (`m9_apk_ready_ms`, 10 ms granularity, `n=5`; cold scratch 3640 ms; `REPORT.md` §3.2) |
-| 4 | Tap → settled, counter (strict / fast) | 1931.7 ms / — (`REPORT.md` §5.1) | not measured | 477.80 ms / 25.22 ms (`REPORT.md` §3.1–3.2) |
-| 5 | Tap → settled, form (strict / fast) | 1942.0 ms / — (`REPORT.md` §5.1) | not measured | 464.19 ms / 26.81 ms (`REPORT.md` §3.1–3.2) |
-| 6 | UI tree read (strict / fast) | 1930.1 ms (`uiautomator dump`) / — (`REPORT.md` §5.1) | not measured | 41.61 ms / 0.51 ms (`REPORT.md` §3.2) |
-| 7 | Fresh PNG screenshot | 551.9 ms (`screencap -p`; `REPORT.md` §5.1) | not measured | 11.43 ms (`REPORT.md` §3.2) |
-| 8 | Reset → first correct screen (strict / fast) | 453.0 ms / — (`REPORT.md` §5.1) | not measured | 321.50 ms / 182.64 ms (`REPORT.md` §3.1–3.2) |
-| 9 | N=1 memory: PSS / anon+shmem | 3617.0 / 3570.1 MiB (`REPORT.md` §5.1) | one full Android system per container — not measured | 264.26 / 59.35 MiB (`m1_idle_pss_mib` / `m1_idle_mem_mib`); per-session N=1 244.68 / 57.56 MiB (`REPORT.md` §3.2) |
-| 10 | Multi-N memory per instance: PSS / anon+shmem | N=2 3502.2 MiB (`n=3/5`), N=4 3437.2 MiB (mean PSS per instance, throughput run); anon+shmem 3481.0 / 3431.9 MiB/instance (`REPORT.md` §5.1) | not measured | N=5 78.75 / 56.57 MiB; N=10 57.56 / 56.30 MiB per session (`REPORT.md` §3.2) |
-| 11 | Idle CPU N=1 / N=5 / N=10 (% of one core, total) | 14.40 % / not measured (owner limit N≤4) / not measured (`REPORT.md` §5.1) | not measured | 0.266 % / 1.121 % / 1.994 % (`REPORT.md` §3.2) |
-| 12 | Verified tasks / GiB-min | 2.54 (`N=4`, `n=5`, its best point; `REPORT.md` §5.1) | not measured | not re-measured (`run-suite.sh` W52 pins Nov APK sha256s; held-daemon P5 N=10 loop: 912.31 `s3c` / 459.30 `net` tasks/GiB-min, 50/50 verified, 0 false passes; `REPORT.md` §4) |
-| 13 | Isolation / privileges | full KVM VM per instance; needs `/dev/kvm` | LXC container sharing the host kernel; needs the binder kernel driver and root for setup | unprivileged `bwrap` (user/mount/pid/net namespaces, seccomp, Landlock); no root, no kernel modules (`acos-sandbox`) |
-| 14 | Unused module overhead | n/a — the stock image boots every system service | n/a — full Android system image | 0 ms / 0 MiB for `off` modules (`v0.6.4-NOTES.md` invariant; declared budgets in `docs/MODULES.md`) |
+| # | Metric | Stock emulator (measured, 2026-12-09) | ACOS (measured, `main` `c5baf3c9d`) |
+|---:|---|---:|---:|
+| 1 | Cold boot → first app frame | 13880.7 ms (`REPORT.md` §5.1) | 4132.80 ms (`m3_cold_start_ms`, noisy cold phase; `REPORT.md` §3.2) |
+| 2 | Warm launch → settled tree (strict) / fast settle | 4736.7 ms / no fast-settle route (`REPORT.md` §5.1) | 301.19 ms / 157.24 ms (`REPORT.md` §3.1–3.2) |
+| 3 | Install → APK ready | 1158.2 ms (`adb install`, first install; `REPORT.md` §5.1) | 10.0 ms (`m9_apk_ready_ms`, 10 ms granularity, `n=5`; cold scratch 3640 ms; `REPORT.md` §3.2) |
+| 4 | Tap → settled, counter (strict / fast) | 1931.7 ms / — (`REPORT.md` §5.1) | 477.80 ms / 25.22 ms (`REPORT.md` §3.1–3.2) |
+| 5 | Tap → settled, form (strict / fast) | 1942.0 ms / — (`REPORT.md` §5.1) | 464.19 ms / 26.81 ms (`REPORT.md` §3.1–3.2) |
+| 6 | UI tree read (strict / fast) | 1930.1 ms (`uiautomator dump`) / — (`REPORT.md` §5.1) | 41.61 ms / 0.51 ms (`REPORT.md` §3.2) |
+| 7 | Fresh PNG screenshot | 551.9 ms (`screencap -p`; `REPORT.md` §5.1) | 11.43 ms (`REPORT.md` §3.2) |
+| 8 | Reset → first correct screen (strict / fast) | 453.0 ms / — (`REPORT.md` §5.1) | 321.50 ms / 182.64 ms (`REPORT.md` §3.1–3.2) |
+| 9 | N=1 memory: PSS / anon+shmem | 3617.0 / 3570.1 MiB (`REPORT.md` §5.1) | 264.26 / 59.35 MiB (`m1_idle_pss_mib` / `m1_idle_mem_mib`); per-session N=1 244.68 / 57.56 MiB (`REPORT.md` §3.2) |
+| 10 | Multi-N memory per instance: PSS / anon+shmem | N=2 3502.2 MiB (`n=3/5`), N=4 3437.2 MiB (mean PSS per instance, throughput run); anon+shmem 3481.0 / 3431.9 MiB/instance (`REPORT.md` §5.1) | N=5 78.75 / 56.57 MiB; N=10 57.56 / 56.30 MiB per session (`REPORT.md` §3.2) |
+| 11 | Idle CPU N=1 / N=5 / N=10 (% of one core, total) | 14.40 % / not measured (owner limit N≤4) / not measured (`REPORT.md` §5.1) | 0.266 % / 1.121 % / 1.994 % (`REPORT.md` §3.2) |
+| 12 | Verified tasks / GiB-min | 2.54 (`N=4`, `n=5`, its best point; `REPORT.md` §5.1) | not re-measured (`run-suite.sh` W52 pins Nov APK sha256s; held-daemon P5 N=10 loop: 912.31 `s3c` / 459.30 `net` tasks/GiB-min, 50/50 verified, 0 false passes; `REPORT.md` §4) |
+| 13 | Isolation / privileges | full KVM VM per instance; needs `/dev/kvm` | unprivileged `bwrap` (user/mount/pid/net namespaces, seccomp, Landlock); no root, no kernel modules (`acos-sandbox`) |
+| 14 | Unused module overhead | n/a — the stock image boots every system service | 0 ms / 0 MiB for `off` modules (`v0.6.4-NOTES.md` invariant; declared budgets in `docs/MODULES.md`) |
 
 Emulator gate result on `origin/main` (`c5baf3c9d` vs 2026-12-09 `emubench`, [`METRICS-REFRESH`](../handoff/METRICS-REFRESH/REPORT.md) §5.2): **12/12 metrics compared, 0 worse for ACOS** (11/12 freshly measured on both sides; row 12 `Verified tasks / GiB-minute` used `emu_gate.py`'s built-in W52 fallback `62.84` because `run-suite.sh` is pinned to Nov APK hashes).
 
@@ -92,5 +89,4 @@ Every new release `vX.Y.Z` must, in its release PR:
 3. If the A/B timing gate was not re-run, write
    `inherited from <last gated release> (not re-run; …)` — never copy old numbers as new ones.
 4. If the emulator baseline is re-measured (host, kernel, emulator or image changed), update the
-   emulator column and its source. Waydroid stays "architectural reference" until a measured artifact
-   exists in the repo.
+   emulator column and its source.
