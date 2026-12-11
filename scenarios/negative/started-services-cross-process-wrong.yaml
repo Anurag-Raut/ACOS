@@ -1,0 +1,57 @@
+# Negative control for scenarios/started-services-cross-process.yaml: the same run, but the scenario
+# claims the first onStartCommand carried startId 2 (and redelivery flags). AOSP's first start of a
+# new ServiceRecord is startId 1 with flags 0, and ACOS follows it, so the run must FAIL with
+# ASSERTION_FAILED, never pass.
+version: 1
+name: started-services-cross-process-wrong
+description: >-
+  proc-a starts proc-b's service, asserting the first onStartCommand carried startId 2. Must fail
+  with ASSERTION_FAILED: the first start of a service is startId 1.
+app: fixtures/build/apps/proc-a.apk
+extra_apks:
+  - fixtures/build/apps/proc-b.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+services:
+  - id: core
+    profile: real
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 1024
+  wall_ms: 240000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.proca/.ProcAActivity
+      clear_state: true
+  - assert_text:
+      selector: {id: start_svc_b}
+      text: {exact: "Start svc B"}
+      timeout_ms: 20000
+  - tap:
+      selector: {id: start_svc_b}
+  - assert_log:
+      since_previous_step: false
+      timeout_ms: 60000
+      ordered: true
+      patterns:
+        - '^ACOSPROBE a start-svc-b => dev\.acos\.fixtures\.procb/\.StartedService$'
+        - '^ACOSPROBE b process-start pid=[1-9][0-9]* pkg=dev\.acos\.fixtures\.procb$'
+        - '^ACOSPROBE b started-create pid=[1-9][0-9]*$'
+        - '^ACOSPROBE b started-command id=1 flags=0 cmd=hello pid=[1-9][0-9]*$'
+  - assert_log:
+      since_previous_step: false
+      timeout_ms: 5000
+      patterns:
+        - '^ACOSPROBE b started-command id=2 flags=1 cmd=hello pid=[1-9][0-9]*$'
