@@ -1094,10 +1094,6 @@ static int send_frame(uint32_t type, uint32_t seq, uint32_t code, uint32_t flags
     // (`--unshare-pid`) and its euid is the sandbox uid, so the peer derives the
     // caller from the accepted socket and the activity manager instead; these
     // fields are evidence/diagnostics, never the peer's source of truth.
-    // v4: this driver's own identity. The guest's `getpid()` is namespace-local
-    // (`--unshare-pid`) and its euid is the sandbox uid, so the peer derives the
-    // caller from the accepted socket and the activity manager instead; these
-    // fields are evidence/diagnostics, never the peer's source of truth.
     h.sender_pid = (uint32_t)getpid();
     h.sender_euid = (uint32_t)geteuid();
     if (dsize > E3G_MAX_TXN || osize > E3G_MAX_TXN || dsize + osize > E3G_MAX_TXN) {

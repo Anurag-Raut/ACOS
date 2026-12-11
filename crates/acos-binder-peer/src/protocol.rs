@@ -599,7 +599,9 @@ fn close_fds(fds: &[RawFd]) {
     }
 }
 
+/// Close the descriptors a frame carries.
 ///
+/// Frames own their descriptors: [`read_frame`] receives a copy through
 /// `SCM_RIGHTS`, and [`crate::peer::frame_from_parcel`] duplicates the ones a
 /// reply `Parcel` owns (the parcel is dropped long before `write_frame` runs).
 /// Call this once the frame has been handled/written, or the peer leaks one fd
