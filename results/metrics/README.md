@@ -13,7 +13,7 @@ Per-release snapshots: [`v0.3.0`](v0.3.0.md) · [`v0.4.0`](v0.4.0.md) · [`v0.4.
 - **Stock Android Emulator (Measured):** [`results/handoff/METRICS-REFRESH/REPORT.md`](../handoff/METRICS-REFRESH/REPORT.md) §5
   (2026-12-09 `run-emubench.sh` rerun; raw `emubench-2026-12-09.json` archived outside git;
   emulator 35.6.11.0, API 34 x86_64 `google_apis`, 2048 MiB / 4 vCPU, SwiftShader, KVM; median of ≥5 reps,
-  except N=2 where 3 of 5 reps succeeded and 2 failed with `raw screencap short`).
+  except N=2 where 3 of 5 reps succeeded and 2 failed with `raw screencap short`, and idle CPU (`n=3`)).
 - **Waydroid (Architectural Reference — not emubench-measured on this host):** no Waydroid benchmark
   artifact exists in the repo (Waydroid appears only as the source of the Mesa/minigbm GPU method,
   `results/handoff/GPUSPIKE/README.md`). Its cells describe the architecture only; no number is given.
@@ -33,7 +33,7 @@ Per-release snapshots: [`v0.3.0`](v0.3.0.md) · [`v0.4.0`](v0.4.0.md) · [`v0.4.
 | 7 | Fresh PNG screenshot | 551.9 ms (`screencap -p`; `REPORT.md` §5.1) | not measured | 11.43 ms (`REPORT.md` §3.2) |
 | 8 | Reset → first correct screen (strict / fast) | 453.0 ms / — (`REPORT.md` §5.1) | not measured | 321.50 ms / 182.64 ms (`REPORT.md` §3.1–3.2) |
 | 9 | N=1 memory: PSS / anon+shmem | 3617.0 / 3570.1 MiB (`REPORT.md` §5.1) | one full Android system per container — not measured | 264.26 / 59.35 MiB (`m1_idle_pss_mib` / `m1_idle_mem_mib`); per-session N=1 244.68 / 57.56 MiB (`REPORT.md` §3.2) |
-| 10 | Multi-N memory per instance: PSS / anon+shmem | N=2 3502.2 MiB (`n=3/5`), N=4 3437.2 MiB (mean PSS per instance, throughput run); anon+shmem ~3481 / ~3432 MiB/instance (`REPORT.md` §5.1) | not measured | N=5 78.75 / 56.57 MiB; N=10 57.56 / 56.30 MiB per session (`REPORT.md` §3.2) |
+| 10 | Multi-N memory per instance: PSS / anon+shmem | N=2 3502.2 MiB (`n=3/5`), N=4 3437.2 MiB (mean PSS per instance, throughput run); anon+shmem 3481.0 / 3431.9 MiB/instance (`REPORT.md` §5.1) | not measured | N=5 78.75 / 56.57 MiB; N=10 57.56 / 56.30 MiB per session (`REPORT.md` §3.2) |
 | 11 | Idle CPU N=1 / N=5 / N=10 (% of one core, total) | 14.40 % / not measured (owner limit N≤4) / not measured (`REPORT.md` §5.1) | not measured | 0.266 % / 1.121 % / 1.994 % (`REPORT.md` §3.2) |
 | 12 | Verified tasks / GiB-min | 2.54 (`N=4`, `n=5`, its best point; `REPORT.md` §5.1) | not measured | not re-measured (`run-suite.sh` W52 pins Nov APK sha256s; held-daemon P5 N=10 loop: 912.31 `s3c` / 459.30 `net` tasks/GiB-min, 50/50 verified, 0 false passes; `REPORT.md` §4) |
 | 13 | Isolation / privileges | full KVM VM per instance; needs `/dev/kvm` | LXC container sharing the host kernel; needs the binder kernel driver and root for setup | unprivileged `bwrap` (user/mount/pid/net namespaces, seccomp, Landlock); no root, no kernel modules (`acos-sandbox`) |
@@ -52,8 +52,8 @@ verified).
 | Cold start `m3` (ms) | 4148.25 | 4087.76 | 4079.06 | inh. | inh. | 4132.80 |
 | Warm launch strict / fast (ms) | 288.4¹ / 143.59 | 287.33 / 148.50 | 300.61 / 147.48 | inh. | inh. | 301.19 / 157.24 |
 | Install → APK ready (ms) | 10.0 | 0.0 | 10.0 | inh. | inh. | 10.0 |
-| Tap counter strict / fast (ms) | 949.2¹ / 24.93 | 953.78 / 24.76 | 947.50 / 24.80 | inh. | inh. | 477.80 / 25.22 |
-| Tap form strict / fast (ms) | 920.0¹ / 29.60 | 924.52 / 29.16 | 923.91 / 29.64 | inh. | inh. | 464.19 / 26.81 |
+| Tap counter strict / fast (ms) | 949.2¹ / 24.93 | 953.78 / 24.76 | 947.50 / 24.80 | inh. | inh. | 477.80¹⁰ / 25.22 |
+| Tap form strict / fast (ms) | 920.0¹ / 29.60 | 924.52 / 29.16 | 923.91 / 29.64 | inh. | inh. | 464.19¹⁰ / 26.81 |
 | UI tree strict / fast (ms) | 41.4¹ / 0.627 | 41.64 / 0.61 | 41.65 / 0.63 | inh. | inh. | 41.61 / 0.51 |
 | Screenshot (ms) | 11.7¹ | 11.99 | 12.13 | inh. | inh. | 11.43 |
 | Reset strict / fast (ms) | 308.8¹ / 185.46 | 332.94 / 185.09 | 337.76 / 189.73 | inh. | inh. | 321.50 / 182.64 |
@@ -78,6 +78,7 @@ verified).
 7. `core` + 31 attachable modules per `docs/MODULES.md`.
 8. `git ls-tree -r --name-only c5baf3c9d scenarios | grep -c '\.yaml$'` = 274.
 9. 11/12 metrics freshly measured on both sides; row 12 used `emu_gate.py`'s W52 fallback `62.84` (`REPORT.md` §5.2).
+10. Strict tap ~50% faster because guest ripples switched to software `STYLE_SOLID` (`0fc7526ee`, `5ce2aa103` / `ba12477cd`): a ~450 ms shorter ripple animation; the strict settle boundary is unchanged (`REPORT.md` §3.2).
 
 ## Release checklist
 
