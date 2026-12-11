@@ -28,9 +28,7 @@ pub struct A11yEvent {
     pub event_type: i32,
     /// `AccessibilityEvent.getEventTime()` (0 when the event was not decoded).
     pub event_time: i64,
-    /// The event reached the bound service's `onAccessibilityEvent`.
     pub delivered: bool,
-    /// Why it did not (`a11y_event::drop`), when `delivered` is false.
     pub dropped_by: Option<&'static str>,
 }
 
@@ -75,7 +73,6 @@ pub struct A11yWindow {
     /// The window is the active one (AOSP: the focused one while no touch
     /// interaction is in progress).
     pub active: bool,
-    /// The raw `LayoutParams.flags` the window was added with.
     pub flags: i32,
 }
 
@@ -257,26 +254,13 @@ pub struct A11yState {
     /// The host's reference is what keeps a client's node rooted between
     /// `addClient` and `removeClient`; a detach releases whatever is left.
     pub refs: crate::refs::GuestRefs,
-    /// Processes the bind needs started (`package`, service class): AOSP's
-    /// `ActivityManagerService.startProcessLocked` for a bound service whose
-    /// package has no process. The host drains it into the activity manager's
-    /// spawn requests, which the launcher owns.
     pub spawn_requests: Vec<(String, String)>,
-    /// Components a process start was already requested for, so a retry per
-    /// drain never becomes a spawn storm. Cleared on unbind.
     pub spawn_requested: Vec<String>,
-    /// The component whose bind waits for its process to attach.
     pub awaiting_process: Option<String>,
-    /// `AbstractAccessibilityServiceConnection.mUsesAccessibilityCache`: set by
-    /// the service's first node query, it makes cache-critical events reach the
-    /// service even when its `eventTypes` do not list them.
     pub service_uses_cache: bool,
-    /// The `android:packageNames` the bound service declared (empty: all).
     pub service_package_names: Vec<String>,
     pub drop_connection_node: bool,
-    /// Events delivered to the bound service, by type.
     pub delivered_counts: std::collections::BTreeMap<i32, u32>,
-    /// Events not delivered, by `a11y_event::drop` reason.
     pub dropped_counts: std::collections::BTreeMap<&'static str, u32>,
 }
 
@@ -374,9 +358,7 @@ pub struct A11yWindowChange {
     pub changes: i32,
 }
 
-/// `WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE`.
 const FLAG_NOT_FOCUSABLE: i32 = 0x8;
-/// `WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE`.
 const FLAG_NOT_TOUCHABLE: i32 = 0x10;
 
 /// Keep the event log bounded; an always-on UI sends thousands of events.
@@ -800,12 +782,10 @@ impl A11yState {
         }
     }
 
-    /// Record one event (bounded) with the outcome of its relay.
     pub fn record_event(&mut self, event_type: i32, event_time: i64) {
         self.record_event_outcome(event_type, event_time, None);
     }
 
-    /// Record one event and whether (and why not) the bound service got it.
     pub fn record_event_outcome(
         &mut self,
         event_type: i32,
@@ -830,8 +810,6 @@ impl A11yState {
         });
     }
 
-    /// The event filter of the bound service: what it set with
-    /// `setServiceInfo` since it connected, else what its meta-data declared.
     #[must_use]
     pub fn event_filter(&self) -> crate::a11y_event::EventFilter {
         let mut event_types = self.service_config.map_or(0, |c| c.event_types);
@@ -1209,11 +1187,6 @@ impl A11yState {
         self.interactions.push(interaction);
     }
 
-    /// The enabled services this session does not bind, each with the reason.
-    ///
-    /// ACOS binds one accessibility service per session (the first enabled
-    /// one); every further enabled service is reported here instead of being
-    /// ignored, so an agent never reads a half-bound set as a bound one.
     #[must_use]
     pub fn not_bound_services(&self) -> Vec<(String, &'static str)> {
         if !self.enabled {
@@ -1257,8 +1230,6 @@ impl A11yState {
             .collect()
     }
 
-    /// `true` when an installed package declares the service `class` of
-    /// `package`.
     #[must_use]
     pub fn service_installed(&self, package: &str, class: &str) -> bool {
         let Some(pms) = &self.pms else {
@@ -1275,7 +1246,6 @@ impl A11yState {
         })
     }
 
-    /// `true` when `package` is the session's own (launched) application.
     #[must_use]
     pub fn is_primary_package(&self, package: &str) -> bool {
         self.pms.as_ref().is_some_and(|pms| {
@@ -1288,7 +1258,6 @@ impl A11yState {
         })
     }
 
-    /// Drain the process starts the bind asked for.
     pub fn take_spawn_requests(&mut self) -> Vec<(String, String)> {
         std::mem::take(&mut self.spawn_requests)
     }
@@ -1674,9 +1643,6 @@ impl ServiceObject for A11yService {
                 })
             }
             "sendAccessibilityEvent" => {
-                // Decoded by the `read_args_override` in `codec.rs`: the type,
-                // the time and the event's own bytes (kept so the bound service
-                // gets the real payload).
                 let event_type = args.first().and_then(Value::as_int).unwrap_or(0);
                 let event_time = args.get(1).and_then(Value::as_long).unwrap_or(0);
                 let bytes = match args.get(2) {

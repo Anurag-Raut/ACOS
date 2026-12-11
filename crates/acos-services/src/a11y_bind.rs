@@ -249,20 +249,11 @@ pub fn plan_bind(state: &mut A11yState) -> Result<Vec<PendingDelivery>> {
         class.to_string()
     };
     let Some(app_thread) = state.app_thread_for(package) else {
-        // AOSP's `ActivityManagerService.bindServiceLocked` starts the service's
-        // process when its package has none (`startProcessLocked`), and
-        // `attachApplicationLocked` then runs `realStartServiceLocked`. The bind
-        // is the only thing that starts it: record the need once, and the retry
-        // after the process attaches plans the create + bind.
         if !state.service_installed(package, &class) {
             return Err(rejected(format!(
                 "no installed package declares the service {component}"
             )));
         }
-        // The session's own app always has a process (it is the launch), and
-        // its bind waits for the app's own `addClient`, which comes after its
-        // first window: a bind planned at attach would create the service in the
-        // middle of the launch. Only another package needs a process started.
         if state.is_primary_package(package) {
             return Err(rejected(format!(
                 "no IApplicationThread yet for {package}: attachApplication has not arrived, so the bind has no target"
@@ -1875,10 +1866,6 @@ pub const SCHEDULE_UNBIND_SERVICE: u32 = 12;
 /// `IApplicationThread.scheduleStopService(IBinder)`.
 pub const SCHEDULE_STOP_SERVICE: u32 = 4;
 
-/// `ActivityManagerService.attachApplicationLocked` -> `realStartServiceLocked`
-/// for a bind that waited for its process: once the service's package has an
-/// `IApplicationThread`, plan the create + bind. A pull on every drain, like the
-/// settings observer, and a no-op while nothing waits.
 fn retry_waiting_bind(state: &mut A11yState) -> Vec<PendingDelivery> {
     if state.awaiting_process.is_none() || state.bound_service.is_some() {
         return Vec::new();

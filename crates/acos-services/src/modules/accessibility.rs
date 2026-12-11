@@ -21,63 +21,11 @@
 //! | `addClient` | a client id plus the oneway `setState(int)` the app needs to make `isEnabled()` true |
 //! | `getInstalledAccessibilityServiceList` | the configured services as `AccessibilityServiceInfo` (the install happens after module attach) |
 //! | `getEnabledAccessibilityServiceList` | the same list when the module is enabled, empty otherwise |
-//! | `sendAccessibilityEvent` | the event is recorded (type, time, delivered or the reason it was not) and relayed to the bound service (`a11y_event`) |
 //! | `addAccessibilityInteractionConnection` | recorded (window, connection, package) |
 //! | `removeAccessibilityInteractionConnection` | removes the record |
 //! | `interrupt` | recorded |
 //!
-//! # What a bound service gets
 //!
-//! The enable set (`Settings.Secure`) drives a real system-initiated bind
-//! (`a11y_bind`): `scheduleCreateService` + `scheduleBindService`, the app's
-//! `publishService`, then `IAccessibilityServiceClient.init(connection,
-//! connectionId, windowToken)`, so `onServiceConnected` runs in the app. The
-//! service may live in **any installed package**: when its package has no
-//! process the bind starts one (a service process, no activity) and the create +
-//! bind follow at attach, as `ActivityManagerService` does.
-//!
-//! * **Windows and nodes.** `getWindows`, `getRootInActiveWindow`, the node
-//!   queries and `performAccessibilityAction` are relayed to the window's own
-//!   `IAccessibilityInteractionConnection`, in this process or another one, gated
-//!   by the capabilities the service's `<accessibility-service>` block declares.
-//! * **Events.** The events the apps send are filtered on the host with AOSP's
-//!   rules (event types, package names, importance, data sensitivity, the cache
-//!   exception) and delivered with the service's connection id; the
-//!   notifications module builds `TYPE_NOTIFICATION_STATE_CHANGED`. `list_events`
-//!   and `status` say what was delivered and why anything was not.
-//! * **Overlays.** The service owns the `TYPE_ACCESSIBILITY_OVERLAY` window token
-//!   (`init`'s third argument); WMS refuses that window type on any other token.
-//! * **Screenshots and gestures.** `takeScreenshot` (composited frame, 333 ms
-//!   interval, `FLAG_SECURE` refusal) and paced `dispatchGesture`.
-//!
-//! # Honest limits
-//!
-//! * One service is bound per session (the first enabled one); every further
-//!   enabled service is listed in `status.not_bound`.
-//! * `performGlobalAction` is served for BACK (a real key on the focused window);
-//!   HOME, RECENTS and NOTIFICATIONS are refused with the system app they need.
-//!   The `global_action` control op never performs anything: it refuses with the
-//!   reason.
-//! * `notificationTimeout` coalescing is not modelled: events are delivered at
-//!   once. An app event that carries binder objects (a `Notification` posted by an
-//!   app, not by the notifications module) is counted `unsupported_payload`.
-//! * A binder transaction is at most Android's buffer (about 1 MiB, half for a
-//!   one-way one): bigger frames cross the socket as fragments, and a transaction
-//!   over the limit fails with `TransactionTooLargeException` on the sender, as on
-//!   a device. A service reading a screen whose node list is bigger than that
-//!   still times out (the target's callback is one-way).
-//! * `isAccessibilityTool` is not parsed from the service's meta-data, so an event
-//!   marked data sensitive is never delivered (`dropped_by: data_sensitive`); AOSP
-//!   delivers it to accessibility tools (`AbstractAccessibilityServiceConnection
-//!   .wantsEventLocked`).
-//! * When the process of the bound service dies the service is unbound, its
-//!   windows, connections and references are dropped and `status.service_bound`
-//!   turns false; it is bound again only when the enable set changes.
-//! * `enable` is a settings write, as `adb shell settings put` would be, not the
-//!   Settings consent screen.
-//! * The UI tree and `assert_windows` describe the foreground process; windows a
-//!   service process owns are read from `status.windows` (`process`, `flags`,
-//!   `touchable`, `focusable`).
 
 use std::sync::{Arc, Mutex};
 
@@ -704,7 +652,7 @@ mod tests {
         let mut data = acos_parcel::Parcel::new();
         data.write_interface_token("android.view.accessibility.IAccessibilityManager")
             .unwrap();
-        data.write_int32(1); // writeTypedObject presence marker
+        data.write_int32(1);
         data.write_int32(1); // isSealed
         data.write_int32(1); // TYPE_VIEW_CLICKED
         data.write_int32(0); // userId

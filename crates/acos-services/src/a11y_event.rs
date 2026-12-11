@@ -1,49 +1,19 @@
-//! App accessibility events relayed to the bound service (A11YOV, OV4).
-//!
-//! An app's `AccessibilityManager.sendAccessibilityEvent` reaches
-//! `IAccessibilityManager.sendAccessibilityEvent(in AccessibilityEvent, int)`.
-//! AOSP's `AccessibilityManagerService` hands the event to every service
-//! connection, whose `notifyAccessibilityEvent` filters it
-//! (`wantsEventLocked`: event-type mask, package names, importance, data
-//! sensitivity) and delivers it with its own connection id
-//! (`notifyAccessibilityEventInternal`). This module is that path.
-//!
-//! The event parcel is the **image's** `AccessibilityEvent.writeToParcel`
-//! layout. Only the prefix the filter needs is decoded; every other byte is
-//! copied verbatim, with exactly two fields rewritten the way the system does:
-//! `mConnectionId` (the service's connection id) and, for a service without
-//! `canRetrieveWindowContent`, the source (window id and node id) cleared as
-//! `AccessibilityEvent.setSource(null)` does.
-//!
-//! Limits, reported and never hidden: an event whose parcel carries binder
-//! objects (a `Notification` with `PendingIntent`s) is not relayed from an app
-//! (`unsupported_payload`), and `notificationTimeout` coalescing is not modelled
-//! (events are delivered at once, a superset of what AOSP delivers).
-
 use acos_parcel::{BinderId, Parcel};
 
 use crate::error::Result;
 use crate::host::PendingDelivery;
 use crate::misc::A11yState;
 
-/// `AccessibilityRecord.PROPERTY_IMPORTANT_FOR_ACCESSIBILITY`.
 const PROPERTY_IMPORTANT: i32 = 1 << 9;
-/// `AccessibilityRecord.PROPERTY_ACCESSIBILITY_DATA_SENSITIVE`.
 const PROPERTY_DATA_SENSITIVE: i32 = 1 << 10;
-/// `AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS`.
 pub const FLAG_INCLUDE_NOT_IMPORTANT_VIEWS: i32 = 1 << 1;
-/// `AccessibilityWindowInfo.UNDEFINED_WINDOW_ID`.
 const UNDEFINED_WINDOW_ID: i32 = -1;
-/// `AccessibilityNodeInfo.UNDEFINED_NODE_ID`.
 const UNDEFINED_NODE_ID: i64 = ((i32::MAX as i64) << 32) | i32::MAX as i64;
-/// `Parcel.VAL_CHARSEQUENCE`.
 const VAL_CHARSEQUENCE: i32 = 10;
 const VAL_STRING: i32 = 0;
 const VAL_NULL: i32 = -1;
-/// The largest event parcel relayed (an event is a few hundred bytes).
 pub const MAX_EVENT_BYTES: usize = 64 * 1024;
 
-/// `AccessibilityCache.CACHE_CRITICAL_EVENTS_MASK`.
 pub const CACHE_CRITICAL_EVENTS_MASK: i32 = (1 << 15)
     | (1 << 16)
     | (1 << 3)
@@ -56,10 +26,8 @@ pub const CACHE_CRITICAL_EVENTS_MASK: i32 = (1 << 15)
     | (1 << 22)
     | (1 << 5);
 
-/// `AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED`.
 pub const TYPE_NOTIFICATION_STATE_CHANGED: i32 = 1 << 6;
 
-/// Why an event was not delivered (`dropped_by` in `list_events`).
 pub mod drop {
     pub const NOT_BOUND: &str = "not_bound";
     pub const EVENT_TYPES: &str = "event_types";
@@ -71,32 +39,19 @@ pub mod drop {
     pub const MALFORMED: &str = "malformed";
 }
 
-/// The decoded prefix of one event parcel and the byte offsets of the fields the
-/// system rewrites.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventView {
-    /// `getEventType()`.
     pub event_type: i32,
-    /// `getPackageName()`.
     pub package: Option<String>,
-    /// `getEventTime()`.
     pub event_time: i64,
-    /// `mBooleanProperties` of the event record.
     pub properties: i32,
-    /// Byte offset of `mConnectionId`.
     pub connection_offset: usize,
-    /// Byte offset of `mSourceWindowId` (followed by the `long` source node id),
-    /// when the record tail decoded.
     pub source_offset: Option<usize>,
-    /// The source window id, when the record tail decoded.
     pub source_window: Option<i32>,
-    /// `getClassName()`, when it decoded.
     pub class_name: Option<String>,
 }
 
 fn read_char_sequence(parcel: &mut Parcel) -> Option<Option<String>> {
-    // `TextUtils.writeToParcel`: `1` + `writeString8` for a plain CharSequence;
-    // `0` introduces a Spanned one, whose spans this decoder does not follow.
     match parcel.read_int32().ok()? {
         1 => parcel.read_string8().ok(),
         _ => None,
@@ -104,8 +59,6 @@ fn read_char_sequence(parcel: &mut Parcel) -> Option<Option<String>> {
 }
 
 impl EventView {
-    /// Decode `bytes` (the event's `writeToParcel` payload, after the
-    /// `writeTypedObject` presence marker).
     #[must_use]
     pub fn parse(bytes: &[u8]) -> Option<Self> {
         let mut parcel = Parcel::new();
@@ -113,8 +66,6 @@ impl EventView {
         parcel.set_data_position(0);
         let _sealed = parcel.read_int32().ok()?;
         let event_type = parcel.read_int32().ok()?;
-        // movementGranularity, action, contentChangeTypes, windowChangeTypes,
-        // speechStateChangeTypes.
         for _ in 0..5 {
             parcel.read_int32().ok()?;
         }
@@ -138,7 +89,6 @@ impl EventView {
     }
 
     fn parse_record_tail(&mut self, parcel: &mut Parcel) {
-        // currentItemIndex .. removedCount: twelve ints.
         for _ in 0..12 {
             if parcel.read_int32().is_err() {
                 return;
@@ -151,7 +101,6 @@ impl EventView {
         if read_char_sequence(parcel).is_none() || read_char_sequence(parcel).is_none() {
             return;
         }
-        // `writeParcelable(null)` is a null class name (`-1`).
         match parcel.read_int32() {
             Ok(-1) => {}
             _ => return,
@@ -189,21 +138,17 @@ impl EventView {
         self.source_window = Some(window);
     }
 
-    /// `AccessibilityRecord.isImportantForAccessibility`.
     #[must_use]
     pub fn important(&self) -> bool {
         self.properties & PROPERTY_IMPORTANT != 0
     }
 
-    /// `AccessibilityRecord.isAccessibilityDataSensitive`.
     #[must_use]
     pub fn data_sensitive(&self) -> bool {
         self.properties & PROPERTY_DATA_SENSITIVE != 0
     }
 }
 
-/// What a service asked to hear: the info it was bound with, or the one it set
-/// since (`setServiceInfo`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventFilter {
     pub event_types: i32,
@@ -212,7 +157,6 @@ pub struct EventFilter {
     pub can_retrieve_content: bool,
 }
 
-/// AOSP `wantsEventLocked`: the reason an event is not wanted, or `None`.
 #[must_use]
 pub fn not_wanted(filter: &EventFilter, view: &EventView) -> Option<&'static str> {
     if filter.event_types == 0 || filter.event_types & view.event_type != view.event_type {
@@ -236,8 +180,6 @@ pub fn not_wanted(filter: &EventFilter, view: &EventView) -> Option<&'static str
     None
 }
 
-/// The event parcel the service receives: the app's bytes with the connection
-/// id set (or the source cleared for a service without window-content access).
 fn service_event(
     bytes: &[u8],
     view: &EventView,
@@ -279,17 +221,12 @@ fn service_event(
     Some(data)
 }
 
-/// The decision for one event, for the log and for the delivery.
 #[derive(Debug)]
 pub struct Verdict {
     pub delivery: Option<PendingDelivery>,
     pub dropped_by: Option<&'static str>,
 }
 
-/// Run one app event through the bound service's connection.
-///
-/// `bytes` is `None` when the parcel could not be relayed (binder objects, too
-/// large): the verdict is then a counted drop, never a silent one.
 pub fn relay(state: &mut A11yState, bytes: Option<&[u8]>, event_type: i32) -> Verdict {
     let dropped = |reason| Verdict {
         delivery: None,
@@ -333,7 +270,6 @@ pub fn relay(state: &mut A11yState, bytes: Option<&[u8]>, event_type: i32) -> Ve
     }
 }
 
-/// `Notification`'s class name, as `writeParcelable` and `setClassName` use it.
 const NOTIFICATION_CLASS: &str = "android.app.Notification";
 
 fn write_plain_text(parcel: &mut Parcel, text: Option<&str>) -> Result<()> {
@@ -342,15 +278,6 @@ fn write_plain_text(parcel: &mut Parcel, text: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// The `TYPE_NOTIFICATION_STATE_CHANGED` event
-/// `NotificationManagerService.sendAccessibilityEvent` builds when a
-/// notification is posted: the posting package, `android.app.Notification` as
-/// the class, and the `Notification` itself as the parcelable data, delivered to
-/// the bound service when its filter wants it.
-///
-/// Built by the module that owns the notification (`system.notifications`),
-/// because in AOSP it is `system_server` that originates it; nothing is sent
-/// when accessibility is off or no service is bound.
 pub fn relay_notification(
     state: &mut A11yState,
     package: &str,
@@ -430,9 +357,6 @@ pub fn relay_notification(
     }
 }
 
-/// Decode `IAccessibilityManager.sendAccessibilityEvent`'s argument parcel (the
-/// position is after the interface token): the event type and time, the event
-/// bytes when they can be relayed, and a flag for "no event at all".
 pub fn read_send_args(parcel: &mut Parcel) -> Result<(i32, i64, Option<Vec<u8>>)> {
     let present = parcel.read_int32()?;
     if present == 0 {
@@ -441,7 +365,6 @@ pub fn read_send_args(parcel: &mut Parcel) -> Result<(i32, i64, Option<Vec<u8>>)
     }
     let has_objects = !parcel.objects().is_empty();
     let remaining = parcel.remaining();
-    // The event, then `int userId`.
     let all = parcel.read_raw_bytes(remaining)?;
     if all.len() < 12 {
         return Ok((0, 0, None));
@@ -465,7 +388,6 @@ mod tests {
         parcel.write_string8_opt(text).expect("string8");
     }
 
-    /// An event as `AccessibilityEvent.writeToParcel` writes it.
     pub(crate) fn sample_event(
         event_type: i32,
         package: &str,

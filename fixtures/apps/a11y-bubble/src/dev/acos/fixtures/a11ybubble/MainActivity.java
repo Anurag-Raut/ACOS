@@ -8,11 +8,6 @@ import android.view.Gravity;
 import android.view.WindowManager;
 import android.widget.TextView;
 
-/**
- * Tries to add a {@code TYPE_ACCESSIBILITY_OVERLAY} window from an activity
- * context, which holds no accessibility overlay token: the window manager must
- * refuse it with {@code BadTokenException}.
- */
 public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {

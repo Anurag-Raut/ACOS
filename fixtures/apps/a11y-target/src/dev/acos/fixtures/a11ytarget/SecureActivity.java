@@ -5,7 +5,6 @@ import android.os.Bundle;
 import android.util.Log;
 import android.view.WindowManager;
 
-/** A FLAG_SECURE window: a screenshot of it must be refused, not blank. */
 public class SecureActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {

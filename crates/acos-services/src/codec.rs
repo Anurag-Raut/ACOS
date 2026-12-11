@@ -86,12 +86,6 @@ pub fn read_args_override(
         ("android.content.pm.IPackageManager", IPACKAGE_MANAGER_NOTIFY_DEX_LOAD) => {
             Ok(Some(read_notify_dex_load(parcel)?))
         }
-        // ADR-0029: `sendAccessibilityEvent(in AccessibilityEvent, int userId)`
-        // is oneway. The argument is a `writeTypedObject` (a presence marker,
-        // then `AccessibilityEvent.writeToParcel`), followed by the user id. The
-        // event has no flat codec (it nests a record list), so the type and
-        // time are decoded and the event's own bytes are kept for the bound
-        // service (`a11y_event`); a parcel with binder objects is not kept.
         ("android.view.accessibility.IAccessibilityManager", 2) => {
             let (event_type, event_time, bytes) = crate::a11y_event::read_send_args(parcel)?;
             Ok(Some(vec![
