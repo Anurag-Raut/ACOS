@@ -1811,11 +1811,11 @@ impl ServiceHost {
                 else {
                     return;
                 };
-                let token = self.node_registrar().register(
+                let token = self.register_dynamic(
                     "android.app.ServiceToken",
                     Box::new(crate::service_bind::ServiceToken),
                 );
-                let (already_held, bound, now_held) = {
+                let (already_held, bound, now_held, token_used) = {
                     let mut state = state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1838,8 +1838,12 @@ impl ServiceHost {
                     }
                     let now_held =
                         connection != 0 && state.ams.host_services.holds_connection(connection);
-                    (already_held, result, now_held)
+                    let token_used = state.ams.host_services.by_token(token.0).is_some();
+                    (already_held, result, now_held, token_used)
                 };
+                if !token_used {
+                    self.drop_dynamic_node(token);
+                }
                 match bound {
                     Ok(deliveries) => {
                         if !already_held && now_held {
@@ -2051,15 +2055,27 @@ impl ServiceHost {
         let Some(state) = self.ams_state() else {
             return;
         };
-        let (deliveries, released) = {
+        let (deliveries, released, effects, retired) = {
             let mut state = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match state.ams.host_services.process_died(tag) {
+            state.ams.host_services.starts_process_died(tag);
+            state.ams.drop_binds_of_client(tag);
+            let died = match state.ams.host_services.process_died(tag) {
                 Ok((deliveries, released)) => (Ok(deliveries), released),
                 Err(error) => (Err(error), Vec::new()),
-            }
+            };
+            state.ams.drop_stopped_started_services();
+            let effects = state.ams.host_services.starts.take_effects();
+            let retired = state.ams.host_services.take_retired_tokens();
+            (died.0, died.1, effects, retired)
         };
+        for token in retired {
+            self.drop_dynamic_node(BinderId(token));
+        }
+        for effect in effects {
+            self.apply_foreground_effect(effect);
+        }
         for connection in released {
             self.release_binder(BinderId(connection));
         }
@@ -3981,6 +3997,7 @@ impl ServiceHost {
             .unwrap_or_default();
         out.extend(self.take_manifest_receiver_deliveries());
         out.extend(self.take_accessibility_deliveries());
+        out.extend(self.take_started_service_deliveries());
         out
     }
 
@@ -4000,6 +4017,159 @@ impl ServiceHost {
                 reason: "bindService".into(),
             })
             .collect()
+    }
+
+    fn take_started_service_deliveries(&mut self) -> Vec<PendingDelivery> {
+        if !self.host_side_services {
+            return Vec::new();
+        }
+        let Some(state) = self.ams_state() else {
+            return Vec::new();
+        };
+        let now = std::time::Instant::now();
+        let (processes, work, retired) = {
+            let mut state = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let retired = state.ams.host_services.take_retired_tokens();
+            if state.ams.host_services.starts.is_idle() && retired.is_empty() {
+                return Vec::new();
+            }
+            let processes: Vec<crate::service_start::ProcessHandle> = state
+                .processes
+                .iter()
+                .filter_map(|p| {
+                    p.app_thread.map(|thread| crate::service_start::ProcessHandle {
+                        tag: p.tag,
+                        package: p.package_name.clone(),
+                        thread,
+                    })
+                })
+                .collect();
+            let work = state.ams.host_services.plan_starts(&processes, now);
+            (processes, work, retired)
+        };
+        for token in retired {
+            self.drop_dynamic_node(BinderId(token));
+        }
+        let mut services = std::collections::BTreeMap::new();
+        let mut tokens = std::collections::BTreeMap::new();
+        for item in &work {
+            let key = format!("{}/{}", item.package, item.class);
+            let Some(record) = self.service_record(&item.package, &item.class) else {
+                continue;
+            };
+            services.insert(key.clone(), record);
+            if item.needs_token {
+                let token = self.register_dynamic(
+                    "android.app.ServiceToken",
+                    Box::new(crate::service_bind::ServiceToken),
+                );
+                tokens.insert(key, token);
+            }
+        }
+        let (deliveries, effects, unused_tokens) = {
+            let mut state = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let deliveries = state
+                .ams
+                .host_services
+                .apply_starts(&processes, &services, &tokens, now);
+            let effects = state.ams.host_services.starts.take_effects();
+            state.ams.drop_stopped_started_services();
+            let unused: Vec<BinderId> = tokens
+                .values()
+                .copied()
+                .filter(|token| state.ams.host_services.by_token(token.0).is_none())
+                .collect();
+            (deliveries, effects, unused)
+        };
+        for token in unused_tokens {
+            self.drop_dynamic_node(token);
+        }
+        for effect in effects {
+            self.apply_foreground_effect(effect);
+        }
+        deliveries
+    }
+
+    fn apply_foreground_effect(&mut self, effect: crate::service_start::ForegroundEffect) {
+        use crate::service_start::ForegroundEffect;
+        const NOTIFICATION_MANAGER: &str = "android.app.INotificationManager";
+        let Ok(object) = self.ensure(NOTIFICATION_MANAGER) else {
+            return;
+        };
+        match effect {
+            ForegroundEffect::Post {
+                package,
+                id,
+                notification,
+            } => {
+                let Some(method) =
+                    acos_aidl::lookup_by_name(NOTIFICATION_MANAGER, "enqueueNotificationWithTag")
+                else {
+                    return;
+                };
+                let args = [
+                    crate::value::Value::Str(Some(package.clone())),
+                    crate::value::Value::Str(Some(package.clone())),
+                    crate::value::Value::Str(None),
+                    crate::value::Value::Int(id),
+                    crate::value::Value::Parcelable(notification),
+                    crate::value::Value::Int(0),
+                ];
+                if let Err(error) = object.call(NOTIFICATION_MANAGER, method, &args) {
+                    eprintln!(
+                        "acos-services: the foreground notification of {package} ({id}) was not posted: {error}"
+                    );
+                }
+            }
+            ForegroundEffect::Release {
+                package,
+                id,
+                remove,
+                clear_ongoing,
+            } => {
+                if let Some(service) = object.as_any_mut().and_then(|any| {
+                    any.downcast_mut::<crate::modules::notifications::NotificationsService>()
+                }) {
+                    service.stop_foreground(&package, id, remove, clear_ongoing);
+                    return;
+                }
+                if !remove {
+                    return;
+                }
+                let Some(method) =
+                    acos_aidl::lookup_by_name(NOTIFICATION_MANAGER, "cancelNotificationWithTag")
+                else {
+                    return;
+                };
+                let args = [
+                    crate::value::Value::Str(Some(package.clone())),
+                    crate::value::Value::Str(Some(package)),
+                    crate::value::Value::Str(None),
+                    crate::value::Value::Int(id),
+                    crate::value::Value::Int(0),
+                ];
+                let _ = object.call(NOTIFICATION_MANAGER, method, &args);
+            }
+        }
+    }
+
+    pub fn started_services_status(&mut self) -> Option<serde_json::Value> {
+        if !self.host_side_services {
+            return None;
+        }
+        let state = self.ams_state()?;
+        let state = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let table = &state.ams.host_services;
+        if table.starts.is_idle() && table.starts.events().is_empty() {
+            return None;
+        }
+        Some(table.started_services_json(std::time::Instant::now()))
     }
 
     /// `AccessibilityManagerService`'s settings observer, as a pull.

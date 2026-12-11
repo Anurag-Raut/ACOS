@@ -72,6 +72,14 @@ public class MainActivity extends Activity {
             new SameBindProbe(this, report).start();
             return;
         }
+        if ("started".equals(getIntent().getStringExtra("mode"))) {
+            new StartedProbe(this, report).startPlain();
+            return;
+        }
+        if ("startedfg".equals(getIntent().getStringExtra("mode"))) {
+            new StartedProbe(this, report).startForeground();
+            return;
+        }
         final PackageManager pm = getPackageManager();
         final Context c = this;
         final String own = getPackageName();
