@@ -2383,7 +2383,9 @@ impl ServiceHost {
     /// and a structured refusal otherwise.
     pub fn drop_accessibility_connection_node(&mut self) {
         if let Some(node) = self.a11y_connection.take() {
-            self.drop_dynamic_node(node);
+            self.binder_descriptors.remove(&node.0);
+            self.registry.remove(node);
+            self.dynamic.remove(&node.0);
         }
     }
 
