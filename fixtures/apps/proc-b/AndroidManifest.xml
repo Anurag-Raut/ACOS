@@ -34,5 +34,8 @@
         <service
             android:name=".EchoService"
             android:exported="true" />
+        <service
+            android:name=".StartedService"
+            android:exported="true" />
     </application>
 </manifest>

@@ -1475,6 +1475,28 @@ Two session-specific hints worth memorising:
   work around it: never rewrite the app to hide it and never read it as a pass. A
   session whose app never probes carries no `gms_probed` field and pays nothing.
 
+* **Started services run like AOSP's `ActiveServices`; a few things are reported, not modelled.**
+  `Context.startService` / `startForegroundService` to a service of any installed package
+  (the package's process is spawned lazily if it has none) delivers `onCreate` once and then
+  `onStartCommand(intent, flags, startId)` with `startId` counting 1, 2, ... per service;
+  `stopService`, `Service.stopSelf()`, `stopSelf(startId)` and `stopSelfResult(startId)` end the
+  start (a stale `startId` does not stop it) and `onDestroy` runs only when nothing needs the
+  service any more: a started service survives the last unbind, a bound service
+  (`BIND_AUTO_CREATE`) survives `stopService` until it is unbound. A start to a component that
+  does not resolve still returns `null` / `stopService` `false`. `startForeground` posts its
+  notification (marked `FLAG_FOREGROUND_SERVICE`) to `system.notifications` when attached, else
+  to the recording notification service. The `core` control `started_services` (and the
+  `started_services` block of `acos_services` `status`/`list`) lists every started service:
+  start ids, queued/delivered starts, the last `onStartCommand` result
+  (`START_STICKY`/`START_NOT_STICKY`/`START_REDELIVER_INTENT`), `stop_if_killed`, foreground state,
+  and `events`. Not modelled, and said so in `events` instead of silently passing: restarting a
+  sticky service after its process died (`restart_not_implemented`); the 30 s
+  `startForegroundService` -> `startForeground` contract is enforced by stopping the service
+  (`foreground_start_timeout`, `foreground_contract_violated`) but raises no ANR/crash;
+  background-start restrictions (`IllegalStateException` / `ForegroundServiceStartNotAllowedException`
+  for a background app) are not enforced (`background_start_check`); `android:process` is not
+  modelled (one process per package).
+
 <!-- modules:generated -->
 
 <!-- /topic:limits -->

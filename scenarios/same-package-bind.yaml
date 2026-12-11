@@ -21,8 +21,8 @@
 #       (`bringDownServiceLocked`);
 #   p5  a class the package does not declare resolves to nothing: bindService is false and
 #       no callback ever comes (the honest-absent answer scenarios/gms-absent.yaml relies on).
-# `startService` of a service is not delivered to the guest yet (no onCreate/onStartCommand);
-# started-service interplay is therefore not asserted here.
+# Started services (startService, stopSelf, started + bound interplay) are asserted in
+# scenarios/started-services.yaml.
 # The negative twin is scenarios/negative/same-package-bind-wrong.yaml.
 version: 1
 name: same-package-bind
