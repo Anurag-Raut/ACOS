@@ -21,11 +21,10 @@
 //! | `addClient` | a client id plus the oneway `setState(int)` the app needs to make `isEnabled()` true |
 //! | `getInstalledAccessibilityServiceList` | the configured services as `AccessibilityServiceInfo` (the install happens after module attach) |
 //! | `getEnabledAccessibilityServiceList` | the same list when the module is enabled, empty otherwise |
+//! | `sendAccessibilityEvent` | recorded (type, time, delivered or why not) and relayed to the bound service (`a11y_event`) |
 //! | `addAccessibilityInteractionConnection` | recorded (window, connection, package) |
 //! | `removeAccessibilityInteractionConnection` | removes the record |
 //! | `interrupt` | recorded |
-//!
-//!
 
 use std::sync::{Arc, Mutex};
 
@@ -53,7 +52,7 @@ const CONTROL_OPS: [ControlOp; 5] = [
     },
     ControlOp {
         name: "list_events",
-        args: "{\"limit\": N, \"type\": T, \"dropped_by\": \"reason\"} — the recent a11y events the apps sent (newest last, default 50), each with `delivered` and, when the bound service did not get it, `dropped_by` (not_bound, event_types, package_names, not_important, data_sensitive, unsupported_payload, malformed); `type` filters to one event type and adds `for_type` {seen, any_delivered, dropped_by}; `dropped_by` keeps only the events dropped for that reason",
+        args: "{\"limit\": N, \"type\": T, \"dropped_by\": \"reason\"} — the recent a11y events the apps sent (newest last, default 50), each with `delivered` and, when the bound service did not get it, `dropped_by` (not_bound, event_types, package_names, not_important, data_sensitive, unsupported_payload, unsupported_record, malformed); `type` filters to one event type and adds `for_type` {seen, any_delivered, dropped_by}; `dropped_by` keeps only the events dropped for that reason",
     },
     ControlOp {
         name: "global_action",

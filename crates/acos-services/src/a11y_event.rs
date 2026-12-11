@@ -37,6 +37,7 @@ pub mod drop {
     pub const NO_CAPABILITY: &str = "no_capability";
     pub const UNSUPPORTED_PAYLOAD: &str = "unsupported_payload";
     pub const MALFORMED: &str = "malformed";
+    pub const UNSUPPORTED_RECORD: &str = "unsupported_record";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -204,13 +205,11 @@ fn service_event(
         event[offset..offset + 4].copy_from_slice(&UNDEFINED_WINDOW_ID.to_le_bytes());
         event[offset + 4..end].copy_from_slice(&UNDEFINED_NODE_ID.to_le_bytes());
     }
-    if let Some(offset) = view.source_offset {
-        let sealed = offset.checked_add(16)?;
-        if sealed + 4 > event.len() {
-            return None;
-        }
-        event[sealed..sealed + 4].copy_from_slice(&1i32.to_le_bytes());
+    let sealed = view.source_offset?.checked_add(16)?;
+    if sealed.checked_add(4)? > event.len() {
+        return None;
     }
+    event[sealed..sealed + 4].copy_from_slice(&1i32.to_le_bytes());
     event[0..4].copy_from_slice(&1i32.to_le_bytes());
     let mut data = Parcel::new();
     data.write_interface_token(crate::a11y_bind::SERVICE_CLIENT)
@@ -248,6 +247,9 @@ pub fn relay(state: &mut A11yState, bytes: Option<&[u8]>, event_type: i32) -> Ve
         state.service_uses_cache && CACHE_CRITICAL_EVENTS_MASK & view.event_type != 0;
     if wants_reason.is_some() && !required_for_cache {
         return dropped(wants_reason.unwrap_or(drop::EVENT_TYPES));
+    }
+    if view.source_offset.is_none() {
+        return dropped(drop::UNSUPPORTED_RECORD);
     }
     let Some(data) = service_event(
         bytes,
@@ -642,5 +644,42 @@ mod tests {
             &body[view.connection_offset..view.connection_offset + 4],
             &(-1i32).to_le_bytes()
         );
+    }
+
+    fn bound_state() -> A11yState {
+        let mut state = A11yState::new();
+        let pending = crate::misc::A11yPendingBind {
+            component: "p/.S".into(),
+            package: "p".into(),
+            class: "p.S".into(),
+            token: 1,
+            seq: 0,
+            info: crate::value::Parcelable::Null,
+        };
+        state.bind_service(&pending, 0x5_0000_0003, 1, 0xf1, 0x1a11);
+        state.service_config = Some(crate::a11y_config::A11yServiceConfig {
+            event_types: -1,
+            feedback_type: 0,
+            notification_timeout: 0,
+            flags: 0,
+            capabilities: 1,
+        });
+        state
+    }
+
+    #[test]
+    fn an_event_whose_record_tail_cannot_be_parsed_is_dropped_never_delivered_unsealed() {
+        let mut state = bound_state();
+        let good = sample_event(32, "pkg.a", "C", 5, PROPERTY_IMPORTANT);
+        assert!(relay(&mut state, Some(&good), 32).delivery.is_some());
+
+        let texts = vec![None; 70];
+        let long = sample_event_texts(32, "pkg.a", "C", 5, PROPERTY_IMPORTANT, &texts);
+        let view = EventView::parse(&long).expect("the prefix parses");
+        assert_eq!(view.source_offset, None);
+        let verdict = relay(&mut state, Some(&long), 32);
+        assert!(verdict.delivery.is_none());
+        assert_eq!(verdict.dropped_by, Some(drop::UNSUPPORTED_RECORD));
+        assert!(service_event(&long, &view, 9, true, true).is_none());
     }
 }

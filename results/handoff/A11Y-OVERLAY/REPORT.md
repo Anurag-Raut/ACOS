@@ -165,3 +165,12 @@ Negatives, each failing at the claim step with its precondition steps passing:
 (`module-off` ends in the pinned `INVALID_ARGUMENT` at the `service_ctl enable` step).
 Cargo: `acos-services`, `acos-binder-peer` (including the native driver build and its 31 checks) and
 `acos-wm` all pass; `acos-mcp` docs/guide/documentation_args, `modules_doc` and `check-layout` pass.
+
+## Second review round (Neon: 7, 8, 11 partial)
+
+1. `serve.rs`: the delivery loop is `deliver_outs`; a failed write closes only the destination, the loop `continue`s (later frames for the closed process are dropped with their fds closed, frames for healthy processes are delivered) and `drop_conn` removes the poll entry together with the connection so `index` and the poll set stay aligned (this also removes the old skip after any `close_conn`). Test `a_write_failure_to_one_destination_still_delivers_the_others_and_keeps_the_poll_set_aligned`.
+2. `a11y-overlay-service-death` now asserts a type-64 notification event posted after the death (none exists before it, checked first) is `not_bound`. Mutation check: with dropped notification events not recorded the scenario fails at that step.
+3. `process_died` clears the config, package names and cache flag on a death mid-bind and no longer sets `drop_connection_node` (the host drops the node synchronously); allocating a node clears the flag.
+4. An event whose record tail cannot be parsed (more than 64 `mText` entries, Spanned text, `mParcelableData`) is dropped as `unsupported_record`, never delivered unsealed; `service_event` uses `checked_add` for the seal offset.
+5. `binder_driver.c`: `MSG_TRUNC|MSG_CTRUNC` is refused for every message before the fragment split; `send_frame` and `emit_transaction` check each size before the sum.
+6. Removed the broken doc fragment above `read_frame` (the full original doc is back), the `#` line in `a11y-probe.yaml`, the stray `//!` in `accessibility.rs`; pre-existing comments my earlier strip pass had removed from lines I only touched are restored.

@@ -557,6 +557,9 @@ impl A11yState {
             .is_some_and(owned);
         if pending_dead {
             self.pending_bind = None;
+            self.service_config = None;
+            self.service_package_names.clear();
+            self.service_uses_cache = false;
             drop_node = true;
         }
         if self.bound_service.as_ref().is_some_and(|b| owned(b.binder)) {
@@ -602,9 +605,6 @@ impl A11yState {
             .retain(|c| !(owned(c.connection) || owned(c.window)));
         for window in dead_windows {
             self.forget_window(window);
-        }
-        if drop_node {
-            self.drop_connection_node = true;
         }
         (drop_node, self.refs.drain_released())
     }
@@ -782,6 +782,7 @@ impl A11yState {
         }
     }
 
+    /// Record one event (bounded).
     pub fn record_event(&mut self, event_type: i32, event_time: i64) {
         self.record_event_outcome(event_type, event_time, None);
     }

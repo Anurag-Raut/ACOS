@@ -3,8 +3,9 @@ name: a11y-overlay-service-death
 description: >-
   The bound service's process is killed (it kills itself when the target opens its
   second activity). The module unbinds it: status shows no bound service and no
-  overlay window, the app stays up, and the events the target sends afterwards
-  are counted as not delivered because no service is bound.
+  overlay window, the app stays up, and a notification event the target sends
+  after the death, which cannot exist before it, is counted as not delivered
+  because no service is bound.
 app: fixtures/build/apps/a11y-target.apk
 extra_apks:
   - fixtures/build/apps/a11y-bubble.apk
@@ -21,6 +22,13 @@ services:
     profile: real
     config:
       enable: []
+  - id: system.permissions
+    profile: real
+    config:
+      grant:
+        - android.permission.POST_NOTIFICATIONS
+  - id: system.notifications
+    profile: real
 steps:
   - launch: {activity: dev.acos.fixtures.a11ytarget/.MainActivity, clear_state: true}
   - service_ctl:
@@ -40,6 +48,15 @@ steps:
         id: accessibility
         op: status
         value: {service_bound: true}
+  - service_ctl:
+      module: accessibility
+      op: list_events
+      args: {"type": 64}
+      expect:
+        id: accessibility
+        op: list_events
+        value:
+          for_type: {type: 64, seen: false}
   - tap: {selector: {id: open_second}}
   - assert_log:
       tag: ACOSOVL
@@ -63,14 +80,18 @@ steps:
       selector: {id: label}
       text: {exact: "hello-target"}
       timeout_ms: 20000
-  - tap: {selector: {id: open_second}}
-  - wait_for: {selector: {text: {exact: "second-target"}}, timeout_ms: 30000}
+  - tap: {selector: {id: notify}}
+  - assert_log:
+      tag: AcosA11yTarget
+      patterns:
+        - "notified id=11"
+      timeout_ms: 30000
   - service_ctl:
       module: accessibility
       op: list_events
-      args: {"type": 32, "dropped_by": "not_bound"}
+      args: {"type": 64}
       expect:
         id: accessibility
         op: list_events
         value:
-          for_type: {type: 32, seen: true, any_delivered: false, dropped_by: [not_bound]}
+          for_type: {type: 64, seen: true, any_delivered: false, dropped_by: [not_bound]}
