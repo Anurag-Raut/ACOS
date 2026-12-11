@@ -234,7 +234,7 @@ impl StartTable {
             return;
         };
         let record = self.records.remove(index);
-        if record.foreground.required {
+        if record.foreground.required && record.owner_tag.is_some() {
             self.note(
                 record.key(),
                 "foreground_contract_violated",
@@ -249,7 +249,17 @@ impl StartTable {
                 clear_ongoing: false,
             });
         }
-        self.stopped.push((record.package, record.class));
+        self.mark_stopped(&record.package, &record.class);
+    }
+
+    fn mark_stopped(&mut self, package: &str, class: &str) {
+        if !self
+            .stopped
+            .iter()
+            .any(|(p, c)| p == package && c == class)
+        {
+            self.stopped.push((package.to_string(), class.to_string()));
+        }
     }
 
     pub fn take_effects(&mut self) -> Vec<ForegroundEffect> {
@@ -522,8 +532,29 @@ impl HostServices {
                     },
                 );
             }
-            self.starts.stopped.push((record.package, record.class));
+            self.starts.mark_stopped(&record.package, &record.class);
         }
+    }
+
+    #[must_use]
+    pub fn package_has_service_work(&self, package: &str) -> bool {
+        self.starts
+            .records
+            .iter()
+            .any(|r| r.package == package && r.start_requested)
+            || self
+                .services
+                .iter()
+                .any(|s| s.package == package && s.connections.iter().any(|c| c.auto_create))
+    }
+
+    #[must_use]
+    pub fn service_is_live(&self, package: &str, class: &str) -> bool {
+        self.starts.is_started(package, class)
+            || self
+                .services
+                .iter()
+                .any(|s| s.package == package && s.class == class)
     }
 
     #[must_use]
@@ -594,6 +625,7 @@ impl HostServices {
         record.foreground.deadline = None;
         record.stop_start_request();
         let component = record.key();
+        self.starts.mark_stopped(package, class);
         self.starts.note(
             component,
             "foreground_start_timeout",
@@ -627,9 +659,7 @@ impl HostServices {
         let mut staged = match existing {
             Some(index) => self.services[index].clone(),
             None => {
-                let Some(token) = tokens.get(&key) else {
-                    return Vec::new();
-                };
+                let token = tokens.get(&key).copied().unwrap_or(BinderId(0));
                 BoundService {
                     package: package.to_string(),
                     class: class.to_string(),
@@ -638,6 +668,7 @@ impl HostServices {
                     created: false,
                     bound: false,
                     binder: 0,
+                    published: false,
                     owner_tag: None,
                     app_thread: 0,
                     bind_seq: 0,
@@ -649,6 +680,11 @@ impl HostServices {
         let mut bind_seq = self.next_bind_seq;
         let mut out = Vec::new();
         let built = (|| -> Result<()> {
+            if existing.is_none() && !tokens.contains_key(&key) {
+                return Err(ServiceError::Internal(
+                    "the package manager has no record of the service".into(),
+                ));
+            }
             if staged.created {
                 if staged.app_thread == 0 {
                     return Err(ServiceError::Internal(
@@ -1494,10 +1530,20 @@ mod tests {
     #[test]
     fn forgetting_a_service_that_owes_start_foreground_records_the_violation() {
         let mut table = StartTable::default();
-        table.entry(PKG, CLASS).foreground.required = true;
+        let record = table.entry(PKG, CLASS);
+        record.foreground.required = true;
+        record.owner_tag = Some(1);
         table.forget(PKG, CLASS);
         let kinds: Vec<&str> = table.events().iter().map(|e| e.kind).collect();
         assert_eq!(kinds, ["foreground_contract_violated"]);
+    }
+
+    #[test]
+    fn forgetting_a_service_that_never_ran_records_no_violation() {
+        let mut table = StartTable::default();
+        table.entry(PKG, CLASS).foreground.required = true;
+        table.forget(PKG, CLASS);
+        assert!(table.events().is_empty());
     }
 
     #[test]
@@ -1629,5 +1675,133 @@ mod tests {
         ams.host_services.starts.forget(PKG, CLASS);
         ams.drop_stopped_started_services();
         assert!(!ams.services[&key].started);
+    }
+
+    #[test]
+    fn a_plain_never_started_bind_retires_its_token_on_unbind() {
+        let mut services = table();
+        assert!(bind(&mut services, CONN_A, false, &intent()).is_empty());
+        let (out, gone) = services.unbind(CONN_A);
+        assert!(out.is_empty());
+        assert_eq!(gone.len(), 1);
+        assert_eq!(services.take_retired_tokens(), [TOKEN]);
+    }
+
+    #[test]
+    fn a_null_on_bind_keeps_the_service_until_unbind_stops_it_once() {
+        let mut services = table();
+        bind(&mut services, CONN_A, true, &intent());
+        let connected = services.publish_service(TOKEN, 0).expect("publish").expect("owned");
+        assert_eq!(methods(&connected), ["connected"]);
+        assert!(services.by_token(TOKEN).is_some(), "the binding stays registered");
+
+        let second = bind(&mut services, CONN_B, true, &intent());
+        assert_eq!(methods(&second), ["connected"]);
+
+        services.unbind(CONN_B);
+        let (out, gone) = services.unbind(CONN_A);
+        assert_eq!(methods(&out), ["scheduleUnbindService", "scheduleStopService"]);
+        assert_eq!(gone.len(), 1);
+        assert!(services.take_retired_tokens().is_empty());
+        services.service_done_executing(TOKEN, SERVICE_DONE_EXECUTING_STOP, 0, 0);
+        assert_eq!(services.take_retired_tokens(), [TOKEN]);
+    }
+
+    #[test]
+    fn a_missing_package_record_is_a_delivery_failure_and_not_retried() {
+        let mut services = table();
+        services.record_start(PKG, CLASS, &intent(), false, None);
+        let empty_info = BTreeMap::new();
+        let empty_tokens = BTreeMap::new();
+        let out = services.apply_starts(&process(), &empty_info, &empty_tokens, Instant::now());
+        assert!(out.is_empty());
+        let record = services.starts.record(PKG, CLASS).expect("record");
+        assert!(record.pending_starts.is_empty());
+        let kinds: Vec<&str> = services.starts.events().iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, ["delivery_failed"]);
+        services.apply_starts(&process(), &empty_info, &empty_tokens, Instant::now());
+        assert_eq!(services.starts.events().len(), 1);
+    }
+
+    #[test]
+    fn a_foreground_timeout_of_a_bound_service_still_marks_it_not_started_in_ams() {
+        use crate::ams::{AmsState, ServiceRecord};
+        let key = format!("{PKG}/{CLASS}");
+        let mut ams = AmsState::new();
+        ams.host_services.enabled = true;
+        ams.services.insert(
+            key.clone(),
+            ServiceRecord {
+                package: PKG.into(),
+                class: CLASS.into(),
+                started: true,
+                bind_count: 1,
+            },
+        );
+        let before = Instant::now();
+        ams.host_services.record_start(PKG, CLASS, &intent(), true, None);
+        ams.host_services
+            .apply_starts(&process(), &info(), &tokens(), before);
+        bind(&mut ams.host_services, CONN_A, true, &intent());
+        let out = ams.host_services.apply_starts(
+            &process(),
+            &info(),
+            &tokens(),
+            before + FOREGROUND_START_TIMEOUT + Duration::from_millis(1),
+        );
+        assert!(out.is_empty(), "the binding keeps the service alive");
+        ams.drop_stopped_started_services();
+        assert!(!ams.services[&key].started);
+        assert!(ams.host_services.service_is_live(PKG, CLASS));
+        assert!(ams.service_work_for_package(PKG));
+    }
+
+    #[test]
+    fn a_dead_owner_leaves_no_service_work_or_live_service_in_ams() {
+        use crate::ams::AmsState;
+        let mut ams = AmsState::new();
+        ams.host_services.enabled = true;
+        ams.host_services.record_start(PKG, CLASS, &intent(), false, None);
+        ams.host_services
+            .apply_starts(&process(), &info(), &tokens(), Instant::now());
+        bind(&mut ams.host_services, CONN_A, true, &intent());
+        assert!(ams.service_work_for_package(PKG));
+        ams.host_services.starts_process_died(1);
+        let _ = ams.host_services.process_died(1);
+        ams.drop_stopped_started_services();
+        assert!(!ams.service_work_for_package(PKG));
+        assert!(!ams.host_services.service_is_live(PKG, CLASS));
+    }
+
+    #[test]
+    fn a_dead_client_drops_its_pending_binds_and_bind_count() {
+        use crate::ams::{AmsState, PendingBind, ServiceRecord};
+        let client = (1u64 << 32) | (2 << 34) | 9;
+        let key = format!("{PKG}/{CLASS}");
+        let mut ams = AmsState::new();
+        ams.host_services.enabled = true;
+        bind(&mut ams.host_services, client, true, &intent());
+        ams.services.insert(
+            key.clone(),
+            ServiceRecord {
+                package: PKG.into(),
+                class: CLASS.into(),
+                started: false,
+                bind_count: 1,
+            },
+        );
+        ams.pending_binds.push(PendingBind {
+            connection: client,
+            package: PKG.into(),
+            class: CLASS.into(),
+            binder: 0,
+            auto_create: true,
+        });
+        assert!(ams.service_work_for_package(PKG));
+        ams.drop_binds_of_client(2);
+        let _ = ams.host_services.process_died(2);
+        assert!(ams.pending_binds.is_empty());
+        assert!(!ams.services.contains_key(&key));
+        assert!(!ams.service_work_for_package(PKG));
     }
 }

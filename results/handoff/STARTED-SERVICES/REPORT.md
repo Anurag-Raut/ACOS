@@ -146,3 +146,26 @@ start then bind with an action, `isServiceNeededLocked` with plain connections o
 classification on death, AmsState reconciliation, foreground id change / type reset / id retention /
 legacy-stop cancel on destroy / dead FGS release, token retirement, no phantom record, pending cleared on
 stop, `forget` violation.
+
+## Second review round (Neon re-review of bbc7541d2, merged with origin/main)
+
+* N1: `bring_down` queues the token for the destroy ack only when `scheduleStopService` was actually
+  queued; otherwise (never created, no thread) the token is retired at once.
+* N2: a null `onBind` keeps the `BoundService` (`binder` 0, new `published` flag) so a later unbind runs
+  the normal bring-down (unbind + one stop, token retired after the ack); a second bind hears
+  `connected(name, null, false)` like AOSP's received null binding.
+* N3: when the host table is enabled, `AmsState` derives `stopService` liveness
+  (`service_is_live`) and process service work (`service_work_for_package`, read by `process_has_work` and
+  `getMyMemoryState`) from `host_services` instead of the mirrored map. The foreground timeout also marks
+  the mirror not started when a binding keeps the service alive. A dead client's pending binds and bind
+  count are pruned (`drop_binds_of_client`).
+* N4: the `bindService` token uses `register_dynamic` and is dropped when the bind did not use it; retired
+  tokens are drained on process death.
+* N5: a started component with no package record (or no token) is a `delivery_failed` event; the
+  pending starts are cleared and the work is not redone on every drain.
+* N6: `forget` records `foreground_contract_violated` only when the service had run
+  (`owner_tag.is_some()`).
+
+New unit tests: never-started plain bind retires its token, null `onBind` lifecycle, missing package
+record, foreground timeout of a bound service, dead owner, dead client, `forget` with and without a
+running service.

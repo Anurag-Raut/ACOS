@@ -1811,11 +1811,11 @@ impl ServiceHost {
                 else {
                     return;
                 };
-                let token = self.node_registrar().register(
+                let token = self.register_dynamic(
                     "android.app.ServiceToken",
                     Box::new(crate::service_bind::ServiceToken),
                 );
-                let (already_held, bound, now_held) = {
+                let (already_held, bound, now_held, token_used) = {
                     let mut state = state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1838,8 +1838,12 @@ impl ServiceHost {
                     }
                     let now_held =
                         connection != 0 && state.ams.host_services.holds_connection(connection);
-                    (already_held, result, now_held)
+                    let token_used = state.ams.host_services.by_token(token.0).is_some();
+                    (already_held, result, now_held, token_used)
                 };
+                if !token_used {
+                    self.drop_dynamic_node(token);
+                }
                 match bound {
                     Ok(deliveries) => {
                         if !already_held && now_held {
@@ -2039,19 +2043,24 @@ impl ServiceHost {
         let Some(state) = self.ams_state() else {
             return;
         };
-        let (deliveries, released, effects) = {
+        let (deliveries, released, effects, retired) = {
             let mut state = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.ams.host_services.starts_process_died(tag);
+            state.ams.drop_binds_of_client(tag);
             let died = match state.ams.host_services.process_died(tag) {
                 Ok((deliveries, released)) => (Ok(deliveries), released),
                 Err(error) => (Err(error), Vec::new()),
             };
             state.ams.drop_stopped_started_services();
             let effects = state.ams.host_services.starts.take_effects();
-            (died.0, died.1, effects)
+            let retired = state.ams.host_services.take_retired_tokens();
+            (died.0, died.1, effects, retired)
         };
+        for token in retired {
+            self.drop_dynamic_node(BinderId(token));
+        }
         for effect in effects {
             self.apply_foreground_effect(effect);
         }
