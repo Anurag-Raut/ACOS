@@ -1085,12 +1085,18 @@ What a bound service gets, and how to see it:
   `TYPE_NOTIFICATION_STATE_CHANGED` for the notifications it posts. `list_events`
   rows say `delivered` or `dropped_by` (`not_bound`, `event_types`,
   `package_names`, `not_important`, `data_sensitive`, `unsupported_payload`,
-  `malformed`), and `{"type": T}` adds `for_type {seen, any_delivered,
-  dropped_by}`. `notificationTimeout` coalescing is not modelled: events arrive at
+  `malformed`), `{"type": T}` adds `for_type {seen, any_delivered,
+  dropped_by}` and `{"dropped_by": "reason"}` keeps only the events dropped for that reason (a
+  deterministic claim: the events sent before the service bound are `not_bound`). `notificationTimeout` coalescing is not modelled: events arrive at
   once.
 * **Screenshots and gestures.** `takeScreenshot` returns the composited frame
   (333 ms between requests; a `FLAG_SECURE` window answers the secure-window
   error code) and `dispatchGesture` is paced over the stroke's own timeline.
+* **Service process death.** When the bound service's process dies the module unbinds it:
+  `status.service_bound` is false, its overlay windows and references are gone, and the events
+  apps send afterwards are `not_bound`. It is bound again only when the enable set changes.
+* **Not modelled.** `isAccessibilityTool` is not parsed, so a data-sensitive event is never
+  delivered (`data_sensitive`); AOSP delivers it to accessibility tools.
 * **One service.** The first enabled service binds; every further one is listed
   in `status.not_bound` with `reason: "single-service limit"`.
 * **Refused, not faked.** `performGlobalAction` presses Back; HOME, RECENTS and

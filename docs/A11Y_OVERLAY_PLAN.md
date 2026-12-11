@@ -452,3 +452,15 @@ slices, OV3 the only uncertain one); **L** if OV3 requires binder-peer changes.
   (64) and `a11y-probe` (15) pass on this branch's build against the cached Gaten APK. The plan's new
   Gaten scenarios (`gaten-bubble-drag`, `gaten-bubble-foreground`) are not written: they need a refreshed
   APK.
+- **Review round (Neon):** events whose `mText` holds `String` or null entries are parsed (`VAL_STRING`,
+  `VAL_NULL`), a parcel cut inside the source ids is refused instead of panicking, a service without
+  window-content access gets the source and the connection id cleared, and the record `mSealed`
+  word is set with the event's (an unsealed record made `getSource()` throw `IllegalStateException`
+  in the service). Process death unbinds the service (`A11yState::process_died`, dropping the
+  connection node without releasing the shared reference ledger). Fragment reassembly rejects empty,
+  stray and over-long continuations, closes received descriptors on every error, turns a mid-frame
+  timeout into a closed connection, bounds one-way frames at half the buffer and truncated messages;
+  the driver does the same and fails an oversized `BC_REPLY_SG`. Pixel claims use `assert_region`
+  with a pixel hash (no new tool): the bubble's colour at its position in `a11y-overlay-basic`, and at
+  the new position (and gone from the old one) in `a11y-overlay-drag`. `isAccessibilityTool` stays
+  unparsed (documented).

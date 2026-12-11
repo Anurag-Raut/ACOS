@@ -128,19 +128,40 @@ only, `a11y-overlay-module-off`) vs 67 MiB (service process, 2 overlays, reads,
 `a11y-overlay-basic`); single runs, not a controlled benchmark (the ADR-0028 pooled bench was not
 run).
 
-## Final verification (follow-up build, PR #45 merged locally for the run only)
+## Review round (Neon findings, all addressed)
 
-Pass: `a11y-overlay-{basic,foreign-read,large-tree,events,filtered,drag,screenshot,unbind,second-service,bad-token,too-large}`;
-`a11y-probe`, `a11y-screenshot-wrap`, `a11y-names`, `gaten-bubble-overlay`, `gaten-word-lookup`,
+| # | Finding | Fix |
+|---|---|---|
+| 1 | `module-off` negative vacuous | now `service_ctl enable` on the off module (pinned `INVALID_ARGUMENT`), precondition `assert_text` that the target launched, then the `connected` log claim that would pass if the profile were ignored |
+| 2 | fragment reassembly | zero-byte and over-long continuations refused, fragment count bounded (512), `FdGuard` closes received descriptors on every exit, a timeout inside a fragmented frame becomes `InvalidData` (connection closed), a stray `F_FRAG_NEXT` as first message refused; 8 new unit tests |
+| 3 | truncated parcel panic | source tail needs window + node id + display + record seal; `service_event` bounds-checks and returns `None`; a service without content access also gets `connection_id = -1` |
+| 4 | no cleanup on process death | `A11yState::process_died` called from `service_process_died_with_binders`: prunes app threads, clients, connections, windows ids, releases overlay token and refs, clears bound/pending/awaiting/spawn state, drops the connection node; 4 unit tests plus scenario `a11y-overlay-service-death` (service halts its process; status `service_bound:false`, windows only the app, later events `not_bound`) |
+| 5 | `mText` entries | `VAL_CHARSEQUENCE`, `VAL_STRING`, `VAL_NULL` handled, unit tests |
+| 6 | pixels | `assert_region` with a pixel hash exists, used: bubble colour at its position (`basic`) and at the dragged position plus gone from the old one (`drag`); no new tool |
+| 7 | driver | `m < 0` checked first, empty continuation refused, size arithmetic bounded, descriptors closed on error paths, `MSG_TRUNC/CTRUNC` refused, `BC_REPLY_SG` oversized sends the failure `F_REP`; native driver test gained 7 checks (31 total) |
+| 8 | Rust peer | one-way limit enforced on write and read, `MSG_TRUNC/CTRUNC` refused, checked size arithmetic, `SO_SNDTIMEO` 5 s on accepted sockets, a failed write closes the destination connection (not the sender's) |
+| 9 | stale state | `sync_enabled_services` considers `awaiting_process`, `plan_unbind` clears `spawn_requests` and flags the connection node for dropping, `disable()` resets every bind, spawn and filter field |
+| 10 | negatives and fixtures | precondition `assert_log` steps before the failing step in `wrong-text`, `no-capability`, `secure-shot`; `oversized-reply` is now distinct: a 1400-row node list (~735 KiB) over the one-way callback fails in the target as on Android (positive twin `a11y-overlay-callback-too-large` asserts the 100-node search works and the full one returns 0); the events fixture logs `source=true` and the notification title/text, and the scenario asserts them |
+| 11 | comments | about 306 added comment lines removed from `.rs/.c/.java/.sh/.xml` (the module header `//!` in `accessibility.rs`, the spec'd OV0 documentation, was rewritten in place and kept); YAML comments trimmed |
+| 12 | `isAccessibilityTool` | documented in the module header and AGENT_GUIDE, not implemented |
+| 13 | filtered determinism | `list_events` takes `dropped_by`; the scenario asserts `any_delivered:false` for type 32 and `dropped_by:[event_types]` on the filtered view |
+| - | `a11y-probe` flake | waits for the probe's own `secure_overlay added=false removed=true` line before `assert_windows`; 3 of 3 runs pass |
+
+Two defects found while verifying, both mine: the sealed word of the event record (an event with a
+source made `getSource()` throw `IllegalStateException` in the service), and `drop_dynamic_node` on the
+shared connection node released the whole accessibility reference ledger (it broke `a11y-overlay-unbind`;
+the node is now removed without releasing the shared ledger). `moda11y6_windows_changed` now expects
+the record seal word `1`.
+
+## Final verification (review round, merged with origin/main 1bca7951d)
+
+Pass: `a11y-overlay-{basic,foreign-read,large-tree,callback-too-large,events,filtered,drag,screenshot,unbind,second-service,bad-token,too-large,service-death}`;
+`a11y-probe` (3 runs), `a11y-screenshot-wrap`, `a11y-names`, `gaten-bubble-overlay`, `gaten-word-lookup`,
 `mproc1-multi-package`, `mproc3-two-process`, `mproc8-bind-only`, `touchdisp-gesture`,
 `multiwindow-{split,freeform,two-activity}`, `back-layers`, `notif-perm-granted`, `counter`,
-`form-validation`.
-Negatives, all failing at the intended step with the pinned `ASSERTION_FAILED`:
-`a11y-overlay-{oversized-reply,no-token,event-filtered,module-off,no-capability,wrong-text,secure-shot,second-service,touch-consumed}`.
-Red on the PR #45 baseline too (same step, twice each, with and without my changes), so not mine:
-`multi-activity` (step 13 `assert_log`), `hello-views` (step 23 `key`, `NO_FRESH_FRAME`).
-Cargo: `acos-services`, `acos-binder-peer`, `acos-wm` all pass (`apk_facts_cache` needs the fixture APKs
-copied from the main checkout); `acos-art`: `cleanup::guest_cannot_overwrite_boot_art_or_the_classpath`
-fails identically on the PR #45 baseline (shared `libartshim.so` hash changes during the canary run),
-`cleanup::r1_watchdog...` needs the dex corpus (`tools/build/build-fixtures.sh`), not built here;
-`acos-mcp` docs/guide/documentation_args, `modules_doc`, `check-layout` pass.
+`multi-activity`, `form-validation`, `hello-views`.
+Negatives, each failing at the claim step with its precondition steps passing:
+`a11y-overlay-{oversized-reply,no-token,event-filtered,module-off,no-capability,wrong-text,secure-shot,second-service,touch-consumed}`
+(`module-off` ends in the pinned `INVALID_ARGUMENT` at the `service_ctl enable` step).
+Cargo: `acos-services`, `acos-binder-peer` (including the native driver build and its 31 checks) and
+`acos-wm` all pass; `acos-mcp` docs/guide/documentation_args, `modules_doc` and `check-layout` pass.
