@@ -9,7 +9,7 @@
 - **Arm B (`origin/main`):** commit `c5baf3c9dc8c49a818bdfb531826bfc2734088c4` (`c5baf3c9d`), branch `metrics/refresh-2026-12-09`.
 - **Host:** `Linux arch 7.2.11-arch1-1 x86_64`, AMD Ryzen 9 9950X 16-Core Processor (32 hardware threads), `61,908 MiB` (`60.46 GiB`) RAM, 0 swap.
   - Before builds/runs: ~40–42 GiB `MemAvailable` (~30–34% RAM used); `/` 677–681 GiB / 945 GiB (76% used, < 85% limit).
-  - During EMUBENCH N=4: peak host RAM used `56.5%` (`26,933 MiB` available), well below the 85%/90% guard ceilings.
+  - During EMUBENCH N=4: peak host RAM used `56.86%` (`26,707 MiB` available), well below the 85%/90% guard ceilings.
 - **Toolchain / Emulator:**
   - `rustc 1.100.1 (20ddd0171 2026-11-25)`
   - Stock Android Emulator `35.6.11.0 (build_id 13610412)`, KVM, `system-images;android-34;google_apis;x86_64`, 2048 MiB RAM / 4 vCPU, `swiftshader_indirect`, 1080×2400 @ 420 dpi, private `adb` server on port `5039` (`--one-device none`; port `5037` and physical phone `ZA222WGJPP` untouched).
@@ -98,7 +98,7 @@ All 18 phase runs (`run-v041/rep-{1,2,3}/{latency,cold,memory}.json` and `run-ma
 
 | Metric | `v0.4.1` median (per-rep) | `main` median (per-rep) | `main` pooled p50 / p95 | Delta | Delta % | Threshold (rel / abs) | Verdict |
 |---|---:|---:|---:|---:|---:|---|---|
-| `m3_cold_start_ms` | 4107.82 (`[4084.08, 4123.28, 4107.81]`) | 4132.80 (`[4137.81, 4132.80, 4090.15]`) | 4121.73 / 4256.53 | +24.99 ms | +0.61% | ±5.00% / 2.00 | within-noise (noisy cold) |
+| `m3_cold_start_ms` | 4107.81 (`[4084.08, 4123.28, 4107.81]`) | 4132.80 (`[4137.81, 4132.80, 4090.15]`) | 4121.73 / 4256.53 | +24.99 ms | +0.61% | ±5.00% / 2.00 | within-noise (noisy cold) |
 | `m4_launch_strict_ms` | 287.16 (`[299.93, 287.16, 286.06]`) | 301.19 (`[302.40, 301.19, 287.50]`) | 300.90 / 311.72 | +14.03 ms | +4.89% | ±10.00% / 2.00 | within-noise (~1 frame) |
 | `m4_launch_fast_ms` | 151.76 (`[151.76, 151.46, 152.38]`) | 159.10 (`[159.92, 159.10, 151.51]`) | 152.51 / 169.01 | +7.34 ms | +4.84% | ±10.00% / 2.00 | within-noise |
 | `m5_screenshot_ms` | 11.60 (`[11.74, 11.60, 11.40]`) | 11.43 (`[11.43, 11.30, 11.47]`) | 11.38 / 12.10 | -0.17 ms | -1.50% | ±5.00% / 2.00 | within-noise |
@@ -108,12 +108,12 @@ All 18 phase runs (`run-v041/rep-{1,2,3}/{latency,cold,memory}.json` and `run-ma
 | `m7_tree_fast_ms` | 0.60 (`[0.62, 0.60, 0.46]`) | 0.51 (`[0.46, 0.51, 0.66]`) | 0.55 / 0.90 | -0.09 ms | -15.35% | ±40.00% / 2.00 | within-noise |
 | **`m8_tap_counter_strict_ms`** | 947.11 (`[946.67, 947.11, 948.65]`) | **477.80** (`[477.80, 476.36, 479.82]`) | 477.51 / 490.24 | **-469.31 ms** | **-49.55%** | ±5.00% / 2.00 | **improved** |
 | `m8_tap_counter_fast_ms` | 24.61 (`[24.61, 24.60, 24.76]`) | 24.72 (`[31.08, 24.72, 24.27]`) | 30.42 / 34.41 | +0.11 ms | +0.46% | ±40.00% / 2.00 | within-noise |
-| **`m8_tap_form_strict_ms`** | 928.90 (`[928.90, 924.22, 930.38]`) | **464.19** (`[464.19, 465.05, 463.62]`) | 464.46 / 475.27 | **-464.71 ms** | **-50.03%** | ±5.00% / 2.00 | **improved** |
+| **`m8_tap_form_strict_ms`** | 928.90 (`[928.90, 924.22, 930.38]`) | **464.19** (`[464.19, 465.05, 463.62]`) | 464.46 / 475.26 | **-464.71 ms** | **-50.03%** | ±5.00% / 2.00 | **improved** |
 | **`m8_tap_form_fast_ms`** | 29.13 (`[29.13, 29.70, 27.57]`) | **26.63** (`[26.63, 26.60, 27.01]`) | 26.67 / 28.38 | **-2.50 ms** | **-8.57%** | ±5.00% / 2.00 | **improved** |
 | `tap_ack_ms` | 5.00 (`[5.0, 5.0, 5.0]`) | 5.00 (`[5.0, 5.0, 5.0]`) | 5.00 / 5.00 | 0.00 ms | +0.00% | ±5.00% / 2.00 | within-noise |
 | `teardown_ms` (GL1) | 21.00 (`[21.0, 21.0, 21.0, 23.5, 21.0, 20.0]`) | 21.25 (`[20.0, 22.0, 21.0, 21.5, 21.0, 23.0]`) | 21.00 / 24.00 | +0.25 ms | +1.19% | ±17.00% / 2.00 | within-noise |
 | `teardown_wall_ms` | 21.85 (`[21.56, 22.06, 21.85, 24.41, 21.85, 21.25]`) | 22.22 (`[21.45, 22.61, 21.97, 22.47, 21.92, 23.96]`) | 21.87 / 24.92 | +0.37 ms | +1.69% | ±16.00% / 2.00 | within-noise |
-| `cpu_active_tap_strict_pct` | 41.88 (`[41.88, 42.56, 36.08]`) | 43.19 (`[43.19, 40.36, 44.63]`) | 43.19 / 44.48 | +1.31 | +3.12% | ±14.00% / 0.20 | within-noise |
+| `cpu_active_tap_strict_pct` | 41.88 (`[41.88, 42.56, 36.08]`) | 43.19 (`[43.19, 40.36, 44.63]`) | 43.19 / 44.48 | +1.30 | +3.12% | ±14.00% / 0.20 | within-noise |
 | `cpu_idle_n1_pct` | 0.299 (`[0.315, 0.299, 0.249]`) | 0.266 (`[0.282, 0.249, 0.266]`) | 0.266 / 0.280 | -0.033 | -11.04% | ±13.00% / 0.20 | within-noise |
 | `cpu_idle_n5_pct` | 1.038 (`[1.088, 1.022, 1.038]`) | 1.121 (`[1.121, 0.956, 1.121]`) | 1.121 / 1.121 | +0.083 | +8.00% | ±30.00% / 0.20 | within-noise |
 | `cpu_idle_n10_pct` | 1.911 (`[2.160, 1.863, 1.911]`) | 1.994 (`[2.221, 1.993, 1.994]`) | 1.994 / 2.198 | +0.083 | +4.34% | ±23.00% / 0.20 | within-noise |
@@ -133,9 +133,9 @@ All 18 phase runs (`run-v041/rep-{1,2,3}/{latency,cold,memory}.json` and `run-ma
 | `m2_per_session_pss_n10` | 57.44 (`[55.30, 57.98, 57.44]`) | 57.56 (`[55.40, 57.56, 57.89]`) | 57.56 / 57.86 | +0.12 MiB | +0.21% | ±8.00% / 0.50 | within-noise |
 | `m9_apk_ready_ms` (separate `install` phase, `n=5`) | 10.0 (`[10.0, 10.0, 10.0, 10.0, 10.0]`) | 10.0 (`[10.0, 10.0, 10.0, 10.0, 10.0]`) | 10.0 / 10.0 | 0.0 ms | 0.00% | — | equal (10 ms tick; cold scratch 3670 → 3640 ms) |
 
-**Note 1 (`m1_idle_pss_mib` / `m2_per_session_pss_n1`):** `ab-compare.py` scored this `within-noise` because both arms showed a bimodal ~24 MiB PSS shift (`v0.4.1` rep 3 = `262.00 MiB` vs reps 1–2 = `240.15 / 238.77 MiB`; `main` reps 2–3 = `264.26 / 265.79 MiB` vs rep 1 = `241.24 MiB`). Meanwhile private/cgroup `anon+shmem` remained flat (`57.93 → 59.35 MiB` at N=1, `56.29 → 56.30 MiB` at N=10), confirming the PSS jump reflects host-wide sharing count of read-only framework/ART mappings when another concurrent agent's scenario runs started/stopped outside our exclusive lock vs true private memory growth.
+**Note 1 (`m1_idle_pss_mib` / `m2_per_session_pss_n1`):** `ab-compare.py` scored these `within-noise` because `+10.04%` and `+10.58%` are inside its `±18%` / `±20%` thresholds. Both arms saw the same one-way step of about +24 MiB in total PSS that began mid-run (inside `v0.4.1` rep 2, between its N=5 and N=10 phases) and persisted for every later phase of both arms (`v0.4.1` rep 3: `262.00 MiB`; `main` reps 2–3: `264.26 / 265.79 MiB`; earlier reps 238.77–241.24 MiB). The step is a constant ~24 MiB of total PSS independent of N (+24 at N=1, ≈+4.8×5 at N=5, ≈+2.4×10 at N=10), and every phase recorded `other_acos: []`. Private `anon+shmem` stayed flat (`57.93 → 59.35 MiB` at N=1, `56.29 → 56.30 MiB` at N=10). This points to a host-side change in shared/file-backed page residency rather than private memory growth on `main`; the exact mappings were not measured (no `smaps` diff), so the cause is a hypothesis.
 
-**Regressions:** **None.** Zero metrics regressed under either the old p50 gate or the ADR-0028 lattice gate. Strict tap settle improved by ~50% (`947.1 → 477.8 ms` counter, `928.9 → 464.2 ms` form).
+**Regressions:** **None.** Zero metrics regressed under either the old p50 gate or the ADR-0028 lattice gate. Strict tap settle improved by ~50% (`947.1 → 477.8 ms` counter, `928.9 → 464.2 ms` form). Cause: `0fc7526ee` (v0.6.2) and `5ce2aa103` / `ba12477cd` (PR #45) switched guest `RippleDrawable` from Android 14's default `STYLE_PATTERNED` (`RippleAnimationSession`, 450 ms enter + 375 ms exit) to `STYLE_SOLID` with `setForceSoftware(true)` (`RippleForeground`, 225 ms hold + 150 ms exit) in `LaunchMain.java`, so the ripple animation the strict settle waits out is ~450 ms shorter. The strict settle boundary itself is unchanged (`LaunchMain.checkSettle()`, `tools/bench/acos_bench.py` and the host `draw_seq` wait are identical on both arms); launch, reset and fast tap stayed flat.
 
 ---
 
@@ -171,8 +171,8 @@ All 18 phase runs (`run-v041/rep-{1,2,3}/{latency,cold,memory}.json` and `run-ma
 | `reset_ms` | 453.0 ms | 464.5 ms | 5 | 10.6% | `force-stop` + `pm clear` + launch |
 | `idle_pss_mib` / `idle_anon_shmem_mib` | 3617.0 / 3570.1 MiB | 3617.0 / 3570.1 MiB | 5 | 0.0% | `idle_rss_mib` 3622.3 MiB; `app_pss_mib` 40.3 MiB |
 | `cpu_idle_pct` | 14.40 % | 14.96 % | 3 | 11.2% | 10 s idle window on QEMU |
-| `n2_pss_mib_per_instance` / `n2_tasks_per_gib_min` | 3502.2 MiB / 2.44 | 3504.5 / 2.48 | 3 | 0.3% / 10.6% | 2 of 5 reps failed (`raw screencap short`) |
-| `n4_pss_mib_per_instance` / `n4_tasks_per_gib_min` | 3437.2 MiB / 2.54 | 3441.7 / 2.56 | 5 | 0.6% / 10.5% | 60/60 verified tasks, `n4_cpu_pct_per_instance` 127.6% |
+| `n2_pss_mib_per_instance` / `n2_tasks_per_gib_min` | 3502.2 MiB / 2.44 | 3504.5 / 2.48 | 3 | 0.3% / 10.6% | 2 of 5 reps failed (`raw screencap short`); anon+shmem per instance 3481.0 MiB (`n=3`) |
+| `n4_pss_mib_per_instance` / `n4_tasks_per_gib_min` | 3437.2 MiB / 2.54 | 3441.7 / 2.56 | 5 | 0.6% / 10.5% | 60/60 verified tasks, `n4_cpu_pct_per_instance` 127.6%; anon+shmem per instance 3431.9 MiB (`n=5`) |
 
 ### 5.2 Emulator Gate (`emu_gate.py`) — **PASS (12/12 better, 0 worse)**
 
