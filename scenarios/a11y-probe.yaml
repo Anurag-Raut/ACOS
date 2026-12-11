@@ -208,7 +208,6 @@ steps:
         - "screenshot_result kind=display status=4"
         - "screenshot_result kind=secure status=6"
         - "screenshot_pixel unavailable=hardware_bitmap_needs_egl"
-      # the secure-window request is the probe's last step, so the line is a wait
       timeout_ms: 30000
   # A11YPACE: this tap's effect is *asynchronous* — the button's listener hands
   # `performGlobalAction` to the probe's own worker thread (`a11y-back`), the

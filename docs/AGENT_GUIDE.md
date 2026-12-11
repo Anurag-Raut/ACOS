@@ -1085,7 +1085,7 @@ What a bound service gets, and how to see it:
   `TYPE_NOTIFICATION_STATE_CHANGED` for the notifications it posts. `list_events`
   rows say `delivered` or `dropped_by` (`not_bound`, `event_types`,
   `package_names`, `not_important`, `data_sensitive`, `unsupported_payload`,
-  `malformed`), `{"type": T}` adds `for_type {seen, any_delivered,
+  `unsupported_record`, `malformed`), `{"type": T}` adds `for_type {seen, any_delivered,
   dropped_by}` and `{"dropped_by": "reason"}` keeps only the events dropped for that reason (a
   deterministic claim: the events sent before the service bound are `not_bound`). `notificationTimeout` coalescing is not modelled: events arrive at
   once.

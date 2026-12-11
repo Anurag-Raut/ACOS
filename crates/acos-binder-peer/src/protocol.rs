@@ -96,6 +96,7 @@ pub const RSP_DEAD: u32 = 0x8000_0000;
 
 /// Size of the fixed frame header (`struct fhdr`).
 pub const HEADER_SIZE: usize = 48;
+/// Largest parcel data/offset block accepted in one frame.
 pub const MAX_FRAME: usize = 256 * 1024;
 pub const MAX_SINGLE: usize = 128 * 1024;
 pub const FRAG_CHUNK: usize = 128 * 1024;
@@ -292,12 +293,7 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn header_of(
-    ty: u32,
-    f: &Frame,
-    data_size: usize,
-    offsets_size: usize,
-) -> [u8; HEADER_SIZE] {
+fn header_of(ty: u32, f: &Frame, data_size: usize, offsets_size: usize) -> [u8; HEADER_SIZE] {
     let mut h = encode_header(f);
     h[0..4].copy_from_slice(&ty.to_le_bytes());
     h[24..32].copy_from_slice(&(data_size as u64).to_le_bytes());
@@ -346,6 +342,7 @@ fn send_message(fd: RawFd, iov: &mut [libc::iovec], fds: &[RawFd]) -> io::Result
     }
 }
 
+/// Send one frame on `fd`.
 pub fn write_frame(fd: RawFd, f: &Frame) -> io::Result<()> {
     let total = f.data.len() + f.offs.len();
     let limit = if f.flags & TF_ONE_WAY != 0 && matches!(f.ty, F_REQ | F_TXN) {
@@ -388,7 +385,10 @@ pub fn write_frame(fd: RawFd, f: &Frame) -> io::Result<()> {
         let end = (sent + FRAG_CHUNK).min(total);
         let chunk = &payload[sent..end];
         let (h, fds): ([u8; HEADER_SIZE], &[RawFd]) = if sent == 0 {
-            (header_of(f.ty | F_FRAG, f, f.data.len(), f.offs.len()), &f.fds)
+            (
+                header_of(f.ty | F_FRAG, f, f.data.len(), f.offs.len()),
+                &f.fds,
+            )
         } else {
             (header_of(F_FRAG_NEXT, f, chunk.len(), 0), &[])
         };
@@ -460,7 +460,9 @@ fn recv_message(fd: RawFd, buf: &mut [u8]) -> io::Result<Received> {
     Ok(Received { n, fds })
 }
 
+/// Receive one frame from `fd`.
 ///
+/// On `SOCK_SEQPACKET` one `recvmsg` returns the whole frame (and the
 /// `SCM_RIGHTS` descriptors). On a stream socket the remainder is read with
 /// `read_exact`; the transport script uses seqpacket, tests may use a stream.
 pub fn read_frame(fd: RawFd) -> io::Result<Frame> {
@@ -523,7 +525,9 @@ fn read_frame_in(fd: RawFd, buf: &mut [u8]) -> io::Result<Frame> {
         MAX_TXN
     };
     if total > limit {
-        return Err(invalid(format!("transaction too large ({total} bytes, limit {limit})")));
+        return Err(invalid(format!(
+            "transaction too large ({total} bytes, limit {limit})"
+        )));
     }
     if f.ty & F_FRAG != 0 {
         f.ty &= !F_FRAG;
@@ -572,6 +576,7 @@ fn read_frame_in(fd: RawFd, buf: &mut [u8]) -> io::Result<Frame> {
         return Err(invalid(format!("oversized frame ({whole} bytes)")));
     }
     if whole > n {
+        // Stream fallback: finish the frame with plain reads.
         use std::io::Read;
         let mut rest = vec![0u8; whole - n];
         let mut stream = unsafe {
@@ -594,9 +599,7 @@ fn close_fds(fds: &[RawFd]) {
     }
 }
 
-/// Close the descriptors a frame carries.
 ///
-/// Frames own their descriptors: [`read_frame`] receives a copy through
 /// `SCM_RIGHTS`, and [`crate::peer::frame_from_parcel`] duplicates the ones a
 /// reply `Parcel` owns (the parcel is dropped long before `write_frame` runs).
 /// Call this once the frame has been handled/written, or the peer leaks one fd
@@ -1095,7 +1098,14 @@ mod fragment_hardening_tests {
     fn a_received_one_way_frame_above_the_limit_is_refused() {
         let (a, b) = pair();
         let total = MAX_TXN_ONEWAY + 8;
-        raw(a, F_TXN | F_FRAG, TF_ONE_WAY, total as u64, 0, &vec![0u8; 1000]);
+        raw(
+            a,
+            F_TXN | F_FRAG,
+            TF_ONE_WAY,
+            total as u64,
+            0,
+            &vec![0u8; 1000],
+        );
         assert_eq!(
             read_frame(b).expect_err("too large").kind(),
             io::ErrorKind::InvalidData

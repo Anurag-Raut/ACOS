@@ -2396,6 +2396,10 @@ impl ServiceHost {
         let Some(state) = self.a11y.as_ref().and_then(std::sync::Weak::upgrade) else {
             return BinderId(0);
         };
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drop_connection_node = false;
         let binder = self.register_dynamic(
             crate::a11y_bind::SERVICE_CONNECTION,
             Box::new(crate::a11y_bind::A11yConnectionNode::new(state)),

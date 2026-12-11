@@ -1094,9 +1094,13 @@ static int send_frame(uint32_t type, uint32_t seq, uint32_t code, uint32_t flags
     // (`--unshare-pid`) and its euid is the sandbox uid, so the peer derives the
     // caller from the accepted socket and the activity manager instead; these
     // fields are evidence/diagnostics, never the peer's source of truth.
+    // v4: this driver's own identity. The guest's `getpid()` is namespace-local
+    // (`--unshare-pid`) and its euid is the sandbox uid, so the peer derives the
+    // caller from the accepted socket and the activity manager instead; these
+    // fields are evidence/diagnostics, never the peer's source of truth.
     h.sender_pid = (uint32_t)getpid();
     h.sender_euid = (uint32_t)geteuid();
-    if (dsize + osize > E3G_MAX_TXN) {
+    if (dsize > E3G_MAX_TXN || osize > E3G_MAX_TXN || dsize + osize > E3G_MAX_TXN) {
         WARN("transaction too large (%zu/%zu)", dsize, osize);
         return -1;
     }
@@ -1231,6 +1235,11 @@ static void* reader_main(void* arg) {
                 memcpy(fds, CMSG_DATA(c), sizeof(int) * (size_t)cnt);
                 nfds = cnt;
             }
+        }
+        if (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) {
+            WARN("truncated message (flags 0x%x)", msg.msg_flags);
+            close_fds(fds, nfds);
+            return NULL;
         }
         if (!fragmented && (h.data_size > (uint64_t)n || h.offsets_size > (uint64_t)n ||
                             h.data_size + h.offsets_size + sizeof(h) > (uint64_t)n)) {
@@ -1501,12 +1510,11 @@ static void driver_init(int fd) {
     pthread_mutex_unlock(&g_start_mu);
 }
 
-// Turn a pending BC_TRANSACTION/BC_REPLY into a wire frame.  Returns 0 on ok.
 static int emit_transaction(const struct binder_transaction_data* tr, int is_reply, uint32_t seq) {
     size_t dsize = (size_t)tr->data_size;
     size_t osize = (size_t)tr->offsets_size;
     size_t limit = (!is_reply && (tr->flags & TF_ONE_WAY)) ? E3G_MAX_TXN_ONEWAY : E3G_MAX_TXN;
-    if (dsize + osize > limit) {
+    if (dsize > limit || osize > limit || dsize + osize > limit) {
         WARN("FAILED_TRANSACTION: transaction too large (%zu data + %zu offsets, limit %zu)",
              dsize, osize, limit);
         return -2;
