@@ -10,12 +10,6 @@ import android.util.Log;
 import android.view.MotionEvent;
 import android.widget.TextView;
 
-/**
- * The inspected app of the accessibility-overlay scenarios: it has its own
- * package and process, so a service in another package reads it as a foreign
- * window. A labelled text, a password field, a button per second window and a
- * notification, and a pad that counts the touches that reach it.
- */
 public class MainActivity extends Activity {
     private static final String TAG = "AcosA11yTarget";
     private static final String CHANNEL_ID = "a11y-target";

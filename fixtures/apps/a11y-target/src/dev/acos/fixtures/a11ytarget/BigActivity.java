@@ -7,11 +7,6 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
-/**
- * A screen with 600 labelled rows: a text search over it returns one node list
- * far above the 64 KiB a single binder reply carries inline, so the reply
- * crosses the process boundary through the slice's own continuation binder.
- */
 public class BigActivity extends Activity {
     int rowCount() {
         return 600;

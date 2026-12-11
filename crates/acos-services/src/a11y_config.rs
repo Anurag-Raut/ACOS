@@ -106,8 +106,6 @@ impl A11yServiceConfig {
         Self::from_apk_with_package_names(apk, resource_id).map(|(config, _)| config)
     }
 
-    /// [`Self::from_apk`] plus the `android:packageNames` list the block
-    /// declares (comma separated; empty means every package).
     pub fn from_apk_with_package_names(
         apk: &Apk,
         resource_id: u32,

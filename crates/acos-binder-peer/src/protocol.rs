@@ -15,21 +15,6 @@
 //! u32 sender_pid   (was `reserved` in v3; see [`PROTOCOL_VERSION`])
 //! u32 sender_euid
 //! ```
-//!
-//! # Fragments
-//!
-//! A frame whose data plus offsets exceed [`MAX_SINGLE`] is sent as fragments,
-//! because one `SOCK_SEQPACKET` message cannot exceed the socket send buffer
-//! (`net.core.wmem_max`, 208 KiB on a stock host). The first message keeps the
-//! real header (with the **total** `data_size` and `offsets_size`) and its type
-//! ORed with [`F_FRAG`]; its body is the first chunk of `data ++ offsets`, and
-//! the descriptors ride on it. Every further message is an [`F_FRAG_NEXT`] whose
-//! `data_size` is the chunk length. The sender holds one lock for the whole
-//! sequence, so fragments of two frames never interleave, and the receiver
-//! reassembles before it hands the frame on. A frame that fits in one message
-//! is sent exactly as before. The largest transaction is [`MAX_TXN`], Android's
-//! binder buffer (`1 MiB - 2 pages`) less this transport's own bookkeeping; a
-//! one-way transaction may use half of it, as the kernel driver allows.
 use std::io;
 use std::mem;
 use std::os::fd::RawFd;
@@ -111,22 +96,12 @@ pub const RSP_DEAD: u32 = 0x8000_0000;
 
 /// Size of the fixed frame header (`struct fhdr`).
 pub const HEADER_SIZE: usize = 48;
-/// Largest parcel data/offset block accepted in one message.
 pub const MAX_FRAME: usize = 256 * 1024;
-/// Largest data + offsets sent as one message; anything bigger is fragmented.
 pub const MAX_SINGLE: usize = 128 * 1024;
-/// The size of each fragment's body.
 pub const FRAG_CHUNK: usize = 128 * 1024;
-/// Type bit on the first message of a fragmented frame.
 pub const F_FRAG: u32 = 0x100;
-/// A continuation message of a fragmented frame.
 pub const F_FRAG_NEXT: u32 = 0x200;
-/// Largest data + offsets of one transaction: the binder buffer Android gives a
-/// process (`BINDER_VM_SIZE`, 1 MiB less two pages) less the page this
-/// transport keeps back and its alignment slack. A larger one is
-/// `TransactionTooLargeException` on the sender.
 pub const MAX_TXN: usize = 1024 * 1024 - 3 * 4096 - 64;
-/// Largest one-way transaction: half the binder buffer, as in the kernel.
 pub const MAX_TXN_ONEWAY: usize = (MAX_TXN / 2) & !7;
 pub const MAX_FRAGMENTS: usize = 512;
 /// Largest number of file descriptors carried by one frame.
@@ -310,12 +285,9 @@ fn decode_header(h: &[u8; HEADER_SIZE]) -> (Frame, usize, usize) {
     )
 }
 
-/// Serialises every send, so the fragments of one frame stay together.
 static SEND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 thread_local! {
-    /// One receive buffer per reading thread, allocated once: a read must not
-    /// zero a quarter of a megabyte per frame.
     static RECV_BUF: std::cell::RefCell<Vec<u8>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -374,8 +346,6 @@ fn send_message(fd: RawFd, iov: &mut [libc::iovec], fds: &[RawFd]) -> io::Result
     }
 }
 
-/// Send one frame on `fd`, fragmented when it does not fit one message (see the
-/// module docs). A frame above [`MAX_TXN`] is refused, never truncated.
 pub fn write_frame(fd: RawFd, f: &Frame) -> io::Result<()> {
     let total = f.data.len() + f.offs.len();
     let limit = if f.flags & TF_ONE_WAY != 0 && matches!(f.ty, F_REQ | F_TXN) {
@@ -490,9 +460,7 @@ fn recv_message(fd: RawFd, buf: &mut [u8]) -> io::Result<Received> {
     Ok(Received { n, fds })
 }
 
-/// Receive one frame from `fd`, reassembling fragments (see the module docs).
 ///
-/// On `SOCK_SEQPACKET` one `recvmsg` returns one whole message (and the
 /// `SCM_RIGHTS` descriptors). On a stream socket the remainder is read with
 /// `read_exact`; the transport script uses seqpacket, tests may use a stream.
 pub fn read_frame(fd: RawFd) -> io::Result<Frame> {

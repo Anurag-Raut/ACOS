@@ -127,11 +127,6 @@ pub struct InputDispatch {
     removals: u64,
     /// `(removals value, token)` for every removal, oldest first.
     removed: Vec<(u64, BinderId)>,
-    /// The display position of the window the gesture being published is
-    /// routed to. `MotionEvent.getRawX/getRawY` are display coordinates, so the
-    /// raw transform carries the window-local point **plus** this origin, while
-    /// the window transform keeps the local point. `(0, 0)` for a window at the
-    /// display origin and for callers that publish by token alone.
     raw_origin: (f32, f32),
 }
 

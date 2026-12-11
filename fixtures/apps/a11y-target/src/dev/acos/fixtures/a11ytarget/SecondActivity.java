@@ -4,7 +4,6 @@ import android.app.Activity;
 import android.os.Bundle;
 import android.util.Log;
 
-/** A second window of the target: opening it yields a window-state event. */
 public class SecondActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {

@@ -654,9 +654,6 @@ impl ServiceObject for NotificationsService {
                     foreground_service: facts.flags & FLAG_FOREGROUND_SERVICE != 0,
                 });
                 drop(store);
-                // `NotificationManagerService.sendAccessibilityEvent`: only
-                // while accessibility is on, and the event goes to the bound
-                // service through the accessibility manager's own filter.
                 if let Some(a11y) = &self.a11y {
                     let mut a11y = a11y
                         .lock()

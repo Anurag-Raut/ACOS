@@ -86,18 +86,10 @@
 
 #define BINDER_VM_SIZE (1024 * 1024 - 2 * 4096)
 #define E3G_MAX_FRAME (256 * 1024)
-// A transaction bigger than one message is sent as fragments (see
-// `acos_binder_peer::protocol`): the first message keeps the header with the
-// total sizes and `E3G_F_FRAG` ORed into its type, the rest are
-// `E3G_F_FRAG_NEXT`. One message never exceeds the socket send buffer
-// (`net.core.wmem_max`, 208 KiB on a stock host).
 #define E3G_MAX_SINGLE (128 * 1024)
 #define E3G_FRAG_CHUNK (128 * 1024)
 #define E3G_F_FRAG 0x100u
 #define E3G_F_FRAG_NEXT 0x200u
-// Android's binder buffer (1 MiB less two pages) less this driver's own page and
-// alignment slack; a one-way transaction may use half of it, as in the kernel.
-// A bigger one is `BR_FAILED_REPLY` (`TransactionTooLargeException` in Java).
 #define E3G_MAX_TXN (1024 * 1024 - 3 * 4096 - 64)
 #define E3G_MAX_TXN_ONEWAY ((E3G_MAX_TXN / 2) & ~7)
 #define E3G_MAX_FD 16
@@ -1108,7 +1100,6 @@ static int send_frame(uint32_t type, uint32_t seq, uint32_t code, uint32_t flags
         WARN("transaction too large (%zu/%zu)", dsize, osize);
         return -1;
     }
-    // One lock for every send: the fragments of one frame must stay together.
     pthread_mutex_lock(&g_send_mu);
     int rc;
     if (dsize + osize <= E3G_MAX_SINGLE) {
@@ -1514,9 +1505,6 @@ static void driver_init(int fd) {
 static int emit_transaction(const struct binder_transaction_data* tr, int is_reply, uint32_t seq) {
     size_t dsize = (size_t)tr->data_size;
     size_t osize = (size_t)tr->offsets_size;
-    // The kernel driver fails a transaction that does not fit the receiver's
-    // binder buffer with `BR_FAILED_REPLY` (`TransactionTooLargeException` for a
-    // parcel over 200 KiB), and a one-way one only gets half of that buffer.
     size_t limit = (!is_reply && (tr->flags & TF_ONE_WAY)) ? E3G_MAX_TXN_ONEWAY : E3G_MAX_TXN;
     if (dsize + osize > limit) {
         WARN("FAILED_TRANSACTION: transaction too large (%zu data + %zu offsets, limit %zu)",
@@ -1818,8 +1806,6 @@ static void handle_commands(const uint8_t* wbuf, size_t wsize) {
                     seq = T.reply_to_seq;
                     T.have_reply_to = 0;
                     if (emit_transaction(&tr, 1, seq) == -2) {
-                        // The caller is waiting for this reply: answer it with a
-                        // failure status, and fail the replier's own call.
                         uint32_t status = (uint32_t)-2147483646;
                         send_frame(F_REP, seq, status, TF_STATUS_CODE, 0, &status,
                                    sizeof(status), NULL, 0, NULL, 0);

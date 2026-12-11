@@ -469,9 +469,6 @@ pub fn serve_with_control(
     }
 }
 
-/// Hand the launcher the process starts a control op or an idle drain recorded
-/// (an accessibility bind whose service package has no process): the same
-/// requests a frame turn drains, for the turns that carry no guest frame.
 fn drain_spawns(peer: &mut Peer, spawns: Option<&mut SpawnSink<'_>>, outcome: &mut ServeOutcome) {
     let Some(sink) = spawns else {
         return;

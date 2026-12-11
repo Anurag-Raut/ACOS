@@ -1,7 +1,3 @@
-//! A11YOV: a service in another package starts its process on bind, extra
-//! enabled services are reported, and app events reach the bound service only
-//! through AOSP's filter.
-
 use std::sync::{Arc, Mutex};
 
 use acos_services::a11y_bind;

@@ -21,14 +21,6 @@ import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/**
- * The overlay service of the accessibility scenarios.
- *
- * <p>It owns {@code TYPE_ACCESSIBILITY_OVERLAY} windows: a small draggable
- * bubble, a toggle that shows a full-screen sheet, and the sheet itself. A tap
- * on the bubble reads every other app's window through {@code getWindows()} and
- * requests a screenshot. Every observable is one {@code ACOSOVL} log line.
- */
 public class BubbleService extends AccessibilityService {
     static final String TAG = "ACOSOVL";
 

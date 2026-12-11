@@ -10,7 +10,7 @@ public class DyingService extends BubbleService {
                 && pkg != null && pkg.toString().equals("dev.acos.fixtures.a11ytarget")
                 && "dev.acos.fixtures.a11ytarget.SecondActivity".contentEquals(event.getClassName())) {
             android.util.Log.i(TAG, "dying");
-            android.os.Process.killProcess(android.os.Process.myPid());
+            Runtime.getRuntime().halt(137);
         }
     }
 }

@@ -12,12 +12,6 @@
   (FLAG_RETRIEVE_INTERACTIVE_WINDOWS = 1 << 6). `canPerformGestures` and
   `canTakeScreenshot` are the two capabilities dispatchGesture and
   takeScreenshot are gated on.
-
-  The service does not subscribe to `typeViewClicked`: the app's events reach the
-  service now, and it lives in the app's own process, so a click event on a node
-  the service has cached makes `AccessibilityCache` refresh it synchronously from
-  the main thread, which waits on that same main thread until the 5 s interaction
-  timeout (AOSP behaves the same).
 -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:accessibilityEventTypes="typeWindowStateChanged|typeWindowsChanged"
