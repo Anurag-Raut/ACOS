@@ -1,0 +1,39 @@
+version: 1
+name: negative-a11y-overlay-module-off
+description: >-
+  With the accessibility module off nothing can bind the service: enabling it is
+  refused, so the claim that the service connected must never pass. Were the
+  profile ignored, the enable would succeed and the connected line would appear.
+app: fixtures/build/apps/a11y-target.apk
+extra_apks:
+  - fixtures/build/apps/a11y-bubble.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+expectation: non_pass
+expectation_reason: >-
+  Enabling a service while the accessibility module is off must be rejected with
+  INVALID_ARGUMENT rather than binding it or returning a fake success.
+expect_error: {code: INVALID_ARGUMENT}
+budgets: {memory_mib: 1536, wall_ms: 240000}
+services:
+  - id: accessibility
+    profile: off
+steps:
+  - launch: {activity: dev.acos.fixtures.a11ytarget/.MainActivity, clear_state: true}
+  - assert_text:
+      selector: {id: label}
+      text: {exact: "hello-target"}
+  - service_ctl:
+      module: accessibility
+      op: enable
+      args: {"services": ["dev.acos.fixtures.a11ybubble/.BubbleService"]}
+  - assert_log:
+      tag: ACOSOVL
+      patterns:
+        - "connected class=BubbleService"
+        - "bubble_added type=2032 token=set"
+      timeout_ms: 20000

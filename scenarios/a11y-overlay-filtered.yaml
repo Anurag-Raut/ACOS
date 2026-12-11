@@ -1,0 +1,54 @@
+version: 1
+name: a11y-overlay-filtered
+description: >-
+  A service that subscribed to typeViewClicked only does not hear the target's
+  window-state events, and the module says so: the type-32 events the target
+  sent are listed as not delivered, dropped by `event_types`, and the service's
+  log has no such event.
+app: fixtures/build/apps/a11y-target.apk
+extra_apks:
+  - fixtures/build/apps/a11y-bubble.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+expectation: pass
+budgets: {memory_mib: 1536, wall_ms: 240000}
+services:
+  - id: accessibility
+    profile: real
+    config:
+      enable: []
+steps:
+  - launch: {activity: dev.acos.fixtures.a11ytarget/.MainActivity, clear_state: true}
+  - service_ctl:
+      module: accessibility
+      op: enable
+      args: {"services": ["dev.acos.fixtures.a11ybubble/.ClickOnlyService"]}
+  - assert_log:
+      tag: ACOSOVL
+      patterns:
+        - "connected class=ClickOnlyService"
+      timeout_ms: 90000
+  - tap: {selector: {id: open_second}}
+  - wait_for: {selector: {text: {exact: "second-target"}}, timeout_ms: 30000}
+  - service_ctl:
+      module: accessibility
+      op: list_events
+      args: {"type": 32}
+      expect:
+        id: accessibility
+        op: list_events
+        value:
+          for_type: {type: 32, seen: true, any_delivered: false}
+  - service_ctl:
+      module: accessibility
+      op: list_events
+      args: {"type": 32, "dropped_by": "event_types"}
+      expect:
+        id: accessibility
+        op: list_events
+        value:
+          for_type: {type: 32, seen: true, any_delivered: false, dropped_by: [event_types]}

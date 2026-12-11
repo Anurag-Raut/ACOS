@@ -287,7 +287,7 @@ fn a_window_add_and_remove_deliver_type_windows_changed_to_the_bound_service() {
         "the accessibility window id assigned to the added window"
     );
     assert_eq!(added.source_display_id, -1, "Display.INVALID_DISPLAY");
-    assert_eq!(added.record_sealed, 0);
+    assert_eq!(added.record_sealed, 1, "setSealed(true) seals the event record too");
     assert_eq!(added.record_count, 0);
     assert_eq!(added.service_wants_event, 1);
 

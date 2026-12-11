@@ -1,0 +1,27 @@
+version: 1
+name: a11y-overlay-too-large
+description: >-
+  A transaction above the binder buffer (1 MiB less two pages) fails the way it
+  does on Android: the framework raises TransactionTooLargeException from the failed
+  transaction (wrapped in the RuntimeException `startActivity` rethrows), nothing is half-sent, and the app that caught it keeps running.
+app: fixtures/build/apps/a11y-bubble.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch: {activity: dev.acos.fixtures.a11ybubble/.MainActivity, clear_state: true}
+  - tap: {selector: {id: send_huge}}
+  - assert_text:
+      selector: {id: huge_status}
+      text: {exact: "huge_send error=RuntimeException cause=TransactionTooLargeException"}
+      timeout_ms: 20000
+  - tap: {selector: {id: ping}}
+  - assert_text:
+      selector: {id: alive}
+      text: {exact: "alive pings=1"}
+      timeout_ms: 10000

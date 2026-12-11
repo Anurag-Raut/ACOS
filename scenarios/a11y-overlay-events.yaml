@@ -1,0 +1,75 @@
+version: 1
+name: a11y-overlay-events
+description: >-
+  The events a different app sends reach the overlay service's
+  onAccessibilityEvent: opening a second activity of the target yields a
+  TYPE_WINDOW_STATE_CHANGED with the target's package and the new activity's
+  class, and the service's connection id is the one the system patched in.
+app: fixtures/build/apps/a11y-target.apk
+extra_apks:
+  - fixtures/build/apps/a11y-bubble.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+expectation: pass
+budgets: {memory_mib: 1536, wall_ms: 240000}
+services:
+  - id: accessibility
+    profile: real
+    config:
+      enable: []
+  - id: system.permissions
+    profile: real
+    config:
+      grant:
+        - android.permission.POST_NOTIFICATIONS
+  - id: system.notifications
+    profile: real
+steps:
+  - launch: {activity: dev.acos.fixtures.a11ytarget/.MainActivity, clear_state: true}
+  - service_ctl:
+      module: accessibility
+      op: enable
+      args: {"services": ["dev.acos.fixtures.a11ybubble/.BubbleService"]}
+  - assert_log:
+      tag: ACOSOVL
+      patterns:
+        - "bubble_added type=2032 token=set"
+      timeout_ms: 90000
+  - tap: {selector: {id: open_second}}
+  - wait_for: {selector: {text: {exact: "second-target"}}, timeout_ms: 30000}
+  - assert_log:
+      tag: ACOSOVL
+      patterns:
+        - "event type=32 pkg=dev.acos.fixtures.a11ytarget cls=dev.acos.fixtures.a11ytarget.SecondActivity texts=\\[.*\\] source=true"
+      timeout_ms: 30000
+  - key: {key: back}
+  - wait_for: {selector: {text: {exact: "hello-target"}}, timeout_ms: 30000}
+  - tap: {selector: {id: notify}}
+  - assert_log:
+      tag: ACOSOVL
+      patterns:
+        - "event type=64 pkg=dev.acos.fixtures.a11ytarget cls=android.app.Notification"
+        - "notification_event pkg=dev.acos.fixtures.a11ytarget data=android.app.Notification title=target-title text=target-text"
+      timeout_ms: 30000
+  - service_ctl:
+      module: accessibility
+      op: list_events
+      args: {"type": 64}
+      expect:
+        id: accessibility
+        op: list_events
+        value:
+          for_type: {type: 64, seen: true, any_delivered: true, dropped_by: []}
+  - service_ctl:
+      module: accessibility
+      op: list_events
+      args: {"type": 32}
+      expect:
+        id: accessibility
+        op: list_events
+        value:
+          for_type: {type: 32, seen: true, any_delivered: true}

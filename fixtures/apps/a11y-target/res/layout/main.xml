@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:padding="24dp">
+
+    <TextView
+        android:id="@+id/label"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:textSize="22sp"
+        android:text="hello-target" />
+
+    <View
+        android:id="@+id/pad"
+        android:layout_width="match_parent"
+        android:layout_height="340dp"
+        android:background="#FF3366CC" />
+
+    <TextView
+        android:id="@+id/touch_count"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:textSize="18sp"
+        android:text="target touches=0" />
+
+    <EditText
+        android:id="@+id/secret"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:inputType="textPassword"
+        android:text="hunter2-secret" />
+
+    <Button
+        android:id="@+id/open_second"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="open second" />
+
+    <Button
+        android:id="@+id/open_secure"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="open secure" />
+
+    <Button
+        android:id="@+id/open_big"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="open big" />
+
+    <Button
+        android:id="@+id/open_huge"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="open huge" />
+
+    <Button
+        android:id="@+id/notify"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="post notification" />
+</LinearLayout>

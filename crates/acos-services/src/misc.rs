@@ -22,12 +22,14 @@ use crate::value::{Bundle, Parcelable, RawFdValue, Value};
 // ---------------------------------------------------------------------------
 
 /// One recorded `IAccessibilityManager.sendAccessibilityEvent` call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct A11yEvent {
     /// `AccessibilityEvent.getEventType()` (`TYPE_VIEW_CLICKED` = 1, ...).
     pub event_type: i32,
     /// `AccessibilityEvent.getEventTime()` (0 when the event was not decoded).
     pub event_time: i64,
+    pub delivered: bool,
+    pub dropped_by: Option<&'static str>,
 }
 
 /// One registered `IAccessibilityInteractionConnection`.
@@ -71,6 +73,7 @@ pub struct A11yWindow {
     /// The window is the active one (AOSP: the focused one while no touch
     /// interaction is in progress).
     pub active: bool,
+    pub flags: i32,
 }
 
 /// One interaction request relayed to an app's
@@ -251,6 +254,14 @@ pub struct A11yState {
     /// The host's reference is what keeps a client's node rooted between
     /// `addClient` and `removeClient`; a detach releases whatever is left.
     pub refs: crate::refs::GuestRefs,
+    pub spawn_requests: Vec<(String, String)>,
+    pub spawn_requested: Vec<String>,
+    pub awaiting_process: Option<String>,
+    pub service_uses_cache: bool,
+    pub service_package_names: Vec<String>,
+    pub drop_connection_node: bool,
+    pub delivered_counts: std::collections::BTreeMap<i32, u32>,
+    pub dropped_counts: std::collections::BTreeMap<&'static str, u32>,
 }
 
 /// One `dispatchGesture` request, as the module served it.
@@ -347,6 +358,9 @@ pub struct A11yWindowChange {
     pub changes: i32,
 }
 
+const FLAG_NOT_FOCUSABLE: i32 = 0x8;
+const FLAG_NOT_TOUCHABLE: i32 = 0x10;
+
 /// Keep the event log bounded; an always-on UI sends thousands of events.
 const MAX_EVENTS: usize = 256;
 
@@ -385,6 +399,14 @@ impl A11yState {
             last_screenshot_ms: None,
             gestures: Vec::new(),
             screenshots: Vec::new(),
+            spawn_requests: Vec::new(),
+            spawn_requested: Vec::new(),
+            awaiting_process: None,
+            service_uses_cache: false,
+            service_package_names: Vec::new(),
+            drop_connection_node: false,
+            delivered_counts: std::collections::BTreeMap::new(),
+            dropped_counts: std::collections::BTreeMap::new(),
         }
     }
 
@@ -503,6 +525,88 @@ impl A11yState {
         if let Some(bound) = self.bound_service.take() {
             self.refs.release(acos_parcel::BinderId(bound.binder));
         }
+        self.reset_bind_state();
+    }
+
+    fn reset_bind_state(&mut self) {
+        self.pending_bind = None;
+        self.awaiting_process = None;
+        self.spawn_requests.clear();
+        self.spawn_requested.clear();
+        self.service_config = None;
+        self.service_package_names.clear();
+        self.service_uses_cache = false;
+        self.drop_connection_node = true;
+    }
+
+    pub fn process_died(
+        &mut self,
+        tag: u32,
+        owned_binders: &[acos_parcel::BinderId],
+    ) -> (bool, Vec<acos_parcel::BinderId>) {
+        let owned = |binder: u64| {
+            owned_binders.iter().any(|b| b.0 == binder)
+                || (binder & crate::host::GUEST_BINDER_TAG != 0
+                    && crate::atms::process_tag_of(binder) == tag)
+        };
+        let mut drop_node = false;
+        let pending_dead = self
+            .pending_bind
+            .as_ref()
+            .and_then(|pending| self.app_thread_for(&pending.package))
+            .is_some_and(owned);
+        if pending_dead {
+            self.pending_bind = None;
+            self.service_config = None;
+            self.service_package_names.clear();
+            self.service_uses_cache = false;
+            drop_node = true;
+        }
+        if self.bound_service.as_ref().is_some_and(|b| owned(b.binder)) {
+            if let Some(bound) = self.bound_service.take() {
+                self.release_overlay_token(bound.window_token);
+                self.refs.release(acos_parcel::BinderId(bound.binder));
+            }
+            self.service_config = None;
+            self.service_package_names.clear();
+            self.service_uses_cache = false;
+            drop_node = true;
+        }
+        if drop_node {
+            self.awaiting_process = None;
+            self.spawn_requests.clear();
+            self.spawn_requested.clear();
+        }
+        self.app_threads.retain(|_, thread| !owned(*thread));
+        if self.app_thread.is_some_and(owned) {
+            self.app_thread = self.app_threads.values().next().copied();
+        }
+        let dead_clients: Vec<u64> = self.clients.iter().copied().filter(|c| owned(*c)).collect();
+        self.clients.retain(|c| !owned(*c));
+        for client in dead_clients {
+            self.refs.release(acos_parcel::BinderId(client));
+        }
+        let dead_connections: Vec<u64> = self
+            .connections
+            .iter()
+            .filter(|c| owned(c.connection) || owned(c.window))
+            .map(|c| c.connection)
+            .collect();
+        for connection in &dead_connections {
+            self.refs.release(acos_parcel::BinderId(*connection));
+        }
+        let dead_windows: Vec<u64> = self
+            .connections
+            .iter()
+            .filter(|c| owned(c.connection) || owned(c.window))
+            .map(|c| c.window)
+            .collect();
+        self.connections
+            .retain(|c| !(owned(c.connection) || owned(c.window)));
+        for window in dead_windows {
+            self.forget_window(window);
+        }
+        (drop_node, self.refs.drain_released())
     }
 
     /// `IWindowManager.addWindowToken(token, TYPE_ACCESSIBILITY_OVERLAY)`:
@@ -680,13 +784,62 @@ impl A11yState {
 
     /// Record one event (bounded).
     pub fn record_event(&mut self, event_type: i32, event_time: i64) {
+        self.record_event_outcome(event_type, event_time, None);
+    }
+
+    pub fn record_event_outcome(
+        &mut self,
+        event_type: i32,
+        event_time: i64,
+        dropped_by: Option<&'static str>,
+    ) {
         if self.events.len() >= MAX_EVENTS {
             self.events.remove(0);
+        }
+        let delivered = dropped_by.is_none() && event_type >= 0;
+        if event_type >= 0 {
+            match dropped_by {
+                None => *self.delivered_counts.entry(event_type).or_insert(0) += 1,
+                Some(reason) => *self.dropped_counts.entry(reason).or_insert(0) += 1,
+            }
         }
         self.events.push(A11yEvent {
             event_type,
             event_time,
+            delivered,
+            dropped_by: if event_type >= 0 { dropped_by } else { None },
         });
+    }
+
+    #[must_use]
+    pub fn event_filter(&self) -> crate::a11y_event::EventFilter {
+        let mut event_types = self.service_config.map_or(0, |c| c.event_types);
+        let mut flags = self.service_config.map_or(0, |c| c.flags);
+        let mut package_names = self.service_package_names.clone();
+        if let Some(crate::value::Value::Parcelable(crate::value::Parcelable::Ordered {
+            values,
+            ..
+        })) = self
+            .bound_service
+            .as_ref()
+            .and_then(|bound| bound.service_info.as_ref())
+        {
+            if let Some(types) = values.first().and_then(Value::as_int) {
+                event_types = types;
+            }
+            if let Some(Value::StringArray(names)) = values.get(1) {
+                package_names = names.iter().flatten().flatten().cloned().collect();
+            }
+            if let Some(f) = values.get(6).and_then(Value::as_int) {
+                flags = f;
+            }
+        }
+        crate::a11y_event::EventFilter {
+            event_types,
+            package_names,
+            flags,
+            can_retrieve_content: self.can_retrieve_window_content(),
+        }
     }
 
     /// Queue one `TYPE_WINDOWS_CHANGED` event for the bound service.
@@ -737,10 +890,20 @@ impl A11yState {
                 "package": c.package,
             })).collect::<Vec<_>>(),
             "event_count": self.events.len(),
+            "events_delivered": self.delivered_counts.iter().map(|(t, n)| {
+                serde_json::json!({"type": t, "count": n})
+            }).collect::<Vec<_>>(),
+            "events_dropped": self.dropped_counts.iter().map(|(reason, n)| {
+                serde_json::json!({"reason": reason, "count": n})
+            }).collect::<Vec<_>>(),
             "event_types": self.event_counts().into_iter().map(|(t, n)| {
                 serde_json::json!({"type": t, "count": n})
             }).collect::<Vec<_>>(),
             "service_bound": self.bound_service.is_some(),
+            "bound_services": self.bound_service.iter().map(|b| b.component.clone()).collect::<Vec<_>>(),
+            "not_bound": self.not_bound_services().into_iter().map(|(component, reason)| {
+                serde_json::json!({"component": component, "reason": reason})
+            }).collect::<Vec<_>>(),
             "windows": self.window_list_readonly().into_iter().map(|w| serde_json::json!({
                 "id": w.id,
                 "window": format!("{:#x}", w.window),
@@ -749,6 +912,10 @@ impl A11yState {
                 "bounds": [w.frame.0, w.frame.1, w.frame.2, w.frame.3],
                 "focused": w.focused,
                 "active": w.active,
+                "flags": w.flags,
+                "touchable": w.flags & FLAG_NOT_TOUCHABLE == 0,
+                "focusable": w.flags & FLAG_NOT_FOCUSABLE == 0,
+                "process": crate::atms::process_tag_of(w.window),
                 "package": w.package,
                 "connection": w.connection.map(|c| format!("{c:#x}")),
             })).collect::<Vec<_>>(),
@@ -834,7 +1001,7 @@ impl A11yState {
             let wms = windows
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let entries: Vec<(u64, i32, (i32, i32, i32, i32))> = wms
+            let entries: Vec<(u64, i32, i32, (i32, i32, i32, i32))> = wms
                 .wm
                 .layer_stack()
                 .ordered()
@@ -843,6 +1010,7 @@ impl A11yState {
                     (
                         entry.window,
                         entry.type_,
+                        entry.flags,
                         (
                             entry.frame.left,
                             entry.frame.top,
@@ -857,7 +1025,7 @@ impl A11yState {
         let count = i32::try_from(entries.len()).unwrap_or(i32::MAX);
         let mut out = Vec::with_capacity(entries.len());
         // `ordered()` is bottom-first; AOSP reports topmost first.
-        for (index, (window, type_, frame)) in entries.into_iter().rev().enumerate() {
+        for (index, (window, type_, flags, frame)) in entries.into_iter().rev().enumerate() {
             let id = self.window_id_for(window);
             let record = self.connections.iter().find(|c| c.window == window);
             let is_focused = focused == Some(window);
@@ -871,6 +1039,7 @@ impl A11yState {
                 frame,
                 focused: is_focused,
                 active: is_focused,
+                flags,
             });
         }
         out
@@ -944,7 +1113,7 @@ impl A11yState {
             let wms = windows
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let entries: Vec<(u64, i32, (i32, i32, i32, i32))> = wms
+            let entries: Vec<(u64, i32, i32, (i32, i32, i32, i32))> = wms
                 .wm
                 .layer_stack()
                 .ordered()
@@ -953,6 +1122,7 @@ impl A11yState {
                     (
                         entry.window,
                         entry.type_,
+                        entry.flags,
                         (
                             entry.frame.left,
                             entry.frame.top,
@@ -966,7 +1136,7 @@ impl A11yState {
         };
         let count = i32::try_from(entries.len()).unwrap_or(i32::MAX);
         let mut out = Vec::with_capacity(entries.len());
-        for (index, (window, type_, frame)) in entries.into_iter().rev().enumerate() {
+        for (index, (window, type_, flags, frame)) in entries.into_iter().rev().enumerate() {
             let id = self
                 .window_ids
                 .iter()
@@ -985,6 +1155,7 @@ impl A11yState {
                 frame,
                 focused: is_focused,
                 active: is_focused,
+                flags,
             });
         }
         out
@@ -1017,6 +1188,18 @@ impl A11yState {
         self.interactions.push(interaction);
     }
 
+    #[must_use]
+    pub fn not_bound_services(&self) -> Vec<(String, &'static str)> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        self.enabled_services
+            .iter()
+            .skip(1)
+            .map(|component| (component.clone(), "single-service limit"))
+            .collect()
+    }
+
     /// The accessibility services the **installed package** declares.
     ///
     /// AOSP's `getInstalledAccessibilityServiceList` reads
@@ -1046,6 +1229,38 @@ impl A11yState {
                 format!("{package}/{class}")
             })
             .collect()
+    }
+
+    #[must_use]
+    pub fn service_installed(&self, package: &str, class: &str) -> bool {
+        let Some(pms) = &self.pms else {
+            return false;
+        };
+        let pms = pms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pms.packages.iter().any(|installed| {
+            installed
+                .services
+                .iter()
+                .any(|s| s.name == class && s.package_name == package)
+        })
+    }
+
+    #[must_use]
+    pub fn is_primary_package(&self, package: &str) -> bool {
+        self.pms.as_ref().is_some_and(|pms| {
+            pms.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .primary()
+                .app
+                .package_name
+                == package
+        })
+    }
+
+    pub fn take_spawn_requests(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.spawn_requests)
     }
 
     /// Record the app process's `IApplicationThread` (`attachApplication`).
@@ -1429,14 +1644,17 @@ impl ServiceObject for A11yService {
                 })
             }
             "sendAccessibilityEvent" => {
-                // Decoded by the `read_args_override` in `codec.rs`: the event
-                // parcel is not modelled, only its type and time.
                 let event_type = args.first().and_then(Value::as_int).unwrap_or(0);
                 let event_time = args.get(1).and_then(Value::as_long).unwrap_or(0);
-                state.record_event(event_type, event_time);
+                let bytes = match args.get(2) {
+                    Some(Value::ByteArray(Some(bytes))) => Some(bytes.clone()),
+                    _ => None,
+                };
+                let verdict = crate::a11y_event::relay(&mut state, bytes.as_deref(), event_type);
+                state.record_event_outcome(event_type, event_time, verdict.dropped_by);
                 Ok(CallResult {
                     reply: Vec::new(),
-                    deliveries: Vec::new(),
+                    deliveries: verdict.delivery.into_iter().collect(),
                 })
             }
             "addAccessibilityInteractionConnection" => {

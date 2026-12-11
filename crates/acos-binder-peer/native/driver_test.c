@@ -568,6 +568,52 @@ static int wait_for_txns(int want, int timeout_ms) {
     return seen_count(BR_TRANSACTION);
 }
 
+
+static int peer_fragmented_txn(uint32_t wire, uint32_t code, uint32_t seq, size_t total) {
+    uint8_t* payload = calloc(1, total);
+    if (payload == NULL) return -1;
+    int rc = 0;
+    for (size_t sent = 0; sent < total && rc == 0;) {
+        size_t chunk = total - sent < E3G_FRAG_CHUNK ? total - sent : E3G_FRAG_CHUNK;
+        struct fhdr h = {0};
+        if (sent == 0) {
+            h.type = F_TXN | E3G_F_FRAG;
+            h.seq = seq;
+            h.code = code;
+            h.target = wire;
+            h.data_size = total;
+        } else {
+            h.type = E3G_F_FRAG_NEXT;
+            h.data_size = chunk;
+        }
+        struct iovec iov[2] = {{&h, sizeof(h)}, {payload + sent, chunk}};
+        struct msghdr msg = {0};
+        msg.msg_iov = iov;
+        msg.msg_iovlen = 2;
+        ssize_t n;
+        do {
+            n = sendmsg(g_peer.fd, &msg, MSG_NOSIGNAL);
+        } while (n < 0 && errno == EINTR);
+        rc = n > 0 ? 0 : -1;
+        sent += chunk;
+    }
+    free(payload);
+    if (rc == 0) g_peer.txns_sent++;
+    return rc;
+}
+
+static int emit_with(size_t dsize, uint32_t flags, int is_reply) {
+    uint8_t* data = calloc(1, dsize + 16);
+    struct binder_transaction_data tr;
+    memset(&tr, 0, sizeof(tr));
+    tr.data_size = dsize;
+    tr.flags = flags;
+    tr.data.ptr.buffer = (uint64_t)(uintptr_t)data;
+    int rc = emit_transaction(&tr, is_reply, 7000);
+    free(data);
+    return rc;
+}
+
 // ------------------------------------------------- concurrent heap pressure --
 // The transaction-buffer heap (`txn_alloc`/`txn_free`, `native/txn_heap.c`) is
 // shared by every thread:
@@ -1022,6 +1068,31 @@ int main(void) {
         got = wait_for_txns(1, 3000);
         snprintf(detail, sizeof(detail), "delivered=%d", got);
         check(got == 1, "the re-exported node receives callbacks", detail);
+        free_all_txn_buffers();
+        seen_flush(0);
+    }
+
+    {
+        seen_flush(0);
+        check(emit_with(E3G_MAX_TXN + 1, 0, 0) == -2,
+              "a sync transaction above the binder buffer fails (FAILED_TRANSACTION)", "");
+        check(emit_with(E3G_MAX_TXN_ONEWAY + 8, TF_ONE_WAY, 0) == -2,
+              "a one-way transaction above half the binder buffer fails", "");
+        check(emit_with(E3G_MAX_TXN + 1, 0, 1) == -2,
+              "a reply above the binder buffer fails the same way", "");
+        check(emit_with(E3G_MAX_TXN_ONEWAY + 8, 0, 0) == 0,
+              "the same size as a sync transaction is accepted", "");
+        check(emit_with(E3G_MAX_TXN_ONEWAY - 8, TF_ONE_WAY, 0) == 0,
+              "a one-way transaction just under half the buffer is accepted", "");
+        msleep(100);
+        peer_fragmented_txn(wire, 950, 950, 300 * 1024);
+        int got = wait_for_txns(1, 3000);
+        check(got >= 1, "a 300 KiB transaction sent as fragments is delivered whole", "");
+        free_all_txn_buffers();
+        seen_flush(0);
+        peer_txn(wire, 951, 951);
+        got = wait_for_txns(1, 3000);
+        check(got == 1, "the stream is still in step after a fragmented frame", "");
         free_all_txn_buffers();
         seen_flush(0);
     }

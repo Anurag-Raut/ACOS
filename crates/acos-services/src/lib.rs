@@ -41,6 +41,7 @@
 
 pub mod alarm_manager; // J1c: IAlarmManager honest core state (records, AlarmClockInfo)
 pub mod a11y_bind; // MODA11Y2: system -> app AccessibilityService bind
+pub mod a11y_event;
 pub mod a11y_config; // MODA11Y6: <accessibility-service> meta-data -> capabilities
 pub mod a11y_native; // MODA11YNATIVE: gesture steps + HardwareBuffer payloads
 pub mod ams;
