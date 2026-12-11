@@ -105,6 +105,18 @@ public class ProcAActivity extends Activity {
                 bindB();
             }
         });
+        ((Button) findViewById(R.id.start_svc_b)).setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                startSvcB();
+            }
+        });
+        ((Button) findViewById(R.id.stop_svc_b)).setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                stopSvcB();
+            }
+        });
         ((Button) findViewById(R.id.unbind_b)).setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -231,6 +243,25 @@ public class ProcAActivity extends Activity {
         if (!ok) {
             Log.i(TAG, "ACOSPROBE a bind-b failed");
         }
+    }
+
+    private Intent svcB(String cmd) {
+        Intent intent = new Intent();
+        intent.setComponent(new ComponentName(PKG_B, PKG_B + ".StartedService"));
+        intent.putExtra("cmd", cmd);
+        return intent;
+    }
+
+    private void startSvcB() {
+        ComponentName cn = startService(svcB("hello"));
+        Log.i(TAG, "ACOSPROBE a start-svc-b => " + (cn == null ? "null" : cn.flattenToShortString()));
+        status.setText("A started svc B");
+    }
+
+    private void stopSvcB() {
+        boolean stopped = stopService(svcB(""));
+        Log.i(TAG, "ACOSPROBE a stop-svc-b => " + stopped);
+        status.setText("A stopped svc B");
     }
 
     /** One `transact` round trip through the foreign binder. */

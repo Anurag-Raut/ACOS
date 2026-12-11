@@ -562,7 +562,7 @@ impl Default for NotificationsModule {
 }
 
 /// The `INotificationManager` face, over the shared store.
-struct NotificationsService {
+pub struct NotificationsService {
     store: Arc<Mutex<NotificationStore>>,
 }
 
@@ -571,6 +571,27 @@ impl NotificationsService {
         self.store
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn stop_foreground(&mut self, package: &str, id: i32, remove: bool, clear_ongoing: bool) {
+        let mut store = self.store();
+        if remove {
+            store
+                .posted
+                .retain(|p| !(p.package == package && p.id == id && p.tag.is_none()));
+            return;
+        }
+        for posted in store
+            .posted
+            .iter_mut()
+            .filter(|p| p.package == package && p.id == id && p.tag.is_none())
+        {
+            posted.foreground_service = false;
+            posted.flags &= !FLAG_FOREGROUND_SERVICE;
+            if clear_ongoing {
+                posted.flags &= !FLAG_ONGOING_EVENT;
+            }
+        }
     }
 }
 
@@ -587,6 +608,10 @@ fn channel_record(package: &str, payload: &Parcelable) -> Option<ChannelRecord> 
 }
 
 impl ServiceObject for NotificationsService {
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn call(
         &mut self,
         interface: &str,

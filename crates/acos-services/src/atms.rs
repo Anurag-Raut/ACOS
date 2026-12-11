@@ -1002,12 +1002,7 @@ impl AtmsState {
         });
         let (importance, process_state) = if live {
             (IMPORTANCE_FOREGROUND, STATE_TOP)
-        } else if self
-            .ams
-            .services
-            .values()
-            .any(|s| s.package == process.package_name && (s.started || s.bind_count > 0))
-        {
+        } else if self.ams.service_work_for_package(&process.package_name) {
             (IMPORTANCE_SERVICE, STATE_SERVICE)
         } else if has_activities {
             (IMPORTANCE_CACHED, STATE_CACHED_ACTIVITY)
@@ -1068,10 +1063,7 @@ impl AtmsState {
             .find(|p| p.tag == tag)
             .map(|p| p.package_name.as_str())
             .unwrap_or_default();
-        self.ams
-            .services
-            .values()
-            .any(|s| s.package == package && (s.started || s.bind_count > 0))
+        self.ams.service_work_for_package(package)
     }
 
     /// MPROC5c: the processes the idle kill may take, with how long each has

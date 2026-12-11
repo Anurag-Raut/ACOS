@@ -104,7 +104,10 @@ impl CoreModule {
 
 /// `core` accepts no control ops: it is the implementation, and a control that
 /// changed AMS/PMS behaviour behind the agent's back would be a fake session.
-const CONTROLS: [ControlOp; 0] = [];
+const CONTROLS: [ControlOp; 1] = [ControlOp {
+    name: "started_services",
+    args: "none (read-only): started/foreground services, start ids, onStartCommand results and events",
+}];
 
 /// Service names `core` **publishes** but does not claim in its manifest, because
 /// the behaviour behind them belongs to a module.
@@ -174,11 +177,16 @@ impl Module for CoreModule {
         self.handles.take()
     }
 
-    fn control(&mut self, _host: &mut ServiceHost, op: &str, _args: &Value) -> Result<Value> {
+    fn control(&mut self, host: &mut ServiceHost, op: &str, _args: &Value) -> Result<Value> {
+        if op == "started_services" {
+            return Ok(host
+                .started_services_status()
+                .unwrap_or_else(|| serde_json::json!({"components": [], "events": []})));
+        }
         Err(ServiceError::ModuleRejected {
             module: "core",
             detail: format!(
-                "core has no control operations (asked for {op:?}); it is the real implementation, not a scriptable stand-in"
+                "core has no scriptable control operations (asked for {op:?}); it is the real implementation, not a stand-in; its one read is `started_services`"
             ),
         })
     }
