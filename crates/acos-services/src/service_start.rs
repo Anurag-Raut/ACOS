@@ -72,8 +72,8 @@ pub struct StartRecord {
     pub started_by: Option<u32>,
     pub owner_tag: Option<u32>,
     pub foreground: ForegroundState,
-    pub manifest_service_type: i32,
-    pub target_sdk: i32,
+    pub manifest_service_type: Option<i32>,
+    pub target_sdk: Option<i32>,
     stop_check: bool,
 }
 
@@ -123,8 +123,8 @@ impl StartRecord {
             started_by: None,
             owner_tag: None,
             foreground: ForegroundState::default(),
-            manifest_service_type: 0,
-            target_sdk: 34,
+            manifest_service_type: None,
+            target_sdk: None,
             stop_check: false,
         }
     }
@@ -185,6 +185,7 @@ pub struct StartTable {
     effects: Vec<ForegroundEffect>,
     events: Vec<ServiceEvent>,
     stopped: Vec<(String, String)>,
+    manifest_facts: BTreeMap<String, (i32, i32)>,
 }
 
 #[derive(Debug, Clone)]
@@ -235,6 +236,17 @@ impl StartTable {
         self.records.push(StartRecord::new(package, class));
         let last = self.records.len() - 1;
         &mut self.records[last]
+    }
+
+    pub fn note_manifest_facts(
+        &mut self,
+        package: &str,
+        class: &str,
+        service_type: i32,
+        target_sdk: i32,
+    ) {
+        self.manifest_facts
+            .insert(format!("{package}/{class}"), (service_type, target_sdk));
     }
 
     fn note(&mut self, component: String, kind: &'static str, detail: String) {
@@ -470,20 +482,38 @@ impl HostServices {
                     *notification_flags |= FLAG_FOREGROUND_SERVICE | FLAG_ONGOING_EVENT;
                 }
             }
-            let record = self.starts.entry(&package, &class);
-            let stored_type = if service_type == FOREGROUND_SERVICE_TYPE_MANIFEST {
-                record.manifest_service_type
-            } else {
-                service_type
-            };
-            if let Some(error) = foreground_type_error(
-                record.target_sdk,
-                record.manifest_service_type,
-                service_type,
-                stored_type,
-            ) {
-                return Err(error);
+            if let Some(&(manifest_type, target_sdk)) = self
+                .starts
+                .manifest_facts
+                .get(&format!("{package}/{class}"))
+            {
+                let record = self.starts.entry(&package, &class);
+                record.manifest_service_type = Some(manifest_type);
+                record.target_sdk = Some(target_sdk);
             }
+            let record = self.starts.entry(&package, &class);
+            let facts = record.manifest_service_type.zip(record.target_sdk);
+            let stored_type = match facts {
+                Some((manifest_type, _)) if service_type == FOREGROUND_SERVICE_TYPE_MANIFEST => {
+                    manifest_type
+                }
+                None if service_type == FOREGROUND_SERVICE_TYPE_MANIFEST => 0,
+                _ => service_type,
+            };
+            if let Some((manifest_type, target_sdk)) = facts {
+                if let Some(error) =
+                    foreground_type_error(target_sdk, manifest_type, service_type, stored_type)
+                {
+                    return Err(error);
+                }
+            } else {
+                self.starts.note(
+                    format!("{package}/{class}"),
+                    "foreground-type-unchecked",
+                    "manifest foreground type and targetSdk are unavailable; startForeground type validation skipped".into(),
+                );
+            }
+            let record = self.starts.entry(&package, &class);
             record.owner_tag = owner.or(record.owner_tag);
             let previous = record.foreground.id;
             record.foreground.required = false;
@@ -704,8 +734,8 @@ impl HostServices {
         let existing = self.services.iter().position(|s| s.key() == key);
         if let Some(info) = services.get(&key) {
             let record = self.starts.entry(package, class);
-            record.manifest_service_type = info.0.foreground_service_type;
-            record.target_sdk = info.1.target_sdk;
+            record.manifest_service_type = Some(info.0.foreground_service_type);
+            record.target_sdk = Some(info.1.target_sdk);
         }
         let mut staged = match existing {
             Some(index) => self.services[index].clone(),
@@ -1481,6 +1511,61 @@ mod tests {
             ServiceError::Android { code, .. } => code,
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    fn bound_only(manifest: i32, target_sdk: i32) -> HostServices {
+        let mut services = table();
+        let (mut service_info, mut app_info) = infos();
+        service_info.foreground_service_type = manifest;
+        app_info.target_sdk = target_sdk;
+        services
+            .bind(
+                &resolved(),
+                BinderId(TOKEN),
+                0x0000_0001_0000_0007,
+                &intent(),
+                &service_info,
+                &app_info,
+                Some((1, THREAD)),
+                true,
+            )
+            .expect("bind");
+        services
+    }
+
+    #[test]
+    fn bound_only_service_uses_the_manifest_type() {
+        let mut services = bound_only(1, 34);
+        start_foreground(&mut services, -1).expect("manifest dataSync type");
+        assert_eq!(services.foreground_service_type(TOKEN), 1);
+    }
+
+    #[test]
+    fn bound_only_service_without_a_manifest_type_fails_missing_for_target_34() {
+        let mut services = bound_only(0, 34);
+        let error = start_foreground(&mut services, -1).expect_err("missing type");
+        match error {
+            ServiceError::Android { code, message } => {
+                assert_eq!(code, crate::exception::EX_ILLEGAL_STATE);
+                assert!(message.contains("Missing"), "{message}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bound_only_service_without_a_manifest_type_is_allowed_for_target_33() {
+        let mut services = bound_only(0, 33);
+        start_foreground(&mut services, -1).expect("legacy untyped foreground service");
+    }
+
+    #[test]
+    fn bound_only_service_rejects_a_type_outside_the_manifest_type() {
+        let mut services = bound_only(1, 34);
+        assert_eq!(
+            code_of(start_foreground(&mut services, 2)),
+            crate::exception::EX_ILLEGAL_ARGUMENT
+        );
     }
 
     #[test]
