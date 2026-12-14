@@ -25,3 +25,13 @@ qualification is implied. Raw evidence is stored outside git under
 The slowest positive was T10, the list workflow (3,137 ms median). T07 and T12
 negatives intentionally wait for absent log messages. Their five-second
 timeouts are part of the workload. Preserve them when investigating T10.
+
+## First stabilization sample
+
+The strict release matrix ran eight ART cases twice each. Foreground-service
+notifications, freeform windows, accessibility overlay dragging and decoded
+video output passed. The corresponding negative checks for notification flags,
+window bounds, touch leakage and TextureView support failed as intended.
+No cases skipped, no unclassified errors and zero false passes. The video
+check proves visible color variation only. Decoder crop fidelity remains open.
+This sample does not qualify the entire release.
