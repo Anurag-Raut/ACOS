@@ -262,6 +262,8 @@ pub struct Component {
     pub launch_mode: Option<String>,
     pub process: Option<String>,
     pub permission: Option<String>,
+    /// `android:foregroundServiceType` bitmask on a service, when declared.
+    pub foreground_service_type: Option<i32>,
     /// `android:grantUriPermissions` (`<provider>` only); `None` when absent,
     /// which is the platform default `false`.
     pub grant_uri_permissions: Option<bool>,
@@ -817,6 +819,9 @@ fn parse_component(
         launch_mode: attr_string(node, "launchMode"),
         process: attr_string(node, "process"),
         permission: attr_string(node, "permission"),
+        foreground_service_type: (kind == ComponentKind::Service)
+            .then(|| attr_i32(node, "foregroundServiceType"))
+            .flatten(),
         grant_uri_permissions: attr_bool(node, "grantUriPermissions"),
         init_order: init_order_of(node, res),
         label,

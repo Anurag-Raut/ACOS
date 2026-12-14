@@ -72,6 +72,9 @@ pub struct StartRecord {
     pub started_by: Option<u32>,
     pub owner_tag: Option<u32>,
     pub foreground: ForegroundState,
+    /// Manifest-declared foreground service type and caller policy inputs.
+    pub manifest_service_type: i32,
+    pub target_sdk: i32,
     stop_check: bool,
 }
 
@@ -91,6 +94,8 @@ impl StartRecord {
             started_by: None,
             owner_tag: None,
             foreground: ForegroundState::default(),
+            manifest_service_type: 0,
+            target_sdk: 34,
             stop_check: false,
         }
     }
@@ -436,8 +441,29 @@ impl HostServices {
                     *notification_flags |= FLAG_FOREGROUND_SERVICE | FLAG_ONGOING_EVENT;
                 }
             }
-            let stored_type = if service_type < 0 { 0 } else { service_type };
             let record = self.starts.entry(&package, &class);
+            let stored_type = if service_type < 0 {
+                record.manifest_service_type
+            } else {
+                service_type
+            };
+            if record.target_sdk >= 34 && record.manifest_service_type != 0 && stored_type == 0 {
+                return Err(ServiceError::Android {
+                    code: crate::exception::EX_ILLEGAL_ARGUMENT,
+                    message: "Starting FGS without a type is not allowed for targetSdkVersion 34".into(),
+                });
+            }
+            if record.manifest_service_type != 0
+                && stored_type & !record.manifest_service_type != 0
+            {
+                return Err(ServiceError::Android {
+                    code: crate::exception::EX_ILLEGAL_ARGUMENT,
+                    message: format!(
+                        "foregroundServiceType 0x{stored_type:08x} is not a subset of manifest type 0x{:08x}",
+                        record.manifest_service_type
+                    ),
+                });
+            }
             record.owner_tag = owner.or(record.owner_tag);
             let previous = record.foreground.id;
             record.foreground.required = false;
@@ -656,6 +682,11 @@ impl HostServices {
             return Vec::new();
         };
         let existing = self.services.iter().position(|s| s.key() == key);
+        if let Some(info) = services.get(&key) {
+            let record = self.starts.entry(package, class);
+            record.manifest_service_type = info.0.foreground_service_type;
+            record.target_sdk = info.1.target_sdk;
+        }
         let mut staged = match existing {
             Some(index) => self.services[index].clone(),
             None => {
@@ -1408,6 +1439,23 @@ mod tests {
             .set_service_foreground(TOKEN, 7, None, 0, -1)
             .expect_err("null notification");
         assert!(error.to_string().contains("null notification"));
+    }
+
+    #[test]
+    fn foreground_type_must_be_declared_by_the_service() {
+        let mut services = table();
+        let mut service_info = info();
+        service_info
+            .get_mut(&format!("{PKG}/{CLASS}"))
+            .expect("service info")
+            .0
+            .foreground_service_type = 1;
+        services.record_start(PKG, CLASS, &intent(), false, None);
+        services.apply_starts(&process(), &service_info, &tokens(), Instant::now());
+        let error = services
+            .set_service_foreground(TOKEN, 7, Some(notification()), 0, 2)
+            .expect_err("undeclared foreground service type");
+        assert!(error.to_string().contains("not a subset"));
     }
 
     #[test]
