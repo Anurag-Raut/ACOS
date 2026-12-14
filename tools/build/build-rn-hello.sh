@@ -172,8 +172,10 @@ mkdir -p "$OUT_DIR"
 # 1. resolve + stage the dependency classpath and resources
 # ---------------------------------------------------------------------------
 log "resolving dependency closure"
-ACOS_RN_AAR_DIR="$CACHE/aar" python3 "$ROOT/tools/build/rn-hello-deps.py" > "$WORK/deps.txt" 2>"$WORK/deps.log"
+deps_rc=0
+ACOS_RN_AAR_DIR="$CACHE/aar" python3 "$ROOT/tools/build/rn-hello-deps.py" > "$WORK/deps.txt" 2>"$WORK/deps.log" || deps_rc=$?
 cat "$WORK/deps.log"
+[ "$deps_rc" -eq 0 ] || die "dependency resolution left required artifacts without a file"
 [ -s "$WORK/deps.txt" ] || die "dependency resolution produced nothing"
 
 stage_dep() {

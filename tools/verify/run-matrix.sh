@@ -804,7 +804,6 @@ def tsv(rows):
     return "\n".join(lines) + "\n"
 
 
-# Grade the selected scenarios and preserve row-level diagnostics even on failure.
 def main():
     if not SCENARIOS:
         print("run-matrix: no scenarios selected", file=sys.stderr)

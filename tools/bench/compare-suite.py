@@ -6,7 +6,6 @@ import math
 from pathlib import Path
 
 
-# Compare individual outcomes first. Only complete, eligible runs can earn a speed win.
 def compare(base, candidate):
     result = {"decision": "inconclusive", "changes": []}
     if not base.get("workload_sha256") or any(

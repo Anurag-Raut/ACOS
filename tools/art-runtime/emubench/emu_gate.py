@@ -146,7 +146,6 @@ def load_emu(path):
     return out
 
 
-# Accept throughput only from a complete run of the timed build.
 def load_suite(path, bench_commit):
     d = json.loads(Path(path).read_text())
     if not isinstance(d, dict):
