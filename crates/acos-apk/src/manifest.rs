@@ -262,7 +262,6 @@ pub struct Component {
     pub launch_mode: Option<String>,
     pub process: Option<String>,
     pub permission: Option<String>,
-    /// `android:foregroundServiceType` bitmask on a service, when declared.
     pub foreground_service_type: Option<i32>,
     /// `android:grantUriPermissions` (`<provider>` only); `None` when absent,
     /// which is the platform default `false`.

@@ -72,7 +72,6 @@ pub struct StartRecord {
     pub started_by: Option<u32>,
     pub owner_tag: Option<u32>,
     pub foreground: ForegroundState,
-    /// Manifest-declared foreground service type and caller policy inputs.
     pub manifest_service_type: i32,
     pub target_sdk: i32,
     stop_check: bool,

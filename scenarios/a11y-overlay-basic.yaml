@@ -69,6 +69,39 @@ steps:
   - assert_text:
       selector: {id: touch_count}
       text: {exact: "target touches=0"}
+  - assert_text:
+      selector: {id: motion_count}
+      text: {exact: "target motions=0"}
+  - tap: {x: 120, y: 908, settle: content, settle_timeout_ms: 8000, expect_change: false}
+  - assert_log:
+      tag: ACOSOVL
+      patterns:
+        - "sheet shown"
+      timeout_ms: 30000
+  - service_ctl:
+      module: accessibility
+      op: status
+      expect:
+        id: accessibility
+        op: status
+        value:
+          windows:
+            - {type: 4, process: 1}
+            - {type: 4, process: 1}
+            - {type: 4, process: 1}
+            - {type: 1, process: 0, focused: true}
+  - tap: {x: 540, y: 700, settle: content, settle_timeout_ms: 8000, expect_change: false}
+  - assert_log:
+      tag: ACOSOVL
+      patterns:
+        - "sheet hidden"
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: touch_count}
+      text: {exact: "target touches=0"}
+  - assert_text:
+      selector: {id: motion_count}
+      text: {exact: "target motions=0"}
   - tap: {x: 540, y: 700, settle: content, settle_timeout_ms: 8000}
   - assert_text:
       selector: {id: touch_count}
