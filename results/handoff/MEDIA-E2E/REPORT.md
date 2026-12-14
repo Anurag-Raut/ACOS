@@ -70,11 +70,30 @@ ExoPlayer drops late frames by design, so fewer than 20 rendered frames is expec
 * New unit tests: `acos-shm` (3: set-bit/wake, alignment, wakes a blocked waiter), `surface_client` (YUV frames counted as video, 40-buffer working set stays cached), `media_playback` (spatializer answers, at-launch manifest, `codecs` op reports observed clients only), `acos-binder-peer` (`INTERFACE_TRANSACTION` / `PING_TRANSACTION` equal `B_PACK_CHARS`).
 * See the PR description for the final counts of the full verify commands.
 
+## v0.7.0 video framing check
+
+On `c9650886d`, the decoder supplied a 64×64 crop inside a 128×64 YV12 buffer.
+C1 used the crop for both sampling and placement, leaving half of the 256×256
+SurfaceView transparent. The previous scenario sampled the controls above it.
+Checking both halves of the video failed on the original build, with only one
+color in the right half.
+
+For YUV layers with a destination frame, C1 now uses the allocation dimensions
+for placement and the crop for sampling. Three ART runs matched all 65,536
+pixels of the final frame. The reference used FFmpeg to decode frame 20 from
+the APK's `sample.h264`, C1's integer YUV conversion and a 4×4 block per source
+pixel. This was a separate comparison. The automated scenario checks color
+variation on both sides, and the unit test checks the edges and center of an
+offset crop in both supported planar formats.
+
+All 66 benchmark trials produced the expected outcome, with zero false passes.
+M11 was 283.47 verified tasks per GiB-minute at N=10 against the 281.09
+baseline. The 0.85% difference falls within the 5% noise threshold.
+
 ## Known limits
 
 * Software codecs only; no hardware codecs, DRM (`MediaDrm.isCryptoSchemeSupported` throws `IllegalArgumentException` instead of returning false because the DRM HAL lookup fails; `new MediaDrm` throws `UnsupportedSchemeException`), no `AudioRecord`/microphone.
 * A `TextureView` shows nothing: ACOS windows are software-rendered, and Android refuses `TextureView` without hardware acceleration. A `SurfaceTexture` consumer works. Covered by a negative scenario, not faked.
-* The C1 compositor does not apply the decoder's crop: the decoder's 128x64 YV12 buffer for a 64x64 video is shown whole inside the `SurfaceView` (pixels are real, framing is not).
 * Audio is judged by counters/SHA-256, not heard; the sink consumes PCM as fast as it is written, NuPlayer's own clock paces playback.
 * A playing video keeps the screen changing, so `strict` settle needs the video to be paused or finished (the scenarios wait for the finish marker first).
 * `real` is exec-launch only (refused on `ACOS_ZYGOTE_*`), and needs NDK clang++ on the host to build the bridge (cached by content hash).
