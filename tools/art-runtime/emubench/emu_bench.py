@@ -150,27 +150,89 @@ class HostLog:
 
 
 # --------------------------------------------------------------------------- processes
-def proc_cmdline(pid):
+SDK_QEMU_DIR = Path(os.environ.get("EMUBENCH_SDK_QEMU_DIR") or str(SDK / "emulator/qemu/linux-x86_64"))
+SDK_QEMU_EXES = {
+    os.path.realpath(str(SDK_QEMU_DIR / "qemu-system-x86_64")),
+    os.path.realpath(str(SDK_QEMU_DIR / "qemu-system-x86_64-headless")),
+}
+
+
+def proc_cmdline(pid, proc_root="/proc"):
     try:
-        return Path("/proc/%d/cmdline" % pid).read_bytes().replace(b"\0", b" ").decode(
+        return Path("%s/%d/cmdline" % (proc_root, pid)).read_bytes().replace(b"\0", b" ").decode(
             "utf-8", "replace").strip()
     except OSError:
         return ""
 
 
-def qemu_pids():
+def proc_args(pid, proc_root="/proc"):
+    try:
+        raw = Path("%s/%d/cmdline" % (proc_root, pid)).read_bytes()
+    except OSError:
+        return []
+    if not raw:
+        return []
+    parts = raw[:-1].split(b"\0") if raw.endswith(b"\0") else raw.split(b"\0")
+    return [a.decode("utf-8", "replace") for a in parts]
+
+
+def proc_exe(pid, proc_root="/proc"):
+    try:
+        raw = os.readlink("%s/%d/exe" % (proc_root, pid))
+    except OSError:
+        return None
+    if raw.endswith(" (deleted)"):
+        return None
+    return os.path.realpath(raw)
+
+
+def proc_env(pid, proc_root="/proc"):
+    try:
+        raw = Path("%s/%d/environ" % (proc_root, pid)).read_bytes()
+    except OSError:
+        return None
+    env = {}
+    for item in raw.split(b"\0"):
+        if b"=" in item:
+            k, v = item.split(b"=", 1)
+            env[k.decode("utf-8", "replace")] = v.decode("utf-8", "replace")
+    return env
+
+
+def proc_is_owned_qemu(pid, run_id=None, proc_root="/proc", expected_exes=SDK_QEMU_EXES):
+    try:
+        st_uid = Path("%s/%d" % (proc_root, pid)).stat().st_uid
+    except OSError:
+        return False
+    if st_uid != os.getuid():
+        return False
+    if proc_exe(pid, proc_root=proc_root) not in expected_exes:
+        return False
+    if run_id:
+        env = proc_env(pid, proc_root=proc_root)
+        if env is None or env.get("ACOS_EMUBENCH_RUN_ID") != run_id:
+            return False
+    return True
+
+
+def qemu_pids(proc_root="/proc", expected_exes=SDK_QEMU_EXES):
+    run_id = os.environ.get("ACOS_EMUBENCH_RUN_ID")
     out = []
-    for e in Path("/proc").iterdir():
-        if e.name.isdigit() and "qemu-system-x86_64" in proc_cmdline(int(e.name)):
-            out.append(int(e.name))
+    for e in Path(proc_root).iterdir():
+        if e.name.isdigit():
+            pid = int(e.name)
+            if proc_is_owned_qemu(pid, run_id, proc_root=proc_root, expected_exes=expected_exes):
+                out.append(pid)
     return sorted(out)
 
 
-def qemu_pid_for_port(port):
-    for pid in qemu_pids():
-        cl = proc_cmdline(pid)
-        if " -port %d " % port in cl + " ":
-            return pid
+def qemu_pid_for_port(port, proc_root="/proc", expected_exes=SDK_QEMU_EXES):
+    target = str(port)
+    for pid in qemu_pids(proc_root=proc_root, expected_exes=expected_exes):
+        args = proc_args(pid, proc_root=proc_root)
+        for i, a in enumerate(args):
+            if a == "-port" and i + 1 < len(args) and args[i + 1] == target:
+                return pid
     return None
 
 
@@ -321,14 +383,16 @@ class Instance:
         self.adb.sh("settings put system screen_off_timeout 2147483647", check=False)
 
     def stop(self):
-        pids = []
+        if self.proc is None:
+            return {"serial": self.serial, "qemu_left": None, "shutdown_s": 0.0}
         try:
-            devs = subprocess.run([str(ADB), "devices"], capture_output=True,
-                                  timeout=30).stdout.decode()
-            if any(l.split() and l.split()[0] == self.serial
-                   for l in devs.splitlines()[1:]):
-                subprocess.run([str(ADB), "-s", self.serial, "emu", "kill"],
-                               capture_output=True, timeout=30)
+            if self.serial.startswith("emulator-55"):
+                devs = subprocess.run([str(ADB), "devices"], capture_output=True,
+                                      env=self.env(), timeout=30).stdout.decode()
+                if any(l.split() and l.split()[0] == self.serial
+                       for l in devs.splitlines()[1:]):
+                    subprocess.run([str(ADB), "-s", self.serial, "emu", "kill"],
+                                   capture_output=True, env=self.env(), timeout=30)
         except Exception:
             pass
         t0 = now()
@@ -337,10 +401,11 @@ class Instance:
         if qemu_pid_for_port(self.port):
             self.log("WARN %s: SIGKILL after graceful kill failed" % self.serial)
             pid = qemu_pid_for_port(self.port)
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            if pid is not None:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
             if self.proc is not None:
                 try:
                     os.killpg(self.proc.pid, signal.SIGKILL)
@@ -536,6 +601,10 @@ def launch_to_tree(inst, act, pre, expect, timeout=90.0):
 # --------------------------------------------------------------------------- phases
 class Bench:
     def __init__(self, args):
+        os.environ.pop("ANDROID_SERIAL", None)
+        if not os.environ.get("ACOS_EMUBENCH_RUN_ID"):
+            os.environ["ACOS_EMUBENCH_RUN_ID"] = "emubench-py-%d-%d" % (
+                os.getpid(), int(time.time() * 1000))
         self.args = args
         self.out = Path(args.out)
         self.out.mkdir(parents=True, exist_ok=True)
@@ -1201,6 +1270,7 @@ def self_test():
     ck("meminfo has MemAvailable", meminfo()["mem_available_mib"] > 0)
     ck("free -m line parses", free_m_line().startswith("Mem:"))
     ck("qemu_pids returns a list", isinstance(qemu_pids(), list))
+    ck("non-sdk process is not owned qemu", not proc_is_owned_qemu(os.getpid(), None))
     ck("stats p90 present", stats([1, 2, 3, 4])["p90"] == pct([1, 2, 3, 4], 90))
     ck("no qemu for a free port", qemu_pid_for_port(5998) is None)
     ck("form error string", FORM_ERROR == "Name is required")

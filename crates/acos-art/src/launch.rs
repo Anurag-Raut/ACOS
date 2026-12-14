@@ -17042,8 +17042,11 @@ mod service_control_hot_attach_tests {
     ) -> Option<(std::process::Output, String, String)> {
         let sdk = android_sdk().ok();
         let android_jar = sdk.map(|sdk| sdk.join("platforms/android-34/android.jar"));
-        let Some(android_jar) = android_jar.filter(|jar| jar.is_file()) else {
-            eprintln!("SKIP {class}: no Android SDK platform 34 on this host");
+        let Some(android_jar) = acos_test_support::require_some(
+            android_jar.filter(|jar| jar.is_file()),
+            class,
+            "no Android SDK platform 34 on this host (install platforms/android-34/android.jar or set ANDROID_SDK_ROOT)",
+        ) else {
             return None;
         };
         let javac = PathBuf::from(std::env::var("JAVAC").unwrap_or_else(|_| "javac".into()));

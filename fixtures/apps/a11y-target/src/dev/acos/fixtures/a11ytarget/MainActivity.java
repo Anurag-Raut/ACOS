@@ -15,12 +15,15 @@ public class MainActivity extends Activity {
     private static final String CHANNEL_ID = "a11y-target";
 
     private int touches;
+    private int motions;
+    private TextView motionCount;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.main);
         Log.i(TAG, "created pid=" + android.os.Process.myPid());
+        motionCount = (TextView) findViewById(R.id.motion_count);
         findViewById(R.id.open_second).setOnClickListener(
                 v -> startActivity(new Intent(this, SecondActivity.class)));
         findViewById(R.id.open_secure).setOnClickListener(
@@ -39,6 +42,16 @@ public class MainActivity extends Activity {
             }
             return true;
         });
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent event) {
+        motions++;
+        if (motionCount != null) {
+            motionCount.setText("target motions=" + motions);
+        }
+        Log.i(TAG, "window_motion action=" + event.getActionMasked() + " count=" + motions);
+        return super.dispatchTouchEvent(event);
     }
 
     private void postNotification() {

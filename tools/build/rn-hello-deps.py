@@ -153,8 +153,20 @@ def _parse_deps(pom: str):
         yield g.group(1).strip(), a.group(1).strip(), ver
 
 
-def resolve() -> List[Tuple[str, str, str]]:
+def _pom_only(g: str, a: str, v: str) -> bool:
+    versions = [v] + sorted(_cache_versions(g, a), key=_ver_key, reverse=True)
+    for cand in versions:
+        pom, art = files_for(g, a, cand)
+        if pom and not art:
+            txt = open(pom, encoding="utf-8", errors="replace").read()
+            if re.search(r"<packaging>\s*pom\s*</packaging>", txt):
+                return True
+    return False
+
+
+def resolve() -> Tuple[List[Tuple[str, str, str]], List[str]]:
     chosen: Dict[Tuple[str, str], str] = {}
+    unresolved: Dict[Tuple[str, str], str] = {}
     work = list(ROOTS)
     while work:
         g, a, v = work.pop(0)
@@ -163,31 +175,53 @@ def resolve() -> List[Tuple[str, str, str]]:
             continue
         pom, art = files_for(g, a, v)
         if art is None:
-            # Exact version has no cached binary. Fall back to the highest
-            # cached version that actually carries an AAR/JAR. Picking the
-            # mere highest version can silently drop the whole subtree when the
-            # cache entry is metadata-only (e.g. AndroidX 2.9+ KMP modules,
-            # whose base coordinate has no binary and whose `-android` variant
-            # holds it).
             for cand in sorted(_cache_versions(g, a), key=_ver_key, reverse=True):
                 pom, art = _cache_files(g, a, cand)
                 if art:
                     v = cand
                     break
             else:
+                resolved_variant = False
+                for suffix in ("-android", "-jvm"):
+                    sub_a = a + suffix
+                    if (g, sub_a) in chosen:
+                        resolved_variant = True
+                        break
+                    _, sub_art = files_for(g, sub_a, v)
+                    if sub_art is not None:
+                        work.append((g, sub_a, v))
+                        resolved_variant = True
+                        break
+                    found_sub = False
+                    for cand in sorted(_cache_versions(g, sub_a), key=_ver_key, reverse=True):
+                        _, sub_art = _cache_files(g, sub_a, cand)
+                        if sub_art is not None:
+                            work.append((g, sub_a, cand))
+                            found_sub = True
+                            break
+                    if found_sub:
+                        resolved_variant = True
+                        break
+                if not resolved_variant and not _pom_only(g, a, v):
+                    unresolved[ga] = v
                 continue
         chosen[ga] = v
         if pom:
             for d in _parse_deps(pom):
                 if (d[0], d[1]) not in chosen:
                     work.append(d)
-    return [(g, a, v) for (g, a), v in sorted(chosen.items())]
+    missing = [
+        f"{g}:{a}:{v}"
+        for (g, a), v in sorted(unresolved.items())
+        if (g, a) not in chosen
+    ]
+    return [(g, a, v) for (g, a), v in sorted(chosen.items())], missing
 
 
 def main() -> int:
     out: List[str] = []
-    missing: List[str] = []
-    for g, a, v in resolve():
+    resolved, missing = resolve()
+    for g, a, v in resolved:
         pom, art = files_for(g, a, v)
         if art:
             out.append(art)
@@ -201,7 +235,7 @@ def main() -> int:
     )
     for m in missing:
         print("  no file:", m, file=sys.stderr)
-    return 0
+    return 1 if missing else 0
 
 
 if __name__ == "__main__":

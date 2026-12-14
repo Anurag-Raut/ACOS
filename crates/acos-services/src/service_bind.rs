@@ -263,6 +263,12 @@ impl HostServices {
             });
         }
         self.dead_connections.retain(|c| *c != connection);
+        self.starts.note_manifest_facts(
+            &resolved.package,
+            &resolved.class,
+            service_info.foreground_service_type,
+            app_info.target_sdk,
+        );
         let key = format!("{}/{}", resolved.package, resolved.class);
         if let Some(record) = self.services.iter_mut().find(|s| s.key() == key) {
             let is_new = !record.connections.iter().any(|c| c.binder == connection);

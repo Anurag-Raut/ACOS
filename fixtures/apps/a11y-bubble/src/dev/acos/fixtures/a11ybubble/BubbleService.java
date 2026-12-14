@@ -117,6 +117,10 @@ public class BubbleService extends AccessibilityService {
         private int startX;
         private int startY;
         private boolean dragging;
+        private int moveCount;
+        private int distinctMoves;
+        private float lastMoveX;
+        private float lastMoveY;
 
         @Override
         public boolean onTouch(View view, MotionEvent event) {
@@ -127,22 +131,39 @@ public class BubbleService extends AccessibilityService {
                     startX = bubbleParams.x;
                     startY = bubbleParams.y;
                     dragging = false;
+                    moveCount = 0;
+                    distinctMoves = 0;
+                    lastMoveX = downX;
+                    lastMoveY = downY;
                     Log.i(TAG, "bubble_down raw=" + (int) downX + "," + (int) downY);
                     return true;
                 case MotionEvent.ACTION_MOVE: {
-                    float dx = event.getRawX() - downX;
-                    float dy = event.getRawY() - downY;
+                    moveCount++;
+                    float rawX = event.getRawX();
+                    float rawY = event.getRawY();
+                    float dx = rawX - downX;
+                    float dy = rawY - downY;
+                    if (Math.abs(rawX - lastMoveX) >= 1f || Math.abs(rawY - lastMoveY) >= 1f) {
+                        distinctMoves++;
+                        lastMoveX = rawX;
+                        lastMoveY = rawY;
+                    }
                     if (!dragging && Math.abs(dx) + Math.abs(dy) > 24f) {
                         dragging = true;
+                        Log.i(TAG, "bubble_drag_start dx=" + Math.round(dx) + " dy=" + Math.round(dy));
                     }
                     return true;
                 }
                 case MotionEvent.ACTION_UP:
                     if (dragging) {
-                        bubbleParams.x = startX + (int) (event.getRawX() - downX);
-                        bubbleParams.y = startY + (int) (event.getRawY() - downY);
+                        int dx = Math.round(event.getRawX() - downX);
+                        int dy = Math.round(event.getRawY() - downY);
+                        bubbleParams.x = startX + dx;
+                        bubbleParams.y = startY + dy;
                         windowManager.updateViewLayout(bubble, bubbleParams);
-                        Log.i(TAG, "bubble_drag_end x=" + bubbleParams.x + " y=" + bubbleParams.y);
+                        Log.i(TAG, "bubble_drag_end x=" + bubbleParams.x + " y=" + bubbleParams.y
+                                + " moves=" + moveCount + " distinct=" + distinctMoves
+                                + " dx=" + dx + " dy=" + dy);
                     } else {
                         Log.i(TAG, "bubble_tap");
                         worker.execute(BubbleService.this::readOtherApps);

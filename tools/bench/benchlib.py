@@ -810,6 +810,7 @@ _CLASS_BY_CODE = {
     "APP_NOT_RESPONDING": "app_crash",
     "JAVA_EXCEPTION": "app_crash",
     "INSUFFICIENT_HOST_EVIDENCE": "assertion",
+    "JS_ERROR": "assertion",
     # capability gaps (never a pass)
     "UNSUPPORTED_ASSERTION": "unsupported",
     "UNSUPPORTED_BACKEND": "unsupported",
@@ -851,6 +852,7 @@ _CLASS_BY_CODE = {
     # harness (ACOS bug or bad request/scenario/artifact)
     "INTERNAL": "harness",
     "VM_INTERNAL": "harness",
+    "APK_IO": "harness",
     "INVALID_SCENARIO": "harness",
     "INVALID_ARGUMENT": "harness",
     "UNSAFE_PATH": "harness",

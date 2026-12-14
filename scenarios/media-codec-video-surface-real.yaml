@@ -43,9 +43,15 @@ steps:
       text: {regex: "AVCSURF codec=c2.android.avc.decoder units=20 fed=20 frames=20 fmt=64x64 luma=[0-9]+..[0-9]+ eos=true"}
   - assert_region:
       x: 24
-      y: 1640
-      w: 100
-      h: 100
+      y: 1882
+      w: 128
+      h: 256
+      min_distinct_colors: 6
+  - assert_region:
+      x: 152
+      y: 1882
+      w: 128
+      h: 256
       min_distinct_colors: 6
   - service_ctl:
       module: media.playback

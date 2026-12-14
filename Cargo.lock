@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "acos-aidl"
-version = "0.4.1"
+version = "0.7.0"
 dependencies = [
  "acos-dex",
  "acos-test-support",
@@ -15,7 +15,7 @@ dependencies = [
 
 [[package]]
 name = "acos-apk"
-version = "0.4.1"
+version = "0.7.0"
 dependencies = [
  "acos-dex",
  "acos-test-support",
@@ -27,7 +27,7 @@ dependencies = [
 
 [[package]]
 name = "acos-arm64"
-version = "0.4.1"
+version = "0.7.0"
 dependencies = [
  "acos-sandbox",
  "acos-test-support",
@@ -38,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "acos-art"
-version = "0.4.1"
+version = "0.7.0"
 dependencies = [
  "acos-binder-peer",
  "acos-gles-provider",
@@ -62,7 +62,7 @@ dependencies = [
 
 [[package]]
 name = "acos-binder-peer"
-version = "0.4.1"
+version = "0.7.0"
 dependencies = [
  "acos-aidl",
  "acos-parcel",
@@ -73,7 +73,7 @@ dependencies = [
 
 [[package]]
 name = "acos-cli"
-version = "0.4.1"
+version = "0.7.0"
 dependencies = [
  "acos-apk",
  "acos-art",
@@ -104,7 +104,7 @@ dependencies = [
 
 [[package]]
 name = "acos-dex"
-version = "0.4.1"
+version = "0.7.0"
 dependencies = [
  "acos-test-support",
  "borsh",
@@ -115,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "acos-framework-natives"
-version = "0.4.1"
+version = "0.7.0"
 dependencies = [
  "acos-apk",
  "acos-test-support",
@@ -127,14 +127,14 @@ dependencies = [
 
 [[package]]
 name = "acos-gles"
-version = "0.4.1"
+version = "0.7.0"
 dependencies = [
  "acos-native-loader",
 ]
 
 [[package]]
 name = "acos-gles-provider"
-version = "0.4.1"
+version = "0.7.0"
 dependencies = [
  "libc",
  "serde",
@@ -143,7 +143,7 @@ dependencies = [
 
 [[package]]
 name = "acos-jni"
-version = "0.4.1"
+version = "0.7.0"
 dependencies = [
  "acos-dex",
  "acos-gles",
@@ -162,7 +162,7 @@ dependencies = [
 
 [[package]]
 name = "acos-mcp"
-version = "0.4.1"
+version = "0.7.0"
 dependencies = [
  "acos-gles-provider",
  "acos-jni",
@@ -181,7 +181,7 @@ dependencies = [
 
 [[package]]
 name = "acos-native-loader"
-version = "0.4.1"
+version = "0.7.0"
 dependencies = [
  "acos-render",
  "acos-sandbox",
@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "acos-netd"
-version = "0.4.1"
+version = "0.7.0"
 dependencies = [
  "acos-netd-ctl",
  "acos-services",
@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "acos-netd-ctl"
-version = "0.4.1"
+version = "0.7.0"
 dependencies = [
  "libc",
  "serde",
@@ -218,7 +218,7 @@ dependencies = [
 
 [[package]]
 name = "acos-parcel"
-version = "0.4.1"
+version = "0.7.0"
 dependencies = [
  "proptest",
  "rustix",
@@ -227,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "acos-protocol"
-version = "0.4.1"
+version = "0.7.0"
 dependencies = [
  "acos-test-support",
  "regex",
@@ -241,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "acos-render"
-version = "0.4.1"
+version = "0.7.0"
 dependencies = [
  "acos-test-support",
  "freetype-sys",
@@ -265,7 +265,7 @@ dependencies = [
 
 [[package]]
 name = "acos-runtime"
-version = "0.4.1"
+version = "0.7.0"
 dependencies = [
  "acos-aidl",
  "acos-apk",
@@ -288,7 +288,7 @@ dependencies = [
 
 [[package]]
 name = "acos-sandbox"
-version = "0.4.1"
+version = "0.7.0"
 dependencies = [
  "acos-test-support",
  "libc",
@@ -299,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "acos-seccomp-guard"
-version = "0.4.1"
+version = "0.7.0"
 dependencies = [
  "acos-sandbox",
  "libc",
@@ -307,7 +307,7 @@ dependencies = [
 
 [[package]]
 name = "acos-services"
-version = "0.4.1"
+version = "0.7.0"
 dependencies = [
  "acos-aidl",
  "acos-apk",
@@ -330,35 +330,35 @@ dependencies = [
 
 [[package]]
 name = "acos-sfgeom"
-version = "0.4.1"
+version = "0.7.0"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "acos-shm"
-version = "0.4.1"
+version = "0.7.0"
 dependencies = [
  "rustix",
 ]
 
 [[package]]
 name = "acos-sqlite"
-version = "0.4.1"
+version = "0.7.0"
 dependencies = [
  "rusqlite",
 ]
 
 [[package]]
 name = "acos-test-support"
-version = "0.4.1"
+version = "0.7.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "acos-verify"
-version = "0.4.1"
+version = "0.7.0"
 dependencies = [
  "acos-apk",
  "acos-protocol",
@@ -375,7 +375,7 @@ dependencies = [
 
 [[package]]
 name = "acos-vm"
-version = "0.4.1"
+version = "0.7.0"
 dependencies = [
  "acos-dex",
  "acos-framework-natives",
@@ -408,7 +408,7 @@ dependencies = [
 
 [[package]]
 name = "acos-webview"
-version = "0.4.1"
+version = "0.7.0"
 dependencies = [
  "acos-test-support",
  "hex",
@@ -421,7 +421,7 @@ dependencies = [
 
 [[package]]
 name = "acos-wm"
-version = "0.4.1"
+version = "0.7.0"
 dependencies = [
  "acos-aidl",
  "acos-dex",
@@ -651,9 +651,9 @@ dependencies = [
 
 [[package]]
 name = "bstr"
-version = "1.13.1"
+version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bb31b46c14244e20ee9984b11bf5c992b91fb6939fea616e3512c8baecdbe5f"
+checksum = "a680398c10c7bc0488067c4612226ea905a85f607134b69f3068d505d58c4214"
 dependencies = [
  "memchr",
  "regex-automata",
@@ -662,9 +662,9 @@ dependencies = [
 
 [[package]]
 name = "bumpalo"
-version = "3.20.3"
+version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
+checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "bytemuck"
@@ -680,9 +680,9 @@ checksum = "8f1fe948ff07f4bd06c30984e69f5b4899c516a3ef74f34df92a2df2ab535495"
 
 [[package]]
 name = "bytes"
-version = "1.12.1"
+version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
+checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cbc"
@@ -917,9 +917,9 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "errno"
-version = "0.3.14"
+version = "0.3.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
+checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
  "windows-sys",
@@ -1046,9 +1046,9 @@ dependencies = [
 
 [[package]]
 name = "hashbrown"
-version = "0.17.1"
+version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
+checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "hashlink"
@@ -1112,7 +1112,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
  "equivalent",
- "hashbrown 0.17.1",
+ "hashbrown 0.17.2",
 ]
 
 [[package]]
@@ -1473,9 +1473,9 @@ dependencies = [
 
 [[package]]
 name = "regex"
-version = "1.13.1"
+version = "1.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f020237b6c8eed93db2e2cb53c00c60a8e1bc73da7d073199a1180401450218d"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
 dependencies = [
  "aho-corasick",
  "memchr",
@@ -1485,9 +1485,9 @@ dependencies = [
 
 [[package]]
 name = "regex-automata"
-version = "0.4.18"
+version = "0.4.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad8553b9b26413251cbf30e620595c7a41b3887f03da04579c0e6b0d6a06b4b2"
+checksum = "41d60ef07df457506a0a1a2073112eb4aae5733dbd2813c3da77d1b0fd441158"
 dependencies = [
  "aho-corasick",
  "memchr",
@@ -1496,9 +1496,9 @@ dependencies = [
 
 [[package]]
 name = "regex-syntax"
-version = "0.8.11"
+version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
+checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "roxmltree"
@@ -1699,9 +1699,9 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "smallvec"
-version = "1.16.5"
+version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "149309498a5f7334b12ddae0cad8aba81ce785fe91755068867e017cf98fee46"
+checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "strict-num"
@@ -1819,9 +1819,9 @@ dependencies = [
 
 [[package]]
 name = "toml_edit"
-version = "0.25.19+spec-1.1.0"
+version = "0.25.20+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd43688c4858d7264ae1cf9a9f874a67c3feb74a883b1cd7bebd6a4ea8307218"
+checksum = "e76360e201d6dbd6583e17795ba71a88f47365a9139c8450a7979c32303b8e73"
 dependencies = [
  "indexmap",
  "toml_datetime",
@@ -1831,9 +1831,9 @@ dependencies = [
 
 [[package]]
 name = "toml_parser"
-version = "1.1.5+spec-1.1.0"
+version = "1.1.6+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "baa693a8032d7e1cada7d0041e96126df243179ff061456783ac7f12bda4744c"
+checksum = "e6769c452d71ba30696c6b37770c439a9cc9110f47f7d5cdbeda79840ef5ea31"
 dependencies = [
  "winnow",
 ]
@@ -2015,9 +2015,9 @@ dependencies = [
 
 [[package]]
 name = "zune-core"
-version = "0.5.1"
+version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb8a0807f7c01457d0379ba880ba6322660448ddebc890ce29bb64da71fb40f9"
+checksum = "d56377fd46368984a170bc5aac5567e52ca5da874caa60bea39fcbca78fb658b"
 
 [[package]]
 name = "zune-jpeg"

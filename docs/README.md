@@ -18,7 +18,7 @@ Start here to understand how ACOS works, what is shared on the Host vs private p
 - **[Agent Quickstart](AGENT_QUICKSTART.md)** — Practical launch → observe → act → verify walkthrough.
 - **[Agent API Contract](AGENT_API.md)** — Full V1 JSON/MCP protocol specification, envelopes, verdicts, and host ceilings.
 - **[MCP Tool Reference](MCP.md)** — Generated closed-schema MCP tool table (`acos_*`).
-- **[Service Modules](MODULES.md)** — Generated registry of `core` and all 23 attachable modules, profiles, budgets, and control operations.
+- **[Service Modules](MODULES.md)** — Generated registry of `core` and all 31 attachable modules, profiles, budgets, and control operations.
 - **[Error Codes](ERROR_CODES.md)** — Canonical `ErrorCode` taxonomy and exit statuses.
 - **[Installation](INSTALL.md)** — Installing ACOS, `ACOS_HOME`, boot image extraction, `pasta`, and `chrome-headless-shell`.
 - **[Live View](LIVE_VIEW.md)** — Protocol v1 stream and interactive `acos view` browser hub (ADR-0027 + ADR-0033).

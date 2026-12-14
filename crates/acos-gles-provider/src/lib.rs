@@ -1291,6 +1291,7 @@ mod tests {
 
     #[test]
     fn the_flag_rejects_path_shaped_names() {
+        let _guard = env_lock();
         let dir = scratch("path");
         let r = root(&dir);
         for bad in ["../etc", "a/b", "..", "."] {
@@ -1299,6 +1300,7 @@ mod tests {
             assert!(e.to_string().contains("not a provider directory name"), "{e}");
         }
         std::env::remove_var(ENV);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

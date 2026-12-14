@@ -7610,25 +7610,50 @@ mod rn_symbolication_tests {
             for mut stream in listener.incoming().flatten() {
                 let mut raw = Vec::new();
                 let mut chunk = [0u8; 4096];
-                // the whole request: its JSON body ends the stream we need
-                while !raw.ends_with(b"]}") {
+                loop {
                     match stream.read(&mut chunk) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => raw.extend_from_slice(&chunk[..n]),
                     }
+                    if let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..split]);
+                        let len = head
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if raw.len() >= split + 4 + len {
+                            break;
+                        }
+                    }
                 }
                 *count.lock().unwrap() += 1;
-                let file = if String::from_utf8_lossy(&raw).contains("\"lineNumber\":1,") {
-                    "Other.js"
-                } else {
-                    "App.js"
-                };
-                let body = serde_json::json!({"stack": [{"file": file, "lineNumber": 7, "column": 0}]})
+                let text = String::from_utf8_lossy(&raw);
+                let (head, req_body) = text.split_once("\r\n\r\n").unwrap_or((text.as_ref(), ""));
+                let mut parts = head.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let response = if method == "POST" && path == "/symbolicate" {
+                    let file = if req_body.contains("\"lineNumber\":1,") {
+                        "Other.js"
+                    } else {
+                        "App.js"
+                    };
+                    let body = serde_json::json!({
+                        "stack": [{"file": file, "lineNumber": 7, "column": 0}]
+                    })
                     .to_string();
-                let _ = stream.write_all(
-                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len())
-                        .as_bytes(),
-                );
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()
+                };
+                let _ = stream.write_all(response.as_bytes());
             }
         });
         (port, requests)
