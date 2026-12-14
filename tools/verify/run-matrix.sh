@@ -23,6 +23,9 @@
 #                          only: every row and the provenance are labelled
 #                          verdict_eligible=false, so no timing numbers may be
 #                          claimed from it. Also ACOS_MATRIX_ALLOW_CONTAMINATED=1.
+#   --strict               strict release mode: require --profile release and
+#                          fail if any selected scenario is skipped (including
+#                          needs_env cases). Also ACOS_MATRIX_STRICT=1.
 #   --no-build             reuse existing binaries (the fixture APKs a selected
 #                          scenario needs are still built on demand from
 #                          fixtures/apps via tools/build/build-apps.sh)
@@ -40,7 +43,7 @@
 # half. The TIMING half must also show that ACOS beats the stock Android emulator
 # on every tracked metric -- run
 #   tools/art-runtime/emubench/emu_gate.py --acos <gate timing JSON> \
-#       --emu results/bench/emubench-2026-11-18.json
+#       --suite <matching eligible suite JSON> --emu <emulator JSON>
 # and require 0 metrics worse for ACOS (BENCHMARKS.md section 13).
 #
 # What each row carries: wall ms, cgroup memory.current peak + GiB-min integral
@@ -62,13 +65,14 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT" || exit 1
 
-usage() { sed -n '2,50p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,53p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 PROFILE="${ACOS_BENCH_PROFILE:-release}"
 TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 ALLOW_DEBUG=0
 ALLOW_CONTAMINATED="${ACOS_MATRIX_ALLOW_CONTAMINATED:-0}"
+STRICT="${ACOS_MATRIX_STRICT:-0}"
 NO_BUILD=0
 ENGINE="auto"
 REPS=1
@@ -79,12 +83,13 @@ APK_OVERRIDE=""
 ARTIFACTS=""
 OUT="results/bench/matrix-${STAMP}.json"
 LIST=0
+EXPLICIT_SCENARIOS=0
 SCENARIOS=()
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --scenario)     SCENARIOS+=("$2"); shift 2 ;;
-        --scenarios)    read -r -a _more <<<"$2"; SCENARIOS+=("${_more[@]}"); shift 2 ;;
+        --scenario)     EXPLICIT_SCENARIOS=1; SCENARIOS+=("$2"); shift 2 ;;
+        --scenarios)    EXPLICIT_SCENARIOS=1; read -r -a _more <<<"$2"; SCENARIOS+=("${_more[@]}"); shift 2 ;;
         --modes)        case "$2" in all|good|neg) ;; *) echo "run-matrix: --modes must be all|good|neg" >&2; exit 2 ;; esac
                         MODES="$2"; shift 2 ;;
         --apk)          APK_OVERRIDE="$2"; shift 2 ;;
@@ -94,6 +99,7 @@ while [ $# -gt 0 ]; do
         --target-dir)   TARGET_DIR="$2"; shift 2 ;;
         --allow-debug)  ALLOW_DEBUG=1; shift ;;
         --allow-contaminated) ALLOW_CONTAMINATED=1; shift ;;
+        --strict)       STRICT=1; shift ;;
         --no-build)     NO_BUILD=1; shift ;;
         --sample-ms)    SAMPLE_MS="$2"; shift 2 ;;
         --settle-s)     SETTLE_S="$2"; shift 2 ;;
@@ -108,6 +114,7 @@ done
 MODES="${MODES:-all}"
 
 case "$PROFILE" in release|debug) ;; *) echo "run-matrix: --profile must be release|debug" >&2; exit 2 ;; esac
+case "$STRICT" in 0|1) ;; *) echo "run-matrix: ACOS_MATRIX_STRICT must be 0 or 1" >&2; exit 2 ;; esac
 case "$ENGINE" in auto|art|none) ;; *) echo "run-matrix: --engine must be auto|art|none" >&2; exit 2 ;; esac
 case "$REPS$SAMPLE_MS$SETTLE_S$TIMEOUT_S" in *[!0-9]*) echo "run-matrix: numeric options must be integers" >&2; exit 2 ;; esac
 [ "$REPS" -ge 1 ] || { echo "run-matrix: --reps must be >= 1" >&2; exit 2; }
@@ -117,7 +124,7 @@ ACOS="$BIN_ROOT/$PROFILE/acos"
 ACOS_ART="$BIN_ROOT/$PROFILE/acos-art"
 
 # ---- default scenario set: the ART counter path + every negative twin ----
-if [ "${#SCENARIOS[@]}" -eq 0 ]; then
+if [ "$EXPLICIT_SCENARIOS" -eq 0 ] && [ "${#SCENARIOS[@]}" -eq 0 ]; then
     case "$MODES" in
         neg)  SCENARIOS=()
               while IFS= read -r f; do SCENARIOS+=("$f"); done < <(ls scenarios/negative/*.yaml 2>/dev/null | sort) ;;
@@ -136,6 +143,10 @@ if [ "$LIST" -eq 1 ]; then
     exit 0
 fi
 
+if [ "$STRICT" -eq 1 ] && [ "$PROFILE" != "release" ]; then
+    echo "run-matrix: refusing a $PROFILE build under --strict (strict mode requires --profile release)." >&2
+    exit 5
+fi
 if [ "$PROFILE" != "release" ] && [ "$ALLOW_DEBUG" -eq 0 ]; then
     echo "run-matrix: refusing a $PROFILE build (verdicts are release-only)." >&2
     echo "run-matrix: use --profile release, or --allow-debug to label rows NOT_VERDICT_ELIGIBLE." >&2
@@ -156,11 +167,53 @@ mkdir -p "$ARTIFACTS" "$(dirname "$OUT")"
 missing_fixtures=()
 while IFS= read -r app; do
     [ -n "$app" ] || continue
-    case "$app" in fixtures/build/apps/*.apk) ;; *) continue ;; esac
     [ -f "$ROOT/$app" ] && continue
     name="$(basename "$app" .apk)"
     missing_fixtures+=("$name")
-done < <(sed -n 's/^app:[[:space:]]*//p' "${SCENARIOS[@]}" | tr -d '"\047' | sort -u)
+done < <(python3 -I - "$ROOT" "${SCENARIOS[@]}" <<'PY'
+import os, re, sys
+root = sys.argv[1]
+found = set()
+for path in sys.argv[2:]:
+    with open(os.path.join(root, path) if not os.path.isabs(path) else path, errors="replace") as f:
+        lines = f.read().splitlines()
+    in_extra = False
+    for line in lines:
+        stripped = line.split("#", 1)[0].rstrip()
+        if not stripped:
+            continue
+        m_app = re.match(r"^app:\s*(.+)$", stripped)
+        if m_app:
+            in_extra = False
+            val = m_app.group(1).strip().strip("'\"")
+            if val.startswith("fixtures/build/apps/") and val.endswith(".apk"):
+                found.add(val)
+            continue
+        m_extra = re.match(r"^extra_apks:\s*(.*)$", stripped)
+        if m_extra:
+            rest = m_extra.group(1).strip()
+            if rest.startswith("[") and rest.endswith("]"):
+                in_extra = False
+                for item in rest[1:-1].split(","):
+                    val = item.strip().strip("'\"")
+                    if val.startswith("fixtures/build/apps/") and val.endswith(".apk"):
+                        found.add(val)
+            else:
+                in_extra = True
+            continue
+        if in_extra:
+            if re.match(r"^[A-Za-z0-9_]+:", stripped):
+                in_extra = False
+            else:
+                m_item = re.match(r"^\s*-\s*(.+)$", stripped)
+                if m_item:
+                    val = m_item.group(1).strip().strip("'\"")
+                    if val.startswith("fixtures/build/apps/") and val.endswith(".apk"):
+                        found.add(val)
+for p in sorted(found):
+    print(p)
+PY
+)
 if [ "${#missing_fixtures[@]}" -gt 0 ]; then
     buildable=()
     for name in "${missing_fixtures[@]}"; do
@@ -193,6 +246,25 @@ if [ "${#missing_fixtures[@]}" -gt 0 ]; then
     done
     if [ "${#still_missing[@]}" -gt 0 ]; then
         echo "run-matrix: fixture build did not produce: ${still_missing[*]}" >&2
+        exit 7
+    fi
+fi
+
+if grep -qE 'fixtures/build/camera/test-frame\.(png|jpg)' "${SCENARIOS[@]}" && \
+   { [ ! -f "$ROOT/fixtures/build/camera/test-frame.png" ] || [ ! -f "$ROOT/fixtures/build/camera/test-frame.jpg" ]; }; then
+    if [ -x "$BIN_ROOT/$PROFILE/examples/gen_camera_frames" ]; then
+        "$BIN_ROOT/$PROFILE/examples/gen_camera_frames" "$ROOT/fixtures/build/camera" || {
+            echo "run-matrix: failed to generate scripted camera test frames" >&2
+            exit 7
+        }
+    elif [ "$NO_BUILD" -eq 0 ]; then
+        CARGO_TARGET_DIR="$TARGET_DIR" "$ROOT/tools/guard/guarded.sh" --mem 6G --time 300 -- \
+            cargo run --offline -q --manifest-path "$ROOT/Cargo.toml" -p acos-services --example gen_camera_frames -- "$ROOT/fixtures/build/camera" || {
+            echo "run-matrix: failed to generate scripted camera test frames" >&2
+            exit 7
+        }
+    else
+        echo "run-matrix: missing fixtures/build/camera/test-frame.{png,jpg} under --no-build" >&2
         exit 7
     fi
 fi
@@ -261,6 +333,7 @@ import benchlib  # noqa: E402
 
 # A run on a host that failed the gate is a CORRECTNESS run, never a timing one.
 VERDICT_ELIGIBLE = PROFILE == "release" and CONTAMINATED != "1"
+STRICT = os.environ.get("ACOS_MATRIX_STRICT") == "1"
 MIB = 1024.0 * 1024.0
 GIB = 1024.0 ** 3
 
@@ -306,7 +379,7 @@ def read_scenario(path):
                 key, value = part.split(":", 1)
                 expect_error[key.strip()] = value.strip().strip('"\'')
     else:
-        m = re.search(r"(?ms)^expect_error:\s*\n((?:[ \t]+\w+:.*\n?)+)", text)
+        m = re.search(r"(?m)^expect_error:\s*\n((?:[ \t]+\w+:.*\n?)+)", text)
         if m:
             expect_error = {}
             for line in m.group(1).splitlines():
@@ -317,6 +390,10 @@ def read_scenario(path):
     m = re.search(r"(?m)^needs_env:\s*\[(.*?)\]\s*$", text)
     if m:
         needs = [w.strip().strip('"\'') for w in m.group(1).split(",") if w.strip()]
+    else:
+        m = re.search(r"(?m)^needs_env:\s*\n((?:[ \t]+-[ \t]+.*\n?)+)", text)
+        if m:
+            needs = [line.split("-", 1)[1].strip().strip('"\'') for line in m.group(1).splitlines() if "-" in line]
     norm = path.replace(os.sep, "/")
     if "/negative/" in norm or expectation in ("fail", "non_pass", "unsupported"):
         variant = "negative"
@@ -389,10 +466,14 @@ def negative_is_correct(row, meta):
     """
     if row.get("verdict") == "pass":
         return False
+    if (row.get("error") or {}).get("class") == "infra_timeout":
+        return False
     pinned = declared_failure_matches(row, meta)
     if pinned is not None:
         return pinned
     cls = (row.get("error") or {}).get("class")
+    if meta.get("expectation") == "unsupported":
+        return cls == "unsupported"
     return cls in ("assertion", "app_crash", "unsupported", "step_timeout")
 
 
@@ -436,13 +517,13 @@ def cg_read_map(path, name, keys):
     return out
 
 
-def find_scope(unit, deadline):
+def find_scope(unit, deadline, proc):
     patterns = [
         "/sys/fs/cgroup/user.slice/user-*/user@*/app.slice/%s.scope" % unit,
         "/sys/fs/cgroup/user.slice/user-*.slice/%s.scope" % unit,
         "/sys/fs/cgroup/system.slice/%s.scope" % unit,
     ]
-    while time.time() < deadline:
+    while time.time() < deadline and proc.poll() is None:
         for pat in patterns:
             hits = glob.glob(pat)
             if hits:
@@ -540,7 +621,7 @@ def run_one(scenario, rep, index):
         while proc.poll() is None:
             now = time.time()
             if cg_path is None:
-                cg_path = find_scope(unit, deadline_scope)
+                cg_path = find_scope(unit, deadline_scope, proc)
             if cg_path:
                 cur = cg_read(cg_path, "memory.current")
                 stat = cg_read_map(cg_path, "memory.stat", ("anon", "shmem"))
@@ -724,6 +805,9 @@ def tsv(rows):
 
 
 def main():
+    if not SCENARIOS:
+        print("run-matrix: no scenarios selected", file=sys.stderr)
+        return 2
     stamp = os.path.splitext(os.path.basename(OUT))[0]
     rows = []
     idx = 0
@@ -764,23 +848,28 @@ def main():
         classes[c] = classes.get(c, 0) + 1
     false_pass = sum(1 for r in rows if r["false_pass"])
     false_fail = sum(1 for r in rows if r["false_fail"])
+    positive = [r for r in rows if r["expected"] == "pass"]
+    positive_failed = sum(1 for r in positive if r["verdict"] != "pass")
     negative = [r for r in rows if r["negative"]]
     unclassified = sum(1 for r in rows if (r["error"] or {}).get("class") == "unknown")
-    # Only the harness's own failures count against the harness gate. A
-    # scenario's own step deadline (`step_timeout`) is a real non-pass, and a
-    # negative that declares that timeout is a correct negative.
-    harness = (classes.get("harness", 0) + classes.get("infra_timeout", 0)
-               + classes.get("host_guard", 0))
+    harness = sum(
+        1 for r in rows
+        if (r.get("error") or {}).get("class") in ("harness", "infra_timeout", "host_guard")
+        and not (r.get("negative") and negative_is_correct(r, r))
+    )
     negative_correct = sum(1 for r in negative if negative_is_correct(r, r))
     negative_pin_mismatch = [
         r["run_id"] for r in negative
         if r.get("expect_error") and declared_failure_matches(r, r) is False
     ]
+    skipped_required = [s for s in skipped if STRICT or not s.get("needs_env")]
     summary = {
         "total_runs": len(rows),
         "passed": sum(1 for r in rows if r["verdict"] == "pass"),
         "failed": sum(1 for r in rows if r["verdict"] == "fail"),
         "errors": sum(1 for r in rows if r["verdict"] == "error"),
+        "positive_runs": len(positive),
+        "positive_failed": positive_failed,
         "false_pass": false_pass,
         "false_fail": false_fail,
         "negative_runs": len(negative),
@@ -791,14 +880,19 @@ def main():
         "infra_timeout": classes.get("infra_timeout", 0),
         "step_timeout": classes.get("step_timeout", 0),
         "skipped_needs_env": skipped,
+        "skipped_required": skipped_required,
+        "strict": STRICT,
         "classes": classes,
         "verdict_eligible": VERDICT_ELIGIBLE,
         "gates": {
+            "non_empty_runs": len(rows) > 0,
             "false_pass_zero": false_pass == 0,
             "unclassified_zero": unclassified == 0,
+            "positive_all_passed": positive_failed == 0,
             "harness_timeout_within_2pct": harness <= max(1, int(0.02 * len(rows) + 0.999)),
             "negative_all_correct": negative_correct == len(negative),
             "no_infra_timeout": classes.get("infra_timeout", 0) == 0,
+            "no_skipped_required": len(skipped_required) == 0,
         },
     }
     result = {
@@ -810,7 +904,7 @@ def main():
             engine=ENGINE_LABEL,
             extra={"artifacts_dir": os.path.relpath(ARTIFACTS, ROOT),
                    "sample_ms": SAMPLE_MS, "settle_s": SETTLE_S,
-                   "engine_flag": ENGINE_FLAG}),
+                   "engine_flag": ENGINE_FLAG, "strict": STRICT}),
         "legacy_reference": benchlib.legacy_memory_reference(),
         "runs": rows,
         "summary": summary,
@@ -842,12 +936,31 @@ def main():
             r["run_id"], os.path.basename(r["scenario"]), r["variant"], r["expected"],
             r["verdict"], r["false_pass"], e.get("class", "-"), r["wall_ms"],
             r["mem"]["cgroup_peak_mib"], r["mem"]["cgroup_gib_min"], r["mem"]["pss_mib"]))
-    return 0 if not false_pass and unclassified == 0 else 1
+    failures = []
+    if not rows:
+        failures.append("no scenarios ran")
+    if false_pass:
+        failures.append("false_pass=%d" % false_pass)
+    if unclassified:
+        failures.append("unclassified=%d" % unclassified)
+    if positive_failed:
+        failures.append("positive_failed=%d" % positive_failed)
+    if negative_correct != len(negative):
+        failures.append("negative_incorrect=%d/%d" % (len(negative) - negative_correct, len(negative)))
+    if classes.get("infra_timeout", 0):
+        failures.append("infra_timeout=%d" % classes.get("infra_timeout", 0))
+    if skipped_required:
+        failures.append("skipped_required=%d" % len(skipped_required))
+    if failures:
+        print("run-matrix: FAILED (%s)" % ", ".join(failures), file=sys.stderr)
+        return 1
+    return 0
 
 
 sys.exit(main())
 PY
 
+export ACOS_MATRIX_STRICT="$STRICT"
 exec "$ROOT/tools/art-runtime/run-exclusive.sh" --task "W29-matrix" -- \
     "$ROOT/tools/guard/guarded.sh" --mem 8G --time 900 -- \
     python3 -I "$ARTIFACTS/driver.py" "$ROOT" "$OUT" "$PROFILE" "$ACOS" "$ACOS_ART" \

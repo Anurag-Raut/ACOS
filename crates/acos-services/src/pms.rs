@@ -1403,7 +1403,7 @@ impl InstalledPackage {
                     exported: c.exported.unwrap_or(false),
                     enabled: c.enabled.unwrap_or(true),
                     flags: 0,
-                    foreground_service_type: 0,
+                    foreground_service_type: c.foreground_service_type.unwrap_or(0),
                     meta_data: c.meta_data.clone(),
                 }
             })

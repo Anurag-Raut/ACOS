@@ -6,21 +6,24 @@ This script pairs an ACOS benchmark document (the release gate's own
 `v0.3.0-gate/timing/02-ab/v0.3.0.json`-style file, or a future gate run) with an
 EMUBENCH emulator document and prints the side-by-side table plus a verdict.
 
-Exit status: 0 when every comparable metric is better in ACOS, 1 when at least
-one metric is worse (strictly, or beyond the 5 % noise floor with --noise), 2 on
-a usage error.  A metric that only one side measured is reported as
-NOT_MEASURED -- never as a pass.  A row listed in REFERENCE_ONLY is printed for
-the record and never gated (today: the frame-change-only warm launch, whose
-boundary is not the one ACOS publishes).
+Exit status: 0 when every comparable metric is better in ACOS and all required
+rows plus the M11 suite are valid and eligible, 1 when at least one metric is
+worse, missing/invalid, or the suite is ineligible, 2 on a usage error.  A
+metric that only one side measured is reported as NOT_MEASURED -- never as a
+pass.  A row listed in REFERENCE_ONLY is printed for the record and never
+gated (today: the frame-change-only warm launch, whose boundary is not the one
+ACOS publishes).
 
   emu_gate.py --acos results/release/v0.3.0-gate/timing/02-ab/v030.json \
               --emu results/bench/emubench-2026-11-18.json \
+              --suite results/bench/suite-N10.json \
               [--noise 5] [--md FILE] [--json FILE]
 """
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -75,7 +78,7 @@ METRICS = [
      "ACOS N=1 idle window vs the qemu process utime+stime over the same kind of window."),
     ("throughput", "Verified tasks / GiB-minute", "tasks/GiB-min", "higher",
      "m11_tasks_per_gib_min_n10", "n4_tasks_per_gib_min",
-     "ACOS north star at N=10 (BENCHMARKS.md section 12, W52) vs the emulator at "
+     "Measured ACOS suite at N=10 vs the emulator at "
      "N=4 (its maximum under the owner's limit; the per-GiB rate is flat in N, so "
      "N=1/2/4 are 2.5-2.6 - the N=2 and N=1-equivalent rows are in the baseline)."),
 ]
@@ -92,19 +95,33 @@ REFERENCE_ONLY = {
         "Reported for the record, never a pass/fail."),
 }
 
-# ACOS M11 is published in BENCHMARKS.md section 12, not in the bench JSON.
-ACOS_FALLBACK = {"m11_tasks_per_gib_min_n10": 62.84, "m11_tasks_per_gib_min_n1": 67.81}
+def _finite_num(v):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    val = float(v)
+    if not math.isfinite(val) or val < 0:
+        return None
+    return val
 
 
 def load_acos(path):
     d = json.loads(Path(path).read_text())
-    m = d.get("metrics") or {}
+    if not isinstance(d, dict):
+        raise ValueError("acos JSON root must be an object")
+    m = d.get("metrics")
+    if not isinstance(m, dict):
+        m = {}
     out = {}
     for k, v in m.items():
-        if isinstance(v, dict) and v.get("p50") is not None:
-            out[k] = v["p50"]
-    out.update({k: v for k, v in ACOS_FALLBACK.items() if k not in out})
-    out["_commit"] = d.get("commit")
+        if isinstance(v, dict):
+            val = _finite_num(v.get("p50"))
+            if val is not None:
+                out[k] = val
+    out.pop("m11_tasks_per_gib_min_n10", None)
+    commit = d.get("commit")
+    if commit is None and isinstance(d.get("provenance"), dict):
+        commit = d["provenance"].get("git_head")
+    out["_commit"] = commit if isinstance(commit, str) else None
     out["_branch"] = d.get("branch")
     out["_utc"] = d.get("utc")
     return out
@@ -112,14 +129,60 @@ def load_acos(path):
 
 def load_emu(path):
     d = json.loads(Path(path).read_text())
-    rows = d.get("rows") or {}
+    if not isinstance(d, dict):
+        raise ValueError("emulator JSON root must be an object")
+    rows = d.get("rows")
+    if not isinstance(rows, dict):
+        rows = {}
     out = {}
     for k, v in rows.items():
-        if isinstance(v, dict) and v.get("p50") is not None:
-            out[k] = v["p50"]
+        if isinstance(v, dict):
+            val = _finite_num(v.get("p50"))
+            if val is not None:
+                out[k] = val
     out["_generated"] = d.get("generated_utc")
-    out["_phases"] = sorted((d.get("phases") or {}).keys())
+    phases = d.get("phases")
+    out["_phases"] = sorted(phases.keys()) if isinstance(phases, dict) else []
     return out
+
+
+def load_suite(path, bench_commit):
+    d = json.loads(Path(path).read_text())
+    if not isinstance(d, dict):
+        return None, "suite JSON root must be an object", {}
+    if d.get("schema") != "acos-suite/2":
+        return None, "suite schema %r != 'acos-suite/2'" % (d.get("schema"),), {}
+    m11 = d.get("m11")
+    if not isinstance(m11, dict):
+        return None, "suite missing m11 object", {}
+    if m11.get("gate_eligible") is not True:
+        return None, "suite m11.gate_eligible is not true (%r)" % (m11.get("gate_eligible"),), {}
+    prov = d.get("provenance")
+    if not isinstance(prov, dict):
+        return None, "suite missing provenance object", {}
+    suite_head = prov.get("git_head")
+    if not isinstance(suite_head, str) or not suite_head.strip():
+        return None, "suite missing provenance.git_head", {}
+    if not isinstance(bench_commit, str) or not bench_commit.strip():
+        return None, "benchmark commit is missing", {}
+    if suite_head.strip() != bench_commit.strip():
+        return (None,
+                "suite provenance.git_head %s != benchmark commit %s"
+                % (suite_head.strip(), bench_commit.strip()),
+                {})
+    rounds = d.get("rounds")
+    if d.get("n_concurrent") != 10 or m11.get("n_concurrent") != 10:
+        return None, "suite requires N=10", {}
+    if type(rounds) is not int or rounds < 3 or m11.get("rounds") != rounds:
+        return None, "suite requires at least three rounds", {}
+    values = m11.get("round_m11")
+    if (not isinstance(values, list) or len(values) != rounds
+            or not all(_finite_num(x) for x in values)):
+        return None, "missing or invalid per-round throughput", {}
+    val = _finite_num(m11.get("m11_tasks_per_gib_min"))
+    if not val or not d.get("workload_sha256"):
+        return None, "missing throughput or frozen workload", {}
+    return val, None, {"git_head": suite_head, "rounds": rounds, "n_concurrent": 10}
 
 
 def fmt(v, unit):
@@ -138,12 +201,19 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--acos", required=True)
     ap.add_argument("--emu", required=True)
+    ap.add_argument("--suite", required=True)
     ap.add_argument("--noise", type=float, default=5.0,
                     help="noise floor %% for the 'worse beyond noise' verdict (default 5)")
     ap.add_argument("--md", default=None)
     ap.add_argument("--json", default=None)
     a = ap.parse_args(argv)
-    acos, emu = load_acos(a.acos), load_emu(a.emu)
+    try:
+        acos, emu = load_acos(a.acos), load_emu(a.emu)
+        suite_m11, suite_err, suite_meta = load_suite(a.suite, acos.get("_commit"))
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        print("emu_gate: error: %s" % exc, file=sys.stderr)
+        return 2
+    acos["m11_tasks_per_gib_min_n10"] = suite_m11
     lines = ["| Metric | ACOS | Emulator | Unit | Better | Delta | Verdict |",
              "|---|---:|---:|---|---|---:|---|"]
     rows, worse, worse_noise, not_measured = [], [], [], []
@@ -161,7 +231,7 @@ def main(argv=None):
             continue
         if direction == "lower":
             better = av < ev
-            delta_pct = (av - ev) / ev * 100.0
+            delta_pct = (av - ev) / ev * 100.0 if ev else 0.0
         else:
             better = av > ev
             delta_pct = (ev - av) / av * 100.0 if av else 0.0
@@ -169,6 +239,7 @@ def main(argv=None):
         rec["better"] = "ACOS" if better else "emulator"
         rec["worse_beyond_noise"] = (not better) and abs(delta_pct) > a.noise
         verdict = "better" if better else ("WORSE" if abs(delta_pct) > a.noise else "worse")
+        rec["verdict"] = verdict
         if not better:
             worse.append(mid)
             if rec["worse_beyond_noise"]:
@@ -189,31 +260,37 @@ def main(argv=None):
         lines.append("| %s | %s | %s | %s | -- | -- | %s (not gated) |"
                      % (label, fmt(av, unit), fmt(ev, unit), unit, rec["verdict"]))
     lines.append("")
-    lines.append("ACOS side: `%s` (%s, commit %s, %s). Emulator side: `%s` (%s, phases %s)."
+    suite_desc = ("error: " + suite_err) if suite_err else (
+        "N=%d, rounds=%d, head %s"
+        % (suite_meta["n_concurrent"], suite_meta["rounds"], suite_meta["git_head"][:8]))
+    lines.append("ACOS side: `%s` (%s, commit %s, %s). Suite side: `%s` (%s). Emulator side: `%s` (%s, phases %s)."
                  % (a.acos, acos.get("_branch"), (acos.get("_commit") or "?")[:8],
-                    acos.get("_utc"), a.emu, emu.get("_generated"),
+                    acos.get("_utc"), a.suite, suite_desc, a.emu, emu.get("_generated"),
                     ", ".join(emu.get("_phases") or [])))
     md = "\n".join(lines)
     print(md)
     print()
+    passed = (not worse) and (not not_measured) and (suite_err is None)
     print("gate: %d metric(s) compared, %d worse for ACOS, %d worse beyond the %.0f %% noise floor"
           % (len(METRICS) - len(not_measured), len(worse), len(worse_noise), a.noise))
+    if suite_err:
+        print("suite error: %s" % suite_err)
     if worse:
         print("worse: %s" % ", ".join(worse))
     if not_measured:
         print("not measured: %s" % ", ".join(not_measured))
     doc = {"schema": "emubench-gate/1", "acos": a.acos, "emulator": a.emu,
-           "noise_floor_pct": a.noise, "metrics": rows,
+           "suite": a.suite, "noise_floor_pct": a.noise, "metrics": rows,
            "worse": worse, "worse_beyond_noise": worse_noise,
-           "not_measured": not_measured,
-           "pass": not worse}
+           "not_measured": not_measured, "suite_error": suite_err,
+           "pass": passed}
     if a.md:
         Path(a.md).write_text(md + "\n")
         print("markdown -> %s" % a.md)
     if a.json:
         Path(a.json).write_text(json.dumps(doc, indent=1) + "\n")
         print("json -> %s" % a.json)
-    return 0 if not worse else 1
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":

@@ -139,6 +139,9 @@ def parse_args(argv):
             i += 1; opts["acos"] = argv[i]
         elif a == "--acos-art":
             i += 1; opts["acos_art"] = argv[i]
+        elif a in ("--inputs", "--freeze-inputs"):
+            i += 1
+            opts[a] = Path(argv[i])
         elif a == "--out":
             i += 1; opts["out"] = argv[i]
         elif a == "--timeout":
@@ -159,13 +162,15 @@ def parse_args(argv):
             print("run-suite.sh [--rounds N] [--concurrency N] [--only T01,T02] "
                   "[--acos PATH] [--acos-art PATH] [--out FILE] [--timeout S] "
                   "[--mem 8G] [--artifacts DIR] [--sampler PATH] [--interval S] "
-                  "[--no-host-gate] [--keep-artifacts]")
+                  "[--no-host-gate] [--keep-artifacts] [--inputs FILE | --freeze-inputs FILE]")
             raise SystemExit(0)
         else:
             die(f"unknown argument {a!r}")
         i += 1
     if not (0.02 <= opts["interval"] <= 5.0):
         die("--interval must be 0.02..5.0 s")
+    if opts["rounds"] < 1:
+        die("--rounds must be positive")
     if not (1 <= opts["concurrency"] <= 32):
         die("--concurrency must be 1..32")
     return opts
@@ -376,23 +381,21 @@ def variant_record(task, kind, spec, runs):
              if r["mem"]["peak_mib_all_cgroups"] is not None]
     gibs = [r["mem"]["primary_anon_shmem_gib_min"] for r in runs
             if r["mem"]["primary_anon_shmem_gib_min"] is not None]
-    first_bad = next((r for r in runs if r["verdict"] != "pass"), None)
-    ordered = [r["verdict"] for r in runs]
-    # Worst verdict wins: error/fail/unsupported/unknown over pass.
-    rank = {"pass": 0, "fail": 1, "unsupported": 2, "error": 3}
-    worst = max(ordered, key=lambda v: rank.get(v, 3))
+    unexpected = [r for r in runs if r["verdict"] != spec["expected"] or
+                  (spec["expected"] == "fail" and
+                   (r["error"] or {}).get("code") != spec["error"])]
+    representative = unexpected[0] if unexpected else runs[0]
     return {
         "variant": kind,
         "scenario": scenario_rel,
         "scenario_sha256": sha256(scenario),
         "expected": spec["expected"],
         "expected_error": spec.get("error"),
-        "verdict": worst,
-        "error": first_bad["error"] if first_bad else None,
-        "task_ok": (worst == spec["expected"] and
-                    (spec["expected"] != "fail" or
-                     ((first_bad or {}).get("error") or {}).get("code") == spec.get("error"))),
-        "false_pass": bool(kind == "wrong" and worst == "pass"),
+        "verdict": representative["verdict"],
+        "error": representative["error"],
+        "task_ok": not unexpected,
+        "unexpected_rounds": [r["round"] for r in unexpected],
+        "false_pass": kind == "wrong" and any(r["verdict"] == "pass" for r in runs),
         "wall_ms": int(sum(walls)),
         "wall_ms_p50": benchlib.stats(walls)["p50"] if walls else None,
         "process_wall_ms": int(sum(process_walls)),
@@ -529,19 +532,51 @@ def main():
         die(f"missing index {INDEX}")
     index = yaml.safe_load(INDEX.read_text())
     tasks = index.get("tasks", [])
-    if opts["only"]:
+    if not tasks:
+        die("empty task index")
+    if "--freeze-inputs" in opts and ("--inputs" in opts or opts["only"] is not None):
+        die("freeze the whole suite separately before selecting tasks")
+    if opts["only"] is not None:
+        if not opts["only"] or opts["only"] - {t["id"] for t in tasks}:
+            die("empty or unknown task selection")
         tasks = [t for t in tasks if t["id"] in opts["only"]]
-        if not tasks:
-            die("--only selected no task")
-    acos_bin = opts["acos"] or os.environ.get("ACOS_SUITE_ACOS") or str(ROOT / "target/debug/acos")
-    if not Path(acos_bin).exists():
-        die(f"acos binary not found: {acos_bin} (build target/debug/acos; use "
-            "tools/art-runtime/bench-release.sh for a release build)")
+
     for task in tasks:
         apk = ROOT / (task.get("apk") or "")
         if task.get("apk") and not apk.exists():
             die(f"{task['id']}: prebuilt fixture APK missing: {apk} (do not rebuild fixtures for the suite)")
 
+    files = {INDEX, *SUITE_DIR.glob("baselines/*.png")}
+    for task in tasks:
+        files.add(ROOT / task["apk"])
+        for kind in ("good", "wrong"):
+            if task.get(kind):
+                files.add(SUITE_DIR / task[kind]["scenario"])
+    inputs = {str(path.relative_to(ROOT)): sha256(path) for path in sorted(files)}
+    if "--freeze-inputs" in opts:
+        try:
+            with opts["--freeze-inputs"].open("x") as out:
+                json.dump(inputs, out, indent=2)
+        except OSError as error:
+            die(f"cannot freeze inputs: {error}")
+        return
+    if "--inputs" in opts:
+        try:
+            frozen = json.loads(opts["--inputs"].read_text())
+        except (OSError, ValueError) as error:
+            die(f"cannot read frozen inputs: {error}")
+        if not isinstance(frozen, dict):
+            die("expected input hash map")
+        changed = [name for name, digest in inputs.items() if frozen.get(name) != digest]
+        if changed:
+            die("workload differs from frozen inputs: " + ", ".join(changed))
+    elif any(inputs[t["apk"]] != t["apk_sha256"] for t in tasks):
+        print("run-suite: historical APKs differ; diagnostic only, freeze a new workload for A/B", file=sys.stderr)
+    workload = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+    acos_bin = opts["acos"] or os.environ.get("ACOS_SUITE_ACOS") or str(ROOT / "target/debug/acos")
+    if not Path(acos_bin).exists():
+        die(f"acos binary not found: {acos_bin} (build target/debug/acos; use "
+            "tools/art-runtime/bench-release.sh for a release build)")
     inside_lock = bool(os.environ.get("ACOS_ART_DATA"))
     if opts["concurrency"] > 1 and not inside_lock:
         die("--concurrency > 1 requires one suite-level ART lock: run under "
@@ -703,10 +738,7 @@ def main():
     unsupported = [t for t in task_records if t["status"] == "UNSUPPORTED"]
     good_pass = sum(1 for t in active if (t.get("good") or {}).get("verdict") == "pass")
     good_fail = len(active) - good_pass
-    wrong_expected = sum(1 for t in active
-                         if (t.get("wrong") or {}).get("verdict") == "fail"
-                         and ((t.get("wrong") or {}).get("error") or {}).get("code")
-                         == (t.get("wrong") or {}).get("expected_error"))
+    wrong_expected = sum(t["wrong"]["task_ok"] for t in active)
     false_pass = sum(1 for t in task_records if t.get("false_pass"))
     false_fail_runs = []
     for t in active:
@@ -768,11 +800,22 @@ def main():
     spread_ok = (primary.get("round_spread_pct") is None
                  or primary["round_spread_pct"] <= 15.0)
     agreement_ok = agreement_overall is None or bool(agreement_overall["ok"])
-    gate_eligible = bool(opts["concurrency"] == 10 and opts["rounds"] >= 3
-                         and primary["m11_tasks_per_gib_min"] is not None
-                         and scope_check["ok"] and not contaminated
-                         and false_pass == 0 and agreement_ok and spread_ok)
+    provenance = benchlib.provenance(
+        ROOT, binaries=[acos_bin, acos_art], profile=None, gate=gate, engine="art",
+        extra={"suite": index.get("suite"), "stamp": stamp_s,
+               "n_concurrent": opts["concurrency"]})
     gate_reasons = []
+    if opts["only"] is not None or not active:
+        gate_reasons.append("full suite required")
+    if "--inputs" not in opts:
+        gate_reasons.append("frozen inputs required")
+    if not gate or not provenance["verdict_eligible"]:
+        gate_reasons.append("eligible release build and host gate required")
+    if summary["task_ok_count"] != len(active):
+        gate_reasons.append("unexpected trial outcome")
+    if (primary["m11_tasks_per_gib_min"] is None or len(primary["round_m11"]) != opts["rounds"]
+            or not agreement_overall):
+        gate_reasons.append("missing throughput or host cross-check")
     if opts["concurrency"] != 10:
         gate_reasons.append("N=%d (gate requires N=10)" % opts["concurrency"])
     if opts["rounds"] < 3:
@@ -788,9 +831,10 @@ def main():
     if not spread_ok:
         gate_reasons.append("round spread > 15 %")
 
+    gate_eligible = not gate_reasons
     verdict = "INVALID_SCOPE"
     if scope_check["ok"] and primary["m11_tasks_per_gib_min"] is not None:
-        if false_pass:
+        if summary["task_ok_count"] != len(active):
             verdict = "FAIL"
         elif not spread_ok:
             verdict = "NOISY"
@@ -851,12 +895,9 @@ def main():
         "note": "Only the primary anon+shmem number is compared with the 24.4 bar. "
                 "resident/job_all/scope_runner_formula are reported with gate_uses=false.",
     }
-    provenance = benchlib.provenance(
-        ROOT, binaries=[acos_bin, acos_art], profile=None, gate=gate, engine="art",
-        extra={"suite": index.get("suite"), "stamp": stamp_s,
-               "n_concurrent": opts["concurrency"]})
     result = {
         "schema": "acos-suite/2",
+        "workload_sha256": workload,
         "suite": index.get("suite"),
         "stamp": stamp_s,
         "utc_start": started,

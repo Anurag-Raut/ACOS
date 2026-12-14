@@ -55,7 +55,7 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> ver
 * `cli` — every `acos` command with a runnable example.
 * `scenarios` — writing a YAML scenario: steps, selectors, settle rules.
 * `errors` — error code → what to do next.
-* `limits` — what this build cannot do (ABI, rotation, RN/Flutter, paths).
+* `limits` — what this build cannot do (ABI, rotation/environment limits, RN/Flutter, paths).
 * `all` — the complete guide in one reply (largest; ask for a section when you
   can).
 
@@ -496,7 +496,7 @@ A step is a **one-key map**. Valid keys:
 | `type` | optional `selector`, `text`, `clear`, `settle`, `settle_timeout_ms`, `expect_change`, `expect_handled` |
 | `key` | `key` (`back`, `home`, `enter`, `tab`, `delete`, `escape`, `menu`, `dpad_*`), `settle`, `settle_timeout_ms`, `expect_change`, `expect_handled` |
 | `back` | `{}`, `{expect_change: true}` or `{expect_handled: false}` |
-| `rotate` | `orientation: portrait\|landscape` — **unsupported on the ART session channel** (see Limits) |
+| `rotate` | `orientation: portrait\|landscape` — rotates the live display (`portrait` = 0, `landscape` = 1) and delivers `Configuration` / relaunch per `android:configChanges`; refused when a secondary process is foreground or a `multiwindow` split/freeform task is active (unsupported on `rust-vm`) |
 | `assert_text` | `selector`, `text` matcher, optional `bounds`, `timeout_ms`, `settle` |
 | `assert_visible` / `assert_not_visible` | `selector`, optional `bounds`, `timeout_ms`, `settle` |
 | `assert_state` | `selector` + at least one of `visible/enabled/focused/clickable/scrollable/checked`, `timeout_ms`, `settle` |
@@ -506,9 +506,9 @@ A step is a **one-key map**. Valid keys:
 | `assert_region` | `x`, `y`, `w`, `h` (**display pixels**) plus `equals_png` / `hash` / `min_distinct_colors` / `max_distinct_colors` |
 | `capture` | `name`, `format: png\|raw`, `fresh` |
 | `reset` | `scope: task\|app\|data\|all` |
-| `set_network` | `offline`, `rules[]` (`method`,`url`,`status`,`headers`,`body`,`delay_ms`,`times`) |
-| `set_permission` | `permission`, `state: grant\|deny\|revoke\|reset` |
-| `set_locale` / `set_density` / `set_theme` / `set_time` | `locale` / `density_dpi` / `theme` / `timestamp` |
+| `set_network` | `offline`, `rules[]` (`method`,`url`,`status`,`headers`,`body`,`delay_ms`,`times`) — unsupported on ART (`environment: false`; use `service_ctl` `network`) |
+| `set_permission` | `permission`, `state: grant\|deny\|revoke\|reset` — unsupported on ART (`environment: false`; use `service_ctl` `system.permissions`) |
+| `set_locale` / `set_density` / `set_theme` / `set_time` | `locale` / `density_dpi` / `theme` / `timestamp` — unsupported on ART (`UNSUPPORTED_BACKEND`, `capability: environment`) |
 | `service_ctl` | `module`, `op` (`attach`/`detach`/a module control op), optional `profile`+`config` (attach), `args` (control arguments), `expect` (a JSON subset the reply must contain — this is what makes the op an assertion) |
 | `dev_server` | `op` (`start`\|`edit`\|`wait_serves`\|`fast_refresh`\|`reload`\|`dev_menu`\|`stop`) — drives a run-owned host Metro server for a React Native dev loop (`needs_env: [pasta, metro]`); `start` copies `project`, opens the relay host-loopback opt-in (`expose_to_guest`, default `true`), optionally writes the app's `debug_http_host = localhost:<port>` before the guest boots (`debug_http_host: true`, must precede `launch`), and waits for `/status`; `edit` edits only the copy; `fast_refresh` (default) waits for Metro to serve the edit for `/hot` delivery; `reload` sends best-effort `POST /reload`; `dev_menu` opens the RN dev menu without a shake (Metro `/message` broadcast `devMenu`; fails when no React Native app is connected, or when the peer probe could not tell); `stop` terminates Metro and deletes the copy (also enforced automatically on every exit path, failure, or timeout) |
 | `assert_js_error` | the React Native JS error (redbox / LogBox / `ExceptionsManager`) in scope: `name` (exact), `message` (substring), `file` (frame file suffix) + `line`, `symbolicated`; or `none: true` (no error, e.g. after a fix + reload — usually with `since_previous_step: true`, or `since_last_js_assert: true` when the fix spans several steps); or `bundle_unreachable: true`. Optional `timeout_ms` (counted from the start of the step, its first log fetch included) waits until the whole assertion holds, source frame included; no read starts after it, and evidence completed later never passes the step (without it, one read). An unreachable bundle fails a JS-error assertion as `BUNDLE_UNREACHABLE` (blocked), never as a JS fail. When the screen and a log line fetched after it was read disagree on whether the bundle failure or the JS error came last, every form fails with `order unknown` (`ASSERTION_FAILED`); with `timeout_ms` the step reads again first. A blank/placeholder (non-meaningful) frame is no screen evidence: `none: true` never passes on it (`NO_FRESH_FRAME`; with `timeout_ms` the step reads again first), while log evidence is judged as usual |
@@ -621,10 +621,7 @@ must see the sensors.
 
 `media.playback` lets an app play real audio and video. It is `off` by default
 (0 ms, 0 MiB: nothing is loaded, `MediaCodecList` is empty, `MediaPlayer` and
-`MediaExtractor` fail in well under a second). Attach it **at launch**
-(`acos launch app.apk --engine art --service media.playback:real`, or `services:` in a
-scenario); a hot attach is refused because the codec bridge is loaded into the
-guest at launch.
+`MediaExtractor` fail in well under a second). Attach it **at launch** (`acos launch app.apk --engine art --service media.playback:real`, or `services:` in a scenario); a hot attach is refused because the codec bridge is loaded into the guest at launch. `real` requires the exec launch path (refused on the Zygote seams `ACOS_ZYGOTE_SESSION` / `ACOS_ZYGOTE_APP`) and builds `libacos_media.so` on the host with NDK `clang++` (cached by content hash).
 
 `real` runs the stock API-34 software codecs and extractors **inside the Guest
 App Process**: a small bridge library (`libacos_media.so`) answers the codec
@@ -633,7 +630,8 @@ decoders, `MediaCodec` decodes AVC/HEVC/VP8/VP9/AV1/AAC/MP3/Opus/Vorbis/FLAC,
 `MediaExtractor` and `MediaMetadataRetriever` open MP4/MKV/OGG/WAV/FLAC/MP3/AAC,
 and `MediaPlayer`, `VideoView` and AndroidX Media3 `ExoPlayer` play files and
 HTTP/HLS streams (HTTP needs `network:real`). Decoded video reaches a
-`SurfaceView` and is composited by C1 (YV12/I420 are converted to RGBA), so
+`SurfaceView` and is composited by C1 (YV12/I420 are converted to RGBA using the
+allocation dimensions for placement and the decoder crop for sampling), so
 `assert_region` sees real pixels; decoded audio goes to the module's null
 audio sink, which counts and hashes the PCM instead of playing it. `stub` and
 `scripted` have no decoders: they only answer audio-service queries and let an
@@ -658,7 +656,9 @@ acos verify scenarios/negative/media-corrupt-bitstream-wrong.yaml --engine art -
 ```
 
 Honest limits: software decoders only (no hardware codecs, no `MediaDrm` /
-Widevine: `MediaDrm` throws `UnsupportedSchemeException`, never fake frames);
+Widevine: `new MediaDrm` throws `UnsupportedSchemeException` and
+`MediaDrm.isCryptoSchemeSupported` throws `IllegalArgumentException` because the
+DRM HAL lookup fails, never fake frames);
 no microphone capture or `AudioRecord`; no real speaker, so audio is judged by
 the PCM counters, not by listening; a `TextureView` is not hardware accelerated
 in ACOS windows (they are software-rendered), so it shows nothing, while a
@@ -1109,6 +1109,34 @@ that re-lays the overlay out on every `MOVE` makes the guest batch the stream an
 only the first sample's position survives, so move the window on `ACTION_UP` (or
 read `getRawX()` at `UP`).
 
+### Multi-window & freeform (`multiwindow`)
+
+`multiwindow` (`off` by default / `real`, `hot` attach, no `stub`/`scripted`
+profile) mutates real `WmsState` task bounds and delivers `Configuration` +
+`onMultiWindowModeChanged` / relaunch per `android:configChanges`.
+
+| control op | arguments | effect |
+|---|---|---|
+| `enter_split` | `{top, bottom, orientation?, ratio?}` or `{position?, ratio?, task?}` | two-activity multi-resume split (`top` focused/top-resumed, tap routes focus) or single-task split (`ratio` in `0.2..=0.8`) |
+| `resize` | `{ratio, position?, task?}` | move the split divider (`0.2..=0.8`) and deliver new task bounds + `Configuration` |
+| `enter_freeform` | `{bounds: [l, t, r, b], task_id?, activity?}` | put the task in `WINDOWING_MODE_FREEFORM` (display px, inside display frame, `>= 220dp` per side; `appBounds == bounds`, recomputing `smallestScreenWidthDp` and `orientation`) |
+| `move_resize` | `{bounds: [l, t, r, b], task_id?}` | move/resize the active freeform task with the same bounds validation |
+| `exit` | `{task?}` (or `{}`) | restore `WINDOWING_MODE_FULLSCREEN` (two-activity split keeps `top` fullscreen and finishes `bottom`) |
+| `status` | none | current mode (`fullscreen` / `single_task` / `two_activity` / `freeform`), panes, bounds, dp sizes, resumed/focused flags |
+
+```
+acos_service_ctl {"module": "multiwindow", "op": "enter_freeform", "args": {"bounds": [120, 200, 720, 1000]}}
+acos_service_ctl {"module": "multiwindow", "op": "move_resize", "args": {"bounds": [240, 500, 960, 1500]}}
+acos_service_ctl {"module": "multiwindow", "op": "exit"}
+```
+
+Honest limits: `resizeableActivity=false` targets are refused
+(`UNSUPPORTED_ACTIVITY_NOT_RESIZABLE`); empty, inverted, off-display, or
+smaller-than-`220dp` bounds are refused (`SERVICE_BAD_REQUEST`); secondary-process
+`enter_freeform` is unsupported; active split or freeform blocks display
+`rotate` (call `exit` first); Picture-in-Picture (`WINDOWING_MODE_PINNED`) is
+not modelled.
+
 ### React Native Metro dev loop (`dev_server`, `assert_tree`, `assert_js_error`)
 
 A scenario can drive a **run-owned** host Metro server alongside a debug React
@@ -1374,9 +1402,26 @@ Two session-specific hints worth memorising:
   RN-bridge backend: it is **legacy, diagnostics only**, cannot run real APKs
   and is never chosen implicitly. Default session ids are unique per server
   (`mcp-<pid>`), so two agents on one daemon cannot collide.
-* **Rotation is not supported** on the ART session channel: the guest line
-  protocol has no `rotate`, so a `rotate` step returns `UNSUPPORTED_BACKEND`
-  (`capability: input`). Do not build a scenario that depends on it.
+* **Rotation on ART works in scenarios (`rotate`) and `acos view` (`panel_rotate`), with no live agent verb.**
+  `acos verify` / `acos_verify` supports `- rotate: {orientation: portrait|landscape}`
+  (`portrait` = 0, `landscape` = 1), rotating the live WMS display and sending
+  `ROTATE` to the primary guest so `ActivityThread` relaunches or dispatches
+  `onConfigurationChanged` per `android:configChanges` (bound to a fresh probe
+  and settled frame at the rotated size). In `acos view`, the Rotate toolbar
+  button drives `panel_rotate` (`0..3`) over `/api/input`. There is **no** live
+  `acos_rotate` MCP tool or `acos rotate` CLI command. On ART, rotation is
+  refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the
+  foreground (`Stdio::null()` has no stdin `ROTATE` pipe) or while a
+  `multiwindow` split or freeform task is active (call `multiwindow` `exit`
+  first). (`rust-vm` does not support `rotate` and returns `UNSUPPORTED_BACKEND`.)
+* **Environment steps (`set_locale`, `set_density`, `set_theme`, `set_time`) are unsupported on ART.**
+  `caps.environment` is `false` on ART, so `set_locale`, `set_density`,
+  `set_theme`, `set_time`, and the `EnvironmentChange`-based `set_network` /
+  `set_permission` scenario steps return `UNSUPPORTED_BACKEND`
+  (`capability: environment`). Drive network and permissions on ART through
+  `service_ctl` / `acos_service_ctl` / `acos_net` (`network`,
+  `system.permissions`); locale, density, theme, and guest clock overrides are
+  not implemented on ART.
 * **App types, one row per route.** Same APK, same engine, same verdict rules:
 
   | app type | MCP session tools (`acos_launch` -> `acos_verify`) | CLI `acos launch/observe/verify --engine art` | notes |

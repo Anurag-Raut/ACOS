@@ -54,9 +54,19 @@ steps:
       selector: {id: mw_state}
       timeout_ms: 15000
 
+  - assert_windows:
+      order: [application]
+      focus: application
+      types: [TYPE_BASE_APPLICATION]
+
   - assert_text:
       selector: {id: main_state}
       text: {exact: "config changes=1"}
+
+  - assert_text:
+      selector: {id: main_split}
+      text: {exact: "top=false topcb=0 focus=true taps=0"}
+      bounds: [273, 472, 1038, 523]
 
   - assert_text:
       selector: {id: mw_state}
@@ -79,6 +89,15 @@ steps:
       op: enter_freeform
       args:
         bounds: [600, 200, 1200, 1000]
+      expect:
+        ok: false
+        code: "SERVICE_BAD_REQUEST"
+
+  - service_ctl:
+      module: multiwindow
+      op: enter_freeform
+      args:
+        bounds: [100, 100, 400, 400]
       expect:
         ok: false
         code: "SERVICE_BAD_REQUEST"
@@ -133,6 +152,18 @@ steps:
       format: png
       fresh: true
 
+  - assert_visible:
+      selector: {id: name}
+      bounds: [162, 389, 678, 507]
+
+  - assert_visible:
+      selector: {id: go}
+      bounds: [162, 507, 393, 633]
+
+  - assert_visible:
+      selector: {id: main_split}
+      bounds: [393, 544, 678, 595]
+
   - assert_text:
       selector: {id: main_state}
       text: {exact: "config changes=2"}
@@ -150,6 +181,7 @@ steps:
   - tap:
       selector: {id: main_split}
       expect_change: false
+      expect_handled: true
 
   - wait_for:
       selector: {id: main_split, text: {contains: "taps=1"}}
@@ -179,6 +211,23 @@ steps:
       format: png
       fresh: true
 
+  - assert_windows:
+      order: [application]
+      focus: application
+      types: [TYPE_BASE_APPLICATION]
+
+  - assert_visible:
+      selector: {id: name}
+      bounds: [282, 689, 918, 807]
+
+  - assert_visible:
+      selector: {id: go}
+      bounds: [282, 807, 513, 933]
+
+  - assert_visible:
+      selector: {id: main_split}
+      bounds: [513, 844, 918, 895]
+
   - assert_text:
       selector: {id: main_state}
       text: {exact: "config changes=3"}
@@ -191,6 +240,7 @@ steps:
   - tap:
       selector: {id: main_split}
       expect_change: false
+      expect_handled: true
 
   - wait_for:
       selector: {id: main_split, text: {contains: "taps=2"}}
@@ -214,10 +264,33 @@ steps:
           height_dp: 914
           smallest_width_dp: 411
 
+  - service_ctl:
+      module: multiwindow
+      op: status
+      expect:
+        ok: true
+        value:
+          active: false
+          mode: fullscreen
+          windowing_mode: 1
+
   - capture:
       name: after-exit
       format: png
       fresh: true
+
+  - assert_windows:
+      order: [application]
+      focus: application
+      types: [TYPE_BASE_APPLICATION]
+
+  - assert_visible:
+      selector: {id: name}
+      bounds: [42, 317, 1038, 435]
+
+  - assert_visible:
+      selector: {id: go}
+      bounds: [42, 435, 273, 561]
 
   - assert_text:
       selector: {id: main_state}
@@ -230,7 +303,44 @@ steps:
 
   - assert_text:
       selector: {id: main_split}
-      text: {contains: "taps=2"}
+      text: {exact: "top=false topcb=0 focus=true taps=2"}
+      bounds: [273, 472, 1038, 523]
+
+  - assert_region:
+      x: 40
+      y: 150
+      w: 300
+      h: 120
+      min_distinct_colors: 5
+
+  - assert_region:
+      x: 40
+      y: 615
+      w: 500
+      h: 50
+      min_distinct_colors: 5
+
+  - assert_region:
+      x: 40
+      y: 1300
+      w: 500
+      h: 200
+      max_distinct_colors: 1
+
+  - tap:
+      x: 540
+      y: 1800
+      expect_change: false
+      expect_handled: false
+
+  - tap:
+      selector: {id: main_split}
+      expect_change: true
+      expect_handled: true
+
+  - wait_for:
+      selector: {id: main_split, text: {exact: "top=false topcb=0 focus=true taps=3"}}
+      timeout_ms: 10000
 
   - assert_log:
       tag: AcosTwo
@@ -240,6 +350,7 @@ steps:
         - "Main\\.onConfigurationChanged count=3 .* dp=274x381 sw=274"
         - "Main\\.splitTap taps=2"
         - "Main\\.onMultiWindowModeChanged inMW=false"
+        - "Main\\.splitTap taps=3"
       ordered: true
 
   - assert_no_crash:

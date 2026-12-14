@@ -39,6 +39,9 @@ steps:
         - "bubble_tap"
       timeout_ms: 60000
   - assert_text:
+      selector: {id: motion_count}
+      text: {exact: "target motions=0"}
+  - assert_text:
       selector: {id: touch_count}
       text: {exact: "target touches=1"}
       timeout_ms: 5000

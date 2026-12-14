@@ -1209,7 +1209,12 @@ impl SurfaceState {
                 continue;
             }
             let source = source_crop(&snapshot, buffer);
-            let dest = placed_rect_from_kernel(&snapshot, source);
+            let extent = if is_yuv420(buffer.format) && row.record.destination_frame.is_some() {
+                (0, 0, buffer.width, buffer.height)
+            } else {
+                source
+            };
+            let dest = placed_rect_from_kernel(&snapshot, extent);
             placed.push(Placed {
                 row,
                 snapshot,
@@ -2532,9 +2537,9 @@ fn transform_rect(transform: &[f32; 9], rect: (f32, f32, f32, f32)) -> (f32, f32
 /// correct; clipping first would squeeze the buffer into the visible part.
 fn placed_rect_from_kernel(
     snapshot: &Snapshot,
-    source: (u32, u32, u32, u32),
+    extent: (u32, u32, u32, u32),
 ) -> (i64, i64, i64, i64) {
-    let (left, top, width, height) = source;
+    let (left, top, width, height) = extent;
     let dest = transform_rect(
         &snapshot.geom_transform,
         (
@@ -4260,6 +4265,36 @@ mod yuv_tests {
         assert_eq!(frame.rgba.len(), 20 * 12 * 4);
         assert_close(pixel(&frame.rgba, 20, 1, 1), EXPECTED[0], "red");
         assert_close(pixel(&frame.rgba, 20, 9, 7), EXPECTED[2], "blue");
+    }
+
+    #[test]
+    fn cropped_video_fills_destination_without_sampling_padding() {
+        for format in [HAL_PIXEL_FORMAT_YV12, HAL_PIXEL_FORMAT_YCBCR_420_888] {
+            let mut s = state();
+            let video = planar(format, 20, 12, 32, 4);
+            post(&mut s, 1, 0, (20, 12, 32, format), &video);
+            let layer = s.layers.get_mut(&1).unwrap();
+            layer.latest.as_mut().unwrap().crop = Some(Rect {
+                left: 4,
+                top: 2,
+                right: 12,
+                bottom: 10,
+            });
+            layer.destination_frame = Some(Rect {
+                left: 0,
+                top: 0,
+                right: 32,
+                bottom: 32,
+            });
+            let frame = s.capture_composite().unwrap();
+            assert_eq!((frame.width, frame.height), (32, 32));
+            for y in [0, 31] {
+                for x in [0, 15, 16, 31] {
+                    let band = if x < 16 { 1 } else { 2 };
+                    assert_close(pixel(&frame.rgba, 32, x, y), EXPECTED[band], "video band");
+                }
+            }
+        }
     }
 
     #[test]

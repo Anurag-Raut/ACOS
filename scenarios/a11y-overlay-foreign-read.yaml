@@ -59,3 +59,9 @@ steps:
         - "read_password pkg=dev.acos.fixtures.a11ytarget nodes=1 text=\\[[^a-zA-Z0-9]+\\]"
         - "screenshot status=0 width=1080 height=2400"
       timeout_ms: 60000
+  - assert_text:
+      selector: {id: touch_count}
+      text: {exact: "target touches=0"}
+  - assert_text:
+      selector: {id: motion_count}
+      text: {exact: "target motions=0"}

@@ -80,6 +80,17 @@ steps:
       selector: {id: label}
       text: {exact: "hello-target"}
       timeout_ms: 20000
+  - assert_region:
+      x: 50
+      y: 440
+      w: 30
+      h: 20
+      hash: "d30438314c75722263dde654ab220ddad5b78aa9821a174d84d6afee200341c4"
+  - tap: {x: 120, y: 508, settle: content, settle_timeout_ms: 8000}
+  - assert_text:
+      selector: {id: touch_count}
+      text: {exact: "target touches=1"}
+      timeout_ms: 20000
   - tap: {selector: {id: notify}}
   - assert_log:
       tag: AcosA11yTarget

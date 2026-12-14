@@ -1,0 +1,72 @@
+version: 1
+name: negative-multiwindow-two-activity-wrong
+description: >-
+  Enter two-activity split, exit back to fullscreen, and assert the two-window
+  split stack is still active; must fail with ASSERTION_FAILED because exit
+  finished DetailActivity and restored a single fullscreen application window.
+app: fixtures/build/apps/two-activity.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+services:
+  - id: multiwindow
+    profile: real
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 1024
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.twoactivity/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: mw_state}
+      timeout_ms: 15000
+
+  - service_ctl:
+      module: multiwindow
+      op: enter_split
+      args:
+        top: dev.acos.fixtures.twoactivity/.MainActivity
+        bottom: dev.acos.fixtures.twoactivity/.DetailActivity
+        ratio: 0.5
+      expect:
+        ok: true
+        value:
+          mode: two_activity
+          windowing_mode: 6
+
+  - wait_for:
+      selector: {id: detail_split}
+      timeout_ms: 10000
+
+  - service_ctl:
+      module: multiwindow
+      op: exit
+      expect:
+        ok: true
+        value:
+          windowing_mode: 1
+          in_multi_window_mode: false
+          finished: dev.acos.fixtures.twoactivity.DetailActivity
+
+  - wait_for:
+      selector: {id: mw_state, text: {exact: "mw=false isInMW=false dp=411x914 sw=411 mw_cb=2"}}
+      timeout_ms: 10000
+
+  - assert_windows:
+      order: [application, application]
+      focus: application
+      types: [TYPE_BASE_APPLICATION, TYPE_BASE_APPLICATION]

@@ -34,6 +34,15 @@ steps:
       timeout_ms: 90000
   - tap: {selector: {id: open_second}}
   - wait_for: {selector: {text: {exact: "second-target"}}, timeout_ms: 30000}
+  - service_ctl:
+      module: accessibility
+      op: list_events
+      args: {"type": 32, "dropped_by": "event_types"}
+      expect:
+        id: accessibility
+        op: list_events
+        value:
+          for_type: {type: 32, seen: true, any_delivered: false, dropped_by: [event_types]}
   - assert_log:
       tag: ACOSOVL
       patterns:
