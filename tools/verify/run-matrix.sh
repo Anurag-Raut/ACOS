@@ -167,11 +167,53 @@ mkdir -p "$ARTIFACTS" "$(dirname "$OUT")"
 missing_fixtures=()
 while IFS= read -r app; do
     [ -n "$app" ] || continue
-    case "$app" in fixtures/build/apps/*.apk) ;; *) continue ;; esac
     [ -f "$ROOT/$app" ] && continue
     name="$(basename "$app" .apk)"
     missing_fixtures+=("$name")
-done < <(sed -n 's/^app:[[:space:]]*//p' "${SCENARIOS[@]}" | tr -d '"\047' | sort -u)
+done < <(python3 -I - "$ROOT" "${SCENARIOS[@]}" <<'PY'
+import os, re, sys
+root = sys.argv[1]
+found = set()
+for path in sys.argv[2:]:
+    with open(os.path.join(root, path) if not os.path.isabs(path) else path, errors="replace") as f:
+        lines = f.read().splitlines()
+    in_extra = False
+    for line in lines:
+        stripped = line.split("#", 1)[0].rstrip()
+        if not stripped:
+            continue
+        m_app = re.match(r"^app:\s*(.+)$", stripped)
+        if m_app:
+            in_extra = False
+            val = m_app.group(1).strip().strip("'\"")
+            if val.startswith("fixtures/build/apps/") and val.endswith(".apk"):
+                found.add(val)
+            continue
+        m_extra = re.match(r"^extra_apks:\s*(.*)$", stripped)
+        if m_extra:
+            rest = m_extra.group(1).strip()
+            if rest.startswith("[") and rest.endswith("]"):
+                in_extra = False
+                for item in rest[1:-1].split(","):
+                    val = item.strip().strip("'\"")
+                    if val.startswith("fixtures/build/apps/") and val.endswith(".apk"):
+                        found.add(val)
+            else:
+                in_extra = True
+            continue
+        if in_extra:
+            if re.match(r"^[A-Za-z0-9_]+:", stripped):
+                in_extra = False
+            else:
+                m_item = re.match(r"^\s*-\s*(.+)$", stripped)
+                if m_item:
+                    val = m_item.group(1).strip().strip("'\"")
+                    if val.startswith("fixtures/build/apps/") and val.endswith(".apk"):
+                        found.add(val)
+for p in sorted(found):
+    print(p)
+PY
+)
 if [ "${#missing_fixtures[@]}" -gt 0 ]; then
     buildable=()
     for name in "${missing_fixtures[@]}"; do
@@ -204,6 +246,25 @@ if [ "${#missing_fixtures[@]}" -gt 0 ]; then
     done
     if [ "${#still_missing[@]}" -gt 0 ]; then
         echo "run-matrix: fixture build did not produce: ${still_missing[*]}" >&2
+        exit 7
+    fi
+fi
+
+if grep -qE 'fixtures/build/camera/test-frame\.(png|jpg)' "${SCENARIOS[@]}" && \
+   { [ ! -f "$ROOT/fixtures/build/camera/test-frame.png" ] || [ ! -f "$ROOT/fixtures/build/camera/test-frame.jpg" ]; }; then
+    if [ -x "$BIN_ROOT/$PROFILE/examples/gen_camera_frames" ]; then
+        "$BIN_ROOT/$PROFILE/examples/gen_camera_frames" "$ROOT/fixtures/build/camera" || {
+            echo "run-matrix: failed to generate scripted camera test frames" >&2
+            exit 7
+        }
+    elif [ "$NO_BUILD" -eq 0 ]; then
+        CARGO_TARGET_DIR="$TARGET_DIR" "$ROOT/tools/guard/guarded.sh" --mem 6G --time 300 -- \
+            cargo run --offline -q --manifest-path "$ROOT/Cargo.toml" -p acos-services --example gen_camera_frames -- "$ROOT/fixtures/build/camera" || {
+            echo "run-matrix: failed to generate scripted camera test frames" >&2
+            exit 7
+        }
+    else
+        echo "run-matrix: missing fixtures/build/camera/test-frame.{png,jpg} under --no-build" >&2
         exit 7
     fi
 fi
@@ -792,11 +853,11 @@ def main():
     positive_failed = sum(1 for r in positive if r["verdict"] != "pass")
     negative = [r for r in rows if r["negative"]]
     unclassified = sum(1 for r in rows if (r["error"] or {}).get("class") == "unknown")
-    # Only the harness's own failures count against the harness gate. A
-    # scenario's own step deadline (`step_timeout`) is a real non-pass, and a
-    # negative that declares that timeout is a correct negative.
-    harness = (classes.get("harness", 0) + classes.get("infra_timeout", 0)
-               + classes.get("host_guard", 0))
+    harness = sum(
+        1 for r in rows
+        if (r.get("error") or {}).get("class") in ("harness", "infra_timeout", "host_guard")
+        and not (r.get("negative") and negative_is_correct(r, r))
+    )
     negative_correct = sum(1 for r in negative if negative_is_correct(r, r))
     negative_pin_mismatch = [
         r["run_id"] for r in negative

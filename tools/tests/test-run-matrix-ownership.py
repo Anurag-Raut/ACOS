@@ -252,6 +252,25 @@ def main():
         check("negative harness failure exits non-zero", proc.returncode != 0, repr(proc.returncode))
         check("negative harness failure sets negative_all_correct false",
               matrix is not None and matrix["summary"]["gates"]["negative_all_correct"] is False)
+        check("negative harness failure increments harness_or_timeout",
+              matrix is not None and matrix["summary"]["harness_or_timeout"] == 1)
+
+        neg_invalid_arg = os.path.join(work, "neg-invalid-arg.yaml")
+        with open(neg_invalid_arg, "w") as f:
+            f.write(
+                "version: 1\nname: neg-invalid-arg\napp: %s\nexpectation: non_pass\nexpect_error: {code: INVALID_ARGUMENT}\n"
+                % app_rel
+            )
+        proc, matrix, _, _ = run_driver(
+            driver_py, work, bin_dir, acos_env, acos_art, [neg_invalid_arg], "neg-expected-invalid-arg",
+            {"STUB_STATUS": "error", "STUB_CODE": "INVALID_ARGUMENT"},
+        )
+        check("expected negative INVALID_ARGUMENT exits 0", proc.returncode == 0,
+              "rc=%s stderr=%s" % (proc.returncode, proc.stderr[-400:]))
+        check("expected negative INVALID_ARGUMENT does not increment harness_or_timeout",
+              matrix is not None and matrix["summary"]["harness_or_timeout"] == 0
+              and matrix["summary"]["gates"]["harness_timeout_within_2pct"] is True
+              and matrix["summary"]["gates"]["negative_all_correct"] is True)
 
         opt_scenario = os.path.join(work, "opt.yaml")
         with open(opt_scenario, "w") as f:
