@@ -88,7 +88,7 @@ steps:
                 active: true
                 required: false
                 notification_id: 42
-                service_type: 0
+                service_type: 1
           events: []
   - tap:
       selector: {id: report}

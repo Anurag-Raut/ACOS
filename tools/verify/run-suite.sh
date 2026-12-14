@@ -381,7 +381,6 @@ def variant_record(task, kind, spec, runs):
              if r["mem"]["peak_mib_all_cgroups"] is not None]
     gibs = [r["mem"]["primary_anon_shmem_gib_min"] for r in runs
             if r["mem"]["primary_anon_shmem_gib_min"] is not None]
-    # A correct failure in one round must never hide a pass or a different error.
     unexpected = [r for r in runs if r["verdict"] != spec["expected"] or
                   (spec["expected"] == "fail" and
                    (r["error"] or {}).get("code") != spec["error"])]
@@ -547,7 +546,6 @@ def main():
         if task.get("apk") and not apk.exists():
             die(f"{task['id']}: prebuilt fixture APK missing: {apk} (do not rebuild fixtures for the suite)")
 
-    # Freeze the actual workload once, including the reference pixels and expectations.
     files = {INDEX, *SUITE_DIR.glob("baselines/*.png")}
     for task in tasks:
         files.add(ROOT / task["apk"])

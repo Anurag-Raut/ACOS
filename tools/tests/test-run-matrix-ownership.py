@@ -99,7 +99,6 @@ def write_exec(path, text):
     os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
-# Run the embedded matrix driver with stub binaries and collect its evidence files.
 def run_driver(driver_py, work, bin_dir, acos, acos_art, scenarios, name, extra_env=None):
     out = os.path.join(work, "%s.json" % name)
     artifacts = os.path.join(work, "artifacts-%s" % name)
@@ -158,7 +157,6 @@ exit 1
 """
 
 
-# Exercise artifact ownership and the release decision for each kind of outcome.
 def main():
     if not os.path.exists(SCRIPT):
         print("SKIP test-run-matrix-ownership: %s missing" % SCRIPT)

@@ -51,7 +51,6 @@ def valid_suite_doc():
 
 
 class EmuGateTests(unittest.TestCase):
-    # Exercise the public CLI parser and check its machine-readable decision.
     def _run_gate(self, acos_doc, emu_doc, suite_doc):
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)

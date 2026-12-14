@@ -41,8 +41,6 @@ steps:
   - assert_text:
       selector: {id: status}
       text: {regex: "AVCSURF codec=c2.android.avc.decoder units=20 fed=20 frames=20 fmt=64x64 luma=[0-9]+..[0-9]+ eos=true"}
-  # The 256x256 SurfaceView starts at (24,1882). A padded decoder buffer
-  # drawn at half width leaves the right half entirely transparent.
   - assert_region:
       x: 24
       y: 1882

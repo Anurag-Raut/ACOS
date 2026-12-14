@@ -1209,8 +1209,6 @@ impl SurfaceState {
                 continue;
             }
             let source = source_crop(&snapshot, buffer);
-            // BLAST scales the full allocation to destinationFrame. The decoder
-            // crop selects pixels to sample, not a smaller area on the display.
             let extent = if is_yuv420(buffer.format) && row.record.destination_frame.is_some() {
                 (0, 0, buffer.width, buffer.height)
             } else {
@@ -4276,7 +4274,6 @@ mod yuv_tests {
             let video = planar(format, 20, 12, 32, 4);
             post(&mut s, 1, 0, (20, 12, 32, format), &video);
             let layer = s.layers.get_mut(&1).unwrap();
-            // Select only the green and blue bands between red and white.
             layer.latest.as_mut().unwrap().crop = Some(Rect {
                 left: 4,
                 top: 2,

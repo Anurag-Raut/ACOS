@@ -40,9 +40,11 @@ rm -rf "$WORK"
 mkdir -p "$WORK/cp" "$WORK/classes" "$WORK/dex"
 
 log "resolving dependency classpath"
+deps_rc=0
 ACOS_RN_AAR_DIR="$CACHE_RN/aar" python3 "$ROOT/tools/build/rn-hello-deps.py" \
-    > "$WORK/deps.txt" 2>"$WORK/deps.log"
+    > "$WORK/deps.txt" 2>"$WORK/deps.log" || deps_rc=$?
 cat "$WORK/deps.log" >&2
+[ "$deps_rc" -eq 0 ] || die "dependency resolution left required artifacts without a file"
 [ -s "$WORK/deps.txt" ] || die "dependency resolution produced nothing"
 
 idx=0

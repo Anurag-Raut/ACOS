@@ -305,7 +305,6 @@ ck("C false pass verdict FAIL", m["verdict_vs_bar"] == "FAIL", m["verdict_vs_bar
 PY
 
 # --------------------------------------------------------------------------- #
-# A different error on a later round cannot be hidden by the first failure.
 FAKE_ACOS_WRONG_CODE=r2 run_suite "$TMP/code.json" --rounds 2 >"$TMP/code.log" 2>&1
 rc=$?
 check "C wrong error rejected" "$([ "$rc" = "1" ] && echo 1 || echo 0)" "rc=$rc"
