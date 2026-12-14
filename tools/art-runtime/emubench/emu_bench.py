@@ -150,10 +150,9 @@ class HostLog:
 
 
 # --------------------------------------------------------------------------- processes
-SDK_QEMU_DIR = Path(os.environ.get("EMUBENCH_SDK_QEMU_DIR") or str(SDK / "emulator/qemu/linux-x86_64"))
 SDK_QEMU_EXES = {
-    os.path.realpath(str(SDK_QEMU_DIR / "qemu-system-x86_64")),
-    os.path.realpath(str(SDK_QEMU_DIR / "qemu-system-x86_64-headless")),
+    os.path.realpath(str(SDK / "emulator/qemu/linux-x86_64/qemu-system-x86_64")),
+    os.path.realpath(str(SDK / "emulator/qemu/linux-x86_64/qemu-system-x86_64-headless")),
 }
 
 
