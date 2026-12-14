@@ -18,6 +18,36 @@ Scripts live in a topic folder, never loose in `tools/` (only this README does;
 
 New script? Pick the folder above; if none fits, add a folder and a row here.
 
+## Hill climbing with the ART task suite
+
+Build the release binaries and prepare the standard and dogfood fixtures first.
+Freeze the inputs once per experiment. Reuse the same APKs, reference pixels and
+task definitions for both builds on the same Host. A new snapshot starts a new
+comparison series. Keep the input manifest and raw JSON outside git.
+
+```bash
+source tools/dev/agent-env.sh
+export CARGO_TARGET_DIR="$PWD/.cache/target"
+mkdir -p .cache/hill
+tools/verify/run-suite.sh --freeze-inputs .cache/hill/inputs.json
+# Repeat for the candidate with its own release binaries and candidate.json.
+tools/art-runtime/run-exclusive.sh --task HILL --exclusive -- \
+  tools/guard/guarded.sh --mem 16G --time 900 -- tools/verify/run-suite.sh \
+  --inputs .cache/hill/inputs.json --rounds 3 --concurrency 10 \
+  --acos "$CARGO_TARGET_DIR/release/acos" --acos-art "$CARGO_TARGET_DIR/release/acos-art" \
+  --out .cache/hill/base.json
+python3 tools/bench/compare-suite.py .cache/hill/base.json .cache/hill/candidate.json
+```
+
+Use `--only T02,T07` for targeted feedback. Only full, eligible runs can earn
+a throughput win. The comparison returns keep (0), reject (1) or inconclusive
+(2) and lists changed or failing cases. Its noise threshold is the larger of
+5% and the two round spreads. A keep applies to throughput only. Before accepting
+a patch, also check the feature scenarios, negative controls and latency and memory
+with `tools/bench/ab-compare.py`. Record the hypothesis, revisions and outcome
+in the experiment log. Pass the eligible suite JSON to `emu_gate.py --suite`
+alongside the matching ACOS timing and emulator results.
+
 ## Fixture tooling
 
 Build scripts for the executable fixture corpus. They need the Android SDK

@@ -305,7 +305,7 @@ build_apk native-hostile "$HOSTILE_JNI_WORK:lib"
 # sensor-probe (MODSENS), notif-perm-probe (MODNOTIF5),
 # permissioncontroller + perm-probe (SYSUI1), systemui (SYSUI2),
 # launch-extras-probe (LAUNCHEXTRAS), jobs-probe (JOBS: JobScheduler/AlarmManager).
-for app in counter todo-list multi-activity two-activity finish-start form-validation settle-lab \
+for app in counter widget-gallery todo-list multi-activity two-activity finish-start form-validation settle-lab \
            thread-heavy svg-viewbox offscreen-pager looper-wake sensor-probe \
            notif-perm-probe permissioncontroller perm-probe systemui \
            launcher settings settings-probe launch-extras-probe jobs-probe; do
