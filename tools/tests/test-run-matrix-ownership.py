@@ -99,6 +99,66 @@ def write_exec(path, text):
     os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
+# Run the embedded matrix driver with stub binaries and collect its evidence files.
+def run_driver(driver_py, work, bin_dir, acos, acos_art, scenarios, name, extra_env=None):
+    out = os.path.join(work, "%s.json" % name)
+    artifacts = os.path.join(work, "artifacts-%s" % name)
+    argv = [
+        sys.executable, driver_py, REPO, out, "release", acos, acos_art, "auto",
+        "1", "100", "0", "120", artifacts, "", "0",
+    ] + list(scenarios)
+    env = dict(os.environ)
+    env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
+    if extra_env:
+        env.update(extra_env)
+    proc = subprocess.run(argv, capture_output=True, text=True, timeout=180, env=env)
+    matrix = None
+    if os.path.exists(out):
+        with open(out) as f:
+            matrix = json.load(f)
+    invalid = None
+    invalid_path = out + ".invalid.json"
+    if os.path.exists(invalid_path):
+        with open(invalid_path) as f:
+            invalid = json.load(f)
+    tsv_path = os.path.splitext(out)[0] + ".tsv"
+    return proc, matrix, invalid, tsv_path
+
+
+STUB_ENV_ACOS = """#!/usr/bin/env bash
+set -uo pipefail
+if [ "${1:-}" = "verify" ] && [ "${2:-}" = "--help" ]; then
+    echo "Usage: acos verify <scenario> [--json] [--artifacts DIR]"
+    exit 0
+fi
+if [ "${1:-}" = "doctor" ] && [ "${2:-}" = "--json" ]; then
+    printf '{"checks":[{"name":"pasta","status":"%s","detail":"stub pasta"}]}' "${STUB_PASTA_STATUS:-warn}"
+    exit 0
+fi
+adir=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --artifacts) adir="$2"; shift 2 ;;
+        --engine|--apk) shift 2 ;;
+        -*) shift ;;
+        *) shift ;;
+    esac
+done
+[ -n "$adir" ] && mkdir -p "$adir" && printf '{"request_id":"stub"}' > "$adir/run.json"
+status="${STUB_STATUS:-pass}"
+code="${STUB_CODE:-ASSERTION_FAILED}"
+reason="${STUB_REASON:-}"
+if [ "$status" = "pass" ]; then
+    printf '{"ok":true,"status":"pass","result":{"verdict":{"steps":[{"step":"launch","duration_ms":1.5,"frame_seq":1}]},"app":{"sha256":"deadbeef"}},"metrics":{"wall_ms":1.5}}'
+    exit 0
+fi
+printf '{"ok":false,"status":"%s","error":{"code":"%s","message":"stub failure","details":{"reason":"%s"}},"result":{"verdict":{"verdict":"%s","steps":[],"failure":{"code":"%s","step_index":0,"error":{"code":"%s","message":"stub failure","details":{"reason":"%s"}}}},"app":{"sha256":"deadbeef"}},"metrics":{"wall_ms":1.5}}' \
+    "$status" "$code" "$reason" "$status" "$code" "$code" "$reason"
+exit 1
+"""
+
+
+# Exercise artifact ownership and the release decision for each kind of outcome.
 def main():
     if not os.path.exists(SCRIPT):
         print("SKIP test-run-matrix-ownership: %s missing" % SCRIPT)
@@ -109,8 +169,10 @@ def main():
     work = tempfile.mkdtemp(prefix="run-matrix-ownership-", dir=os.path.join(REPO, ".cache"))
     try:
         acos = os.path.join(work, "acos")
+        acos_env = os.path.join(work, "acos-env")
         acos_art = os.path.join(work, "acos-art")
         write_exec(acos, STUB_ACOS)
+        write_exec(acos_env, STUB_ENV_ACOS)
         write_exec(acos_art, "#!/usr/bin/env bash\nexit 0\n")
         bin_dir = os.path.join(work, "bin")
         os.makedirs(bin_dir)
@@ -120,34 +182,21 @@ def main():
         app = os.path.join(work, "app.apk")
         with open(app, "wb") as f:
             f.write(b"apk")
+        app_rel = os.path.relpath(app, REPO)
         with open(scenario, "w") as f:
-            f.write(
-                "version: 1\nname: ownership-row\napp: %s\nexpectation: pass\n"
-                % os.path.relpath(app, REPO)
-            )
-        out = os.path.join(work, "matrix.json")
-        artifacts = os.path.join(work, "artifacts")
+            f.write("version: 1\nname: ownership-row\napp: %s\nexpectation: pass\n" % app_rel)
+
         driver_py = os.path.join(work, "driver.py")
         with open(driver_py, "w") as f:
             f.write(driver)
 
-        argv = [
-            sys.executable, driver_py, REPO, out, "release", acos, acos_art, "auto",
-            "1", "100", "0", "120", artifacts, "", scenario, scenario,
-        ]
-        env = dict(os.environ)
-        env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=180, env=env)
+        proc, matrix, _, _ = run_driver(
+            driver_py, work, bin_dir, acos, acos_art, [scenario, scenario], "ownership"
+        )
         check("driver exited 0", proc.returncode == 0,
               "rc=%s stderr=%s" % (proc.returncode, proc.stderr[-800:]))
-
-        try:
-            with open(out) as f:
-                matrix = json.load(f)
-        except Exception as exc:  # noqa: BLE001
-            matrix = None
-            check("matrix written and valid", False,
-                  "%s; stdout=%s stderr=%s" % (exc, proc.stdout[-800:], proc.stderr[-800:]))
+        check("matrix written and valid", matrix is not None,
+              "stdout=%s stderr=%s" % (proc.stdout[-800:], proc.stderr[-800:]))
         if matrix:
             rows = matrix.get("runs") or []
             check("two rows", len(rows) == 2, repr(len(rows)))
@@ -168,6 +217,90 @@ def main():
             summary = matrix.get("summary") or {}
             check("no harness/timeout rows", summary.get("harness_or_timeout") == 0,
                   repr(summary))
+
+        proc, matrix, _, tsv_path = run_driver(
+            driver_py, work, bin_dir, acos_env, acos_art, [scenario], "pos-fail",
+            {"STUB_STATUS": "fail", "STUB_CODE": "ASSERTION_FAILED"},
+        )
+        check("positive failure exits non-zero", proc.returncode != 0, repr(proc.returncode))
+        check("positive failure preserves json and tsv", matrix is not None and os.path.exists(tsv_path))
+        check("positive failure preserves summary output",
+              "run-matrix: summary " in proc.stdout and "positive_failed=1" in proc.stderr,
+              proc.stderr[-400:])
+
+        neg_pinned = os.path.join(work, "neg-pinned.yaml")
+        with open(neg_pinned, "w") as f:
+            f.write(
+                "version: 1\nname: neg-pinned\napp: %s\nexpectation: fail\nexpect_error: {code: INPUT_NOT_HANDLED, reason: expect_handled}\n"
+                % app_rel
+            )
+        proc, matrix, _, _ = run_driver(
+            driver_py, work, bin_dir, acos_env, acos_art, [neg_pinned], "neg-pin-mismatch",
+            {"STUB_STATUS": "fail", "STUB_CODE": "ASSERTION_FAILED"},
+        )
+        check("negative pin mismatch exits non-zero", proc.returncode != 0, repr(proc.returncode))
+        check("negative pin mismatch preserves diagnostics",
+              matrix is not None and matrix["summary"]["gates"]["negative_all_correct"] is False)
+
+        neg_unpinned = os.path.join(work, "neg-unpinned.yaml")
+        with open(neg_unpinned, "w") as f:
+            f.write("version: 1\nname: neg-unpinned\napp: %s\nexpectation: fail\n" % app_rel)
+        proc, matrix, _, _ = run_driver(
+            driver_py, work, bin_dir, acos_env, acos_art, [neg_unpinned], "neg-harness",
+            {"STUB_STATUS": "error", "STUB_CODE": "INTERNAL"},
+        )
+        check("negative harness failure exits non-zero", proc.returncode != 0, repr(proc.returncode))
+        check("negative harness failure sets negative_all_correct false",
+              matrix is not None and matrix["summary"]["gates"]["negative_all_correct"] is False)
+
+        opt_scenario = os.path.join(work, "opt.yaml")
+        with open(opt_scenario, "w") as f:
+            f.write("version: 1\nname: opt-pasta\napp: %s\nexpectation: pass\nneeds_env: [pasta]\n" % app_rel)
+        proc, matrix, _, _ = run_driver(
+            driver_py, work, bin_dir, acos_env, acos_art, [scenario, opt_scenario], "opt-default",
+            {"STUB_STATUS": "pass", "STUB_PASTA_STATUS": "warn", "ACOS_MATRIX_STRICT": "0"},
+        )
+        check("optional needs_env skip passes in default mode", proc.returncode == 0,
+              "rc=%s stderr=%s" % (proc.returncode, proc.stderr[-400:]))
+        check("optional needs_env recorded in skipped_needs_env",
+              matrix is not None and len(matrix["summary"]["skipped_needs_env"]) == 1
+              and len(matrix["summary"]["skipped_required"]) == 0)
+
+        proc, matrix, _, _ = run_driver(
+            driver_py, work, bin_dir, acos_env, acos_art, [scenario, opt_scenario], "opt-strict",
+            {"STUB_STATUS": "pass", "STUB_PASTA_STATUS": "warn", "ACOS_MATRIX_STRICT": "1"},
+        )
+        check("optional needs_env skip fails in strict mode", proc.returncode != 0, repr(proc.returncode))
+        check("strict mode records skipped_required and preserves diagnostics",
+              matrix is not None and len(matrix["summary"]["skipped_required"]) == 1
+              and matrix["summary"]["gates"]["no_skipped_required"] is False)
+
+        proc, _, invalid, _ = run_driver(
+            driver_py, work, bin_dir, acos_env, acos_art, [opt_scenario], "all-skipped",
+            {"STUB_STATUS": "pass", "STUB_PASTA_STATUS": "warn", "ACOS_MATRIX_STRICT": "0"},
+        )
+        check("all scenarios skipped fails non-zero", proc.returncode != 0, repr(proc.returncode))
+        check("all scenarios skipped writes invalid json", invalid is not None)
+
+        proc, _, _, _ = run_driver(
+            driver_py, work, bin_dir, acos_env, acos_art, [], "empty-driver",
+        )
+        check("empty driver selection fails non-zero", proc.returncode != 0, repr(proc.returncode))
+
+        empty_cli = subprocess.run(
+            ["bash", SCRIPT, "--scenarios", "", "--list"],
+            cwd=REPO, capture_output=True, text=True, timeout=30,
+        )
+        check("empty --scenarios CLI selection fails non-zero", empty_cli.returncode != 0,
+              empty_cli.stderr[-200:])
+
+        strict_debug = subprocess.run(
+            ["bash", SCRIPT, "--strict", "--profile", "debug", "--allow-debug",
+             "--no-build", "--scenario", scenario],
+            cwd=REPO, capture_output=True, text=True, timeout=30,
+        )
+        check("--strict rejects non-release profile", strict_debug.returncode == 5,
+              strict_debug.stderr[-200:])
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
