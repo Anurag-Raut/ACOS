@@ -163,18 +163,29 @@ def resolve() -> List[Tuple[str, str, str]]:
             continue
         pom, art = files_for(g, a, v)
         if art is None:
-            # Exact version has no cached binary. Fall back to the highest
-            # cached version that actually carries an AAR/JAR. Picking the
-            # mere highest version can silently drop the whole subtree when the
-            # cache entry is metadata-only (e.g. AndroidX 2.9+ KMP modules,
-            # whose base coordinate has no binary and whose `-android` variant
-            # holds it).
             for cand in sorted(_cache_versions(g, a), key=_ver_key, reverse=True):
                 pom, art = _cache_files(g, a, cand)
                 if art:
                     v = cand
                     break
             else:
+                for suffix in ("-android", "-jvm"):
+                    sub_a = a + suffix
+                    if (g, sub_a) in chosen:
+                        break
+                    _, sub_art = files_for(g, sub_a, v)
+                    if sub_art is not None:
+                        work.append((g, sub_a, v))
+                        break
+                    found_sub = False
+                    for cand in sorted(_cache_versions(g, sub_a), key=_ver_key, reverse=True):
+                        _, sub_art = _cache_files(g, sub_a, cand)
+                        if sub_art is not None:
+                            work.append((g, sub_a, cand))
+                            found_sub = True
+                            break
+                    if found_sub:
+                        break
                 continue
         chosen[ga] = v
         if pom:

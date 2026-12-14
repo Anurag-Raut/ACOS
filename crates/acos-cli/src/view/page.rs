@@ -4597,7 +4597,11 @@ process.on("exit", (code) => {{
         {
             Ok(child) => child,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                eprintln!("skipping page.rs JS test: `node` not found on PATH");
+                acos_test_support::require_prereq(
+                    false,
+                    "page.rs JS test",
+                    "`node` not found on PATH (install Node.js to run the live-view page JS tests)",
+                );
                 return None;
             }
             Err(err) => panic!("failed to spawn `node` for page.rs JS test: {err}"),
