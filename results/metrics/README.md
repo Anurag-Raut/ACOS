@@ -6,7 +6,7 @@ estimated.** A cell that was not measured says so. Raw JSON stays out of git (AG
 committed"); the cited `.md` reports are the record.
 
 Per-release snapshots: [`v0.3.0`](v0.3.0.md) · [`v0.4.0`](v0.4.0.md) · [`v0.4.1`](v0.4.1.md) ·
-[`v0.6.3`](v0.6.3.md) · [`v0.6.4`](v0.6.4.md)
+[`v0.6.3`](v0.6.3.md) · [`v0.6.4`](v0.6.4.md) · [`v0.7.0`](v0.7.0.md)
 
 ## Latest comparison: stock emulator vs ACOS
 
@@ -44,25 +44,25 @@ ACOS-only. Fast M4/M6/M8 = ADR-0028 trimmed mean; other latency (incl. tree fast
 where marked). `inh.` = inherited from v0.4.1 relgate6 (not re-run; 0 ms / 0 MiB off-path invariant
 verified).
 
-| Metric | [v0.3.0](v0.3.0.md) | [v0.4.0](v0.4.0.md) | [v0.4.1](v0.4.1.md) | [v0.6.3](v0.6.3.md) | [v0.6.4](v0.6.4.md) | main `c5baf3c9d` (2026-12-09, unreleased)⁵ |
-|---|---:|---:|---:|---:|---:|---:|
-| Cold start `m3` (ms) | 4148.25 | 4087.76 | 4079.06 | inh. | inh. | 4132.80 |
-| Warm launch strict / fast (ms) | 288.4¹ / 143.59 | 287.33 / 148.50 | 300.61 / 147.48 | inh. | inh. | 301.19 / 157.24 |
-| Install → APK ready (ms) | 10.0 | 0.0 | 10.0 | inh. | inh. | 10.0 |
-| Tap counter strict / fast (ms) | 949.2¹ / 24.93 | 953.78 / 24.76 | 947.50 / 24.80 | inh. | inh. | 477.80¹⁰ / 25.22 |
-| Tap form strict / fast (ms) | 920.0¹ / 29.60 | 924.52 / 29.16 | 923.91 / 29.64 | inh. | inh. | 464.19¹⁰ / 26.81 |
-| UI tree strict / fast (ms) | 41.4¹ / 0.627 | 41.64 / 0.61 | 41.65 / 0.63 | inh. | inh. | 41.61 / 0.51 |
-| Screenshot (ms) | 11.7¹ | 11.99 | 12.13 | inh. | inh. | 11.43 |
-| Reset strict / fast (ms) | 308.8¹ / 185.46 | 332.94 / 185.09 | 337.76 / 189.73 | inh. | inh. | 321.50 / 182.64 |
-| Idle PSS / anon+shmem N=1 (MiB) | 233.49 / 57.94 | 239.99 / 59.36 | 241.14 / 59.78 | inh. | inh. | 264.26 / 59.35 |
-| Per-session PSS N=10 (MiB) | 54.62 | 55.28 | 55.60 | inh. | inh. | 57.56 |
-| Idle CPU N=1 / 5 / 10 (%) | 0.65 / 2.31 / 3.60 | 0.531 / 2.424 / 4.249 | 0.216 / 0.989 / 1.962 | inh. | inh. | 0.266 / 1.121 / 1.994 |
-| Verified tasks / GiB-min | 62.84² | 62.84² | 62.84² | 62.84² | 62.84² | not re-measured⁶ |
-| Service modules | n/a³ | 24 | 28 | 29 | 31 | 32⁷ |
-| Scenario YAML files at tag | 165 | 213 | 237 | 246 | 259⁴ | 274⁸ |
-| Release matrix (`false_pass`) | 33 rows (0) | 34 rows (0) | 43 rows (0) | not run | not run | not run |
-| Emulator gate | 12/12 better | 12/12 better | 12/12 better | not run | not run | 12/12 better⁹ |
-| Release gate | RELGATE3 PASS | RELGATE4 + RELFIX4 PASS | RELGATE5 FAIL → RELGATE6 PASS | per-PR only | per-PR only | METRICS-REFRESH A/B PASS |
+| Metric | [v0.3.0](v0.3.0.md) | [v0.4.0](v0.4.0.md) | [v0.4.1](v0.4.1.md) | [v0.6.3](v0.6.3.md) | [v0.6.4](v0.6.4.md) | [v0.7.0](v0.7.0.md)¹¹ | main `c5baf3c9d` (2026-12-09, unreleased)⁵ |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Cold start `m3` (ms) | 4148.25 | 4087.76 | 4079.06 | inh. | inh. | inh.¹¹ | 4132.80 |
+| Warm launch strict / fast (ms) | 288.4¹ / 143.59 | 287.33 / 148.50 | 300.61 / 147.48 | inh. | inh. | inh.¹¹ | 301.19 / 157.24 |
+| Install → APK ready (ms) | 10.0 | 0.0 | 10.0 | inh. | inh. | inh.¹¹ | 10.0 |
+| Tap counter strict / fast (ms) | 949.2¹ / 24.93 | 953.78 / 24.76 | 947.50 / 24.80 | inh. | inh. | inh.¹¹ | 477.80¹⁰ / 25.22 |
+| Tap form strict / fast (ms) | 920.0¹ / 29.60 | 924.52 / 29.16 | 923.91 / 29.64 | inh. | inh. | inh.¹¹ | 464.19¹⁰ / 26.81 |
+| UI tree strict / fast (ms) | 41.4¹ / 0.627 | 41.64 / 0.61 | 41.65 / 0.63 | inh. | inh. | inh.¹¹ | 41.61 / 0.51 |
+| Screenshot (ms) | 11.7¹ | 11.99 | 12.13 | inh. | inh. | inh.¹¹ | 11.43 |
+| Reset strict / fast (ms) | 308.8¹ / 185.46 | 332.94 / 185.09 | 337.76 / 189.73 | inh. | inh. | inh.¹¹ | 321.50 / 182.64 |
+| Idle PSS / anon+shmem N=1 (MiB) | 233.49 / 57.94 | 239.99 / 59.36 | 241.14 / 59.78 | inh. | inh. | inh.¹¹ | 264.26 / 59.35 |
+| Per-session PSS N=10 (MiB) | 54.62 | 55.28 | 55.60 | inh. | inh. | inh.¹¹ | 57.56 |
+| Idle CPU N=1 / 5 / 10 (%) | 0.65 / 2.31 / 3.60 | 0.531 / 2.424 / 4.249 | 0.216 / 0.989 / 1.962 | inh. | inh. | inh.¹¹ | 0.266 / 1.121 / 1.994 |
+| Verified tasks / GiB-min | 62.84² | 62.84² | 62.84² | 62.84² | 62.84² | 281.28 (diag.)¹⁴ | not re-measured⁶ |
+| Service modules | n/a³ | 24 | 28 | 29 | 31 | 32⁷ | 32⁷ |
+| Scenario YAML files at tag | 165 | 213 | 237 | 246 | 259⁴ | 305¹² | 274⁸ |
+| Release matrix (`false_pass`) | 33 rows (0) | 34 rows (0) | 43 rows (0) | not run | not run | 72 rows (0)¹³ | not run |
+| Emulator gate | 12/12 better | 12/12 better | 12/12 better | not run | not run | not run | 12/12 better⁹ |
+| Release gate | RELGATE3 PASS | RELGATE4 + RELFIX4 PASS | RELGATE5 FAIL → RELGATE6 PASS | per-PR only | per-PR only | RC gate `b649a6903` + clean-host `7fc38b6ac`, local¹³ | METRICS-REFRESH A/B PASS |
 
 1. `BENCHMARKS.md` §13.4 (RELGATE2, RC `169bfa5e`); the final v0.3.0 gate (RELGATE3) reported these
    strict rows only as within noise. v0.3.0 fast/memory/CPU come from RELGATE3; v0.4.0 from the
@@ -76,6 +76,10 @@ verified).
 8. `git ls-tree -r --name-only c5baf3c9d scenarios | grep -c '\.yaml$'` = 274.
 9. 11/12 metrics freshly measured on both sides; row 12 used `emu_gate.py`'s W52 fallback `62.84` (`REPORT.md` §5.2).
 10. Strict tap ~50% faster because guest ripples switched to software `STYLE_SOLID` (`0fc7526ee`, `5ce2aa103` / `ba12477cd`): a ~450 ms shorter ripple animation; the strict settle boundary is unchanged (`REPORT.md` §3.2).
+11. `v0.7.0` (RC `b649a6903`, [`v0.7.0.md`](v0.7.0.md)): latency, memory and CPU are `inh.` from `main` `c5baf3c9d` (the right-hand column); **not re-run on `v0.7.0`** because an external `refapp-verify` emulator kept Host `loadavg1 > 4.0`. `started_services` and `accessibility` are `off` by default: `0 ms / 0 MiB` off-path overhead (invariant, not a measurement).
+12. `git ls-tree -r --name-only b649a6903 scenarios | grep -c '\.yaml$'` = 305 (RC commit; no tag yet).
+13. Strict matrix (`run-matrix.sh --strict --no-build --profile release`): 72/72 correct (1 positive, 71 negative), 0 false pass, 0 false fail, 0 unclassified; re-run clean-host on `7fc38b6ac` with the same result and both `summary` and `provenance` `verdict_eligible=true`, plus 13/13 `v0.7.0` positives. Also: doc/contract tests 19/19 + 2/2, workspace tests 3,683 passed with 10 env-gated failures and 0 genuine, private-prefix install smoke. Local evidence archived outside git; caveats in [`v0.7.0.md`](v0.7.0.md).
+14. `run-suite.sh --rounds 3 --concurrency 10` on `7fc38b6ac`: `281.28` tasks/GiB-min (rounds 281.01 / 278.12 / 284.78, spread 2.368%, 11/11 verified per round, 0 false pass), **`gate_eligible=false` (`frozen inputs required`: historical APK sha256 pins differ)**. Diagnostic on an unfrozen workload; **not comparable** to the W52 `62.84` (the earlier columns still show `62.84`, a one-off 2026-11 measurement).
 
 ## Release checklist
 
