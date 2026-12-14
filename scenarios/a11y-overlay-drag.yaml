@@ -60,7 +60,8 @@ steps:
       tag: ACOSOVL
       patterns:
         - "bubble_down raw=120,508"
-        - "bubble_drag_end x=440 y=600"
+        - "bubble_drag_start dx=\\d+ dy=\\d+"
+        - "bubble_drag_end x=440 y=600 moves=(?:[5-9]|[1-9]\\d+) distinct=(?:[5-9]|[1-9]\\d+) dx=400 dy=300"
       timeout_ms: 60000
   - service_ctl:
       module: accessibility
@@ -76,3 +77,27 @@ steps:
   - assert_text:
       selector: {id: touch_count}
       text: {exact: "target touches=0"}
+  - assert_text:
+      selector: {id: motion_count}
+      text: {exact: "target motions=0"}
+  - tap: {x: 520, y: 808, settle: content, settle_timeout_ms: 8000, expect_change: false}
+  - assert_log:
+      tag: ACOSOVL
+      patterns:
+        - "bubble_down raw=520,808"
+        - "bubble_tap"
+      timeout_ms: 60000
+  - assert_text:
+      selector: {id: touch_count}
+      text: {exact: "target touches=0"}
+  - assert_text:
+      selector: {id: motion_count}
+      text: {exact: "target motions=0"}
+  - tap: {x: 120, y: 508, settle: content, settle_timeout_ms: 8000}
+  - assert_text:
+      selector: {id: touch_count}
+      text: {exact: "target touches=1"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: label}
+      text: {exact: "hello-target"}

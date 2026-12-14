@@ -1,0 +1,85 @@
+version: 1
+name: negative-multiwindow-freeform-stale-hit
+description: >-
+  Enter freeform at [120, 200, 720, 1000], move_resize to [240, 500, 960, 1500],
+  and tap (180, 440) which was inside the prior window rect and fullscreen but is
+  now outside the moved window; must fail with UNSUPPORTED_BACKEND rather than
+  hitting a stale input target.
+app: fixtures/build/apps/two-activity.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: multiwindow
+    profile: real
+expectation: non_pass
+expectation_reason: >-
+  A tap at (180, 440) outside the moved [240, 500, 960, 1500] freeform window must
+  be refused with UNSUPPORTED_BACKEND rather than landing on a stale hit area.
+expect_error: {code: UNSUPPORTED_BACKEND}
+budgets:
+  memory_mib: 1024
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.twoactivity/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: mw_state}
+      timeout_ms: 15000
+
+  - service_ctl:
+      module: multiwindow
+      op: enter_freeform
+      args:
+        bounds: [120, 200, 720, 1000]
+      expect:
+        ok: true
+        value:
+          mode: freeform
+          windowing_mode: 5
+          bounds: [120, 200, 720, 1000]
+
+  - wait_for:
+      selector: {id: mw_state, text: {exact: "mw=true isInMW=true dp=229x305 sw=229 mw_cb=1"}}
+      timeout_ms: 10000
+
+  - assert_visible:
+      selector: {id: name}
+      bounds: [162, 389, 678, 507]
+
+  - service_ctl:
+      module: multiwindow
+      op: move_resize
+      args:
+        bounds: [240, 500, 960, 1500]
+      expect:
+        ok: true
+        value:
+          mode: freeform
+          windowing_mode: 5
+          bounds: [240, 500, 960, 1500]
+
+  - wait_for:
+      selector: {id: mw_state, text: {exact: "mw=true isInMW=true dp=274x381 sw=274 mw_cb=1"}}
+      timeout_ms: 10000
+
+  - assert_visible:
+      selector: {id: name}
+      bounds: [282, 689, 918, 807]
+
+  - tap:
+      x: 180
+      y: 440

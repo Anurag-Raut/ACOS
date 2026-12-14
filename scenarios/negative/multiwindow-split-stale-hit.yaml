@@ -1,0 +1,82 @@
+version: 1
+name: negative-multiwindow-split-stale-hit
+description: >-
+  Enter top 50% split [0, 0, 1080, 1200], resize to 35% [0, 0, 1080, 840], and
+  tap (540, 1000) in the previously valid split area below the shrunk pane; must
+  fail with UNSUPPORTED_BACKEND rather than hitting a stale hit area.
+app: fixtures/build/apps/two-activity.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: multiwindow
+    profile: real
+expectation: non_pass
+expectation_reason: >-
+  A tap at (540, 1000) below the shrunk [0, 0, 1080, 840] split pane must be
+  refused with UNSUPPORTED_BACKEND rather than landing on a stale hit area.
+expect_error: {code: UNSUPPORTED_BACKEND}
+budgets:
+  memory_mib: 1024
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.twoactivity/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: mw_state}
+      timeout_ms: 15000
+
+  - service_ctl:
+      module: multiwindow
+      op: enter_split
+      args: {position: top, ratio: 0.5}
+      expect:
+        ok: true
+        value:
+          windowing_mode: 6
+          bounds: [0, 0, 1080, 1200]
+
+  - wait_for:
+      selector: {id: mw_state, text: {exact: "mw=true isInMW=true dp=411x408 sw=411 mw_cb=1"}}
+      timeout_ms: 10000
+
+  - assert_text:
+      selector: {id: mw_state}
+      text: {exact: "mw=true isInMW=true dp=411x408 sw=411 mw_cb=1"}
+      bounds: [42, 612, 1038, 1158]
+
+  - service_ctl:
+      module: multiwindow
+      op: resize
+      args: {ratio: 0.35}
+      expect:
+        ok: true
+        value:
+          windowing_mode: 6
+          bounds: [0, 0, 1080, 840]
+
+  - wait_for:
+      selector: {id: mw_state, text: {exact: "mw=true isInMW=true dp=411x271 sw=411 mw_cb=1"}}
+      timeout_ms: 10000
+
+  - assert_text:
+      selector: {id: mw_state}
+      text: {exact: "mw=true isInMW=true dp=411x271 sw=411 mw_cb=1"}
+      bounds: [42, 612, 1038, 798]
+
+  - tap:
+      x: 540
+      y: 1000

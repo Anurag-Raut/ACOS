@@ -62,4 +62,11 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:text="post notification" />
+
+    <TextView
+        android:id="@+id/motion_count"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:textSize="18sp"
+        android:text="target motions=0" />
 </LinearLayout>

@@ -53,9 +53,15 @@ steps:
       selector: {id: mw_state}
       timeout_ms: 15000
 
+  - assert_windows:
+      order: [application]
+      focus: application
+      types: [TYPE_BASE_APPLICATION]
+
   - assert_text:
       selector: {id: mw_state}
       text: {exact: "mw=false isInMW=false dp=411x914 sw=411 mw_cb=0"}
+      bounds: [42, 612, 1038, 2295]
 
   # ---- non-resizable activity is refused ---------------------------------
   - service_ctl:
@@ -120,22 +126,51 @@ steps:
       types: [TYPE_BASE_APPLICATION, TYPE_BASE_APPLICATION]
 
   - assert_text:
+      selector: {id: detail_split}
+      text: {exact: "mw=true dp=411x433 mw_cb=0 top=false topcb=0 focus=false taps=0"}
+      bounds: [42, 1743, 1038, 1879]
+
+  - assert_text:
       selector: {id: mw_state}
       text: {exact: "mw=true isInMW=true dp=411x408 sw=411 mw_cb=1"}
+      bounds: [42, 612, 1038, 1158]
 
   - assert_text:
       selector: {id: main_split}
       text: {exact: "top=true topcb=1 focus=true taps=0"}
+      bounds: [273, 472, 1038, 523]
 
   - capture:
       name: after-enter-split
       format: png
       fresh: true
 
+  - assert_region:
+      x: 40
+      y: 150
+      w: 300
+      h: 120
+      min_distinct_colors: 5
+
+  - assert_region:
+      x: 40
+      y: 615
+      w: 500
+      h: 50
+      min_distinct_colors: 5
+
+  - assert_region:
+      x: 40
+      y: 1700
+      w: 300
+      h: 120
+      min_distinct_colors: 5
+
   # ---- tap the bottom half: focus + top-resumed move to DetailActivity ----
   - tap:
       selector: {id: detail_split}
       expect_change: true
+      expect_handled: true
 
   - wait_for:
       selector: {id: detail_split, text: {exact: "mw=true dp=411x433 mw_cb=0 top=true topcb=1 focus=true taps=1"}}
@@ -144,6 +179,11 @@ steps:
   - wait_for:
       selector: {id: main_split, text: {exact: "top=false topcb=2 focus=false taps=0"}}
       timeout_ms: 10000
+
+  - assert_windows:
+      order: [application, application]
+      focus: application
+      types: [TYPE_BASE_APPLICATION, TYPE_BASE_APPLICATION]
 
   - service_ctl:
       module: multiwindow
@@ -161,6 +201,7 @@ steps:
   - tap:
       selector: {id: main_split}
       expect_change: true
+      expect_handled: true
 
   - wait_for:
       selector: {id: main_split, text: {exact: "top=true topcb=3 focus=true taps=1"}}
@@ -169,6 +210,18 @@ steps:
   - wait_for:
       selector: {id: detail_split, text: {exact: "mw=true dp=411x433 mw_cb=0 top=false topcb=2 focus=false taps=1"}}
       timeout_ms: 10000
+
+  - service_ctl:
+      module: multiwindow
+      op: status
+      expect:
+        ok: true
+        value:
+          mode: two_activity
+          split:
+            focused: top
+            top: {top_resumed: true, resumed: true}
+            bottom: {top_resumed: false, resumed: true}
 
   # ---- resize 0.3: both tasks move ----------------------------------------
   - service_ctl:
@@ -196,8 +249,56 @@ steps:
       timeout_ms: 10000
 
   - assert_text:
+      selector: {id: detail_split}
+      text: {exact: "mw=true dp=411x616 mw_cb=0 top=false topcb=2 focus=false taps=1"}
+      bounds: [42, 1263, 1038, 1399]
+
+  - assert_text:
       selector: {id: mw_state}
       text: {exact: "mw=true isInMW=true dp=411x226 sw=411 mw_cb=1"}
+      bounds: [42, 612, 1038, 678]
+
+  - assert_windows:
+      order: [application, application]
+      focus: application
+      types: [TYPE_BASE_APPLICATION, TYPE_BASE_APPLICATION]
+
+  - assert_region:
+      x: 40
+      y: 740
+      w: 300
+      h: 120
+      min_distinct_colors: 5
+
+  - tap:
+      x: 157
+      y: 1074
+      expect_change: true
+      expect_handled: true
+
+  - wait_for:
+      selector: {id: counter, text: {exact: "count=1"}}
+      timeout_ms: 10000
+
+  - wait_for:
+      selector: {id: detail_split, text: {exact: "mw=true dp=411x616 mw_cb=0 top=true topcb=3 focus=true taps=1"}}
+      timeout_ms: 10000
+
+  - wait_for:
+      selector: {id: main_split, text: {exact: "top=false topcb=4 focus=false taps=1"}}
+      timeout_ms: 10000
+
+  - service_ctl:
+      module: multiwindow
+      op: status
+      expect:
+        ok: true
+        value:
+          mode: two_activity
+          split:
+            focused: bottom
+            top: {top_resumed: false, resumed: true}
+            bottom: {top_resumed: true, resumed: true}
 
   # ---- resize 0.7 ---------------------------------------------------------
   - service_ctl:
@@ -207,6 +308,7 @@ steps:
       expect:
         ok: true
         value:
+          focused: bottom
           top:
             bounds: [0, 0, 1080, 1680]
             app_bounds: [0, 128, 1080, 1680]
@@ -219,12 +321,18 @@ steps:
             height_dp: 250
 
   - wait_for:
-      selector: {id: detail_split, text: {exact: "mw=true dp=411x250 mw_cb=0 top=false topcb=2 focus=false taps=1"}}
+      selector: {id: detail_split, text: {exact: "mw=true dp=411x250 mw_cb=0 top=true topcb=3 focus=true taps=1"}}
       timeout_ms: 10000
+
+  - assert_text:
+      selector: {id: detail_split}
+      text: {exact: "mw=true dp=411x250 mw_cb=0 top=true topcb=3 focus=true taps=1"}
+      bounds: [42, 2223, 1038, 2295]
 
   - assert_text:
       selector: {id: mw_state}
       text: {exact: "mw=true isInMW=true dp=411x591 sw=411 mw_cb=1"}
+      bounds: [42, 612, 1038, 1638]
 
   - capture:
       name: after-resize
@@ -233,10 +341,50 @@ steps:
 
   - assert_region:
       x: 40
+      y: 1250
+      w: 300
+      h: 120
+      max_distinct_colors: 1
+
+  - assert_region:
+      x: 40
+      y: 1700
+      w: 300
+      h: 120
+      min_distinct_colors: 5
+
+  - assert_region:
+      x: 40
       y: 1980
       w: 240
       h: 100
       min_distinct_colors: 3
+
+  - tap:
+      x: 540
+      y: 1400
+      expect_change: false
+      expect_handled: false
+
+  - wait_for:
+      selector: {id: main_split, text: {exact: "top=true topcb=5 focus=true taps=1"}}
+      timeout_ms: 10000
+
+  - wait_for:
+      selector: {id: detail_split, text: {exact: "mw=true dp=411x250 mw_cb=0 top=false topcb=4 focus=false taps=1"}}
+      timeout_ms: 10000
+
+  - service_ctl:
+      module: multiwindow
+      op: status
+      expect:
+        ok: true
+        value:
+          mode: two_activity
+          split:
+            focused: top
+            top: {top_resumed: true, resumed: true}
+            bottom: {top_resumed: false, resumed: true}
 
   # ---- exit: MainActivity full-screen, DetailActivity finished -----------
   - service_ctl:
@@ -258,8 +406,21 @@ steps:
       selector: {id: mw_state, text: {exact: "mw=false isInMW=false dp=411x914 sw=411 mw_cb=2"}}
       timeout_ms: 10000
 
+  - assert_text:
+      selector: {id: mw_state}
+      text: {exact: "mw=false isInMW=false dp=411x914 sw=411 mw_cb=2"}
+      bounds: [42, 612, 1038, 2295]
+
   - assert_not_visible:
       selector: {id: detail_split}
+      timeout_ms: 5000
+
+  - assert_not_visible:
+      selector: {id: inc}
+      timeout_ms: 5000
+
+  - assert_not_visible:
+      selector: {id: greeting}
       timeout_ms: 5000
 
   - assert_windows:
@@ -267,16 +428,60 @@ steps:
       focus: application
       types: [TYPE_BASE_APPLICATION]
 
-  - assert_text:
+  - capture:
+      name: after-exit
+      format: png
+      fresh: true
+
+  - assert_region:
+      x: 40
+      y: 615
+      w: 500
+      h: 50
+      min_distinct_colors: 5
+
+  - assert_region:
+      x: 40
+      y: 1700
+      w: 300
+      h: 120
+      max_distinct_colors: 1
+
+  - tap:
+      x: 540
+      y: 1900
+      expect_change: false
+      expect_handled: false
+
+  - tap:
       selector: {id: main_split}
-      text: {exact: "top=true topcb=3 focus=true taps=1"}
+      expect_change: true
+      expect_handled: true
+
+  - wait_for:
+      selector: {id: main_split, text: {exact: "top=true topcb=5 focus=true taps=2"}}
+      timeout_ms: 10000
+
+  - service_ctl:
+      module: multiwindow
+      op: status
+      expect:
+        ok: true
+        value:
+          active: false
+          mode: fullscreen
+          windowing_mode: 1
 
   - assert_log:
       tag: AcosTwo
       patterns:
         - "Detail\\.onTopResumedActivityChanged top=true cb=1"
         - "Main\\.onTopResumedActivityChanged top=true cb=3"
+        - "Detail\\.onTopResumedActivityChanged top=true cb=3"
+        - "Detail\\.inc count=1"
+        - "Main\\.onTopResumedActivityChanged top=true cb=5"
         - "Detail\\.onDestroy"
+        - "Main\\.splitTap taps=2"
       ordered: true
 
   - assert_no_crash:
