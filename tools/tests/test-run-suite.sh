@@ -73,14 +73,15 @@ buf = bytearray(32 << 20)           # touch 32 MiB so the sampler sees anon
 for off in range(0, len(buf), 4096):
     buf[off] = 1
 wrong = "wrong" in os.path.basename(scen or "")
-pass_wrong = os.environ.get("FAKE_ACOS_PASS_WRONG") == "1"
+pass_wrong = os.environ.get("FAKE_ACOS_PASS_WRONG") == os.path.basename(art)
+wrong_code = os.environ.get("FAKE_ACOS_WRONG_CODE") == os.path.basename(art)
 verdict = "fail" if (wrong and not pass_wrong) else "pass"
 steps = [{"step": "launch", "status": "pass", "duration_ms": 20, "index": 0}]
 if verdict == "pass":
     steps.append({"step": "assert_text", "status": "pass", "duration_ms": 10, "index": 1})
 else:
     steps.append({"step": "assert_text", "status": "fail", "duration_ms": 10,
-                  "index": 1, "error": {"code": "ASSERTION_FAILED",
+                  "index": 1, "error": {"code": "ELEMENT_NOT_FOUND" if wrong_code else "ASSERTION_FAILED",
                                         "message": "seeded wrong twin"}})
 with open(os.path.join(art, "verdict.json"), "w") as f:
     json.dump({"verdict": verdict, "steps": steps,
@@ -286,7 +287,7 @@ PY
 # C. false pass (wrong twin passes) -> exit 1, M11 := 0
 # --------------------------------------------------------------------------- #
 echo "--- case C: false pass"
-FAKE_ACOS_PASS_WRONG=1 run_suite "$TMP/c.json" >"$TMP/c.log" 2>&1
+FAKE_ACOS_PASS_WRONG=r2 run_suite "$TMP/c.json" --rounds 3 >"$TMP/c.log" 2>&1
 RC_C=$?
 check "C exit 1 (not accepted)" "$([ "$RC_C" = "1" ] && echo 1 || echo 0)" "rc=$RC_C"
 py "$TMP/c.json" <<'PY'
@@ -295,6 +296,7 @@ d = json.load(open(sys.argv[1]))
 m = d["m11"]; s = d["summary"]
 def ck(n, c, x=""):
     print(("PASS " if c else "FAIL ") + n + ("" if c else " -- " + str(x)))
+ck("C only second round passed unexpectedly", d["tasks"][0]["wrong"]["unexpected_rounds"] == [2])
 ck("C false_pass counted", s["false_pass_count"] == 1, s["false_pass_count"])
 ck("C false pass zeroes M11", m["m11_tasks_per_gib_min"] == 0.0,
    m["m11_tasks_per_gib_min"])
@@ -303,6 +305,19 @@ ck("C false pass verdict FAIL", m["verdict_vs_bar"] == "FAIL", m["verdict_vs_bar
 PY
 
 # --------------------------------------------------------------------------- #
+# A different error on a later round cannot be hidden by the first failure.
+FAKE_ACOS_WRONG_CODE=r2 run_suite "$TMP/code.json" --rounds 2 >"$TMP/code.log" 2>&1
+rc=$?
+check "C wrong error rejected" "$([ "$rc" = "1" ] && echo 1 || echo 0)" "rc=$rc"
+py "$TMP/code.json" <<'PYCODE'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["tasks"][0]["wrong"]["unexpected_rounds"] == [2]
+assert d["summary"]["wrong_fail_expected"] == 0
+assert d["summary"]["false_pass_count"] == 0
+print("PASS C second round error recorded")
+PYCODE
+
 # D. scope reuse (suite-lifetime scope) -> exit 1, INVALID_SCOPE
 # --------------------------------------------------------------------------- #
 echo "--- case D: scope reuse rejected"
