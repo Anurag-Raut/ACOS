@@ -414,6 +414,18 @@ impl Client {
         owner_pid: Option<u32>,
         cgroup: Option<String>,
     ) -> Result<(SessionInfo, f64), ProtoError> {
+        self.spawn_stdio_with_token(session, argv, fds, owner_pid, cgroup)
+            .map(|(s, ms, _)| (s, ms))
+    }
+
+    pub fn spawn_stdio_with_token(
+        &mut self,
+        session: &str,
+        argv: Vec<String>,
+        fds: &[std::os::unix::io::RawFd],
+        owner_pid: Option<u32>,
+        cgroup: Option<String>,
+    ) -> Result<(SessionInfo, f64, String), ProtoError> {
         let req = Request::Spawn {
             session: session.to_string(),
             argv,
@@ -425,12 +437,21 @@ impl Client {
             fds: Some(u32::try_from(fds.len()).unwrap_or(0)),
             owner_pid,
             cgroup,
-            join: None,
         };
         let mut r = self.request_with_fds(&req, fds)?;
         let ms = r.attach_ms.unwrap_or(0.0);
         match r.session.take() {
-            Some(s) => Ok((s, ms)),
+            Some(s) => {
+                let token = r
+                    .join_token
+                    .take()
+                    .filter(|token| !token.is_empty())
+                    .ok_or_else(|| ProtoError {
+                        code: ErrorCode::Io,
+                        message: "spawn reply is missing its join token".into(),
+                    })?;
+                Ok((s, ms, token))
+            }
             None => Err(no_payload(&r)),
         }
     }
@@ -439,16 +460,18 @@ impl Client {
     pub fn spawn_join_stdio(
         &mut self,
         session: &str,
-        join: &str,
+        target: &str,
+        token: &str,
         argv: Vec<String>,
         fds: &[std::os::unix::io::RawFd],
         owner_pid: Option<u32>,
         cgroup: Option<String>,
     ) -> Result<(SessionInfo, f64), ProtoError> {
-        let req = Request::Spawn {
+        let req = Request::Join {
             session: session.to_string(),
+            target: target.to_string(),
+            join_token: token.to_string(),
             argv,
-            index: None,
             stdout: None,
             stderr: None,
             ready_timeout_s: None,
@@ -456,14 +479,26 @@ impl Client {
             fds: Some(u32::try_from(fds.len()).unwrap_or(0)),
             owner_pid,
             cgroup,
-            join: Some(join.to_string()),
         };
         let mut r = self.request_with_fds(&req, fds)?;
-        let ms = r.attach_ms.unwrap_or(0.0);
-        match r.session.take() {
-            Some(s) => Ok((s, ms)),
-            None => Err(no_payload(&r)),
+        if !r.ok {
+            return Err(payload_error(&r));
         }
+        let ms = r.attach_ms.unwrap_or(0.0);
+        let reply_target = r.joined_target.take();
+        let Some(s) = r.session.take() else {
+            return Err(no_payload(&r));
+        };
+        if reply_target.as_deref() != Some(target) || s.joined_target.as_deref() != Some(target) {
+            return Err(ProtoError {
+                code: ErrorCode::Io,
+                message: format!(
+                    "joined session confirmation mismatch: expected {target}, reply={reply_target:?}, session={:?}",
+                    s.joined_target
+                ),
+            });
+        }
+        Ok((s, ms))
     }
 
     /// One session's state, without the relay-wide probes `status()` runs.
@@ -549,7 +584,6 @@ impl Client {
             fds: None,
             owner_pid: None,
             cgroup: None,
-            join: None,
         })?;
         let ms = r.attach_ms.unwrap_or(0.0);
         match r.session.take() {
@@ -870,5 +904,142 @@ mod tests {
             rc, 0,
             "lock must be released after parent drops fd (child must not inherit it): {err}"
         );
+    }
+
+    fn session_info(name: &str, joined_target: Option<&str>) -> SessionInfo {
+        SessionInfo {
+            index: 2,
+            name: name.to_string(),
+            veth: "acosv2".into(),
+            address: "10.200.0.2".into(),
+            gateway: "10.200.0.1".into(),
+            pid: Some(42),
+            offline: false,
+            delay_ms: 0,
+            loss_pct: 0,
+            host_ports: Vec::new(),
+            alive: true,
+            exit: None,
+            signal: None,
+            joined_target: joined_target.map(str::to_string),
+        }
+    }
+
+    fn serve_one_reply(reply: Reply) -> (Client, std::thread::JoinHandle<String>) {
+        let (client_stream, server_stream) = UnixStream::pair().expect("socket pair");
+        let handle = std::thread::spawn(move || {
+            let mut reader = BufReader::new(server_stream.try_clone().expect("clone"));
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read request");
+            let mut writer = server_stream;
+            writer
+                .write_all(proto::encode(&reply).as_bytes())
+                .expect("write reply");
+            line
+        });
+        (Client { stream: client_stream }, handle)
+    }
+
+    #[test]
+    fn join_client_validates_joined_target_confirmation() {
+        let reply = Reply {
+            session: Some(session_info("child", Some("primary"))),
+            joined_target: Some("primary".into()),
+            ..Reply::ok()
+        };
+        let (mut client, handle) = serve_one_reply(reply);
+        let (session, _) = client
+            .spawn_join_stdio(
+                "child",
+                "primary",
+                "secret",
+                vec!["true".into()],
+                &[],
+                None,
+                None,
+            )
+            .expect("matching joined_target is accepted");
+        assert_eq!(session.joined_target.as_deref(), Some("primary"));
+        let line = handle.join().expect("server thread");
+        let decoded = proto::decode_request(&line).expect("valid join request");
+        assert!(matches!(
+            decoded,
+            Request::Join { session, target, join_token, .. }
+                if session == "child" && target == "primary" && join_token == "secret"
+        ));
+    }
+
+    #[test]
+    fn join_client_rejects_mismatched_joined_target() {
+        let reply = Reply {
+            session: Some(session_info("child", Some("other"))),
+            joined_target: Some("other".into()),
+            ..Reply::ok()
+        };
+        let (mut client, handle) = serve_one_reply(reply);
+        let error = client
+            .spawn_join_stdio(
+                "child",
+                "primary",
+                "secret",
+                vec!["true".into()],
+                &[],
+                None,
+                None,
+            )
+            .expect_err("mismatched joined_target must be rejected");
+        assert!(error.message.contains("mismatch"), "{}", error.message);
+        handle.join().expect("server thread");
+    }
+
+    #[test]
+    fn join_client_rejects_missing_confirmation_fields() {
+        let reply = Reply {
+            session: Some(session_info("child", None)),
+            joined_target: Some("primary".into()),
+            ..Reply::ok()
+        };
+        let (mut client, handle) = serve_one_reply(reply);
+        let error = client
+            .spawn_join_stdio(
+                "child",
+                "primary",
+                "secret",
+                vec!["true".into()],
+                &[],
+                None,
+                None,
+            )
+            .expect_err("missing session joined_target must be rejected");
+        assert!(error.message.contains("mismatch"), "{}", error.message);
+        handle.join().expect("server thread");
+    }
+
+    #[test]
+    fn spawn_stdio_with_token_returns_reply_token_and_rejects_missing_one() {
+        let reply = Reply {
+            session: Some(session_info("primary", None)),
+            join_token: Some("abc123".into()),
+            ..Reply::ok()
+        };
+        let (mut client, handle) = serve_one_reply(reply);
+        let (_, _, token) = client
+            .spawn_stdio_with_token("primary", vec!["true".into()], &[], None, None)
+            .expect("token returned");
+        assert_eq!(token, "abc123");
+        handle.join().expect("server thread");
+
+        let reply = Reply {
+            session: Some(session_info("primary", None)),
+            join_token: None,
+            ..Reply::ok()
+        };
+        let (mut client, handle) = serve_one_reply(reply);
+        let error = client
+            .spawn_stdio_with_token("primary", vec!["true".into()], &[], None, None)
+            .expect_err("missing token must be rejected");
+        assert_eq!(error.code, ErrorCode::Io);
+        assert!(error.message.contains("join token"), "{}", error.message);
+        handle.join().expect("server thread");
     }
 }

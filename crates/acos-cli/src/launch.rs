@@ -173,11 +173,24 @@ pub struct LaunchArgs {
 ///
 /// `--reference` selects the full phone configuration; `--density` /
 /// `--display` change one axis while keeping the API-34 reference geometry.
+struct DisplayArgError {
+    message: String,
+    field: &'static str,
+    value: serde_json::Value,
+}
+
 fn display_override_from_args(
     args: &LaunchArgs,
-) -> Result<Option<acos_runtime::DisplayOverride>, String> {
+) -> Result<Option<acos_runtime::DisplayOverride>, DisplayArgError> {
+    let display_error = |message: String| DisplayArgError {
+        message,
+        field: "display",
+        value: json!(args.display),
+    };
     let parsed_display = match args.display.as_deref() {
-        Some(spec) => Some(acos_runtime::DisplayOverride::parse_result(spec)?),
+        Some(spec) => Some(
+            acos_runtime::DisplayOverride::parse_result(spec).map_err(display_error)?,
+        ),
         None => None,
     };
     if args.reference {
@@ -197,22 +210,44 @@ fn display_override_from_args(
         },
     };
     if let Some(d) = args.density {
-        o.density_dpi = d as i32;
+        let density_error = |message: String| DisplayArgError {
+            message,
+            field: "density",
+            value: json!(args.density),
+        };
+        let density = i32::try_from(d)
+            .map_err(|_| density_error(format!("density {d} is out of range")))?;
+        if !(72..=1000).contains(&density) {
+            return Err(density_error(format!(
+                "density must be 72..=1000, got {density}"
+            )));
+        }
+        o.density_dpi = density;
+    }
+    if let Err(message) = o.validate() {
+        if args.density.is_some() {
+            return Err(DisplayArgError {
+                message,
+                field: "density",
+                value: json!(args.density),
+            });
+        }
+        return Err(display_error(message));
     }
     Ok(Some(o))
 }
 
-fn reject_display(request_id: &str, args: &LaunchArgs, message: &str) -> ExitCode {
+fn reject_display(request_id: &str, args: &LaunchArgs, error: DisplayArgError) -> ExitCode {
     let envelope = Envelope::failure(
         request_id,
         ProtocolBackend::AcosNative,
         Fidelity::NativeRuntime,
-        ProtocolError::new(ErrorCode::InvalidArgument, format!("display: {message}"))
+        ProtocolError::new(ErrorCode::InvalidArgument, format!("display: {}", error.message))
             .with_hint(
                 "Use `--display WIDTHxHEIGHT` or `--display WIDTHxHEIGHT@DPI[/STATUS[/NAV]]`, \
                  for example `--display 1125x2436@420`.",
             )
-            .with_details(json!({"field": "display", "value": args.display})),
+            .with_details(json!({"field": error.field, "value": error.value})),
         Metrics::wall_ms(0),
     );
     finish_daemon(&envelope, args.json)
@@ -233,13 +268,9 @@ pub fn run(args: LaunchArgs) -> ExitCode {
     let request_id = new_request_id();
     let display = match display_override_from_args(&args) {
         Ok(display) => display,
-        Err(message) => return reject_display(&request_id, &args, &message),
+        Err(error) => return reject_display(&request_id, &args, error),
     };
     acos_runtime::set_display_override(display);
-    match display {
-        Some(o) => std::env::set_var("ACOS_DISPLAY_OVERRIDE", o.spec()),
-        None => std::env::remove_var("ACOS_DISPLAY_OVERRIDE"),
-    }
     // W7: the inset selector is an environment contract for the WMS shim and
     // the ART guest; `--insets` is the CLI spelling. Validate here so a typo
     // never silently falls back to `carve`.
@@ -450,7 +481,7 @@ fn run_keep(
 ) -> ExitCode {
     let display = match display_override_from_args(args) {
         Ok(display) => display,
-        Err(message) => return reject_display(request_id, args, &message),
+        Err(error) => return reject_display(request_id, args, error),
     };
     let native = crate::native_launch::native_requested(args.native) || flutter || rn;
     let mut client = match crate::serve::ensure_daemon() {

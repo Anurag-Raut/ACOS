@@ -2331,6 +2331,7 @@ impl ArtSession {
             command.env("ACOSLAUNCH_STATUS_INSET", display.status_bar_top.to_string());
             command.env("ACOSLAUNCH_NAV_INSET", display.nav_bar_bottom.to_string());
         } else {
+            command.env_remove("ACOS_DISPLAY_OVERRIDE");
             for (var, flag) in [
                 ("ACOS_ART_WIDTH", "--width"),
                 ("ACOS_ART_PANEL_HEIGHT", "--panel-height"),
@@ -8215,12 +8216,20 @@ fn zygote_key_of(
     let density = display_override
         .map(|d| d.density_dpi as u32)
         .unwrap_or_else(|| num("ACOS_ART_DENSITY", 420));
+    let status_inset = display_override
+        .map(|d| d.status_bar_top.max(0) as u32)
+        .unwrap_or_else(|| num("ACOS_ART_STATUS_INSET", 128));
+    let nav_inset = display_override
+        .map(|d| d.nav_bar_bottom.max(0) as u32)
+        .unwrap_or_else(|| num("ACOS_ART_NAV_INSET", 63));
     acos_art::zygote_prod::ZygoteKey {
         apk: apk.display().to_string(),
         boot_image: std::env::var("ACOS_ART_BOOT_IMAGE").unwrap_or_else(|_| "default".to_string()),
         width,
         height,
         density,
+        status_inset,
+        nav_inset,
         insets: insets.trim().to_ascii_lowercase(),
         animations: animations.trim().to_ascii_lowercase(),
         theme: theme.trim().to_ascii_lowercase(),

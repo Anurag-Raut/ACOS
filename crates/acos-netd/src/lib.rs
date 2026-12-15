@@ -100,6 +100,10 @@ pub fn serve() -> std::io::Result<()> {
 
     for conn in listener.incoming() {
         let Ok(mut conn) = conn else { continue };
+        if !supervisor::same_uid(&conn) {
+            log_line(&dir, "rejected control connection from another uid");
+            continue;
+        }
         let relay = Arc::clone(&relay);
         let dir = dir.clone();
         let sock = sock.clone();
@@ -185,7 +189,7 @@ fn read_request(
         msg.msg_iovlen = 1;
         msg.msg_control = cmsg_space.as_mut_ptr().cast();
         msg.msg_controllen = cmsg_space.len();
-        let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, 0) };
+        let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
         if n < 0 {
             let e = std::io::Error::last_os_error();
             if e.kind() == std::io::ErrorKind::Interrupted {
@@ -240,14 +244,32 @@ fn handle_with_fds(
             Err(e) => Reply::fail(e.code, e.message),
         },
         Request::Spawn { .. } => match r.spawn_with_fds(&req, fds) {
-            Ok((s, ms)) => Reply {
+            Ok((s, ms, join_token)) => Reply {
                 ok: true,
                 error: None,
                 status: None,
                 session: Some(s),
                 attach_ms: Some(ms),
                 identity: None,
+                join_token: Some(join_token),
+                joined_target: None,
             },
+            Err(e) => Reply::fail(e.code, e.message),
+        },
+        Request::Join { .. } => match r.join_with_fds(&req, fds) {
+            Ok((s, ms)) => {
+                let joined_target = s.joined_target.clone();
+                Reply {
+                    ok: true,
+                    error: None,
+                    status: None,
+                    session: Some(s),
+                    attach_ms: Some(ms),
+                    identity: None,
+                    join_token: None,
+                    joined_target,
+                }
+            }
             Err(e) => Reply::fail(e.code, e.message),
         },
         Request::Session { session } => match r.session(session) {

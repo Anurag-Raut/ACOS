@@ -69,6 +69,13 @@ steps:
       text: {exact: "access precise location only in the foreground"}
       timeout_ms: 10000
 
+  - assert_region:
+      x: 63
+      y: 338
+      w: 954
+      h: 537
+      min_distinct_colors: 3
+
   - tap:
       selector: {id: allow_button}
 

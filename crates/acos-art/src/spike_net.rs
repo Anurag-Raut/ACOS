@@ -311,10 +311,16 @@ fn is_executable_file(path: &Path) -> bool {
 /// the guest's status. Killing it, or the launcher dying, tears the session down
 /// (the supervisor detaches a session whose owner is gone).
 #[must_use]
-pub fn relay_wrap(bwrap_argv: &[std::ffi::OsString], session_id: &str) -> Command {
+pub fn relay_wrap(
+    bwrap_argv: &[std::ffi::OsString],
+    session_id: &str,
+    token_file: &Path,
+) -> Command {
     let mut c = Command::new(netd_bin());
     c.arg("run");
     c.arg(net_session_name(session_id));
+    c.arg("--token-file");
+    c.arg(token_file);
     c.arg("--");
     // `bwrap` is the program: `bwrap_argv` is its *argument list*, so the
     // program name has to be prepended here (exactly as `wrap` does).
@@ -324,10 +330,16 @@ pub fn relay_wrap(bwrap_argv: &[std::ffi::OsString], session_id: &str) -> Comman
 }
 
 #[must_use]
-pub fn relay_join_wrap(bwrap_argv: &[std::ffi::OsString], target: &str) -> Command {
+pub fn relay_join_wrap(
+    bwrap_argv: &[std::ffi::OsString],
+    target: &str,
+    token: &str,
+) -> Command {
     let mut c = Command::new(netd_bin());
     c.arg("join");
     c.arg(target);
+    c.arg("--token");
+    c.arg(token);
     c.arg("--");
     c.arg("bwrap");
     c.args(bwrap_argv);
