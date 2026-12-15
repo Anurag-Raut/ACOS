@@ -1492,6 +1492,7 @@ impl ServeEngine {
         // Every verb starts with the child's own liveness, not with a frame.
         if let Some(exit) = session.liveness() {
             if tool == "acos_logs" {
+                let started = std::time::Instant::now();
                 if let Some((assertion, message)) = trust_refusal(trust, tool, args) {
                     return art_failure(
                         request_id,
@@ -1510,7 +1511,6 @@ impl ServeEngine {
                 }
                 return match dead_logs(&mut session, &held.artifacts, args) {
                     Ok(result) => {
-                        let started = std::time::Instant::now();
                         let mut result = result;
                         result["session_id"] = json!(id);
                         label_meta(&mut result, ENGINE_ART, trust, evidence_for(tool));
@@ -2132,18 +2132,10 @@ fn trust_refusal(trust: Trust, tool: &str, args: &Value) -> Option<(&'static str
 /// `INTERNAL` is never used for a guest death (W53/W55).
 /// Ensure `<artifacts>/logs/logcat.txt` exists and carries any entries written
 /// to `art-frames/logd-final.jsonl` at teardown (trusted runs only).
-fn flush_logcat_from_final(artifacts: &Path) {
-    let logcat = artifacts.join(acos_protocol::artifacts::logcat_file_name());
-    if crate::failure::read_confined_file(&logcat).is_err() {
-        let dump = artifacts.join("art-frames").join("logd-final.jsonl");
-        if crate::failure::read_confined_file(&dump).is_ok() {
-            if let Some(parent) = logcat.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = crate::failure::write_confined_file(&logcat, b"--------- beginning of main\n");
-        }
-    }
-    crate::verify::merge_final_logd(artifacts);
+fn flush_logcat_from_final(
+    artifacts: &Path,
+) -> Result<(), crate::verify::LogdMergeError> {
+    crate::verify::merge_final_logd(artifacts)
 }
 
 fn guest_exit_envelope(
@@ -2156,7 +2148,12 @@ fn guest_exit_envelope(
 ) -> Envelope {
     let discarded = session.invalidate_frame();
     if held.trust == Trust::Trusted {
-        flush_logcat_from_final(&held.artifacts);
+        if let Err(error) = flush_logcat_from_final(&held.artifacts) {
+            eprintln!(
+                "acos serve: persisted log merge failed ({}): {}",
+                error.reason, error.detail
+            );
+        }
     }
     let exit_doc = crate::failure::read_session_exit(&held.artifacts);
     let classified = crate::failure::classify_session_exit(&held.artifacts).or_else(|| {
@@ -4690,7 +4687,6 @@ fn dead_logs(
     args: &Value,
 ) -> Result<Value, BackendError> {
     let (all, explicit_priority, tag) = log_filter_args(args)?;
-    flush_logcat_from_final(artifacts);
     let logcat_path = artifacts.join(acos_protocol::artifacts::logcat_file_name());
     let doc = crate::failure::read_session_exit(artifacts);
     let facts = doc
@@ -4698,6 +4694,15 @@ fn dead_logs(
         .map(|doc| crate::failure::session_exit_facts_for(doc, artifacts));
     let crash = facts.as_ref().and_then(crate::failure::crash_record);
     let crash_json = crash.clone().unwrap_or(Value::Null);
+    if let Err(error) = flush_logcat_from_final(artifacts) {
+        return Err(dead_logs_read_error(
+            artifacts,
+            &logcat_path,
+            error.reason,
+            error.detail,
+            &crash_json,
+        ));
+    }
     let text = match crate::failure::read_confined_file(&logcat_path) {
         Ok(bytes) => String::from_utf8(bytes).map_err(|error| {
             dead_logs_read_error(
@@ -8755,6 +8760,32 @@ done\n",
             settle_timeout_arg(&json!({"settle_timeout_ms": 200})).unwrap(),
             Some(200)
         );
+    }
+
+    #[test]
+    fn corrupt_final_dump_is_invalid_evidence_not_an_empty_buffer() {
+        let dir = repo_root_for_test().join(format!(
+            "serve-corrupt-dump-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("art-frames")).unwrap();
+        std::fs::write(
+            dir.join("art-frames/logd-final.jsonl"),
+            "{\"seq\":1,\"tag\":\"t\",\"message\":\"ok\"}\nnot json\n",
+        )
+        .unwrap();
+        let error = flush_logcat_from_final(&dir).expect_err("corrupt dump must fail");
+        assert_eq!(error.reason, "dump_invalid", "{}", error.detail);
+        assert!(!dir.join("logs/logcat.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn repo_root_for_test() -> std::path::PathBuf {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let cache = dir.join(".cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::canonicalize(&cache).unwrap_or(cache)
     }
 
 }
