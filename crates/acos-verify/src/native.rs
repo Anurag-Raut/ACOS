@@ -624,6 +624,12 @@ impl Backend for NativeBackend {
                 }
                 session.text(text.clone()).map_err(input_error)?;
             }
+            InputAction::LongPress { .. } => {
+                return Err(BackendError::unsupported(
+                    "input.long_press",
+                    "this backend cannot deliver a long press",
+                ))
+            }
             InputAction::Swipe {
                 from,
                 to,

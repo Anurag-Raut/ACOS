@@ -1,0 +1,21 @@
+version: 1
+name: negative-long-press-wrong-target
+description: A long press on a view with no long-click listener must not report the long-click state.
+app: fixtures/build/apps/touch-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.touchprobe/.MainActivity
+  - long_press:
+      selector: {id: label}
+      duration_ms: 700
+  - assert_text:
+      selector: {id: longclick_status}
+      text: {exact: long-clicked}

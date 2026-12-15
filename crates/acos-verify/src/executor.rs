@@ -1683,6 +1683,25 @@ fn execute_step(
                 tap.expect_change,
             )
         }
+        StepRef::LongPress(press) => {
+            capabilities_used.insert(Capability::Input.as_str().to_string());
+            if !caps.input {
+                return StepExec::unsupported(
+                    Capability::Input,
+                    "the backend cannot deliver a long press",
+                );
+            }
+            backend.set_settle_timeout(press.settle_timeout_ms);
+            backend.set_input_settle(matches!(press.settle, Some(StepSettle::Fast)));
+            backend.set_input_content_settle(matches!(press.settle, Some(StepSettle::Content)));
+            let action = InputAction::LongPress {
+                selector: press.selector.clone(),
+                x: press.x,
+                y: press.y,
+                duration_ms: press.duration_ms.clamp(1, 30_000),
+            };
+            input_step(backend, &action, caps, previous, last_frame_seq, None)
+        }
         StepRef::Swipe(swipe) => {
             capabilities_used.insert(Capability::Input.as_str().to_string());
             if !caps.input {
@@ -2018,7 +2037,16 @@ fn execute_step(
                     "the backend cannot capture frames",
                 );
             }
-            match backend.capture() {
+            backend.set_settle_timeout(capture.settle_timeout_ms);
+            let mode = match capture.settle {
+                Some(StepSettle::Content) => ObservationSettle::Content,
+                _ => ObservationSettle::Strict,
+            };
+            let captured = {
+                let mut scope = ObservationScope::new(backend, mode);
+                scope.backend().capture()
+            };
+            match captured {
                 Ok(observation) => {
                     if let Some(failure) = observation_binding_error(backend.id(), &observation) {
                         return failure;
@@ -3736,6 +3764,7 @@ fn frame_advancing_step(step: &Step) -> bool {
             StepRef::Launch(_)
                 | StepRef::WaitFor(_)
                 | StepRef::Tap(_)
+                | StepRef::LongPress(_)
                 | StepRef::Swipe(_)
                 | StepRef::ScrollUntil(_)
                 | StepRef::Type(_)
@@ -3833,6 +3862,7 @@ fn meaningful_error(observation: &SessionObservation) -> Option<StepExec> {
 fn fast_input_step(step: &Step) -> bool {
     match step.as_step() {
         Some(StepRef::Tap(tap)) => matches!(tap.settle, Some(StepSettle::Fast)),
+        Some(StepRef::LongPress(press)) => matches!(press.settle, Some(StepSettle::Fast)),
         Some(StepRef::Swipe(swipe)) => matches!(swipe.settle, Some(StepSettle::Fast)),
         Some(StepRef::Type(ty)) => matches!(ty.settle, Some(StepSettle::Fast)),
         Some(StepRef::Key(key)) => matches!(key.settle, Some(StepSettle::Fast)),
@@ -3852,6 +3882,7 @@ fn expect_change_requested(step: &Step) -> bool {
         // and `false` means the effect is transient: delivered, no change
         // claimed.
         Some(StepRef::Tap(tap)) => tap.expect_change == Some(true),
+        Some(StepRef::LongPress(press)) => press.expect_change,
         Some(StepRef::Swipe(swipe)) => swipe.expect_change,
         Some(StepRef::Type(ty)) => ty.expect_change,
         Some(StepRef::Key(key)) => key.expect_change,
@@ -3869,6 +3900,7 @@ fn expect_change_requested(step: &Step) -> bool {
 fn expect_handled_requested(step: &Step) -> Option<bool> {
     match step.as_step() {
         Some(StepRef::Tap(tap)) => tap.expect_handled,
+        Some(StepRef::LongPress(press)) => press.expect_handled,
         Some(StepRef::Swipe(swipe)) => swipe.expect_handled,
         Some(StepRef::Type(ty)) => ty.expect_handled,
         Some(StepRef::Key(key)) => key.expect_handled,
@@ -4056,6 +4088,7 @@ fn step_input(
             Some(claim) => serde_json::json!(claim),
             None => serde_json::json!("auto"),
         },
+        Some(StepRef::LongPress(press)) => serde_json::json!(press.expect_change),
         Some(StepRef::Swipe(swipe)) => serde_json::json!(swipe.expect_change),
         Some(StepRef::ScrollUntil(_)) => serde_json::json!(false),
         Some(StepRef::Type(ty)) => serde_json::json!(ty.expect_change),
@@ -4385,9 +4418,11 @@ fn step_settle(
 fn content_settle_unhonored(step: &Step, exec: &StepExec) -> Option<StepExec> {
     let requested = match step.as_step() {
         Some(StepRef::Tap(tap)) => matches!(tap.settle, Some(StepSettle::Content)),
+        Some(StepRef::LongPress(press)) => matches!(press.settle, Some(StepSettle::Content)),
         Some(StepRef::Swipe(swipe)) => matches!(swipe.settle, Some(StepSettle::Content)),
         Some(StepRef::Type(ty)) => matches!(ty.settle, Some(StepSettle::Content)),
         Some(StepRef::Key(key)) => matches!(key.settle, Some(StepSettle::Content)),
+        Some(StepRef::Capture(capture)) => matches!(capture.settle, Some(StepSettle::Content)),
         Some(StepRef::Launch(launch)) => matches!(launch.settle, Some(StepSettle::Content)),
         _ => false,
     };
