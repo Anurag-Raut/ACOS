@@ -386,7 +386,6 @@ pub fn run(args: VerifyArgs) -> ExitCode {
         },
     };
 
-    // P12: the session animation choice (CLI overrides the scenario).
     let animations: &'static str = match args
         .animations
         .as_deref()
@@ -541,7 +540,7 @@ pub fn run(args: VerifyArgs) -> ExitCode {
         }
     };
     let extra_apks = if engine == Engine::Art {
-        match resolve_extra_apks(&scenario, apk_override.as_deref()) {
+        match resolve_extra_apks(&scenario, &parsed_scenario) {
             Ok(paths) => paths,
             Err(error) => {
                 let envelope = Envelope::failure(
@@ -558,7 +557,7 @@ pub fn run(args: VerifyArgs) -> ExitCode {
         Vec::new()
     };
     let idle_kill_seconds = if engine == Engine::Art {
-        match resolve_idle_kill_seconds(&scenario, apk_override.as_deref()) {
+        match resolve_idle_kill_seconds(&scenario, &parsed_scenario) {
             Ok(value) => value,
             Err(error) => {
                 let envelope = Envelope::failure(
@@ -575,7 +574,7 @@ pub fn run(args: VerifyArgs) -> ExitCode {
         None
     };
     let launch_intent = if engine == Engine::Art {
-        match resolve_launch_intent(&scenario, apk_override.as_deref()) {
+        match resolve_launch_intent(&scenario, &parsed_scenario) {
             Ok(intent) => {
                 if intent.unsupported_extra().is_some() {
                     acos_protocol::LaunchIntent::default()
@@ -598,28 +597,20 @@ pub fn run(args: VerifyArgs) -> ExitCode {
         acos_protocol::LaunchIntent::default()
     };
 
-    let native = args.reference.is_none() && crate::native_launch::native_requested(args.native);
-    if native {
-        // The verifier must still be able to write its evidence directory, so
-        // that path is added to the confinement's writable root explicitly.
-        if let Err(error) = crate::native_launch::confine_native_launch_with_writable(
-            &resolved_apk,
-            Some(&artifacts),
-            Some(&scenario),
-        ) {
-            let envelope = Envelope::failure(
-                request_id,
-                ProtocolBackend::AcosNative,
-                Fidelity::StaticAnalysis,
-                ProtocolError::new(
-                    ErrorCode::from_str_opt(error.code).unwrap_or(ErrorCode::UnsupportedBackend),
-                    error.message,
-                )
-                .with_details(serde_json::json!({"capability": "native-loader"})),
-                Metrics::wall_ms(0),
-            );
-            return finish_run(&envelope, &args, &artifacts, Some(trust));
-        }
+    if !resolved_apk.is_file() {
+        let envelope = Envelope::failure(
+            request_id,
+            ProtocolBackend::AcosNative,
+            Fidelity::StaticAnalysis,
+            ProtocolError::new(
+                ErrorCode::ApkIo,
+                format!("APK not found: {}", resolved_apk.display()),
+            )
+            .with_hint("Pass `--apk <path>` or fix the scenario `app` field.")
+            .with_details(serde_json::json!({"apk": resolved_apk.display().to_string()})),
+            Metrics::wall_ms(0),
+        );
+        return finish_run(&envelope, &args, &artifacts, Some(trust));
     }
 
     let started_at = acos_verify::clock::rfc3339_from_unix_ms(
@@ -651,6 +642,30 @@ pub fn run(args: VerifyArgs) -> ExitCode {
             &args,
             &artifacts,
         );
+    }
+
+    let native = args.reference.is_none() && crate::native_launch::native_requested(args.native);
+    if native {
+        // The verifier must still be able to write its evidence directory, so
+        // that path is added to the confinement's writable root explicitly.
+        if let Err(error) = crate::native_launch::confine_native_launch_with_writable(
+            &resolved_apk,
+            Some(&artifacts),
+            Some(&scenario),
+        ) {
+            let envelope = Envelope::failure(
+                request_id,
+                ProtocolBackend::AcosNative,
+                Fidelity::StaticAnalysis,
+                ProtocolError::new(
+                    ErrorCode::from_str_opt(error.code).unwrap_or(ErrorCode::UnsupportedBackend),
+                    error.message,
+                )
+                .with_details(serde_json::json!({"capability": "native-loader"})),
+                Metrics::wall_ms(0),
+            );
+            return finish_run(&envelope, &args, &artifacts, Some(trust));
+        }
     }
 
     // Guest boot to its ready line happens before the executor's clock starts,
@@ -1569,34 +1584,11 @@ pub fn resolve_apk(path: &Path, scenario: &Path) -> Result<PathBuf, ProtocolErro
 /// starts: a run must never silently install fewer packages than the scenario
 /// declares, because every later assertion would then measure a different
 /// device than the one the scenario describes.
-fn scenario_validation_protocol_error(
-    scenario: &Path,
-    validation: acos_protocol::scenario::ScenarioValidation,
-) -> ProtocolError {
-    let detail = validation
-        .errors
-        .first()
-        .map(|error| format!("{}: {}", error.path, error.message))
-        .unwrap_or_else(|| "invalid scenario".to_string());
-    ProtocolError::new(
-        ErrorCode::InvalidScenario,
-        format!("cannot read scenario {}: {detail}", scenario.display()),
-    )
-    .with_details(serde_json::json!({
-        "scenario": scenario.display().to_string(),
-        "errors": validation.errors,
-        "warnings": validation.warnings,
-    }))
-}
-
 pub fn resolve_extra_apks(
     scenario: &Path,
-    apk_override: Option<&str>,
+    parsed: &acos_protocol::scenario::Scenario,
 ) -> Result<Vec<PathBuf>, ProtocolError> {
-    let declared = acos_protocol::scenario::Scenario::load_with_apk(scenario, apk_override)
-        .map_err(|validation| scenario_validation_protocol_error(scenario, validation))?
-        .extra_apks
-        .unwrap_or_default();
+    let declared = parsed.extra_apks.clone().unwrap_or_default();
     let base = scenario
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -1648,10 +1640,8 @@ pub fn resolve_extra_apks(
 /// exists.
 pub fn resolve_launch_intent(
     scenario: &Path,
-    apk_override: Option<&str>,
+    parsed: &acos_protocol::scenario::Scenario,
 ) -> Result<acos_protocol::LaunchIntent, ProtocolError> {
-    let parsed = acos_protocol::scenario::Scenario::load_with_apk(scenario, apk_override)
-        .map_err(|validation| scenario_validation_protocol_error(scenario, validation))?;
     let mut value = acos_protocol::LaunchIntent::default();
     for step in &parsed.steps {
         let Some(launch) = &step.launch else { continue };
@@ -1682,10 +1672,8 @@ pub fn resolve_launch_intent(
 
 pub fn resolve_idle_kill_seconds(
     scenario: &Path,
-    apk_override: Option<&str>,
+    parsed: &acos_protocol::scenario::Scenario,
 ) -> Result<Option<u64>, ProtocolError> {
-    let parsed = acos_protocol::scenario::Scenario::load_with_apk(scenario, apk_override)
-        .map_err(|validation| scenario_validation_protocol_error(scenario, validation))?;
     let mut value: Option<u64> = None;
     for step in &parsed.steps {
         let Some(launch) = &step.launch else { continue };

@@ -92,10 +92,6 @@ fn daemon_base(session: &str) -> Value {
     json!({"request_id": new_request_id(), "session_id": session})
 }
 
-fn emit_daemon_call(client: DaemonClient, tool: &str, args: &Value, json: bool) -> ExitCode {
-    emit_daemon_call_with(client, tool, args, json, None)
-}
-
 fn emit_daemon_call_with(
     mut client: DaemonClient,
     tool: &str,
@@ -119,8 +115,17 @@ fn emit_daemon_call_with(
 
 /// Use a daemon that is already running. Top-level commands never auto-start.
 fn call_running_daemon(tool: &str, args: &Value, json: bool) -> Option<ExitCode> {
+    call_running_daemon_with(tool, args, json, None)
+}
+
+fn call_running_daemon_with(
+    tool: &str,
+    args: &Value,
+    json: bool,
+    text: Option<ResultText>,
+) -> Option<ExitCode> {
     let client = serve::try_daemon()?;
-    Some(emit_daemon_call(client, tool, args, json))
+    Some(emit_daemon_call_with(client, tool, args, json, text))
 }
 
 /// Use the daemon, starting one detached if needed (`acos session …`).
@@ -742,7 +747,12 @@ pub fn logs(args: LogsArgs) -> ExitCode {
             "tag": args.tag,
             "min_priority": args.min_priority,
         });
-        if let Some(code) = call_running_daemon("acos_logs", &daemon_args, args.json) {
+        if let Some(code) = call_running_daemon_with(
+            "acos_logs",
+            &daemon_args,
+            args.json,
+            Some(session_logs_text),
+        ) {
             return code;
         }
     }

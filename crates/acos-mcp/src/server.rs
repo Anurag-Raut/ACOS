@@ -892,6 +892,7 @@ fn tool_result(
         envelope.evidence().and_then(|e| e.screenshot.as_deref()),
         config,
         protocol_version,
+        args,
     );
     let mut result = json!({
         "content": content,
@@ -997,13 +998,27 @@ fn append_evidence_content(
 /// under the same SHOTZ bound as an evidence image (long side
 /// `ACOS_MCP_PREVIEW_MAX_SIDE`, bytes `ACOS_MCP_MAX_IMAGE_BYTES`) and the reply
 /// still names the lossless file.
+fn screenshot_arg_is_path_string(args: &Value) -> bool {
+    matches!(
+        args.get("screenshot"),
+        Some(Value::String(text))
+            if !text.trim().is_empty()
+                && !text.trim().eq_ignore_ascii_case("true")
+                && !text.trim().eq_ignore_ascii_case("false")
+    )
+}
+
 fn append_screenshot_content(
     content: &mut Vec<Value>,
     envelope: &Envelope,
     evidence_path: Option<&str>,
     config: &ServerConfig,
     protocol_version: &str,
+    args: &Value,
 ) {
+    if screenshot_arg_is_path_string(args) {
+        return;
+    }
     let Some(path) = envelope
         .result()
         .and_then(|result| result.get("screenshot"))
@@ -1458,7 +1473,13 @@ mod tests {
                 "display_origin": [0, 128],
             },
         }));
-        let modern = tool_result(&json!(11), &envelope, "2025-06-18", &config, &json!({}));
+        let modern = tool_result(
+            &json!(11),
+            &envelope,
+            "2025-06-18",
+            &config,
+            &json!({"screenshot": true}),
+        );
         let content = modern["result"]["content"].as_array().unwrap();
         assert!(
             content
@@ -1481,6 +1502,31 @@ mod tests {
         assert!(
             links.iter().any(|uri| uri.ends_with("observe_tree-7.png")),
             "the lossless screenshot stays linked: {links:?}"
+        );
+        let path_only = tool_result(
+            &json!(14),
+            &envelope,
+            "2025-06-18",
+            &config,
+            &json!({"screenshot": png.display().to_string()}),
+        );
+        let path_content = path_only["result"]["content"].as_array().unwrap();
+        assert_eq!(
+            path_content.len(),
+            1,
+            "a path screenshot must not inline an image or link: {path_content:?}"
+        );
+        let quoted_only = tool_result(
+            &json!(15),
+            &envelope,
+            "2025-06-18",
+            &config,
+            &json!({"screenshot": format!("\"{}\"", png.display())}),
+        );
+        assert_eq!(
+            quoted_only["result"]["content"].as_array().unwrap().len(),
+            1,
+            "a quoted path screenshot must not inline an image or link"
         );
         // No `screenshot` in the result, no extra content: nothing is invented.
         let plain = Envelope::pass(

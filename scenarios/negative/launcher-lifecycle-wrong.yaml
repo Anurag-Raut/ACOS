@@ -36,5 +36,16 @@ steps:
       tag: AcosCounter
       since_previous_step: true
       ordered: true
+      timeout_ms: 5000
+      patterns:
+        - '^onPause$'
+        - '^onStop$'
+  - wait_for:
+      selector: {id: launcher_title}
+      timeout_ms: 30000
+  - assert_log:
+      tag: AcosCounter
+      since_previous_step: false
+      ordered: true
       patterns:
         - '^onRestart$'

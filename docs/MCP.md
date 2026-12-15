@@ -251,7 +251,11 @@ that daemon is not listening the server falls back to its own private ART
 daemon.
 
 Default session ids are unique per server process (`mcp-<pid>`), so two agents
-sharing one external daemon never address each other's session.
+sharing one external daemon never address each other's session. When a session
+tool omits `session_id` it resolves to the only live session; with two or more
+live sessions it returns `SESSION_NOT_FOUND` (`details.reason=ambiguous_session`)
+listing the live ids, and with none it returns `SESSION_NOT_FOUND`
+(`details.reason=no_live_session`).
 
 ### The `engine` argument
 

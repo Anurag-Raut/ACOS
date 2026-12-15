@@ -679,6 +679,53 @@ fn failed_scenario_parse_does_not_claim_the_artifacts_dir() {
 }
 
 #[test]
+fn missing_apk_does_not_claim_the_artifacts_dir() {
+    let dir = scratch("missing-apk");
+    std::fs::create_dir_all(&dir).unwrap();
+    let apk = require_hello_views_apk();
+    let reference = workspace().join("fixtures/reference/hello-views/art-api34-x86_64");
+    let artifacts = dir.join("out");
+    let output = Command::cargo_bin("acos")
+        .unwrap()
+        .current_dir(workspace())
+        .arg("verify")
+        .arg(workspace().join("scenarios/negative/wrong-text.yaml"))
+        .arg("--apk")
+        .arg(dir.join("missing.apk"))
+        .arg("--reference")
+        .arg(&reference)
+        .arg("--artifacts")
+        .arg(&artifacts)
+        .arg("--json")
+        .output()
+        .expect("run acos verify");
+    let value: Value = serde_json::from_slice(&output.stdout).expect("JSON envelope");
+    assert_eq!(value["error"]["code"], "APK_IO", "{value:#?}");
+    assert!(
+        !artifacts.join("run.json").exists(),
+        "a missing APK must not claim the artifacts dir"
+    );
+    assert!(!artifacts.exists(), "no artifacts dir for a pre-launch APK_IO");
+    let output = Command::cargo_bin("acos")
+        .unwrap()
+        .current_dir(workspace())
+        .arg("verify")
+        .arg(workspace().join("scenarios/negative/wrong-text.yaml"))
+        .arg("--apk")
+        .arg(&apk)
+        .arg("--reference")
+        .arg(&reference)
+        .arg("--artifacts")
+        .arg(&artifacts)
+        .arg("--json")
+        .output()
+        .expect("run acos verify");
+    let value: Value = serde_json::from_slice(&output.stdout).expect("JSON envelope");
+    assert_eq!(value["status"], "fail", "{value:#?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn invalid_scenario_reports_every_error_in_one_pass() {
     let dir = scratch("multi-error");
     std::fs::create_dir_all(&dir).unwrap();

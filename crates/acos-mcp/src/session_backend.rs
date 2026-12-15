@@ -489,7 +489,7 @@ impl SessionBackend {
             && session_target_tool(tool)
             && (self.daemon.is_some() || self.private_acos.is_some())
         {
-            match self.resolve_omitted_session(&request_id(args), tool) {
+            match self.resolve_omitted_session(&request_id(args), tool, restart) {
                 Ok(id) => Some(id),
                 Err(envelope) => return Some(envelope),
             }
@@ -2513,7 +2513,7 @@ impl SessionBackend {
             .cloned()
     }
 
-    fn live_owned_session_ids(&self) -> Vec<String> {
+    fn live_owned_session_ids(&self, restart: Restart) -> Vec<String> {
         let owned: Vec<(String, OwnedSession)> = self
             .owned
             .lock()
@@ -2526,7 +2526,7 @@ impl SessionBackend {
             return Vec::new();
         }
         let external = self.daemon.is_some();
-        let listed = self.daemon_sessions_now(Restart::OnFailure);
+        let listed = self.daemon_sessions_now(restart);
         let by_id: HashMap<String, Value> = listed
             .as_ref()
             .map(|sessions| {
@@ -2544,6 +2544,10 @@ impl SessionBackend {
             .filter_map(|(id, session)| {
                 let entry = by_id.get(&id);
                 if listed.is_some() && entry.is_none() {
+                    return None;
+                }
+                if entry.and_then(|entry| entry.get("live")).and_then(Value::as_bool) == Some(false)
+                {
                     return None;
                 }
                 if let Some(entry) = entry {
@@ -2568,10 +2572,34 @@ impl SessionBackend {
         ids
     }
 
-    fn resolve_omitted_session(&self, request_id: &str, tool: &str) -> Result<String, Envelope> {
-        let live = self.live_owned_session_ids();
+    fn expired_omitted_envelope(&self, request_id: &str) -> Option<Envelope> {
+        let expired = self.expired.lock().unwrap_or_else(|e| e.into_inner());
+        let default_id = default_session_id();
+        if let Some(entry) = expired.get(default_id) {
+            return Some(expired_envelope_for(default_id, request_id, entry));
+        }
+        if expired.len() == 1 {
+            let (id, entry) = expired.iter().next().expect("one expired entry");
+            return Some(expired_envelope_for(id, request_id, entry));
+        }
+        None
+    }
+
+    fn resolve_omitted_session(
+        &self,
+        request_id: &str,
+        tool: &str,
+        restart: Restart,
+    ) -> Result<String, Envelope> {
+        let live = self.live_owned_session_ids(restart);
         match live.as_slice() {
             [only] => Ok(only.clone()),
+            [] => {
+                if let Some(envelope) = self.expired_omitted_envelope(request_id) {
+                    return Err(envelope);
+                }
+                Err(omitted_session_error(request_id, tool, &live))
+            }
             _ => Err(omitted_session_error(request_id, tool, &live)),
         }
     }
@@ -3009,8 +3037,6 @@ fn omitted_session_error(request_id: &str, tool: &str, live: &[String]) -> Envel
                 "reason": reason,
                 "tool": tool,
                 "live_session_ids": live,
-                "sessions": live,
-                "live_sessions": live,
             })),
         Metrics::wall_ms(0),
     )
