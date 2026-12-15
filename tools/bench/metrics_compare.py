@@ -535,7 +535,13 @@ def evaluate_metric(metric_id, base_block, cand_block):
                 out["reasons"].append("%s spread undefined (zero median)" % side)
                 return out
             continue
-        if spread > HARD_SPREAD:
+        abs_spread = (
+            (st["p95"] - st["p5"])
+            if st.get("p95") is not None and st.get("p5") is not None
+            else None
+        )
+        spread_floor = float(policy.get("fail_abs") or 0.0)
+        if spread > HARD_SPREAD and (abs_spread is None or spread_floor <= 0.0 or abs_spread > spread_floor):
             out["verdict"] = "INCONCLUSIVE"
             out["reasons"].append("%s spread %.1f%% > %.0f%% hard cap"
                                   % (side, 100.0 * spread, 100.0 * HARD_SPREAD))
