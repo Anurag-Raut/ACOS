@@ -67,6 +67,7 @@ pub const SESSION_TOOL_NAMES: &[&str] = &[
     "acos_services",
     "acos_service_ctl",
     "acos_annotations",
+    "acos_record",
 ];
 
 /// Identify a command from its wire name (`run-dex`).
@@ -1235,6 +1236,53 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                     "minLength": 1,
                     "maxLength": 128,
                     "description": "`add`: optional idempotency key (max 128 bytes). Repeating it returns the annotation the first `add` stored, with `deduplicated: true`; if that annotation was since deleted or cleared, the reply has `removed: true` and its `id`, and nothing is added. The session remembers the newest 256 keys."
+                }
+            })),
+        ),
+        "acos_record" => (
+            "Record the live screen of the held session off the off-path live-view frame stream. \
+             `action: start` starts a recording (default `max_fps: 10`, cap 30; `scale: 0.5`; \
+             `format: frames|apng|mp4`, default `frames`) and returns a `recording_id`; a second \
+             start while one is active is refused with INVALID_ARGUMENT. Every recording writes \
+             timestamped PNG frames and `manifest.json` under `<session artifacts>/recordings/`; \
+             `format: apng` also encodes an animated PNG in pure Rust, and `format: mp4` encodes a \
+             variable-frame-rate H.264 stream from the manifest timestamps via `ffmpeg` when it is \
+             on PATH (absent ffmpeg is a structured UNSUPPORTED_BACKEND naming ffmpeg). \
+             `action: stop` finalises and returns paths and stats; `action: status` reports the \
+             active recording. Replies always report `frames`, `dropped` (C1 frames the recorder \
+             missed), `duration_ms`, actual `fps`, and `variable_frame_rate: true`; frames are never \
+             duplicated or padded to fake an fps. Limits `max_duration_ms` (default 120000), \
+             `max_frames` (default 3600) and `max_bytes` (default 256 MiB) stop automatically and \
+             report `stop_reason`. Only one recording may run per session.",
+            with_base(json!({
+                "action": {
+                    "type": "string",
+                    "enum": ["start", "stop", "status"],
+                    "description": "`start`, `stop` or `status` (default `status`)."
+                },
+                "max_fps": {
+                    "type": "integer", "minimum": 1, "maximum": 30,
+                    "description": "Frame rate cap for `start` (default 10, cap 30)."
+                },
+                "scale": {
+                    "type": "number", "minimum": 0.05, "maximum": 1.0,
+                    "description": "Downscale factor for `start` (default 0.5)."
+                },
+                "format": {
+                    "type": "string", "enum": ["frames", "apng", "mp4"],
+                    "description": "Output format for `start` (default `frames`): PNG frames + manifest, optional APNG, or optional MP4 via ffmpeg."
+                },
+                "max_duration_ms": {
+                    "type": "integer", "minimum": 1,
+                    "description": "Automatic stop after this many milliseconds (default 120000)."
+                },
+                "max_frames": {
+                    "type": "integer", "minimum": 1,
+                    "description": "Automatic stop after this many frames (default 3600)."
+                },
+                "max_bytes": {
+                    "type": "integer", "minimum": 1,
+                    "description": "Automatic stop after this many bytes of frame PNGs (default 268435456)."
                 }
             })),
         ),

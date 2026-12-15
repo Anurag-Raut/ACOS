@@ -2264,6 +2264,19 @@ lifecycle order is visible). An empty buffer is a valid `pass` with
 * `close` → `pass`, idempotent (`destroyed: true`, `already_absent: false`).
   The CLI's session is process-local; closing it ends the command.
 
+### 18.5b `acos session record start|stop|status` and MCP `acos_record`
+
+`acos session record start [--max-fps N] [--scale F] [--format frames|apng|mp4]
+[--max-duration-ms N] [--max-frames N] [--max-bytes N]`, `stop` and `status`
+drive a live session's recorder through the daemon; the MCP tool `acos_record`
+takes the same `action` and optional fields. One recording per session; output
+is timestamped PNG frames plus `manifest.json` under the session artifacts,
+with optional pure-Rust APNG and ffmpeg-backed variable-frame-rate MP4 (absent
+ffmpeg is a structured `UNSUPPORTED_BACKEND` naming ffmpeg). Replies report
+`frames`, `dropped`, `duration_ms`, actual `fps`, `variable_frame_rate: true`
+and `stop_reason`, plus paths. Resource limits `max_duration_ms` (120000),
+`max_frames` (3600) and `max_bytes` (256 MiB) stop a recording automatically.
+
 ### 18.6 MCP tools (in-process sessions)
 
 The default `acos-mcp` binary installs `SessionBackend`, which wraps
@@ -2283,6 +2296,7 @@ tools hold their state across `tools/call` requests:
 | `acos_status` | — | launched/stage/frames |
 | `acos_reset` | `reset` | recreate task state |
 | `acos_destroy` | `destroy` | drop the session |
+| `acos_record` | — | screen recording start/stop/status (off the live-view stream) |
 
 Sessions are created lazily: an `observe`/`status`/`logs`/`action` on an unknown
 `base.session_id` creates a fresh un-launched session (so `observe` returns
