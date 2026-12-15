@@ -18,7 +18,8 @@ use acos_protocol::assertion::{
 use acos_protocol::commands::Point;
 use acos_protocol::events::{Event, EventBody};
 use acos_protocol::scenario::{
-    Expectation, ExpectedError, Scenario, ServiceCtlStep, Step, StepRef, StepSettle, SwipeDirection,
+    Expectation, ExpectedError, RecordStep, Scenario, ServiceCtlStep, Step, StepRef, StepSettle,
+    SwipeDirection,
 };
 use acos_protocol::ui::Bounds;
 use acos_protocol::verdict::{
@@ -2113,6 +2114,7 @@ fn execute_step(
             "call_activity_method requires an injected debug hook that this build does not provide",
         ),
         StepRef::ServiceCtl(ctl) => service_ctl_step(backend, ctl),
+        StepRef::Record(record) => record_step(backend, record),
         StepRef::DevServer(dev) => dev_server_step(backend, dev_host, dev),
         StepRef::AssertJsError(assertion) => {
             capabilities_used.insert(Capability::Logs.as_str().to_string());
@@ -2858,6 +2860,57 @@ fn js_error_step(
         );
     }
     exec
+}
+
+fn record_step(backend: &mut dyn Backend, record: &RecordStep) -> StepExec {
+    let request = record.to_request_json();
+    match backend.screen_record(request) {
+        Ok(reply) => {
+            let mismatch = record
+                .expect
+                .as_ref()
+                .and_then(|expected| json_subset(expected, &reply));
+            let mut exec = StepExec::pass();
+            if let Some(path) = &mismatch {
+                exec.status = Status::Fail;
+                exec.error = Some(
+                    ProtocolError::new(
+                        ErrorCode::AssertionFailed,
+                        format!(
+                            "record {}: the reply does not match `expect` at {path}",
+                            record.action.as_str()
+                        ),
+                    )
+                    .with_hint(
+                        "The reply is the recording evidence; compare it with `expect` (a JSON subset).",
+                    ),
+                );
+            }
+            exec.assertions
+                .push(acos_protocol::assertion::AssertionResult {
+                    kind: "record".to_string(),
+                    passed: mismatch.is_none(),
+                    expected: record.expect.clone().or_else(|| {
+                        Some(serde_json::json!({"action": record.action.as_str()}))
+                    }),
+                    actual: Some(reply),
+                    diff: mismatch.as_ref().map(|path| {
+                        acos_protocol::assertion::AssertionDiff {
+                            expected: record.expect.clone().unwrap_or(serde_json::Value::Null),
+                            actual: serde_json::Value::Null,
+                            path: Some(path.clone()),
+                            detail: Some(
+                                "the reply does not contain the expected JSON subset".to_string(),
+                            ),
+                        }
+                    }),
+                    matched_node_ids: Vec::new(),
+                    message: Some(format!("record {}", record.action.as_str())),
+                });
+            exec
+        }
+        Err(error) => StepExec::backend_error(&error, backend.id(), "record"),
+    }
 }
 
 /// ADR-0029 item 4: one `service_ctl` step (attach/detach/control).

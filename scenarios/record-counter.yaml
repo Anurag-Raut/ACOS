@@ -1,0 +1,30 @@
+version: 1
+name: record-counter
+description: Record the counter screen while tapping Increment three times and stop the recording.
+app: fixtures/build/apps/counter.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+expectation: pass
+budgets: {memory_mib: 512, wall_ms: 120000}
+steps:
+  - launch: {activity: dev.acos.fixtures.counter/.MainActivity, clear_state: true}
+  - wait_for: {selector: {id: count}, timeout_ms: 5000}
+  - record: {action: start, max_fps: 10, scale: 0.5, format: frames}
+  - tap: {selector: {id: inc}, expect_change: true}
+  - assert_text: {selector: {id: count}, text: {exact: "1"}}
+  - tap: {selector: {id: inc}, expect_change: true}
+  - assert_text: {selector: {id: count}, text: {exact: "2"}}
+  - tap: {selector: {id: inc}, expect_change: true}
+  - assert_text: {selector: {id: count}, text: {exact: "3"}}
+  - record:
+      action: stop
+      expect:
+        active: false
+        stopped: true
+        variable_frame_rate: true
+        stop_reason: stopped
+  - assert_no_crash: {}

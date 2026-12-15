@@ -183,6 +183,9 @@ pub struct Step {
     /// Capture a frame into the artifacts directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture: Option<CaptureStep>,
+    /// Start or stop a screen recording.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<RecordStep>,
     /// Reset session/app/data state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset: Option<ResetStep>,
@@ -291,6 +294,8 @@ pub enum StepRef<'a> {
     AssertRegion(&'a RegionAssertion),
     /// See [`Step::capture`].
     Capture(&'a CaptureStep),
+    /// See [`Step::record`].
+    Record(&'a RecordStep),
     /// See [`Step::reset`].
     Reset(&'a ResetStep),
     /// See [`Step::set_network`].
@@ -341,6 +346,7 @@ impl StepRef<'_> {
             StepRef::AssertScreenshot(_) => "assert_screenshot",
             StepRef::AssertRegion(_) => "assert_region",
             StepRef::Capture(_) => "capture",
+            StepRef::Record(_) => "record",
             StepRef::Reset(_) => "reset",
             StepRef::SetNetwork(_) => "set_network",
             StepRef::SetPermission(_) => "set_permission",
@@ -381,6 +387,7 @@ impl Step {
             self.assert_screenshot.is_some(),
             self.assert_region.is_some(),
             self.capture.is_some(),
+            self.record.is_some(),
             self.reset.is_some(),
             self.set_network.is_some(),
             self.set_permission.is_some(),
@@ -466,6 +473,9 @@ impl Step {
         }
         if self.capture.is_some() {
             return self.capture.as_ref().map(StepRef::Capture);
+        }
+        if self.record.is_some() {
+            return self.record.as_ref().map(StepRef::Record);
         }
         if self.reset.is_some() {
             return self.reset.as_ref().map(StepRef::Reset);
@@ -909,6 +919,85 @@ pub struct CaptureStep {
     /// Require a fresh frame.
     #[serde(default = "default_true")]
     pub fresh: bool,
+}
+
+/// `record`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RecordStep {
+    /// `start`, `stop` or `status`.
+    pub action: RecordAction,
+    /// Maximum frames per second (1..=30).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_fps: Option<u32>,
+    /// Downscale factor (0.05..=1.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f32>,
+    /// Output format: `frames`, `apng` or `mp4`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    /// Automatic stop after this many milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_duration_ms: Option<u64>,
+    /// Automatic stop after this many frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_frames: Option<u64>,
+    /// Automatic stop after this many bytes of frame PNGs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+    /// Optional JSON subset the reply must contain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<Value>,
+}
+
+/// Recording action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum RecordAction {
+    /// Start recording.
+    Start,
+    /// Stop and finalize the recording.
+    Stop,
+    /// Report recording status.
+    Status,
+}
+
+impl RecordStep {
+    /// The request object for the session recording verb.
+    pub fn to_request_json(&self) -> Value {
+        let mut doc = serde_json::Map::new();
+        doc.insert("action".to_string(), Value::String(self.action.as_str().to_string()));
+        if let Some(value) = self.max_fps {
+            doc.insert("max_fps".to_string(), Value::from(value));
+        }
+        if let Some(value) = self.scale {
+            doc.insert("scale".to_string(), Value::from(value));
+        }
+        if let Some(value) = &self.format {
+            doc.insert("format".to_string(), Value::String(value.clone()));
+        }
+        if let Some(value) = self.max_duration_ms {
+            doc.insert("max_duration_ms".to_string(), Value::from(value));
+        }
+        if let Some(value) = self.max_frames {
+            doc.insert("max_frames".to_string(), Value::from(value));
+        }
+        if let Some(value) = self.max_bytes {
+            doc.insert("max_bytes".to_string(), Value::from(value));
+        }
+        Value::Object(doc)
+    }
+}
+
+impl RecordAction {
+    /// Lowercase wire name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Status => "status",
+        }
+    }
 }
 
 /// `reset`.
@@ -2615,6 +2704,35 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                             capture.name
                         ),
                     );
+                }
+            }
+            StepRef::Record(record) => {
+                if let Some(fps) = record.max_fps {
+                    if !(1..=30).contains(&fps) {
+                        v.push(format!("{path}.max_fps"), "max_fps must be in 1..=30");
+                    }
+                }
+                if let Some(scale) = record.scale {
+                    if !scale.is_finite() || !(0.05..=1.0).contains(&scale) {
+                        v.push(format!("{path}.scale"), "scale must be in 0.05..=1.0");
+                    }
+                }
+                if let Some(format) = &record.format {
+                    if !matches!(format.as_str(), "frames" | "apng" | "mp4") {
+                        v.push(
+                            format!("{path}.format"),
+                            "format must be one of frames, apng, mp4",
+                        );
+                    }
+                }
+                for (name, value) in [
+                    ("max_duration_ms", record.max_duration_ms),
+                    ("max_frames", record.max_frames),
+                    ("max_bytes", record.max_bytes),
+                ] {
+                    if value == Some(0) {
+                        v.push(format!("{path}.{name}"), format!("{name} must be > 0"));
+                    }
                 }
             }
             StepRef::Reset(reset) => {

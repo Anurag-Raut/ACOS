@@ -231,6 +231,7 @@ pub struct ArtSession {
     /// VIEW1a: the live-view stream socket the ready line reported
     /// (`docs/LIVE_VIEW.md`); `None` when the launcher could not bind one.
     stream_socket: Option<PathBuf>,
+    recorder: crate::engine::record::SessionRecorder,
     /// Whether this session has an installed `CATEGORY_HOME` activity.
     has_home: Option<bool>,
     /// The newest *bound* frame seen (tree and, when the reply carried one,
@@ -2522,6 +2523,7 @@ impl ArtSession {
             module_rows: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             boot_image: None,
             stream_socket: None,
+            recorder: Default::default(),
             has_home: None,
             cached: None,
             last_pixel: None,
@@ -2953,6 +2955,14 @@ impl ArtSession {
     #[must_use]
     pub fn stream_socket(&self) -> Option<&Path> {
         self.stream_socket.as_deref()
+    }
+
+    pub fn record_action(&mut self, args: &serde_json::Value) -> Result<serde_json::Value, BackendError> {
+        let stream = self.stream_socket.clone();
+        let artifacts = self.artifacts.clone();
+        let session_id = self.session_id.clone();
+        self.recorder
+            .action(args, stream.as_deref(), &artifacts, &session_id)
     }
 
     /// Whether this session has an installed `CATEGORY_HOME` activity.
@@ -4841,6 +4851,7 @@ impl ArtSession {
     /// Stop the guest and prove its whole process group is gone. Shared by
     /// `close` and `reset` (the latter relaunches in a fresh process).
     fn shutdown(&mut self) -> Result<(), BackendError> {
+        self.recorder.stop_on_close();
         let started = Instant::now();
         if let Some(stdin) = self.stdin.as_mut() {
             let _ = writeln!(stdin, "{}", serde_json::json!({"cmd":"close"}));
@@ -6254,6 +6265,10 @@ impl SessionBackend for ArtSession {
         ArtSession::service_op(self, request)
     }
 
+    fn screen_record(&mut self, request: serde_json::Value) -> Result<serde_json::Value, BackendError> {
+        ArtSession::record_action(self, &request)
+    }
+
     /// The live module rows, so a verdict cites the session's final module
     /// state (a detached module's honest row) instead of the launch snapshot.
     fn module_rows_handle(
@@ -7490,6 +7505,10 @@ impl SessionBackend for DeferredArtSession {
 
     fn reset(&mut self, scope: ResetScope) -> Result<(), BackendError> {
         self.ensure_started()?.reset(scope)
+    }
+
+    fn screen_record(&mut self, request: serde_json::Value) -> Result<serde_json::Value, BackendError> {
+        self.ensure_started()?.screen_record(request)
     }
 
     fn close(&mut self) -> Result<(), BackendError> {

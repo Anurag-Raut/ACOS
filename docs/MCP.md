@@ -553,6 +553,7 @@ server.
 | `acos_services` | server | - | `native-runtime` | `op` |
 | `acos_service_ctl` | server | - | `native-runtime` | `module`, `op` |
 | `acos_annotations` | server | - | `native-runtime` | - |
+| `acos_record` | server | - | `native-runtime` | - |
 <!-- ACOS_TOOLS_END -->
 
 Regenerate the block with `cargo run -p acos-mcp --example gen-tools-docs`.
@@ -623,7 +624,8 @@ idempotent (`reused_live_session:true`, `relaunch:false`) unless `replace:true`
 restarts the task (`relaunch:true`); `acos_status` reports `launched:false` +
 `reason:"task_finished"` once the last activity is gone;
 `acos_observe_tree`/`acos_tap`/`acos_key`/`acos_text`/`acos_swipe`/`acos_logs`/`acos_status`
-drive it; and `acos_doctor` runs the `acos doctor --json` host preflight (Android
+drive it; `acos_record` records the live screen (`action: start|stop|status`,
+`format: frames|apng|mp4`, `max_fps`, `scale`, resource limits; see below); and `acos_doctor` runs the `acos doctor --json` host preflight (Android
 SDK/build-tools, `android.jar`, JDK, workspace helper, debug keystore,
 boot-classpath cache, host memory) and returns each failing check's `fix`.
 
