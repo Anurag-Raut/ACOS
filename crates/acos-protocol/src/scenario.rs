@@ -2813,13 +2813,18 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                         );
                     }
                 }
-                for (name, value) in [
-                    ("max_duration_ms", record.max_duration_ms),
-                    ("max_frames", record.max_frames),
-                    ("max_bytes", record.max_bytes),
+                for (name, value, cap) in [
+                    ("max_duration_ms", record.max_duration_ms, 120_000u64),
+                    ("max_frames", record.max_frames, 3600u64),
+                    ("max_bytes", record.max_bytes, 268_435_456u64),
                 ] {
-                    if value == Some(0) {
-                        v.push(format!("{path}.{name}"), format!("{name} must be > 0"));
+                    if let Some(value) = value {
+                        if value == 0 || value > cap {
+                            v.push(
+                                format!("{path}.{name}"),
+                                format!("{name} must be in 1..={cap}"),
+                            );
+                        }
                     }
                 }
             }

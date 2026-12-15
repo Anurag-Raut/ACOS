@@ -1305,16 +1305,16 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                     "description": "Output format for `start` (default `frames`): PNG frames + manifest, optional APNG, or optional MP4 via ffmpeg."
                 },
                 "max_duration_ms": {
-                    "type": "integer", "minimum": 1,
-                    "description": "Automatic stop after this many milliseconds (default 120000)."
+                    "type": "integer", "minimum": 1, "maximum": 120000,
+                    "description": "Automatic stop after this many milliseconds (default 120000, hard maximum 120000)."
                 },
                 "max_frames": {
-                    "type": "integer", "minimum": 1,
-                    "description": "Automatic stop after this many frames (default 3600)."
+                    "type": "integer", "minimum": 1, "maximum": 3600,
+                    "description": "Automatic stop after this many frames (default 3600, hard maximum 3600)."
                 },
                 "max_bytes": {
-                    "type": "integer", "minimum": 1,
-                    "description": "Automatic stop after this many bytes of frame PNGs (default 268435456)."
+                    "type": "integer", "minimum": 1, "maximum": 268435456,
+                    "description": "Automatic stop after this many bytes of frame PNGs (default 268435456, hard maximum 268435456)."
                 }
             })),
         ),

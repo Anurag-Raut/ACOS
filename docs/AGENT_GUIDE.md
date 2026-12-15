@@ -89,9 +89,15 @@ writes timestamped PNG frames and `manifest.json` (ordered `frame_seq`,
 `format: mp4` adds a variable-frame-rate H.264 MP4 through `ffmpeg` when it is
 on `PATH` (absent ffmpeg is `UNSUPPORTED_BACKEND` naming ffmpeg; frames and APNG
 still work). Only one recording runs per session (a second `start` is
-`INVALID_ARGUMENT`); `max_duration_ms` (120000), `max_frames` (3600) and
-`max_bytes` (256 MiB) stop automatically and report `stop_reason`. Frames are
-never duplicated or padded to fake an fps. CLI:
+`INVALID_ARGUMENT`); `max_duration_ms`, `max_frames` and `max_bytes` stop
+automatically and report `stop_reason`, with hard caps of 120000 ms, 3600
+frames and 256 MiB (larger values are `INVALID_ARGUMENT`). APNG requires one
+frame size; a size change (for example a `FLAG_SECURE` placeholder or rotation)
+is an honest structured error while the PNG frames and manifest are kept (use
+`frames` or `mp4` for such recordings). `dropped` counts observed C1 `frame_seq`
+gaps between recorded frames; drops after the last received frame are not
+observable from the stream. Frames are never duplicated or padded to fake an
+fps. CLI:
 `acos session record start|stop|status [--session ID] [--format frames|apng|mp4]
 [--max-fps 10] [--scale 0.5] --json`; scenario steps:
 `record: {action: start, ...}` and `record: {action: stop}`.
@@ -1473,9 +1479,13 @@ Two session-specific hints worth memorising:
   with `UNSUPPORTED_BACKEND` naming `ffmpeg` when `ffmpeg` is not on `PATH`).
   `frames`, `dropped`, `duration_ms`, actual `fps` and
   `variable_frame_rate: true` are always reported; frames are never duplicated.
-  One recording per session; bounded by `max_duration_ms` (default 120000),
-  `max_frames` (default 3600) and `max_bytes` (default 256 MiB). No recording
-  attached means no live-view subscriber and zero added work on the frame path.
+  One recording per session; bounded by `max_duration_ms` (default and maximum
+  120000), `max_frames` (default and maximum 3600) and `max_bytes` (default and
+  maximum 256 MiB). APNG refuses mixed frame sizes with an honest structured
+  error and keeps the PNG frames and manifest. `dropped` counts observed C1
+  `frame_seq` gaps between recorded frames; drops after the last received frame
+  are not observable from the stream. No recording attached means no live-view
+  subscriber and zero added work on the frame path.
 * **Live view (`acos view`) is interactive for normal sessions, watch-only for verify runs, and zero-cost when unused (ADR-0027 + ADR-0033).** A live
   session publishes a registry entry (`$XDG_RUNTIME_DIR/acos/live/`, using
   `device_name` when supplied to `acos_launch` / `acos launch --device-name`)

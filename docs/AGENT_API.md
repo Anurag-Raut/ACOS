@@ -2283,8 +2283,13 @@ is timestamped PNG frames plus `manifest.json` under the session artifacts,
 with optional pure-Rust APNG and ffmpeg-backed variable-frame-rate MP4 (absent
 ffmpeg is a structured `UNSUPPORTED_BACKEND` naming ffmpeg). Replies report
 `frames`, `dropped`, `duration_ms`, actual `fps`, `variable_frame_rate: true`
-and `stop_reason`, plus paths. Resource limits `max_duration_ms` (120000),
-`max_frames` (3600) and `max_bytes` (256 MiB) stop a recording automatically.
+and `stop_reason`, plus paths. Resource limits `max_duration_ms` (default and
+hard cap 120000), `max_frames` (default and hard cap 3600) and `max_bytes`
+(default and hard cap 256 MiB) stop a recording automatically; larger values
+are `INVALID_ARGUMENT`. `dropped` counts observed C1 `frame_seq` gaps between
+recorded frames (drops after the last received frame are not observable from
+the stream). APNG requires one frame size; a size change returns a structured
+error while the PNG frames and manifest are kept.
 
 ### 18.6 MCP tools (in-process sessions)
 
