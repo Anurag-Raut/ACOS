@@ -200,7 +200,7 @@ struct State {
 /// returns a whole guide section (or, with `topic: "all"`, the whole guide)
 /// when an agent asks for it. Bounding that would break the one request whose
 /// purpose is the text, so those keys are exempt.
-const EXEMPT_PATHS: &[&str] = &["/result/guide", "/result/markdown"];
+const EXEMPT_PATHS: &[&str] = &["/result/guide", "/result/markdown", "/result/text"];
 
 fn walk(value: &Value, path: &str, state: &mut State) -> Value {
     match value {

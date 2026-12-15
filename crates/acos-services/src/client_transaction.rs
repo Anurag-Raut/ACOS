@@ -701,6 +701,13 @@ pub fn client_transaction(
 /// for *both* paths, not a launch-only one.)
 #[must_use]
 pub fn process_configuration() -> Parcelable {
+    process_configuration_with_ui_mode(
+        crate::declared::UI_MODE_TYPE_NORMAL | crate::declared::UI_MODE_NIGHT_NO,
+    )
+}
+
+#[must_use]
+pub fn process_configuration_with_ui_mode(ui_mode: i32) -> Parcelable {
     let (density_dpi, width_dp, height_dp) = match crate::display::display_override() {
         Some(o) => (o.density_dpi, o.screen_width_dp(), o.screen_height_dp()),
         None => (420, 411, 842),
@@ -742,7 +749,7 @@ pub fn process_configuration() -> Parcelable {
             Value::Int(1),             // orientation (PORTRAIT — bind_app sets it)
             Value::Int(0x40),          // screenLayout: LAYOUTDIR_LTR, set by setLocales
             Value::Int(0),             // colorMode
-            Value::Int(0),             // uiMode
+            Value::Int(ui_mode),
             Value::Int(width_dp),      // screenWidthDp
             Value::Int(height_dp),     // screenHeightDp
             Value::Int(width_dp),      // smallestScreenWidthDp
@@ -1051,7 +1058,16 @@ impl AtmsState {
         activity: &PmsActivityInfo,
         activity_token: BinderId,
     ) -> Result<Parcelable> {
-        let config = process_configuration();
+        let ui_mode = self.uimode.as_ref().map_or_else(
+            || crate::declared::UI_MODE_TYPE_NORMAL | crate::declared::UI_MODE_NIGHT_NO,
+            |state| {
+                state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .ui_mode()
+            },
+        );
+        let config = process_configuration_with_ui_mode(ui_mode);
         let item = LaunchActivity::plain(
             intent(&launch.intent)?,
             launched_activity_info(app, activity),
