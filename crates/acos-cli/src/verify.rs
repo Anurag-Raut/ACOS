@@ -184,44 +184,46 @@ pub fn run(args: VerifyArgs) -> ExitCode {
     // and needs `--overwrite`.
     let overwrite = args.overwrite || args.artifacts.is_none();
 
-    // A run owns its artifacts directory (FB4). Claim it **before** any session,
-    // step or frame is written: a directory another run owns is refused with a
-    // structured INVALID_ARGUMENT naming that run (`--overwrite` is the explicit
-    // opt-in to replace it). This is one funnel for every front door: the CLI,
-    // `acos serve`'s delegated tools and MCP `acos_verify` (which spawns this
-    // command).
-    let started_at = acos_verify::clock::rfc3339_from_unix_ms(
-        std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0),
-    );
-    let marker = RunMarker::new(
-        request_id.clone(),
-        started_at,
-        scenario.display().to_string(),
-        args.apk
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_default(),
-        env!("CARGO_PKG_VERSION"),
-    );
-    if let Err(error) = acos_protocol::artifacts::claim_run_dir(&artifacts, &marker, overwrite) {
-        let envelope = Envelope::failure(
-            request_id,
-            ProtocolBackend::AcosNative,
-            Fidelity::StaticAnalysis,
-            error,
-            Metrics::wall_ms(0),
-        );
-        // `finish_run` must not try to write into the directory it just refused,
-        // so report through the same printer with the claimed path only.
-        return finish(
-            &crate::trust::stamp_envelope(&envelope, None),
-            &args,
-            &artifacts,
-        );
-    }
+    let apk_override = args
+        .apk
+        .as_ref()
+        .map(|path| acos_protocol::provenance::absolute(path))
+        .map(|path| path.display().to_string());
+    let parsed_scenario = match acos_protocol::scenario::Scenario::load_with_apk(
+        &scenario,
+        apk_override.as_deref(),
+    ) {
+        Ok(scenario) => scenario,
+        Err(validation) => {
+            let envelope = Envelope::failure(
+                request_id,
+                ProtocolBackend::AcosNative,
+                Fidelity::StaticAnalysis,
+                ProtocolError::new(
+                    ErrorCode::InvalidScenario,
+                    format!(
+                        "{} is not a valid scenario: {} error(s)",
+                        scenario.display(),
+                        validation.errors.len()
+                    ),
+                )
+                .with_hint(
+                    "Fix every path in `details.errors`; do not weaken runtime validation to accept it.",
+                )
+                .with_details(serde_json::json!({
+                    "scenario": scenario.display().to_string(),
+                    "errors": validation.errors,
+                    "warnings": validation.warnings,
+                })),
+                Metrics::wall_ms(0),
+            );
+            return finish(
+                &crate::trust::stamp_envelope(&envelope, None),
+                &args,
+                &artifacts,
+            );
+        }
+    };
 
     // F10: `--flag` values are deterministic NAME=VALUE metadata recorded in
     // the reproducer, not options. A malformed one is a structured
@@ -384,16 +386,10 @@ pub fn run(args: VerifyArgs) -> ExitCode {
         },
     };
 
-    // P12: the session animation choice (CLI overrides the scenario). The
-    // scenario is parsed here too because the CLI's `scenario` is still a path;
-    // the verifier parses it again for its own validation.
-    let scenario_animations = acos_protocol::scenario::Scenario::load(&scenario)
-        .ok()
-        .and_then(|scenario| scenario.animations);
     let animations: &'static str = match args
         .animations
         .as_deref()
-        .or(scenario_animations.as_deref())
+        .or(parsed_scenario.animations.as_deref())
     {
         None => "on",
         Some(value) => match value.trim().to_ascii_lowercase().as_str() {
@@ -436,10 +432,7 @@ pub fn run(args: VerifyArgs) -> ExitCode {
     // the guest, the WMS shim and the verifier's frame metadata all agree.
     // Without this, a `carve` scenario would inherit the `report` default and
     // its negative assertion could pass for the wrong model (a false pass).
-    let scenario_insets = acos_protocol::scenario::Scenario::load(&scenario)
-        .ok()
-        .and_then(|scenario| scenario.insets);
-    let requested_insets = args.insets.clone().or(scenario_insets);
+    let requested_insets = args.insets.clone().or(parsed_scenario.insets.clone());
     let insets_owned: String = match requested_insets {
         Some(value) => match value.trim().to_ascii_lowercase().as_str() {
             "carve" => "carve".to_string(),
@@ -529,23 +522,17 @@ pub fn run(args: VerifyArgs) -> ExitCode {
     // ADR-0029 item 4: the scenario's `services:` block is applied at launch,
     // through the same validated spec path the launch request uses. A module
     // the engine cannot attach is a refusal here, before a guest exists.
-    let scenario_services: Vec<serde_json::Value> =
-        acos_protocol::scenario::Scenario::load(&scenario)
-            .ok()
-            .map(|scenario| {
-                scenario
-                    .services
-                    .iter()
-                    .map(|service| {
-                        serde_json::json!({
-                            "id": service.id,
-                            "profile": service.profile,
-                            "config": service.config,
-                        })
-                    })
-                    .collect()
+    let scenario_services: Vec<serde_json::Value> = parsed_scenario
+        .services
+        .iter()
+        .map(|service| {
+            serde_json::json!({
+                "id": service.id,
+                "profile": service.profile,
+                "config": service.config,
             })
-            .unwrap_or_default();
+        })
+        .collect();
     let mut validated_services = Vec::new();
     for service in &scenario_services {
         match acos_services::module::ModuleSpec::from_json(service) {
@@ -600,26 +587,131 @@ pub fn run(args: VerifyArgs) -> ExitCode {
         native: args.native,
     };
 
-    let native = args.reference.is_none() && crate::native_launch::native_requested(args.native);
-    if native {
-        let path = args.apk.clone().unwrap_or_else(|| scenario.clone());
-        let apk = match crate::verify::resolve_apk(&path, &scenario) {
-            Ok(apk) => apk,
-            Err(code) => {
+    let resolve_path = args.apk.clone().unwrap_or_else(|| scenario.clone());
+    let resolved_apk = match resolve_apk(&resolve_path, &scenario) {
+        Ok(apk) => apk,
+        Err(code) => {
+            let envelope = Envelope::failure(
+                request_id,
+                ProtocolBackend::AcosNative,
+                Fidelity::StaticAnalysis,
+                code,
+                Metrics::wall_ms(0),
+            );
+            return finish_run(&envelope, &args, &artifacts, Some(trust));
+        }
+    };
+    let extra_apks = if engine == Engine::Art {
+        match resolve_extra_apks(&scenario, &parsed_scenario) {
+            Ok(paths) => paths,
+            Err(error) => {
                 let envelope = Envelope::failure(
                     request_id,
                     ProtocolBackend::AcosNative,
                     Fidelity::StaticAnalysis,
-                    code,
+                    error,
                     Metrics::wall_ms(0),
                 );
                 return finish_run(&envelope, &args, &artifacts, Some(trust));
             }
-        };
+        }
+    } else {
+        Vec::new()
+    };
+    let idle_kill_seconds = if engine == Engine::Art {
+        match resolve_idle_kill_seconds(&scenario, &parsed_scenario) {
+            Ok(value) => value,
+            Err(error) => {
+                let envelope = Envelope::failure(
+                    request_id,
+                    ProtocolBackend::AcosNative,
+                    Fidelity::StaticAnalysis,
+                    error,
+                    Metrics::wall_ms(0),
+                );
+                return finish_run(&envelope, &args, &artifacts, Some(trust));
+            }
+        }
+    } else {
+        None
+    };
+    let launch_intent = if engine == Engine::Art {
+        match resolve_launch_intent(&scenario, &parsed_scenario) {
+            Ok(intent) => {
+                if intent.unsupported_extra().is_some() {
+                    acos_protocol::LaunchIntent::default()
+                } else {
+                    intent
+                }
+            }
+            Err(error) => {
+                let envelope = Envelope::failure(
+                    request_id,
+                    ProtocolBackend::AcosNative,
+                    Fidelity::StaticAnalysis,
+                    error,
+                    Metrics::wall_ms(0),
+                );
+                return finish_run(&envelope, &args, &artifacts, Some(trust));
+            }
+        }
+    } else {
+        acos_protocol::LaunchIntent::default()
+    };
+
+    if !resolved_apk.is_file() {
+        let envelope = Envelope::failure(
+            request_id,
+            ProtocolBackend::AcosNative,
+            Fidelity::StaticAnalysis,
+            ProtocolError::new(
+                ErrorCode::ApkIo,
+                format!("APK not found: {}", resolved_apk.display()),
+            )
+            .with_hint("Pass `--apk <path>` or fix the scenario `app` field.")
+            .with_details(serde_json::json!({"apk": resolved_apk.display().to_string()})),
+            Metrics::wall_ms(0),
+        );
+        return finish_run(&envelope, &args, &artifacts, Some(trust));
+    }
+
+    let started_at = acos_verify::clock::rfc3339_from_unix_ms(
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0),
+    );
+    let marker = RunMarker::new(
+        request_id.clone(),
+        started_at,
+        scenario.display().to_string(),
+        args.apk
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default(),
+        env!("CARGO_PKG_VERSION"),
+    );
+    if let Err(error) = acos_protocol::artifacts::claim_run_dir(&artifacts, &marker, overwrite) {
+        let envelope = Envelope::failure(
+            request_id,
+            ProtocolBackend::AcosNative,
+            Fidelity::StaticAnalysis,
+            error,
+            Metrics::wall_ms(0),
+        );
+        return finish(
+            &crate::trust::stamp_envelope(&envelope, None),
+            &args,
+            &artifacts,
+        );
+    }
+
+    let native = args.reference.is_none() && crate::native_launch::native_requested(args.native);
+    if native {
         // The verifier must still be able to write its evidence directory, so
         // that path is added to the confinement's writable root explicitly.
         if let Err(error) = crate::native_launch::confine_native_launch_with_writable(
-            &apk,
+            &resolved_apk,
             Some(&artifacts),
             Some(&scenario),
         ) {
@@ -687,77 +779,6 @@ pub fn run(args: VerifyArgs) -> ExitCode {
             EngineBackend::native(native_backend)
         }
         Engine::Art => {
-            let path = args.apk.clone().unwrap_or_else(|| scenario.clone());
-            let apk = match resolve_apk(&path, &scenario) {
-                Ok(apk) => apk,
-                Err(code) => {
-                    let envelope = Envelope::failure(
-                        request_id,
-                        ProtocolBackend::AcosNative,
-                        Fidelity::StaticAnalysis,
-                        code,
-                        Metrics::wall_ms(0),
-                    );
-                    return finish_run(&envelope, &args, &artifacts, Some(trust));
-                }
-            };
-            // MPROC1: the scenario's `extra_apks` (or none). A path that does
-            // not resolve is a structured `APK_IO`/`INVALID_SCENARIO` failure
-            // before any guest starts, never a silently smaller package set.
-            let extra_apks = match resolve_extra_apks(&scenario) {
-                Ok(paths) => paths,
-                Err(error) => {
-                    let envelope = Envelope::failure(
-                        request_id,
-                        ProtocolBackend::AcosNative,
-                        Fidelity::StaticAnalysis,
-                        error,
-                        Metrics::wall_ms(0),
-                    );
-                    return finish_run(&envelope, &args, &artifacts, Some(trust));
-                }
-            };
-            // MPROC7: the scenario's launch-time idle kill, for the same reason:
-            // the launcher owns the timer, so it must be known before the guest
-            // starts.
-            let idle_kill_seconds = match resolve_idle_kill_seconds(&scenario) {
-                Ok(value) => value,
-                Err(error) => {
-                    let envelope = Envelope::failure(
-                        request_id,
-                        ProtocolBackend::AcosNative,
-                        Fidelity::StaticAnalysis,
-                        error,
-                        Metrics::wall_ms(0),
-                    );
-                    return finish_run(&envelope, &args, &artifacts, Some(trust));
-                }
-            };
-            // LAUNCHEXTRAS: the launch Intent is resolved before the guest, for
-            // the same reason as the idle kill: the launcher owns the first
-            // launch, so a scenario's `intent_action`/`data`/`extras` must be
-            // known before it starts. A `Parcelable` extra starts no guest with
-            // an incomplete Intent; the launch step refuses it by name (its
-            // status stays `unsupported`, which is what the scenario declares).
-            let launch_intent = match resolve_launch_intent(&scenario) {
-                Ok(intent) => {
-                    if intent.unsupported_extra().is_some() {
-                        acos_protocol::LaunchIntent::default()
-                    } else {
-                        intent
-                    }
-                }
-                Err(error) => {
-                    let envelope = Envelope::failure(
-                        request_id,
-                        ProtocolBackend::AcosNative,
-                        Fidelity::StaticAnalysis,
-                        error,
-                        Metrics::wall_ms(0),
-                    );
-                    return finish_run(&envelope, &args, &artifacts, Some(trust));
-                }
-            };
             // ZPROD3: a `verify` run uses the same engine path as `acos serve`.
             // With `ACOS_ART_ZYGOTE=on` that means a persistent-zygote child
             // (`start_with_zygote`); with the flag off the host is disabled and
@@ -808,7 +829,7 @@ pub fn run(args: VerifyArgs) -> ExitCode {
                     );
                 }
             };
-            if scenario_starts_dev_server_before_launch(&scenario) {
+            if scenario_starts_dev_server_before_launch(&parsed_scenario) {
                 let registry = verify_live_registry.clone();
                 let sid_slot = Arc::clone(&verify_live_session_id);
                 let on_started = Box::new(move |session: &crate::engine::art::ArtSession| {
@@ -816,7 +837,7 @@ pub fn run(args: VerifyArgs) -> ExitCode {
                 }) as Box<dyn FnOnce(&crate::engine::art::ArtSession) + Send>;
                 let (deferred, meta) = crate::engine::art::DeferredArtSession::new(
                     crate::engine::art::DeferredArtStart {
-                        apk,
+                        apk: resolved_apk,
                         extra_apks,
                         artifacts: artifacts.clone(),
                         animations: animations.to_string(),
@@ -828,14 +849,14 @@ pub fn run(args: VerifyArgs) -> ExitCode {
                         services: validated_services.clone(),
                         intent: launch_intent,
                         on_started: Some(on_started),
-                        rn_debug_http_host: scenario_debug_http_host(&scenario),
+                        rn_debug_http_host: debug_http_host_of(&parsed_scenario),
                     },
                 );
                 deferred_art_meta = Some(meta);
                 EngineBackend::session(Box::new(deferred))
             } else {
                 match crate::engine::art::ArtSession::start_with_apks_and_session(
-                    &apk,
+                    &resolved_apk,
                     &extra_apks,
                     &artifacts,
                     animations,
@@ -961,10 +982,7 @@ pub fn run(args: VerifyArgs) -> ExitCode {
 
 /// METRO3b: true when the scenario starts a host dev server before its first
 /// `launch` step. Used to defer ART session boot until `launch` runs.
-fn scenario_starts_dev_server_before_launch(scenario_path: &Path) -> bool {
-    let Ok(parsed) = acos_protocol::scenario::Scenario::load(scenario_path) else {
-        return false;
-    };
+fn scenario_starts_dev_server_before_launch(parsed: &acos_protocol::scenario::Scenario) -> bool {
     for step in &parsed.steps {
         if let Some(dev) = &step.dev_server {
             if dev.op == acos_protocol::scenario::DevServerOp::Start {
@@ -976,14 +994,6 @@ fn scenario_starts_dev_server_before_launch(scenario_path: &Path) -> bool {
         }
     }
     false
-}
-
-/// METRO5: `localhost:<port>` when the scenario's pre-launch
-/// `dev_server: {op: start, debug_http_host: true}` asks the launcher to point
-/// the debug app at that server (validation rejects the flag after a launch).
-fn scenario_debug_http_host(scenario_path: &Path) -> Option<String> {
-    let parsed = acos_protocol::scenario::Scenario::load(scenario_path).ok()?;
-    debug_http_host_of(&parsed)
 }
 
 /// The **latest** explicit request before the first step that can boot the
@@ -1731,21 +1741,11 @@ pub fn resolve_apk(path: &Path, scenario: &Path) -> Result<PathBuf, ProtocolErro
 /// starts: a run must never silently install fewer packages than the scenario
 /// declares, because every later assertion would then measure a different
 /// device than the one the scenario describes.
-pub fn resolve_extra_apks(scenario: &Path) -> Result<Vec<PathBuf>, ProtocolError> {
-    let declared = acos_protocol::scenario::Scenario::load(scenario)
-        .map_err(|validation| {
-            let detail = validation
-                .errors
-                .first()
-                .map(|error| format!("{}: {}", error.path, error.message))
-                .unwrap_or_else(|| "invalid scenario".to_string());
-            ProtocolError::new(
-                ErrorCode::InvalidScenario,
-                format!("cannot read scenario {}: {detail}", scenario.display()),
-            )
-        })?
-        .extra_apks
-        .unwrap_or_default();
+pub fn resolve_extra_apks(
+    scenario: &Path,
+    parsed: &acos_protocol::scenario::Scenario,
+) -> Result<Vec<PathBuf>, ProtocolError> {
+    let declared = parsed.extra_apks.clone().unwrap_or_default();
     let base = scenario
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -1797,18 +1797,8 @@ pub fn resolve_extra_apks(scenario: &Path) -> Result<Vec<PathBuf>, ProtocolError
 /// exists.
 pub fn resolve_launch_intent(
     scenario: &Path,
+    parsed: &acos_protocol::scenario::Scenario,
 ) -> Result<acos_protocol::LaunchIntent, ProtocolError> {
-    let parsed = acos_protocol::scenario::Scenario::load(scenario).map_err(|validation| {
-        let detail = validation
-            .errors
-            .first()
-            .map(|error| format!("{}: {}", error.path, error.message))
-            .unwrap_or_else(|| "invalid scenario".to_string());
-        ProtocolError::new(
-            ErrorCode::InvalidScenario,
-            format!("cannot read scenario {}: {detail}", scenario.display()),
-        )
-    })?;
     let mut value = acos_protocol::LaunchIntent::default();
     for step in &parsed.steps {
         let Some(launch) = &step.launch else { continue };
@@ -1837,18 +1827,10 @@ pub fn resolve_launch_intent(
     Ok(value)
 }
 
-pub fn resolve_idle_kill_seconds(scenario: &Path) -> Result<Option<u64>, ProtocolError> {
-    let parsed = acos_protocol::scenario::Scenario::load(scenario).map_err(|validation| {
-        let detail = validation
-            .errors
-            .first()
-            .map(|error| format!("{}: {}", error.path, error.message))
-            .unwrap_or_else(|| "invalid scenario".to_string());
-        ProtocolError::new(
-            ErrorCode::InvalidScenario,
-            format!("cannot read scenario {}: {detail}", scenario.display()),
-        )
-    })?;
+pub fn resolve_idle_kill_seconds(
+    scenario: &Path,
+    parsed: &acos_protocol::scenario::Scenario,
+) -> Result<Option<u64>, ProtocolError> {
     let mut value: Option<u64> = None;
     for step in &parsed.steps {
         let Some(launch) = &step.launch else { continue };
@@ -1984,8 +1966,9 @@ mod final_logd_merge_tests {
             ),
         )
         .unwrap();
-        acos_protocol::scenario::Scenario::load(&before).expect("valid before scenario");
-        assert!(super::scenario_starts_dev_server_before_launch(&before));
+        let before_scenario =
+            acos_protocol::scenario::Scenario::load(&before).expect("valid before scenario");
+        assert!(super::scenario_starts_dev_server_before_launch(&before_scenario));
 
         let after = dir.join("after.yaml");
         std::fs::write(
@@ -1995,8 +1978,9 @@ mod final_logd_merge_tests {
             ),
         )
         .unwrap();
-        acos_protocol::scenario::Scenario::load(&after).expect("valid after scenario");
-        assert!(!super::scenario_starts_dev_server_before_launch(&after));
+        let after_scenario =
+            acos_protocol::scenario::Scenario::load(&after).expect("valid after scenario");
+        assert!(!super::scenario_starts_dev_server_before_launch(&after_scenario));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

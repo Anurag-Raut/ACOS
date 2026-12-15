@@ -3055,6 +3055,7 @@ fn screenshot_request(args: &Value) -> Result<ScreenshotRequest, BackendError> {
             Ok(ScreenshotRequest::None)
         }
         Some(Value::String(path)) if !path.trim().is_empty() => {
+            let path = screenshot_path(path)?;
             Ok(ScreenshotRequest::Path(PathBuf::from(path)))
         }
         Some(other) => Err(BackendError::Error {
@@ -3065,6 +3066,39 @@ fn screenshot_request(args: &Value) -> Result<ScreenshotRequest, BackendError> {
             ),
         }),
     }
+}
+
+fn screenshot_path(raw: &str) -> Result<&str, BackendError> {
+    let trimmed = raw.trim();
+    let Some(first) = trimmed.chars().next() else {
+        return Err(BackendError::Error {
+            code: ErrorCode::InvalidArgument,
+            detail: "`screenshot` path must not be empty".to_string(),
+        });
+    };
+    if first == '"' || first == '\'' {
+        if trimmed.len() < 2 || trimmed.chars().last() != Some(first) {
+            return Err(BackendError::Error {
+                code: ErrorCode::InvalidArgument,
+                detail: "`screenshot` path has an unbalanced surrounding quote".to_string(),
+            });
+        }
+        let inner = &trimmed[first.len_utf8()..trimmed.len() - first.len_utf8()];
+        if inner.trim().is_empty() {
+            return Err(BackendError::Error {
+                code: ErrorCode::InvalidArgument,
+                detail: "`screenshot` path must not be empty".to_string(),
+            });
+        }
+        return Ok(inner);
+    }
+    if matches!(trimmed.chars().last(), Some('"') | Some('\'')) {
+        return Err(BackendError::Error {
+            code: ErrorCode::InvalidArgument,
+            detail: "`screenshot` path has an unbalanced surrounding quote".to_string(),
+        });
+    }
+    Ok(trimmed)
 }
 
 /// `png: true` is the documented shorthand for "write this frame's PNG"
@@ -4716,6 +4750,7 @@ fn logs(
         "stage_reached": "first_frame",
         "total": total,
         "count": matched,
+        "matched": matched,
         "collapsed": 0,
         "filter": view.filter,
         "logs": view.lines,
@@ -5009,6 +5044,7 @@ fn dead_logs(
         "live": false,
         "total": total,
         "count": matched,
+        "matched": matched,
         "collapsed": 0,
         "filter": view.filter,
         "logs": view.lines,
@@ -7275,6 +7311,21 @@ mod tests {
         assert!(tmp_dest.is_file(), "temp dir destination should succeed");
         let _ = std::fs::remove_dir_all(tmp_dest.parent().unwrap());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_screenshot_path_strips_one_level_of_literal_quotes() {
+        assert_eq!(screenshot_path("\"quoted.png\"").unwrap(), "quoted.png");
+        assert_eq!(screenshot_path(" 'quoted.png' ").unwrap(), "quoted.png");
+        assert_eq!(screenshot_path("relshot.png").unwrap(), "relshot.png");
+        assert_eq!(screenshot_path("\"\"x.png\"\"").unwrap(), "\"x.png\"");
+        assert!(screenshot_path("\"unbalanced.png").is_err());
+        assert!(screenshot_path("unbalanced.png\"").is_err());
+        assert!(screenshot_path("\"\"").is_err());
+        match screenshot_request(&json!({"screenshot": "\"quoted.png\""})).unwrap() {
+            ScreenshotRequest::Path(path) => assert_eq!(path, PathBuf::from("quoted.png")),
+            other => panic!("expected a path request, got {other:?}"),
+        }
     }
 
     /// FB2c item 5: the screenshot destination is caller input, so it is confined

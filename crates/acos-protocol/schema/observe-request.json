@@ -237,7 +237,7 @@
       "type": "boolean"
     },
     "screenshot": {
-      "description": "Write this frame's PNG (`true` = under the session's artifacts and return the path; a string = that destination inside the artifacts directory).\n\nThe pixels are always those of the frame the tree in the same reply describes; a placeholder/no-pixel frame is `NO_FRESH_FRAME`, never an empty success.",
+      "description": "Write this frame's PNG (`true` = under the session's artifacts and return the path; a path string = that destination inside the session's artifacts, an allowed workspace root, or the temp directory, with no inline image preview; one level of surrounding literal quotes is stripped).\n\nThe pixels are always those of the frame the tree in the same reply describes; a placeholder/no-pixel frame is `NO_FRESH_FRAME`, never an empty success.",
       "type": [
         "boolean",
         "string"
