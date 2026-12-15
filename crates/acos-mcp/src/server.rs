@@ -462,7 +462,13 @@ impl<B: Backend> Server<B> {
                 let topic = args.get("topic").and_then(Value::as_str);
                 pass_with_result(
                     "req_help",
-                    help::build_help_topic(&caps, &info, root.as_deref(), topic),
+                    help::build_help_topic_in(
+                        &caps,
+                        &info,
+                        root.as_deref(),
+                        Some(&self.config.artifacts_dir),
+                        topic,
+                    ),
                 )
             }
             ToolRef::Session(name) => {
