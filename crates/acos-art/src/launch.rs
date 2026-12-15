@@ -4143,6 +4143,7 @@ const LIVE_PROBE_LINE_CAP: usize = 8 * 1024 * 1024;
 const PROBE_ERROR_PREFIX: &str = "ACOSPROBE-ERROR ";
 /// Guest `InputConnection.commitText` outcome emitted on the main looper.
 const COMMIT_TEXT_PREFIX: &str = "ACOSCOMMITTEXT ";
+const CLEAR_TEXT_PREFIX: &str = "ACOSCLEARTEXT ";
 const CAPTURE_SOURCE: &str = "acos-c1-buffer";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4151,6 +4152,16 @@ struct CommitTextOutcome {
     handled: bool,
     no_focused_editor: bool,
     commit_attempted: bool,
+    focus_class: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ClearTextOutcome {
+    ok: bool,
+    handled: bool,
+    no_focused_editor: bool,
+    clear_attempted: bool,
     focus_class: Option<String>,
     error: Option<String>,
 }
@@ -4387,6 +4398,8 @@ struct ProbeState {
     stall_pending_ms: Option<u64>,
     commit_text_results: std::collections::BTreeMap<u64, CommitTextOutcome>,
     next_commit_text_seq: u64,
+    clear_text_results: std::collections::BTreeMap<u64, ClearTextOutcome>,
+    next_clear_text_seq: u64,
     /// Shared session capability prompts so in-guest modules (e.g.
     /// `security.keystore` off-mode diagnostic) can record `relaunch_required`
     /// prompts visible to both `acos view` and MCP/CLI callers.
@@ -5634,6 +5647,13 @@ fn drain_tee_lines<R: std::io::Read>(
             let wake = {
                 let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
                 state.commit_text_results.insert(seq, outcome);
+                Arc::clone(&state.wake)
+            };
+            wake.notify();
+        } else if let Some((seq, outcome)) = parse_clear_text_line(trimmed) {
+            let wake = {
+                let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+                state.clear_text_results.insert(seq, outcome);
                 Arc::clone(&state.wake)
             };
             wake.notify();
@@ -8777,6 +8797,33 @@ fn parse_commit_text_line(trimmed: &str) -> Option<(u64, CommitTextOutcome)> {
     Some((seq, outcome))
 }
 
+fn parse_clear_text_line(trimmed: &str) -> Option<(u64, ClearTextOutcome)> {
+    let json = trimmed.strip_prefix(CLEAR_TEXT_PREFIX)?;
+    let value = serde_json::from_str::<serde_json::Value>(json).ok()?;
+    let seq = value.get("seq").and_then(|v| v.as_u64())?;
+    let outcome = ClearTextOutcome {
+        ok: value.get("ok").and_then(|v| v.as_bool()).unwrap_or(false),
+        handled: value.get("handled").and_then(|v| v.as_bool()).unwrap_or(false),
+        no_focused_editor: value
+            .get("no_focused_editor")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        clear_attempted: value
+            .get("clear_attempted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        focus_class: value
+            .get("focus_class")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        error: value
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+    };
+    Some((seq, outcome))
+}
+
 fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] =
         b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -8964,6 +9011,132 @@ fn try_guest_commit_text(
                 code: "TIMEOUT",
                 reason: format!(
                     "timed out waiting for guest InputConnection.commitText ack (seq={seq}); sent CANCEL_COMMIT_TEXT and not replaying"
+                ),
+            };
+        }
+        wait_for_change(&wake, &mut seen);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum GuestClearResult {
+    Cleared {
+        seq: u64,
+        handled: bool,
+        latency_us: u64,
+    },
+    NoFocusedEditor {
+        focus_class: Option<String>,
+        error: String,
+    },
+    Rejected {
+        focus_class: Option<String>,
+        error: String,
+    },
+    Unavailable {
+        reason: String,
+    },
+    Uncertain {
+        code: &'static str,
+        reason: String,
+    },
+}
+
+fn try_guest_clear_text(
+    child: &mut std::process::Child,
+    live: &acos_services::registry::LiveHandles,
+    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    guest_stdin: &mut Option<GuestProbeChannel>,
+    ack_wait: Duration,
+) -> GuestClearResult {
+    let foreground = live.top_process.load(std::sync::atomic::Ordering::Relaxed);
+    if foreground != 0 {
+        return GuestClearResult::Unavailable {
+            reason: format!(
+                "foreground secondary process {foreground} has no stdin control pipe for InputConnection clear"
+            ),
+        };
+    }
+    let Some(writer) = guest_stdin.as_mut() else {
+        return GuestClearResult::Unavailable {
+            reason: "guest has no stdin control pipe for InputConnection clear".to_string(),
+        };
+    };
+    let seq = {
+        let mut state = probe_state.lock().unwrap_or_else(|e| e.into_inner());
+        state.next_clear_text_seq = state.next_clear_text_seq.saturating_add(1);
+        state.next_clear_text_seq
+    };
+    let started = Instant::now();
+    let timeout = ack_wait
+        .max(Duration::from_millis(2000))
+        .min(Duration::from_secs(5));
+    let deadline = started + timeout;
+    let payload = format!("CLEAR_TEXT {seq} END\n");
+    if let Err((wrote_any, err)) = writer.write_line_until(payload.as_bytes(), deadline) {
+        if !wrote_any {
+            return GuestClearResult::Unavailable {
+                reason: format!("CLEAR_TEXT not written to guest stdin: {err}"),
+            };
+        }
+        let code = if err.kind() == std::io::ErrorKind::TimedOut {
+            "TIMEOUT"
+        } else {
+            "INPUT_UNAVAILABLE"
+        };
+        return GuestClearResult::Uncertain {
+            code,
+            reason: format!(
+                "failed writing CLEAR_TEXT to guest (partial=true, delivery uncertain): {err}"
+            ),
+        };
+    }
+    let wake = settle_wake(probe_state);
+    let mut seen = 0u64;
+    loop {
+        {
+            let mut state = probe_state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(outcome) = state.clear_text_results.remove(&seq) {
+                let latency_us = started.elapsed().as_micros() as u64;
+                if outcome.ok {
+                    return GuestClearResult::Cleared {
+                        seq,
+                        handled: outcome.handled,
+                        latency_us,
+                    };
+                }
+                if outcome.no_focused_editor {
+                    return GuestClearResult::NoFocusedEditor {
+                        focus_class: outcome.focus_class,
+                        error: outcome
+                            .error
+                            .unwrap_or_else(|| "no focused InputConnection".to_string()),
+                    };
+                }
+                return GuestClearResult::Rejected {
+                    focus_class: outcome.focus_class,
+                    error: outcome
+                        .error
+                        .unwrap_or_else(|| "InputConnection clear returned false".to_string()),
+                };
+            }
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            return GuestClearResult::Uncertain {
+                code: "INPUT_UNAVAILABLE",
+                reason: format!("guest exited before acknowledging CLEAR_TEXT (seq={seq}): {status}"),
+            };
+        }
+        if Instant::now() >= deadline {
+            let cancel = format!("CANCEL_CLEAR_TEXT {seq}\n");
+            let _ = writer.write_line_until(
+                cancel.as_bytes(),
+                Instant::now() + Duration::from_millis(100),
+            );
+            return GuestClearResult::Uncertain {
+                code: "TIMEOUT",
+                reason: format!(
+                    "timed out waiting for guest InputConnection clear ack (seq={seq}); sent CANCEL_CLEAR_TEXT and not replaying"
                 ),
             };
         }
@@ -11592,7 +11765,7 @@ fn interactive_serve(
                 protocol_write(&reply);
                 evidence.push(reply);
             }
-            "tap" | "key" | "type_text" | "swipe" | "long_press" => {
+            "tap" | "key" | "type_text" | "clear_text" | "swipe" | "long_press" => {
                 let text_arg = request
                     .get("text")
                     .and_then(|v| v.as_str())
@@ -11675,6 +11848,8 @@ fn interactive_serve(
                             continue;
                         }
                     }
+                } else if cmd == "clear_text" {
+                    (0.0, 0.0, None)
                 } else if cmd == "type_text" {
                     match text_arg {
                         Some(_) => (0.0, 0.0, None),
@@ -11840,6 +12015,68 @@ fn interactive_serve(
                         ("swipe", _) => live
                             .input
                             .swipe(swipe_from, swipe_to, swipe_duration, ack_wait),
+                        ("clear_text", _) => match try_guest_clear_text(
+                            child,
+                            live,
+                            probe_state,
+                            &mut guest_stdin,
+                            ack_wait,
+                        ) {
+                            GuestClearResult::Cleared {
+                                seq,
+                                handled,
+                                latency_us,
+                            } => Ok(
+                                acos_services::window_session::input_dispatch::InjectedGesture {
+                                    token: acos_parcel::BinderId(0),
+                                    seqs: vec![seq as u32],
+                                    acks: vec![
+                                        acos_services::window_session::input_dispatch::InjectedAck {
+                                            seq: seq as u32,
+                                            handled,
+                                            latency_us: Some(latency_us),
+                                        },
+                                    ],
+                                },
+                            ),
+                            GuestClearResult::NoFocusedEditor { error, .. } => {
+                                let reply = serde_json::json!({
+                                    "ok": false,
+                                    "cmd": cmd,
+                                    "code": "INPUT_NOT_HANDLED",
+                                    "error": format!(
+                                        "clear: no editable focused field accepted the InputConnection: {error}"
+                                    ),
+                                    "no_focused_editor": true,
+                                });
+                                protocol_write(&reply);
+                                evidence.push(reply);
+                                continue;
+                            }
+                            GuestClearResult::Rejected { error, .. } => {
+                                Err(acos_services::input_channel::ChannelError::Io(format!(
+                                    "InputConnection clear was rejected: {error}"
+                                )))
+                            }
+                            GuestClearResult::Unavailable { reason } => {
+                                Err(acos_services::input_channel::ChannelError::Io(format!(
+                                    "InputConnection clear unavailable: {reason}"
+                                )))
+                            }
+                            GuestClearResult::Uncertain { code, reason } => {
+                                let reply = serde_json::json!({
+                                    "ok": false,
+                                    "cmd": cmd,
+                                    "code": code,
+                                    "error": format!(
+                                        "InputConnection clear did not confirm delivery: {reason}"
+                                    ),
+                                });
+                                protocol_write(&reply);
+                                evidence.push(reply);
+                                continue;
+                            }
+                        },
                         ("type_text", _) => {
                             let text = text_arg.as_deref().unwrap_or_default();
                             if text.is_empty() {
@@ -14113,6 +14350,8 @@ mod probe_line_tests {
                 touch_traced: self.touch_traced,
                 commit_text_results: self.commit_text_results.clone(),
                 next_commit_text_seq: self.next_commit_text_seq,
+                clear_text_results: self.clear_text_results.clone(),
+                next_clear_text_seq: self.next_clear_text_seq,
                 prompts: self.prompts.clone(),
             }
         }

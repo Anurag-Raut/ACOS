@@ -2876,6 +2876,123 @@ public final class LaunchMain {
 
     static final java.util.Set<Long> sAbandonedCommitTextSeqs =
             java.util.Collections.synchronizedSet(new java.util.HashSet<Long>());
+    static final java.util.Set<Long> sAbandonedClearTextSeqs =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<Long>());
+
+    static View focusedEditor(Object fallbackActivity) {
+        View focused = null;
+        java.util.List<View> views = windowViews();
+        if (views != null) {
+            for (int i = views.size() - 1; i >= 0; i--) {
+                View root = views.get(i);
+                if (root != null && root.hasWindowFocus()) {
+                    View f = root.findFocus();
+                    if (f != null) {
+                        focused = f;
+                        break;
+                    }
+                }
+            }
+        }
+        Object act = resumedActivity(sThread);
+        if (act == null) act = liveRecordActivity();
+        if (act == null) act = sLastLiveActivity != null ? sLastLiveActivity : fallbackActivity;
+        if (focused == null && act instanceof android.app.Activity) {
+            android.view.Window win = ((android.app.Activity) act).getWindow();
+            if (win != null) {
+                focused = win.getCurrentFocus();
+                if (focused == null && win.getDecorView() != null) {
+                    focused = win.getDecorView().findFocus();
+                }
+            }
+        }
+        if (focused == null && views != null) {
+            for (int i = views.size() - 1; i >= 0; i--) {
+                View root = views.get(i);
+                if (root != null) {
+                    View f = root.findFocus();
+                    if (f != null) {
+                        focused = f;
+                        break;
+                    }
+                }
+            }
+        }
+        return focused;
+    }
+
+    static void clearTextOnMainThread(long reqSeq, Object fallbackActivity) {
+        String focusClass = null;
+        boolean attempted = false;
+        try {
+            if (sAbandonedClearTextSeqs.remove(reqSeq)) {
+                System.out.println("ACOSCLEARTEXT {\"seq\":" + reqSeq
+                        + ",\"ok\":false,\"handled\":false,\"cancelled\":true"
+                        + ",\"error\":\"clearText abandoned after host timeout\"}");
+                System.out.flush();
+                return;
+            }
+            View focused = focusedEditor(fallbackActivity);
+            if (focused == null) {
+                System.out.println("ACOSCLEARTEXT {\"seq\":" + reqSeq
+                        + ",\"ok\":false,\"handled\":false,\"no_focused_editor\":true"
+                        + ",\"error\":\"no focused view in active window\"}");
+                System.out.flush();
+                return;
+            }
+            focusClass = focused.getClass().getName();
+            android.view.inputmethod.EditorInfo editorInfo =
+                    new android.view.inputmethod.EditorInfo();
+            android.view.inputmethod.InputConnection ic =
+                    focused.onCreateInputConnection(editorInfo);
+            if (ic == null) {
+                System.out.println("ACOSCLEARTEXT {\"seq\":" + reqSeq
+                        + ",\"ok\":false,\"handled\":false,\"no_focused_editor\":true"
+                        + ",\"focus_class\":\"" + jesc(focusClass) + "\""
+                        + ",\"error\":\"focused view returned null InputConnection\"}");
+                System.out.flush();
+                return;
+            }
+            if (sAbandonedClearTextSeqs.remove(reqSeq)) {
+                System.out.println("ACOSCLEARTEXT {\"seq\":" + reqSeq
+                        + ",\"ok\":false,\"handled\":false,\"cancelled\":true"
+                        + ",\"focus_class\":\"" + jesc(focusClass) + "\""
+                        + ",\"error\":\"clearText abandoned after host timeout\"}");
+                System.out.flush();
+                return;
+            }
+            attempted = true;
+            boolean selected = ic.performContextMenuAction(android.R.id.selectAll);
+            boolean cleared = ic.commitText("", 1);
+            if (cleared) {
+                sDirtyAtMs = System.currentTimeMillis();
+                sTreeDirty.set(true);
+                synchronized (sProbeWake) {
+                    sProbeWake.notifyAll();
+                }
+                System.out.println("ACOSCLEARTEXT {\"seq\":" + reqSeq
+                        + ",\"ok\":true,\"handled\":true,\"method\":\"input_connection\""
+                        + ",\"selected\":" + selected
+                        + ",\"focus_class\":\"" + jesc(focusClass) + "\"}");
+            } else {
+                System.out.println("ACOSCLEARTEXT {\"seq\":" + reqSeq
+                        + ",\"ok\":false,\"handled\":false,\"no_focused_editor\":false"
+                        + ",\"focus_class\":\"" + jesc(focusClass) + "\""
+                        + ",\"error\":\"InputConnection.commitText returned false\"}");
+            }
+            System.out.flush();
+        } catch (Throwable t) {
+            StringBuilder sb = new StringBuilder("ACOSCLEARTEXT {\"seq\":").append(reqSeq)
+                    .append(",\"ok\":false,\"handled\":false,\"no_focused_editor\":false")
+                    .append(",\"clear_attempted\":").append(attempted ? "true" : "false");
+            if (focusClass != null) {
+                sb.append(",\"focus_class\":\"").append(jesc(focusClass)).append('"');
+            }
+            sb.append(",\"error\":\"").append(jesc(String.valueOf(unwrap(t)))).append("\"}");
+            System.out.println(sb);
+            System.out.flush();
+        }
+    }
 
     static void commitTextOnMainThread(long reqSeq, String text, Object fallbackActivity) {
         String focusClass = null;
@@ -3142,6 +3259,33 @@ public final class LaunchMain {
                                     applyTopResumed(cls, onTop);
                                 }
                             });
+                        } else if (word.toUpperCase().startsWith("CLEAR_TEXT")) {
+                            String[] parts = word.split(" ", -1);
+                            String safeSeq = (parts.length > 1 && parts[1].matches("\\d+"))
+                                    ? parts[1]
+                                    : "<invalid>";
+                            if (parts.length != 3 || !"CLEAR_TEXT".equalsIgnoreCase(parts[0])
+                                    || !"END".equals(parts[2])) {
+                                System.out.println("ACOSLAUNCH MARK clear-text-bad-frame seq="
+                                        + safeSeq + " tokens=" + parts.length);
+                                System.out.flush();
+                                continue;
+                            }
+                            final long reqSeq;
+                            try {
+                                reqSeq = Long.parseLong(parts[1]);
+                            } catch (Throwable bad) {
+                                System.out.println("ACOSLAUNCH MARK clear-text-bad-arg seq="
+                                        + safeSeq + " err=" + unwrap(bad));
+                                System.out.flush();
+                                continue;
+                            }
+                            main.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    clearTextOnMainThread(reqSeq, activity);
+                                }
+                            });
                         } else if (word.toUpperCase().startsWith("COMMIT_TEXT")) {
                             String[] parts = word.split(" ", -1);
                             String safeSeq = (parts.length > 1 && parts[1].matches("\\d+"))
@@ -3190,6 +3334,15 @@ public final class LaunchMain {
                                 try {
                                     long cancelSeq = Long.parseLong(parts[1].trim());
                                     sAbandonedCommitTextSeqs.add(cancelSeq);
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                        } else if (word.toUpperCase().startsWith("CANCEL_CLEAR_TEXT")) {
+                            String[] parts = word.split(" ", 2);
+                            if (parts.length >= 2) {
+                                try {
+                                    long cancelSeq = Long.parseLong(parts[1].trim());
+                                    sAbandonedClearTextSeqs.add(cancelSeq);
                                 } catch (Throwable ignored) {
                                 }
                             }

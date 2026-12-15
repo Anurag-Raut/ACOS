@@ -65,6 +65,7 @@ pub fn map_art_code(code: &str) -> ErrorCode {
         "UNSUPPORTED_ABI" => ErrorCode::UnsupportedAbi,
         "NO_TEXT" => ErrorCode::NoText,
         "INPUT_UNAVAILABLE" => ErrorCode::UnsupportedBackend,
+        "INPUT_NOT_HANDLED" => ErrorCode::InputNotHandled,
         "RESOURCE_LIMIT" => ErrorCode::ResourceLimit,
         // Bad request shape (caller bug), or a URL/intent no installed
         // activity handles.
@@ -1025,6 +1026,7 @@ mod tests {
             ("NO_FRESH_FRAME", ErrorCode::NoFreshFrame),
             ("ART_FATAL_CHECK", ErrorCode::AppCrashed),
             ("BAD_REQUEST", ErrorCode::InvalidArgument),
+            ("INPUT_NOT_HANDLED", ErrorCode::InputNotHandled),
             ("START_NOT_FOUND", ErrorCode::InvalidArgument),
             ("PICKER_REQUESTER_GONE", ErrorCode::InvalidArgument),
             ("PICKER_ALREADY_ANSWERED", ErrorCode::InvalidArgument),

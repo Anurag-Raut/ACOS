@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -1755,21 +1755,37 @@ impl SessionBackend {
     /// The runtime prefers the real framework
     /// `InputConnection.commitText` path and falls back to dispatcher key
     /// events only for fields with no editable connection.
-    fn call_text(&self, request_id: &str, args: &Value, _ctx: &CallContext) -> Envelope {
+    fn call_text(&self, request_id: &str, args: &Value, ctx: &CallContext) -> Envelope {
         let id = session_id(args);
         if self.has_native_child(&id) {
             if let Some(env) = self.forward_native(&id, "acos_text", args) {
                 return env;
             }
         }
-        let Some(text) = args.get("text").and_then(Value::as_str) else {
-            return invalid_argument(request_id, "text", "`text` must be a string");
+        if args.get("clear").and_then(Value::as_bool) == Some(true) {
+            return invalid_argument(
+                request_id,
+                "clear",
+                "`clear` needs the ART session daemon (an InputConnection)",
+            );
+        }
+        let text = match args.get("from_file").and_then(Value::as_str) {
+            Some(raw) => match crate::safety::read_text_file(raw, &ctx.allowed_roots) {
+                Ok(text) => text,
+                Err(reason) => return invalid_argument(request_id, "from_file", &reason),
+            },
+            None => {
+                let Some(text) = args.get("text").and_then(Value::as_str) else {
+                    return invalid_argument(request_id, "text", "`text` must be a string");
+                };
+                text.to_string()
+            }
         };
         if text.is_empty() {
             return invalid_argument(request_id, "text", "`text` must not be empty");
         }
         self.with_session(&id, |session| {
-            input_envelope(request_id, &id, session.text(text), "text")
+            input_envelope(request_id, &id, session.text(&text), "text")
         })
     }
 
@@ -2467,6 +2483,36 @@ impl SessionBackend {
     /// (no daemon, an unsupported verb, or a failed/absent reply). `None` is
     /// never treated as "the daemon has no sessions".
     ///
+    fn shared_daemon_net_call(&self, tool: &str, args: &Value) -> Option<Envelope> {
+        self.shared_daemon_net_call_at(&daemon::socket_path(), tool, args)
+    }
+
+    fn shared_daemon_net_call_at(&self, socket: &Path, tool: &str, args: &Value) -> Option<Envelope> {
+        let id = explicit_session_id(args)?;
+        if !socket.exists() {
+            return None;
+        }
+        let mut client = DaemonClient::connect(socket).ok()?;
+        if client.mismatch().is_some() {
+            return None;
+        }
+        let list_args = json!({"base": {"request_id": "req_shared_net_list"}});
+        let listed = client.call(daemon::TOOL_LIST, &list_args).ok()?;
+        let live = listed
+            .result()
+            .and_then(|result| result.get("sessions"))
+            .and_then(Value::as_array)
+            .is_some_and(|sessions| {
+                sessions.iter().any(|session| {
+                    session.get("session_id").and_then(Value::as_str) == Some(id.as_str())
+                })
+            });
+        if !live {
+            return None;
+        }
+        client.call(tool, args).ok()
+    }
+
     /// FB5b/H1: goes **straight** to the daemon — never through the default
     /// session's tombstone, never touching any idle clock.
     fn daemon_sessions(&self, _ctx: &CallContext, restart: Restart) -> Option<Vec<Value>> {
@@ -2494,6 +2540,14 @@ impl SessionBackend {
             // bare forward. Every other tool keeps the one forwarding path.
             return Some(self.call_status(&request_id(args), args, ctx));
         }
+        if name == acos_netd::net_ctl::NET_CTL_TOOL
+            && self.daemon.is_none()
+            && explicit_session_id(args).is_some()
+        {
+            if let Some(envelope) = self.shared_daemon_net_call(name, args) {
+                return Some(envelope);
+            }
+        }
         if name != "acos_doctor" && !name.is_empty() {
             // **One** forwarding path for both daemons (merge of SERVELEAK and
             // REL3a): [`Self::forward_session_tool`] forwards to the external
@@ -2514,7 +2568,7 @@ impl SessionBackend {
             "acos_observe" => Some(self.call_observe(&request_id, args, ctx)),
             "acos_tap" => Some(self.call_action(
                 &request_id,
-                &json!({"base": session_base(args), "action": {"kind": "tap", "x": args.get("x"), "y": args.get("y"), "text": args.get("text"), "id": args.get("id"), "testID": args.get("testID")}}),
+                &json!({"base": session_base(args), "action": {"kind": "tap", "x": args.get("x"), "y": args.get("y"), "text": args.get("text"), "id": args.get("id"), "content_desc": args.get("content_desc"), "testID": args.get("testID"), "index": args.get("index"), "bounds": args.get("bounds")}}),
                 ctx,
             )),
             "acos_key" => Some(self.call_action(

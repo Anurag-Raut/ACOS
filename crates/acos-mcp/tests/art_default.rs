@@ -100,6 +100,16 @@ while True:
             stream.write((json.dumps({"id": request["id"], "envelope": envelope}) + "\n").encode())
             stream.flush()
             continue
+        if request.get("tool") == "session_list":
+            envelope = {
+                "request_id": "req_fake_list", "ok": True, "status": "pass",
+                "backend": "acos-native", "fidelity": "art-reference",
+                "session_id": session_id, "metrics": {"wall_ms": 0},
+                "result": {"sessions": [{"session_id": "s_cli"}]},
+            }
+            stream.write((json.dumps({"id": request["id"], "envelope": envelope}) + "\n").encode())
+            stream.flush()
+            continue
         # REL3E: an input reply's `handled` is the guest window's own
         # `finishInputEvent(handled)` bit, relayed verbatim by the daemon.
         envelope = {
@@ -452,6 +462,128 @@ fn settle_modes_and_long_press_reach_the_art_daemon() {
     assert_eq!(press_call["args"]["action"]["kind"], "long_press");
     assert_eq!(press_call["args"]["action"]["duration_ms"], 700);
     let _ = server.close();
+}
+
+#[test]
+fn tap_bounds_index_text_clear_and_from_file_reach_the_art_daemon() {
+    let (dir, runtime, fake, log, pid_file) = setup("cli-parity");
+    let mut server = Server::spawn(&[
+        ("ACOS_BIN", &fake),
+        ("XDG_RUNTIME_DIR", &runtime),
+        ("ACOS_ALLOWED_ROOTS", &dir),
+        ("ACOS_FAKE_LOG", &log),
+        ("ACOS_FAKE_PID_FILE", &pid_file),
+    ]);
+    server.initialize();
+    let base = json!({"request_id": "req_cli_parity", "session_id": "s_parity"});
+    let launch = server.tool(
+        "acos_launch",
+        json!({"base": base, "apk": dir.join("app.apk").display().to_string()}),
+    );
+    assert_eq!(launch["status"], "pass", "{launch}");
+
+    let tap = server.tool(
+        "acos_tap",
+        json!({
+            "base": base,
+            "text": "Continue",
+            "index": 1,
+            "bounds": "[0,60][100,120]"
+        }),
+    );
+    assert_eq!(tap["status"], "pass", "{tap}");
+
+    let clear = server.tool("acos_text", json!({"base": base, "clear": true}));
+    assert_eq!(clear["status"], "pass", "{clear}");
+
+    let secret = dir.join("secret.txt");
+    std::fs::write(&secret, "hunter2").unwrap();
+    let from_file = server.tool(
+        "acos_text",
+        json!({"base": base, "from_file": secret.display().to_string()}),
+    );
+    assert_eq!(from_file["status"], "pass", "{from_file}");
+    assert!(
+        !from_file.to_string().contains("hunter2"),
+        "the reply must not echo the secret: {from_file}"
+    );
+
+    let calls = log_lines(&log);
+    let tap_call = calls
+        .iter()
+        .find(|line| line["kind"] == "call" && line["tool"] == "acos_tap")
+        .expect("acos_tap reached the daemon");
+    assert_eq!(tap_call["args"]["index"], 1, "{tap_call}");
+    assert_eq!(tap_call["args"]["bounds"], "[0,60][100,120]", "{tap_call}");
+    let text_calls: Vec<&Value> = calls
+        .iter()
+        .filter(|line| line["kind"] == "call" && line["tool"] == "acos_text")
+        .collect();
+    assert_eq!(text_calls.len(), 2, "{calls:?}");
+    assert_eq!(text_calls[0]["args"]["clear"], true, "{}", text_calls[0]);
+    assert_eq!(
+        text_calls[1]["args"]["from_file"],
+        secret.display().to_string(),
+        "{}",
+        text_calls[1]
+    );
+    let _ = server.close();
+}
+
+#[test]
+fn acos_net_addresses_a_cli_session_through_the_shared_daemon() {
+    let (dir, runtime, fake, log, pid_file) = setup("shared-net");
+    let shared_socket = runtime.join("session.sock");
+    let shared_pid = dir.join("shared.pid");
+    let mut shared = Command::new(&fake)
+        .args([
+            "serve",
+            "--socket",
+            shared_socket.to_str().unwrap(),
+            "--engine",
+            "art",
+        ])
+        .env("ACOS_FAKE_LOG", &log)
+        .env("ACOS_FAKE_PID_FILE", &shared_pid)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn shared fake daemon");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !shared_socket.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(shared_socket.exists(), "shared daemon socket never appeared");
+
+    let mut server = Server::spawn(&[
+        ("ACOS_BIN", &fake),
+        ("XDG_RUNTIME_DIR", &runtime),
+        ("ACOS_SESSION_SOCKET", &shared_socket),
+        ("ACOS_ALLOWED_ROOTS", &dir),
+        ("ACOS_FAKE_LOG", &log),
+        ("ACOS_FAKE_PID_FILE", &pid_file),
+    ]);
+    server.initialize();
+    let net = server.tool(
+        "acos_net",
+        json!({"base": {"request_id": "req_shared_net", "session_id": "s_cli"}, "action": "status"}),
+    );
+    assert_eq!(net["status"], "pass", "{net}");
+    let calls = log_lines(&log);
+    let net_call = calls
+        .iter()
+        .find(|line| {
+            line["kind"] == "call"
+                && line["tool"] == "acos_net"
+                && line["socket"] == shared_socket.display().to_string()
+        })
+        .unwrap_or_else(|| panic!("acos_net did not reach the shared daemon: {calls:?}"));
+    assert_eq!(net_call["args"]["base"]["session_id"], "s_cli", "{net_call}");
+    let _ = server.close();
+    let _ = shared.kill();
+    let _ = shared.wait();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
