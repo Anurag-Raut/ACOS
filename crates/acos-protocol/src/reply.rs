@@ -58,7 +58,6 @@ pub const TREE_DIR: &str = "tree";
 
 /// What the caller asked for when shaping a tree-bearing reply.
 #[derive(Debug, Clone, Default)]
-#[allow(missing_docs)]
 pub struct TreeShapeOptions {
     /// Zero-based compact-node cursor (ignored for a full tree).
     pub cursor: usize,
@@ -71,6 +70,7 @@ pub struct TreeShapeOptions {
     /// Session id, used to build a stable per-session directory when the caller
     /// did not choose one.
     pub session: Option<String>,
+    /// Maximum visible compact nodes returned before paging.
     pub max_nodes: Option<usize>,
 }
 
@@ -88,17 +88,33 @@ impl TreeShapeOptions {
 
 /// The result of shaping one tree.
 #[derive(Debug, Clone, PartialEq)]
-#[allow(missing_docs)]
 pub struct ShapedTree {
+    /// The value that belongs in the reply's `tree` slot.
     pub view: Value,
+    /// Number of visible text/content-desc nodes in the capped compact list.
     pub total: usize,
+    /// Number of nodes in this compact page (or in the full tree).
     pub returned: usize,
+    /// Cursor for the next compact page, when one exists.
     pub next_cursor: Option<usize>,
+    /// Absolute path of the full tree on disk, when one was written.
     pub tree_path: Option<String>,
+    /// True when neither the guest tree nor `max_nodes` omitted any nodes.
     pub complete: bool,
+    /// Why the tree is incomplete: `guest`, `max_nodes`, or none.
     pub truncated_by: Option<&'static str>,
+    /// True when the guest probe itself truncated the tree.
     pub guest_truncated: bool,
+    /// True when `max_nodes` omitted visible compact nodes.
     pub max_nodes_truncated: bool,
+}
+
+struct CompactShape {
+    view: Value,
+    total: usize,
+    returned: usize,
+    next_cursor: Option<usize>,
+    completeness: TreeCompleteness,
 }
 
 struct TreeCompleteness {
@@ -203,6 +219,107 @@ fn render_compact_view(
         }
         other => other.clone(),
     }
+}
+
+fn shape_compact_page(
+    tree: &Value,
+    cursor: usize,
+    page_size: usize,
+    requested_max: Option<usize>,
+    guest_truncated: bool,
+    tree_path: Option<&str>,
+) -> CompactShape {
+    let all_nodes = compact_nodes(tree);
+    let uncapped_total = all_nodes.len();
+    let requested_max = requested_max.map(|max| max.max(1));
+    let max_nodes_truncated = requested_max.is_some_and(|max| uncapped_total > max);
+    let total = requested_max.map_or(uncapped_total, |max| uncapped_total.min(max));
+    let nodes = &all_nodes[..total];
+    let complete = !guest_truncated && !max_nodes_truncated;
+    let truncated_by = if guest_truncated {
+        Some("guest")
+    } else if max_nodes_truncated {
+        Some("max_nodes")
+    } else {
+        None
+    };
+    let completeness = TreeCompleteness {
+        complete,
+        truncated_by,
+        guest_truncated,
+        max_nodes_truncated,
+    };
+    let out_of_range = (total > 0 && cursor >= total) || (total == 0 && cursor > 0);
+    let start = cursor.min(total);
+    let end = start.saturating_add(page_size).min(total);
+    let page: Vec<Value> = nodes[start..end].to_vec();
+    let next_cursor = (end < total).then_some(end);
+    let view = render_compact_view(
+        tree,
+        page,
+        if out_of_range { cursor } else { start },
+        out_of_range,
+        next_cursor,
+        total,
+        uncapped_total,
+        &completeness,
+        requested_max,
+        tree_path,
+    );
+    CompactShape {
+        view,
+        total,
+        returned: end - start,
+        next_cursor,
+        completeness,
+    }
+}
+
+fn sync_tree_text(result: &mut Map<String, Value>) {
+    if !result.contains_key("text") {
+        return;
+    }
+    let summary = match result.get("tree") {
+        Some(Value::Array(nodes)) => {
+            let total = result
+                .get("tree_node_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(nodes.len() as u64) as usize;
+            let next = result
+                .get("tree_next_cursor")
+                .and_then(Value::as_u64)
+                .map(|value| value as usize);
+            Some((compact_page_text(nodes), total, next))
+        }
+        Some(Value::Object(map))
+            if map.get("compact").and_then(Value::as_bool) == Some(true) =>
+        {
+            let nodes = map
+                .get("nodes")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let total = map
+                .get("node_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(nodes.len() as u64) as usize;
+            let next = map
+                .get("next_cursor")
+                .and_then(Value::as_u64)
+                .map(|value| value as usize);
+            Some((compact_page_text(nodes), total, next))
+        }
+        _ => None,
+    };
+    let Some((text, total, next_cursor)) = summary else {
+        return;
+    };
+    result.insert("text".into(), Value::String(text));
+    result.insert("text_node_count".into(), json!(total));
+    result.insert(
+        "text_next_cursor".into(),
+        next_cursor.map_or(Value::Null, |cursor| json!(cursor)),
+    );
 }
 
 /// Compact tree nodes in document (pre-order) order.
@@ -421,37 +538,18 @@ pub fn shape_tree_with_disk(
     sequence: Option<u64>,
     opts: &TreeShapeOptions,
 ) -> ShapedTree {
-    let all_nodes = compact_nodes(inline_tree);
-    let uncapped_total = all_nodes.len();
     let guest_truncated = inline_tree
         .get("truncated")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let requested_max = opts.max_nodes.map(|max| max.max(1));
-    let max_nodes_truncated = requested_max.is_some_and(|max| uncapped_total > max);
-    let total = requested_max.map_or(uncapped_total, |max| uncapped_total.min(max));
-    let nodes = &all_nodes[..total];
-    let complete = !guest_truncated && !max_nodes_truncated;
-    let truncated_by = if guest_truncated {
-        Some("guest")
-    } else if max_nodes_truncated {
-        Some("max_nodes")
-    } else {
-        None
-    };
     let tree_path = opts.artifacts_dir.as_ref().and_then(|dir| {
         let seq = sequence.unwrap_or(0);
         write_full_tree(dir, seq, disk_tree)
             .ok()
             .map(|path| path.display().to_string())
     });
-    let completeness = TreeCompleteness {
-        complete,
-        truncated_by,
-        guest_truncated,
-        max_nodes_truncated,
-    };
     if opts.full && opts.cursor == 0 {
+        let uncapped_total = compact_nodes(inline_tree).len();
         let full_truncated_by = if guest_truncated { Some("guest") } else { None };
         let mut full_view = inline_tree.clone();
         if let Some(map) = full_view.as_object_mut() {
@@ -475,34 +573,24 @@ pub fn shape_tree_with_disk(
             max_nodes_truncated: false,
         };
     }
-    let page_size = opts.page();
-    let out_of_range = (total > 0 && opts.cursor >= total) || (total == 0 && opts.cursor > 0);
-    let start = opts.cursor.min(total);
-    let end = start.saturating_add(page_size).min(total);
-    let page: Vec<Value> = nodes[start..end].to_vec();
-    let next_cursor = (end < total).then_some(end);
-    let view = render_compact_view(
+    let page = shape_compact_page(
         inline_tree,
-        page,
-        if out_of_range { opts.cursor } else { start },
-        out_of_range,
-        next_cursor,
-        total,
-        uncapped_total,
-        &completeness,
-        requested_max,
+        opts.cursor,
+        opts.page(),
+        opts.max_nodes,
+        guest_truncated,
         tree_path.as_deref(),
     );
     ShapedTree {
-        view,
-        total,
-        returned: end - start,
-        next_cursor,
+        view: page.view,
+        total: page.total,
+        returned: page.returned,
+        next_cursor: page.next_cursor,
         tree_path,
-        complete,
-        truncated_by,
-        guest_truncated,
-        max_nodes_truncated,
+        complete: page.completeness.complete,
+        truncated_by: page.completeness.truncated_by,
+        guest_truncated: page.completeness.guest_truncated,
+        max_nodes_truncated: page.completeness.max_nodes_truncated,
     }
 }
 
@@ -631,11 +719,18 @@ pub fn shape_result_tree(
     };
     // The daemon (or an earlier layer) already shaped this tree; do not compact
     // a compact page again (that would turn page N into page 0 of page N).
-    if value
-        .pointer("/result/tree/compact")
+    let already_shaped = value
+        .pointer("/result/tree_shaped")
         .and_then(Value::as_bool)
         == Some(true)
-    {
+        || value
+            .pointer("/result/tree/compact")
+            .and_then(Value::as_bool)
+            == Some(true);
+    if already_shaped {
+        if let Some(result) = value.get_mut("result").and_then(Value::as_object_mut) {
+            result.insert("tree_shaped".into(), Value::Bool(true));
+        }
         return false;
     }
     let seq = sequence
@@ -653,6 +748,7 @@ pub fn shape_result_tree(
     let shaped = shape_tree(&tree, seq, opts);
     if let Some(result) = value.get_mut("result").and_then(Value::as_object_mut) {
         result.insert("tree".into(), shaped.view);
+        result.insert("tree_shaped".into(), Value::Bool(true));
         result.insert("truncated".into(), json!(!shaped.complete));
         result.insert("tree_truncated".into(), json!(!shaped.complete));
         result.insert("tree_complete".into(), json!(shaped.complete));
@@ -682,6 +778,7 @@ pub fn shape_result_tree(
             result.insert("max_nodes".into(), json!(max_nodes));
             result.insert("tree_max_nodes".into(), json!(max_nodes));
         }
+        sync_tree_text(result);
     }
     true
 }
@@ -719,6 +816,9 @@ fn enforce_cap_measured(
         return 0;
     }
     convert_full_tree_for_cap(value);
+    if measure(value) <= max_bytes {
+        return before - measure(value);
+    }
     // 1. Trees: keep halving the compact page (and keep the path).
     loop {
         let Some(nodes) = tree_page_len(value) else {
@@ -1166,6 +1266,11 @@ fn convert_full_tree_for_cap(value: &mut Value) {
         .get("truncated")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let max_nodes = result
+        .get("max_nodes")
+        .or_else(|| result.get("tree_max_nodes"))
+        .and_then(Value::as_u64)
+        .map(|max| max.max(1) as usize);
     let converted = {
         let Some(tree) = result.get("tree") else {
             return;
@@ -1188,39 +1293,21 @@ fn convert_full_tree_for_cap(value: &mut Value) {
         if !has_nodes {
             return;
         }
-        let all_nodes = compact_nodes(tree);
-        let total = all_nodes.len();
         let guest_truncated = tree
             .get("truncated")
             .and_then(Value::as_bool)
             .unwrap_or(result_truncated);
-        let completeness = TreeCompleteness {
-            complete: !guest_truncated,
-            truncated_by: if guest_truncated { Some("guest") } else { None },
-            guest_truncated,
-            max_nodes_truncated: false,
-        };
-        let end = total.min(DEFAULT_PAGE_SIZE);
-        let page: Vec<Value> = all_nodes[..end].to_vec();
-        let next_cursor = (end < total).then_some(end);
-        let view = render_compact_view(
+        shape_compact_page(
             tree,
-            page,
             0,
-            false,
-            next_cursor,
-            total,
-            total,
-            &completeness,
-            None,
+            DEFAULT_PAGE_SIZE,
+            max_nodes,
+            guest_truncated,
             tree_path.as_deref(),
-        );
-        Some((view, completeness, total, end, next_cursor))
+        )
     };
-    let Some((view, completeness, total, returned, next_cursor)) = converted else {
-        return;
-    };
-    result.insert("tree".into(), view);
+    let completeness = converted.completeness;
+    result.insert("tree".into(), converted.view);
     result.insert("truncated".into(), json!(!completeness.complete));
     result.insert("tree_truncated".into(), json!(!completeness.complete));
     result.insert("tree_complete".into(), json!(completeness.complete));
@@ -1234,16 +1321,26 @@ fn convert_full_tree_for_cap(value: &mut Value) {
         "tree_guest_truncated".into(),
         json!(completeness.guest_truncated),
     );
-    result.insert("tree_max_nodes_truncated".into(), json!(false));
-    result.insert("tree_node_count".into(), json!(total));
-    result.insert("tree_returned".into(), json!(returned));
+    result.insert(
+        "tree_max_nodes_truncated".into(),
+        json!(completeness.max_nodes_truncated),
+    );
+    result.insert("tree_node_count".into(), json!(converted.total));
+    result.insert("tree_returned".into(), json!(converted.returned));
     result.insert(
         "tree_next_cursor".into(),
-        next_cursor.map_or(Value::Null, |cursor| json!(cursor)),
+        converted
+            .next_cursor
+            .map_or(Value::Null, |cursor| json!(cursor)),
     );
+    if let Some(max) = max_nodes {
+        result.insert("max_nodes".into(), json!(max));
+        result.insert("tree_max_nodes".into(), json!(max));
+    }
     if let Some(path) = tree_path {
         result.insert("tree_path".into(), Value::String(path));
     }
+    sync_tree_text(result);
 }
 
 fn shrink_tree_page(value: &mut Value, page: usize) {
@@ -1279,6 +1376,7 @@ fn shrink_tree_page(value: &mut Value, page: usize) {
     };
     result.insert("tree_returned".into(), json!(returned));
     result.insert("tree_next_cursor".into(), next_json);
+    sync_tree_text(result);
 }
 
 fn serialized_len(value: &Value) -> usize {
@@ -1612,6 +1710,110 @@ mod tests {
             .map(|i| format!("Settings row {i} — the content in the middle"))
             .collect();
         assert_eq!(seen, expected);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn oversized_full_tree_respects_max_nodes_and_marks_incomplete() {
+        let dir = reply_test_dir("oversized-full-max-nodes");
+        let tree = large_tree(300);
+        for max in [1usize, 5] {
+            let mut envelope = json!({"result": {"tree": tree.clone()}});
+            let opts = TreeShapeOptions {
+                full: true,
+                artifacts_dir: Some(dir.clone()),
+                max_nodes: Some(max),
+                ..TreeShapeOptions::default()
+            };
+            assert!(shape_result_tree(&mut envelope, Some(42), &opts));
+            assert!(serialized_len(&envelope) > MAX_REPLY_BYTES);
+            enforce_cap(&mut envelope, MAX_REPLY_BYTES);
+            let view = envelope.pointer("/result/tree").unwrap();
+            assert_eq!(view["compact"], true);
+            assert_eq!(view["nodes"].as_array().unwrap().len(), max);
+            assert_eq!(view["returned"], json!(max));
+            assert_eq!(view["node_count"], json!(max));
+            assert_eq!(view["complete"], false);
+            assert_eq!(view["truncated_by"], "max_nodes");
+            assert_eq!(view["max_nodes"], json!(max));
+            assert_eq!(view["max_nodes_truncated"], true);
+            assert_eq!(view["next_cursor"], Value::Null);
+            assert_eq!(envelope.pointer("/result/tree_complete"), Some(&json!(false)));
+            assert_eq!(
+                envelope.pointer("/result/tree_truncated_by"),
+                Some(&json!("max_nodes"))
+            );
+            assert_eq!(
+                envelope.pointer("/result/tree_max_nodes_truncated"),
+                Some(&json!(true))
+            );
+            assert_eq!(
+                envelope.pointer("/result/tree_next_cursor"),
+                Some(&Value::Null)
+            );
+            assert_eq!(
+                envelope.pointer("/result/tree_node_count"),
+                Some(&json!(max))
+            );
+            assert_eq!(envelope.pointer("/result/max_nodes"), Some(&json!(max)));
+            let path = envelope
+                .pointer("/result/tree_path")
+                .and_then(Value::as_str)
+                .expect("tree_path");
+            let written: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(written["nodes"].as_array().unwrap().len(), 300);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn text_is_regenerated_from_final_compact_page_after_shaping_and_shrink() {
+        let dir = reply_test_dir("text-sync");
+        let tree = large_tree(120);
+        let mut envelope = json!({
+            "result": {
+                "tree": tree.clone(),
+                "text": "raw uncapped tree text"
+            }
+        });
+        let opts = TreeShapeOptions {
+            cursor: 0,
+            artifacts_dir: Some(dir.clone()),
+            max_nodes: Some(80),
+            ..TreeShapeOptions::default()
+        };
+        assert!(shape_result_tree(&mut envelope, None, &opts));
+        let result = envelope["result"].as_object().unwrap();
+        assert_eq!(result["tree_returned"], json!(40));
+        assert_eq!(result["text_node_count"], json!(80));
+        assert_eq!(result["text_next_cursor"], json!(40));
+        let text = result["text"].as_str().unwrap();
+        assert!(text.contains("Settings row 0"));
+        assert!(text.contains("Settings row 39"));
+        assert!(!text.contains("Settings row 40"));
+        assert!(!text.contains("raw uncapped"));
+        assert_eq!(text.lines().count(), 40);
+
+        let reduced = enforce_cap(&mut envelope, 6 * 1024);
+        assert!(reduced > 0);
+        let result = envelope["result"].as_object().unwrap();
+        let view = result["tree"].as_object().unwrap();
+        let returned = view["returned"].as_u64().unwrap();
+        assert!(returned < 40);
+        let text = result["text"].as_str().unwrap();
+        assert_eq!(text.lines().count() as u64, returned);
+        assert_eq!(result["text_node_count"], json!(80));
+        assert_eq!(result["text_next_cursor"], view["next_cursor"]);
+        assert_eq!(result["text_next_cursor"], result["tree_next_cursor"]);
+        let page_texts: Vec<&str> = view["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|node| node["text"].as_str().unwrap())
+            .collect();
+        for (line, expected) in text.lines().zip(page_texts) {
+            assert!(line.contains(expected), "{line:?} must contain {expected:?}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

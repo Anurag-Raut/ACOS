@@ -1684,4 +1684,131 @@ mod tests {
         assert!(result.is_none(), "FIFO must be rejected without blocking");
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    fn array_tree(rows: usize) -> Value {
+        Value::Array(
+            (0..rows)
+                .map(|i| {
+                    json!({
+                        "id": format!("n{i}"),
+                        "class": "android.widget.TextView",
+                        "resource_id": format!("app:id/row{i}"),
+                        "text": format!("row {i}"),
+                        "content_desc": "",
+                        "bounds": format!("[0,{}][100,{}]", i * 10, i * 10 + 8),
+                        "visible": true,
+                        "clickable": false,
+                        "children": []
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn daemon_shaped_array_tree_is_not_reshaped_by_mcp() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.cache/mcp-array-shape-test")
+            .join(std::process::id().to_string());
+        let _ = std::fs::remove_dir_all(&base);
+        let daemon_dir = base.join("daemon");
+        let mcp_dir = base.join("mcp");
+        std::fs::create_dir_all(&daemon_dir).unwrap();
+        std::fs::create_dir_all(&mcp_dir).unwrap();
+        let config = ServerConfig::for_roots(vec![mcp_dir.clone()], mcp_dir.clone());
+        let raw = array_tree(100);
+
+        let mut seen = Vec::new();
+        let mut cursor = 0usize;
+        let daemon_opts = TreeShapeOptions {
+            cursor,
+            page_size: reply::DEFAULT_PAGE_SIZE,
+            full: false,
+            artifacts_dir: Some(daemon_dir.clone()),
+            session: Some("s_array".to_string()),
+            max_nodes: Some(2000),
+        };
+        let mut envelope = json!({
+            "result": {
+                "session_id": "s_array",
+                "tree": raw.clone()
+            }
+        });
+        assert!(reply::shape_result_tree(
+            &mut envelope,
+            Some(7),
+            &daemon_opts
+        ));
+        assert_eq!(envelope["result"]["tree_shaped"], true);
+        let original_path = envelope["result"]["tree_path"].clone();
+        loop {
+            if cursor > 0 {
+                let opts = TreeShapeOptions {
+                    cursor,
+                    page_size: reply::DEFAULT_PAGE_SIZE,
+                    full: false,
+                    artifacts_dir: Some(daemon_dir.clone()),
+                    session: Some("s_array".to_string()),
+                    max_nodes: Some(2000),
+                };
+                let mut page = json!({
+                    "result": {
+                        "session_id": "s_array",
+                        "tree": raw.clone()
+                    }
+                });
+                assert!(reply::shape_result_tree(&mut page, Some(7), &opts));
+                envelope = page;
+            }
+            let shaped = shape_reply_tree(
+                envelope.clone(),
+                &config,
+                &json!({"cursor": cursor, "max_nodes": 2000}),
+            );
+            let tree = shaped.pointer("/result/tree").unwrap().as_array().unwrap();
+            assert!(!tree.is_empty());
+            for node in tree {
+                seen.push(node["text"].as_str().unwrap().to_string());
+            }
+            match shaped
+                .pointer("/result/tree_next_cursor")
+                .and_then(Value::as_u64)
+            {
+                Some(next) => {
+                    assert!(next > cursor as u64);
+                    cursor = next as usize;
+                }
+                None => break,
+            }
+        }
+        let expected: Vec<String> = (0..100).map(|i| format!("row {i}")).collect();
+        assert_eq!(seen, expected);
+        assert_eq!(envelope["result"]["tree_path"], original_path);
+
+        let one_opts = TreeShapeOptions {
+            cursor: 0,
+            page_size: reply::DEFAULT_PAGE_SIZE,
+            full: false,
+            artifacts_dir: Some(daemon_dir.clone()),
+            session: Some("s_array".to_string()),
+            max_nodes: Some(1),
+        };
+        let mut one = json!({
+            "result": {
+                "session_id": "s_array",
+                "tree": raw
+            }
+        });
+        assert!(reply::shape_result_tree(&mut one, Some(8), &one_opts));
+        let path_before = one["result"]["tree_path"].clone();
+        let one_shaped = shape_reply_tree(one, &config, &json!({"max_nodes": 1}));
+        assert_eq!(one_shaped["result"]["tree_complete"], false);
+        assert_eq!(one_shaped["result"]["tree_truncated_by"], "max_nodes");
+        assert_eq!(one_shaped["result"]["tree_max_nodes_truncated"], true);
+        assert_eq!(one_shaped["result"]["tree_path"], path_before);
+        let tree = one_shaped["result"]["tree"].as_array().unwrap();
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree[0]["text"], "row 0");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

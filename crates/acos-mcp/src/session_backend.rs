@@ -1361,8 +1361,7 @@ impl SessionBackend {
         let tree = args.get("tree").and_then(Value::as_bool).unwrap_or(false)
             || args.get("text").and_then(Value::as_bool).unwrap_or(false);
         if tree {
-            let text = args.get("text").and_then(Value::as_bool).unwrap_or(false);
-            return self.observe_tree_rn(request_id, id, text);
+            return self.observe_tree_rn(request_id, id, args);
         }
         // The legacy (Paper) bridge here registers no native view managers, so
         // no pixel frame exists. Report it honestly instead of a blank image.
@@ -1374,12 +1373,13 @@ impl SessionBackend {
         )
     }
 
-    fn observe_tree_rn(&self, request_id: &str, id: &str, with_text: bool) -> Envelope {
+    fn observe_tree_rn(&self, request_id: &str, id: &str, args: &Value) -> Envelope {
         let tree = match self.rn.tree(id) {
             Ok(tree) => tree,
             Err(e) => return rn_session_error(request_id, Some(id), &e),
         };
         let nodes = tree.node_count();
+        let tree_value = tree.to_json();
         let mut result = json!({
             "session_id": id,
             "package": "",
@@ -1390,10 +1390,28 @@ impl SessionBackend {
             "ops": tree.op_count,
             "renderer": false,
             "react_native": true,
-            "tree": tree.to_json(),
+            "tree": tree_value.clone(),
         });
-        if with_text {
-            result["text"] = json!(rn_tree_text(&tree));
+        if args.get("text").and_then(Value::as_bool).unwrap_or(false) {
+            let max_nodes = args
+                .get("max_nodes")
+                .and_then(Value::as_u64)
+                .map(|max| max.max(1) as usize)
+                .unwrap_or(2000);
+            let cursor = args.get("cursor").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let opts = acos_protocol::reply::TreeShapeOptions {
+                cursor,
+                page_size: acos_protocol::reply::DEFAULT_PAGE_SIZE,
+                full: false,
+                artifacts_dir: None,
+                session: None,
+                max_nodes: Some(max_nodes),
+            };
+            let shaped = acos_protocol::reply::shape_tree(&tree_value, None, &opts);
+            let page_nodes = shaped.view.as_array().map(Vec::as_slice).unwrap_or(&[]);
+            result["text"] = json!(acos_protocol::reply::compact_page_text(page_nodes));
+            result["text_node_count"] = json!(shaped.total);
+            result["text_next_cursor"] = json!(shaped.next_cursor);
         }
         Envelope::pass(
             request_id,
@@ -1691,8 +1709,7 @@ impl SessionBackend {
     fn call_observe_tree(&self, request_id: &str, args: &Value, _ctx: &CallContext) -> Envelope {
         let id = session_id(args);
         if self.rn.contains(&id) {
-            let text = args.get("text").and_then(Value::as_bool).unwrap_or(false);
-            return self.observe_tree_rn(request_id, &id, text);
+            return self.observe_tree_rn(request_id, &id, args);
         }
         if self.flutter.contains(&id) {
             return self.observe_tree_flutter(request_id, &id);
@@ -3104,34 +3121,6 @@ fn rn_error(request_id: &str, session_id: Option<&str>, code: &str, message: &st
 
 fn rn_session_error(request_id: &str, session_id: Option<&str>, err: &RnSessionError) -> Envelope {
     rn_error(request_id, session_id, err.code(), &err.to_string())
-}
-
-/// Render an RN tree as indented text (`class#tag testID "text"`).
-fn rn_tree_text(tree: &acos_jni::react_native::RnTree) -> String {
-    fn walk(node: &acos_jni::react_native::RnNode, depth: usize, out: &mut String) {
-        out.push_str(&"  ".repeat(depth));
-        out.push_str(&node.class);
-        out.push('#');
-        out.push_str(&node.tag.to_string());
-        if let Some(id) = &node.test_id {
-            out.push_str(&format!(" testID={id}"));
-        }
-        if let Some(text) = &node.text {
-            out.push_str(&format!(" {text:?}"));
-        }
-        if node.clickable {
-            out.push_str(" clickable");
-        }
-        out.push('\n');
-        for child in &node.children {
-            walk(child, depth + 1, out);
-        }
-    }
-    let mut out = String::new();
-    for root in &tree.roots {
-        walk(root, 0, &mut out);
-    }
-    out
 }
 
 /// The original `base` object, so a synthesized action request keeps the

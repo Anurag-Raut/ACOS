@@ -24,7 +24,16 @@ Branch: `v080/tree-cap`. Fixes v0.8.0 PR1 ("Tree cap"): A1, A3, A4 from
 | 5 | `acos_observe {tree:true,text:true,max_nodes:1}` text was uncapped | Text now renders from the same capped compact page via `compact_page_text`, with `text_node_count`/`text_next_cursor` matching the tree page. Unit test `compact_page_text_renders_the_capped_page_only` and integration coverage in `tree_cap.rs`. |
 | 6 | Full clone of raw tree on the compact fast path | `render_compact_view` copies only compact metadata keys (`windows`, `text_available`, `node_budget`, `window_count`, `max_nodes`, `package`, `frame`) instead of cloning the whole `nodes` tree. Latency measured below. |
 | 7 | YAML twins did not catch the max_nodes bug | `scenarios/tree-cap.yaml` and `scenarios/negative/tree-cap-wrong.yaml` now state they are fixture sanity checks; `crates/acos-cli/tests/tree_cap.rs` is the named regression gate. |
-| 8 | Five internal `///` doc comments on non-schema structs | Removed; structs use `#[allow(missing_docs)]` where needed for `deny(missing_docs)`. |
+| 8 | Five internal `///` doc comments on non-schema structs | Removed in round 1; round 2 restored short public field docs required by `deny(missing_docs)` and removed `#[allow(missing_docs)]`. |
+
+### Review round 2 fixes
+
+| # | Finding | Fix |
+|---|---|---|
+| 1 | RN/Flutter array replies shaped twice across daemon → MCP | Added result-level `tree_shaped: true` once at every daemon boundary (`shape_result_tree` sets it; ART serve replies include it); `shape_result_tree` honours it before looking at `tree.compact`, so array pages are never reshaped. Test `daemon_shaped_array_tree_is_not_reshaped_by_mcp` pages all 100 array nodes and checks `max_nodes:1` preserves `complete:false`, `truncated_by:"max_nodes"` and `tree_path`. |
+| 2 | Oversized `full:true` ignored `max_nodes` and lost honesty fields | `convert_full_tree_for_cap` now reuses `shape_compact_page` with the reply's original `max_nodes`, computing `max_nodes_truncated`/`truncated_by`/cursor correctly; byte cap checks after conversion before shrinking. Test covers `full:true` with `max_nodes:1` and `max_nodes:5`, complete artifact and honest fields. |
+| 3 | Text/tree pagination diverged; RN and CLI text rendered raw tree | `shape_result_tree`, full-tree conversion and `shrink_tree_page` regenerate `result.text`, `text_node_count` and `text_next_cursor` from the final compact page. Legacy RN text and standalone CLI text now render from the compact page too. Test `text_is_regenerated_from_final_compact_page_after_shaping_and_shrink` verifies line count/text/cursor after shaping and after byte-cap shrinking. |
+| 4 | Public docs suppressed | Restored short `///` field docs on `TreeShapeOptions` and `ShapedTree`; removed `#[allow(missing_docs)]`. |
 
 ## RefApp Settings MCP repro (built `acos-mcp`, real ART)
 
@@ -62,11 +71,12 @@ release benchmark), so treat these as same-profile before/after evidence only.
 
 | Test | Result |
 |---|---|
-| `cargo test -p acos-protocol` | pass (full crate: 111 lib + integration suites incl. schemas) |
-| `cargo test -p acos-cli --bin acos` | pass (347) |
+| `cargo test -p acos-protocol` | pass (full crate incl. schemas and scenarios) |
+| `cargo test -p acos-cli --bin acos` | pass (349) |
 | `cargo test -p acos-verify --lib` | pass (224) |
-| `cargo test -p acos-mcp --lib` | pass (102) |
+| `cargo test -p acos-mcp --lib` | pass (104) |
 | `cargo test -p acos-mcp --test docs --test guide --test documentation_args --test compact_reply` | pass |
+| `ACOS_BIN=$PWD/.cache/target/debug/acos cargo test -p acos-mcp --test e2e` | pass |
 | Full `cargo test -p acos-mcp` | lib + args/art_default/bounded/compact_reply/docs/documentation_args/e2e/fb5 pass; `flutter_session` blocked by missing `.cache/flutter-1` prereq in this worktree (environmental) |
 | `cargo test -p acos-services --test modules_doc` | pass |
 | `scenarios/tree-cap.yaml` (fixture sanity check, 120 non-text views before 3 visible text nodes) | pass |
