@@ -15,6 +15,7 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use acos_protocol::commands::ResetScope;
 use acos_protocol::ui::{Bounds, UiNode, UiTree};
 use acos_protocol::{FrameMeta, Selector};
 use acos_verify::{BackendError, LaunchOutcome};
@@ -445,7 +446,7 @@ impl SessionBackend for FakeSession {
         Ok(())
     }
 
-    fn reset(&mut self) -> Result<(), BackendError> {
+    fn reset(&mut self, _scope: ResetScope) -> Result<(), BackendError> {
         self.record("reset");
         self.count = 0;
         self.settle_timed_out = false;

@@ -15,6 +15,8 @@
 
 use std::fs;
 use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 /// The launcher seam: `host:port` the debug app should use.
@@ -180,21 +182,38 @@ pub fn write_debug_http_host(
             format!("{DEBUG_HTTP_HOST_ENV}={host_port:?} is not host:port"),
         ));
     }
-    let path = default_prefs_path(data_dir, package);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let existing = match fs::read_to_string(&path) {
-        Ok(text) => Some(text),
+    let data_fd = match crate::session_data::open_dir_nofollow(data_dir) {
+        Ok(fd) => fd,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let _ = fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(data_dir)?;
+            crate::session_data::open_dir_nofollow(data_dir)?
+        }
+        Err(error) => return Err(error),
+    };
+    let prefs_fd =
+        crate::session_data::create_dir_nofollow_at(data_fd.as_raw_fd(), "shared_prefs")?;
+    let filename = format!("{package}_preferences.xml");
+    let existing = match crate::session_data::read_file_at(prefs_fd.as_raw_fd(), &filename) {
+        Ok(bytes) => Some(String::from_utf8(bytes).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{filename} is not UTF-8: {error}"),
+            )
+        })?),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
     let text = merge_string_pref(existing.as_deref(), DEBUG_HTTP_HOST_KEY, host_port)
         .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))?;
-    let staging = path.with_extension("xml.acos-tmp");
-    fs::write(&staging, text)?;
-    fs::rename(&staging, &path)?;
-    Ok(path)
+    crate::session_data::write_file_atomic_at(
+        prefs_fd.as_raw_fd(),
+        &filename,
+        text.as_bytes(),
+    )?;
+    Ok(default_prefs_path(data_dir, package))
 }
 
 /// The launcher hook: apply [`DEBUG_HTTP_HOST_ENV`] when it is set.
@@ -318,5 +337,41 @@ mod tests {
             assert!(write_debug_http_host(&dir, "p", bad).is_err(), "{bad}");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn symlink_traversal_is_refused() {
+        use std::os::unix::fs::{symlink, DirBuilderExt};
+
+        let base = std::env::temp_dir().join(format!("acos-rn-prefs-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&base)
+            .unwrap();
+        let outside = base.join("outside");
+        fs::DirBuilder::new().mode(0o700).create(&outside).unwrap();
+        let pkg = base.join("pkg");
+        fs::DirBuilder::new().mode(0o700).create(&pkg).unwrap();
+        symlink(&outside, pkg.join("shared_prefs")).unwrap();
+        assert!(write_debug_http_host(&pkg, "p", "localhost:8081").is_err());
+        assert!(!outside.join("p_preferences.xml").exists());
+
+        let pkg2 = base.join("pkg2");
+        fs::DirBuilder::new().mode(0o700).create(&pkg2).unwrap();
+        let prefs = pkg2.join("shared_prefs");
+        fs::DirBuilder::new().mode(0o700).create(&prefs).unwrap();
+        let victim = outside.join("victim.xml");
+        fs::write(&victim, b"untouched").unwrap();
+        symlink(&victim, prefs.join("p_preferences.xml")).unwrap();
+        assert!(write_debug_http_host(&pkg2, "p", "localhost:8081").is_err());
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+
+        let link_pkg = base.join("link-pkg");
+        symlink(&outside, &link_pkg).unwrap();
+        assert!(write_debug_http_host(&link_pkg, "p", "localhost:8081").is_err());
+        assert!(!outside.join("shared_prefs").exists());
+        let _ = fs::remove_dir_all(&base);
     }
 }
