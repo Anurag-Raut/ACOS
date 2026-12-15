@@ -50,12 +50,12 @@ The differences are within run-to-run noise (~0.2 ms); no regression from the fe
 
 | Check | Result |
 |---|---|
-| `cargo test -p acos-cli --bin acos` | 390 passed |
-| `cargo test -p acos-verify --lib` | 226 passed |
+| `cargo test -p acos-cli --bin acos` | 392 passed |
+| `cargo test -p acos-verify --lib` | 228 passed |
 | `cargo test -p acos-protocol --lib` | 121 passed |
 | `cargo test -p acos-protocol --test schemas` | 2 passed |
 | `cargo test -p acos-mcp --lib` | 106 passed |
-| `cargo test -p acos-cli --bin acos engine::record::tests` (manifest + caps + concat + stderr drain + cancel + APNG size/tmp + dropped + ffmpeg lookup) | 11 passed |
+| `cargo test -p acos-cli --bin acos engine::record::tests` (manifest + caps + concat + stderr drain + cancel + APNG size/tmp + dropped + start-wait + stop-drain + ffmpeg lookup) | 13 passed |
 | `cargo test -p acos-mcp --test docs --test guide --test documentation_args` | 1 + 14 + 4 passed (re-run post-merge) |
 | `cargo test -p acos-services --test modules_doc` | 2 passed |
 | MCP stdio integration `cargo test -p acos-mcp --test record` | 3 passed |
@@ -91,3 +91,27 @@ The differences are within run-to-run noise (~0.2 ms); no regression from the fe
 | 7. `dropped` counted rejected frame; docs nits | Gap accounting moved after frame acceptance/write; manifest carries `dropped_note`; docs explain drops after last received frame are not observable; `docs/MCP.md` has a `### Screen recording (acos_record)` subsection | `dropped_does_not_count_a_frame_rejected_on_max_bytes` (synthetic producer: seq 5 recorded, seq 8 rejected on `max_bytes` -> `dropped: 0`); doc tests pass |
 
 Post-fix rerun: CLI 390, verify 226, protocol 121 + schemas 2, MCP lib 106, MCP record 3, docs/guide/documentation_args 1/14/4, modules_doc 2, check-layout ok; scenarios record-counter pass, record-double-start expected `INVALID_ARGUMENT`, counter/a11y-overlay-drag/tree-cap pass.
+
+
+## Review round 2 fixes
+
+Root cause of the scenario zero-frame observation: the recorder returned from `start` before the live-view producer had delivered/encoded its first frame (the first attach frame takes ~140-150 ms to composite/encode here), and on `stop` the job loop checked the stop flag at the top and exited immediately without draining frames already queued or pending in the producer's latest slot. On a run where the scenario steps between start and stop were shorter than that initial capture (owner's manifest: 51 ms), the recorder could therefore finalise with `frames: []`. The scenario still passed because `record stop` treated a reply with 0 frames like any other reply and the stop `expect` only checked a JSON subset, not frame/duration bounds.
+
+Fixes:
+
+- `SessionRecorder::start` now waits (bounded 5 s) for the first captured frame before returning, reports that frame in the start reply, and fails with a structured timeout if the live-view stream delivers no frame.
+- `SessionRecorder::stop` now drains queued/pending frames (up to 300 ms, 120 ms idle; immediate on session close/cancel) before finalising, so frames produced by the preceding scenario steps are included; duration covers the whole start-to-stop interval including drain.
+- Scenario `record: stop` reports `frames`/`duration_ms`/`stop_reason` in the step evidence, fails with `ASSERTION_FAILED` on 0 frames, and supports `expect.min_frames` / `expect.min_duration_ms` as lower bounds alongside the JSON subset.
+- `scenarios/record-counter.yaml` now asserts `min_frames: 4` and `min_duration_ms: 1000`.
+- Added `scenarios/negative/record-impossible-frames.yaml` asserting `min_frames: 99`; it captures real frames and fails with `ASSERTION_FAILED: record stop: frames 7 < min_frames 99`.
+- Unit tests: `start_waits_for_first_frame_before_returning`, `stop_drains_frames_that_arrive_after_stop_request`; executor tests `zero_frame_record_stop_never_passes_silently`, `record_stop_min_frames_and_duration_are_lower_bounds`.
+
+Observed manifest summaries after the fix:
+
+- Scenario `scenarios/record-counter.yaml` (3 taps, frames format, max_fps 10):
+  `{"recording_id":"rec-1797322125702-1","session_id":"verify-1564565","frame_count":7,"dropped":0,"duration_ms":1753,"fps":3.993,"variable_frame_rate":true,"stop_reason":"stopped","width":540,"height":1200}`
+  frames in manifest: 7 (seq 2..8, monotonic 0..~1600 ms).
+- MCP path (manual MCP stdio run, 3 taps, mp4 format, 3 subscribers? no: one recording): `{"recording_id":"rec-1797321977088-1","session_id":"rec_test","frame_count":16,"dropped":29,"duration_ms":2881,"fps":5.554,"variable_frame_rate":true,"stop_reason":"stopped","width":540,"height":1200}` and mp4 exists (7364 bytes). The `s_record` manifest with 1 frame and `stop_reason: "max_frames"` in the integration test is the deliberate `max_frames: 1` auto-stop sub-test, not the 3-tap recording.
+- Negative twin `scenarios/negative/record-impossible-frames.yaml`: manifest frame_count 7, duration 1754 ms; step fails exactly `ASSERTION_FAILED` with `record stop: frames 7 < min_frames 99`.
+
+Post-round-2 rerun: CLI 392, verify 228, protocol 121 + schemas 2, MCP lib 106, MCP record 3, docs/guide/documentation_args 1/14/4, modules_doc 2, check-layout ok; scenarios record-counter pass, record-impossible-frames expected ASSERTION_FAILED, record-double-start expected INVALID_ARGUMENT, counter/a11y-overlay-drag/tree-cap pass.

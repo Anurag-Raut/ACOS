@@ -2288,8 +2288,11 @@ hard cap 120000), `max_frames` (default and hard cap 3600) and `max_bytes`
 (default and hard cap 256 MiB) stop a recording automatically; larger values
 are `INVALID_ARGUMENT`. `dropped` counts observed C1 `frame_seq` gaps between
 recorded frames (drops after the last received frame are not observable from
-the stream). APNG requires one frame size; a size change returns a structured
-error while the PNG frames and manifest are kept.
+the stream). `start` waits for the initial frame; `stop` drains pending frames.
+A scenario `record: stop` fails on zero frames and supports
+`expect: {min_frames: N, min_duration_ms: M}` lower bounds with the JSON subset.
+APNG requires one frame size; a size change returns a structured error while the
+PNG frames and manifest are kept.
 
 ### 18.6 MCP tools (in-process sessions)
 

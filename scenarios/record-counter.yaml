@@ -27,4 +27,6 @@ steps:
         stopped: true
         variable_frame_rate: true
         stop_reason: stopped
+        min_frames: 4
+        min_duration_ms: 1000
   - assert_no_crash: {}
