@@ -1155,12 +1155,18 @@ fn delivery(reply: &serde_json::Value, visual_change: bool) -> InputDelivery {
     let any_handled = acks_from_reply(reply).iter().any(|ack| ack.handled);
     let handled =
         acos_protocol::ui::handled_answer(handled, published, any_handled, window_removed);
+    let no_focused_editor = reply
+        .pointer("/gesture/no_focused_editor")
+        .and_then(serde_json::Value::as_bool)
+        .or_else(|| reply.get("no_focused_editor").and_then(serde_json::Value::as_bool))
+        .unwrap_or(false);
     InputDelivery {
         delivered: true,
         visual_change,
         handled,
         published,
         acks: acks_from_reply(reply),
+        no_focused_editor,
         window_removed,
         target: reply.get("target").cloned(),
         settle: reply.get("settle").cloned(),
@@ -8123,6 +8129,7 @@ pub(crate) mod tests {
                 handled,
                 latency_us: Some(3000),
             }],
+            no_focused_editor: false,
             window_removed: false,
             target: None,
             settle: Some(detached_timeout()),
