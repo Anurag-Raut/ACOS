@@ -1,7 +1,8 @@
 # CLI-PARITY — CLI and MCP parity (v0.8.0 PR9)
 
 Branch: `v080/cli-parity` (based on `origin/release/0.8.0`, with
-`origin/v080/settle-input` merged for `session swipe`/settle work).
+`origin/v080/settle-input` merged for `session swipe`/settle work and
+`origin/release/0.8.0` merged again after it moved).
 No PR opened. One report for the whole task.
 
 ## Summary
@@ -66,7 +67,7 @@ No PR opened. One report for the whole task.
 | `cargo test -p acos-cli --bin acos` (367 tests) | pass |
 | `cargo test -p acos-cli --test cli_parity` (11 tests) | pass |
 | `cargo test -p acos-cli --test v060_input_settle` (9 passed, 3 ignored live) | pass |
-| `cargo test -p acos-mcp --lib` (105 tests) | pass |
+| `cargo test -p acos-mcp --lib` (106 tests) | pass |
 | `cargo test -p acos-mcp --test art_default` (8 tests) | pass |
 | `cargo test -p acos-mcp --test docs --test guide --test documentation_args` | pass |
 | `scenarios/tap-duplicate-bounds.yaml` (live ART) | pass |
