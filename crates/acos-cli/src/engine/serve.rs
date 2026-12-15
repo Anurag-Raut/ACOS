@@ -2512,6 +2512,7 @@ fn launch_reply(
         "stage_reached": "first_frame",
         "isolation": if fresh_guest { "fresh-guest-process" } else { "live-session" },
         "tree": shaped.view,
+        "tree_shaped": true,
         "tree_max_nodes": shaped.max_nodes,
         "tree_node_count": shaped.node_count,
         "tree_truncated": shaped.truncated,
@@ -3347,6 +3348,7 @@ fn observe_tree(
         "max_nodes": shaped.max_nodes,
         "node_count": shaped.node_count,
         "tree": shaped.view,
+        "tree_shaped": true,
         "tree_path": shaped.tree_path,
         "tree_next_cursor": shaped.next_cursor,
         "settle": session.last_tree_settle().cloned(),
@@ -3451,6 +3453,7 @@ fn observe(
                 None
             };
             result["tree"] = shaped.view;
+            result["tree_shaped"] = json!(true);
             result["truncated"] = json!(shaped.truncated);
             result["tree_complete"] = json!(shaped.complete);
             result["tree_truncated_by"] = json!(shaped.truncated_by);
@@ -5001,6 +5004,7 @@ where
         "frame_seq": tree.frame.frame_seq,
         "package": session.package(),
         "tree": shaped.view,
+        "tree_shaped": true,
         "tree_max_nodes": shaped.max_nodes,
         "tree_node_count": shaped.node_count,
         "tree_truncated": shaped.truncated,
@@ -5082,6 +5086,7 @@ fn attach_observation(
     let shaped = shaped_tree(artifacts, &tree, max_nodes, args);
     if let Some(object) = result.as_object_mut() {
         object.insert("tree".into(), shaped.view);
+        object.insert("tree_shaped".into(), json!(true));
         object.insert("tree_max_nodes".into(), json!(shaped.max_nodes));
         object.insert("tree_node_count".into(), json!(shaped.node_count));
         object.insert("tree_truncated".into(), json!(shaped.truncated));

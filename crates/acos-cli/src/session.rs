@@ -284,7 +284,26 @@ pub fn observe(args: ObserveArgs) -> ExitCode {
                     result["max_nodes"] = json!(max_nodes);
                 }
                 if args.text {
-                    result["text"] = json!(crate::observe_tree::tree_text(&tree));
+                    let full_tree = crate::observe_tree::tree_to_json(&tree);
+                    let opts = acos_protocol::reply::TreeShapeOptions {
+                        cursor: args.cursor,
+                        page_size: acos_protocol::reply::DEFAULT_PAGE_SIZE,
+                        full: false,
+                        artifacts_dir: None,
+                        session: None,
+                        max_nodes: Some(args.max_nodes.unwrap_or(2000).max(1)),
+                    };
+                    let shaped = acos_protocol::reply::shape_tree(&full_tree, None, &opts);
+                    let page_nodes = shaped
+                        .view
+                        .get("nodes")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    result["text"] =
+                        json!(acos_protocol::reply::compact_page_text(page_nodes));
+                    result["text_node_count"] = json!(shaped.total);
+                    result["text_next_cursor"] = json!(shaped.next_cursor);
                 }
                 Envelope::pass(
                     &request_id,
