@@ -24,6 +24,7 @@ Parses scenarios with `acos-protocol`, executes steps against a `Backend`, enfor
 ```bash
 source tools/dev/agent-env.sh
 export CARGO_TARGET_DIR="$PWD/.cache/target"
+ACOS_APP_ONLY=hello-views tools/guard/guarded.sh --mem 4G --time 900 -- tools/build/build-apps.sh
 tools/guard/guarded.sh --mem 4G --time 900 -- tools/dev/q test -p acos-verify --lib
 ```
 

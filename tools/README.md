@@ -22,7 +22,7 @@ New script? Pick the folder above; if none fits, add a folder and a row here.
 
 | Command | What it does |
 |---|---|
-| `tools/dev/q check\|build\|test\|clippy [cargo args...]` | Runs cargo with full output in `.cache/logs/q-<timestamp>-<pid>.log` and prints only errors, failing tests, summaries, exit status and the log path. Respects `CARGO_TARGET_DIR` and wraps cleanly under `tools/guard/guarded.sh`. |
+| `tools/dev/q check\|build\|test\|clippy [cargo args...]` | Runs cargo with full output in `.cache/logs/q-<timestamp>-<pid>.log` and filters Cargo progress while showing diagnostics, failures, summaries, exit status and the log path. Respects `CARGO_TARGET_DIR` and wraps cleanly under `tools/guard/guarded.sh`. |
 | `python3 tools/dev/gen-code-map.py [--out PATH]` | Writes a compact crate/module/public-symbol index to `.cache/CODE_MAP.md` (or `PATH`), excluding frozen crates, generated AIDL tables and tests. |
 
 ## Hill climbing with the ART task suite
