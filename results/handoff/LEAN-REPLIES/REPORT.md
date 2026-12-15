@@ -113,3 +113,29 @@ Final merged verification:
 | `scenarios/negative/settle-timeout-delivery.yaml` | timeout / `TIMEOUT` as expected |
 | `cargo test -p acos-services --test modules_doc` | passed |
 | `tools/verify/check-layout.sh` | ok |
+
+## Review fix round 1 (Neon findings 1-4)
+
+| Finding | Fix |
+|---|---|
+| Major 1 `screen_replaced` | Counts replacements once: `removed.max(added) + changed` against the larger **visible leaf** count, threshold two thirds. Always includes `focused` in the summary, including `screen_replaced:true`. Added unit tests for a 25% replacement staying `false` with lists and a full leaf swap inside deep containers reporting `true` with focus. |
+| Major 2 failure diagnostics | `lean_art_result` skips compaction entirely when `settle.settled == false`, keeping `meaning`, `pending`, `stall_pending_ms`, `stale_samples`, `anim_callbacks` and full delivery/settle evidence. `lean_launch_result` skips compaction when the launch settle is unsettled or the first frame is a placeholder, and `launch_reply` now runs compaction only on the success path after the placeholder-failure check, keeping `first_frame`/`settle`/`evidence`. Tests added for both. |
+| Minor 3 stray comments | Removed the three plain `//` comments in `guide.rs` and `reply.rs`. |
+| Minor 4 CI byte budget | Added non-ignored `default_launch_observe_and_tap_envelopes_fit_the_byte_budgets` unit test over counter-shaped default launch/observe_tree/tap envelopes (< 4 KiB / < 8 KiB / < 6 KiB). |
+
+Merged `origin/release/0.8.0` again after `v080/acos-files` landed; conflict-free.
+
+Final verification on this head:
+
+| Check | Result |
+|---|---|
+| `cargo test -p acos-cli --bin acos` | 400 passed (includes new byte-budget and failure-diagnostic tests) |
+| `cargo test -p acos-mcp --lib` | passed |
+| `cargo test -p acos-mcp --test docs --test guide --test documentation_args` | passed |
+| `cargo test -p acos-protocol` (`ACOS_ALLOW_ART_SKIP=1`, 14 fixture-gated skips) | passed |
+| `cargo test -p acos-mcp --test lean_replies` (inspect test) | passed |
+| `cargo test -p acos-mcp --test lean_replies -- --ignored` (real ART) | 2 passed |
+| `cargo test -p acos-services --test modules_doc` | passed |
+| `scenarios/counter.yaml`, `form-validation.yaml`, `a11y-probe.yaml`, `long-press.yaml` | pass |
+| `scenarios/negative/settle-timeout-delivery.yaml` | timeout / `TIMEOUT` |
+| `tools/verify/check-layout.sh` | ok |
