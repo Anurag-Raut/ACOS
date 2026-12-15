@@ -878,6 +878,12 @@ pub struct SessionCmdArgs {
     #[arg(long = "min-priority")]
     pub min_priority: Option<String>,
 
+    #[arg(long, value_name = "task|app|data|all", help = "Reset scope (`task` keeps app data; `app`, `data` and `all` clear it).")]
+    pub scope: Option<String>,
+
+    #[arg(long, conflicts_with = "scope", help = "Keep app data (alias for `--scope task`).")]
+    pub keep_data: bool,
+
     /// Emit the standard ACOS JSON envelope instead of a text summary.
     #[arg(long)]
     pub json: bool,
@@ -928,7 +934,7 @@ pub struct SessionObserveArgs {
     #[arg(long)]
     pub screenshot: Option<PathBuf>,
     /// P12b: strict/fast settle deadline in milliseconds (default: engine).
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=600000))]
     pub settle_timeout_ms: Option<u64>,
     /// Emit the standard ACOS JSON envelope instead of a text summary.
     #[arg(long)]
@@ -959,7 +965,7 @@ pub struct SessionTapArgs {
     #[arg(long = "testID")]
     pub test_id: Option<String>,
     /// P12b: strict/fast settle deadline in milliseconds (default: engine).
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=600000))]
     pub settle_timeout_ms: Option<u64>,
     /// Emit the standard ACOS JSON envelope instead of a text summary.
     #[arg(long)]
@@ -975,7 +981,7 @@ pub struct SessionKeyArgs {
     /// Key code (`4` = BACK, `66` = ENTER) or a name (`back`, `home`, `enter`).
     pub code: String,
     /// P12b: strict/fast settle deadline in milliseconds (default: engine).
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=600000))]
     pub settle_timeout_ms: Option<u64>,
     /// Emit the standard ACOS JSON envelope instead of a text summary.
     #[arg(long)]
@@ -994,7 +1000,7 @@ pub struct SessionTextArgs {
     #[arg(long = "text", value_name = "TEXT")]
     pub text_flag: Option<String>,
     /// P12b: strict/fast settle deadline in milliseconds (default: engine).
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=600000))]
     pub settle_timeout_ms: Option<u64>,
     /// Emit the standard ACOS JSON envelope instead of a text summary.
     #[arg(long)]
@@ -1041,7 +1047,7 @@ pub enum SessionCommand {
     OpenUrl(SessionOpenUrlArgs),
     /// Fulfill (with a host file) or cancel a captured file/photo picker intent.
     PickFile(SessionPickFileArgs),
-    /// Recreate the session's task state (drop the VM).
+    #[command(about = "Reset session state; default scope `task` restarts the guest and keeps app data.")]
     Reset(SessionCmdArgs),
     /// Destroy the session (idempotent).
     Destroy(SessionCmdArgs),
@@ -1241,6 +1247,15 @@ fn session_text(args: SessionTextArgs) -> ExitCode {
             return emit(&envelope, args.json);
         }
     };
+    if text.is_empty() {
+        let envelope = fail(
+            &new_request_id(),
+            ErrorCode::InvalidArgument,
+            "`text` must not be empty",
+            json!({"field": "text", "reason": "must not be empty"}),
+        );
+        return emit(&envelope, args.json);
+    }
     let daemon_args = json!({
         "base": daemon_base(&args.session),
         "text": text.clone(),
@@ -1541,11 +1556,28 @@ fn session_pick_file(args: SessionPickFileArgs) -> ExitCode {
 }
 
 fn session_reset(args: SessionCmdArgs) -> ExitCode {
-    let daemon_args = json!({"base": daemon_base(&args.resolve_session())});
+    let scope = if args.keep_data {
+        "task".to_string()
+    } else {
+        args.scope.clone().unwrap_or_else(|| "task".to_string())
+    };
+    if !matches!(scope.as_str(), "task" | "app" | "data" | "all") {
+        let envelope = fail(
+            &new_request_id(),
+            ErrorCode::InvalidArgument,
+            format!("reset scope must be one of task, app, data or all (got {scope:?})"),
+            json!({"field": "scope", "value": scope}),
+        );
+        return emit(&envelope, args.json);
+    }
+    let daemon_args = json!({
+        "base": daemon_base(&args.resolve_session()),
+        "scope": scope,
+    });
     if let Some(code) = call_ensure_daemon("acos_reset", &daemon_args, args.json) {
         return code;
     }
-    run_reset(args)
+    run_reset(args, &scope)
 }
 
 fn session_destroy(args: SessionCmdArgs) -> ExitCode {
@@ -1585,7 +1617,7 @@ fn run_status(args: SessionCmdArgs) -> ExitCode {
     emit(&envelope, args.json)
 }
 
-fn run_reset(args: SessionCmdArgs) -> ExitCode {
+fn run_reset(args: SessionCmdArgs, scope: &str) -> ExitCode {
     let request_id = new_request_id();
     let session_id = args.resolve_session();
     let session = start_session(args.timeout);
@@ -1602,7 +1634,7 @@ fn run_reset(args: SessionCmdArgs) -> ExitCode {
         .with_session_id(session_id.clone())
         .with_value_result(json!({
             "session_id": session_id,
-            "scope": "all",
+            "scope": scope,
             "state_reset": true,
             "data_cleared": false,
             "note": "in-process session: the guest VFS and log sink are process-global, so app data is not cleared",

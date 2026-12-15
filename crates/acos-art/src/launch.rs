@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::RawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -370,6 +371,8 @@ pub const ENV_ART_GC_DELAY_MS: &str = "ACOS_ART_GC_DELAY_MS";
 /// child reads (see `host_zygote.rs`). The direct path uses the repeatable
 /// `--extra-apk` flags instead; both name the same list.
 pub const ENV_EXTRA_APKS: &str = "ACOSLAUNCH_EXTRA_APKS";
+pub const ENV_APP_DATA_DIR: &str = "ACOS_ART_APP_DATA_DIR";
+pub const ENV_ZYGOTE_SESSION_DATA_DIR: &str = "ACOS_ZYGOTE_SESSION_DATA_DIR";
 
 fn valid_heap_size(text: &str) -> bool {
     let t = text.trim();
@@ -723,6 +726,7 @@ struct SecondaryShared {
     keystore_env: Option<String>,
     media_shim: Option<PathBuf>,
     media_session_props: Option<PathBuf>,
+    app_data: PathBuf,
 }
 
 impl SecondaryShared {
@@ -760,6 +764,7 @@ impl SecondaryShared {
             sb.with_image(Some(image.clone()));
         }
         sb.run_root(&spec.run_root);
+        sb.app_data(&self.app_data);
         // UID: this process carries **its package's** uid (AOSP allocates one
         // per installed package), not the session's. A spawn whose package has
         // no allocated uid is refused instead of running as another app's uid.
@@ -913,8 +918,9 @@ fn resolve_keystore_env(
 /// Start one secondary guest (MPROC4 step 3b).
 ///
 /// The process is scoped like the primary (`cgroup` scope, its own process
-/// group, `PDEATHSIG`), its own `out`/`app-data`/`dalvik-cache` live in its own
-/// run root, and its stdout/stderr are drained so nothing can block it.
+/// group, `PDEATHSIG`), its own `out`/`dalvik-cache` live in its own run root,
+/// its app-data is the session's, and its stdout/stderr are drained so nothing
+/// can block it.
 fn spawn_secondary(
     shared: &SecondaryShared,
     spec: &SecondarySpec,
@@ -924,17 +930,10 @@ fn spawn_secondary(
     compositor: Arc<std::sync::Mutex<acos_services::surface_client::SurfaceState>>,
     stderr_sink: Arc<std::sync::Mutex<TailBuffer>>,
 ) -> Result<SecondaryGuest> {
-    for sub in [
-        "out",
-        "out/launch",
-        "app-data",
-        "dalvik-cache",
-        "misc",
-        "tmp",
-    ] {
+    for sub in ["out", "out/launch", "dalvik-cache", "misc", "tmp"] {
         fs::create_dir_all(spec.run_root.join(sub))?;
     }
-    fs::create_dir_all(spec.run_root.join("app-data").join(&spec.package))?;
+    crate::session_data::create_dir_nofollow(&shared.app_data, &spec.package)?;
     // A respawn reuses the tag's tree: a result left for the dead instance must
     // never reach the new one.
     remove_stale_results(&secondary_staging(&spec.run_root))?;
@@ -1691,6 +1690,18 @@ pub(crate) fn launch_session(
         Some(d) => root.run_dir_at(&d.join("run"), "launch")?,
         None => root.new_run_dir("launch")?,
     };
+    let app_data = match std::env::var_os(ENV_APP_DATA_DIR).map(PathBuf::from) {
+        Some(path) if !path.as_os_str().is_empty() => {
+            crate::session_data::validate_owned_private_root(&path)?;
+            path
+        }
+        _ => {
+            let path = run.dir("app-data");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+            crate::session_data::validate_owned_private_root(&path)?;
+            path
+        }
+    };
     let staging = run.dir("out").join("launch");
     let out = opts.out.clone().unwrap_or_else(|| staging.clone());
     clear_stale_gms_probed(&out)?;
@@ -2004,22 +2015,20 @@ pub(crate) fn launch_session(
     ] {
         let _ = fs::remove_file(staging.join(stale));
     }
-    fs::create_dir_all(run.dir("app-data").join(&package))?;
+    let package_dir = crate::session_data::create_dir_nofollow(&app_data, &package)?;
     // METRO5: `ACOS_RN_DEBUG_HTTP_HOST=localhost:<port>` points a debug React
     // Native app at its dev server through RN's own `debug_http_host`
     // preference, before the guest's `Application.onCreate` reads it. Unset is
     // the default and costs nothing.
     // Set, it is an explicit request: a refused value or failed write fails
     // the launch instead of booting an app that dials the wrong host.
-    if let Some(line) =
-        crate::rn_prefs::apply_from_env(&run.dir("app-data").join(&package), &package)?
-    {
+    if let Some(line) = crate::rn_prefs::apply_from_env(&package_dir, &package)? {
         eprintln!("acos-art: launch: {line}");
     }
     // MPROC1: every extra package gets the same private data root the launched
     // package gets, so its own `dataDir` exists before it runs.
     for extra in &extras {
-        fs::create_dir_all(run.dir("app-data").join(&extra.package))?;
+        crate::session_data::create_dir_nofollow(&app_data, &extra.package)?;
     }
     fs::create_dir_all(&out)?;
     let out_dir = open_out_dir_nofollow(&out)?;
@@ -2768,6 +2777,7 @@ pub(crate) fn launch_session(
         keystore_env: keystore_env.clone(),
         media_shim: media_shim.clone(),
         media_session_props: media_session_props.clone(),
+        app_data: app_data.clone(),
     };
     let mut secondary_pool = SecondaryPool::new(
         secondary_specs,
@@ -2791,6 +2801,7 @@ pub(crate) fn launch_session(
         sb.with_image(Some(image.dir.clone()));
     }
     sb.run_root(run.path());
+    sb.app_data(&app_data);
     // UID: this guest runs as the launched package's uid (AOSP: one uid per
     // installed package, shared by that package's processes). The secondary
     // processes below carry *their* package's uid the same way, so two processes
@@ -2865,6 +2876,9 @@ pub(crate) fn launch_session(
     // the zygote so its children can bind each session's run root and sockets.
     if let Some(plan) = std::env::var_os("ACOS_ZYGOTE_PLAN_DIR") {
         sb.rw_bind(PathBuf::from(plan), "/sessions");
+        if let Some(data) = std::env::var_os(ENV_ZYGOTE_SESSION_DATA_DIR) {
+            sb.rw_bind(PathBuf::from(data), "/session-data");
+        }
         // Z4: the zygote reads the per-session contracts from `/sessions`.
         sb.env("ACOS_ZYGOTE_SESSIONS", "/sessions");
         if let Ok(n) = std::env::var("ACOS_ZYGOTE_N") {
@@ -11631,6 +11645,7 @@ fn interactive_serve(
                     continue;
                 }
                 let is_home_key = cmd == "key" && key_code == Some(3);
+                let mut no_focused_editor = false;
                 let injected = if is_home_key {
                     match control.submit(
                         serde_json::json!({"cmd": "services", "op": "launch_home"}),
@@ -11710,8 +11725,28 @@ fn interactive_serve(
                                             ],
                                         },
                                     ),
-                                    GuestCommitResult::NoFocusedEditor { focus_class, error }
-                                    | GuestCommitResult::Rejected { focus_class, error } => {
+                                    GuestCommitResult::NoFocusedEditor { focus_class, error } => {
+                                        no_focused_editor = true;
+                                        if text.is_ascii() {
+                                            live.input.type_text(text, ack_wait)
+                                        } else {
+                                            let suffix = focus_class
+                                                .map(|cls| format!(" (focused={cls})"))
+                                                .unwrap_or_default();
+                                            let reply = serde_json::json!({
+                                                "ok": false,
+                                                "cmd": cmd,
+                                                "code": "INPUT_UNAVAILABLE",
+                                                "error": format!(
+                                                    "InputConnection.commitText failed for non-ASCII text{suffix}: {error}"
+                                                ),
+                                            });
+                                            protocol_write(&reply);
+                                            evidence.push(reply);
+                                            continue;
+                                        }
+                                    }
+                                    GuestCommitResult::Rejected { focus_class, error } => {
                                         if text.is_ascii() {
                                             live.input.type_text(text, ack_wait)
                                         } else {
@@ -12001,6 +12036,7 @@ fn interactive_serve(
                                 })).collect::<Vec<_>>(),
                                 "token": format!("{:#x}", injected.token.0),
                                 "window_removed": window_removed,
+                                "no_focused_editor": no_focused_editor,
                             },
                             "settle": settle_timing.to_json(false, ack_ms),
                         });
@@ -12054,6 +12090,7 @@ fn interactive_serve(
                             })).collect::<Vec<_>>(),
                             "token": format!("{:#x}", injected.token.0),
                             "window_removed": window_removed,
+                            "no_focused_editor": no_focused_editor,
                         }),
                     );
                     let mut settle_json = settle_timing.to_json(false, ack_ms);
@@ -12123,6 +12160,7 @@ fn interactive_serve(
                                 })).collect::<Vec<_>>(),
                                 "token": format!("{:#x}", injected.token.0),
                                 "window_removed": window_removed,
+                                "no_focused_editor": no_focused_editor,
                                 "new_buffer_generation": g1,
                                 "new_probe_seq": p1,
                             },
@@ -12200,6 +12238,7 @@ fn interactive_serve(
                         })).collect::<Vec<_>>(),
                         "token": format!("{:#x}", injected.token.0),
                         "window_removed": window_removed,
+                        "no_focused_editor": no_focused_editor,
                         "new_buffer_generation": g1,
                         "new_probe_seq": p1,
                     }),

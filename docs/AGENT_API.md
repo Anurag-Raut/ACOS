@@ -252,6 +252,13 @@ it.
 | `data` | clear app data/caches | `data_cleared:true` |
 | `all` | everything the session owns | destroy/recreate semantics |
 
+The CLI `acos session reset` defaults to `task`; the raw daemon `acos_reset`
+keeps the 0.7 compatibility default `all` only when `scope` is omitted. An
+explicit `scope: null` or any non-enum value is `INVALID_ARGUMENT` before token
+rotation or teardown. v0.8.0 migration: clean-state automation must pass
+`--scope all` (or `scope: "all"`). Legacy Flutter/RN sessions accept only `all`;
+the CLI default returns an error naming `--scope all`.
+
 `destroy` is idempotent: destroying an absent session returns
 `destroyed:false, already_absent:true` (or `SESSION_NOT_FOUND` if the engine
 cannot distinguish). After destroy, the session id is invalid everywhere.
@@ -446,7 +453,7 @@ One input action: `tap`, `long_press`, `swipe`, `type`, `key`, `back`, `rotate`,
 Other action shapes:
 
 ```json
-{"kind": "type", "selector": {"id": "input"}, "text": "World", "clear": false}
+{"kind": "type", "text": "World"}
 {"kind": "key", "key": "enter"}
 {"kind": "swipe", "from": {"x": 540, "y": 1800}, "to": {"x": 540, "y": 600}, "duration_ms": 300}
 {"kind": "rotate", "orientation": "landscape"}
@@ -981,8 +988,9 @@ Pass `next_seq` as `since_seq` on the next call. Common errors:
 `acos_launch` — see §8.6.3. The reply also carries the relaunched app's `tree`
 and the `settle` object.
 
-Common errors: `SESSION_NOT_FOUND`, `ISOLATION_UNSATISFIED` (asked to clear data
-on a shared task).
+Common errors: `SESSION_NOT_FOUND`, `INVALID_ARGUMENT` (unknown/unsupported or
+explicit `null` scope), `ISOLATION_UNSATISFIED` (asked to clear data on a shared
+task).
 
 ### 8.10 `profile`
 
@@ -2244,9 +2252,13 @@ lifecycle order is visible). An empty buffer is a valid `pass` with
 ### 18.5 `acos session status|reset|close [--json]`
 
 * `status` → `pass`, `result.{launched,package,apk,stage_reached,published_frames,live}`.
-* `reset` → `pass`, recreates the task state (`state_reset: true`). The
-  in-process guest VFS and log sink are process-global, so `data_cleared` is
-  honestly `false` until the per-session VFS lands.
+* `reset` → `pass`, recreates the task state (`state_reset: true`).
+  `acos session reset` defaults to `--scope task` (app data preserved,
+  `data_cleared:false`); pass `--scope app|data|all` for clean state (v0.8.0
+  migration: existing clean-state automation must use `--scope all`).
+  `--keep-data` is an alias for `--scope task`. The in-process guest VFS and
+  log sink are process-global, so `data_cleared` is honestly `false` until the
+  per-session VFS lands.
 * `close` → `pass`, idempotent (`destroyed: true`, `already_absent: false`).
   The CLI's session is process-local; closing it ends the command.
 

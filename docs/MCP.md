@@ -181,8 +181,12 @@ Rust VM any more. On the first session tool call the server lazily spawns **its
 own private** `acos serve --engine art` daemon on a socket under
 `$XDG_RUNTIME_DIR/acos/mcp-<pid>-<rand>/session.sock` and forwards every session
 call to it, so the reply carries `engine: "art"`, `fidelity: "art-reference"`
-and the real launch ladder to `first_frame`, and `acos_reset` really restarts
-the guest in a fresh app-data directory (`data_cleared: true`).
+and the real launch ladder to `first_frame`; `acos_reset` honours its scope
+(`task` restarts the guest and preserves app data with `data_cleared:false`;
+`app`/`data`/`all` clear it with `data_cleared:true`). MCP requires an explicit
+scope; the raw daemon treats an omitted scope as `all` (0.7 compatibility) but
+rejects explicit `null` with `INVALID_ARGUMENT`. v0.8.0 migration: clean-state
+automation must use `--scope all` / `scope:"all"`.
 
 That daemon is a child of the server: `PR_SET_PDEATHSIG(SIGTERM)` is set when it
 is spawned, and on MCP stdin EOF/exit the server destroys its sessions, sends
@@ -610,7 +614,11 @@ The server-local tools are served in-process (they never shell out):
 `acos_launch` boots an APK into a session that persists across calls and returns
 the stage ladder plus the **compact screen** by default (counts and visible texts;
 `{"full": true}` returns the previous inline tree, and `tree_path` always names
-the full tree file); `acos_observe_tree`/`acos_tap`/`acos_key`/`acos_text`/`acos_swipe`/`acos_logs`/`acos_status`
+the full tree file); launching the same live session id with the same APK is
+idempotent (`reused_live_session:true`, `relaunch:false`) unless `replace:true`
+restarts the task (`relaunch:true`); `acos_status` reports `launched:false` +
+`reason:"task_finished"` once the last activity is gone;
+`acos_observe_tree`/`acos_tap`/`acos_key`/`acos_text`/`acos_swipe`/`acos_logs`/`acos_status`
 drive it; and `acos_doctor` runs the `acos doctor --json` host preflight (Android
 SDK/build-tools, `android.jar`, JDK, workspace helper, debug keystore,
 boot-classpath cache, host memory) and returns each failing check's `fix`.
@@ -964,9 +972,13 @@ snapshot is in [`results/mcp/tools.md`](../results/mcp/tools.md) and
   `requestId`. The worker kills the child process **and its whole process group**
   and replies with an `INTERNAL` envelope carrying `details.cancelled: true`.
 * **Timeouts and limits.** A request budget (`base.budget.wall_ms`) is a hard
-  wall-clock limit → `TIMEOUT`. The captured-output cap, queue wait and memory
-  budget map to `RESOURCE_LIMIT`. Exceeding `base.budget.memory_mib` when the
-  backend reports peak RSS converts the result to `RESOURCE_LIMIT`.
+  wall-clock limit → `TIMEOUT`. Budget fields (`wall_ms`, `memory_mib`, `cpu_ms`)
+  and `settle_timeout_ms` must be positive integers > 0; `0`, negative and
+  non-integer values are rejected with `INVALID_ARGUMENT` naming the field
+  (`details.field`) before anything launches. The captured-output cap, queue
+  wait and memory budget map to `RESOURCE_LIMIT`. Exceeding
+  `base.budget.memory_mib` when the backend reports peak RSS converts the result
+  to `RESOURCE_LIMIT`.
 * **Concurrency.** At most `ACOS_MCP_MAX_CONCURRENCY` calls run at once;
   additional calls queue up to `ACOS_MCP_QUEUE_TIMEOUT_MS`, then return a
   structured `RESOURCE_LIMIT`.

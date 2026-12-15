@@ -41,7 +41,7 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> ver
 7. `acos_verify {"apk","scenario"}` — the verdict and its artifacts are the
    product; `"engine": "art"` for anything with `animations: off`.
 8. Read `verdict.json` + `steps/NN-*.json` on a non-pass; never guess.
-9. `acos_reset {"scope": "app"}` — fresh guest, empty app data.
+9. `acos_reset {"scope": "task"}` keeps app data; `"app"` clears it.
 10. `acos_destroy` — idempotent; sessions also die with the server.
 
 ## Topics
@@ -96,10 +96,14 @@ quotes is stripped (and unbalanced quotes are refused).
 **Type into a field.** Observe the tree, tap the field (`acos_tap {"id": ...}`
 or `{"text": ...}`), type with `acos_text {"text": "Ada"}`, then observe again to
 read the value. Text goes to the *focused* editor through the real
-`InputConnection`; `ELEMENT_NOT_FOUND` with `details.kind = NoFocusedEditor`
-means the tap did not land on an editable field. If `acos_text` answers
-`UNSUPPORTED_BACKEND` on a live session, the same interaction as a scenario
-`type:` step runs through `acos_verify` and does work.
+`InputConnection`. When the tree names no focused field and every delivered key
+event was acknowledged `finishInputEvent(handled) = false`, `acos_text` (and a
+scenario `type:` step) fails `INPUT_NOT_HANDLED` with `details.acks`, the focused
+node (null) and a hint to tap the field first - never a `status: pass` with
+nothing typed. `ELEMENT_NOT_FOUND` with `details.kind = NoFocusedEditor` on the
+frozen Rust VM means the tap did not land on an editable field. If `acos_text`
+answers `UNSUPPORTED_BACKEND` on a live session, the same interaction as a
+scenario `type:` step runs through `acos_verify` and does work.
 
 **Find a control by `content_desc`.** `acos_observe_tree` returns `text` **and**
 `content_desc` per node; icon buttons usually carry their name only in
@@ -370,6 +374,13 @@ search flow no longer has to become a scenario. In four calls:
   (`Z4.g`), not `android.widget.EditText`; `acos_text` does not care what the
   class is called — it sends the guest's `type_text` command and judges the
   settled result, exactly like `type:` in YAML.
+* **No focus means no pass.** When the tree names no focused field and every
+  delivered key event was acknowledged `finishInputEvent(handled) = false`, the
+  call fails `INPUT_NOT_HANDLED` (`details.reason: "no_focused_field"`,
+  `details.acks`, `details.focused_node`, and a hint to tap the field first; a
+  focused non-editable view is reported with `details.no_focused_editor: true`).
+  An empty `text` is `INVALID_ARGUMENT`. Partially handled key events (or a
+  complete handled set) keep their measured result.
 * **The tree proves it.** After `acos_text {"text": "kayou"}` on Gaten, the next
   tree carries `kayou` in the field and the result list (`19 results`, `歌謡`,
   `かよう`, ...). Assert on those texts (or in a scenario with
@@ -381,9 +392,11 @@ search flow no longer has to become a scenario. In four calls:
   `target.text_masked: true`, `target.chars` (the honest count), `target.text:
   "*"` and a `reason`: a focused password field, `mask: true`, or an
   **unknown target** (the tree names no focused field; nothing is guessed, and no
-  other field is ever reported in its place). Masking only hides the echo: the
-  tree still shows what the app displays, so prove typing with the next
-  `acos_observe_tree`, not with the reply.
+  other field is ever reported in its place). If no focused field exists and
+  every key ack is unhandled, the call is an `INPUT_NOT_HANDLED` error instead
+  of a pass (see the recipe above). Masking only hides the echo: the tree still
+  shows what the app displays, so prove typing with the next `acos_observe_tree`,
+  not with the reply.
 
 <!-- /topic:workflow -->
 
@@ -448,6 +461,9 @@ Notes that save a run:
   `acos_services` (MCP).
 * `reset` and `destroy` are daemon verbs: `acos session reset|destroy`, or the
   MCP tools `acos_reset` / `acos_destroy`. There is no top-level `acos reset`.
+  `acos session reset` defaults to `--scope task` (fresh guest process, app data
+  preserved); pass `--scope app|data|all` to clear app data (`--keep-data` is an
+  explicit alias for `--scope task`).
 * `acos run-dex <path> --main Main` executes a DEX `main` on the Rust
   interpreter: console-tier checks only, not UI evidence.
 * `acos guide [topic]` prints the agent guide from the same source as the MCP
@@ -483,7 +499,7 @@ api_level: 34
 isolation: process              # shared-task | process | sandbox | core | vm
 display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
 capabilities: [lifecycle, ui.text, input]
-budgets: {memory_mib: 512, wall_ms: 60000}
+budgets: {memory_mib: 512, wall_ms: 60000}  # every budget field must be > 0
 expectation: pass               # pass | fail | non_pass
 steps:
   - launch: {activity: dev.acos.fixtures.counter/.MainActivity, clear_state: true}
@@ -524,7 +540,7 @@ A step is a **one-key map**. Valid keys:
 | `assert_screenshot` | `baseline`, `tolerance` (0..1), `region_masks` (display pixels) |
 | `assert_region` | `x`, `y`, `w`, `h` (**display pixels**) plus `equals_png` / `hash` / `min_distinct_colors` / `max_distinct_colors` |
 | `capture` | `name`, `format: png\|raw`, `fresh` |
-| `reset` | `scope: task\|app\|data\|all` |
+| `reset` | `scope: task\|app\|data\|all` — `task` restarts the guest and keeps app data; `app`/`data`/`all` clear it |
 | `set_network` | `offline`, `rules[]` (`method`,`url`,`status`,`headers`,`body`,`delay_ms`,`times`) — unsupported on ART (`environment: false`; use `service_ctl` `network`) |
 | `set_permission` | `permission`, `state: grant\|deny\|revoke\|reset` — unsupported on ART (`environment: false`; use `service_ctl` `system.permissions`) |
 | `set_locale` / `set_density` / `set_theme` / `set_time` | `locale` / `density_dpi` / `theme` / `timestamp` — unsupported on ART (`UNSUPPORTED_BACKEND`, `capability: environment`) |
@@ -983,6 +999,13 @@ frame), so a `bounds` claim — an assertion's own `bounds` **or**
   * `expect_handled: false` - the annotation "this press is a no-op on purpose":
     it silences `INPUT_UNHANDLED` and changes nothing else (a handled event is
     still fine).
+  * `type` with no focused field is stricter still: when the tree names no
+    focused node and the ack list is complete, non-empty and every ack is
+    unhandled, the step fails `INPUT_NOT_HANDLED` (`details.reason:
+    "no_focused_field"` with the acks, `focused_node` and a hint to tap the
+    field first, and `details.no_focused_editor` when the focused view has no
+    editable connection) even without `expect_handled`. Partially handled input
+    keeps its measured result.
 * A step that provokes no draw at all *and was handled* (or whose acks are
   unknown) cannot settle and ends as `TIMEOUT`
   (`reason: "no-draw-after-action"`). A content settle whose signature keeps
@@ -1450,9 +1473,27 @@ Two session-specific hints worth memorising:
   | Flutter | deferred | deferred | Recognised structurally; no driver coverage, so any result is a structural observation, never a Flutter framework verdict. |
 
 * **`reset` is host-side**: it stops the guest and starts the same APK again in
-  a fresh process with an empty app-data directory. That is the honest meaning
-  of "back to the initial UI" on this channel; the app's own Reset button is
-  never tapped for you.
+  a fresh process. `scope: task` preserves app data (`data_cleared:false`);
+  `scope: app`, `data` and `all` clear it (`data_cleared:true`). The scenario
+  `reset` step honours the same scopes, and an unsupported or explicit `null`
+  scope is `INVALID_ARGUMENT` before anything is deleted. The app's own Reset
+  button is never tapped for you.
+* **v0.8.0 reset-scope migration**: `task` is now the CLI default and preserves
+  app data. Existing clean-state automation that relied on bare `acos session
+  reset` wiping data must pass `--scope all` (or `--scope app`). For 0.7
+  compatibility the raw daemon `acos_reset` still treats an *omitted* scope as
+  `all`, while an explicit `scope:null` is rejected; MCP `acos_reset` requires
+  an explicit scope. Legacy Flutter/RN sessions accept only `scope all`, and the
+  CLI default returns an error naming `--scope all` for them.
+* **Launching a live session id is idempotent**: `acos_launch` with the same APK
+  returns the existing tree with `reused_live_session:true` and
+  `relaunch:false`. Pass `replace:true` to restart the task through the reset
+  `task` path (app data preserved); the reply says `relaunch:true`,
+  `data_preserved:true`. A launch after the task has finished (`launched:false`,
+  `reason:"task_finished"`) restarts the task with app data preserved and
+  reports `restarted_finished_task:true`.
+* **`acos_status` after the last activity finishes** reports `launched:false`
+  with `reason:"task_finished"` instead of claiming a live task with no window.
 * **`type` needs focus.** Type goes to the focused editor through the real
   `InputConnection` (`text_path: "input-connection"`); if the focused view is
   not an editor it falls back to `KeyEvent`s (`text_path: "key-events"`,
