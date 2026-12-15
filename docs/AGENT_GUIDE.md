@@ -274,8 +274,11 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> ver
    `handled` works per event: a scrolling gesture reports
    `handled_evidence.published` equal to `acked` (a 300 ms swipe is ~20 events,
    not 2) and `unhandled` lists any event the window dropped — e.g. a gesture
-   that lands on a non-scrollable view. `state_changed` is compared from the
-   frame/tree identity before and after the gesture, so a swipe that changes
+   that lands on a non-scrollable view. `state_changed` compares the frame/tree
+   before and after: `strict` requires changed pixels **and** a changed full
+   tree signature; `content` compares only the content signature (animated
+   bounds/pixels are ignored); `fast` reports the guest's tree-change verdict.
+   A missing pre-action baseline never claims a change, so a swipe that changes
    nothing reports `state_changed: false`.
 
    **The same two steps in a scenario (REL3S).** A scenario scrolls with the
