@@ -23,4 +23,11 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:text="@string/empty" />
+
+    <dev.acos.fixtures.textinput.StubbornEditText
+        android:id="@+id/stubborn"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="stubborn text"
+        android:inputType="text" />
 </LinearLayout>
