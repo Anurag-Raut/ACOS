@@ -79,10 +79,14 @@ scenario (`frames/<seq>.png`), or (b) on the CLI against a live daemon session,
 **Type into a field.** Observe the tree, tap the field (`acos_tap {"id": ...}`
 or `{"text": ...}`), type with `acos_text {"text": "Ada"}`, then observe again to
 read the value. Text goes to the *focused* editor through the real
-`InputConnection`; `ELEMENT_NOT_FOUND` with `details.kind = NoFocusedEditor`
-means the tap did not land on an editable field. If `acos_text` answers
-`UNSUPPORTED_BACKEND` on a live session, the same interaction as a scenario
-`type:` step runs through `acos_verify` and does work.
+`InputConnection`. When the tree names no focused field and every delivered key
+event was acknowledged `finishInputEvent(handled) = false`, `acos_text` (and a
+scenario `type:` step) fails `INPUT_NOT_HANDLED` with `details.acks`, the focused
+node (null) and a hint to tap the field first - never a `status: pass` with
+nothing typed. `ELEMENT_NOT_FOUND` with `details.kind = NoFocusedEditor` on the
+frozen Rust VM means the tap did not land on an editable field. If `acos_text`
+answers `UNSUPPORTED_BACKEND` on a live session, the same interaction as a
+scenario `type:` step runs through `acos_verify` and does work.
 
 **Find a control by `content_desc`.** `acos_observe_tree` returns `text` **and**
 `content_desc` per node; icon buttons usually carry their name only in
@@ -168,7 +172,9 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> ver
    when `max_nodes` caps the inline result); an out-of-range `cursor` reports
    `cursor_out_of_range: true` with `returned: 0` and still keeps `tree_path`.
    Before the app has a window the reply is `unsupported` with
-   `details.reason = "not_ready"` — never an empty tree.
+   `details.reason = "not_ready"` — never an empty tree. Each window's nodes
+   carry its `window` label; a dialog or React Native `Modal` appears only
+   under its own dialog window, never also duplicated under `main`.
 5. **Act.** `acos_tap {"text": "Increment"}` (preferred),
    `acos_tap {"content_desc": "Search Japanese dictionary"}`,
    `acos_tap {"id": "inc"}`, `acos_tap {"x":.., "y":..}`,
@@ -351,6 +357,13 @@ search flow no longer has to become a scenario. In four calls:
   (`Z4.g`), not `android.widget.EditText`; `acos_text` does not care what the
   class is called — it sends the guest's `type_text` command and judges the
   settled result, exactly like `type:` in YAML.
+* **No focus means no pass.** When the tree names no focused field and every
+  delivered key event was acknowledged `finishInputEvent(handled) = false`, the
+  call fails `INPUT_NOT_HANDLED` (`details.reason: "no_focused_field"`,
+  `details.acks`, `details.focused_node`, and a hint to tap the field first; a
+  focused non-editable view is reported with `details.no_focused_editor: true`).
+  An empty `text` is `INVALID_ARGUMENT`. Partially handled key events (or a
+  complete handled set) keep their measured result.
 * **The tree proves it.** After `acos_text {"text": "kayou"}` on RefApp, the next
   tree carries `kayou` in the field and the result list (`19 results`, `歌謡`,
   `かよう`, ...). Assert on those texts (or in a scenario with
@@ -362,9 +375,11 @@ search flow no longer has to become a scenario. In four calls:
   `target.text_masked: true`, `target.chars` (the honest count), `target.text:
   "*"` and a `reason`: a focused password field, `mask: true`, or an
   **unknown target** (the tree names no focused field; nothing is guessed, and no
-  other field is ever reported in its place). Masking only hides the echo: the
-  tree still shows what the app displays, so prove typing with the next
-  `acos_observe_tree`, not with the reply.
+  other field is ever reported in its place). If no focused field exists and
+  every key ack is unhandled, the call is an `INPUT_NOT_HANDLED` error instead
+  of a pass (see the recipe above). Masking only hides the echo: the tree still
+  shows what the app displays, so prove typing with the next `acos_observe_tree`,
+  not with the reply.
 
 <!-- /topic:workflow -->
 
@@ -464,7 +479,7 @@ api_level: 34
 isolation: process              # shared-task | process | sandbox | core | vm
 display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
 capabilities: [lifecycle, ui.text, input]
-budgets: {memory_mib: 512, wall_ms: 60000}
+budgets: {memory_mib: 512, wall_ms: 60000}  # every budget field must be > 0
 expectation: pass               # pass | fail | non_pass
 steps:
   - launch: {activity: dev.acos.fixtures.counter/.MainActivity, clear_state: true}
@@ -965,6 +980,13 @@ frame), so a `bounds` claim — an assertion's own `bounds` **or**
   * `expect_handled: false` - the annotation "this press is a no-op on purpose":
     it silences `INPUT_UNHANDLED` and changes nothing else (a handled event is
     still fine).
+  * `type` with no focused field is stricter still: when the tree names no
+    focused node and the ack list is complete, non-empty and every ack is
+    unhandled, the step fails `INPUT_NOT_HANDLED` (`details.reason:
+    "no_focused_field"` with the acks, `focused_node` and a hint to tap the
+    field first, and `details.no_focused_editor` when the focused view has no
+    editable connection) even without `expect_handled`. Partially handled input
+    keeps its measured result.
 * A step that provokes no draw at all *and was handled* (or whose acks are
   unknown) cannot settle and ends as `TIMEOUT`
   (`reason: "no-draw-after-action"`). A content settle whose signature keeps
