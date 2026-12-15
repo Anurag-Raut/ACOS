@@ -177,6 +177,11 @@ fn the_multiwindow_module_passes_the_conformance_kit() {
 }
 
 #[test]
+fn the_sensors_module_passes_the_conformance_kit() {
+    run_in_quiet_process("sensors");
+}
+
+#[test]
 fn the_keystore_module_passes_the_conformance_kit() {
     run_in_quiet_process("security.keystore");
 }
@@ -194,6 +199,76 @@ fn the_battery_module_passes_the_conformance_kit() {
 #[test]
 fn the_media_playback_module_passes_the_conformance_kit() {
     run_in_quiet_process("media.playback");
+}
+
+#[test]
+fn the_launcher_module_passes_the_conformance_kit() {
+    run_in_quiet_process("system.launcher");
+}
+
+#[test]
+fn the_settings_module_passes_the_conformance_kit() {
+    run_in_quiet_process("system.settings");
+}
+
+#[test]
+fn the_wifi_module_passes_the_conformance_kit() {
+    run_in_quiet_process("net.wifi");
+}
+
+#[test]
+fn the_media_session_module_passes_the_conformance_kit() {
+    run_in_quiet_process("media.session");
+}
+
+#[test]
+fn the_usb_module_passes_the_conformance_kit() {
+    run_in_quiet_process("hw.usb");
+}
+
+#[test]
+fn the_dropbox_module_passes_the_conformance_kit() {
+    run_in_quiet_process("system.dropbox");
+}
+
+#[test]
+fn the_nfc_module_passes_the_conformance_kit() {
+    run_in_quiet_process("hw.nfc");
+}
+
+#[test]
+fn the_wallpaper_module_passes_the_conformance_kit() {
+    run_in_quiet_process("system.wallpaper");
+}
+
+#[test]
+fn the_print_module_passes_the_conformance_kit() {
+    run_in_quiet_process("system.print");
+}
+
+#[test]
+fn the_search_module_passes_the_conformance_kit() {
+    run_in_quiet_process("system.search");
+}
+
+#[test]
+fn the_usage_module_passes_the_conformance_kit() {
+    run_in_quiet_process("system.usage");
+}
+
+#[test]
+fn the_dpm_module_passes_the_conformance_kit() {
+    run_in_quiet_process("system.dpm");
+}
+
+#[test]
+fn the_role_module_passes_the_conformance_kit() {
+    run_in_quiet_process("system.role");
+}
+
+#[test]
+fn the_country_module_passes_the_conformance_kit() {
+    run_in_quiet_process("geo.country");
 }
 
 #[test]
@@ -454,9 +529,10 @@ fn the_standard_install_attaches_core_and_tombstones_the_gaps() {
 fn every_registered_module_passes_the_conformance_kit() {
     let registry = ModuleRegistry::standard();
     let ids = registry.ids();
-    assert!(
-        ids.len() >= 12,
-        "the standard registry lost modules: {ids:?}"
+    assert_eq!(
+        ids.len(),
+        32,
+        "the standard registry must keep all 32 modules: {ids:?}"
     );
     for id in ids {
         run_in_quiet_process(id);

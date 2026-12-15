@@ -1,0 +1,24 @@
+version: 1
+name: negative-net-telephony-off-wrong
+description: >-
+  With net.telephony off TelephonyManager answers the missing-service defaults;
+  asserting a GSM phone must fail with ASSERTION_FAILED instead of passing.
+app: fixtures/build/apps/tail-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 512, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.tailprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "TELEPHONY sim=UNKNOWN phone=NONE"}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "TELEPHONY sim=UNKNOWN phone=GSM"}

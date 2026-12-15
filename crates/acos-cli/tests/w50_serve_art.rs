@@ -31,6 +31,16 @@ fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+fn art_bin() -> PathBuf {
+    if let Some(path) = std::env::var_os("ACOS_ART_BIN") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return path;
+        }
+    }
+    repo_root().join(".cache/w50-target/release/acos-art")
+}
+
 fn acos() -> &'static str {
     env!("CARGO_BIN_EXE_acos")
 }
@@ -302,7 +312,7 @@ fn serve_flag_rejects_an_unknown_engine() {
 #[ignore = "boots a real ART guest; run under tools/guard/guarded.sh"]
 fn art_agent_loop_over_the_socket() {
     let apk = repo_root().join("fixtures/build/apps/counter.apk");
-    let art = repo_root().join(".cache/w50-target/release/acos-art");
+    let art = art_bin();
     if !apk.is_file() || !art.is_file() {
         acos_test_support::require_prereq(false, "art_agent_loop_over_the_socket", "counter.apk or release acos-art missing");
         return;
@@ -453,7 +463,7 @@ fn art_agent_loop_over_the_socket() {
 fn art_secondary_process_picker_and_reset_token() {
     let apps = repo_root().join("fixtures/build/apps");
     let (primary, secondary) = (apps.join("proc-a.apk"), apps.join("proc-b.apk"));
-    let art = repo_root().join(".cache/w50-target/release/acos-art");
+    let art = art_bin();
     if !primary.is_file() || !secondary.is_file() || !art.is_file() {
         acos_test_support::require_prereq(
             false,

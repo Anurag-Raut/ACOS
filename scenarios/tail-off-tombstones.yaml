@@ -1,0 +1,157 @@
+version: 1
+name: tail-off-tombstones
+description: >-
+  The ten long-tail modules stay off and answer honestly: the tail probe sees
+  the AOSP missing-service paths for telephony, Bluetooth, biometric and
+  vibrator, every off-only module refuses attach with SERVICE_MODULE_REJECTED,
+  the two stub-capable modules refuse a non-stub profile, and every module
+  refuses control operations while detached.
+app: fixtures/build/apps/tail-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: hw.usb
+    profile: off
+  - id: system.dropbox
+    profile: off
+  - id: hw.nfc
+    profile: off
+  - id: system.wallpaper
+    profile: off
+  - id: system.print
+    profile: off
+  - id: system.search
+    profile: off
+  - id: system.usage
+    profile: off
+  - id: system.dpm
+    profile: off
+  - id: system.role
+    profile: off
+  - id: geo.country
+    profile: off
+expectation: pass
+budgets: {memory_mib: 512, wall_ms: 180000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.tailprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "TELEPHONY sim=UNKNOWN phone=NONE"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Bluetooth"}}
+  - wait_for:
+      selector: {text: {contains: "BLUETOOTH none (no adapter)"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Biometric"}}
+  - wait_for:
+      selector: {text: {contains: "BIOMETRIC unavailable=UnsupportedOperationException"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Vibrator"}}
+  - scroll_until:
+      selector: {text: {contains: "VIBRATOR unavailable=UnsupportedOperationException"}}
+      direction: up
+      max_attempts: 8
+  - wait_for:
+      selector: {text: {contains: "VIBRATOR unavailable=UnsupportedOperationException"}}
+      timeout_ms: 20000
+  - service_ctl:
+      module: hw.usb
+      op: attach
+      profile: scripted
+      expect: {ok: false, code: SERVICE_MODULE_REJECTED}
+  - service_ctl:
+      module: system.dropbox
+      op: attach
+      profile: scripted
+      expect: {ok: false, code: SERVICE_MODULE_REJECTED}
+  - service_ctl:
+      module: hw.nfc
+      op: attach
+      profile: stub
+      expect: {ok: false, code: SERVICE_MODULE_REJECTED}
+  - service_ctl:
+      module: system.wallpaper
+      op: attach
+      profile: stub
+      expect: {ok: false, code: SERVICE_MODULE_REJECTED}
+  - service_ctl:
+      module: system.print
+      op: attach
+      profile: stub
+      expect: {ok: false, code: SERVICE_MODULE_REJECTED}
+  - service_ctl:
+      module: system.search
+      op: attach
+      profile: stub
+      expect: {ok: false, code: SERVICE_MODULE_REJECTED}
+  - service_ctl:
+      module: system.usage
+      op: attach
+      profile: stub
+      expect: {ok: false, code: SERVICE_MODULE_REJECTED}
+  - service_ctl:
+      module: system.dpm
+      op: attach
+      profile: stub
+      expect: {ok: false, code: SERVICE_MODULE_REJECTED}
+  - service_ctl:
+      module: system.role
+      op: attach
+      profile: stub
+      expect: {ok: false, code: SERVICE_MODULE_REJECTED}
+  - service_ctl:
+      module: geo.country
+      op: attach
+      profile: stub
+      expect: {ok: false, code: SERVICE_MODULE_REJECTED}
+  - service_ctl:
+      module: hw.usb
+      op: probe
+      expect: {ok: false, code: SERVICE_MODULE_REJECTED}
+  - service_ctl:
+      module: system.dropbox
+      op: probe
+      expect: {ok: false, code: SERVICE_MODULE_REJECTED}
+  - service_ctl:
+      module: hw.nfc
+      op: probe
+      expect: {ok: false, code: SERVICE_MODULE_REJECTED}
+  - service_ctl:
+      module: system.wallpaper
+      op: probe
+      expect: {ok: false, code: SERVICE_MODULE_REJECTED}
+  - service_ctl:
+      module: system.print
+      op: probe
+      expect: {ok: false, code: SERVICE_MODULE_REJECTED}
+  - service_ctl:
+      module: system.search
+      op: probe
+      expect: {ok: false, code: SERVICE_MODULE_REJECTED}
+  - service_ctl:
+      module: system.usage
+      op: probe
+      expect: {ok: false, code: SERVICE_MODULE_REJECTED}
+  - service_ctl:
+      module: system.dpm
+      op: probe
+      expect: {ok: false, code: SERVICE_MODULE_REJECTED}
+  - service_ctl:
+      module: system.role
+      op: probe
+      expect: {ok: false, code: SERVICE_MODULE_REJECTED}
+  - service_ctl:
+      module: geo.country
+      op: probe
+      expect: {ok: false, code: SERVICE_MODULE_REJECTED}
