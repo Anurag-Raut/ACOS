@@ -1,7 +1,8 @@
 # LEAN-REPLIES: small default replies, real wall time, full CLI trees (C1 C2 C4 C5 C6 C8 A7 A8)
 
 Branch: `v080/lean-replies`, based on `origin/release/0.8.0` plus the
-`origin/v080/tree-cap` reply shaping it depends on.
+`origin/v080/tree-cap` reply shaping it depends on; `origin/release/0.8.0` was
+merged again after the work landed.
 
 ## Summary
 
@@ -43,9 +44,9 @@ itself (the tree is the answer), not by envelope blocks.
 
 | Check | Result |
 |---|---|
-| `cargo test -p acos-cli --bin acos` | 362 passed |
+| `cargo test -p acos-cli --bin acos` | 373 passed |
 | `cargo test -p acos-protocol` (`ACOS_ALLOW_ART_SKIP=1`; 4 fixture-gated skips) | passed |
-| `cargo test -p acos-mcp --lib` | 106 passed |
+| `cargo test -p acos-mcp --lib` | 107 passed |
 | `cargo test -p acos-mcp --test protocol --test docs --test guide --test documentation_args --test compact_reply --test args` | passed |
 | `cargo test -p acos-mcp --test lean_replies refapp_inspect_keeps_its_summary_and_full_result_path` | passed |
 | `lean_replies` counter stdio test (real ART, ignored by default) | passed |
