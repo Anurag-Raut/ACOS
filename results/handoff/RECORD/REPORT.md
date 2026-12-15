@@ -1,6 +1,6 @@
 # RECORD — ACOS v0.8.0 item D4 screen recording
 
-Branch: `v080/record`
+Branch: `v080/record` (merged `origin/release/0.8.0` at `e18b3bc2d`; post-merge tests re-run)
 
 ## Summary
 
@@ -50,15 +50,16 @@ The differences are within run-to-run noise (~0.2 ms); no regression from the fe
 
 | Check | Result |
 |---|---|
-| `cargo test -p acos-cli --bin acos` | 373 passed |
+| `cargo test -p acos-cli --bin acos` | 384 passed |
 | `cargo test -p acos-verify --lib` | 226 passed |
-| `cargo test -p acos-protocol --lib` | 120 passed |
+| `cargo test -p acos-protocol --lib` | 121 passed |
+| `cargo test -p acos-protocol --test schemas` | 2 passed |
 | `cargo test -p acos-mcp --lib` | 106 passed |
 | `cargo test -p acos-cli --bin acos engine::record::tests` (manifest + limits + options + ffmpeg lookup) | 5 passed |
-| `cargo test -p acos-mcp --test docs --test guide --test documentation_args` | 1 + 14 + 4 passed |
+| `cargo test -p acos-mcp --test docs --test guide --test documentation_args` | 1 + 14 + 4 passed (re-run post-merge) |
 | `cargo test -p acos-services --test modules_doc` | 2 passed |
 | MCP stdio integration `cargo test -p acos-mcp --test record` | 2 passed |
-| Positive scenario `scenarios/record-counter.yaml` | pass (11 steps; 7 frames recorded) |
+| Positive scenario `scenarios/record-counter.yaml` | pass (11 steps; 7 frames recorded; re-run post-merge) |
 | Negative scenario `scenarios/negative/record-double-start.yaml` | non-pass as declared: `INVALID_ARGUMENT` (second start refused) |
 | Regression `scenarios/counter.yaml` | pass |
 | Regression `scenarios/form-validation.yaml` | pass |
