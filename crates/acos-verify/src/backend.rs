@@ -414,6 +414,8 @@ pub struct InputDelivery {
     pub published: usize,
     /// Guest acknowledgments, in delivery order.
     pub acks: Vec<InputAck>,
+    /// The guest's `InputConnection.commitText` reported no focused editor.
+    pub no_focused_editor: bool,
     /// REL3I3: the host's own fact that the window this input was delivered to
     /// was removed during the step.
     ///
@@ -458,12 +460,12 @@ pub struct SessionObservation {
     pub settle: Option<serde_json::Value>,
 }
 
-/// True when the ack list is complete, non-empty, every ack is unhandled, and no focused node exists.
+/// True when the ack list is complete, non-empty, every ack is unhandled, and no focused editable field exists.
 pub fn unhandled_without_focus(
     delivery: &InputDelivery,
     focused: Option<&acos_protocol::ui::UiNode>,
 ) -> bool {
-    focused.is_none()
+    (focused.is_none() || delivery.no_focused_editor)
         && delivery.handled == Some(false)
         && !delivery.window_removed
         && delivery.published > 0
@@ -494,18 +496,23 @@ pub fn unhandled_without_focus_error(
         .unwrap_or(serde_json::Value::Null);
     let hint = "Tap the text field first (observe the tree, then `acos_tap` the field), then type again; text is committed to the focused field."
         .to_string();
+    let reason_text = if delivery.no_focused_editor {
+        "no editable field accepted the text (InputConnection.commitText reported no focused editor)"
+    } else {
+        "the tree names no focused field"
+    };
     BackendError::Protocol {
         code: ErrorCode::InputNotHandled,
         detail: format!(
             "{step_kind}: every key event was delivered and the app window acknowledged \
-             `finishInputEvent(handled) = false`, and the tree names no focused field - nothing \
-             consumed the text"
+             `finishInputEvent(handled) = false`, and {reason_text} - nothing consumed the text"
         ),
         hint: Some(hint.clone()),
         details: Some(serde_json::json!({
             "reason": "no_focused_field",
             "step_kind": step_kind,
             "handled": false,
+            "no_focused_editor": delivery.no_focused_editor,
             "published": delivery.published,
             "acked": delivery.acks.len(),
             "acks": acks,
@@ -1577,6 +1584,7 @@ mod tests {
                         latency_us: Some(1_000),
                     })
                     .collect(),
+                no_focused_editor: false,
                 window_removed: false,
                 target: None,
                 settle: self.settle.clone(),
@@ -1963,6 +1971,7 @@ mod tests {
                     latency_us: Some(10),
                 })
                 .collect(),
+            no_focused_editor: false,
             window_removed: false,
             target: None,
             settle: None,
@@ -2013,5 +2022,13 @@ mod tests {
         let mut removed = delivery(Some(false), &[false, false]);
         removed.window_removed = true;
         assert!(!unhandled_without_focus(&removed, None));
+
+        let mut non_editable = delivery(Some(false), &[false, false]);
+        non_editable.no_focused_editor = true;
+        assert!(unhandled_without_focus(&non_editable, Some(&focused)));
+        let error = unhandled_without_focus_error("type", &non_editable, Some(&focused));
+        let details = error.to_protocol_error().details.expect("details");
+        assert_eq!(details["no_focused_editor"], serde_json::json!(true));
+        assert_eq!(details["focused_node"]["id"], serde_json::json!("field"));
     }
 }

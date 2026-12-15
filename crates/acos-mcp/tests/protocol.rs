@@ -423,6 +423,34 @@ fn zero_negative_and_non_integer_budgets_are_invalid_arguments() {
             "{budget}: rejected before launching the backend"
         );
     }
+    for timeout in [json!(0), json!(-1), json!(1.5), json!("10"), json!(600001)] {
+        let started = Instant::now();
+        let response = client.call_tool(
+            "acos_observe",
+            json!({
+                "base": {"request_id": "t_bad_settle"},
+                "settle_timeout_ms": timeout,
+            }),
+        );
+        assert!(is_error(&response), "{timeout}: {response}");
+        let envelope = envelope_of(&response);
+        assert_eq!(envelope["status"], "error", "{timeout}: {envelope}");
+        assert_eq!(envelope["error"]["code"], "INVALID_ARGUMENT", "{timeout}: {envelope}");
+        assert_eq!(
+            envelope["error"]["details"]["field"],
+            "settle_timeout_ms",
+            "{timeout}: {envelope}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+    let empty = client.call_tool(
+        "acos_text",
+        json!({"base": {"request_id": "t_empty_text"}, "text": ""}),
+    );
+    assert!(is_error(&empty), "{empty}");
+    let envelope = envelope_of(&empty);
+    assert_eq!(envelope["error"]["code"], "INVALID_ARGUMENT", "{envelope}");
+    assert_eq!(envelope["error"]["details"]["field"], "text", "{envelope}");
 }
 
 #[test]

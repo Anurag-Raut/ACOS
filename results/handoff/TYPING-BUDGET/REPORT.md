@@ -6,8 +6,9 @@ Branch: `v080/typing-budget` (task `TYPING-BUDGET`).
 
 | Item | Fix | Status |
 |---|---|---|
-| B2 false green | Typing with no focused node, a complete non-empty ack list and every ack unhandled now fails `INPUT_NOT_HANDLED` with `details.reason: "no_focused_field"`, `acks`, `focused_node: null`, target/settle and a tap-field-first hint. Partial unhandled sets keep today's result. Applied to `acos_text`, `acos_action` type, CLI `session text` daemon route and scenario `type` steps. | done |
-| B4 zero budgets | `base.budget` (`wall_ms`, `memory_mib`, `cpu_ms`) rejects `0`, negative and non-integer values with `INVALID_ARGUMENT` naming `base.budget.<field>` before any backend/launch starts. `settle_timeout_ms` rejects the same values in serve/CLI/scenario validation. | done |
+| B2 false green | Typing with no focused node, a complete non-empty ack list and every ack unhandled now fails `INPUT_NOT_HANDLED` with `details.reason: "no_focused_field"`, `acks`, `focused_node` (or null), `no_focused_editor`, target/settle and a tap-field-first hint. Focus is read from the fresh post-action tree; `no_focused_editor` from commitText fails even when a non-editable view holds focus. Partial unhandled sets keep today's result. Empty `text` is `INVALID_ARGUMENT`. Applied to `acos_text`, `acos_action` type, CLI `session text` daemon route and scenario `type` steps. | done |
+| B4 zero budgets | `base.budget` (`wall_ms`, `memory_mib`, `cpu_ms`) and top-level `settle_timeout_ms` reject `0`, negative and non-integer values with `INVALID_ARGUMENT` naming the field before the gate/backend starts (covers RN/Flutter/native fallbacks). Serve/CLI/scenario validation check the same rules; TIMEOUT messages print the configured budget; `Instant + wall_ms` uses `checked_add`. | done |
+| Review follow-ups | Removed duplicate serve focus helper; `acos_action` type rejects `selector`/`clear` on ART and handles null selector on the frozen path; added fresh-tree serve unit test, executor `InputAction::Type` unit test, and configured-budget timeout unit test. | done |
 
 ## Files changed
 
@@ -24,7 +25,7 @@ Branch: `v080/typing-budget` (task `TYPING-BUDGET`).
 - `crates/acos-mcp/src/session_backend.rs`: frozen-VM `acos_action` type/text arm.
 - `crates/acos-mcp/src/descriptors.rs`: `acos_text` description updated for `INPUT_NOT_HANDLED`.
 - `crates/acos-mcp/tests/protocol.rs`, `crates/acos-mcp/tests/e2e.rs`: budget rejection tests (including real `acos-mcp` stdio).
-- `scenarios/type-after-focus.yaml`, `scenarios/negative/type-no-focus.yaml`: positive tap-then-type and negative no-focus control pinned to `INPUT_NOT_HANDLED`.
+- `scenarios/type-after-focus.yaml`, `scenarios/negative/type-no-focus.yaml`, `scenarios/negative/type-no-editor.yaml`: positive tap-then-type, negative no-focus control and negative non-editable-focus control, both pinned to `INPUT_NOT_HANDLED`.
 - `docs/AGENT_GUIDE.md`, `docs/ERROR_CODES.md`, `docs/MCP.md`: behaviour and validation documented.
 
 ## Verification
@@ -33,17 +34,17 @@ Branch: `v080/typing-budget` (task `TYPING-BUDGET`).
 |---|---|
 | `cargo test -p acos-protocol --lib` | 107 passed |
 | `cargo test -p acos-protocol --test schemas` | 2 passed |
-| `cargo test -p acos-verify --lib` | 225 passed |
-| `cargo test -p acos-cli --bin acos` | 346 passed |
-| `cargo test -p acos-cli --test v060_input_settle unhandled_text_without_focus` | passed |
-| `cargo test -p acos-mcp --lib` | 102 passed |
-| `cargo test -p acos-mcp --test protocol zero_negative_and_non_integer_budgets` | passed |
-| `cargo test -p acos-mcp --test e2e` (real stdio, `wall_ms: 0`) | passed |
+| `cargo test -p acos-verify --lib` | 226 passed |
+| `cargo test -p acos-cli --bin acos` | 347 passed |
+| `cargo test -p acos-cli --test v060_input_settle unhandled_text_without_focus` | passed (stale focus, non-editable focus, empty text, selector/clear rejection) |
+| `cargo test -p acos-mcp --lib` | 103 passed |
+| `cargo test -p acos-mcp --test protocol --test e2e` | 21 + 1 passed (budget/settle/empty validation, real stdio) |
 | `cargo test -p acos-mcp --test docs --test guide --test documentation_args` | all passed |
 | `cargo test -p acos-services --test modules_doc` | 2 passed |
 | `tools/verify/check-layout.sh` | ok |
 | `acos verify --engine art scenarios/type-after-focus.yaml` | pass |
 | `acos verify --engine art scenarios/negative/type-no-focus.yaml` | fail, `INPUT_NOT_HANDLED` pinned, reason `no_focused_field` |
+| `acos verify --engine art scenarios/negative/type-no-editor.yaml` | fail, `INPUT_NOT_HANDLED` pinned, `no_focused_editor: true` |
 | `acos verify --engine art scenarios/form-validation.yaml` | pass |
 | `acos verify --engine art scenarios/counter.yaml` | pass |
 | `acos verify --engine art scenarios/hello-views.yaml` | pass |

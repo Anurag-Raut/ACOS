@@ -491,6 +491,7 @@ fn context_for(args: &Value) -> acos_mcp::CallContext {
     acos_mcp::CallContext {
         cancel: acos_mcp::CancelToken::new(),
         deadline: Instant::now() + Duration::from_secs(600),
+        wall_budget_ms: 600_000,
         budget: ResourceBudget::default(),
         allowed_roots,
         artifacts_dir: cwd,

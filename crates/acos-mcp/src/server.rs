@@ -367,8 +367,8 @@ impl<B: Backend> Server<B> {
                 &args,
             );
         }
-        if let Err((field, reason)) = parse_call_budget(&args) {
-            let envelope = invalid_budget_envelope(&args, &field, &reason);
+        if let Err((field, reason)) = validate_call_arguments(name, &args) {
+            let envelope = invalid_call_argument_envelope(&args, &field, &reason);
             return tool_result(
                 id,
                 &envelope,
@@ -484,13 +484,18 @@ impl<B: Backend> Server<B> {
 
     fn call_context(&self, token: &CancelToken, args: &Value) -> CallContext {
         let budget = parse_call_budget(args).unwrap_or_default();
-        let wall = budget
-            .wall_ms
-            .map(Duration::from_millis)
-            .unwrap_or(self.config.default_call_timeout);
+        let default_ms = u64::try_from(self.config.default_call_timeout.as_millis())
+            .unwrap_or(u64::MAX);
+        let configured_wall_ms = budget.wall_ms.unwrap_or(default_ms);
+        let wall = Duration::from_millis(configured_wall_ms);
+        let started = Instant::now();
+        let deadline = started
+            .checked_add(wall)
+            .unwrap_or_else(|| started + self.config.default_call_timeout);
         CallContext {
             cancel: token.clone(),
-            deadline: Instant::now() + wall,
+            deadline,
+            wall_budget_ms: configured_wall_ms,
             budget,
             allowed_roots: self.config.allowed_roots.clone(),
             artifacts_dir: self.config.artifacts_dir.clone(),
@@ -695,7 +700,55 @@ fn parse_call_budget(args: &Value) -> Result<ResourceBudget, (String, String)> {
     })
 }
 
-fn invalid_budget_envelope(args: &Value, field: &str, reason: &str) -> Envelope {
+fn validate_call_arguments(tool: &str, args: &Value) -> Result<(), (String, String)> {
+    parse_call_budget(args)?;
+    if tool == "acos_text" && args.get("text").and_then(Value::as_str) == Some("") {
+        return Err(("text".to_string(), "must not be empty".to_string()));
+    }
+    if tool == "acos_action" {
+        if let Some(action) = args.get("action") {
+            let kind = action.get("kind").and_then(Value::as_str).unwrap_or("tap");
+            if matches!(kind, "type" | "text")
+                && action.get("text").and_then(Value::as_str) == Some("")
+            {
+                return Err(("action.text".to_string(), "must not be empty".to_string()));
+            }
+        }
+    }
+    match args.get("settle_timeout_ms") {
+        None | Some(Value::Null) => {}
+        Some(Value::Number(number)) => match number.as_u64() {
+            Some(0) => {
+                return Err((
+                    "settle_timeout_ms".to_string(),
+                    "must be > 0".to_string(),
+                ))
+            }
+            Some(ms) if ms > 600_000 => {
+                return Err((
+                    "settle_timeout_ms".to_string(),
+                    "must be in 1..=600000".to_string(),
+                ))
+            }
+            Some(_) => {}
+            None => {
+                return Err((
+                    "settle_timeout_ms".to_string(),
+                    format!("must be a positive integer (got {})", Value::Number(number.clone())),
+                ))
+            }
+        },
+        Some(other) => {
+            return Err((
+                "settle_timeout_ms".to_string(),
+                format!("must be a positive integer (got {other})"),
+            ))
+        }
+    }
+    Ok(())
+}
+
+fn invalid_call_argument_envelope(args: &Value, field: &str, reason: &str) -> Envelope {
     let request_id = args
         .pointer("/base/request_id")
         .and_then(Value::as_str)
@@ -709,9 +762,9 @@ fn invalid_budget_envelope(args: &Value, field: &str, reason: &str) -> Envelope 
             format!("invalid argument `{field}`: {reason}"),
         )
         .with_hint(
-            "Budget values are positive integers: raise wall_ms/memory_mib/cpu_ms above 0, or \
-             omit the field to use the engine default. Zero is rejected because it would expire \
-             immediately instead of meaning 'no limit'.",
+            "Budget and timeout arguments are positive integers: raise wall_ms/memory_mib/cpu_ms/\
+             settle_timeout_ms above 0, or omit the field to use the engine default. Zero is \
+             rejected because it would expire immediately instead of meaning 'no limit'.",
         )
         .with_details(json!({"field": field, "reason": reason})),
         Metrics::wall_ms(0),

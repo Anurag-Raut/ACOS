@@ -215,6 +215,11 @@ for line in sys.stdin:
                     "token": "0x1",
                     "acks": [{"seq": seq, "handled": False, "latency_us": 1000}],
                 }
+            if os.path.exists(os.path.join(out, "no_focused_editor")):
+                reply["gesture"]["no_focused_editor"] = True
+            if os.path.exists(os.path.join(out, "lose_focus_after")):
+                for node in reply["tree"]["nodes"]:
+                    node["focused"] = False
             print(json.dumps(reply), flush=True)
     elif cmd == "key":
         print(json.dumps(frame("key", settle=settle, include_tree=True)), flush=True)
@@ -787,6 +792,31 @@ fn unhandled_text_without_focus_is_input_not_handled() {
     std::fs::remove_file(daemon.art_home.join("partial_acks")).unwrap();
     std::fs::remove_file(daemon.art_home.join("no_focus")).unwrap();
 
+    std::fs::write(daemon.art_home.join("all_unhandled"), b"1").unwrap();
+    std::fs::write(daemon.art_home.join("lose_focus_after"), b"1").unwrap();
+    let stale = conn.call("acos_text", json!({"base": b, "text": "abc"}));
+    assert_eq!(stale["ok"], json!(false), "{stale:#?}");
+    assert_eq!(stale["error"]["code"], json!("INPUT_NOT_HANDLED"), "{stale:#?}");
+    assert_eq!(stale["error"]["details"]["focused_node"], Value::Null, "{stale:#?}");
+    std::fs::remove_file(daemon.art_home.join("lose_focus_after")).unwrap();
+
+    std::fs::write(daemon.art_home.join("no_focused_editor"), b"1").unwrap();
+    let non_editable = conn.call("acos_text", json!({"base": b, "text": "abc"}));
+    assert_eq!(non_editable["ok"], json!(false), "{non_editable:#?}");
+    assert_eq!(non_editable["error"]["code"], json!("INPUT_NOT_HANDLED"));
+    assert_eq!(
+        non_editable["error"]["details"]["no_focused_editor"],
+        json!(true),
+        "{non_editable:#?}"
+    );
+    assert_eq!(
+        non_editable["error"]["details"]["focused_node"]["resource_id"],
+        json!("search"),
+        "{non_editable:#?}"
+    );
+    std::fs::remove_file(daemon.art_home.join("no_focused_editor")).unwrap();
+    std::fs::remove_file(daemon.art_home.join("all_unhandled")).unwrap();
+
     let before = daemon.guest_requests().len();
     let rejected = conn.call(
         "acos_text",
@@ -794,14 +824,39 @@ fn unhandled_text_without_focus_is_input_not_handled() {
     );
     assert_eq!(rejected["ok"], json!(false), "{rejected:#?}");
     assert_eq!(rejected["error"]["code"], json!("INVALID_ARGUMENT"));
+    assert_eq!(
+        rejected["error"]["details"]["field"],
+        json!("settle_timeout_ms"),
+        "{rejected:#?}"
+    );
     assert!(
-        rejected["error"]["message"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("settle_timeout_ms"),
+        rejected["error"]["details"]["reason"].as_str().is_some(),
         "{rejected:#?}"
     );
     assert_eq!(daemon.guest_requests().len(), before);
+
+    let empty = conn.call("acos_text", json!({"base": b, "text": ""}));
+    assert_eq!(empty["ok"], json!(false), "{empty:#?}");
+    assert_eq!(empty["error"]["code"], json!("INVALID_ARGUMENT"));
+    assert_eq!(empty["error"]["details"]["field"], json!("text"));
+    assert_eq!(daemon.guest_requests().len(), before);
+
+    for (action, field) in [
+        (
+            json!({"kind": "type", "selector": {"id": "search"}, "text": "abc"}),
+            "action.selector",
+        ),
+        (
+            json!({"kind": "type", "text": "abc", "clear": true}),
+            "action.clear",
+        ),
+    ] {
+        let reply = conn.call("acos_action", json!({"base": b, "action": action}));
+        assert_eq!(reply["ok"], json!(false), "{reply:#?}");
+        assert_eq!(reply["error"]["code"], json!("INVALID_ARGUMENT"), "{reply:#?}");
+        assert_eq!(reply["error"]["details"]["field"], json!(field), "{reply:#?}");
+        assert_eq!(daemon.guest_requests().len(), before);
+    }
 
     let _ = conn.call("acos_destroy", json!({"base": b}));
 }
