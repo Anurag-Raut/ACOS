@@ -543,8 +543,12 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              first_frame), `session_id`, `artifacts_dir`, `reached_stage`, `classes_loaded`, and \
              the full `modules` catalog (`id`, `profile`, `state`, `fidelity`). `ok:true` is \
              only returned when every rung ran; otherwise the first blocked rung carries the \
-             structured blocker with a code and `details`. Re-launching the same session id \
-             replaces the previous task. Common errors: APK_*, WRONG_ABI, CONFINEMENT_UNAVAILABLE \
+             structured blocker with a code and `details`. Re-launching the same session id on \
+             a live guest is idempotent: it returns the existing tree with \
+             `reused_live_session:true` and `relaunch:false` without restarting anything. Pass \
+             `replace:true` to restart the task on a live guest (via the reset task path); app \
+             data is preserved. A launch after the task has finished restarts it with app data \
+             preserved and reports `restarted_finished_task:true`. Common errors: APK_*, WRONG_ABI, CONFINEMENT_UNAVAILABLE \
              (native), TIMEOUT, RESOURCE_LIMIT, UNSUPPORTED_JAVA_API/UNSUPPORTED_ANDROID_API (a \
              framework native the engine does not implement yet, naming `details.api`).",
             with_base(json!({
@@ -560,6 +564,13 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                     "description": "Compact-screen page cursor from a previous reply's `tree_next_cursor`."
                 },
                 "timeout_ms": {"type": "integer", "minimum": 1, "description": "Wall-clock ceiling for the launch (defaults to the server call budget)."},
+                "replace": {
+                    "type": "boolean",
+                    "description": "E3: on a live session with the same APK, restart the guest \
+                                    process (task reset, app data preserved) instead of returning \
+                                    the existing live tree. The reply reports `relaunch:true` and \
+                                    `reused_live_session:false`."
+                },
                 "display": {
                     "type": "string",
                     "description": "Display override for the in-process session, `WIDTHxHEIGHT@DPI` (for \
@@ -905,10 +916,13 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              as the tree shows it (the focused node). The typed text is echoed only for a focused non-password field; \
              otherwise it is masked (`target.text_masked = true`, `chars` only, `reason`): a \
              password field, `mask: true`, or an unknown target (the tree names no focused field \
-             -- nothing is guessed). Common errors: UNSUPPORTED_BACKEND when a character cannot be \
-             represented on the key-event fallback, TIMEOUT when the screen never settles. Composing text and IME \
-             actions are not modelled. Returns `changes` (the settled tree diff of the typing) \
-             by default; `diff:false` turns it off.",
+             -- nothing is guessed). When the tree names no focused field and every key ack is \
+             unhandled, the call fails INPUT_NOT_HANDLED with `details.acks`, `details.focused_node: \
+             null` and a hint to tap the field first instead of passing with nothing typed. Common \
+             errors: INPUT_NOT_HANDLED (no focused field), UNSUPPORTED_BACKEND when a character \
+             cannot be represented on the key-event fallback, TIMEOUT when the screen never settles. \
+             Composing text and IME actions are not modelled. Returns `changes` (the settled tree \
+             diff of the typing) by default; `diff:false` turns it off.",
             with_base(json!({
                 "diff": {
                     "type": "boolean",
@@ -1035,7 +1049,8 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
         "acos_status" => (
             "Report whether the held session has launched, the last launch stage reached, and the \
              published frame count. Use it to tell 'app never started' from 'app started but no \
-             window/frame yet' before reading logs or observing. Also lists **this server's** \
+             window/frame yet' before reading logs or observing. After the app's last activity \
+             finishes, reports `launched:false` with `reason:\"task_finished\"`. Also lists **this server's** \
              sessions under `sessions[]` (FB5): `session_id`, `label`, `package`, `activity`, \
              `age_s`, `idle_s`, the applicable `idle_ttl_s`, the guest's `guest_pid` and \
              `guest_rss_kb`, and `live`. Use it to find and clean up every session you left \

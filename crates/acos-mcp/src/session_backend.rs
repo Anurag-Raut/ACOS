@@ -1792,6 +1792,9 @@ impl SessionBackend {
         let Some(text) = args.get("text").and_then(Value::as_str) else {
             return invalid_argument(request_id, "text", "`text` must be a string");
         };
+        if text.is_empty() {
+            return invalid_argument(request_id, "text", "`text` must not be empty");
+        }
         self.with_session(&id, |session| {
             input_envelope(request_id, &id, session.text(text), "text")
         })
@@ -1885,6 +1888,39 @@ impl SessionBackend {
                 input_envelope(request_id, &id, session.key(code), "key")
             }
             "back" => input_envelope(request_id, &id, session.key(4), "key"),
+            "type" | "text" => {
+                if action.get("selector").is_some_and(|value| !value.is_null()) {
+                    return invalid_argument(
+                        request_id,
+                        "action.selector",
+                        "acos_action type does not tap a selector; tap the field first, then type",
+                    );
+                }
+                match action.get("clear") {
+                    None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+                    Some(Value::Bool(true)) => {
+                        return invalid_argument(
+                            request_id,
+                            "action.clear",
+                            "acos_action type does not clear the field",
+                        );
+                    }
+                    Some(_) => {
+                        return invalid_argument(request_id, "action.clear", "must be a boolean");
+                    }
+                }
+                let Some(text) = action.get("text").and_then(Value::as_str) else {
+                    return invalid_argument(request_id, "action.text", "`type` needs a string `text`");
+                };
+                if text.is_empty() {
+                    return invalid_argument(
+                        request_id,
+                        "action.text",
+                        "`text` must not be empty",
+                    );
+                }
+                input_envelope(request_id, &id, session.text(text), "text")
+            }
             "swipe" => {
                 // REL3S: `until` is a settled-observation search, which only the
                 // ART session engine can prove; the frozen VM must not pretend.
@@ -1926,8 +1962,30 @@ impl SessionBackend {
     }
 
     fn call_reset(&self, request_id: &str, args: &Value, _ctx: &CallContext) -> Envelope {
+        let scope = match args.get("scope") {
+            None => "all",
+            Some(Value::String(scope))
+                if matches!(scope.as_str(), "task" | "app" | "data" | "all") =>
+            {
+                scope.as_str()
+            }
+            Some(_) => {
+                return invalid_argument(
+                    request_id,
+                    "scope",
+                    "scope must be one of task, app, data or all",
+                )
+            }
+        };
         let id = session_id(args);
         if self.rn.contains(&id) {
+            if scope != "all" {
+                return invalid_argument(
+                    request_id,
+                    "scope",
+                    "the react-native session only supports scope all; pass `--scope all`",
+                );
+            }
             self.rn.remove(&id);
             return Envelope::pass(
                 request_id,
@@ -1946,6 +2004,13 @@ impl SessionBackend {
             }));
         }
         if self.flutter.contains(&id) {
+            if scope != "all" {
+                return invalid_argument(
+                    request_id,
+                    "scope",
+                    "the flutter session only supports scope all; pass `--scope all`",
+                );
+            }
             self.flutter.remove(&id);
             return Envelope::pass(
                 request_id,
@@ -1978,7 +2043,7 @@ impl SessionBackend {
             .with_session_id(id.clone())
             .with_value_result(json!({
                 "session_id": id,
-                "scope": "all",
+                "scope": scope,
                 "state_reset": true,
                 "data_cleared": false,
                 "isolation": "shared-task",
@@ -2401,6 +2466,12 @@ impl SessionBackend {
                 Some(json!({
                     "session_id": id,
                     "label": session.label,
+                    "launched": entry.and_then(|entry| entry.get("launched")).cloned()
+                        .unwrap_or(Value::Null),
+                    "reason": entry.and_then(|entry| entry.get("reason")).cloned()
+                        .unwrap_or(Value::Null),
+                    "task_finished": entry.and_then(|entry| entry.get("task_finished")).cloned()
+                        .unwrap_or(Value::Null),
                     "package": entry.and_then(|entry| entry.get("package")).cloned()
                         .unwrap_or(Value::Null),
                     "activity": entry.and_then(|entry| entry.get("activity")).cloned()
@@ -3112,6 +3183,7 @@ fn teardown_context() -> CallContext {
     CallContext {
         cancel: crate::process::CancelToken::new(),
         deadline: Instant::now() + Duration::from_secs(30),
+        wall_budget_ms: 30_000,
         budget: acos_protocol::ResourceBudget::default(),
         allowed_roots: Vec::new(),
         artifacts_dir: PathBuf::from("."),
@@ -3936,6 +4008,7 @@ mod tests {
         let ctx = CallContext {
             cancel: crate::CancelToken::new(),
             deadline: std::time::Instant::now() + Duration::from_secs(5),
+            wall_budget_ms: 5_000,
             budget: Default::default(),
             allowed_roots: vec![std::env::current_dir().unwrap()],
             artifacts_dir: std::env::current_dir().unwrap(),

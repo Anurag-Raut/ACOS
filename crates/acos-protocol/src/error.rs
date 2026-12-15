@@ -662,7 +662,7 @@ impl ErrorCode {
                 "The scroll_until search stopped at the end of the list: two gestures in a row moved nothing, so the selector is not below the current position. Read `details.last_tree_texts` for what the last settled tree showed. If the node is genuinely on the screen, scroll the other way (`direction: down`) or fix the selector. A list that is still loading also moves nothing for a gesture, so rule out a slow feed before concluding the list ended."
             }
             ErrorCode::InputNotHandled => {
-                "An input step declared `expect_handled: true` and the app window answered `finishInputEvent(handled) = false`: the gesture was delivered and nothing consumed it. Read `input.target` (what the point hit) and `input.handled_hint` (the clickable neighbour, when there is one): tap the pressable control, or drop `expect_handled` when a no-op press is intended."
+                "The input was delivered and nothing consumed it (`finishInputEvent(handled) = false` on every acked event). When typing with no focused node, tap the field first and type again. For `expect_handled: true`, read `input.target` (what the point hit) and `input.handled_hint` (the clickable neighbour, when there is one): tap the pressable control, or drop `expect_handled` when a no-op press is intended."
             }
             ErrorCode::StaleRef => {
                 "Re-run observe/assert to obtain fresh node ids; never reuse node refs across a mutation."

@@ -2328,6 +2328,11 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                         );
                     }
                 }
+                validate_timeout(
+                    &mut v,
+                    &format!("{path}.settle_timeout_ms"),
+                    launch.settle_timeout_ms,
+                );
             }
             StepRef::WaitFor(wait) => {
                 validate_selector(&mut v, &path, &wait.selector, "selector");
@@ -2348,6 +2353,11 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
             }
             StepRef::Tap(tap) => {
                 validate_action_like(&mut v, &format!("steps[{index}]"), tap, "tap");
+                validate_timeout(
+                    &mut v,
+                    &format!("{path}.settle_timeout_ms"),
+                    tap.settle_timeout_ms,
+                );
                 validate_expect_change(&mut v, &path, tap.expect_change, tap.settle);
             }
             StepRef::Swipe(swipe) => {
@@ -2399,9 +2409,19 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                 if ty.text.is_empty() && !ty.clear {
                     v.push(&path, "type needs non-empty `text` (or `clear: true`)");
                 }
+                validate_timeout(
+                    &mut v,
+                    &format!("{path}.settle_timeout_ms"),
+                    ty.settle_timeout_ms,
+                );
                 validate_expect_change(&mut v, &path, Some(ty.expect_change), ty.settle);
             }
             StepRef::Key(key) => {
+                validate_timeout(
+                    &mut v,
+                    &format!("{path}.settle_timeout_ms"),
+                    key.settle_timeout_ms,
+                );
                 validate_expect_change(&mut v, &path, Some(key.expect_change), key.settle)
             }
             StepRef::Back(_) | StepRef::Rotate(_) => {}
@@ -2588,7 +2608,13 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                     );
                 }
             }
-            StepRef::Reset(_) => {}
+            StepRef::Reset(reset) => {
+                validate_timeout(
+                    &mut v,
+                    &format!("{path}.settle_timeout_ms"),
+                    reset.settle_timeout_ms,
+                );
+            }
             StepRef::SetNetwork(network) => {
                 if network.offline.is_none() && network.rules.is_empty() {
                     v.push(&path, "set_network needs `offline` or at least one rule");
@@ -3744,5 +3770,37 @@ steps:
             "{:?}",
             validation.errors
         );
+    }
+
+    #[test]
+    fn zero_settle_timeouts_are_rejected_on_every_step_that_has_one() {
+        let yaml = r#"
+version: 1
+name: zero-settle
+app: fixtures/build/apps/counter.apk
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+steps:
+  - launch: {activity: .MainActivity, settle_timeout_ms: 0}
+  - tap: {selector: {id: inc}, settle_timeout_ms: 0}
+  - type: {text: "1", settle_timeout_ms: 0}
+  - key: {key: enter, settle_timeout_ms: 0}
+  - reset: {scope: all, settle_timeout_ms: 0}
+"#;
+        let scenario = Scenario::from_yaml_str_unvalidated(yaml).expect("parses");
+        let validation = scenario.validate();
+        for path in [
+            "steps[0].launch.settle_timeout_ms",
+            "steps[1].tap.settle_timeout_ms",
+            "steps[2].type.settle_timeout_ms",
+            "steps[3].key.settle_timeout_ms",
+            "steps[4].reset.settle_timeout_ms",
+        ] {
+            assert!(
+                validation.errors.iter().any(|error| error.path == path),
+                "expected {path} in {:?}",
+                validation.errors
+            );
+        }
     }
 }
