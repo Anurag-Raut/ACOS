@@ -50,9 +50,9 @@ The differences are within run-to-run noise (~0.2 ms); no regression from the fe
 
 | Check | Result |
 |---|---|
-| `cargo test -p acos-cli --bin acos` | 392 passed |
+| `cargo test -p acos-cli --bin acos` | 405 passed |
 | `cargo test -p acos-verify --lib` | 228 passed |
-| `cargo test -p acos-protocol --lib` | 121 passed |
+| `cargo test -p acos-protocol --lib` | 125 passed |
 | `cargo test -p acos-protocol --test schemas` | 2 passed |
 | `cargo test -p acos-mcp --lib` | 106 passed |
 | `cargo test -p acos-cli --bin acos engine::record::tests` (manifest + caps + concat + stderr drain + cancel + APNG size/tmp + dropped + start-wait + stop-drain + ffmpeg lookup) | 13 passed |
@@ -114,4 +114,4 @@ Observed manifest summaries after the fix:
 - MCP path (manual MCP stdio run, 3 taps, mp4 format, 3 subscribers? no: one recording): `{"recording_id":"rec-1797321977088-1","session_id":"rec_test","frame_count":16,"dropped":29,"duration_ms":2881,"fps":5.554,"variable_frame_rate":true,"stop_reason":"stopped","width":540,"height":1200}` and mp4 exists (7364 bytes). The `s_record` manifest with 1 frame and `stop_reason: "max_frames"` in the integration test is the deliberate `max_frames: 1` auto-stop sub-test, not the 3-tap recording.
 - Negative twin `scenarios/negative/record-impossible-frames.yaml`: manifest frame_count 7, duration 1754 ms; step fails exactly `ASSERTION_FAILED` with `record stop: frames 7 < min_frames 99`.
 
-Post-round-2 rerun: CLI 392, verify 228, protocol 121 + schemas 2, MCP lib 106, MCP record 3, docs/guide/documentation_args 1/14/4, modules_doc 2, check-layout ok; scenarios record-counter pass, record-impossible-frames expected ASSERTION_FAILED, record-double-start expected INVALID_ARGUMENT, counter/a11y-overlay-drag/tree-cap pass.
+Post-round-2 rerun (after merging `origin/release/0.8.0` at `4e9deca1b`): CLI 405, verify 228, protocol 125 + schemas 2, MCP lib 106, MCP record 3, docs/guide/documentation_args 1/14/4, modules_doc 2, check-layout ok; scenarios record-counter pass, record-impossible-frames expected ASSERTION_FAILED, record-double-start expected INVALID_ARGUMENT, counter/a11y-overlay-drag/tree-cap pass.
