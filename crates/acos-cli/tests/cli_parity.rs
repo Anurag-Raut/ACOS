@@ -219,6 +219,30 @@ fn session_tap_forwards_index_and_bounds() {
 }
 
 #[test]
+fn session_tap_forwards_bounds_without_any_other_selector() {
+    let dir = scratch("tap-bounds-only");
+    let daemon = FakeDaemon::start("tap-bounds-only");
+    let output = run(
+        &daemon.socket,
+        &dir,
+        &[
+            "session",
+            "tap",
+            "--session",
+            "s_test",
+            "--bounds",
+            "[0,60][100,120]",
+            "--json",
+        ],
+    );
+    assert_eq!(json(&output)["status"], "pass");
+    let tap = call(&daemon.calls(), "acos_tap");
+    assert_eq!(tap["args"]["bounds"], "[0,60][100,120]", "{tap}");
+    assert!(tap["args"]["text"].is_null(), "{tap}");
+    assert!(tap["args"]["id"].is_null(), "{tap}");
+}
+
+#[test]
 fn session_scroll_forwards_the_swipe_gesture_and_settle() {
     let dir = scratch("scroll");
     let daemon = FakeDaemon::start("scroll");
@@ -329,6 +353,41 @@ fn session_text_forwards_clear_and_from_file_without_echoing_the_secret() {
     assert_eq!(text["args"]["mask"], true, "{text}");
     assert!(
         !text["args"].as_object().unwrap().contains_key("text"),
+        "{text}"
+    );
+}
+
+#[test]
+fn session_text_from_file_resolves_a_relative_path_against_the_callers_cwd() {
+    let dir = scratch("text-relative");
+    let daemon = FakeDaemon::start("text-relative");
+    let secret = dir.join("secret.txt");
+    std::fs::write(&secret, "hunter2").unwrap();
+    let runtime = dir.join("runtime");
+    std::fs::create_dir_all(&runtime).unwrap();
+    let output = Command::new(acos())
+        .current_dir(&dir)
+        .args([
+            "session",
+            "text",
+            "--session",
+            "s_test",
+            "--from-file",
+            "secret.txt",
+            "--json",
+        ])
+        .env("ACOS_SESSION_SOCKET", &daemon.socket)
+        .env("ACOS_RUNTIME_DIR", &runtime)
+        .env("ACOS_NO_DAEMON", "0")
+        .env("ACOS_MCP_QUIET", "1")
+        .output()
+        .expect("run acos");
+    assert_eq!(json(&output)["status"], "pass");
+    let calls = daemon.calls();
+    let text = call(&calls, "acos_text");
+    assert_eq!(
+        text["args"]["from_file"],
+        std::fs::canonicalize(&secret).unwrap().display().to_string(),
         "{text}"
     );
 }
@@ -470,6 +529,149 @@ fn launch_keep_daemon_survives_the_callers_process_group() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn collect_file_names(dir: &Path, names: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_file_names(&path, names);
+        } else if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+            names.push(name.to_string());
+        }
+    }
+}
+
+fn scan_for_secret(dir: &Path, secret: &str, hits: &mut Vec<PathBuf>) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut scanned = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            scanned += scan_for_secret(&path, secret, hits);
+        } else if let Ok(bytes) = std::fs::read(&path) {
+            scanned += 1;
+            if bytes
+                .windows(secret.len())
+                .any(|window| window == secret.as_bytes())
+            {
+                hits.push(path);
+            }
+        }
+    }
+    scanned
+}
+
+#[test]
+#[ignore = "boots a real ART guest; run under tools/art-runtime/run-exclusive.sh + tools/guard/guarded.sh"]
+fn from_file_secret_never_lands_in_real_art_session_artifacts() {
+    let dir = std::fs::canonicalize(scratch("secret-art")).unwrap();
+    let runtime = dir.join("runtime");
+    let artifacts = dir.join("artifacts");
+    std::fs::create_dir_all(&runtime).unwrap();
+    std::fs::create_dir_all(&artifacts).unwrap();
+    let sockets = ShortSocketDir::new("secret-art");
+    let socket = sockets.socket("session.sock");
+    let apk = repo_root().join("fixtures/build/apps/a11y-names-probe.apk");
+    if !apk.is_file() {
+        eprintln!("skipping: {} is missing", apk.display());
+        return;
+    }
+    let plain_secret = "PLAIN-SECRET-4f8c2d91";
+    let password_secret = "PASSWORD-SECRET-b7a10e63";
+    let plain_file = dir.join("plain.txt");
+    let password_file = dir.join("password.txt");
+    std::fs::write(&plain_file, plain_secret).unwrap();
+    std::fs::write(&password_file, password_secret).unwrap();
+    let env = [
+        ("ACOS_RUNTIME_DIR", runtime.as_os_str()),
+        ("ACOS_SESSION_SOCKET", socket.as_os_str()),
+        ("ACOS_SERVE_ARTIFACTS", artifacts.as_os_str()),
+        ("ACOS_ALLOWED_ROOTS", dir.as_os_str()),
+        ("ACOS_SESSION_IDLE_SECS", std::ffi::OsStr::new("5")),
+    ];
+    let run_art = |args: &[&str]| {
+        let mut command = Command::new(acos());
+        command.args(args).env("ACOS_MCP_QUIET", "1");
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        command.output().expect("run acos")
+    };
+    let launch = run_art(&[
+        "launch",
+        apk.to_str().unwrap(),
+        "--keep",
+        "--engine",
+        "art",
+        "--json",
+        "--timeout",
+        "240",
+    ]);
+    let launch_reply = serde_json::from_slice::<Value>(&launch.stdout).expect("launch JSON");
+    if launch_reply["status"] != "pass" {
+        eprintln!("skipping: real ART launch did not pass: {launch_reply}");
+        return;
+    }
+    assert_eq!(launch_reply["result"]["kept"], true, "{launch_reply}");
+    let plain = run_art(&["session", "tap", "--id", "search", "--json"]);
+    assert_eq!(serde_json::from_slice::<Value>(&plain.stdout).unwrap()["status"], "pass");
+    let plain = run_art(&[
+        "session",
+        "text",
+        "--from-file",
+        plain_file.to_str().unwrap(),
+        "--json",
+    ]);
+    let plain_reply: Value = serde_json::from_slice(&plain.stdout).unwrap();
+    assert_eq!(plain_reply["status"], "pass", "{plain_reply}");
+    let password = run_art(&["session", "tap", "--id", "token", "--json"]);
+    let password_tap: Value = serde_json::from_slice(&password.stdout).unwrap();
+    assert_eq!(password_tap["status"], "pass", "{password_tap}");
+    let password = run_art(&[
+        "session",
+        "text",
+        "--from-file",
+        password_file.to_str().unwrap(),
+        "--json",
+    ]);
+    let password_reply: Value = serde_json::from_slice(&password.stdout).unwrap();
+    assert_eq!(password_reply["status"], "pass", "{password_reply}");
+    let logs = run_art(&["session", "logs", "--min-priority", "V", "--json"]);
+    let logs_reply: Value = serde_json::from_slice(&logs.stdout).unwrap();
+    assert_eq!(logs_reply["status"], "pass", "{logs_reply}");
+    let destroy = run_art(&["session", "destroy", "--json"]);
+    assert_eq!(serde_json::from_slice::<Value>(&destroy.stdout).unwrap()["status"], "pass");
+
+    let mut names = Vec::new();
+    collect_file_names(&artifacts, &mut names);
+    assert!(
+        names.iter().any(|name| name == "live-session.json"),
+        "no live-session.json artifact was written: {names:?}"
+    );
+    assert!(
+        names.iter().any(|name| name == "logcat.txt"),
+        "no logcat.txt artifact was written: {names:?}"
+    );
+    let mut hits = Vec::new();
+    let scanned = scan_for_secret(&artifacts, plain_secret, &mut hits)
+        + scan_for_secret(&artifacts, password_secret, &mut hits);
+    assert!(scanned > 0, "no session artifacts were written");
+    assert!(
+        hits.is_empty(),
+        "a from_file secret leaked into session artifacts: {hits:?}"
+    );
+    if let Some(pid) = daemon_pid_for_socket(&socket) {
+        unsafe {
+            libc::kill(pid as i32, libc::SIGTERM);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn serve_detach_prints_pid_and_socket_and_leaves_a_live_daemon() {
     let dir = scratch("serve-detach");
@@ -498,6 +700,11 @@ fn serve_detach_prints_pid_and_socket_and_leaves_a_live_daemon() {
     assert!(
         Path::new(&format!("/proc/{pid}")).exists(),
         "daemon {pid} is not alive"
+    );
+    assert_eq!(
+        daemon_pid_for_socket(&socket),
+        Some(pid),
+        "the answering daemon must be the detached child"
     );
     assert!(socket.exists(), "socket {} is missing", socket.display());
     let log = PathBuf::from(banner["log"].as_str().expect("log"));

@@ -980,7 +980,7 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                 "settle_timeout_ms": settle_timeout_property(),
                 "mask": {"type": "boolean", "description": "Withhold the typed text from the reply (`target.text_masked`, `target.chars`). Use it for a secret whose field the tree does not report as focused. Without it, a focused non-password field is echoed and any other target is masked."},
                 "clear": {"type": "boolean", "description": "Select the focused field's whole text and delete it through the InputConnection before typing. `text` may be omitted (clear only) or given (replace). Needs an editable focused field; otherwise the call fails instead of claiming a clear."},
-                "from_file": {"type": "string", "description": "Read the text from this file under ACOS_ALLOWED_ROOTS instead of `text`. The secret never appears in the reply, logs or artifacts: only `chars` and `masked: true` are reported. Mutually exclusive with `text` and `clear`."},
+                "from_file": {"type": "string", "description": "Read the text from this file under ACOS_ALLOWED_ROOTS instead of `text`; one trailing newline (`\\n` or `\\r\\n`) is stripped. The secret never appears in the reply, logs or artifacts: only `chars` and `masked: true` are reported. Mutually exclusive with `text` and `clear`."},
                 "expect_change": {
                     "type": "boolean",
                     "description": "SE1: opt-in verification of the action's effect. After the \

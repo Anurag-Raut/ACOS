@@ -3193,7 +3193,11 @@ public final class LaunchMain {
             attempted = true;
             boolean selected = ic.performContextMenuAction(android.R.id.selectAll);
             boolean cleared = ic.commitText("", 1);
-            if (cleared) {
+            CharSequence before = ic.getTextBeforeCursor(1, 0);
+            CharSequence after = ic.getTextAfterCursor(1, 0);
+            boolean empty = (before == null || before.length() == 0)
+                    && (after == null || after.length() == 0);
+            if (cleared && empty) {
                 sDirtyAtMs = System.currentTimeMillis();
                 sTreeDirty.set(true);
                 synchronized (sProbeWake) {
@@ -3201,13 +3205,16 @@ public final class LaunchMain {
                 }
                 System.out.println("ACOSCLEARTEXT {\"seq\":" + reqSeq
                         + ",\"ok\":true,\"handled\":true,\"method\":\"input_connection\""
-                        + ",\"selected\":" + selected
+                        + ",\"selected\":" + selected + ",\"empty\":true"
                         + ",\"focus_class\":\"" + jesc(focusClass) + "\"}");
             } else {
                 System.out.println("ACOSCLEARTEXT {\"seq\":" + reqSeq
                         + ",\"ok\":false,\"handled\":false,\"no_focused_editor\":false"
+                        + ",\"selected\":" + selected
+                        + ",\"empty\":" + empty
+                        + ",\"cleared\":" + cleared
                         + ",\"focus_class\":\"" + jesc(focusClass) + "\""
-                        + ",\"error\":\"InputConnection.commitText returned false\"}");
+                        + ",\"error\":\"clear did not empty the field\"}");
             }
             System.out.flush();
         } catch (Throwable t) {

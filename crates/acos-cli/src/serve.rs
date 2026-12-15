@@ -418,9 +418,23 @@ fn detach(args: &ServeArgs) -> ExitCode {
         }
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    loop {
+    let daemon_pid = loop {
         match DaemonClient::connect(&socket) {
-            Ok(client) if client.mismatch().is_none() => break,
+            Ok(client) if client.mismatch().is_none() => {
+                let answering = client.daemon_identity().pid();
+                if answering == Some(child.id()) {
+                    break answering.expect("checked above");
+                }
+                eprintln!(
+                    "acos serve: socket {} answered before the detached child could (daemon pid {:?}, child pid {})",
+                    socket.display(),
+                    answering,
+                    child.id()
+                );
+                let _ = child.kill();
+                let _ = child.wait();
+                return ExitCode::FAILURE;
+            }
             _ => {}
         }
         if let Ok(Some(status)) = child.try_wait() {
@@ -446,8 +460,8 @@ fn detach(args: &ServeArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    let pid = child.id();
+    };
+    let pid = daemon_pid;
     if args.json {
         println!(
             "{}",

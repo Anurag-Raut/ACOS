@@ -6183,6 +6183,13 @@ impl ArtSession {
         self.diff_requested = requested;
     }
 
+    pub fn type_text_masked(&mut self, text: &str) -> Result<(), BackendError> {
+        self.input_command(
+            serde_json::json!({"cmd":"type_text","text":text,"masked":true}),
+            "input.type_text",
+        )
+    }
+
     /// FB3: whether the current action's reply carries `changes`.
     pub fn diff_requested(&self) -> bool {
         self.diff_requested

@@ -1728,6 +1728,15 @@ fn session_text(args: SessionTextArgs) -> ExitCode {
     } else {
         None
     };
+    let from_file = args.from_file.as_ref().map(|path| {
+        if path.is_relative() {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.clone())
+        } else {
+            path.clone()
+        }
+    });
     let mut daemon_args = json!({
         "base": daemon_base(&args.session),
         "settle_timeout_ms": args.settle_timeout_ms,
@@ -1738,7 +1747,7 @@ fn session_text(args: SessionTextArgs) -> ExitCode {
     if args.clear {
         daemon_args["clear"] = json!(true);
     }
-    if let Some(path) = &args.from_file {
+    if let Some(path) = &from_file {
         daemon_args["from_file"] = json!(path.display().to_string());
         daemon_args["mask"] = json!(true);
     }
@@ -1767,7 +1776,7 @@ fn session_text(args: SessionTextArgs) -> ExitCode {
         );
         return emit(&envelope, args.json);
     }
-    let text = if let Some(path) = &args.from_file {
+    let text = if let Some(path) = &from_file {
         match acos_mcp::safety::read_text_file(&path.display().to_string(), &cli_allowed_roots()) {
             Ok(text) => text,
             Err(reason) => {
