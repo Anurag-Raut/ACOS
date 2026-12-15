@@ -433,6 +433,7 @@ build_apk gms-probe
 # android.webkit.WebView and reports the exact outcome (uid, hasSystemFeature,
 # provider discovery, load, JS) into its UI tree and logcat tag WVProbe.
 build_apk webview-probe "$APPS_DIR/webview-probe/assets:assets"
+build_apk webview-settings-probe
 
 # insets-probe is the W7 window-model fixture: an edge-to-edge Activity that
 # prints the frame and the reported system-bar insets. It is the only fixture

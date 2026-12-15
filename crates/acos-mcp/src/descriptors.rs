@@ -262,7 +262,7 @@ pub fn tool_infos(caps: &Capabilities) -> Vec<ToolInfo> {
 /// documented call (`tools/release/mcp_smoke.py`'s
 /// `acos_destroy {"session_id": sid}`) is not rejected by our own schema.
 pub const SESSION_ADDRESSED_PROTOCOL_TOOLS: &[&str] =
-    &["acos_observe", "acos_reset", "acos_destroy", "acos_run"];
+    &["acos_observe", "acos_reset", "acos_destroy", "acos_run", "acos_action"];
 
 /// The `settle_timeout_ms` property the session verbs publish.
 ///
@@ -913,6 +913,13 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                                     pre-action tree (no diff is invented)."
                 },
                 "code": {"type": ["integer", "string"], "description": "Numeric key code or name."},
+                "settle": {
+                    "type": "string", "enum": ["fast", "strict", "content"],
+                    "description": "`fast` for navigation (may be mid-animation); `strict` (default) is \
+                                    the event-settled rule; `content` (SE2) is the content-stable rule \
+                                    for a screen that animates forever in pixels (tree content proven \
+                                    stable >=300 ms; never pixel evidence)."
+                },
                 "settle_timeout_ms": settle_timeout_property(),
                 "expect_change": {
                     "type": "boolean",
@@ -962,6 +969,13 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                                     pre-action tree (no diff is invented)."
                 },
                 "text": {"type": "string", "description": "Text to type into the focused field."},
+                "settle": {
+                    "type": "string", "enum": ["fast", "strict", "content"],
+                    "description": "`fast` for navigation (may be mid-animation); `strict` (default) is \
+                                    the event-settled rule; `content` (SE2) is the content-stable rule \
+                                    for a screen that animates forever in pixels (tree content proven \
+                                    stable >=300 ms; never pixel evidence)."
+                },
                 "settle_timeout_ms": settle_timeout_property(),
                 "mask": {"type": "boolean", "description": "Withhold the typed text from the reply (`target.text_masked`, `target.chars`). Use it for a secret whose field the tree does not report as focused. Without it, a focused non-password field is echoed and any other target is masked."},
                 "expect_change": {
@@ -1048,7 +1062,25 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                 },
                 "from": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}, "required": ["x", "y"]},
                 "to": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}, "required": ["x", "y"]},
-                "duration_ms": {"type": "integer", "minimum": 1}
+                "duration_ms": {"type": "integer", "minimum": 1},
+                "settle": {
+                    "type": "string", "enum": ["fast", "strict", "content"],
+                    "description": "`fast` for navigation (may be mid-animation); `strict` (default) is \
+                                    the event-settled rule; `content` (SE2) is the content-stable rule \
+                                    for a screen that animates forever in pixels (tree content proven \
+                                    stable >=300 ms; never pixel evidence)."
+                },
+                "settle_timeout_ms": settle_timeout_property(),
+                "expect_change": {
+                    "type": "boolean",
+                    "description": "SE1: opt-in verification of the action's effect. After the \
+                                    strict settle, fail the action (ASSERTION_FAILED, \
+                                    `details.reason=\"expect_change\"`, `pixels_changed:false`, \
+                                    before/after frame refs) when the settled frame's pixels are \
+                                    identical to the pre-action frame. `settle:fast` with \
+                                    `expect_change:true` is rejected, and a reply with no measured \
+                                    `pixels_changed` is UNSUPPORTED_ASSERTION, never a pass."
+                }
             })),
         ),
         "acos_logs" => (
