@@ -14,6 +14,17 @@ import os
 import sys
 import zipfile
 
+FIXED_TIMESTAMP = (2024, 1, 1, 0, 0, 0)
+
+
+def normalize_entry(name, data, compress_type):
+    info = zipfile.ZipInfo(name.replace(os.sep, "/"), date_time=FIXED_TIMESTAMP)
+    info.compress_type = compress_type
+    info.create_system = 3
+    info.external_attr = 0o100644 << 16
+    info.flag_bits = 0
+    return info, data
+
 
 def main() -> int:
     if len(sys.argv) < 3:
@@ -23,22 +34,38 @@ def main() -> int:
     if not os.path.isfile(apk):
         print(f"apk_append: no such APK: {apk}", file=sys.stderr)
         return 2
-    with zipfile.ZipFile(apk, "a", zipfile.ZIP_DEFLATED) as z:
-        for arg in sys.argv[2:]:
-            src, sep, arc = arg.partition(":")
-            if not os.path.exists(src):
-                print(f"apk_append: no such source: {src}", file=sys.stderr)
-                return 2
-            if os.path.isdir(src):
-                for root, _dirs, files in os.walk(src):
-                    for f in sorted(files):
-                        full = os.path.join(root, f)
-                        rel = os.path.relpath(full, src)
-                        name = os.path.join(arc, rel) if sep and arc else rel
-                        z.write(full, name.replace(os.sep, "/"))
-            else:
-                name = arc if sep and arc else os.path.basename(src)
-                z.write(src, name.replace(os.sep, "/"))
+    entries = {}
+    with zipfile.ZipFile(apk, "r") as zin:
+        for info in zin.infolist():
+            entries[info.filename] = (zin.read(info.filename), info.compress_type)
+    for arg in sys.argv[2:]:
+        src, sep, arc = arg.partition(":")
+        if not os.path.exists(src):
+            print(f"apk_append: no such source: {src}", file=sys.stderr)
+            return 2
+        if os.path.isdir(src):
+            for root, _dirs, files in os.walk(src):
+                for f in sorted(files):
+                    full = os.path.join(root, f)
+                    rel = os.path.relpath(full, src)
+                    name = os.path.join(arc, rel) if sep and arc else rel
+                    with open(full, "rb") as handle:
+                        data = handle.read()
+                    entries[name.replace(os.sep, "/")] = (data, zipfile.ZIP_DEFLATED)
+        else:
+            name = arc if sep and arc else os.path.basename(src)
+            with open(src, "rb") as handle:
+                data = handle.read()
+            entries[name.replace(os.sep, "/")] = (data, zipfile.ZIP_DEFLATED)
+    tmp = apk + ".tmp"
+    with zipfile.ZipFile(tmp, "w") as zout:
+        for name in sorted(entries):
+            data, compress_type = entries[name]
+            if compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                compress_type = zipfile.ZIP_DEFLATED
+            info, payload = normalize_entry(name, data, compress_type)
+            zout.writestr(info, payload, compress_type=compress_type)
+    os.replace(tmp, apk)
     return 0
 
 
