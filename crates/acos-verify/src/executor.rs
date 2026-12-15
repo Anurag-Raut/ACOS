@@ -3038,6 +3038,24 @@ fn input_step(
             if let Some(failure) = observation_binding_error(backend.id(), &observation) {
                 return failure;
             }
+            if matches!(action, InputAction::Type { .. }) {
+                let focused = acos_protocol::ui::focused_input_node(&observation.tree);
+                if let Some(delivery) = observation.input.as_ref() {
+                    if crate::backend::unhandled_without_focus(delivery, focused) {
+                        let error = crate::backend::unhandled_without_focus_error(
+                            action.kind(),
+                            delivery,
+                            focused,
+                        );
+                        let mut failed =
+                            StepExec::backend_error(&error, backend.id(), action.kind());
+                        failed.delivery = observation.input.clone();
+                        failed.settle = observation.settle.clone();
+                        failed.observation = Some(observation);
+                        return failed;
+                    }
+                }
+            }
             // The action must complete a new frame; assertions about its effect
             // bind to it instead of an older traversal.
             if let Some(previous_seq) = last_frame_seq {

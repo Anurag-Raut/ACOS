@@ -841,7 +841,10 @@ impl ServeEngine {
                 }
             },
         };
-        let settle_timeout_ms = settle_timeout_arg(args);
+        let settle_timeout_ms = match settle_timeout_arg(args) {
+            Ok(value) => value,
+            Err(error) => return art_error(request_id, Some(id), trust, &error),
+        };
         // W7: app-window inset model, launch-time like `animations`. Defaults
         // to the process's `ACOS_WM_INSETS` (and then the compile-time default)
         // so `acos verify` and a direct `acos-art launch` agree.
@@ -1513,7 +1516,11 @@ impl ServeEngine {
         let p3_t_call = m5_now_us();
         // P12b: one per-request settle deadline for whichever verb runs next;
         // the guest still answers a timeout with the latest tree/frame identity.
-        session.set_settle_timeout(settle_timeout_arg(args));
+        let settle_timeout_ms = match settle_timeout_arg(args) {
+            Ok(value) => value,
+            Err(error) => return art_error(request_id, Some(id), trust, &error),
+        };
+        session.set_settle_timeout(settle_timeout_ms);
         // The part of an `acos_logs` reply finished after the session is released.
         let mut rn_pending = None;
         let outcome = match tool {
@@ -3843,6 +3850,15 @@ fn type_text(session: &mut ArtSession, args: &Value) -> Result<Value, BackendErr
     session.type_text(text)?;
     let target = input_target(text, &decision);
     let result = input_result(session, "text", target);
+    if let Some(delivery) = session.last_input_delivery() {
+        if acos_verify::backend::unhandled_without_focus(&delivery, decision.node) {
+            return Err(acos_verify::backend::unhandled_without_focus_error(
+                "text",
+                &delivery,
+                decision.node,
+            ));
+        }
+    }
     check_expect_change(args, session, &result)?;
     Ok(result)
 }
@@ -3895,7 +3911,7 @@ fn action(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError>
     match kind {
         "tap" => tap(session, &action),
         "key" => key(session, &action),
-        "text" => type_text(session, &action),
+        "type" | "text" => type_text(session, &action),
         // REL3S: the generic multi-action path reaches the same real gesture.
         "swipe" | "scroll" => swipe(session, &action),
         other => Err(BackendError::unsupported(
@@ -4820,7 +4836,7 @@ where
     // quiet downgrade the rule must never allow. Refuse it instead.
     let (settle, pixels) = reset_bind(args)?;
     let before = session.last_frame_seq();
-    session.set_reset_bind(settle, pixels, settle_timeout_arg(args));
+    session.set_reset_bind(settle, pixels, settle_timeout_arg(args)?);
     session.reset()?;
     // Rotate `guest_token` and republish the live registry entry under the
     // held session lock as soon as the fresh guest process replaces the old
@@ -5009,10 +5025,28 @@ fn requested_settle_or(args: &Value, default: &'static str) -> Result<&'static s
 /// documented default. On timeout the guest still answers with the latest tree
 /// and frame identity and `settled:false`, so the agent can use what is on
 /// screen; assertions and `verify` never count that as a pass.
-fn settle_timeout_arg(args: &Value) -> Option<u64> {
-    args.get("settle_timeout_ms")
-        .and_then(Value::as_u64)
-        .map(|ms| ms.clamp(1, 600_000))
+fn settle_timeout_arg(args: &Value) -> Result<Option<u64>, BackendError> {
+    match args.get("settle_timeout_ms") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => match number.as_u64() {
+            Some(0) => Err(BackendError::Failed {
+                code: ErrorCode::InvalidArgument,
+                detail: "settle_timeout_ms must be > 0 (got 0)".to_string(),
+            }),
+            Some(ms) => Ok(Some(ms.clamp(1, 600_000))),
+            None => Err(BackendError::Failed {
+                code: ErrorCode::InvalidArgument,
+                detail: format!(
+                    "settle_timeout_ms must be a positive integer (got {})",
+                    Value::Number(number.clone())
+                ),
+            }),
+        },
+        Some(other) => Err(BackendError::Failed {
+            code: ErrorCode::InvalidArgument,
+            detail: format!("settle_timeout_ms must be a positive integer (got {other})"),
+        }),
+    }
 }
 
 /// FB3: parse the per-action `diff` flag. Default **on**; a non-bool is an
@@ -8303,4 +8337,31 @@ mod tests {
         );
         assert!(accepted.is_none(), "post-reset token must be accepted");
     }
+    #[test]
+    fn settle_timeout_ms_rejects_zero_negative_and_non_integer_values() {
+        for bad in [
+            json!({"settle_timeout_ms": 0}),
+            json!({"settle_timeout_ms": -5}),
+            json!({"settle_timeout_ms": 1.5}),
+            json!({"settle_timeout_ms": "10"}),
+        ] {
+            let error = settle_timeout_arg(&bad).expect_err(&format!("{bad} must be rejected"));
+            assert_eq!(error.code(), ErrorCode::InvalidArgument, "{bad}");
+            assert!(error.to_string().contains("settle_timeout_ms"), "{bad}: {error}");
+        }
+        assert_eq!(settle_timeout_arg(&json!({})).unwrap(), None);
+        assert_eq!(
+            settle_timeout_arg(&json!({"settle_timeout_ms": null})).unwrap(),
+            None
+        );
+        assert_eq!(
+            settle_timeout_arg(&json!({"settle_timeout_ms": 200})).unwrap(),
+            Some(200)
+        );
+        assert_eq!(
+            settle_timeout_arg(&json!({"settle_timeout_ms": 900000})).unwrap(),
+            Some(600000)
+        );
+    }
+
 }
