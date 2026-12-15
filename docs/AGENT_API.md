@@ -546,7 +546,7 @@ Every input reply carries a `settle` object (also copied into
 | `ack_ms` | publish → this gesture's own `FINISHED` acknowledgment. Focus/touch-mode acks queued at window attach are drained and discarded, never counted |
 | `first_change_ms` | publish → the first tree-probe sample that differs from the pre-action baseline (`null` when no change was seen / no baseline) |
 | `frame_ms` | publish → the C1 store the reply's frame is bound to (`null` when none) |
-| `state_changed` | in `fast` mode, the guest's tree-change verdict (`false` after a fallback); `null` in `strict`, where the host's pixel+tree comparison in `state_changed` on the input result is authoritative |
+| `state_changed` | in `fast` mode, the guest's tree-change verdict (`false` after a fallback); `null` in `strict` and `content`, where the host's comparison in `state_changed` on the input result is authoritative (strict: pixel md5 **and** full tree signature changed; content: content signature changed, ignoring animated bounds and pixels) |
 | `bound` | `state-commit` / `quiet-fallback` (fast), `strict-event` (the only strict rule since P12), or `timeout` |
 
 An input verb can also return the tree in the same round trip:
@@ -579,10 +579,14 @@ traversal is issued. `observe.png:true` is rejected on an input verb: use
 Every step and reply states the rule it used: `settle: {mode, settled,
 waited_ms, reason}`. Acknowledgement is not success: a fast reply with `ack_ms`
 is still only a delivered input; the state change is whatever
-`settle.state_changed` (fast) or the host pixel+tree comparison (strict)
-actually measured. A settle that timed out is never a pass: the scenario step is
+`settle.state_changed` (fast) or the host comparison (strict: pixels + full
+tree; content: content signature only, so animated bounds/pixels are not a
+change, and a missing pre-action baseline never claims a change) actually
+measured. A settle that timed out is never a pass: the scenario step is
 `status: timeout` (error class `infra_timeout`) and a live-channel input reply is
-`status: timeout` with `details.reason: "settle_timeout"`.
+`status: timeout` with `details.reason: "settle_timeout"`, plus
+`details.handled`, `details.state_changed`, `details.first_change_ms` and
+`details.acks` (also under `details.delivery`).
 
 ### 8.6.2 Tree-only observations and `settle` on the tree verb (P3b)
 
@@ -724,8 +728,9 @@ independent ways out, cheapest first:
 3. **`strict` + `settle_timeout_ms`** when you want the strongest observation
    but a bounded wait. `settle_timeout_ms` is accepted by `acos_launch`,
    `acos_reset`, `acos_observe_tree`, `acos_observe`, `acos_tap`, `acos_text`,
-   `acos_key` and `acos_action` (and `split` equivalents), by scenario steps
-   (`tap`/`type`/`key`/`launch`/`reset`), and by the CLI as
+   `acos_key`, `acos_swipe` and `acos_action` (and `split` equivalents), by
+   scenario steps (`tap`/`long_press`/`swipe`/`type`/`key`/`capture`/`launch`/`reset`),
+   and by the CLI as
    `--settle-timeout-ms`. Default: the engine's long-standing deadline, so
    existing callers are unchanged. On expiry the reply is still a real
    observation: `ok:true`, the latest `tree`, the latest frame identity,

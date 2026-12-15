@@ -181,6 +181,18 @@ public final class WebViewChromiumCore {
     // until the app asks for the wide arm.
     private volatile boolean mUseWideViewPort;
     private volatile boolean mLoadWithOverviewMode;
+    private volatile boolean mBlockNetworkLoads;
+    private volatile boolean mDomStorageEnabled = true;
+    private volatile boolean mDomStorageSet;
+    private volatile int mTextZoom = 100;
+    private volatile String mStandardFontFamily;
+    private volatile String mFixedFontFamily;
+    private volatile String mSansSerifFontFamily;
+    private volatile String mSerifFontFamily;
+    private volatile String mCursiveFontFamily;
+    private volatile String mFantasyFontFamily;
+    private volatile Integer mDefaultFontSize;
+    private volatile Integer mDefaultFixedFontSize;
 
     /**
      * One transport per session, one core per View: events and host requests
@@ -444,6 +456,56 @@ public final class WebViewChromiumCore {
         }
         if (mLoadWithOverviewMode) {
             applySetting("loadWithOverviewMode", Boolean.TRUE);
+        }
+        if (mCacheMode != -1) {
+            applySetting("cacheMode", Integer.valueOf(mCacheMode));
+        }
+        if (!mLoadsImages) {
+            applySetting("loadsImagesAutomatically", Boolean.FALSE);
+        }
+        if (mBlockNetworkImage) {
+            applySetting("blockNetworkImage", Boolean.TRUE);
+        }
+        if (mBlockNetworkLoads) {
+            applySetting("blockNetworkLoads", Boolean.TRUE);
+        }
+        if (mDomStorageSet && !mDomStorageEnabled) {
+            applySetting("domStorageEnabled", Boolean.FALSE);
+        }
+        if (mTextZoom != 100) {
+            applySetting("textZoom", Integer.valueOf(mTextZoom));
+        }
+        JSONObject families = params();
+        try {
+            if (mStandardFontFamily != null) {
+                families.put("standardFontFamily", mStandardFontFamily);
+            }
+            if (mFixedFontFamily != null) {
+                families.put("fixedFontFamily", mFixedFontFamily);
+            }
+            if (mSansSerifFontFamily != null) {
+                families.put("sansSerifFontFamily", mSansSerifFontFamily);
+            }
+            if (mSerifFontFamily != null) {
+                families.put("serifFontFamily", mSerifFontFamily);
+            }
+            if (mCursiveFontFamily != null) {
+                families.put("cursiveFontFamily", mCursiveFontFamily);
+            }
+            if (mFantasyFontFamily != null) {
+                families.put("fantasyFontFamily", mFantasyFontFamily);
+            }
+        } catch (Exception e) {
+            throw failure("view.settings", e);
+        }
+        if (families.length() > 0) {
+            applySettings(families);
+        }
+        if (mDefaultFontSize != null) {
+            applySetting("defaultFontSize", mDefaultFontSize);
+        }
+        if (mDefaultFixedFontSize != null) {
+            applySetting("defaultFixedFontSize", mDefaultFixedFontSize);
         }
         // JS interfaces registered before the engine view existed.
         for (Map.Entry<String, JavascriptInterfaceBridge> entry : mInterfaces.entrySet()) {
@@ -838,25 +900,36 @@ public final class WebViewChromiumCore {
      */
     private void applySetting(String key, Object value) {
         JSONObject setting = params();
-        JSONObject settings = params();
-        JSONObject params = params();
         try {
             setting.put(key, value);
-            settings.put("settings", setting);
+        } catch (Exception e) {
+            throw failure("view.settings", e);
+        }
+        applySettings(setting);
+    }
+
+    private void applySettings(JSONObject setting) {
+        JSONObject params = params();
+        try {
             params.put("view", mView);
-            java.util.Iterator<String> keys = settings.keys();
-            while (keys.hasNext()) {
-                String k = keys.next();
-                params.put(k, settings.get(k));
-            }
+            params.put("settings", setting);
             JSONObject result = mTransport.call("view.settings", params).result();
             JSONArray rejected = result == null ? null : result.optJSONArray("rejected");
             if (rejected != null && rejected.length() > 0) {
+                String key = rejected.optString(0, "");
+                Object value = setting.opt(key);
+                String setter = key.isEmpty() ? key
+                        : "set" + Character.toUpperCase(key.charAt(0)) + key.substring(1);
+                if ("javascriptEnabled".equals(key)) {
+                    setter = "setJavaScriptEnabled";
+                } else if ("userAgent".equals(key)) {
+                    setter = "setUserAgentString";
+                }
                 throw new UnsupportedOperationException(
-                        "ACOS WebView provider: WebSettings." + key + " is not implemented by the "
-                                + "engine (view.settings rejected it; WIRE v1.1 §4.2)");
+                        "ACOS WebView provider: WebSettings." + setter + "(" + value
+                                + ") is not implemented by the engine (view.settings rejected it)");
             }
-            Log.i(TAG, "view.settings applied " + key + "=" + value);
+            Log.i(TAG, "view.settings applied " + setting);
         } catch (UnsupportedOperationException e) {
             throw e;
         } catch (Exception e) {
@@ -945,6 +1018,130 @@ public final class WebViewChromiumCore {
 
     boolean loadWithOverviewMode() {
         return mLoadWithOverviewMode;
+    }
+
+    void setBlockNetworkLoads(boolean block) {
+        if (mCreated) {
+            applySetting("blockNetworkLoads", Boolean.valueOf(block));
+        }
+        mBlockNetworkLoads = block;
+    }
+
+    boolean blockNetworkLoads() {
+        return mBlockNetworkLoads;
+    }
+
+    void setDomStorageEnabled(boolean enabled) {
+        if (mCreated) {
+            applySetting("domStorageEnabled", Boolean.valueOf(enabled));
+        }
+        mDomStorageEnabled = enabled;
+        mDomStorageSet = true;
+    }
+
+    boolean domStorageEnabled() {
+        return mDomStorageEnabled;
+    }
+
+    void setTextZoom(int zoom) {
+        if (mCreated) {
+            applySetting("textZoom", Integer.valueOf(zoom));
+        }
+        mTextZoom = zoom;
+    }
+
+    int textZoom() {
+        return mTextZoom;
+    }
+
+    void setStandardFontFamily(String font) {
+        if (mCreated) {
+            applySetting("standardFontFamily", font);
+        }
+        mStandardFontFamily = font;
+    }
+
+    String standardFontFamily() {
+        return mStandardFontFamily != null ? mStandardFontFamily : "sans-serif";
+    }
+
+    void setFixedFontFamily(String font) {
+        if (mCreated) {
+            applySetting("fixedFontFamily", font);
+        }
+        mFixedFontFamily = font;
+    }
+
+    String fixedFontFamily() {
+        return mFixedFontFamily != null ? mFixedFontFamily : "monospace";
+    }
+
+    void setSansSerifFontFamily(String font) {
+        if (mCreated) {
+            applySetting("sansSerifFontFamily", font);
+        }
+        mSansSerifFontFamily = font;
+    }
+
+    String sansSerifFontFamily() {
+        return mSansSerifFontFamily != null ? mSansSerifFontFamily : "sans-serif";
+    }
+
+    void setSerifFontFamily(String font) {
+        if (mCreated) {
+            applySetting("serifFontFamily", font);
+        }
+        mSerifFontFamily = font;
+    }
+
+    String serifFontFamily() {
+        return mSerifFontFamily != null ? mSerifFontFamily : "serif";
+    }
+
+    void setCursiveFontFamily(String font) {
+        if (mCreated) {
+            applySetting("cursiveFontFamily", font);
+        }
+        mCursiveFontFamily = font;
+    }
+
+    String cursiveFontFamily() {
+        return mCursiveFontFamily != null ? mCursiveFontFamily : "cursive";
+    }
+
+    void setFantasyFontFamily(String font) {
+        if (mCreated) {
+            applySetting("fantasyFontFamily", font);
+        }
+        mFantasyFontFamily = font;
+    }
+
+    String fantasyFontFamily() {
+        return mFantasyFontFamily != null ? mFantasyFontFamily : "fantasy";
+    }
+
+    void setDefaultFontSize(int size) {
+        int clamped = Math.max(1, Math.min(72, size));
+        if (mCreated) {
+            applySetting("defaultFontSize", Integer.valueOf(clamped));
+        }
+        mDefaultFontSize = Integer.valueOf(clamped);
+    }
+
+    int defaultFontSize() {
+        return mDefaultFontSize != null ? mDefaultFontSize.intValue() : 16;
+    }
+
+    void setDefaultFixedFontSize(int size) {
+        int clamped = Math.max(1, Math.min(72, size));
+        if (mCreated) {
+            applySetting("defaultFixedFontSize", Integer.valueOf(clamped));
+        }
+        mDefaultFixedFontSize = Integer.valueOf(clamped);
+    }
+
+    int defaultFixedFontSize() {
+        return mDefaultFixedFontSize != null ? mDefaultFixedFontSize.intValue() : 13;
     }
 
     String userAgent() {
@@ -2017,6 +2214,11 @@ public final class WebViewChromiumCore {
                     result.put("headers", headers);
                     result.put("bodyB64", Base64.encodeToString(body, Base64.NO_WRAP));
                     Log.i(TAG, "req.intercept asset " + path + " " + body.length + " bytes");
+                    return result;
+                }
+                if (url.startsWith("file://")) {
+                    result.put("action", "fail");
+                    result.put("reason", "net::ERR_ACCESS_DENIED");
                     return result;
                 }
                 if (url.startsWith("content://")) {

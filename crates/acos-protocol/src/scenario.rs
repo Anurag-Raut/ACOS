@@ -725,6 +725,7 @@ pub struct TapStep {
 
 /// `long_press`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct LongPressStep {
     /// Target selector.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -944,6 +945,7 @@ pub struct RotateStep {
 
 /// `capture`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CaptureStep {
     /// Artifact name (`frames/<seq>.png` is always written; this names the step).
     pub name: String,
@@ -2429,10 +2431,10 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                 if let Some(selector) = &press.selector {
                     validate_selector(&mut v, &path, selector, "selector");
                 }
-                if press.duration_ms == 0 {
+                if press.duration_ms == 0 || press.duration_ms > 30_000 {
                     v.push(
                         format!("{path}.duration_ms"),
-                        "duration_ms must be > 0",
+                        "duration_ms must be in 1..=30000",
                     );
                 }
                 validate_timeout(
@@ -4009,10 +4011,24 @@ steps:
             .iter()
             .any(|error| error.code == ErrorCode::InvalidScenario));
 
+        for (kind, body) in [
+            ("capture", "{name: shot, frame_typo: true}"),
+            ("long_press", "{x: 1, y: 2, typo: true}"),
+        ] {
+            let yaml = format!("version: 1\nname: x\napp: y\nisolation: process\ndisplay: {{mode: offscreen, width: 8, height: 8, density_dpi: 420}}\nsteps:\n  - {kind}: {body}\n");
+            let error = Scenario::from_yaml_str(&yaml)
+                .expect_err("unknown fields on capture/long_press must be rejected");
+            assert!(error
+                .errors
+                .iter()
+                .any(|error| error.code == ErrorCode::InvalidScenario));
+        }
+
         for (body, expected_path) in [
             ("{}", "steps[0].long_press"),
             ("{selector: {id: a}, x: 1, y: 2}", "steps[0].long_press"),
             ("{selector: {id: a}, duration_ms: 0}", "steps[0].long_press.duration_ms"),
+            ("{selector: {id: a}, duration_ms: 30001}", "steps[0].long_press.duration_ms"),
         ] {
             let yaml = format!("version: 1\nname: x\napp: y\nisolation: process\ndisplay: {{mode: offscreen, width: 8, height: 8, density_dpi: 420}}\nsteps:\n  - long_press: {body}\n");
             let scenario = Scenario::from_yaml_str_unvalidated(&yaml).expect("parses");
@@ -4023,5 +4039,26 @@ steps:
                 validation.errors
             );
         }
+
+        let both = Action::LongPress {
+            selector: Some(Selector::by_id("a")),
+            x: Some(1),
+            y: Some(2),
+            duration_ms: 600,
+        };
+        assert!(both
+            .validation_errors()
+            .iter()
+            .any(|error| error.contains("not both")));
+        let too_long = Action::LongPress {
+            selector: Some(Selector::by_id("a")),
+            x: None,
+            y: None,
+            duration_ms: 30001,
+        };
+        assert!(too_long
+            .validation_errors()
+            .iter()
+            .any(|error| error.contains("1..=30000")));
     }
 }
