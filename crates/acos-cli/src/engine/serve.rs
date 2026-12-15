@@ -20,7 +20,8 @@
 //!   `guest-asserted` for the guest's own tree/logs/input acks), matching the
 //!   provenance labels `verify` records (`crates/acos-cli/src/trust.rs`);
 //! * `acos_reset` is the engine's honest reset: the guest process is stopped and
-//!   the same APK is launched again in a fresh process with empty app-data, so
+//!   the same APK is launched again in a fresh process with session-owned
+//!   app-data (preserved by `task`, replaced by clearing scopes), so
 //!   the frame after a reset is provably newer than the one before it;
 //! * `acos_destroy` closes the guest and reports the teardown check
 //!   (process group empty) — a survivor is a failure, never a quiet success.
@@ -1171,7 +1172,8 @@ impl ServeEngine {
                     if device_name.is_some() {
                         held.set_device_name(device_name.clone());
                     }
-                    if replace {
+                    let task_finished = session.task_finished();
+                    if replace || task_finished {
                         let mut task_args = args.clone();
                         if let Some(object) = task_args.as_object_mut() {
                             object.insert("scope".into(), json!("task"));
@@ -1189,6 +1191,7 @@ impl ServeEngine {
                                 true,
                                 false,
                                 true,
+                                task_finished,
                                 None,
                                 verb_started,
                                 args,
@@ -1206,6 +1209,7 @@ impl ServeEngine {
                             &tree,
                             false,
                             true,
+                            false,
                             false,
                             None,
                             verb_started,
@@ -1344,6 +1348,7 @@ impl ServeEngine {
                     &mut guard,
                     &started,
                     true,
+                    false,
                     false,
                     false,
                     replaced_guest,
@@ -2470,6 +2475,7 @@ fn launch_reply(
     fresh_guest: bool,
     reused_live_session: bool,
     restarted_on_live_session: bool,
+    restarted_finished_task: bool,
     replaced_guest: Option<Value>,
     started: std::time::Instant,
     args: &Value,
@@ -2486,6 +2492,8 @@ fn launch_reply(
         "launched": true,
         "relaunch": restarted_on_live_session,
         "reused_live_session": reused_live_session,
+        "restarted_finished_task": restarted_finished_task,
+        "data_preserved": restarted_on_live_session,
         "replaced_guest": replaced_guest,
         "activity": session.activity(),
         "apk": held.apk.display().to_string(),
@@ -2522,6 +2530,11 @@ fn launch_reply(
         acos_protocol::provenance::block(&held.apk, None, ENGINE_ART, Fidelity::ArtReference);
     if let Some(name) = held.device_name() {
         result["device_name"] = json!(name);
+    }
+    if restarted_finished_task {
+        result["note"] = json!(
+            "the previous task had finished; the guest was restarted with app-data preserved"
+        );
     }
     label_meta(&mut result, ENGINE_ART, held.trust, EVIDENCE_HOST_PIXEL);
     // ZPROD3: a session that really runs a zygote child says so, with the facts
@@ -4864,18 +4877,18 @@ fn check_expected_launch_token(
 }
 
 fn reset_scope_arg(args: &Value) -> Result<ResetScope, BackendError> {
-    match args.get("scope") {
-        None | Some(Value::Null) => Ok(ResetScope::All),
-        Some(value) => match value.as_str() {
-            Some("task") => Ok(ResetScope::Task),
-            Some("app") => Ok(ResetScope::App),
-            Some("data") => Ok(ResetScope::Data),
-            Some("all") => Ok(ResetScope::All),
-            _ => Err(BackendError::Failed {
-                code: ErrorCode::InvalidArgument,
-                detail: "reset scope must be one of task, app, data or all".to_string(),
-            }),
-        },
+    let Some(value) = args.get("scope") else {
+        return Ok(ResetScope::All);
+    };
+    match value.as_str() {
+        Some("task") => Ok(ResetScope::Task),
+        Some("app") => Ok(ResetScope::App),
+        Some("data") => Ok(ResetScope::Data),
+        Some("all") => Ok(ResetScope::All),
+        _ => Err(BackendError::Failed {
+            code: ErrorCode::InvalidArgument,
+            detail: "reset scope must be one of task, app, data or all".to_string(),
+        }),
     }
 }
 
@@ -7569,7 +7582,10 @@ mod tests {
         let mut engine = test_serve_engine(dir.join("art-sessions"));
         engine.live = crate::live_registry::LiveRegistry::at(dir.join("live"));
         let session = ArtSession::start(&apk, &dir).expect("fake session starts");
-        let app_data = session.app_data_dir().to_path_buf();
+        let app_data = session
+            .app_data_dir()
+            .expect("session owns app-data")
+            .to_path_buf();
         let state = app_data.join("dev.test/files/state.txt");
         std::fs::create_dir_all(state.parent().unwrap()).unwrap();
         std::fs::write(&state, b"kept").unwrap();
@@ -7617,6 +7633,17 @@ mod tests {
             &[],
         );
         assert_eq!(numeric.error().unwrap().code, ErrorCode::InvalidArgument);
+        let null_scope = engine.call_art(
+            "r",
+            "s_scope",
+            &held,
+            "acos_reset",
+            &json!({"scope": null}),
+            &[],
+        );
+        assert_eq!(null_scope.error().unwrap().code, ErrorCode::InvalidArgument);
+        assert_eq!(held.guest_token(), guest_token);
+        assert_eq!(std::fs::read(&state).unwrap(), b"kept");
 
         let task = engine.call_art(
             "r",
@@ -7649,6 +7676,7 @@ mod tests {
         }
 
         held.session.lock().unwrap().close().expect("close");
+        assert!(!app_data.exists(), "close removes session app-data");
         std::env::remove_var("ACOS_ART_BIN");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -7675,12 +7703,17 @@ mod tests {
         assert!(first.ok(), "{first:?}");
         assert_eq!(first.result().unwrap()["reused_live_session"], json!(false));
         assert_eq!(first.result().unwrap()["relaunch"], json!(false));
-        let artifacts = PathBuf::from(
-            first.result().unwrap()["artifacts_dir"]
-                .as_str()
-                .expect("artifacts_dir"),
-        );
-        let state = artifacts.join(".app-data/dev.test/files/state.txt");
+        let app_data = engine
+            .held("s_live")
+            .expect("held session")
+            .session
+            .lock()
+            .unwrap()
+            .app_data_dir()
+            .expect("session owns app-data")
+            .to_path_buf();
+        assert_eq!(first.result().unwrap()["data_preserved"], json!(false));
+        let state = app_data.join("dev.test/files/state.txt");
         std::fs::create_dir_all(state.parent().unwrap()).unwrap();
         std::fs::write(&state, b"kept").unwrap();
 
@@ -7708,10 +7741,12 @@ mod tests {
         assert!(replaced.ok(), "{replaced:?}");
         assert_eq!(replaced.result().unwrap()["reused_live_session"], json!(false));
         assert_eq!(replaced.result().unwrap()["relaunch"], json!(true));
+        assert_eq!(replaced.result().unwrap()["data_preserved"], json!(true));
         assert_eq!(std::fs::read(&state).unwrap(), b"kept");
 
         let destroyed = engine.call("acos_destroy", &json!({"base": base}), &ctx);
         assert!(destroyed.ok(), "{destroyed:?}");
+        assert!(!app_data.exists(), "destroy removes session app-data");
         std::env::remove_var("ACOS_ART_BIN");
         let _ = std::fs::remove_dir_all(&dir);
     }

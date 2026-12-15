@@ -63,6 +63,7 @@ pub mod props;
 pub mod rn_prefs;
 pub mod seccomp;
 pub mod session;
+pub mod session_data;
 // WV4: the guest path ⇄ host path mapping of the WebView session socket.
 /// SPIKE-NET (ADR-0030 gate): pasta networking, gated on `ACOS_SPIKE_NET=1`.
 pub mod spike_net;
@@ -459,6 +460,12 @@ impl ArtRoot {
                 eprintln!("acos-art: janitor removed {n} stale run dir(s)");
             }
         }
+        crate::session_data::ensure_sessions_root_at(&self.data)?;
+        if let Ok(n) = crate::session_data::sweep_stale_sessions_at(&self.data) {
+            if n > 0 {
+                eprintln!("acos-art: janitor removed {n} stale session data dir(s)");
+            }
+        }
         crate::stage("ensure-data");
         Ok(())
     }
@@ -472,7 +479,7 @@ impl ArtRoot {
 
     /// Create a fresh per-run writable root with the subtrees ART and the guest
     /// legitimately write (`dalvik-cache`, `tmp`, `out`, `task`, `socket`,
-    /// `session`, `app-data`). The returned [`RunDir`] removes the tree on drop.
+    /// `session`). The returned [`RunDir`] removes the tree on drop.
     pub fn new_run_dir(&self, tag: &str) -> Result<RunDir> {
         // Short on purpose: the logd/importer sockets live inside the run root
         // and a `sun_path` is 108 bytes — a long id would make a deep `--data`
@@ -507,7 +514,6 @@ impl ArtRoot {
             "task",
             "socket",
             "session",
-            "app-data",
         ] {
             fs::create_dir_all(path.join(d))?;
         }
@@ -1108,7 +1114,7 @@ impl ArtRoot {
 }
 
 /// A per-run writable data root: everything the guest may write (`dalvik-cache`,
-/// `tmp`, `out`, `task`, `socket`, `session`, `app-data`) lives here, while the
+/// `tmp`, `out`, `task`, `socket`, `session`) lives here, while the
 /// shared build inputs (`app`, `overlay`, `shim`, `system/environ`,
 /// `acos.properties`, `linkerconfig`, the boot image) are bound read-only. The
 /// tree is removed on drop, which covers every exit path of a route (ok, guest

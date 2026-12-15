@@ -40,3 +40,6 @@ steps:
   - assert_text:
       selector: {id: saved}
       text: {exact: "Nothing saved yet"}
+  - assert_text:
+      selector: {id: saved}
+      text: {exact: "Saved: kept"}

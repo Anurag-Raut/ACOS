@@ -1908,7 +1908,7 @@ impl SessionBackend {
 
     fn call_reset(&self, request_id: &str, args: &Value, _ctx: &CallContext) -> Envelope {
         let scope = match args.get("scope") {
-            None | Some(Value::Null) => "all",
+            None => "all",
             Some(Value::String(scope))
                 if matches!(scope.as_str(), "task" | "app" | "data" | "all") =>
             {
@@ -1928,7 +1928,7 @@ impl SessionBackend {
                 return invalid_argument(
                     request_id,
                     "scope",
-                    "the react-native session only supports scope all",
+                    "the react-native session only supports scope all; pass `--scope all`",
                 );
             }
             self.rn.remove(&id);
@@ -1953,7 +1953,7 @@ impl SessionBackend {
                 return invalid_argument(
                     request_id,
                     "scope",
-                    "the flutter session only supports scope all",
+                    "the flutter session only supports scope all; pass `--scope all`",
                 );
             }
             self.flutter.remove(&id);
