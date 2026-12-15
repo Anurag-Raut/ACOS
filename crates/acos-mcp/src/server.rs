@@ -733,12 +733,17 @@ fn shape_reply_tree(mut value: Value, config: &ServerConfig, args: &Value) -> Va
         } else {
             safe
         });
+    let max_nodes = args
+        .get("max_nodes")
+        .and_then(Value::as_u64)
+        .map(|max| (max.max(1)) as usize);
     let opts = TreeShapeOptions {
         cursor,
         page_size: reply::DEFAULT_PAGE_SIZE,
         full,
         artifacts_dir: Some(dir),
         session: Some(session.to_string()),
+        max_nodes,
     };
     reply::shape_result_tree(&mut value, None, &opts);
     value

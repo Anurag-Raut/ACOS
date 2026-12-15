@@ -195,6 +195,10 @@ pub struct ObserveArgs {
     #[arg(long, default_value_t = 0)]
     pub cursor: usize,
 
+    /// Maximum visible compact tree nodes (default 2000).
+    #[arg(long)]
+    pub max_nodes: Option<usize>,
+
     /// Explicitly request the frame (the default `observe` result). Mutually
     /// exclusive with `--tree`/`--text`; accepted so `observe --frame` works.
     #[arg(long)]
@@ -232,7 +236,7 @@ pub fn observe(args: ObserveArgs) -> ExitCode {
             .screenshot
             .as_ref()
             .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
-        let daemon_args = json!({
+        let mut daemon_args = json!({
             "base": daemon_base(&args.session),
             "tree": args.tree,
             "text": args.text,
@@ -241,6 +245,9 @@ pub fn observe(args: ObserveArgs) -> ExitCode {
             "png": screenshot.is_some(),
             "screenshot": screenshot.as_ref().map(|p| p.display().to_string()),
         });
+        if let Some(max_nodes) = args.max_nodes {
+            daemon_args["max_nodes"] = json!(max_nodes);
+        }
         if let Some(code) = call_running_daemon(tool, &daemon_args, args.json) {
             return code;
         }
@@ -273,6 +280,9 @@ pub fn observe(args: ObserveArgs) -> ExitCode {
                     "full_tree": args.full,
                     "cursor": args.cursor,
                 });
+                if let Some(max_nodes) = args.max_nodes {
+                    result["max_nodes"] = json!(max_nodes);
+                }
                 if args.text {
                     result["text"] = json!(crate::observe_tree::tree_text(&tree));
                 }
@@ -897,6 +907,9 @@ pub struct SessionObserveArgs {
     /// Compact-screen page cursor.
     #[arg(long, default_value_t = 0)]
     pub cursor: usize,
+    /// Maximum visible compact tree nodes (default 2000).
+    #[arg(long)]
+    pub max_nodes: Option<usize>,
     /// Explicitly request the frame (the default result).
     #[arg(long)]
     pub frame: bool,
@@ -1141,6 +1154,9 @@ fn session_observe(args: SessionObserveArgs) -> ExitCode {
     if tool == "acos_observe_tree" {
         daemon_args["settle_timeout_ms"] = json!(args.settle_timeout_ms);
     }
+    if let Some(max_nodes) = args.max_nodes {
+        daemon_args["max_nodes"] = json!(max_nodes);
+    }
     if let Some(code) = call_ensure_daemon(tool, &daemon_args, args.json) {
         return code;
     }
@@ -1152,6 +1168,7 @@ fn session_observe(args: SessionObserveArgs) -> ExitCode {
         text: args.text,
         full: args.full,
         cursor: args.cursor,
+        max_nodes: args.max_nodes,
         frame: args.frame,
         timeout: 120,
         json: args.json,

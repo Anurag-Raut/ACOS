@@ -2418,8 +2418,7 @@ fn launch_reply(
     started: std::time::Instant,
     args: &Value,
 ) -> Envelope {
-    let (tree_value, max_nodes, node_count, truncated, tree_path, next_cursor) =
-        shaped_tree(&held.artifacts, tree, 2000, args);
+    let shaped = shaped_tree(&held.artifacts, tree, 2000, args);
     // SERVELEAK2/F3: this launch now owns the id. A client that launched the
     // session earlier keeps its old token and can see that its guest was
     // replaced (see `SessionBackend::shutdown`).
@@ -2438,12 +2437,16 @@ fn launch_reply(
             .to_string(),
         "stage_reached": "first_frame",
         "isolation": if fresh_guest { "fresh-guest-process" } else { "live-session" },
-        "tree": tree_value,
-        "tree_max_nodes": max_nodes,
-        "tree_node_count": node_count,
-        "tree_truncated": truncated,
-        "tree_path": tree_path,
-        "tree_next_cursor": next_cursor,
+        "tree": shaped.view,
+        "tree_max_nodes": shaped.max_nodes,
+        "tree_node_count": shaped.node_count,
+        "tree_truncated": shaped.truncated,
+        "tree_complete": shaped.complete,
+        "tree_truncated_by": shaped.truncated_by,
+        "tree_guest_truncated": shaped.guest_truncated,
+        "tree_max_nodes_truncated": shaped.max_nodes_truncated,
+        "tree_path": shaped.tree_path,
+        "tree_next_cursor": shaped.next_cursor,
         "events": [],
         // FB5: `ms` is the time from launch start to when this rung's evidence
         // was **observed** — not a guess. `acos-art`'s ready line proves
@@ -3236,8 +3239,7 @@ fn observe_tree(
     let tree =
         session.tree_with_settle_pixels(settle, !matches!(screenshot, ScreenshotRequest::None))?;
     let t_tree = m5_now_us();
-    let (tree_value, max_nodes, node_count, truncated, tree_path, next_cursor) =
-        shaped_tree(artifacts, &tree, max_nodes, args);
+    let shaped = shaped_tree(artifacts, &tree, max_nodes, args);
     let t_end = m5_now_us();
     if p3_enabled() {
         p3_trace(
@@ -3249,8 +3251,8 @@ fn observe_tree(
                 "engine_us={} tree_json_us={} nodes={} tree_bytes={}",
                 t_tree.saturating_sub(t_begin),
                 t_end.saturating_sub(t_tree),
-                node_count,
-                serde_json::to_vec(&tree_value)
+                shaped.node_count,
+                serde_json::to_vec(&shaped.view)
                     .map(|v| v.len())
                     .unwrap_or(0)
             ),
@@ -3263,12 +3265,16 @@ fn observe_tree(
         "display": {"w": display_w, "h": display_h},
         "stage_reached": "first_frame",
         "windows": distinct_windows(&tree),
-        "truncated": truncated,
-        "max_nodes": max_nodes,
-        "node_count": node_count,
-        "tree": tree_value,
-        "tree_path": tree_path,
-        "tree_next_cursor": next_cursor,
+        "truncated": shaped.truncated,
+        "tree_complete": shaped.complete,
+        "tree_truncated_by": shaped.truncated_by,
+        "tree_guest_truncated": shaped.guest_truncated,
+        "tree_max_nodes_truncated": shaped.max_nodes_truncated,
+        "max_nodes": shaped.max_nodes,
+        "node_count": shaped.node_count,
+        "tree": shaped.view,
+        "tree_path": shaped.tree_path,
+        "tree_next_cursor": shaped.next_cursor,
         "settle": session.last_tree_settle().cloned(),
     });
     // FB2: the screenshot is of *this* bound frame, and its `display_origin`
@@ -3336,16 +3342,23 @@ fn observe(
             },
         });
         if want_tree || want_text {
-            let (tree_value, max_nodes, node_count, truncated, tree_path, next_cursor) =
-                shaped_tree(artifacts, &tree, 2000, args);
-            result["tree"] = tree_value;
-            result["truncated"] = json!(truncated);
-            result["node_count"] = json!(node_count);
-            result["tree_max_nodes"] = json!(max_nodes);
-            result["tree_path"] = json!(tree_path);
-            result["tree_next_cursor"] = json!(next_cursor);
+            let max_nodes = args
+                .get("max_nodes")
+                .and_then(Value::as_u64)
+                .unwrap_or(2000) as usize;
+            let shaped = shaped_tree(artifacts, &tree, max_nodes, args);
+            result["tree"] = shaped.view;
+            result["truncated"] = json!(shaped.truncated);
+            result["tree_complete"] = json!(shaped.complete);
+            result["tree_truncated_by"] = json!(shaped.truncated_by);
+            result["tree_guest_truncated"] = json!(shaped.guest_truncated);
+            result["tree_max_nodes_truncated"] = json!(shaped.max_nodes_truncated);
+            result["node_count"] = json!(shaped.node_count);
+            result["tree_max_nodes"] = json!(shaped.max_nodes);
+            result["tree_path"] = json!(shaped.tree_path);
+            result["tree_next_cursor"] = json!(shaped.next_cursor);
             if want_text {
-                let (_, _, _, full_tree) = tree_json(&tree, 2000);
+                let full_tree = tree_json_full(&tree);
                 let cursor = args.get("cursor").and_then(Value::as_u64).unwrap_or(0) as usize;
                 let (text, total, text_next) =
                     reply::compact_text(&full_tree, cursor, reply::DEFAULT_PAGE_SIZE);
@@ -4831,8 +4844,7 @@ where
     // P9: the reset reply carries the relaunched app's bound tree, so "reset ->
     // first correct screen" is one round trip (the tree was already bound by
     // reset; serializing it costs ~1 ms). Same shape as the launch reply.
-    let (tree_value, max_nodes, node_count, truncated, tree_path, next_cursor) =
-        shaped_tree(artifacts, &tree, 2000, args);
+    let shaped = shaped_tree(artifacts, &tree, 2000, args);
     let mut reply = json!({
         "state_reset": true,
         "data_cleared": true,
@@ -4842,12 +4854,16 @@ where
         "previous_frame_seq": before,
         "frame_seq": tree.frame.frame_seq,
         "package": session.package(),
-        "tree": tree_value,
-        "tree_max_nodes": max_nodes,
-        "tree_node_count": node_count,
-        "tree_truncated": truncated,
-        "tree_path": tree_path,
-        "tree_next_cursor": next_cursor,
+        "tree": shaped.view,
+        "tree_max_nodes": shaped.max_nodes,
+        "tree_node_count": shaped.node_count,
+        "tree_truncated": shaped.truncated,
+        "tree_complete": shaped.complete,
+        "tree_truncated_by": shaped.truncated_by,
+        "tree_guest_truncated": shaped.guest_truncated,
+        "tree_max_nodes_truncated": shaped.max_nodes_truncated,
+        "tree_path": shaped.tree_path,
+        "tree_next_cursor": shaped.next_cursor,
         "settle": session.last_tree_settle().cloned().unwrap_or(Value::Null),
         "note": "the guest process was stopped and the same APK relaunched with empty app-data",
     });
@@ -4917,15 +4933,24 @@ fn attach_observation(
         .and_then(Value::as_u64)
         .unwrap_or(2000) as usize;
     let tree = session.ensure_bound_tree()?;
-    let (tree_value, max_nodes, node_count, truncated, tree_path, next_cursor) =
-        shaped_tree(artifacts, &tree, max_nodes, args);
+    let shaped = shaped_tree(artifacts, &tree, max_nodes, args);
     if let Some(object) = result.as_object_mut() {
-        object.insert("tree".into(), tree_value);
-        object.insert("tree_max_nodes".into(), json!(max_nodes));
-        object.insert("tree_node_count".into(), json!(node_count));
-        object.insert("tree_truncated".into(), json!(truncated));
-        object.insert("tree_path".into(), json!(tree_path));
-        object.insert("tree_next_cursor".into(), json!(next_cursor));
+        object.insert("tree".into(), shaped.view);
+        object.insert("tree_max_nodes".into(), json!(shaped.max_nodes));
+        object.insert("tree_node_count".into(), json!(shaped.node_count));
+        object.insert("tree_truncated".into(), json!(shaped.truncated));
+        object.insert("tree_complete".into(), json!(shaped.complete));
+        object.insert("tree_truncated_by".into(), json!(shaped.truncated_by));
+        object.insert(
+            "tree_guest_truncated".into(),
+            json!(shaped.guest_truncated),
+        );
+        object.insert(
+            "tree_max_nodes_truncated".into(),
+            json!(shaped.max_nodes_truncated),
+        );
+        object.insert("tree_path".into(), json!(shaped.tree_path));
+        object.insert("tree_next_cursor".into(), json!(shaped.next_cursor));
         object.insert(
             "observe".into(),
             json!({"tree": true, "png": false, "round_trip": "same-acos-art-reply"}),
@@ -5289,30 +5314,22 @@ fn resolve_assert_node(
     })
 }
 
-// -- tree serialization ----------------------------------------------------- //
-
-/// Serialize a live tree for the agent-facing `acos_observe_tree` result.
-///
-/// REL3C: one reply rule for every tree-bearing verb.
-///
-/// The full tree (up to `max_nodes`) is written to the session's
-/// `artifacts/tree/<frame_seq>.json`; the inline value is the compact
-/// visible-text page unless the caller explicitly asked for the full tree.
-/// Returns `(tree_value, max_nodes, node_count, truncated, tree_path,
-/// next_cursor)`.
-fn shaped_tree(
-    artifacts: &Path,
-    tree: &UiTree,
+struct ShapedTreeReply {
+    view: Value,
     max_nodes: usize,
-    args: &Value,
-) -> (Value, usize, usize, bool, Option<String>, Option<usize>) {
-    let (max_nodes, _sampled, truncated, capped_by_max_nodes, inline_value) =
-        tree_json_with_cap(tree, max_nodes);
-    let disk_value = if capped_by_max_nodes {
-        Some(tree_json_with_cap(tree, usize::MAX).4)
-    } else {
-        None
-    };
+    node_count: usize,
+    truncated: bool,
+    complete: bool,
+    truncated_by: Option<&'static str>,
+    guest_truncated: bool,
+    max_nodes_truncated: bool,
+    tree_path: Option<String>,
+    next_cursor: Option<usize>,
+}
+
+fn shaped_tree(artifacts: &Path, tree: &UiTree, max_nodes: usize, args: &Value) -> ShapedTreeReply {
+    let full_value = tree_json_full(tree);
+    let max_nodes = max_nodes.max(1);
     let full = args.get("full").and_then(Value::as_bool).unwrap_or(false)
         || args
             .get("full_tree")
@@ -5329,86 +5346,38 @@ fn shaped_tree(
         full,
         artifacts_dir: Some(artifacts.to_path_buf()),
         session: None,
+        max_nodes: Some(max_nodes),
     };
     let shaped = reply::shape_tree_with_disk(
-        &inline_value,
-        disk_value.as_ref().unwrap_or(&inline_value),
+        &full_value,
+        &full_value,
         Some(tree.frame.frame_seq),
         &opts,
     );
-    (
-        shaped.view,
+    ShapedTreeReply {
+        view: shaped.view,
         max_nodes,
-        shaped.total,
-        truncated,
-        shaped.tree_path,
-        shaped.next_cursor,
-    )
-}
-
-/// `max_nodes` is a hard host-side cap: the walk stops at the cap and the reply
-/// says `truncated: true`, so absence is never claimed from an incomplete tree.
-fn tree_json(tree: &UiTree, max_nodes: usize) -> (usize, usize, bool, Value) {
-    let (max_nodes, count, truncated, _capped_by_max_nodes, value) =
-        tree_json_with_cap(tree, max_nodes);
-    (max_nodes, count, truncated, value)
-}
-
-fn tree_json_with_cap(tree: &UiTree, max_nodes: usize) -> (usize, usize, bool, bool, Value) {
-    let max_nodes = max_nodes.max(1);
-    let mut budget = max_nodes;
-    let mut count = 0usize;
-    let mut truncated = tree.truncated;
-    let mut capped_by_max_nodes = false;
-    let roots: Vec<Value> = tree
-        .nodes
-        .iter()
-        .filter_map(|node| {
-            let mut node_capped = false;
-            let value = node_json(node, &mut budget, &mut count, &mut node_capped);
-            if node_capped {
-                capped_by_max_nodes = true;
-                truncated = true;
-            }
-            value
-        })
-        .collect();
-    (
-        max_nodes,
-        count,
-        truncated,
-        capped_by_max_nodes,
-        json!({
-            "max_nodes": max_nodes,
-            "truncated": truncated,
-            // LAYER1: the windows in policy z order (bottom first). Short
-            // per-window rows only; nodes carry the same z as `window_z`.
-            "windows": tree.windows,
-            "nodes": roots,
-        }),
-    )
-}
-
-fn node_json(
-    node: &UiNode,
-    budget: &mut usize,
-    count: &mut usize,
-    truncated: &mut bool,
-) -> Option<Value> {
-    if *budget == 0 {
-        *truncated = true;
-        return None;
+        node_count: shaped.total,
+        truncated: !shaped.complete,
+        complete: shaped.complete,
+        truncated_by: shaped.truncated_by,
+        guest_truncated: shaped.guest_truncated,
+        max_nodes_truncated: shaped.max_nodes_truncated,
+        tree_path: shaped.tree_path,
+        next_cursor: shaped.next_cursor,
     }
-    *budget -= 1;
-    *count += 1;
-    let mut children = Vec::new();
-    for child in &node.children {
-        match node_json(child, budget, count, truncated) {
-            Some(value) => children.push(value),
-            None => break,
-        }
-    }
-    Some(json!({
+}
+
+fn tree_json_full(tree: &UiTree) -> Value {
+    json!({
+        "truncated": tree.truncated,
+        "windows": tree.windows,
+        "nodes": tree.nodes.iter().map(node_json_full).collect::<Vec<_>>(),
+    })
+}
+
+fn node_json_full(node: &UiNode) -> Value {
+    json!({
         "id": node.id,
         "class": node.class,
         "resource_id": node.resource_id,
@@ -5426,14 +5395,13 @@ fn node_json(
         "selected": node.selected,
         "password": node.password,
         "window": node.window,
-        // LAYER1 window tag (short strings; omitted when the probe has none).
         "window_id": node.window_id,
         "window_type": node.window_type,
         "window_kind": node.window_kind,
         "window_z": node.window_z,
         "package": node.package,
-        "children": children,
-    }))
+        "children": node.children.iter().map(node_json_full).collect::<Vec<_>>(),
+    })
 }
 
 fn distinct_windows(tree: &UiTree) -> usize {
@@ -6032,25 +6000,30 @@ mod tests {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/acos-serve-reply-tests")
             .join(format!("{}-{}", std::process::id(), 1));
-        let (view, _, count, truncated, path, _next) =
-            shaped_tree(&dir, &tree(nodes), 2000, &json!({}));
-        assert_eq!(count, 80);
-        assert!(!truncated);
-        assert_eq!(view["compact"], true);
-        assert_eq!(view["nodes"].as_array().unwrap().len(), 40);
-        assert_eq!(view["next_cursor"], 40);
-        let path = path.expect("full tree path");
+        let shaped = shaped_tree(&dir, &tree(nodes), 2000, &json!({}));
+        assert_eq!(shaped.node_count, 80);
+        assert!(!shaped.truncated);
+        assert!(shaped.complete);
+        assert_eq!(shaped.truncated_by, None);
+        assert_eq!(shaped.view["compact"], true);
+        assert_eq!(shaped.view["nodes"].as_array().unwrap().len(), 40);
+        assert_eq!(shaped.view["next_cursor"], 40);
+        let path = shaped.tree_path.expect("full tree path");
         let written: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(written["nodes"].as_array().unwrap().len(), 80);
         // The explicit `full` argument restores the old inline tree when it
         // fits the reply cap.
-        let (full, _, _, _, _, _) = shaped_tree(
+        let full = shaped_tree(
             &dir,
             &tree(vec![node("row0", "settings row 0", Vec::new())]),
             2000,
             &json!({"full": true}),
         );
-        assert!(full.get("compact").is_none(), "full mode must not compact");
+        assert!(
+            full.view.get("compact").is_none(),
+            "full mode must not compact"
+        );
+        assert_eq!(full.view["complete"], true);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6239,19 +6212,26 @@ mod tests {
     }
 
     #[test]
-    fn tree_json_caps_nodes_and_reports_truncation() {
+    fn tree_json_full_serializes_every_node_and_keeps_guest_truncation() {
         let child = node("count", "1", vec![]);
         let root = node("", "", vec![child]);
-        let (max, count, truncated, value) = tree_json(&tree(vec![root]), 1);
-        assert_eq!(max, 1);
-        assert_eq!(count, 1, "the cap is a hard node budget");
-        assert!(truncated, "a capped tree must say so");
+        let mut guest_truncated = tree(vec![root]);
+        guest_truncated.truncated = true;
+        let value = tree_json_full(&guest_truncated);
+        assert_eq!(value["truncated"], json!(true));
         assert_eq!(value["nodes"].as_array().unwrap().len(), 1);
-        let (_, _, truncated, value) = tree_json(&tree(vec![node("inc", "0", vec![])]), 2000);
-        assert!(!truncated);
-        assert_eq!(value["nodes"][0]["resource_id"], json!("inc"));
-        assert_eq!(value["nodes"][0]["bounds"], json!("[0,0][10,10]"));
-        assert!(value["nodes"][0]["children"].as_array().unwrap().is_empty());
+        assert_eq!(
+            value["nodes"][0]["children"].as_array().unwrap().len(),
+            1
+        );
+        let complete = tree_json_full(&tree(vec![node("inc", "0", vec![])]));
+        assert_eq!(complete["truncated"], json!(false));
+        assert_eq!(complete["nodes"][0]["resource_id"], json!("inc"));
+        assert_eq!(complete["nodes"][0]["bounds"], json!("[0,0][10,10]"));
+        assert!(complete["nodes"][0]["children"]
+            .as_array()
+            .unwrap()
+            .is_empty());
     }
 
     /// FB3: `diff:false` must be the pre-FB3 reply, byte for byte; the diff is
@@ -7327,14 +7307,24 @@ mod tests {
             nodes.push(n);
         }
         let dir = fb2_scratch("max-nodes-disk");
-        let (view, max, count, truncated, path, next) =
-            shaped_tree(&dir, &tree(nodes.clone()), 3, &json!({}));
-        assert_eq!(max, 3);
-        assert!(truncated, "inline reply must report max_nodes truncation");
-        assert_eq!(count, 3, "inline compact count reflects max_nodes cap");
-        assert_eq!(next, None);
-        assert_eq!(view["nodes"].as_array().unwrap().len(), 3);
-        let path = path.expect("tree_path");
+        let shaped = shaped_tree(&dir, &tree(nodes.clone()), 3, &json!({}));
+        assert_eq!(shaped.max_nodes, 3);
+        assert!(shaped.truncated, "inline reply must report max_nodes truncation");
+        assert_eq!(
+            shaped.node_count, 3,
+            "inline compact count reflects max_nodes cap"
+        );
+        assert_eq!(shaped.next_cursor, None);
+        assert_eq!(shaped.view["nodes"].as_array().unwrap().len(), 3);
+        assert!(!shaped.complete);
+        assert_eq!(shaped.truncated_by, Some("max_nodes"));
+        assert!(!shaped.guest_truncated);
+        assert!(shaped.max_nodes_truncated);
+        assert_eq!(shaped.view["complete"], json!(false));
+        assert_eq!(shaped.view["truncated_by"], json!("max_nodes"));
+        assert_eq!(shaped.view["guest_truncated"], json!(false));
+        assert_eq!(shaped.view["max_nodes_truncated"], json!(true));
+        let path = shaped.tree_path.expect("tree_path");
         let on_disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(
             on_disk["nodes"].as_array().unwrap().len(),
@@ -7343,17 +7333,57 @@ mod tests {
         );
         assert_eq!(on_disk["truncated"], json!(false));
 
-        let (oor_view, _, oor_count, _, oor_path, oor_next) =
-            shaped_tree(&dir, &tree(nodes), 2000, &json!({"cursor": 99}));
-        assert_eq!(oor_count, 15);
-        assert_eq!(oor_next, None);
-        assert_eq!(oor_view["cursor"], json!(99));
-        assert_eq!(oor_view["cursor_out_of_range"], json!(true));
-        assert_eq!(oor_view["returned"], json!(0));
-        assert_eq!(oor_view["nodes"], json!([]));
-        let note = oor_view["note"].as_str().unwrap();
+        let oor = shaped_tree(&dir, &tree(nodes), 2000, &json!({"cursor": 99}));
+        assert_eq!(oor.node_count, 15);
+        assert_eq!(oor.next_cursor, None);
+        assert_eq!(oor.view["cursor"], json!(99));
+        assert_eq!(oor.view["cursor_out_of_range"], json!(true));
+        assert_eq!(oor.view["returned"], json!(0));
+        assert_eq!(oor.view["nodes"], json!([]));
+        let note = oor.view["note"].as_str().unwrap();
         assert!(note.contains("out of range"), "{note}");
-        assert!(note.contains(&oor_path.unwrap()), "{note}");
+        assert!(note.contains(&oor.tree_path.expect("path")), "{note}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shaped_tree_caps_visible_compact_nodes_not_raw_wrappers() {
+        let dir = fb2_scratch("max-nodes-compact");
+        let mut nodes = Vec::new();
+        for _ in 0..50 {
+            nodes.push(node("", "", vec![]));
+        }
+        let mut first = node("first", "First visible", vec![]);
+        first.visible = true;
+        let mut second = node("second", "Second visible", vec![]);
+        second.visible = true;
+        nodes.push(first);
+        nodes.push(second);
+
+        let one = shaped_tree(&dir, &tree(nodes.clone()), 1, &json!({}));
+        assert_eq!(one.node_count, 1);
+        assert_eq!(one.view["nodes"].as_array().unwrap().len(), 1);
+        assert_eq!(one.view["nodes"][0]["text"], json!("First visible"));
+        assert!(!one.complete);
+        assert_eq!(one.truncated_by, Some("max_nodes"));
+        let path = one.tree_path.expect("tree_path");
+        let on_disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(on_disk["nodes"].as_array().unwrap().len(), 52);
+
+        let all = shaped_tree(&dir, &tree(nodes), 2, &json!({}));
+        assert_eq!(all.node_count, 2);
+        assert_eq!(all.view["nodes"].as_array().unwrap().len(), 2);
+        assert!(all.complete);
+        assert_eq!(all.truncated_by, None);
+
+        let mut guest_truncated = tree(vec![node("only", "Only", vec![])]);
+        guest_truncated.truncated = true;
+        let guest = shaped_tree(&dir, &guest_truncated, 2000, &json!({}));
+        assert_eq!(guest.node_count, 1);
+        assert!(!guest.complete);
+        assert_eq!(guest.truncated_by, Some("guest"));
+        assert!(guest.guest_truncated);
+        assert!(!guest.max_nodes_truncated);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
