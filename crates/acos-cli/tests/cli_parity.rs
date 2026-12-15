@@ -576,8 +576,13 @@ fn from_file_secret_never_lands_in_real_art_session_artifacts() {
     let sockets = ShortSocketDir::new("secret-art");
     let socket = sockets.socket("session.sock");
     let apk = repo_root().join("fixtures/build/apps/a11y-names-probe.apk");
-    if !apk.is_file() {
-        eprintln!("skipping: {} is missing", apk.display());
+    if acos_test_support::require_prereq(
+        apk.is_file(),
+        "from_file_secret_never_lands_in_real_art_session_artifacts",
+        &format!("{} is missing", apk.display()),
+    )
+    .is_none()
+    {
         return;
     }
     let plain_secret = "PLAIN-SECRET-4f8c2d91";
@@ -612,8 +617,13 @@ fn from_file_secret_never_lands_in_real_art_session_artifacts() {
         "240",
     ]);
     let launch_reply = serde_json::from_slice::<Value>(&launch.stdout).expect("launch JSON");
-    if launch_reply["status"] != "pass" {
-        eprintln!("skipping: real ART launch did not pass: {launch_reply}");
+    if acos_test_support::require_prereq(
+        launch_reply["status"] == "pass",
+        "from_file_secret_never_lands_in_real_art_session_artifacts",
+        &format!("real ART launch did not pass: {launch_reply}"),
+    )
+    .is_none()
+    {
         return;
     }
     assert_eq!(launch_reply["result"]["kept"], true, "{launch_reply}");

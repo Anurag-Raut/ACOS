@@ -163,8 +163,11 @@ fn refapp_nodes(client: &mut ChildClient, session: &str) -> Vec<Value> {
 
 #[test]
 fn refapp_inspect_keeps_its_summary_and_full_result_path() {
-    let Some(apk) = refapp_apk() else {
-        eprintln!("skipping: no RefApp x86_64 release APK (set ACOS_REFAPP_APK)");
+    let Some(apk) = acos_test_support::require_some(
+        refapp_apk(),
+        "refapp_inspect_keeps_its_summary_and_full_result_path",
+        "no RefApp x86_64 release APK (set ACOS_REFAPP_APK)",
+    ) else {
         return;
     };
     let mut client = ChildClient::spawn();
@@ -341,8 +344,11 @@ fn counter_replies_are_lean_and_the_opt_ins_restore_the_verbose_shape() {
 #[test]
 #[ignore = "boots a real ART guest; run under tools/guard/guarded.sh + run-exclusive.sh"]
 fn refapp_settings_launch_observe_and_tap_replies_stay_below_the_budgets() {
-    let Some(apk) = refapp_apk() else {
-        eprintln!("skipping: no RefApp x86_64 release APK (set ACOS_REFAPP_APK)");
+    let Some(apk) = acos_test_support::require_some(
+        refapp_apk(),
+        "refapp_settings_launch_observe_and_tap_replies_stay_below_the_budgets",
+        "no RefApp x86_64 release APK (set ACOS_REFAPP_APK)",
+    ) else {
         return;
     };
     let mut client = ChildClient::spawn();
