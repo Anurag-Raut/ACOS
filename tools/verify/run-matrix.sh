@@ -80,6 +80,7 @@ SAMPLE_MS=100
 SETTLE_S=0
 TIMEOUT_S=300
 APK_OVERRIDE=""
+SUITE_MANIFEST=""
 ARTIFACTS=""
 OUT="results/bench/matrix-${STAMP}.json"
 LIST=0
@@ -90,6 +91,8 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --scenario)     EXPLICIT_SCENARIOS=1; SCENARIOS+=("$2"); shift 2 ;;
         --scenarios)    EXPLICIT_SCENARIOS=1; read -r -a _more <<<"$2"; SCENARIOS+=("${_more[@]}"); shift 2 ;;
+        --suite-manifest) SUITE_MANIFEST="$2"; shift 2 ;;
+        --suite-manifest=*) SUITE_MANIFEST="${1#*=}"; shift ;;
         --modes)        case "$2" in all|good|neg) ;; *) echo "run-matrix: --modes must be all|good|neg" >&2; exit 2 ;; esac
                         MODES="$2"; shift 2 ;;
         --apk)          APK_OVERRIDE="$2"; shift 2 ;;
@@ -122,6 +125,49 @@ case "$REPS$SAMPLE_MS$SETTLE_S$TIMEOUT_S" in *[!0-9]*) echo "run-matrix: numeric
 case "$TARGET_DIR" in /*) BIN_ROOT="$TARGET_DIR" ;; *) BIN_ROOT="$ROOT/$TARGET_DIR" ;; esac
 ACOS="$BIN_ROOT/$PROFILE/acos"
 ACOS_ART="$BIN_ROOT/$PROFILE/acos-art"
+
+if [ -n "$SUITE_MANIFEST" ]; then
+    [ -f "$SUITE_MANIFEST" ] || { echo "run-matrix: suite manifest not found: $SUITE_MANIFEST" >&2; exit 2; }
+    while IFS= read -r _s; do
+        [ -n "$_s" ] && SCENARIOS+=("$_s")
+    done < <(python3 -I - "$SUITE_MANIFEST" <<'PY'
+import json
+import re
+import sys
+
+path = sys.argv[1]
+with open(path, errors="replace") as f:
+    text = f.read()
+items = []
+if path.endswith(".json"):
+    data = json.loads(text)
+    entries = data.get("scenarios", []) if isinstance(data, dict) else data
+    for entry in entries:
+        if isinstance(entry, str):
+            items.append(entry)
+        elif isinstance(entry, dict):
+            items.append(entry.get("scenario") or entry.get("path") or entry.get("id"))
+else:
+    in_scenarios = False
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].rstrip()
+        if not line.strip():
+            continue
+        if re.match(r"^scenarios:\s*$", line.strip()):
+            in_scenarios = True
+            continue
+        if in_scenarios:
+            m = re.match(r"^\s*-\s*(.+)$", line)
+            if m:
+                items.append(m.group(1).strip().strip("'\""))
+            elif re.match(r"^[A-Za-z0-9_]+:", line):
+                in_scenarios = False
+for item in items:
+    if item:
+        print(item)
+PY
+)
+fi
 
 # ---- default scenario set: the ART counter path + every negative twin ----
 if [ "$EXPLICIT_SCENARIOS" -eq 0 ] && [ "${#SCENARIOS[@]}" -eq 0 ]; then
@@ -165,17 +211,41 @@ mkdir -p "$ARTIFACTS" "$(dirname "$OUT")"
 # their `fixtures/apps/<name>` sources (guarded) before the run starts, and
 # refuse with an actionable message when a fixture has no builder here.
 missing_fixtures=()
-while IFS= read -r app; do
-    [ -n "$app" ] || continue
-    [ -f "$ROOT/$app" ] && continue
-    name="$(basename "$app" .apk)"
+while IFS= read -r name; do
+    [ -n "$name" ] || continue
     missing_fixtures+=("$name")
 done < <(python3 -I - "$ROOT" "${SCENARIOS[@]}" <<'PY'
-import os, re, sys
+import os
+import re
+import sys
+
 root = sys.argv[1]
 found = set()
+
+
+def check_value(value, scenario_dir):
+    value = value.strip().strip("'\"")
+    if not value.endswith(".apk"):
+        return
+    norm = value.replace(os.sep, "/")
+    if "fixtures/build/apps/" not in norm:
+        return
+    if os.path.isabs(value):
+        candidates = [value]
+    else:
+        candidates = [
+            os.path.join(root, value),
+            os.path.join(scenario_dir, value),
+        ]
+    if any(os.path.isfile(candidate) for candidate in candidates):
+        return
+    found.add(os.path.basename(value)[:-4])
+
+
 for path in sys.argv[2:]:
-    with open(os.path.join(root, path) if not os.path.isabs(path) else path, errors="replace") as f:
+    scenario_path = path if os.path.isabs(path) else os.path.join(root, path)
+    scenario_dir = os.path.dirname(os.path.abspath(scenario_path))
+    with open(scenario_path, errors="replace") as f:
         lines = f.read().splitlines()
     in_extra = False
     for line in lines:
@@ -185,9 +255,7 @@ for path in sys.argv[2:]:
         m_app = re.match(r"^app:\s*(.+)$", stripped)
         if m_app:
             in_extra = False
-            val = m_app.group(1).strip().strip("'\"")
-            if val.startswith("fixtures/build/apps/") and val.endswith(".apk"):
-                found.add(val)
+            check_value(m_app.group(1), scenario_dir)
             continue
         m_extra = re.match(r"^extra_apks:\s*(.*)$", stripped)
         if m_extra:
@@ -195,9 +263,7 @@ for path in sys.argv[2:]:
             if rest.startswith("[") and rest.endswith("]"):
                 in_extra = False
                 for item in rest[1:-1].split(","):
-                    val = item.strip().strip("'\"")
-                    if val.startswith("fixtures/build/apps/") and val.endswith(".apk"):
-                        found.add(val)
+                    check_value(item, scenario_dir)
             else:
                 in_extra = True
             continue
@@ -207,11 +273,9 @@ for path in sys.argv[2:]:
             else:
                 m_item = re.match(r"^\s*-\s*(.+)$", stripped)
                 if m_item:
-                    val = m_item.group(1).strip().strip("'\"")
-                    if val.startswith("fixtures/build/apps/") and val.endswith(".apk"):
-                        found.add(val)
-for p in sorted(found):
-    print(p)
+                    check_value(m_item.group(1), scenario_dir)
+for name in sorted(found):
+    print(name)
 PY
 )
 if [ "${#missing_fixtures[@]}" -gt 0 ]; then
@@ -346,8 +410,25 @@ import shutil
 
 
 def sha256(path):
-    return benchlib.sha256_file(os.path.join(ROOT, path)) if path and not os.path.isabs(path) \
-        else benchlib.sha256_file(path)
+    if not path:
+        return None
+    if not os.path.isabs(path):
+        root_path = os.path.join(ROOT, path)
+        path = root_path if os.path.isfile(root_path) else os.path.normpath(root_path)
+    return benchlib.sha256_file(path)
+
+
+def resolve_app(scenario, app):
+    if not app:
+        return app
+    if os.path.isabs(app):
+        return app
+    scenario_path = scenario if os.path.isabs(scenario) else os.path.join(ROOT, scenario)
+    for base in (os.path.dirname(scenario_path), ROOT):
+        candidate = os.path.normpath(os.path.join(base, app))
+        if os.path.isfile(candidate):
+            return candidate
+    return os.path.normpath(os.path.join(ROOT, app))
 
 
 def read_scenario(path):
@@ -399,10 +480,11 @@ def read_scenario(path):
         variant = "negative"
     else:
         variant = "good"
-    return {"name": name, "app": app, "expectation": expectation,
+    return {"name": name, "app": app, "app_path": resolve_app(path, app),
+            "expectation": expectation,
             "expected": "pass" if expectation == "pass" else "fail",
             "expect_error": expect_error, "needs_env": needs,
-            "variant": variant, "sha256": sha256(path)}
+            "variant": variant, "sha256": sha256(path if os.path.isabs(path) else os.path.join(ROOT, path))}
 
 
 # Host capabilities a scenario may name in `needs_env` (acos-protocol's
@@ -740,7 +822,7 @@ def run_one(scenario, rep, index):
         "engine": ENGINE_LABEL,
         "scenario": scenario,
         "scenario_sha256": meta["sha256"],
-        "apk_sha256": (verdict_obj.get("app") or {}).get("sha256") or sha256(meta["app"]),
+        "apk_sha256": (verdict_obj.get("app") or {}).get("sha256") or sha256(meta["app_path"]),
         "variant": meta["variant"],
         "expected": meta["expected"],
         "expectation": meta["expectation"],

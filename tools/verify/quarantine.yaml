@@ -1,0 +1,8 @@
+version: 1
+schema: acos.workability-quarantine.v1
+description: >-
+  Temporary waivers for known workability failures. Each entry requires id,
+  reason, owner, and expires (YYYY-MM-DD). Expired entries hard-fail the run;
+  entries only suppress FAIL into QUARANTINED, never expected-negative pins or
+  false passes.
+entries: []

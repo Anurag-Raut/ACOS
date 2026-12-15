@@ -1,0 +1,167 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ACOS workability regression report",
+  "type": "object",
+  "required": ["schema", "provenance", "summary", "items"],
+  "additionalProperties": true,
+  "properties": {
+    "schema": {"const": "acos.workability.v1"},
+    "provenance": {
+      "type": "object",
+      "required": [
+        "utc",
+        "git_head",
+        "git_dirty",
+        "profile",
+        "tier",
+        "strict",
+        "partial",
+        "host"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "utc": {"type": "string"},
+        "git_head": {"type": "string"},
+        "git_status_porcelain_sha256": {"type": ["string", "null"]},
+        "git_dirty": {"type": "boolean"},
+        "profile": {"enum": ["debug", "release"]},
+        "tier": {"type": "integer", "enum": [0, 1, 2]},
+        "strict": {"type": "boolean"},
+        "partial": {"type": "boolean"},
+        "only": {"type": ["string", "null"]},
+        "with_install": {"type": "boolean"},
+        "no_build": {"type": "boolean"},
+        "manifest_sha256": {"type": ["string", "null"]},
+        "quarantine_sha256": {"type": ["string", "null"]},
+        "baseline": {"type": ["string", "null"]},
+        "baseline_sha256": {"type": ["string", "null"]},
+        "host": {
+          "type": "object",
+          "required": ["loadavg1", "mem_available_mib"],
+          "additionalProperties": true,
+          "properties": {
+            "loadavg1": {"type": ["number", "null"]},
+            "mem_available_mib": {"type": ["integer", "null"]}
+          }
+        },
+        "binaries": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "path", "exists", "sha256"],
+            "properties": {
+              "name": {"type": "string"},
+              "path": {"type": "string"},
+              "exists": {"type": "boolean"},
+              "sha256": {"type": ["string", "null"]}
+            }
+          }
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "required": [
+        "total",
+        "passed",
+        "failed",
+        "skipped",
+        "unsupported",
+        "quarantined",
+        "false_pass",
+        "expectation_mismatch",
+        "expired_quarantine",
+        "partial",
+        "strict",
+        "gates",
+        "ok"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "total": {"type": "integer", "minimum": 0},
+        "passed": {"type": "integer", "minimum": 0},
+        "failed": {"type": "integer", "minimum": 0},
+        "skipped": {"type": "integer", "minimum": 0},
+        "unsupported": {"type": "integer", "minimum": 0},
+        "quarantined": {"type": "integer", "minimum": 0},
+        "false_pass": {"type": "integer", "minimum": 0},
+        "expectation_mismatch": {"type": "integer", "minimum": 0},
+        "expired_quarantine": {"type": "integer", "minimum": 0},
+        "quarantine_errors": {"type": "integer", "minimum": 0},
+        "partial": {"type": "boolean"},
+        "strict": {"type": "boolean"},
+        "gates": {"type": "object"},
+        "ok": {"type": "boolean"}
+      }
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "expected",
+          "expect_error",
+          "status",
+          "outcome",
+          "error_code",
+          "false_pass",
+          "expectation_error",
+          "wall_ms"
+        ],
+        "additionalProperties": true,
+        "properties": {
+          "id": {"type": "string", "minLength": 1},
+          "kind": {
+            "enum": [
+              "check",
+              "scenario",
+              "mcp_full",
+              "smoke_system_apps",
+              "rust_ignored",
+              "heavy_test",
+              "install_smoke"
+            ]
+          },
+          "pillar": {"type": ["string", "null"]},
+          "expected": {"enum": ["pass", "fail", "unsupported"]},
+          "expect_error": {"type": ["string", "null"]},
+          "status": {
+            "enum": [
+              "PASS",
+              "FAIL",
+              "FAIL(pinned)",
+              "SKIP",
+              "UNSUPPORTED",
+              "QUARANTINED"
+            ]
+          },
+          "outcome": {
+            "enum": ["pass", "fail", "skip", "unsupported", "error", "timeout"]
+          },
+          "error_code": {"type": ["string", "null"]},
+          "false_pass": {"type": "boolean"},
+          "expectation_error": {"type": ["string", "null"]},
+          "quarantine": {"type": ["object", "null"]},
+          "wall_ms": {"type": ["integer", "null"]},
+          "artifacts": {"type": ["string", "null"]},
+          "log": {"type": ["string", "null"]},
+          "detail": {"type": ["object", "null"]}
+        }
+      }
+    },
+    "quarantine": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "path": {"type": "string"},
+        "entries": {"type": "integer"},
+        "active": {"type": "array", "items": {"type": "string"}},
+        "expired": {"type": "array", "items": {"type": "string"}},
+        "errors": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "baseline_diff": {"type": ["object", "null"]}
+  }
+}

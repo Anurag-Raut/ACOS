@@ -1,0 +1,24 @@
+version: 1
+name: negative-net-network-off-wrong
+description: >-
+  With the network module off the device is honestly offline; asserting a
+  validated internet network must fail with ASSERTION_FAILED instead of passing.
+app: fixtures/build/apps/net-check.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 512, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.netcheck/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: connectivity}
+      timeout_ms: 5000
+  - assert_text:
+      selector: {id: connectivity}
+      text: {contains: "validated=true"}

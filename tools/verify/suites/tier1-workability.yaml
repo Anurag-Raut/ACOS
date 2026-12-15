@@ -1,0 +1,83 @@
+version: 1
+schema: acos.workability-suite.v1
+name: tier1-workability
+description: >-
+  Curated real-ART workability suite: 18 positive pillar scenarios and 18
+  pinned negative honesty twins.
+pillars:
+  core-ui:
+    - scenarios/v2-art-counter.yaml
+    - scenarios/text-clear.yaml
+    - scenarios/form-validation.yaml
+    - scenarios/multi-activity.yaml
+    - scenarios/modal-forward.yaml
+    - scenarios/theme-dark-light.yaml
+    - scenarios/negative/modal-forward-wrong.yaml
+    - scenarios/negative/text-clear-still-old.yaml
+    - scenarios/negative/theme-dark-light-wrong.yaml
+  input-display:
+    - scenarios/tree-cap.yaml
+    - scenarios/record-counter.yaml
+    - scenarios/covered-screens.yaml
+    - scenarios/hello-views.yaml
+    - scenarios/negative/swipe-noop-expect-change.yaml
+    - scenarios/negative/tap-duplicate-bounds-wrong.yaml
+    - scenarios/negative/type-no-editor.yaml
+    - scenarios/negative/tree-cap-wrong.yaml
+  services:
+    - scenarios/settings-intents.yaml
+    - scenarios/sensors-scripted.yaml
+    - scenarios/location-probe.yaml
+    - scenarios/keystore-software.yaml
+    - scenarios/media-playback-scripted.yaml
+    - scenarios/tail-off-tombstones.yaml
+    - scenarios/jobs-run-scripted.yaml
+    - scenarios/theme-service-ctl.yaml
+    - scenarios/negative/hw-bluetooth-off-wrong.yaml
+    - scenarios/negative/hw-biometric-off-wrong.yaml
+    - scenarios/negative/feedback-vibrator-off-wrong.yaml
+    - scenarios/negative/net-telephony-off-wrong.yaml
+    - scenarios/negative/location-off-wrong.yaml
+    - scenarios/negative/net-wifi-off-wrong.yaml
+    - scenarios/negative/sensors-off-wrong.yaml
+    - scenarios/negative/media-session-off-wrong.yaml
+    - scenarios/negative/security-keystore-off-wrong.yaml
+    - scenarios/negative/system-battery-off-wrong.yaml
+    - scenarios/negative/net-network-off-wrong.yaml
+scenarios:
+  - scenarios/v2-art-counter.yaml
+  - scenarios/text-clear.yaml
+  - scenarios/form-validation.yaml
+  - scenarios/multi-activity.yaml
+  - scenarios/modal-forward.yaml
+  - scenarios/theme-dark-light.yaml
+  - scenarios/settings-intents.yaml
+  - scenarios/sensors-scripted.yaml
+  - scenarios/location-probe.yaml
+  - scenarios/keystore-software.yaml
+  - scenarios/media-playback-scripted.yaml
+  - scenarios/tail-off-tombstones.yaml
+  - scenarios/jobs-run-scripted.yaml
+  - scenarios/theme-service-ctl.yaml
+  - scenarios/tree-cap.yaml
+  - scenarios/record-counter.yaml
+  - scenarios/covered-screens.yaml
+  - scenarios/hello-views.yaml
+  - scenarios/negative/hw-bluetooth-off-wrong.yaml
+  - scenarios/negative/hw-biometric-off-wrong.yaml
+  - scenarios/negative/feedback-vibrator-off-wrong.yaml
+  - scenarios/negative/net-telephony-off-wrong.yaml
+  - scenarios/negative/location-off-wrong.yaml
+  - scenarios/negative/net-wifi-off-wrong.yaml
+  - scenarios/negative/sensors-off-wrong.yaml
+  - scenarios/negative/media-session-off-wrong.yaml
+  - scenarios/negative/security-keystore-off-wrong.yaml
+  - scenarios/negative/system-battery-off-wrong.yaml
+  - scenarios/negative/net-network-off-wrong.yaml
+  - scenarios/negative/modal-forward-wrong.yaml
+  - scenarios/negative/text-clear-still-old.yaml
+  - scenarios/negative/swipe-noop-expect-change.yaml
+  - scenarios/negative/tap-duplicate-bounds-wrong.yaml
+  - scenarios/negative/type-no-editor.yaml
+  - scenarios/negative/tree-cap-wrong.yaml
+  - scenarios/negative/theme-dark-light-wrong.yaml

@@ -109,6 +109,51 @@ tools/guard/guarded.sh --mem 4G --time 600 -- cargo test -p acos-services --test
 
 ---
 
+## 4a. Workability regression suite
+
+One tiered command replaces stitching manual verification scripts together:
+
+```bash
+tools/verify/workability.sh --tier 0 --profile debug
+tools/verify/workability.sh --tier 1 --profile debug
+tools/verify/workability.sh --tier 2 --strict --profile release
+python3 tools/tests/test-workability.py
+```
+
+Tier 0 is static and fixture-free (<60s, no ART): layout/status/silent-skip
+audits, `acos-protocol` tests, MCP docs/guide/documentation-args tests,
+`acos-services` `modules_doc` + `module_kit` (32/32 modules), and the scenario
+`app:` resolution audit. Tier 1 accumulates Tier 0 and runs the curated
+`tools/verify/suites/tier1-workability.yaml` manifest (18 positive pillars and
+18 pinned negative twins), `tools/release/mcp_smoke.py --mode full` over all 25
+advertised MCP tools, and `tools/release/smoke-system-apps.sh` on real ART.
+Tier 2 accumulates Tier 0/1, runs every scenario YAML, the ignored real-ART
+Rust tests in `acos-cli` and `acos-mcp` with `--ignored --test-threads=1`,
+`test-webview-heavy.sh`, `test-s8-live.sh`, and `--with-install` private-prefix
+smoke.
+
+Useful flags:
+
+- `--profile debug|release`, `--no-build`, `--list`.
+- `--baseline FILE`: compare the new report against a saved report; hard-fail
+  on false passes, expectation-code mismatches, `PASS -> FAIL/SKIP/UNSUPPORTED/
+  QUARANTINED`, `FAIL(pinned) -> PASS`, expired quarantine, missing items, or
+  strict partial runs.
+- `--diff-only BASE CAND`: compare two reports without running anything; exit
+  0 when clean and 1 on hard failures.
+- `--only PATTERN`: select checks/items by id or path and mark the report
+  `partial: true` (rejected under `--strict`).
+- `--with-install`: add the private-prefix installed smoke from `/tmp` with
+  `ACOS_HOME` stripped.
+- `--out FILE`: report path (default `.cache/verify/workability-<stamp>.json`).
+
+Reports use the `acos.workability.v1` schema at
+`tools/verify/schemas/workability.schema.json`. Waivers live in
+`tools/verify/quarantine.yaml`; each entry has `id`, `reason`, `owner`, and
+`expires` (YYYY-MM-DD), expired entries hard-fail, and active entries only
+convert `FAIL` into `QUARANTINED`. Raw logs and per-scenario artifacts stay
+under `.cache/verify/`.
+
 ## 5. Checking AOSP sources before guessing
 
 Before reverse-engineering Android framework or Binder wire formats, inspect the local read-only AOSP `android-14.0.0_r75` checkout (`.cache/aosp/`, recreated with `tools/fetch/fetch-aosp-reference.sh`; see [`AOSP_REFERENCE.md`](AOSP_REFERENCE.md)) and [`IMAGE_ABI_NOTEBOOK.md`](IMAGE_ABI_NOTEBOOK.md).
