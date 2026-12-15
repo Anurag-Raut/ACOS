@@ -1538,6 +1538,7 @@ pub struct Sandbox<'a> {
     args: Vec<String>,
     /// Per-run writable data root (`None` = the one shared `<data>` tree).
     run_root: Option<PathBuf>,
+    app_data: Option<PathBuf>,
     /// Guest-side seccomp filter (S5): preload the freestanding stub, which
     /// installs the filter and logs SIGSYS denials.
     seccomp_guest: bool,
@@ -1612,6 +1613,7 @@ impl<'a> Sandbox<'a> {
             image: None,
             args: Vec::new(),
             run_root: None,
+            app_data: None,
             seccomp_guest: false,
             app_uid: None,
             staging: false,
@@ -1638,6 +1640,11 @@ impl<'a> Sandbox<'a> {
     /// guest and everything writable is private to this run (S4).
     pub fn run_root(&mut self, dir: impl AsRef<Path>) -> &mut Self {
         self.run_root = Some(dir.as_ref().to_path_buf());
+        self
+    }
+
+    pub fn app_data(&mut self, dir: impl AsRef<Path>) -> &mut Self {
+        self.app_data = Some(dir.as_ref().to_path_buf());
         self
     }
 
@@ -1817,7 +1824,6 @@ impl<'a> Sandbox<'a> {
                 ("tmp", "/data/tmp"),
                 ("out", "/data/out"),
                 ("task", "/data/task"),
-                ("app-data", "/data/app-data"),
             ] {
                 let host = run.join(sub);
                 if host.exists() {
@@ -1825,6 +1831,15 @@ impl<'a> Sandbox<'a> {
                     a.push(host.into());
                     a.push(guest.into());
                 }
+            }
+            let app_data = self
+                .app_data
+                .clone()
+                .unwrap_or_else(|| run.join("app-data"));
+            if app_data.exists() {
+                a.push("--bind".into());
+                a.push(app_data.into());
+                a.push("/data/app-data".into());
             }
             // Per-session dirs (`/data/session/<id>`) are bound by the route
             // that opens a session; the parent only has to exist.

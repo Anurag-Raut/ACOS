@@ -370,6 +370,7 @@ pub const ENV_ART_GC_DELAY_MS: &str = "ACOS_ART_GC_DELAY_MS";
 /// child reads (see `host_zygote.rs`). The direct path uses the repeatable
 /// `--extra-apk` flags instead; both name the same list.
 pub const ENV_EXTRA_APKS: &str = "ACOSLAUNCH_EXTRA_APKS";
+pub const ENV_APP_DATA_DIR: &str = "ACOS_ART_APP_DATA_DIR";
 
 fn valid_heap_size(text: &str) -> bool {
     let t = text.trim();
@@ -723,6 +724,7 @@ struct SecondaryShared {
     keystore_env: Option<String>,
     media_shim: Option<PathBuf>,
     media_session_props: Option<PathBuf>,
+    app_data: PathBuf,
 }
 
 impl SecondaryShared {
@@ -760,6 +762,7 @@ impl SecondaryShared {
             sb.with_image(Some(image.clone()));
         }
         sb.run_root(&spec.run_root);
+        sb.app_data(&self.app_data);
         // UID: this process carries **its package's** uid (AOSP allocates one
         // per installed package), not the session's. A spawn whose package has
         // no allocated uid is refused instead of running as another app's uid.
@@ -934,7 +937,7 @@ fn spawn_secondary(
     ] {
         fs::create_dir_all(spec.run_root.join(sub))?;
     }
-    fs::create_dir_all(spec.run_root.join("app-data").join(&spec.package))?;
+    fs::create_dir_all(shared.app_data.join(&spec.package))?;
     // A respawn reuses the tag's tree: a result left for the dead instance must
     // never reach the new one.
     remove_stale_results(&secondary_staging(&spec.run_root))?;
@@ -1691,6 +1694,13 @@ pub(crate) fn launch_session(
         Some(d) => root.run_dir_at(&d.join("run"), "launch")?,
         None => root.new_run_dir("launch")?,
     };
+    let app_data = match std::env::var_os(ENV_APP_DATA_DIR).map(PathBuf::from) {
+        Some(path) if !path.as_os_str().is_empty() => {
+            fs::create_dir_all(&path)?;
+            path
+        }
+        _ => run.dir("app-data"),
+    };
     let staging = run.dir("out").join("launch");
     let out = opts.out.clone().unwrap_or_else(|| staging.clone());
     clear_stale_gms_probed(&out)?;
@@ -2004,22 +2014,20 @@ pub(crate) fn launch_session(
     ] {
         let _ = fs::remove_file(staging.join(stale));
     }
-    fs::create_dir_all(run.dir("app-data").join(&package))?;
+    fs::create_dir_all(app_data.join(&package))?;
     // METRO5: `ACOS_RN_DEBUG_HTTP_HOST=localhost:<port>` points a debug React
     // Native app at its dev server through RN's own `debug_http_host`
     // preference, before the guest's `Application.onCreate` reads it. Unset is
     // the default and costs nothing.
     // Set, it is an explicit request: a refused value or failed write fails
     // the launch instead of booting an app that dials the wrong host.
-    if let Some(line) =
-        crate::rn_prefs::apply_from_env(&run.dir("app-data").join(&package), &package)?
-    {
+    if let Some(line) = crate::rn_prefs::apply_from_env(&app_data.join(&package), &package)? {
         eprintln!("acos-art: launch: {line}");
     }
     // MPROC1: every extra package gets the same private data root the launched
     // package gets, so its own `dataDir` exists before it runs.
     for extra in &extras {
-        fs::create_dir_all(run.dir("app-data").join(&extra.package))?;
+        fs::create_dir_all(app_data.join(&extra.package))?;
     }
     fs::create_dir_all(&out)?;
     let out_dir = open_out_dir_nofollow(&out)?;
@@ -2768,6 +2776,7 @@ pub(crate) fn launch_session(
         keystore_env: keystore_env.clone(),
         media_shim: media_shim.clone(),
         media_session_props: media_session_props.clone(),
+        app_data: app_data.clone(),
     };
     let mut secondary_pool = SecondaryPool::new(
         secondary_specs,
@@ -2791,6 +2800,7 @@ pub(crate) fn launch_session(
         sb.with_image(Some(image.dir.clone()));
     }
     sb.run_root(run.path());
+    sb.app_data(&app_data);
     // UID: this guest runs as the launched package's uid (AOSP: one uid per
     // installed package, shared by that package's processes). The secondary
     // processes below carry *their* package's uid the same way, so two processes
