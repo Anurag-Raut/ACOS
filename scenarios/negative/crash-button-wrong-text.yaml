@@ -1,8 +1,8 @@
 version: 1
-name: negative-crash-button-never-passes
+name: negative-crash-button-wrong-text
 description: >-
-  The fixture crashes on the button tap; a scenario that keeps waiting for its
-  UI must fail with APP_CRASHED and the thrown exception, never pass or timeout.
+  A wrong assertion on the crash fixture before its Crash button is tapped must
+  fail normally with ASSERTION_FAILED, never as APP_CRASHED.
 app: fixtures/build/apps/crash-button.apk
 engine: native-preferred
 fallback: forbid
@@ -11,19 +11,15 @@ isolation: process
 display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
 capabilities: [lifecycle, ui.text, input]
 expectation: fail
-expect_error: {code: APP_CRASHED}
+expect_error: {code: ASSERTION_FAILED}
 budgets: {memory_mib: 512, wall_ms: 60000}
 steps:
   - launch:
       activity: dev.acos.fixtures.crashbutton/.MainActivity
       clear_state: true
   - wait_for:
-      selector: {id: crash}
-      timeout_ms: 5000
-  - tap:
-      selector: {id: crash}
-      settle: fast
-      expect_change: false
-  - wait_for:
       selector: {id: status}
-      timeout_ms: 15000
+      timeout_ms: 5000
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "Never shown"}

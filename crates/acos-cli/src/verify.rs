@@ -936,11 +936,11 @@ fn debug_http_host_of(scenario: &acos_protocol::scenario::Scenario) -> Option<St
 /// Guest-asserted, so the caller only runs this for a trusted run.
 pub(crate) fn merge_final_logd(artifacts: &Path) {
     let dump = artifacts.join("art-frames").join("logd-final.jsonl");
-    let Ok(text) = std::fs::read_to_string(&dump) else {
+    let Ok(text) = crate::failure::read_confined_string(&dump) else {
         return;
     };
     let logcat = artifacts.join(acos_protocol::artifacts::logcat_file_name());
-    let Ok(mut current) = std::fs::read_to_string(&logcat) else {
+    let Ok(mut current) = crate::failure::read_confined_string(&logcat) else {
         return;
     };
     let last_seq = current
@@ -948,9 +948,7 @@ pub(crate) fn merge_final_logd(artifacts: &Path) {
         .filter_map(|line| line.split_whitespace().nth(1)?.parse::<u64>().ok())
         .max()
         .unwrap_or(0);
-    let stamp = std::fs::read_to_string(artifacts.join("art-frames").join("session-exit.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+    let stamp = crate::failure::read_session_exit(artifacts)
         .and_then(|v| v.get("utc_ms").and_then(|m| m.as_u64()))
         .unwrap_or(0);
     let mut added = 0usize;
@@ -981,7 +979,7 @@ pub(crate) fn merge_final_logd(artifacts: &Path) {
         added += 1;
     }
     if added > 0 {
-        let _ = std::fs::write(&logcat, current);
+        let _ = crate::failure::write_confined_file(&logcat, current.as_bytes());
     }
 }
 

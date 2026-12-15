@@ -1411,6 +1411,7 @@ impl SecondaryPool {
             state.seq_offsets.insert(spec.tag, highest);
             state.by_process.remove(&spec.tag);
             state.last_raw_seq.remove(&spec.tag);
+            state.guest_launch.remove(&spec.tag);
         }
         self.intents
             .lock()
@@ -1545,19 +1546,28 @@ impl SecondaryPool {
 
     /// Reap a process that ended by itself and record why (a secondary guest
     /// that crashed must be visible, never mistaken for a running one).
-    fn reap(&mut self) -> Vec<serde_json::Value> {
+    fn reap(&mut self, probe_state: &Arc<std::sync::Mutex<ProbeState>>) -> Vec<serde_json::Value> {
         let mut exited = Vec::new();
         let mut gone = Vec::new();
         for (tag, guest) in &mut self.guests {
             match guest.child.try_wait() {
                 Ok(Some(status)) => {
                     let stderr = guest.stderr.lock().map(|b| b.to_text()).unwrap_or_default();
+                    let guest_crash = probe_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .guest_launch
+                        .get(tag)
+                        .cloned();
+                    let guest_crash_detail = guest_crash_detail(guest_crash.as_deref());
                     let record = serde_json::json!({
                         "tag": tag,
                         "package": guest.spec.package,
                         "pid": guest.pid,
                         "status": status.to_string(),
                         "stderr_tail": tail(&stderr, 800),
+                        "guest_crash": guest_crash,
+                        "guest_crash_detail": guest_crash_detail,
                     });
                     eprintln!(
                         "acos-art: launch: secondary process tag={tag} ({}) exited: {status}",
@@ -3345,6 +3355,10 @@ pub(crate) fn launch_session(
     let otx2 = otx.clone();
     let probe_for_out = Arc::clone(&probe_state);
     let compositor_for_probe = Arc::clone(&live.compositor);
+    let stdout_eof = {
+        let state = probe_state.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&state.stdout_eof)
+    };
     let out_thread = std::thread::spawn(move || {
         let buf = if interactive {
             match out_tee {
@@ -3368,6 +3382,7 @@ pub(crate) fn launch_session(
                 None => crate::capture::drain_to_tail(out_pipe, cap),
             }
         };
+        stdout_eof.store(true, std::sync::atomic::Ordering::Release);
         let _ = otx2.send((0, buf));
     });
     let err_pipe = child.stderr.take().expect("piped stderr");
@@ -3833,7 +3848,8 @@ pub(crate) fn launch_session(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .guest_launch
-        .clone();
+        .get(&0)
+        .cloned();
     if let Some(crash) = &guest_crash {
         result.notes.push(format!("guest: {crash}"));
     }
@@ -4289,9 +4305,10 @@ struct ProbeState {
     /// and its ordinal, plus lines dropped for exceeding the line cap.
     probe_error: Option<serde_json::Value>,
     probe_errors: u64,
-    /// W43: the last `ACOSLAUNCH {…}` line the guest printed (its own structured
+    /// W43: the last `ACOSLAUNCH {…}` line per process tag (its own structured
     /// outcome/crash), kept so a guest death is classified instead of opaque.
-    guest_launch: Option<String>,
+    guest_launch: std::collections::BTreeMap<u32, String>,
+    stdout_eof: Arc<std::sync::atomic::AtomicBool>,
     oversized_lines: u64,
     /// Probe lines that were not valid JSON; counted, never silent (W36 found
     /// the two-root separator bug this way).
@@ -4518,26 +4535,24 @@ fn guest_exit_reply(
     cmd: &str,
     error: String,
     probe_state: &Arc<std::sync::Mutex<ProbeState>>,
-    status: Option<&std::process::ExitStatus>,
+    status: Option<std::process::ExitStatus>,
     extra: serde_json::Value,
 ) -> serde_json::Value {
-    let crash = probe_state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .guest_launch
-        .clone();
-    let detail = guest_crash_detail(crash.as_deref());
-    let raw_exit = status.and_then(|s| s.code());
-    let mut signal = status.and_then(|s| s.signal());
-    let mut exit = raw_exit;
-    if signal.is_none() {
-        if let Some(code) = raw_exit {
-            if (129..=192).contains(&code) {
-                signal = Some(code - 128);
-                exit = None;
-            }
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let crash = loop {
+        let state = probe_state.lock().unwrap_or_else(|e| e.into_inner());
+        let crash = state.guest_launch.get(&0).cloned();
+        if crash.is_some()
+            || state.stdout_eof.load(std::sync::atomic::Ordering::Acquire)
+            || Instant::now() >= deadline
+        {
+            break crash;
         }
-    }
+        drop(state);
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    let detail = guest_crash_detail(crash.as_deref());
+    let (exit, signal) = split_exit_status(status);
     let mut reply = serde_json::json!({
         "ok": false,
         "cmd": cmd,
@@ -5542,7 +5557,9 @@ fn drain_tee_lines<R: std::io::Read>(
             }
         } else if trimmed.starts_with("ACOSLAUNCH {") {
             let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
-            state.guest_launch = Some(trimmed.chars().take(32 * 1024).collect());
+            state
+                .guest_launch
+                .insert(tag, trimmed.chars().take(32 * 1024).collect());
         } else if let Some(json) = trimmed.strip_prefix(UNSUPPORTED_PREFIX) {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(json) {
                 let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -6248,7 +6265,7 @@ fn session_ctl(
                 "error": format!("processes control op {op:?} does not exist (ops: list)"),
             });
         }
-        for record in secondary.reap() {
+        for record in secondary.reap(probe_state) {
             secondary.records.push(record);
         }
         let mut body = secondary.to_json();
@@ -6353,7 +6370,7 @@ fn session_ctl(
     if matches!(op, "result" | "pick_file") {
         // Forget exited processes first. The activity manager is locked before
         // the capture table (a `startActivity` captures under it), never after.
-        let exited = secondary.reap();
+        let exited = secondary.reap(probe_state);
         secondary.records.extend(exited);
     }
     let mut state = live.intents.lock().unwrap_or_else(|e| e.into_inner());
@@ -9467,9 +9484,14 @@ fn split_focus_handoff(
             }
         }
         if let Ok(Some(status)) = child.try_wait() {
-            return Err(failure(
-                "GUEST_EXITED",
+            return Err(guest_exit_reply(
+                cmd,
                 format!("the guest exited before it acknowledged the split-focus handoff: {status}"),
+                probe_state,
+                Some(status),
+                serde_json::json!({
+                    "split_focus_pending": {"lost": lost, "gained": gained},
+                }),
             ));
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -9685,7 +9707,7 @@ fn interactive_serve(
                 "ready",
                 format!("the guest ended before its first live frame (status {status})"),
                 probe_state,
-                Some(&status),
+                Some(status),
                 serde_json::json!({"capture_source": CAPTURE_SOURCE}),
             );
             protocol_write(&reply);
@@ -9970,7 +9992,7 @@ fn interactive_serve(
         let deadline_left = session_deadline.saturating_duration_since(Instant::now());
         // A secondary guest that ended by itself is evidence, not a running
         // process: reap it before the next event is served.
-        for record in secondary.reap() {
+        for record in secondary.reap(probe_state) {
             evidence.push(record);
         }
         // MPROC5c: the idle kill runs before every wait, and the wait itself is
@@ -10025,7 +10047,7 @@ fn interactive_serve(
                         None => "the guest ended while the session was idle".to_string(),
                     },
                     probe_state,
-                    status.as_ref(),
+                    status,
                     serde_json::json!({}),
                 );
                 protocol_write(&reply);
@@ -10190,7 +10212,7 @@ fn interactive_serve(
                                 "tree",
                                 format!("the guest ended while binding the tree (status {status})"),
                                 probe_state,
-                                Some(&status),
+                                Some(status),
                                 serde_json::json!({}),
                             );
                             protocol_write(&reply);
@@ -10267,7 +10289,7 @@ fn interactive_serve(
                                 "tree",
                                 format!("the guest ended while binding the tree (status {status})"),
                                 probe_state,
-                                Some(&status),
+                                Some(status),
                                 serde_json::json!({}),
                             );
                             protocol_write(&reply);
@@ -11033,7 +11055,7 @@ fn interactive_serve(
                             cmd,
                             format!("the guest exited before it published a rotated probe: {status}"),
                             probe_state,
-                            Some(&status),
+                            Some(status),
                             serde_json::json!({}),
                         );
                         protocol_write(&reply);
@@ -11444,7 +11466,7 @@ fn interactive_serve(
                                                 "the guest exited before it published a probe after GuestCommand::Window: {status}"
                                             ),
                                             probe_state,
-                                            Some(&status),
+                                            Some(status),
                                             serde_json::json!({}),
                                         ));
                                         break;
@@ -11988,7 +12010,7 @@ fn interactive_serve(
                                 "the guest ended after the gesture without a settled frame (status {status})"
                             ),
                             probe_state,
-                            Some(&status),
+                            Some(status),
                             serde_json::json!({
                                 "gesture": {"seqs": injected.seqs, "token": format!("{:#x}", injected.token.0)},
                             }),
@@ -13957,6 +13979,7 @@ mod probe_line_tests {
                 probe_error: self.probe_error.clone(),
                 probe_errors: self.probe_errors,
                 guest_launch: self.guest_launch.clone(),
+                stdout_eof: Arc::clone(&self.stdout_eof),
                 oversized_lines: self.oversized_lines,
                 bad_probe_lines: self.bad_probe_lines,
                 trace: None,
@@ -13973,6 +13996,43 @@ mod probe_line_tests {
                 prompts: self.prompts.clone(),
             }
         }
+    }
+
+    #[test]
+    fn guest_launch_records_are_scoped_per_process_tag() {
+        let state = Arc::new(std::sync::Mutex::new(ProbeState::default()));
+        let primary = "ACOSLAUNCH {\"outcome\":\"ok\",\"code\":null}\n";
+        let secondary =
+            "ACOSLAUNCH {\"outcome\":\"crash\",\"code\":\"LOOPER_THREW\",\"message\":\"secondary\"}\n";
+        drain_stdout_lines(
+            std::io::Cursor::new(primary.as_bytes().to_vec()),
+            4096,
+            Arc::clone(&state),
+            None,
+            0,
+        );
+        drain_stdout_lines(
+            std::io::Cursor::new(secondary.as_bytes().to_vec()),
+            4096,
+            Arc::clone(&state),
+            None,
+            1,
+        );
+        let state = state.lock().unwrap();
+        assert!(
+            state.guest_launch.get(&0).unwrap().contains("\"outcome\":\"ok\""),
+            "{:?}",
+            state.guest_launch
+        );
+        assert!(
+            state
+                .guest_launch
+                .get(&1)
+                .unwrap()
+                .contains("LOOPER_THREW"),
+            "{:?}",
+            state.guest_launch
+        );
     }
 
     /// MERGEFIX (mproc3): the served tree is the **foreground** process's
@@ -17361,6 +17421,8 @@ public final class UnknownHostTraceDriver {
         }
         let record = parse_lines(&stdout)
             .guest_launch
+            .get(&0)
+            .cloned()
             .expect("structured crash record");
         let detail = guest_crash_detail(Some(&record)).expect("crash record parses");
         assert_eq!(detail["code"], "GUEST_ERROR");

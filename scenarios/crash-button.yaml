@@ -1,8 +1,9 @@
 version: 1
 name: crash-button
 description: >-
-  Tap the Crash button so the main looper throws while a wait_for is polling;
-  the verdict must fail fast as APP_CRASHED with the exception, never as TIMEOUT.
+  Tap the Crash button so the main looper throws while a wait_for is polling for
+  a target that never appears; the verdict must fail fast as APP_CRASHED with the
+  exception, never as TIMEOUT.
 app: fixtures/build/apps/crash-button.apk
 engine: native-preferred
 fallback: forbid
@@ -28,5 +29,5 @@ steps:
       settle: fast
       expect_change: false
   - wait_for:
-      selector: {id: status}
+      selector: {id: absent_after_crash}
       timeout_ms: 15000

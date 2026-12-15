@@ -2127,13 +2127,13 @@ fn trust_refusal(trust: Trust, tool: &str, args: &Value) -> Option<(&'static str
 /// to `art-frames/logd-final.jsonl` at teardown (trusted runs only).
 fn flush_logcat_from_final(artifacts: &Path) {
     let logcat = artifacts.join(acos_protocol::artifacts::logcat_file_name());
-    if !logcat.is_file() {
+    if crate::failure::read_confined_file(&logcat).is_err() {
         let dump = artifacts.join("art-frames").join("logd-final.jsonl");
-        if dump.is_file() {
+        if crate::failure::read_confined_file(&dump).is_ok() {
             if let Some(parent) = logcat.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let _ = std::fs::write(&logcat, "--------- beginning of main\n");
+            let _ = crate::failure::write_confined_file(&logcat, b"--------- beginning of main\n");
         }
     }
     crate::verify::merge_final_logd(artifacts);
@@ -4417,9 +4417,50 @@ fn logs(
             .display()
             .to_string()
     });
-    let package = session.package().to_string();
-    // An explicit request disables the default package union: the caller asked
-    // for one filter and must get exactly that.
+    let view = build_log_view(
+        all,
+        explicit_priority,
+        tag.as_deref(),
+        session.package(),
+        false,
+        records,
+    );
+    let total = view.total;
+    let matched = view.matched;
+    let reply = json!({
+        "launched": true,
+        "stage_reached": "first_frame",
+        "total": total,
+        "count": matched,
+        "collapsed": 0,
+        "filter": view.filter,
+        "logs": view.lines,
+        "log_path": log_path,
+        "crash": crash.map(|crash| json!({
+            "exception": crash.exception,
+            "message": crash.message,
+            "fatal": crash.fatal,
+        })),
+        "note": logs_empty_note(total, matched),
+    });
+    Ok((reply, rn))
+}
+
+struct LogView {
+    lines: Vec<Value>,
+    filter: Value,
+    total: usize,
+    matched: usize,
+}
+
+fn build_log_view(
+    all: bool,
+    explicit_priority: Option<i32>,
+    tag: Option<&str>,
+    package: &str,
+    persisted: bool,
+    records: Vec<LogRecord>,
+) -> LogView {
     let default_view = !all && explicit_priority.is_none() && tag.is_none();
     let floor = if all {
         2
@@ -4429,7 +4470,7 @@ fn logs(
     let package_filter = default_view && !package.is_empty();
     let total = records.len();
     let package = if package_filter {
-        Some(package.as_str())
+        Some(package)
     } else {
         None
     };
@@ -4441,7 +4482,7 @@ fn logs(
                 &record.tag,
                 &record.message,
                 floor,
-                tag.as_deref(),
+                tag,
                 package,
             )
         })
@@ -4475,34 +4516,25 @@ fn logs(
             })
         })
         .collect();
-    let reply = json!({
-        "launched": true,
-        "stage_reached": "first_frame",
-        "total": total,
-        "count": records.len(),
-        "collapsed": 0,
-        "filter": {
+    let note = if default_view {
+        "default view: priority >= W plus records naming the app package; pass \"all\": true (or min_priority \"V\") for the whole buffer"
+    } else if persisted {
+        "explicit filter applied; the persisted logs/logcat.txt keeps every record"
+    } else {
+        "explicit filter applied; the guest buffer and logs/logcat.txt keep every record"
+    };
+    LogView {
+        matched: records.len(),
+        total,
+        lines,
+        filter: json!({
             "min_priority": min_priority,
             "package": if package_filter { json!(package) } else { Value::Null },
             "default_view": default_view,
             "dropped": filtered,
-            "note": if default_view {
-                "default view: priority >= W plus records naming the app package; pass \
-                 \"all\": true (or min_priority \"V\") for the whole buffer"
-            } else {
-                "explicit filter applied; the guest buffer and logs/logcat.txt keep every record"
-            },
-        },
-        "logs": lines,
-        "log_path": log_path,
-        "crash": crash.map(|crash| json!({
-            "exception": crash.exception,
-            "message": crash.message,
-            "fatal": crash.fatal,
-        })),
-        "note": logs_empty_note(total, records.len()),
-    });
-    Ok((reply, rn))
+            "note": note,
+        }),
+    }
 }
 
 fn logs_empty_note(total: usize, matched: usize) -> String {
@@ -4565,6 +4597,39 @@ fn parse_logcat_records(text: &str) -> Vec<LogRecord> {
     records
 }
 
+fn logcat_has_body(text: &str) -> bool {
+    text.lines().any(|raw| {
+        let trimmed = raw.trim();
+        !trimmed.is_empty()
+            && !raw.starts_with("--------- ")
+            && !raw.starts_with("--- logcat mirror truncated")
+    })
+}
+
+fn dead_logs_read_error(
+    artifacts: &Path,
+    logcat_path: &Path,
+    reason: &str,
+    detail: String,
+    crash: &Value,
+) -> BackendError {
+    BackendError::Protocol {
+        code: ErrorCode::ArtifactsInvalid,
+        detail,
+        hint: Some(format!(
+            "The persisted log evidence at {} is unavailable. The session's runtime artifacts are              under {}; check that logs/logcat.txt exists, is a regular file owned by this user,              and is valid logcat text. Never treat missing evidence as an empty log buffer.",
+            logcat_path.display(),
+            artifacts.display()
+        )),
+        details: Some(json!({
+            "reason": reason,
+            "path": logcat_path.display().to_string(),
+            "live": false,
+            "crash": crash,
+        })),
+    }
+}
+
 fn dead_logs(
     session: &ArtSession,
     artifacts: &Path,
@@ -4573,98 +4638,92 @@ fn dead_logs(
     let (all, explicit_priority, tag) = log_filter_args(args)?;
     flush_logcat_from_final(artifacts);
     let logcat_path = artifacts.join(acos_protocol::artifacts::logcat_file_name());
-    let text = std::fs::read_to_string(&logcat_path).unwrap_or_default();
-    let records = parse_logcat_records(&text);
     let doc = crate::failure::read_session_exit(artifacts);
     let facts = doc
         .as_ref()
         .map(|doc| crate::failure::session_exit_facts_for(doc, artifacts));
     let crash = facts.as_ref().and_then(crate::failure::crash_record);
-    let package = session.package().to_string();
-    let default_view = !all && explicit_priority.is_none() && tag.is_none();
-    let floor = if all {
-        2
-    } else {
-        explicit_priority.unwrap_or(5)
-    };
-    let package_filter = default_view && !package.is_empty();
-    let total = records.len();
-    let package = if package_filter {
-        Some(package.as_str())
-    } else {
-        None
-    };
-    let records: Vec<_> = records
-        .into_iter()
-        .filter(|record| {
-            keep_log_record(
-                log_level_rank(record.level),
-                &record.tag,
-                &record.message,
-                floor,
-                tag.as_deref(),
-                package,
+    let crash_json = crash.clone().unwrap_or(Value::Null);
+    let text = match crate::failure::read_confined_file(&logcat_path) {
+        Ok(bytes) => String::from_utf8(bytes).map_err(|error| {
+            dead_logs_read_error(
+                artifacts,
+                &logcat_path,
+                "logcat_invalid",
+                format!(
+                    "persisted logcat {} is not valid UTF-8: {error}",
+                    logcat_path.display()
+                ),
+                &crash_json,
             )
-        })
-        .collect();
-    let filtered = total - records.len();
-    let min_priority = match floor {
-        2 => "V",
-        3 => "D",
-        4 => "I",
-        5 => "W",
-        6 => "E",
-        _ => "F",
+        })?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(dead_logs_read_error(
+                artifacts,
+                &logcat_path,
+                "logcat_missing",
+                format!(
+                    "persisted logcat {} is missing; the guest died before writing log evidence",
+                    logcat_path.display()
+                ),
+                &crash_json,
+            ))
+        }
+        Err(error) => {
+            return Err(dead_logs_read_error(
+                artifacts,
+                &logcat_path,
+                "logcat_unreadable",
+                format!(
+                    "persisted logcat {} cannot be read: {error}",
+                    logcat_path.display()
+                ),
+                &crash_json,
+            ))
+        }
     };
-    let lines: Vec<Value> = records
-        .iter()
-        .map(|record| {
-            let priority = match record.level {
-                LogLevel::Verbose => "V",
-                LogLevel::Debug => "D",
-                LogLevel::Info => "I",
-                LogLevel::Warn => "W",
-                LogLevel::Error => "E",
-            };
-            json!({
-                "seq": record.seq,
-                "priority": priority,
-                "tag": record.tag,
-                "message": record.message,
-                "line": format!("{} {:<8} {}", priority, record.tag, record.message),
-                "repeat_count": 1,
-            })
-        })
-        .collect();
-    let log_path = logcat_path.is_file().then(|| {
+    let records = parse_logcat_records(&text);
+    if records.is_empty() && logcat_has_body(&text) {
+        return Err(dead_logs_read_error(
+            artifacts,
+            &logcat_path,
+            "logcat_invalid",
+            format!(
+                "persisted logcat {} contains no valid logcat records",
+                logcat_path.display()
+            ),
+            &crash_json,
+        ));
+    }
+    let view = build_log_view(
+        all,
+        explicit_priority,
+        tag.as_deref(),
+        session.package(),
+        true,
+        records,
+    );
+    let total = view.total;
+    let matched = view.matched;
+    let log_path = Some(
         std::fs::canonicalize(&logcat_path)
             .unwrap_or_else(|_| logcat_path.clone())
             .display()
-            .to_string()
-    });
+            .to_string(),
+    );
     Ok(json!({
         "launched": true,
         "stage_reached": "first_frame",
         "live": false,
         "total": total,
-        "count": records.len(),
+        "count": matched,
         "collapsed": 0,
-        "filter": {
-            "min_priority": min_priority,
-            "package": if package_filter { json!(package) } else { Value::Null },
-            "default_view": default_view,
-            "dropped": filtered,
-            "note": if default_view {
-                "default view: priority >= W plus records naming the app package; pass \"all\": true (or min_priority \"V\") for the whole buffer"
-            } else {
-                "explicit filter applied; the persisted logs/logcat.txt keeps every record"
-            },
-        },
-        "logs": lines,
+        "filter": view.filter,
+        "logs": view.lines,
         "log_path": log_path,
         "crash": crash,
         "session_exit": facts,
-        "note": logs_empty_note(total, records.len()),
+        "note": logs_empty_note(total, matched),
     }))
 }
 
