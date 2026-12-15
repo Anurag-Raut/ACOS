@@ -6,15 +6,6 @@ import android.os.Bundle;
 import android.util.Log;
 import android.widget.TextView;
 
-/**
- * App-data seeding fixture: reads {@code gaten_lookup_tally} from
- * {@link SharedPreferences} at create time and displays the value.
- *
- * Observable behaviour:
- *  - id=tally shows "Tally: &lt;value&gt;" when the preference exists
- *  - id=tally shows "Tally: none" when it is absent
- *  - tag AcosPrefs logs "tally=&lt;value&gt;" (or "tally=none")
- */
 public class MainActivity extends Activity {
     private static final String TAG = "AcosPrefs";
     private static final String PREFS = "gaten_lookup_tally";
