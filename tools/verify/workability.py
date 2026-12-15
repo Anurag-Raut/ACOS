@@ -468,6 +468,9 @@ def load_quarantine(path=QUARANTINE_PATH, today=None):
             if k not in allowed_fields:
                 errors.append(f"line {lineno}: unknown quarantine field {k!r}")
                 continue
+            if v.startswith(("{", "[")):
+                errors.append(f"line {lineno}: flow-style values are not allowed")
+                continue
             current[k] = unquote_scalar(v)
             continue
         if current is None:
@@ -687,15 +690,14 @@ def classify_scenario_expected(
     if expected == "unsupported":
         if outcome != "unsupported":
             return "FAIL", False, f"expected unsupported, got {outcome}"
-        if expect_error_code:
-            if error_code != expect_error_code:
-                return (
-                    "FAIL",
-                    False,
-                    f"expected error code {expect_error_code}, got {error_code}",
-                )
-        elif not error_code:
-            return "FAIL", False, "expected unsupported without error code"
+        if not expect_error_code:
+            return "FAIL", False, "expected unsupported requires expect_error.code"
+        if error_code != expect_error_code:
+            return (
+                "FAIL",
+                False,
+                f"expected error code {expect_error_code}, got {error_code}",
+            )
         if expect_error_reason and error_reason != expect_error_reason:
             return (
                 "FAIL",
@@ -2329,13 +2331,27 @@ def diff_reports(base, cand, strict=False):
         item = cand_items[item_id]
         expected = item.get("expected")
         status = item.get("status")
-        is_false_pass = bool(item.get("false_pass")) or (
-            expected != "pass" and status == "PASS"
+        outcome = item.get("outcome")
+        is_false_pass = (
+            bool(item.get("false_pass"))
+            or (expected != "pass" and (status == "PASS" or outcome == "pass"))
         )
         if is_false_pass:
             if item_id not in false_pass_ids:
                 false_pass_ids.append(item_id)
             hard_failures.append(f"false_pass: {item_id}")
+        if status == "PASS" and outcome is not None and outcome != "pass":
+            hard_failures.append(
+                f"contradictory status/outcome: {item_id}: status={status} outcome={outcome}"
+            )
+        if status == "FAIL(pinned)" and outcome in ("pass", "infra_timeout", "skip"):
+            hard_failures.append(
+                f"contradictory status/outcome: {item_id}: status={status} outcome={outcome}"
+            )
+        if status == "UNSUPPORTED" and outcome is not None and outcome != "unsupported":
+            hard_failures.append(
+                f"contradictory status/outcome: {item_id}: status={status} outcome={outcome}"
+            )
         expect_error = item.get("expect_error") or None
         error_code = item.get("error_code")
         if expect_error is not None and error_code != expect_error:
@@ -2385,6 +2401,13 @@ def diff_reports(base, cand, strict=False):
     partial = bool(cand_summary.get("partial") or cand_provenance.get("partial"))
     if strict and partial:
         hard_failures.append("partial run under --strict")
+    interrupted = bool(
+        cand.get("interrupted")
+        or cand_summary.get("interrupted")
+        or cand_provenance.get("interrupted")
+    )
+    if interrupted:
+        hard_failures.append("candidate run interrupted")
     hard_failures = sorted(set(hard_failures))
     return {
         "ok": not hard_failures,
