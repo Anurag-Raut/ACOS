@@ -1,0 +1,46 @@
+# Fixture sanity check: verifies tree-cap.apk builds and renders its visible
+# text nodes. This YAML does not exercise max_nodes (verify runs in-process);
+# the regression gate for max_nodes is the ignored integration test
+# crates/acos-cli/tests/tree_cap.rs.
+version: 1
+name: tree-cap
+description: >-
+  Fixture sanity check for tree-cap.apk: many non-text views before visible
+  text nodes; verifies the fixture builds and renders its text nodes.
+app: fixtures/build/apps/tree-cap.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 512
+  wall_ms: 60000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.treecap/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: first}
+      timeout_ms: 10000
+  - assert_text:
+      selector: {id: first}
+      text: {exact: "First visible"}
+  - assert_text:
+      selector: {id: second}
+      text: {exact: "Second visible"}
+  - assert_text:
+      selector: {id: third}
+      text: {exact: "Third visible"}
+  - assert_tree:
+      record: before
+  - assert_tree:
+      not_grown_since: before

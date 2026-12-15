@@ -168,13 +168,19 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> ver
 4. **Observe before acting.** `acos_observe_tree` returns nodes with
    `resource_id`, `text`, `content_desc`, `class`, `bounds`,
    `clickable/enabled/focused/scrollable`. Use those bounds and ids for the
-   next step. The full untruncated tree is always written to `tree_path` (even
-   when `max_nodes` caps the inline result); an out-of-range `cursor` reports
-   `cursor_out_of_range: true` with `returned: 0` and still keeps `tree_path`.
-   Before the app has a window the reply is `unsupported` with
-   `details.reason = "not_ready"` — never an empty tree. Each window's nodes
-   carry its `window` label; a dialog or React Native `Modal` appears only
-   under its own dialog window, never also duplicated under `main`.
+   next step. `max_nodes` caps the visible compact nodes after filtering (so
+   `max_nodes: 1` returns the first visible node, never zero because of
+   structural wrappers); `tree.complete` is `false` and `tree.truncated_by` is
+   `"max_nodes"` when the cap omitted visible nodes, or `"guest"` when the guest
+   probe itself truncated. An incomplete (or truncated-to-zero) compact tree
+   never proves a node is absent; a complete empty compact tree is a valid
+   canvas/icon-only screen. Each window's nodes carry its `window` label; a
+   dialog or React Native `Modal` appears only under its own dialog window,
+   never also duplicated under `main`. The full untruncated tree is always
+   written to `tree_path` (even when `max_nodes` caps the inline result); an
+   out-of-range `cursor` reports `cursor_out_of_range: true` with `returned: 0`
+   and still keeps `tree_path`. Before the app has a window the reply is
+   `unsupported` with `details.reason = "not_ready"` — never an empty tree.
 5. **Act.** `acos_tap {"text": "Increment"}` (preferred),
    `acos_tap {"content_desc": "Search Japanese dictionary"}`,
    `acos_tap {"id": "inc"}`, `acos_tap {"x":.., "y":..}`,

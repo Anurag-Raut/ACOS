@@ -195,6 +195,10 @@ pub struct ObserveArgs {
     #[arg(long, default_value_t = 0)]
     pub cursor: usize,
 
+    /// Maximum visible compact tree nodes (default 2000).
+    #[arg(long)]
+    pub max_nodes: Option<usize>,
+
     /// Explicitly request the frame (the default `observe` result). Mutually
     /// exclusive with `--tree`/`--text`; accepted so `observe --frame` works.
     #[arg(long)]
@@ -209,14 +213,34 @@ pub struct ObserveArgs {
     pub json: bool,
 }
 
+fn observe_flag_conflict(
+    frame: bool,
+    tree: bool,
+    text: bool,
+    full: bool,
+) -> Option<(&'static str, &'static str)> {
+    if frame && (tree || text) {
+        return Some(("`--frame` cannot be combined with `--tree`/`--text`", "frame"));
+    }
+    if full && text {
+        return Some((
+            "`--full` cannot be combined with `--text`; text renders the compact visible page",
+            "full",
+        ));
+    }
+    None
+}
+
 /// Run `acos observe`.
 pub fn observe(args: ObserveArgs) -> ExitCode {
-    if args.frame && (args.tree || args.text) {
+    if let Some((message, field)) =
+        observe_flag_conflict(args.frame, args.tree, args.text, args.full)
+    {
         let envelope = fail(
             &new_request_id(),
             ErrorCode::InvalidArgument,
-            "`--frame` cannot be combined with `--tree`/`--text`",
-            json!({"field": "frame"}),
+            message,
+            json!({"field": field}),
         );
         return emit(&envelope, args.json);
     }
@@ -232,7 +256,7 @@ pub fn observe(args: ObserveArgs) -> ExitCode {
             .screenshot
             .as_ref()
             .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
-        let daemon_args = json!({
+        let mut daemon_args = json!({
             "base": daemon_base(&args.session),
             "tree": args.tree,
             "text": args.text,
@@ -241,6 +265,9 @@ pub fn observe(args: ObserveArgs) -> ExitCode {
             "png": screenshot.is_some(),
             "screenshot": screenshot.as_ref().map(|p| p.display().to_string()),
         });
+        if let Some(max_nodes) = args.max_nodes {
+            daemon_args["max_nodes"] = json!(max_nodes);
+        }
         if let Some(code) = call_running_daemon(tool, &daemon_args, args.json) {
             return code;
         }
@@ -273,8 +300,30 @@ pub fn observe(args: ObserveArgs) -> ExitCode {
                     "full_tree": args.full,
                     "cursor": args.cursor,
                 });
+                if let Some(max_nodes) = args.max_nodes {
+                    result["max_nodes"] = json!(max_nodes);
+                }
                 if args.text {
-                    result["text"] = json!(crate::observe_tree::tree_text(&tree));
+                    let full_tree = crate::observe_tree::tree_to_json(&tree);
+                    let opts = acos_protocol::reply::TreeShapeOptions {
+                        cursor: args.cursor,
+                        page_size: acos_protocol::reply::DEFAULT_PAGE_SIZE,
+                        full: false,
+                        artifacts_dir: None,
+                        session: None,
+                        max_nodes: Some(args.max_nodes.unwrap_or(2000).max(1)),
+                    };
+                    let shaped = acos_protocol::reply::shape_tree(&full_tree, None, &opts);
+                    let page_nodes = shaped
+                        .view
+                        .get("nodes")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    result["text"] =
+                        json!(acos_protocol::reply::compact_page_text(page_nodes));
+                    result["text_node_count"] = json!(shaped.total);
+                    result["text_next_cursor"] = json!(shaped.next_cursor);
                 }
                 Envelope::pass(
                     &request_id,
@@ -903,6 +952,9 @@ pub struct SessionObserveArgs {
     /// Compact-screen page cursor.
     #[arg(long, default_value_t = 0)]
     pub cursor: usize,
+    /// Maximum visible compact tree nodes (default 2000).
+    #[arg(long)]
+    pub max_nodes: Option<usize>,
     /// Explicitly request the frame (the default result).
     #[arg(long)]
     pub frame: bool,
@@ -1127,6 +1179,17 @@ fn session_status(args: SessionCmdArgs) -> ExitCode {
 }
 
 fn session_observe(args: SessionObserveArgs) -> ExitCode {
+    if let Some((message, field)) =
+        observe_flag_conflict(args.frame, args.tree, args.text, args.full)
+    {
+        let envelope = fail(
+            &new_request_id(),
+            ErrorCode::InvalidArgument,
+            message,
+            json!({"field": field}),
+        );
+        return emit(&envelope, args.json);
+    }
     let tool = if args.tree || args.text {
         "acos_observe_tree"
     } else {
@@ -1147,6 +1210,9 @@ fn session_observe(args: SessionObserveArgs) -> ExitCode {
     if tool == "acos_observe_tree" {
         daemon_args["settle_timeout_ms"] = json!(args.settle_timeout_ms);
     }
+    if let Some(max_nodes) = args.max_nodes {
+        daemon_args["max_nodes"] = json!(max_nodes);
+    }
     if let Some(code) = call_ensure_daemon(tool, &daemon_args, args.json) {
         return code;
     }
@@ -1158,6 +1224,7 @@ fn session_observe(args: SessionObserveArgs) -> ExitCode {
         text: args.text,
         full: args.full,
         cursor: args.cursor,
+        max_nodes: args.max_nodes,
         frame: args.frame,
         timeout: 120,
         json: args.json,
@@ -1801,5 +1868,16 @@ mod tests {
         assert_eq!(payload["mime_type"], "application/pdf");
         assert_eq!(payload["writable"], true);
         assert_eq!(payload["capture_seq"], 5);
+    }
+
+    #[test]
+    fn observe_rejects_full_with_text_and_frame_with_tree() {
+        let frame_tree = observe_flag_conflict(true, true, false, false).expect("frame/tree");
+        assert_eq!(frame_tree.1, "frame");
+        let full_text = observe_flag_conflict(false, true, true, true).expect("full/text");
+        assert_eq!(full_text.1, "full");
+        assert!(full_text.0.contains("--full"));
+        assert!(observe_flag_conflict(false, true, true, false).is_none());
+        assert!(observe_flag_conflict(false, true, false, true).is_none());
     }
 }
