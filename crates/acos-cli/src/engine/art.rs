@@ -336,8 +336,8 @@ pub struct ArtSession {
     settle_polls: u32,
     /// The frame the executor will compare an input against (snapshotted in
     /// [`SessionBackend::begin_input`], before the traversal a selector tap
-    /// needs to resolve its point): its content hash and its tree signature.
-    input_baseline: Option<(String, u64)>,
+    /// needs to resolve its point).
+    input_baseline: Option<InputBaseline>,
     /// SYSUI3A: the windows (label, id, z, bounds, touchable) the session held
     /// immediately before the current input action, snapshotted by
     /// [`Self::begin_input`] from the bound frame. A tap whose target window the
@@ -988,6 +988,21 @@ struct DiffBaseline {
 }
 
 #[derive(Clone)]
+struct InputBaseline {
+    md5: String,
+    tree_signature: u64,
+    content_signature: u64,
+}
+
+fn input_baseline_from_frame(frame: &CachedFrame) -> InputBaseline {
+    InputBaseline {
+        md5: frame.md5.clone(),
+        tree_signature: frame.signature,
+        content_signature: frame.content_signature,
+    }
+}
+
+#[derive(Clone)]
 struct CachedFrame {
     seq: u64,
     /// C1 store counter the reply carried (tree-only metadata or capture).
@@ -1000,6 +1015,7 @@ struct CachedFrame {
     tree: UiTree,
     /// Structural signature of `tree` (see [`tree_signature`]).
     signature: u64,
+    content_signature: u64,
     captured_at_ms: u64,
     captured_at: String,
     /// ROT8b: this observation is the task-finished (`window-gone`) state: an
@@ -1638,22 +1654,22 @@ fn tree_signature(tree: &UiTree) -> u64 {
 /// Did an input change the state, measured so that the answer can never
 /// disagree with the executor's `state_change` assertion?
 ///
-/// Two independent signals are required, because each one alone is noisy in a
-/// different direction:
+/// Semantics by settle rule:
+/// * `strict`: both the pixel md5 and the full structural tree signature must
+///   change, so a blinking cursor or an unpainted attribute is not a change;
+/// * `content`: only the content signature is compared (the same field set
+///   content settle uses; pixels and geometry animation are excluded);
+/// * `fast`: the guest's own tree-change verdict is authoritative, with this
+///   strict comparison as the fallback when the guest reported none.
 ///
-/// * the **content hash** (SHA-256 of the encoded pixels) also changes when the
-///   text cursor blinks between two captures of an unchanged screen;
-/// * the **tree signature** also changes for attributes that paint nothing
-///   (T07's submit tap flips a view attribute and leaves the pixels identical).
-///
-/// A change is claimed only when both moved: a blinking cursor or an unpainted
-/// attribute is then "delivered, no visual change" (never a false claim), and a
-/// real change satisfies the executor's own tree+screenshot requirement.
-fn state_changed(baseline: Option<&(String, u64)>, current: Option<&CachedFrame>) -> bool {
-    match (baseline, current) {
-        (Some((md5, signature)), Some(frame)) => frame.md5 != *md5 && frame.signature != *signature,
-        // No baseline: never claim that nothing changed.
-        _ => true,
+/// With no pre-action baseline nothing can be compared, so no change is claimed.
+fn state_changed(mode: &str, baseline: Option<&InputBaseline>, current: Option<&CachedFrame>) -> bool {
+    let (Some(baseline), Some(frame)) = (baseline, current) else {
+        return false;
+    };
+    match mode {
+        "content" => frame.content_signature != baseline.content_signature,
+        _ => frame.md5 != baseline.md5 && frame.signature != baseline.tree_signature,
     }
 }
 
@@ -4002,6 +4018,7 @@ impl ArtSession {
         timing: &mut InputTiming,
     ) -> Result<(), BackendError> {
         let gesture = request.clone();
+        let baseline = self.input_baseline.clone();
         self.trees_bound_at_input = self.trees_bound;
         match self.command_raw(request) {
             Ok(reply) => {
@@ -4012,7 +4029,6 @@ impl ArtSession {
                     .and_then(|v| v.as_array())
                     .cloned()
                     .unwrap_or_default();
-                let baseline = self.input_baseline.clone();
                 if let Some(seq) = reply.get("probe_seq").and_then(|v| v.as_u64()) {
                     self.last_probe_seq = Some(self.last_probe_seq.map_or(seq, |seen| seen.max(seq)));
                 }
@@ -4073,13 +4089,19 @@ impl ArtSession {
                 // point-resolution traversal). Both verdicts then agree by
                 // construction: equal hashes are "delivered, no visual change",
                 // different hashes are a state change the executor also sees.
-                let mut visual_change = state_changed(baseline.as_ref(), self.cached.as_ref());
+                let mut visual_change = if self.settle_mode == "content" {
+                    false
+                } else {
+                    state_changed(self.settle_mode, baseline.as_ref(), self.cached.as_ref())
+                };
                 // P1: in fast mode the guest bound a probe sample that differs
                 // from the pre-action tree (or explicitly fell back without a
                 // change). That verdict wins so a mid-animation frame is never
                 // reported as a state change the tree did not show.
-                if let Some(changed) = settle_state_changed(&reply) {
-                    visual_change = changed;
+                if self.settle_mode == "fast" {
+                    if let Some(changed) = settle_state_changed(&reply) {
+                        visual_change = changed;
+                    }
                 }
                 let mut input_delivery = delivery(&reply, visual_change);
                 if refreshed_via_followup {
@@ -4125,8 +4147,10 @@ impl ArtSession {
                     let report = self.content_settle_after_input()?;
                     self.last_input_settle = Some(report.clone());
                     self.bound_settle = Some(report.clone());
+                    let changed = state_changed("content", baseline.as_ref(), self.cached.as_ref());
                     if let Some(input) = self.last_input.as_mut() {
                         input.settle = Some(report);
+                        input.visual_change |= changed;
                     }
                 }
                 Ok(())
@@ -4181,8 +4205,10 @@ impl ArtSession {
                     let report = self.content_settle_after_input()?;
                     self.last_input_settle = Some(report.clone());
                     self.bound_settle = Some(report.clone());
+                    let changed = state_changed("content", baseline.as_ref(), self.cached.as_ref());
                     if let Some(input) = self.last_input.as_mut() {
                         input.settle = Some(report);
+                        input.visual_change |= changed;
                     }
                 }
                 Ok(())
@@ -4228,13 +4254,14 @@ impl ArtSession {
         // the one it handed back at the previous step (snapshotted before the
         // traversal a selector tap needs to resolve its point), falling back to
         // the current cache when the caller drives the session directly.
-        let baseline = self.input_baseline.clone().or_else(|| {
-            self.cached
-                .as_ref()
-                .map(|frame| (frame.md5.clone(), frame.signature))
-        });
+        let baseline = self
+            .input_baseline
+            .clone()
+            .or_else(|| self.cached.as_ref().map(input_baseline_from_frame));
         let mut polls = 0u64;
-        let mut last_hash = baseline.clone();
+        let mut last_hash = baseline
+            .as_ref()
+            .map(|b| (b.md5.clone(), b.tree_signature, b.content_signature));
         let mut visual_change = false;
         let mut budget_hit = false;
         loop {
@@ -4242,7 +4269,14 @@ impl ArtSession {
             self.request_tree()?;
             let (seq, hash) = {
                 let cached = self.require_cached_frame()?;
-                (cached.seq, (cached.md5.clone(), cached.signature))
+                (
+                    cached.seq,
+                    (
+                        cached.md5.clone(),
+                        cached.signature,
+                        cached.content_signature,
+                    ),
+                )
             };
             if seq <= previous_seq {
                 return Err(stale_frame(
@@ -4251,10 +4285,13 @@ impl ArtSession {
                     &format!("{context} (recovery after refused frame)"),
                 ));
             }
-            if state_changed(baseline.as_ref(), self.cached.as_ref()) {
+            if state_changed(self.settle_mode, baseline.as_ref(), self.cached.as_ref()) {
                 visual_change = true;
             }
-            let repeated = last_hash.as_ref() == Some(&hash);
+            let repeated = match self.settle_mode {
+                "content" => last_hash.as_ref().is_some_and(|last| last.2 == hash.2),
+                _ => last_hash.as_ref() == Some(&hash),
+            };
             last_hash = Some(hash);
             if visual_change {
                 // A traversal whose tree differs from the pre-action state is the
@@ -4413,6 +4450,7 @@ impl ArtSession {
             tree
         };
         let signature = tree_signature(&tree);
+        let content_signature = acos_verify::settle::content_signature(&tree);
         let captured_at_ms = now_unix_ms();
         let frame = CachedFrame {
             seq,
@@ -4422,6 +4460,7 @@ impl ArtSession {
             png,
             tree,
             signature,
+            content_signature,
             captured_at_ms,
             captured_at: rfc3339(captured_at_ms),
             gone: window_gone,
@@ -4564,6 +4603,9 @@ impl ArtSession {
     ) -> Result<(), BackendError> {
         let started = Instant::now();
         let t0 = m5_now_us();
+        if settle == "strict" {
+            self.bound_settle = None;
+        }
         let mut request = serde_json::json!({"cmd":"tree", "settle": settle});
         let settle_timeout = timeout_ms.or(self.settle_timeout_ms);
         if let Some(timeout) = settle_timeout {
@@ -6540,10 +6582,13 @@ impl SessionBackend for ArtSession {
     /// case (a caller that asked for content and then captured): a content
     /// record says the *tree* was stable while the pixels may still animate.
     fn capture(&mut self) -> Result<ObservedFrame, BackendError> {
+        let content_requested = self.observation_settle == "content";
         let previous = self.last_frame_seq();
         let observed = self.frame()?;
-        if let Some(error) = content_capture_refusal(self.bound_settle.as_ref()) {
-            return Err(error);
+        if !content_requested {
+            if let Some(error) = content_capture_refusal(self.bound_settle.as_ref()) {
+                return Err(error);
+            }
         }
         if observed.frame_seq() <= previous {
             return Err(stale_frame(previous, observed.frame_seq(), "capture"));
@@ -6671,10 +6716,7 @@ impl SessionBackend for ArtSession {
         if self.settle_mode != "content" {
             self.bound_settle = None;
         }
-        self.input_baseline = self
-            .cached
-            .as_ref()
-            .map(|frame| (frame.md5.clone(), frame.signature));
+        self.input_baseline = self.cached.as_ref().map(input_baseline_from_frame);
         // SYSUI3A: the window stack the action starts from. A tap that closes
         // the window it landed on is only provable against this record: the
         // window must have existed before and must be gone afterwards.
@@ -6713,6 +6755,18 @@ impl SessionBackend for ArtSession {
         // point the policy sends to another window is a real disagreement, not
         // something this layer hides).
         self.tap(x, y)
+    }
+
+    fn long_press(&mut self, x: i32, y: i32, duration_ms: u64) -> Result<(), BackendError> {
+        self.input_command(
+            serde_json::json!({
+                "cmd": "long_press",
+                "x": x,
+                "y": y,
+                "duration_ms": duration_ms.clamp(1, 30_000),
+            }),
+            "input.long_press",
+        )
     }
 
     /// REL3S: one real swipe/scroll gesture through the guest's live input
@@ -7475,6 +7529,10 @@ impl SessionBackend for DeferredArtSession {
 
     fn tap_in_window(&mut self, window: &str, x: i32, y: i32) -> Result<(), BackendError> {
         self.ensure_started()?.tap_in_window(window, x, y)
+    }
+
+    fn long_press(&mut self, x: i32, y: i32, duration_ms: u64) -> Result<(), BackendError> {
+        self.ensure_started()?.long_press(x, y, duration_ms)
     }
 
     fn swipe(
@@ -9378,7 +9436,7 @@ pub(crate) mod tests {
                 "      if [ \"$trees\" -{condition} {change_after} ]; then\n"
             ));
             body.push_str(&format!(
-                "      echo '{{\"ok\":true,\"cmd\":\"tree\",\"frame_seq\":'\"$trees\"',\"md5\":\"m-{text}\",\"png\":\"{}\",\"tree\":{{\"nodes\":[{{\"class\":\"android.widget.TextView\",\"text\":\"{text}\",\"bounds\":\"[0,0][10,10]\"}}]}}}}'\n",
+                "      echo '{{\"ok\":true,\"cmd\":\"tree\",\"frame_seq\":'\"$trees\"',\"probe_seq\":'\"$trees\"',\"md5\":\"m-{text}\",\"png\":\"{}\",\"tree\":{{\"nodes\":[{{\"class\":\"android.widget.TextView\",\"text\":\"{text}\",\"bounds\":\"[0,0][10,10]\"}}]}}}}'\n",
                 png.display()
             ));
             body.push_str("      fi\n");
@@ -9646,6 +9704,315 @@ pub(crate) mod tests {
         session.close().expect("clean close");
         std::env::remove_var("ACOS_ART_BIN");
         std::env::remove_var("ACOS_ART_SETTLE_MS");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn noop_content_swipe_compares_before_and_after_frames() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("noop-swipe");
+        let png = dir.join("tiny.png");
+        std::fs::write(&png, super::super::fake::TINY_PNG).unwrap();
+        let script = dir.join("fake-acos-art-swipe.sh");
+        let tree = r#"{"nodes":[{"class":"android.widget.TextView","text":"Counter","bounds":"[0,0][100,100]","visible":true,"window":"main"}]}"#;
+        let mut body = String::new();
+        body.push_str("#!/bin/sh\n");
+        body.push_str("echo '{\"ok\":true,\"cmd\":\"ready\",\"package\":\"dev.test\",\"activity\":\"dev.test/.Main\",\"width\":1080,\"height\":2400,\"density\":420}'\n");
+        body.push_str("seq=0\n");
+        body.push_str("while IFS= read -r line; do\n");
+        body.push_str("  case \"$line\" in\n");
+        body.push_str("    *'\"cmd\":\"tree\"'*)\n");
+        body.push_str("      seq=$((seq+1))\n");
+        body.push_str(&format!(
+            "      printf '{{\"ok\":true,\"cmd\":\"tree\",\"frame_seq\":%s,\"probe_seq\":%s,\"md5\":\"m1\",\"png\":\"{}\",\"settle\":{{\"mode\":\"fast\",\"settled\":true,\"bound\":\"content\"}},\"tree\":{tree}}}\\n' \"$seq\" \"$seq\"\n",
+            png.display()
+        ));
+        body.push_str("      ;;\n");
+        body.push_str("    *'\"cmd\":\"swipe\"'*)\n");
+        body.push_str("      seq=$((seq+1))\n");
+        body.push_str(&format!(
+            "      printf '{{\"ok\":true,\"cmd\":\"swipe\",\"frame_seq\":%s,\"probe_seq\":%s,\"md5\":\"m1\",\"png\":\"{}\",\"gesture\":{{\"seqs\":[1],\"acks\":[{{\"seq\":1,\"handled\":true,\"latency_us\":100}}]}},\"settle\":{{\"mode\":\"fast\",\"settled\":true,\"bound\":\"fast\",\"state_changed\":true}},\"tree\":{tree}}}\\n' \"$seq\" \"$seq\"\n",
+            png.display()
+        ));
+        body.push_str("      ;;\n");
+        body.push_str("    *'\"cmd\":\"close\"'*)\n");
+        body.push_str("      echo '{\"ok\":true,\"cmd\":\"close\"}'\n");
+        body.push_str("      exit 0\n");
+        body.push_str("      ;;\n");
+        body.push_str("    *)\n");
+        body.push_str("      echo '{\"ok\":false,\"code\":\"UNSUPPORTED_ANDROID_API\",\"error\":\"unsupported\"}'\n");
+        body.push_str("      ;;\n");
+        body.push_str("  esac\n");
+        body.push_str("done\n");
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        let _guard = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let mut session = ArtSession::start(&apk, &dir).expect("fake session starts");
+        let _ = session.frame().expect("baseline frame");
+        session.set_settle_mode("content");
+        session.begin_input();
+        session
+            .swipe((100.0, 100.0), (100.0, 200.0), 100, false)
+            .expect("no-op swipe settles");
+        let delivery = session.last_input_delivery().expect("delivery");
+        assert!(delivery.delivered);
+        assert!(
+            !delivery.visual_change,
+            "an unchanged frame and tree is not a state change: {delivery:?}"
+        );
+        assert_eq!(
+            session
+                .last_input_settle()
+                .and_then(|settle| settle.get("mode"))
+                .and_then(serde_json::Value::as_str),
+            Some("content")
+        );
+        let _ = session.close();
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn animating_noop_content_swipe_is_not_a_state_change() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("animating-noop-swipe");
+        let png = dir.join("tiny.png");
+        std::fs::write(&png, super::super::fake::TINY_PNG).unwrap();
+        let script = dir.join("fake-acos-art-animating.sh");
+        let mut body = String::new();
+        body.push_str("#!/bin/sh\n");
+        body.push_str("echo '{\"ok\":true,\"cmd\":\"ready\",\"package\":\"dev.test\",\"activity\":\"dev.test/.Main\",\"width\":1080,\"height\":2400,\"density\":420}'\n");
+        body.push_str("seq=0\n");
+        body.push_str("while IFS= read -r line; do\n");
+        body.push_str("  case \"$line\" in\n");
+        body.push_str("    *'\"cmd\":\"tree\"'*)\n");
+        body.push_str("      seq=$((seq+1))\n");
+        body.push_str(&format!(
+            "      printf '{{\"ok\":true,\"cmd\":\"tree\",\"frame_seq\":%s,\"probe_seq\":%s,\"md5\":\"m%s\",\"png\":\"{}\",\"settle\":{{\"mode\":\"fast\",\"settled\":true,\"bound\":\"content\"}},\"tree\":{{\"nodes\":[{{\"class\":\"android.widget.TextView\",\"text\":\"Counter\",\"bounds\":\"[%s,0][%s,100]\",\"visible\":true,\"window\":\"main\"}}]}}}}\\n' \"$seq\" \"$seq\" \"$seq\" \"$seq\" \"$((100+seq))\"\n",
+            png.display()
+        ));
+        body.push_str("      ;;\n");
+        body.push_str("    *'\"cmd\":\"swipe\"'*)\n");
+        body.push_str("      seq=$((seq+1))\n");
+        body.push_str(&format!(
+            "      printf '{{\"ok\":true,\"cmd\":\"swipe\",\"frame_seq\":%s,\"probe_seq\":%s,\"md5\":\"m%s\",\"png\":\"{}\",\"gesture\":{{\"seqs\":[1],\"acks\":[{{\"seq\":1,\"handled\":true,\"latency_us\":100}}]}},\"settle\":{{\"mode\":\"fast\",\"settled\":true,\"bound\":\"fast\",\"state_changed\":true}},\"tree\":{{\"nodes\":[{{\"class\":\"android.widget.TextView\",\"text\":\"Counter\",\"bounds\":\"[%s,0][%s,100]\",\"visible\":true,\"window\":\"main\"}}]}}}}\\n' \"$seq\" \"$seq\" \"$seq\" \"$seq\" \"$((100+seq))\"\n",
+            png.display()
+        ));
+        body.push_str("      ;;\n");
+        body.push_str("    *'\"cmd\":\"close\"'*)\n");
+        body.push_str("      echo '{\"ok\":true,\"cmd\":\"close\"}'\n");
+        body.push_str("      exit 0\n");
+        body.push_str("      ;;\n");
+        body.push_str("    *)\n");
+        body.push_str("      echo '{\"ok\":false,\"code\":\"UNSUPPORTED_ANDROID_API\",\"error\":\"unsupported\"}'\n");
+        body.push_str("      ;;\n");
+        body.push_str("  esac\n");
+        body.push_str("done\n");
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        let _guard = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let mut session = ArtSession::start(&apk, &dir).expect("fake session starts");
+        let _ = session.frame().expect("baseline frame");
+        session.set_settle_mode("content");
+        session.begin_input();
+        session
+            .swipe((100.0, 100.0), (100.0, 200.0), 100, false)
+            .expect("animating no-op swipe settles");
+        let delivery = session.last_input_delivery().expect("delivery");
+        assert!(delivery.delivered);
+        assert!(
+            !delivery.visual_change,
+            "content-mode change compares content only; animated bounds and pixels are not a state change: {delivery:?}"
+        );
+        assert_eq!(
+            session
+                .last_input_settle()
+                .and_then(|settle| settle.get("mode"))
+                .and_then(serde_json::Value::as_str),
+            Some("content")
+        );
+        let _ = session.close();
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn content_settle_removal_evidence_survives_recomputation() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("content-removal");
+        let png = dir.join("tiny.png");
+        std::fs::write(&png, super::super::fake::TINY_PNG).unwrap();
+        let script = dir.join("fake-acos-art-removal.sh");
+        let mut body = String::new();
+        body.push_str("#!/bin/sh\n");
+        body.push_str("echo '{\"ok\":true,\"cmd\":\"ready\",\"package\":\"dev.test\",\"activity\":\"dev.test/.Main\",\"width\":1080,\"height\":2400,\"density\":420}'\n");
+        body.push_str("seq=0\n");
+        body.push_str("while IFS= read -r line; do\n");
+        body.push_str("  case \"$line\" in\n");
+        body.push_str("    *'\"cmd\":\"tree\"'*)\n");
+        body.push_str("      seq=$((seq+1))\n");
+        body.push_str(&format!(
+            "      printf '{{\"ok\":true,\"cmd\":\"tree\",\"frame_seq\":%s,\"probe_seq\":%s,\"md5\":\"m1\",\"png\":\"{}\",\"settle\":{{\"mode\":\"fast\",\"settled\":true,\"bound\":\"content\"}},\"tree\":{{\"nodes\":[{{\"class\":\"android.widget.TextView\",\"id\":\"x\",\"text\":\"Counter\",\"bounds\":\"[0,0][100,100]\",\"visible\":true,\"window\":\"main\"}}],\"windows\":[{{\"id\":\"w-app\",\"window\":\"main\",\"type\":1,\"z\":0,\"bounds\":\"[0,0][1080,2400]\",\"focus\":true,\"touch\":true}}]}}}}\\n' \"$seq\" \"$seq\"\n",
+            png.display()
+        ));
+        body.push_str("      ;;\n");
+        body.push_str("    *'\"cmd\":\"tap\"'*)\n");
+        body.push_str("      seq=$((seq+1))\n");
+        body.push_str(&format!(
+            "      printf '{{\"ok\":true,\"cmd\":\"tap\",\"frame_seq\":%s,\"probe_seq\":%s,\"md5\":\"m1\",\"png\":\"{}\",\"tree\":{{\"nodes\":[{{\"class\":\"android.widget.TextView\",\"id\":\"x\",\"text\":\"Counter\",\"bounds\":\"[0,0][100,100]\",\"visible\":true,\"window\":\"main\"}}],\"windows\":[{{\"id\":\"w-other\",\"window\":\"other\",\"type\":1,\"z\":0,\"bounds\":\"[0,0][1080,2400]\",\"focus\":true,\"touch\":true}}]}},\"gesture\":{{\"seqs\":[1],\"acks\":[{{\"seq\":1,\"handled\":true,\"latency_us\":10}}]}},\"settle\":{{\"mode\":\"strict\",\"settled\":false,\"bound\":\"timeout\",\"reason\":\"detached\",\"pixels_changed\":true}}}}\\n' \"$seq\" \"$seq\"\n",
+            png.display()
+        ));
+        body.push_str("      ;;\n");
+        body.push_str("    *'\"cmd\":\"close\"'*)\n");
+        body.push_str("      echo '{\"ok\":true,\"cmd\":\"close\"}'\n");
+        body.push_str("      exit 0\n");
+        body.push_str("      ;;\n");
+        body.push_str("    *)\n");
+        body.push_str("      echo '{\"ok\":false,\"code\":\"UNSUPPORTED_ANDROID_API\",\"error\":\"unsupported\"}'\n");
+        body.push_str("      ;;\n");
+        body.push_str("  esac\n");
+        body.push_str("done\n");
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        let _guard = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let mut session = ArtSession::start(&apk, &dir).expect("fake session starts");
+        let _ = session.frame().expect("baseline frame");
+        session.set_settle_mode("content");
+        session.begin_input();
+        session.tap(10, 10).expect("tap completes");
+        let delivery = session.last_input_delivery().expect("delivery");
+        assert!(
+            delivery.visual_change,
+            "the removed window is the interaction evidence and survives content recomputation: {delivery:?}"
+        );
+        assert_eq!(
+            delivery
+                .settle
+                .as_ref()
+                .and_then(|settle| settle.get("mode"))
+                .and_then(serde_json::Value::as_str),
+            Some("content")
+        );
+        let _ = session.close();
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn content_recovery_recomputes_visual_change_after_content_settle() {
+        let dir = scratch_dir("content-recovery-change");
+        let script = refusing_art_binary(&dir, 3);
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        let _guard = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+        std::env::set_var("ACOS_ART_SETTLE_NOCHANGE_POLLS", "2");
+        std::env::set_var("ACOS_ART_SETTLE_MS", "3000");
+        let mut session = ArtSession::start(&apk, &dir).expect("fake session starts");
+        let _ = session.frame().expect("baseline frame");
+        session.set_settle_mode("content");
+        session.begin_input();
+        session.tap(1, 1).expect("recovery completes");
+        let delivery = session.last_input_delivery().expect("delivery");
+        assert!(
+            delivery.visual_change,
+            "content changed during the content window after recovery and must be reported: {delivery:?}"
+        );
+        let _ = session.close();
+        std::env::remove_var("ACOS_ART_BIN");
+        std::env::remove_var("ACOS_ART_SETTLE_NOCHANGE_POLLS");
+        std::env::remove_var("ACOS_ART_SETTLE_MS");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_changed_semantics_by_mode_and_missing_baseline() {
+        use acos_protocol::ui::Bounds;
+        let frame_meta = FrameMeta::new(1, "t", "req", 1080, 2400, 420, "m1", true);
+        let tree = |bounds: Bounds, text: &str| {
+            let mut tree = UiTree::new(
+                frame_meta.clone(),
+                "dev.test",
+                vec![UiNode::new("n1", "android.widget.TextView", bounds).with_text(text)],
+            );
+            tree.windows = Vec::new();
+            tree
+        };
+        let cached = |md5: &str, tree: UiTree| {
+            let signature = tree_signature(&tree);
+            let content_signature = acos_verify::settle::content_signature(&tree);
+            CachedFrame {
+                seq: 2,
+                buffer_generation: None,
+                frame_number: None,
+                md5: md5.to_string(),
+                png: None,
+                tree,
+                signature,
+                content_signature,
+                captured_at_ms: 0,
+                captured_at: String::new(),
+                gone: false,
+            }
+        };
+        let before_tree = tree(Bounds::new(0, 0, 100, 100), "Counter");
+        let baseline = InputBaseline {
+            md5: "m1".to_string(),
+            tree_signature: tree_signature(&before_tree),
+            content_signature: acos_verify::settle::content_signature(&before_tree),
+        };
+        let animating = cached("m2", tree(Bounds::new(5, 0, 105, 100), "Counter"));
+        assert!(
+            !state_changed("content", Some(&baseline), Some(&animating)),
+            "content mode ignores animated bounds and pixels"
+        );
+        assert!(
+            state_changed("strict", Some(&baseline), Some(&animating)),
+            "strict mode compares both pixels and the full tree"
+        );
+        let resized = cached("m2", tree(Bounds::new(0, 0, 100, 100), "Counter"));
+        assert!(!state_changed("content", Some(&baseline), Some(&resized)));
+        let changed = cached("m2", tree(Bounds::new(5, 0, 105, 100), "Changed"));
+        assert!(state_changed("content", Some(&baseline), Some(&changed)));
+        assert!(!state_changed("content", None, Some(&changed)));
+        assert!(!state_changed("strict", None, Some(&changed)));
+    }
+
+    #[test]
+    fn strict_tree_request_clears_a_previous_content_bound_settle() {
+        let dir = scratch_dir("strict-clears-bound-settle");
+        let script = fake_art_binary(&dir);
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        let _guard = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let mut session = ArtSession::start(&apk, &dir).expect("fake session starts");
+        session.bound_settle = Some(serde_json::json!({
+            "mode": "content", "settled": true, "bound": "content-stable"
+        }));
+        let _ = session.frame().expect("strict frame");
+        assert!(
+            session.bound_settle().is_none(),
+            "a strict traversal with no settle block must not keep the prior content record: {:?}",
+            session.bound_settle()
+        );
+        let _ = session.close();
+        std::env::remove_var("ACOS_ART_BIN");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
