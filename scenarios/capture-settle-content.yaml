@@ -1,0 +1,46 @@
+version: 1
+name: capture-settle-content
+description: >-
+  A capture step with settle: content settles on the content-stable rule on a
+  forever-animating screen instead of silently ignoring the field and timing out
+  under strict pixel settle.
+app: fixtures/build/apps/settle-lab.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+animations: on
+expectation: pass
+budgets:
+  memory_mib: 512
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.settletab/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: progress_start}
+      timeout_ms: 20000
+  - tap:
+      selector: {id: progress_start}
+      settle: content
+      settle_timeout_ms: 15000
+  - wait_for:
+      selector: {id: progress_stop}
+      timeout_ms: 15000
+  - capture:
+      name: content-capture
+      format: png
+      fresh: true
+      settle: content
+      settle_timeout_ms: 15000

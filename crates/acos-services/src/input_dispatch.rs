@@ -287,6 +287,90 @@ impl InputDispatch {
         self.publish_swipe(token, from, to, duration)
     }
 
+    /// Publish a real long press on `token`'s channel: `DOWN` at `(x, y)`,
+    /// hold for `duration`, then `UP` at the same point with matching
+    /// timestamps.
+    pub fn inject_long_press(
+        &mut self,
+        token: BinderId,
+        x: f32,
+        y: f32,
+        duration: Duration,
+    ) -> Result<Gesture> {
+        self.publish_long_press(token, x, y, duration)
+    }
+
+    fn publish_long_press(
+        &mut self,
+        token: BinderId,
+        x: f32,
+        y: f32,
+        duration: Duration,
+    ) -> Result<Gesture> {
+        let Some(publisher) = self.registry.publisher_mut(token) else {
+            let message = format!("inject_long_press: no input channel for token {:#x}", token.0);
+            self.events.push(InputEvent::Error {
+                token,
+                message: message.clone(),
+            });
+            return Err(ChannelError::Io(message));
+        };
+        let now = monotonic_nanos();
+        let hold_nanos = i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX / 2);
+        let down_event_id = publisher.allocate_event_id();
+        let mut down = crate::input_channel::MotionEvent::touch(
+            down_event_id,
+            crate::input_channel::ACTION_DOWN,
+            now,
+            now,
+            0.0,
+            0.0,
+        );
+        down.transform.tx = x;
+        down.transform.ty = y;
+        down.raw_transform.tx = x + self.raw_origin.0;
+        down.raw_transform.ty = y + self.raw_origin.1;
+        let down_dispatch = match publisher.publish_motion(&down) {
+            Ok(d) => d,
+            Err(e) => {
+                self.events.push(InputEvent::Error {
+                    token,
+                    message: format!("inject_long_press: {e}"),
+                });
+                return Err(e);
+            }
+        };
+        if !duration.is_zero() {
+            thread::sleep(duration);
+        }
+        let mut up = down.clone();
+        up.event_id = publisher.allocate_event_id();
+        up.action = crate::input_channel::ACTION_UP;
+        up.event_time = now.saturating_add(hold_nanos);
+        let up_dispatch = match publisher.publish_motion(&up) {
+            Ok(d) => d,
+            Err(e) => {
+                self.events.push(InputEvent::Error {
+                    token,
+                    message: format!("inject_long_press: {e}"),
+                });
+                return Err(e);
+            }
+        };
+        let gesture = crate::input_channel::Gesture {
+            dispatches: vec![down_dispatch, up_dispatch],
+        };
+        for d in &gesture.dispatches {
+            self.events.push(InputEvent::Published {
+                token,
+                seq: d.seq,
+                kind: "motion",
+                detail: format!("{:?} x={x} y={y}", d.kind),
+            });
+        }
+        Ok(gesture)
+    }
+
     fn publish_swipe(
         &mut self,
         token: BinderId,
@@ -1188,6 +1272,34 @@ impl InputHost {
         }
         let (token, gesture) = lock(&self.state).publish_on_live(|dispatch, token| {
             dispatch.inject_swipe(token, from, to, duration)
+        })?;
+        self.collect(&token, &gesture, ack_wait)
+    }
+
+    /// Publish one long press at display point `(x, y)` and collect the
+    /// guest's `FINISHED` replies for a bounded window.
+    pub fn long_press(
+        &self,
+        x: f32,
+        y: f32,
+        duration: Duration,
+        ack_wait: Duration,
+    ) -> Result<InjectedGesture> {
+        if self.stack.is_some() {
+            let Some(target) = self.touch_target(x, y) else {
+                return Err(no_touch_target(x, y));
+            };
+            let gesture = {
+                let mut dispatch = lock(&self.state);
+                dispatch.raw_origin = (target.origin.0 as f32, target.origin.1 as f32);
+                let gesture = dispatch.inject_long_press(target.token, target.x, target.y, duration);
+                dispatch.raw_origin = (0.0, 0.0);
+                gesture?
+            };
+            return self.collect(&target.token, &gesture, ack_wait);
+        }
+        let (token, gesture) = lock(&self.state).publish_on_live(|dispatch, token| {
+            dispatch.inject_long_press(token, x, y, duration)
         })?;
         self.collect(&token, &gesture, ack_wait)
     }
@@ -2496,6 +2608,45 @@ mod swipe_stream_tests {
             gesture.acks.iter().any(|ack| !ack.handled) && gesture.acks.iter().any(|ack| ack.handled),
             "the mixed handled/unhandled acks are reported per event, not folded away"
         );
+    }
+
+    #[test]
+    fn publish_long_press_holds_the_pointer_then_lifts_at_the_same_point() {
+        let mut dispatch = InputDispatch::new();
+        dispatch
+            .register_window(TOKEN, "Surface(name=acos-fixture/touch-probe)/@0x32")
+            .expect("register");
+        let fd = dispatch.duplicate_client_fd(TOKEN).expect("client fd");
+        let mut guest = LoopbackConsumer::new(fd);
+        guest.recv().expect("recv").expect("registration message");
+        let started = Instant::now();
+        let gesture = dispatch
+            .inject_long_press(TOKEN, 540.0, 1325.0, Duration::from_millis(60))
+            .expect("long press");
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(50), "held for {elapsed:?}");
+        assert_eq!(gesture.dispatches.len(), 2);
+        assert_eq!(gesture.dispatches[0].kind, DispatchKind::MotionDown);
+        assert_eq!(gesture.dispatches[1].kind, DispatchKind::MotionUp);
+        let down_time = gesture.dispatches[0].down_time;
+        assert_eq!(gesture.dispatches[1].down_time, down_time);
+        assert_eq!(
+            gesture.dispatches[1].event_time - down_time,
+            60_000_000
+        );
+        let mut events = Vec::new();
+        while let Some(message) = guest.recv().expect("recv") {
+            if let InputMessage::Motion { event, .. } = message {
+                events.push(event);
+            }
+        }
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].action, crate::input_channel::ACTION_DOWN);
+        assert_eq!(events[1].action, crate::input_channel::ACTION_UP);
+        for event in &events {
+            assert_eq!(event.transform.tx, 540.0);
+            assert_eq!(event.transform.ty, 1325.0);
+        }
     }
 
     #[test]

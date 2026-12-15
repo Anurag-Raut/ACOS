@@ -934,6 +934,83 @@ pub struct SessionTapArgs {
     /// Tap the React Native node with this `testID`.
     #[arg(long = "testID")]
     pub test_id: Option<String>,
+    /// Settle rule for this input (`strict`, `fast` or `content`).
+    #[arg(long, value_name = "MODE")]
+    pub settle: Option<String>,
+    /// P12b: strict/fast settle deadline in milliseconds (default: engine).
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=600000))]
+    pub settle_timeout_ms: Option<u64>,
+    /// Emit the standard ACOS JSON envelope instead of a text summary.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `acos session long-press`.
+#[derive(Debug, clap::Args)]
+pub struct SessionLongPressArgs {
+    /// Session id label (default `s_cli`).
+    #[arg(long, default_value = "s_cli")]
+    pub session: String,
+    /// X coordinate.
+    pub x: Option<i32>,
+    /// Y coordinate.
+    pub y: Option<i32>,
+    /// Long-press the node whose text equals this label.
+    #[arg(long = "text")]
+    pub label: Option<String>,
+    /// Long-press the node whose `resource_id` equals this value.
+    #[arg(long = "id")]
+    pub id: Option<String>,
+    /// Long-press the node whose `content_desc` equals this value.
+    #[arg(long = "content-desc")]
+    pub content_desc: Option<String>,
+    /// Hold duration in milliseconds (default 600).
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=30000))]
+    pub duration_ms: Option<u64>,
+    /// Settle rule for this input (`strict`, `fast` or `content`).
+    #[arg(long, value_name = "MODE")]
+    pub settle: Option<String>,
+    /// P12b: strict/fast settle deadline in milliseconds (default: engine).
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=600000))]
+    pub settle_timeout_ms: Option<u64>,
+    /// Emit the standard ACOS JSON envelope instead of a text summary.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `acos session swipe`.
+#[derive(Debug, clap::Args)]
+pub struct SessionSwipeArgs {
+    /// Session id label (default `s_cli`).
+    #[arg(long, default_value = "s_cli")]
+    pub session: String,
+    /// Finger-down X coordinate.
+    #[arg(long)]
+    pub from_x: Option<i32>,
+    /// Finger-down Y coordinate.
+    #[arg(long)]
+    pub from_y: Option<i32>,
+    /// Finger-up X coordinate.
+    #[arg(long)]
+    pub to_x: Option<i32>,
+    /// Finger-up Y coordinate.
+    #[arg(long)]
+    pub to_y: Option<i32>,
+    /// Gesture direction (`up`, `down`, `left`, `right`).
+    #[arg(long)]
+    pub direction: Option<String>,
+    /// Direction-based gesture length in pixels.
+    #[arg(long)]
+    pub distance: Option<u32>,
+    /// Gesture duration in milliseconds (default 400).
+    #[arg(long, default_value_t = 400)]
+    pub duration_ms: u64,
+    /// A quick gesture (short duration, high velocity).
+    #[arg(long)]
+    pub fling: bool,
+    /// Settle rule for this input (`strict`, `fast` or `content`).
+    #[arg(long, value_name = "MODE")]
+    pub settle: Option<String>,
     /// P12b: strict/fast settle deadline in milliseconds (default: engine).
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=600000))]
     pub settle_timeout_ms: Option<u64>,
@@ -950,6 +1027,9 @@ pub struct SessionKeyArgs {
     pub session: String,
     /// Key code (`4` = BACK, `66` = ENTER) or a name (`back`, `home`, `enter`).
     pub code: String,
+    /// Settle rule for this input (`strict`, `fast` or `content`).
+    #[arg(long, value_name = "MODE")]
+    pub settle: Option<String>,
     /// P12b: strict/fast settle deadline in milliseconds (default: engine).
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=600000))]
     pub settle_timeout_ms: Option<u64>,
@@ -969,6 +1049,9 @@ pub struct SessionTextArgs {
     /// Text to type into the focused editor (flag form, matching `acos tap --text`).
     #[arg(long = "text", value_name = "TEXT")]
     pub text_flag: Option<String>,
+    /// Settle rule for this input (`strict`, `fast` or `content`).
+    #[arg(long, value_name = "MODE")]
+    pub settle: Option<String>,
     /// P12b: strict/fast settle deadline in milliseconds (default: engine).
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=600000))]
     pub settle_timeout_ms: Option<u64>,
@@ -999,6 +1082,10 @@ pub enum SessionCommand {
     Observe(SessionObserveArgs),
     /// Tap a point or a text label.
     Tap(SessionTapArgs),
+    /// Long-press a point or a selector.
+    LongPress(SessionLongPressArgs),
+    /// Swipe between two points or in a direction.
+    Swipe(SessionSwipeArgs),
     /// Press a key code.
     Key(SessionKeyArgs),
     /// Type text into the focused editor (real InputConnection.commitText path).
@@ -1032,6 +1119,8 @@ pub fn session(command: SessionCommand) -> ExitCode {
         SessionCommand::Status(args) => session_status(args),
         SessionCommand::Observe(args) => session_observe(args),
         SessionCommand::Tap(args) => session_tap(args),
+        SessionCommand::LongPress(args) => session_long_press(args),
+        SessionCommand::Swipe(args) => session_swipe(args),
         SessionCommand::Key(args) => session_key(args),
         SessionCommand::Text(args) => session_text(args),
         SessionCommand::Logs(args) => session_logs(args),
@@ -1159,7 +1248,7 @@ fn session_observe(args: SessionObserveArgs) -> ExitCode {
 }
 
 fn session_tap(args: SessionTapArgs) -> ExitCode {
-    let daemon_args = json!({
+    let mut daemon_args = json!({
         "base": daemon_base(&args.session),
         "x": args.x,
         "y": args.y,
@@ -1169,6 +1258,18 @@ fn session_tap(args: SessionTapArgs) -> ExitCode {
         "testID": args.test_id,
         "settle_timeout_ms": args.settle_timeout_ms,
     });
+    if let Some(mode) = &args.settle {
+        if !matches!(mode.as_str(), "strict" | "content" | "fast") {
+            let envelope = fail(
+                &new_request_id(),
+                ErrorCode::InvalidArgument,
+                format!("settle must be \"strict\", \"fast\" or \"content\" (got {mode:?})"),
+                json!({"field": "settle", "reason": "unknown settle mode"}),
+            );
+            return emit(&envelope, args.json);
+        }
+        daemon_args["settle"] = json!(mode);
+    }
     if let Some(code) = call_ensure_daemon("acos_tap", &daemon_args, args.json) {
         return code;
     }
@@ -1186,12 +1287,110 @@ fn session_tap(args: SessionTapArgs) -> ExitCode {
     })
 }
 
+fn session_long_press(args: SessionLongPressArgs) -> ExitCode {
+    let mut action = json!({
+        "kind": "long_press",
+        "x": args.x,
+        "y": args.y,
+        "text": args.label,
+        "id": args.id,
+        "content_desc": args.content_desc,
+    });
+    if let Some(duration_ms) = args.duration_ms {
+        action["duration_ms"] = json!(duration_ms);
+    }
+    let mut daemon_args = json!({
+        "base": daemon_base(&args.session),
+        "action": action,
+        "settle_timeout_ms": args.settle_timeout_ms,
+    });
+    if let Some(mode) = &args.settle {
+        if !matches!(mode.as_str(), "strict" | "content" | "fast") {
+            let envelope = fail(
+                &new_request_id(),
+                ErrorCode::InvalidArgument,
+                format!("settle must be \"strict\", \"fast\" or \"content\" (got {mode:?})"),
+                json!({"field": "settle", "reason": "unknown settle mode"}),
+            );
+            return emit(&envelope, args.json);
+        }
+        daemon_args["settle"] = json!(mode);
+    }
+    if let Some(code) = call_ensure_daemon("acos_action", &daemon_args, args.json) {
+        return code;
+    }
+    let envelope = fail(
+        &new_request_id(),
+        ErrorCode::UnsupportedBackend,
+        "`acos session long-press` requires the session daemon; unset ACOS_NO_DAEMON to enable it",
+        json!({"tool": "acos_action"}),
+    );
+    emit(&envelope, args.json)
+}
+
+fn session_swipe(args: SessionSwipeArgs) -> ExitCode {
+    let mut daemon_args = json!({
+        "base": daemon_base(&args.session),
+        "duration_ms": args.duration_ms,
+        "fling": args.fling,
+    });
+    if let (Some(x), Some(y)) = (args.from_x, args.from_y) {
+        daemon_args["from"] = json!({"x": x, "y": y});
+    }
+    if let (Some(x), Some(y)) = (args.to_x, args.to_y) {
+        daemon_args["to"] = json!({"x": x, "y": y});
+    }
+    if let Some(direction) = &args.direction {
+        daemon_args["direction"] = json!(direction);
+    }
+    if let Some(distance) = args.distance {
+        daemon_args["distance"] = json!(distance);
+    }
+    if let Some(mode) = &args.settle {
+        if !matches!(mode.as_str(), "strict" | "content" | "fast") {
+            let envelope = fail(
+                &new_request_id(),
+                ErrorCode::InvalidArgument,
+                format!("settle must be \"strict\", \"fast\" or \"content\" (got {mode:?})"),
+                json!({"field": "settle", "reason": "unknown settle mode"}),
+            );
+            return emit(&envelope, args.json);
+        }
+        daemon_args["settle"] = json!(mode);
+    }
+    if let Some(timeout) = args.settle_timeout_ms {
+        daemon_args["settle_timeout_ms"] = json!(timeout);
+    }
+    if let Some(code) = call_ensure_daemon("acos_swipe", &daemon_args, args.json) {
+        return code;
+    }
+    let envelope = fail(
+        &new_request_id(),
+        ErrorCode::UnsupportedBackend,
+        "`acos session swipe` requires the session daemon; unset ACOS_NO_DAEMON to enable it",
+        json!({"tool": "acos_swipe"}),
+    );
+    emit(&envelope, args.json)
+}
+
 fn session_key(args: SessionKeyArgs) -> ExitCode {
-    let daemon_args = json!({
+    let mut daemon_args = json!({
         "base": daemon_base(&args.session),
         "code": args.code,
         "settle_timeout_ms": args.settle_timeout_ms,
     });
+    if let Some(mode) = &args.settle {
+        if !matches!(mode.as_str(), "strict" | "content" | "fast") {
+            let envelope = fail(
+                &new_request_id(),
+                ErrorCode::InvalidArgument,
+                format!("settle must be \"strict\", \"fast\" or \"content\" (got {mode:?})"),
+                json!({"field": "settle", "reason": "unknown settle mode"}),
+            );
+            return emit(&envelope, args.json);
+        }
+        daemon_args["settle"] = json!(mode);
+    }
     if let Some(code) = call_ensure_daemon("acos_key", &daemon_args, args.json) {
         return code;
     }
@@ -1226,11 +1425,23 @@ fn session_text(args: SessionTextArgs) -> ExitCode {
         );
         return emit(&envelope, args.json);
     }
-    let daemon_args = json!({
+    let mut daemon_args = json!({
         "base": daemon_base(&args.session),
         "text": text.clone(),
         "settle_timeout_ms": args.settle_timeout_ms,
     });
+    if let Some(mode) = &args.settle {
+        if !matches!(mode.as_str(), "strict" | "content" | "fast") {
+            let envelope = fail(
+                &new_request_id(),
+                ErrorCode::InvalidArgument,
+                format!("settle must be \"strict\", \"fast\" or \"content\" (got {mode:?})"),
+                json!({"field": "settle", "reason": "unknown settle mode"}),
+            );
+            return emit(&envelope, args.json);
+        }
+        daemon_args["settle"] = json!(mode);
+    }
     if let Some(code) = call_ensure_daemon("acos_text", &daemon_args, args.json) {
         return code;
     }
