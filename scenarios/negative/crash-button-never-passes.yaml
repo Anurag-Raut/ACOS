@@ -1,0 +1,29 @@
+version: 1
+name: negative-crash-button-never-passes
+description: >-
+  The fixture crashes on the button tap; a scenario that keeps waiting for its
+  UI must fail with APP_CRASHED and the thrown exception, never pass or timeout.
+app: fixtures/build/apps/crash-button.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities: [lifecycle, ui.text, input]
+expectation: fail
+expect_error: {code: APP_CRASHED}
+budgets: {memory_mib: 512, wall_ms: 60000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.crashbutton/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: crash}
+      timeout_ms: 5000
+  - tap:
+      selector: {id: crash}
+      settle: fast
+      expect_change: false
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 15000

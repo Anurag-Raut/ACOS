@@ -313,7 +313,10 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> ver
    names the app), which keeps SoLoader/framework noise out of the reply. The
    full buffer stays in `logs/logcat.txt` (a live reply names `log_path`),
    `"all": true` or `min_priority: "V"` returns all of it, and `tag` narrows
-   further.
+   further. If the guest died (including an app crash), `acos_logs` still
+   succeeds with `live: false`: it serves the persisted `logs/logcat.txt` and
+   the `session-exit.json` crash record in `crash` (`exception`, `message`,
+   `stack`, `root_cause`); `acos_status` also reports `live: false`.
 7. **Prove the flow.** `acos_verify {"apk": ..., "scenario": ...}` (or
    `acos verify <scenario.yaml> --artifacts out/<name>`) runs a YAML scenario and
    writes `verdict.json`, per-step JSON and the frames. The tool runs **real
@@ -1290,7 +1293,7 @@ Rules and lifecycle guarantees:
 | `PLACEHOLDER_CONTENT` | the window exists but the app's own content never mounted (a bare skeleton tree **and** no frame movement: `frame.placeholder: true`, unchanged `frame_number`/`frame_seq`, identical pixels, after the whole `ACOS_ART_FIRST_FRAME_MS` budget) | read `error.details.log_hint` (one quoted log line) and `error.details` (`nodes`, `traversals`, `waited_ms`, `budget_ms`, `frames_advanced`, `pixels_changed`); then run `acos_inspect` and look at `native_lib_check.warnings` (`NATIVE_LIB_MISSING`) — a missing `lib/<abi>/*.so` is a common **hint**, not a proven cause. A longer timeout cannot help (the budget was already spent). Not a pass, and not an app verdict until the library or the JS bundle is fixed |
 | `JS_ERROR` | the React Native app threw (redbox / LogBox) | read `details.js_error` (name, message, frames, component_stack); frames are source positions when `symbolicated` is true, otherwise `symbolication_reason` says why. Fix the JS, reload, then `assert_js_error: {none: true, since_previous_step: true}` |
 | `BUNDLE_UNREACHABLE` | the debug app never got its JS bundle (Metro down, port not opted in, app pointed at `10.0.2.2`) — no app code ran | not a JS bug: start Metro, open its port (`acos_net {action: "hostport", port: 8081}`, the `adb reverse` equivalent), point the app at `localhost:PORT` (`debug_http_host`). `details.bundle_unreachable` has `url` and the low-level `error` |
-| `APP_CRASHED`, `APP_NOT_RESPONDING`, `JAVA_EXCEPTION` | the app crashed or hung | read `details.root_cause` (deepest `caused by:`) and `acos_logs`; fix the app |
+| `APP_CRASHED`, `APP_NOT_RESPONDING`, `JAVA_EXCEPTION` | the app crashed or hung | read `error.message` (exception class, message and top stack lines inline), `details.crash` (`exception`, `message`, `stack`, `root_cause`) and `acos_logs` (`live: false` with the persisted logcat and `crash` after death); fix the app. A crash during `wait_for` fails fast as `APP_CRASHED`, never as a timeout |
 | `APK_*`, `AXML_MALFORMED`, `ARSC_MALFORMED`, `DEX_*`, `ELF_MALFORMED`, `NATIVE_*` | the build artifact is broken | rebuild/re-sign/repackage, then `acos inspect` again. Not an app verdict |
 | `UNSUPPORTED_ABI` | the APK ships native code but no `lib/x86_64/` | rebuild with the x86_64 ABI, or run the pure-Java path |
 | `SESSION_NOT_FOUND`, `SESSION_BUSY`, `STALE_REF` | session misuse — or the session **expired**: `details.reason=idle_ttl_expired` means the server destroyed it after `details.idle_ttl_s` seconds of idleness | create/relaunch the session (`acos_launch`), serialise mutations on one session, re-observe before using a node; pass a longer `idle_ttl_s` if you intend to park it |

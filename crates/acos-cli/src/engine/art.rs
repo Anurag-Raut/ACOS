@@ -2524,7 +2524,8 @@ impl ArtSession {
             // to its protocol code and keep the session's own exit record. Folding
             // every refusal into `UNSUPPORTED_BACKEND` hid a full disk and a seccomp
             // refusal behind the same label.
-            let mut error = crate::failure::art_error(code, message, &artifacts);
+            let mut error =
+                crate::failure::art_error_with_reply(code, message, &artifacts, Some(&ready));
             if let Some(object) = error.details.as_mut().and_then(|d| d.as_object_mut()) {
                 object.insert(
                     "stderr_tail".to_string(),
@@ -3476,15 +3477,31 @@ impl ArtSession {
     /// `details.session_exit.guest_signal`, never `INTERNAL`.
     fn session_lost_mut(&mut self, context: &str, detail: &str) -> BackendError {
         if let Some((code, facts)) = crate::failure::classify_session_exit(&self.artifacts) {
-            return BackendError::Protocol {
-                code,
-                detail: format!(
+            let summary = (code == ErrorCode::AppCrashed)
+                .then(|| crate::failure::crash_summary(&facts))
+                .flatten();
+            let text = match summary {
+                Some(summary) => format!(
+                    "{context}: {detail} ({}: {summary}; classified from {}); stderr tail: {}",
+                    code.as_str(),
+                    crate::failure::session_exit_path(&self.artifacts).display(),
+                    self.stderr_tail()
+                ),
+                None => format!(
                     "{context}: {detail} (classified from {}); stderr tail: {}",
                     crate::failure::session_exit_path(&self.artifacts).display(),
                     self.stderr_tail()
                 ),
+            };
+            let mut details = serde_json::json!({"session_exit": facts});
+            if let Some(crash) = crate::failure::crash_record(&details["session_exit"]) {
+                details["crash"] = crash;
+            }
+            return BackendError::Protocol {
+                code,
+                detail: text,
                 hint: None,
-                details: Some(serde_json::json!({"session_exit": facts})),
+                details: Some(details),
             };
         }
         if let Some((code, facts)) = self
@@ -3680,7 +3697,8 @@ impl ArtSession {
                 .get("error")
                 .and_then(|v| v.as_str())
                 .unwrap_or("acos-art session command failed");
-            let mut error = crate::failure::art_error(code, message, &artifacts);
+            let mut error =
+                crate::failure::art_error_with_reply(code, message, &artifacts, Some(&reply));
             if let Some(object) = error.details.as_mut().and_then(|d| d.as_object_mut()) {
                 object.insert("reply".to_string(), reply.clone());
             }

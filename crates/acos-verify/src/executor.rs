@@ -1491,6 +1491,15 @@ fn execute_step(
                     }
                     Ok(observation) => {
                         unsettled = None;
+                        if let Some(record) = &observation.crashed {
+                            let error = BackendError::Crash {
+                                exception: record.exception.clone(),
+                                message: record.message.clone(),
+                                stack: record.stack.clone(),
+                                fatal: record.fatal,
+                            };
+                            return StepExec::backend_error(&error, backend.id(), "wait_for");
+                        }
                         if let Some(failure) = observation_binding_error(backend.id(), &observation)
                         {
                             return failure;
