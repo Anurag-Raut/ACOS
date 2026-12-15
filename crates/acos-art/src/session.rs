@@ -185,7 +185,7 @@ impl SessionReport {
 /// package and took `render-app` down with it).
 pub fn session_guest_sources() -> Vec<PathBuf> {
     let dir = crate::app::guest_source_dir().join("dev/acos/art");
-    ["AppMain.java", "RenderNat.java", "SessionMain.java"]
+    ["AppMain.java", "RenderNat.java", "SessionMain.java", "ViewChildren.java"]
         .iter()
         .map(|f| dir.join(f))
         .filter(|p| p.is_file())

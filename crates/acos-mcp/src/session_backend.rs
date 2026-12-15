@@ -478,24 +478,43 @@ impl SessionBackend {
         args: &Value,
         restart: Restart,
     ) -> Option<Envelope> {
-        // Fill the default identity here, not in the daemon: the default session
-        // id is unique per MCP server process (`mcp-<pid>-<rand>`), and a shared
-        // external daemon must never invent one for us.
+        if tool == crate::daemon::TOOL_LIST {
+            let mut normalized = args.clone();
+            if let Some(object) = normalized.as_object_mut() {
+                object.insert("base".to_string(), session_base(args));
+            }
+            return self.forward_to_daemon_opts(tool, &normalized, restart);
+        }
+        let resolved_omitted = if explicit_session_id(args).is_none()
+            && session_target_tool(tool)
+            && (self.daemon.is_some() || self.private_acos.is_some())
+        {
+            match self.resolve_omitted_session(&request_id(args), tool, restart) {
+                Ok(id) => Some(id),
+                Err(envelope) => return Some(envelope),
+            }
+        } else {
+            None
+        };
         let mut normalized = args.clone();
+        if let Some(id) = resolved_omitted {
+            if let Some(object) = normalized.as_object_mut() {
+                let mut base = object
+                    .get("base")
+                    .cloned()
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({}));
+                if let Some(base_object) = base.as_object_mut() {
+                    base_object.insert("session_id".to_string(), json!(id));
+                }
+                object.insert("base".to_string(), base);
+            }
+        }
+        let base = session_base(&normalized);
         if let Some(object) = normalized.as_object_mut() {
-            // Older clients (and `tools/release/mcp_smoke.py`'s first form) sent
-            // `session_id` at the top level; `session_base` accepts it as
-            // `base.session_id` (same rule as `explicit_session_id`), so a blank
-            // id never reaches the daemon and the ownership map agrees with it.
-            object.insert("base".to_string(), session_base(args));
+            object.insert("base".to_string(), base);
         }
         let args = &normalized;
-        // FB5b/H1: a listing is about the *daemon*, not about any session of
-        // ours. It must never hit the default session's tombstone and never
-        // renew its idle clock.
-        if tool == crate::daemon::TOOL_LIST {
-            return self.forward_to_daemon_opts(tool, args, restart);
-        }
         let id = session_id(args);
         // FB5: a session this server reclaimed for idleness answers with the
         // reason, on the very tool the agent reaches for next.
@@ -1137,15 +1156,13 @@ impl SessionBackend {
         .with_capabilities(capabilities)
     }
 
-    fn observe_tree_flutter(&self, request_id: &str, id: &str, max_nodes: usize) -> Envelope {
+    fn observe_tree_flutter(&self, request_id: &str, id: &str) -> Envelope {
         let nodes = match self.flutter.semantics(id) {
             Ok(nodes) => nodes,
             Err(e) => return flutter_session_error(request_id, Some(id), &e),
         };
-        let truncated = nodes.len() > max_nodes;
         let nodes: Vec<Value> = nodes
             .iter()
-            .take(max_nodes)
             .map(|n| {
                 json!({
                     "id": n.id,
@@ -1172,7 +1189,7 @@ impl SessionBackend {
             "package": "",
             "stage_reached": "first_frame",
             "windows": 1,
-            "truncated": truncated,
+            "truncated": false,
             "tree": nodes,
         }))
         .with_capabilities(["ui.tree"])
@@ -1363,12 +1380,7 @@ impl SessionBackend {
         let tree = args.get("tree").and_then(Value::as_bool).unwrap_or(false)
             || args.get("text").and_then(Value::as_bool).unwrap_or(false);
         if tree {
-            let max_nodes = args
-                .get("max_nodes")
-                .and_then(Value::as_u64)
-                .unwrap_or(2000) as usize;
-            let text = args.get("text").and_then(Value::as_bool).unwrap_or(false);
-            return self.observe_tree_rn(request_id, id, max_nodes, text);
+            return self.observe_tree_rn(request_id, id, args);
         }
         // The legacy (Paper) bridge here registers no native view managers, so
         // no pixel frame exists. Report it honestly instead of a blank image.
@@ -1380,33 +1392,45 @@ impl SessionBackend {
         )
     }
 
-    fn observe_tree_rn(
-        &self,
-        request_id: &str,
-        id: &str,
-        max_nodes: usize,
-        with_text: bool,
-    ) -> Envelope {
+    fn observe_tree_rn(&self, request_id: &str, id: &str, args: &Value) -> Envelope {
         let tree = match self.rn.tree(id) {
             Ok(tree) => tree,
             Err(e) => return rn_session_error(request_id, Some(id), &e),
         };
         let nodes = tree.node_count();
-        let truncated = nodes > max_nodes;
+        let tree_value = tree.to_json();
         let mut result = json!({
             "session_id": id,
             "package": "",
             "stage_reached": "ui_tree",
             "windows": 1,
-            "truncated": truncated,
+            "truncated": false,
             "nodes": nodes,
             "ops": tree.op_count,
             "renderer": false,
             "react_native": true,
-            "tree": tree.to_json(),
+            "tree": tree_value.clone(),
         });
-        if with_text {
-            result["text"] = json!(rn_tree_text(&tree));
+        if args.get("text").and_then(Value::as_bool).unwrap_or(false) {
+            let max_nodes = args
+                .get("max_nodes")
+                .and_then(Value::as_u64)
+                .map(|max| max.max(1) as usize)
+                .unwrap_or(2000);
+            let cursor = args.get("cursor").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let opts = acos_protocol::reply::TreeShapeOptions {
+                cursor,
+                page_size: acos_protocol::reply::DEFAULT_PAGE_SIZE,
+                full: false,
+                artifacts_dir: None,
+                session: None,
+                max_nodes: Some(max_nodes),
+            };
+            let shaped = acos_protocol::reply::shape_tree(&tree_value, None, &opts);
+            let page_nodes = shaped.view.as_array().map(Vec::as_slice).unwrap_or(&[]);
+            result["text"] = json!(acos_protocol::reply::compact_page_text(page_nodes));
+            result["text_node_count"] = json!(shaped.total);
+            result["text_next_cursor"] = json!(shaped.next_cursor);
         }
         Envelope::pass(
             request_id,
@@ -1534,9 +1558,16 @@ impl SessionBackend {
         };
         let apk = match crate::safety::validate_path(apk, &ctx.allowed_roots) {
             Ok(path) => path,
-            Err(reason) => return unsafe_path(request_id, apk, &reason),
+            Err(reason) => return unsafe_path(request_id, apk, &reason, &ctx.allowed_roots),
         };
         let id = session_id(args);
+        if args.get("theme").is_some() {
+            return unsupported(
+                request_id,
+                "theme",
+                "theme requires the real ART engine (the frozen in-process Rust VM has no Android UI mode)",
+            );
+        }
         // `acos launch --density/--display/--reference` rides along as a compact
         // spec; install it before the runtime worker boots so `DisplayMetrics`,
         // the WMS display and the layout all use the phone's configuration.
@@ -1704,32 +1735,19 @@ impl SessionBackend {
     fn call_observe_tree(&self, request_id: &str, args: &Value, _ctx: &CallContext) -> Envelope {
         let id = session_id(args);
         if self.rn.contains(&id) {
-            let max_nodes = args
-                .get("max_nodes")
-                .and_then(Value::as_u64)
-                .unwrap_or(2000) as usize;
-            let text = args.get("text").and_then(Value::as_bool).unwrap_or(false);
-            return self.observe_tree_rn(request_id, &id, max_nodes, text);
+            return self.observe_tree_rn(request_id, &id, args);
         }
         if self.flutter.contains(&id) {
-            let max_nodes = args
-                .get("max_nodes")
-                .and_then(Value::as_u64)
-                .unwrap_or(2000) as usize;
-            return self.observe_tree_flutter(request_id, &id, max_nodes);
+            return self.observe_tree_flutter(request_id, &id);
         }
         if self.has_native_child(&id) {
             if let Some(env) = self.forward_native(&id, "acos_observe_tree", args) {
                 return env;
             }
         }
-        let max_nodes = args
-            .get("max_nodes")
-            .and_then(Value::as_u64)
-            .unwrap_or(2000) as usize;
         self.with_session(&id, |session| {
             let status = session.status().ok();
-            match session.observe_tree(max_nodes) {
+            match session.observe_tree(acos_runtime::view_tree::DEFAULT_MAX_NODES) {
                 Ok(tree) => {
                     let package = status
                         .as_ref()
@@ -1773,6 +1791,9 @@ impl SessionBackend {
         let Some(text) = args.get("text").and_then(Value::as_str) else {
             return invalid_argument(request_id, "text", "`text` must be a string");
         };
+        if text.is_empty() {
+            return invalid_argument(request_id, "text", "`text` must not be empty");
+        }
         self.with_session(&id, |session| {
             input_envelope(request_id, &id, session.text(text), "text")
         })
@@ -1866,6 +1887,39 @@ impl SessionBackend {
                 input_envelope(request_id, &id, session.key(code), "key")
             }
             "back" => input_envelope(request_id, &id, session.key(4), "key"),
+            "type" | "text" => {
+                if action.get("selector").is_some_and(|value| !value.is_null()) {
+                    return invalid_argument(
+                        request_id,
+                        "action.selector",
+                        "acos_action type does not tap a selector; tap the field first, then type",
+                    );
+                }
+                match action.get("clear") {
+                    None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+                    Some(Value::Bool(true)) => {
+                        return invalid_argument(
+                            request_id,
+                            "action.clear",
+                            "acos_action type does not clear the field",
+                        );
+                    }
+                    Some(_) => {
+                        return invalid_argument(request_id, "action.clear", "must be a boolean");
+                    }
+                }
+                let Some(text) = action.get("text").and_then(Value::as_str) else {
+                    return invalid_argument(request_id, "action.text", "`type` needs a string `text`");
+                };
+                if text.is_empty() {
+                    return invalid_argument(
+                        request_id,
+                        "action.text",
+                        "`text` must not be empty",
+                    );
+                }
+                input_envelope(request_id, &id, session.text(text), "text")
+            }
             "swipe" => {
                 // REL3S: `until` is a settled-observation search, which only the
                 // ART session engine can prove; the frozen VM must not pretend.
@@ -1907,8 +1961,30 @@ impl SessionBackend {
     }
 
     fn call_reset(&self, request_id: &str, args: &Value, _ctx: &CallContext) -> Envelope {
+        let scope = match args.get("scope") {
+            None => "all",
+            Some(Value::String(scope))
+                if matches!(scope.as_str(), "task" | "app" | "data" | "all") =>
+            {
+                scope.as_str()
+            }
+            Some(_) => {
+                return invalid_argument(
+                    request_id,
+                    "scope",
+                    "scope must be one of task, app, data or all",
+                )
+            }
+        };
         let id = session_id(args);
         if self.rn.contains(&id) {
+            if scope != "all" {
+                return invalid_argument(
+                    request_id,
+                    "scope",
+                    "the react-native session only supports scope all; pass `--scope all`",
+                );
+            }
             self.rn.remove(&id);
             return Envelope::pass(
                 request_id,
@@ -1927,6 +2003,13 @@ impl SessionBackend {
             }));
         }
         if self.flutter.contains(&id) {
+            if scope != "all" {
+                return invalid_argument(
+                    request_id,
+                    "scope",
+                    "the flutter session only supports scope all; pass `--scope all`",
+                );
+            }
             self.flutter.remove(&id);
             return Envelope::pass(
                 request_id,
@@ -1959,7 +2042,7 @@ impl SessionBackend {
             .with_session_id(id.clone())
             .with_value_result(json!({
                 "session_id": id,
-                "scope": "all",
+                "scope": scope,
                 "state_reset": true,
                 "data_cleared": false,
                 "isolation": "shared-task",
@@ -2382,6 +2465,12 @@ impl SessionBackend {
                 Some(json!({
                     "session_id": id,
                     "label": session.label,
+                    "launched": entry.and_then(|entry| entry.get("launched")).cloned()
+                        .unwrap_or(Value::Null),
+                    "reason": entry.and_then(|entry| entry.get("reason")).cloned()
+                        .unwrap_or(Value::Null),
+                    "task_finished": entry.and_then(|entry| entry.get("task_finished")).cloned()
+                        .unwrap_or(Value::Null),
                     "package": entry.and_then(|entry| entry.get("package")).cloned()
                         .unwrap_or(Value::Null),
                     "activity": entry.and_then(|entry| entry.get("activity")).cloned()
@@ -2407,6 +2496,10 @@ impl SessionBackend {
     /// FB5b/H1: goes **straight** to the daemon — never through the default
     /// session's tombstone, never touching any idle clock.
     fn daemon_sessions(&self, _ctx: &CallContext, restart: Restart) -> Option<Vec<Value>> {
+        self.daemon_sessions_now(restart)
+    }
+
+    fn daemon_sessions_now(&self, restart: Restart) -> Option<Vec<Value>> {
         let args = json!({"base": {"request_id": "req_hygiene_list"}});
         let envelope = self.forward_to_daemon_opts(crate::daemon::TOOL_LIST, &args, restart)?;
         if !envelope.ok() {
@@ -2417,6 +2510,97 @@ impl SessionBackend {
             .and_then(|result| result.get("sessions"))
             .and_then(Value::as_array)
             .cloned()
+    }
+
+    fn live_owned_session_ids(&self, restart: Restart) -> Vec<String> {
+        let owned: Vec<(String, OwnedSession)> = self
+            .owned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, session)| !session.expiring)
+            .map(|(id, session)| (id.clone(), session.clone()))
+            .collect();
+        if owned.is_empty() {
+            return Vec::new();
+        }
+        let external = self.daemon.is_some();
+        let listed = self.daemon_sessions_now(restart);
+        let by_id: HashMap<String, Value> = listed
+            .as_ref()
+            .map(|sessions| {
+                sessions
+                    .iter()
+                    .filter_map(|session| {
+                        let id = session.get("session_id").and_then(Value::as_str)?;
+                        Some((id.to_string(), session.clone()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut ids: Vec<String> = owned
+            .into_iter()
+            .filter_map(|(id, session)| {
+                let entry = by_id.get(&id);
+                if listed.is_some() && entry.is_none() {
+                    return None;
+                }
+                if entry.and_then(|entry| entry.get("live")).and_then(Value::as_bool) == Some(false)
+                {
+                    return None;
+                }
+                if let Some(entry) = entry {
+                    let current = entry
+                        .get("session_token")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if session.token.is_empty() {
+                        if !external {
+                            return Some(id);
+                        }
+                        return None;
+                    }
+                    if current != session.token {
+                        return None;
+                    }
+                }
+                Some(id)
+            })
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    fn expired_omitted_envelope(&self, request_id: &str) -> Option<Envelope> {
+        let expired = self.expired.lock().unwrap_or_else(|e| e.into_inner());
+        let default_id = default_session_id();
+        if let Some(entry) = expired.get(default_id) {
+            return Some(expired_envelope_for(default_id, request_id, entry));
+        }
+        if expired.len() == 1 {
+            let (id, entry) = expired.iter().next().expect("one expired entry");
+            return Some(expired_envelope_for(id, request_id, entry));
+        }
+        None
+    }
+
+    fn resolve_omitted_session(
+        &self,
+        request_id: &str,
+        tool: &str,
+        restart: Restart,
+    ) -> Result<String, Envelope> {
+        let live = self.live_owned_session_ids(restart);
+        match live.as_slice() {
+            [only] => Ok(only.clone()),
+            [] => {
+                if let Some(envelope) = self.expired_omitted_envelope(request_id) {
+                    return Err(envelope);
+                }
+                Err(omitted_session_error(request_id, tool, &live))
+            }
+            _ => Err(omitted_session_error(request_id, tool, &live)),
+        }
     }
 
     pub fn session_call(&self, name: &str, args: &Value, ctx: &CallContext) -> Option<Envelope> {
@@ -2584,6 +2768,7 @@ impl SessionBackend {
                     "stage_reached": stage_reached,
                     "total": total_lines,
                     "count": records.len(),
+                    "matched": records.len(),
                     "collapsed": collapsed,
                     "logs": records,
                     "log_path": log_path,
@@ -2814,6 +2999,48 @@ impl Backend for SessionBackend {
     }
 }
 
+fn session_target_tool(tool: &str) -> bool {
+    !matches!(
+        tool,
+        "acos_launch" | "acos_status" | "acos_doctor" | crate::daemon::TOOL_LIST
+    )
+}
+
+fn omitted_session_error(request_id: &str, tool: &str, live: &[String]) -> Envelope {
+    let (reason, message, hint) = if live.is_empty() {
+        (
+            "no_live_session",
+            format!(
+                "no live sessions; `{tool}` needs a live session id (live session ids: none)"
+            ),
+            "Launch a session with `acos_launch`, then pass its `session_id` (or omit it when exactly one session is live).",
+        )
+    } else {
+        (
+            "ambiguous_session",
+            format!(
+                "session_id is required: {} live sessions ({})",
+                live.len(),
+                live.join(", ")
+            ),
+            "Pass `base.session_id` set to one of the live session ids.",
+        )
+    };
+    Envelope::failure(
+        request_id,
+        ProtocolBackend::AcosNative,
+        Fidelity::NativeRuntime,
+        ProtocolError::new(ErrorCode::SessionNotFound, message)
+            .with_hint(hint)
+            .with_details(json!({
+                "reason": reason,
+                "tool": tool,
+                "live_session_ids": live,
+            })),
+        Metrics::wall_ms(0),
+    )
+}
+
 fn explicit_session_id(args: &Value) -> Option<String> {
     args.pointer("/base/session_id")
         .and_then(Value::as_str)
@@ -2981,6 +3208,7 @@ fn teardown_context() -> CallContext {
     CallContext {
         cancel: crate::process::CancelToken::new(),
         deadline: Instant::now() + Duration::from_secs(30),
+        wall_budget_ms: 30_000,
         budget: acos_protocol::ResourceBudget::default(),
         allowed_roots: Vec::new(),
         artifacts_dir: PathBuf::from("."),
@@ -3092,34 +3320,6 @@ fn rn_error(request_id: &str, session_id: Option<&str>, code: &str, message: &st
 
 fn rn_session_error(request_id: &str, session_id: Option<&str>, err: &RnSessionError) -> Envelope {
     rn_error(request_id, session_id, err.code(), &err.to_string())
-}
-
-/// Render an RN tree as indented text (`class#tag testID "text"`).
-fn rn_tree_text(tree: &acos_jni::react_native::RnTree) -> String {
-    fn walk(node: &acos_jni::react_native::RnNode, depth: usize, out: &mut String) {
-        out.push_str(&"  ".repeat(depth));
-        out.push_str(&node.class);
-        out.push('#');
-        out.push_str(&node.tag.to_string());
-        if let Some(id) = &node.test_id {
-            out.push_str(&format!(" testID={id}"));
-        }
-        if let Some(text) = &node.text {
-            out.push_str(&format!(" {text:?}"));
-        }
-        if node.clickable {
-            out.push_str(" clickable");
-        }
-        out.push('\n');
-        for child in &node.children {
-            walk(child, depth + 1, out);
-        }
-    }
-    let mut out = String::new();
-    for root in &tree.roots {
-        walk(root, 0, &mut out);
-    }
-    out
 }
 
 /// The original `base` object, so a synthesized action request keeps the
@@ -3359,13 +3559,23 @@ fn invalid_argument(request_id: &str, field: &str, reason: &str) -> Envelope {
     )
 }
 
-fn unsafe_path(request_id: &str, path: &str, reason: &str) -> Envelope {
+fn unsafe_path(
+    request_id: &str,
+    path: &str,
+    reason: &str,
+    roots: &[std::path::PathBuf],
+) -> Envelope {
+    let roots_json: Vec<String> = roots
+        .iter()
+        .map(|root| root.display().to_string())
+        .collect();
     Envelope::failure(
         request_id,
         ProtocolBackend::AcosNative,
         Fidelity::NativeRuntime,
         ProtocolError::new(ErrorCode::UnsafePath, reason.to_string())
-            .with_details(json!({"path": path})),
+            .with_hint(crate::safety::allowed_roots_hint(roots))
+            .with_details(json!({"path": path, "allowed_roots": roots_json})),
         Metrics::wall_ms(0),
     )
 }
@@ -3795,6 +4005,7 @@ mod tests {
         let ctx = CallContext {
             cancel: crate::CancelToken::new(),
             deadline: std::time::Instant::now() + Duration::from_secs(5),
+            wall_budget_ms: 5_000,
             budget: Default::default(),
             allowed_roots: vec![std::env::current_dir().unwrap()],
             artifacts_dir: std::env::current_dir().unwrap(),

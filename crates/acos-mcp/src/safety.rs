@@ -86,6 +86,20 @@ pub fn relative_path_envelope(
     )
 }
 
+pub fn allowed_roots_hint(roots: &[PathBuf]) -> String {
+    if roots.is_empty() {
+        return "No allowed roots are configured; set ACOS_ALLOWED_ROOTS to a directory containing the file and retry.".to_string();
+    }
+    let names = roots
+        .iter()
+        .map(|root| root.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "Use a path inside the allowed roots ({names}). Absolute paths outside them, `..` and symlink escapes are rejected."
+    )
+}
+
 /// Validate one path argument against `roots` and return its canonical form.
 ///
 /// `roots` must already be canonical.
@@ -234,5 +248,13 @@ mod tests {
         assert!(check_arg_limits(&ok, 8).is_ok());
         let long = serde_json::json!({"a": "0123456789"});
         assert!(check_arg_limits(&long, 8).is_err());
+    }
+
+    #[test]
+    fn allowed_roots_hint_names_every_root() {
+        let roots = vec![PathBuf::from("/tmp/acos-root-a"), PathBuf::from("/tmp/acos-root-b")];
+        let hint = allowed_roots_hint(&roots);
+        assert!(hint.contains("/tmp/acos-root-a"), "{hint}");
+        assert!(hint.contains("/tmp/acos-root-b"), "{hint}");
     }
 }

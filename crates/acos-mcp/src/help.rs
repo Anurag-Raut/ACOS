@@ -166,10 +166,12 @@ pub fn mcp_topic(infos: &[ToolInfo]) -> String {
     out.push_str("## MCP tools (this build, generated from the live tool list)\n\n");
     out.push_str(
         "Each row is a tool `tools/list` advertises right now: the arguments it takes, one call \
-         you can paste, and what comes back. `session_id` defaults to this server's own session \
-         (`mcp-<pid>`), so a single-agent loop never has to pass one. Tools that are NOT in this \
-         table are not implemented by this build and are not advertised; a call to one still \
-         returns a structured `unsupported` rather than a fake pass.\n\n",
+         you can paste, and what comes back. `session_id` may be omitted when exactly one live \
+         session exists; it resolves to that session. With zero or two or more live sessions, \
+         session tools return `SESSION_NOT_FOUND` (`details.reason=ambiguous_session` when more \
+         than one is live) listing the live session ids. Tools that are NOT in this table are not \
+         implemented by this build and are not advertised; a call to one still returns a \
+         structured `unsupported` rather than a fake pass.\n\n",
     );
     out.push_str("| tool | required | optional | example | returns |\n");
     out.push_str("|---|---|---|---|---|\n");
@@ -244,8 +246,8 @@ fn schema_properties(schema: &Value) -> Vec<String> {
 }
 
 /// `base` is the identity envelope every tool carries (`request_id` /
-/// `session_id`); a cheat sheet says `session_id` defaults to this server's own
-/// session, so repeating `base` in every row would be noise.
+/// `session_id`); a cheat sheet says `session_id` resolves to the only live
+/// session when omitted, so repeating `base` in every row would be noise.
 fn required_args(schema: &Value) -> Vec<String> {
     schema
         .get("required")
@@ -350,7 +352,7 @@ fn tool_returns(tool: &ToolInfo) -> &'static str {
             "the launch ladder (`stages[]`), `reached_stage`, `package`/`activity`, \n`session_id`, `artifacts_dir`, `settle`, full `modules[]` and the frame identity; a non-ok rung carries the blocker"
         }
         "acos_observe_tree" => {
-            "`nodes[]` (id, class, resource_id, text, content_desc, bounds, visible/\nenabled/focused/clickable/scrollable), `windows`, `truncated`, `max_nodes`, `tree_path`, `modules_summary`"
+            "`nodes[]` (id, class, resource_id, text, content_desc, bounds, visible/\nenabled/focused/clickable/scrollable), `windows`, `truncated`, `tree.complete`, `tree.truncated_by`, `max_nodes`, `tree_path`, `modules_summary`"
         }
         "acos_tap" => {
             "`handled` (the app window's own `finishInputEvent` answer), `accepted`, \n`state_changed`, `target` (resolved node + the hit-test at the injected point, \nwith the clickable node to tap instead), `acks`, `modules_summary` and `pixels_changed` when measured"
@@ -363,9 +365,9 @@ fn tool_returns(tool: &ToolInfo) -> &'static str {
             "`handled` (per-event `finishInputEvent` bit of a real DOWN/MOVE/UP stream), \n`accepted`, `state_changed`, `target`, the injected gesture seqs/acks, `modules_summary`, and `until` \n(`found`/`attempts`/`frame_seq`) when the call searched for a selector"
         }
         "acos_logs" => "`logs[]` (priority, tag, message, line, repeat_count), `total`/`count`, `filter`, `stage_reached`, `crash`, `modules_summary`",
-        "acos_status" => "`launched`, `stage_reached`, `published_frames`, `package`/`activity`, `capabilities`, `modules_summary`",
+        "acos_status" => "`launched`, `reason`, `stage_reached`, `published_frames`, `package`/`activity`, `modules_summary`",
         "acos_services" => "`attached[]` (`id`, `profile`) and full `modules[]` (`id`, `profile`, `attach`, `state`, `fidelity`, `reason`); attach/detach answer with the set they produced",
-        "acos_service_ctl" => "`id`, `op`, `value` (the module's own answer) and `modules_summary` after the control (call `acos_services` for full module rows); a detached module is a structured refusal",
+        "acos_service_ctl" => "`id`, `op`, `value` (the module's own answer) and `modules_summary` after the control (call `acos_services` for full module rows); a detached module is a structured refusal; `module: ui, op: set_theme` changes the live theme (`theme`, `ui_mode`, fidelity note when WebView is attached)",
         "acos_annotations" => "`annotations[]` (or single `annotation` on `add`/`resolve`, `deleted_id` on `delete`, `cleared` on `clear`; an `add` repeating a `request_id` has `deduplicated`, plus `removed` and `id` instead of `annotation` once that item is gone) with `id`, `kind`, `status`, `comment`, `bounds`, `nodes`, `activity`, `package`, `display`, `screenshot_path`, `request_id`, and `open_count`/`resolved_count`/`total_count`",
         "acos_capabilities" => "the implemented command list, the resolved `acos` binary/version, the server limits and — with `session_id` — that session's attached modules",
         "acos_net" => "`action`, the relay state (`up`, `pasta_version`, `host_ports`) and this \n                       session's own row (`networked`, `offline`, `delay_ms`, `loss_pct`); \n                       `hostport` also returns the relay's `host_ports` list",        "acos_doctor" => "`checks[]` with pass/fail and a concrete `fix` per failing check",
@@ -375,7 +377,7 @@ fn tool_returns(tool: &ToolInfo) -> &'static str {
         "acos_run" => "`session_id`, package, effective isolation/display/fidelity and optionally the first frame (reference engine)",
         "acos_action" => "`accepted`, `state_changed`, the input-ack event seq and optionally a fresh frame",
         "acos_verify" => "`verdict` (pass/fail/unsupported per step), reached fidelity, `repro`, artifact paths and the wall time",
-        "acos_reset" => "the relaunched session's ladder and a fresh frame identity (app data is empty)",
+        "acos_reset" => "`scope: task` preserves app data; `app`/`data`/`all` clear it",
         "acos_destroy" => "`destroyed` and the session id; idempotent",
         "acos_run_dex" => "`exit_code`, `stdout`, `stderr` and any uncaught exception",
         // Not advertised in this build (hidden), so never rendered; a new tool

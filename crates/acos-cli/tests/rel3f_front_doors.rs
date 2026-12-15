@@ -300,6 +300,29 @@ fn session_list_text_prints_the_count_and_one_line_per_session() {
 }
 
 #[test]
+fn top_level_logs_text_prints_zero_matches_from_a_running_daemon() {
+    let (socket, daemon) = fake_daemon(json!({
+        "session_id": "s_cli",
+        "total": 40,
+        "count": 0,
+        "matched": 0,
+        "logs": [],
+    }));
+    let out = daemon_run(&socket, &["logs", "--session", "s_cli"]);
+    daemon.join().expect("fake daemon");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("0 records matched (total 40)"),
+        "top-level logs text must render the match count: {stdout}"
+    );
+}
+
+#[test]
 fn session_list_text_says_zero_sessions_out_loud() {
     let (socket, daemon) = fake_daemon(json!({"sessions": [], "count": 0, "engine": "art"}));
     let out = daemon_run(&socket, &["session", "list"]);

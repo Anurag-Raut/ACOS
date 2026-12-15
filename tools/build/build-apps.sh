@@ -305,10 +305,11 @@ build_apk native-hostile "$HOSTILE_JNI_WORK:lib"
 # sensor-probe (MODSENS), notif-perm-probe (MODNOTIF5),
 # permissioncontroller + perm-probe (SYSUI1), systemui (SYSUI2),
 # launch-extras-probe (LAUNCHEXTRAS), jobs-probe (JOBS: JobScheduler/AlarmManager).
-for app in counter widget-gallery todo-list multi-activity two-activity finish-start form-validation settle-lab \
+for app in counter tree-cap widget-gallery todo-list multi-activity two-activity finish-start form-validation settle-lab \
            thread-heavy svg-viewbox offscreen-pager looper-wake sensor-probe \
            notif-perm-probe permissioncontroller perm-probe systemui \
-           launcher settings settings-probe launch-extras-probe jobs-probe; do
+           launcher settings settings-probe launch-extras-probe jobs-probe crash-button \
+           theme-probe theme-config-probe; do
     build_apk "$app"
 done
 
@@ -394,6 +395,7 @@ build_apk scroll-list
 # EditText (whose focus raises the soft input) are the two layers above the
 # Activity. `scenarios/back-layers.yaml` asserts which layer consumed Back.
 build_apk back-layers
+build_apk modal-forward
 # tap-targets is the REL3E input-handling fixture: a non-clickable label whose
 # clickable switch sits beside it (a tap there is a press the app never
 # consumes: `finishInputEvent(handled) = false`) and a clickable button that
