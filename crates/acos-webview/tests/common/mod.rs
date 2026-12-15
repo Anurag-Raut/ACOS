@@ -27,6 +27,7 @@ pub struct WireGuest {
     /// Host→guest requests the broker sends (interception, JS calls) are
     /// answered "continue"/empty: these tests never ask the page for anything.
     seen: Arc<Mutex<Vec<(String, Value)>>>,
+    fail_intercepts: Arc<AtomicBool>,
     next: AtomicU32,
     pub closed: Arc<AtomicBool>,
 }
@@ -88,10 +89,12 @@ impl WireGuest {
         let pending = Arc::new(Mutex::new(HashMap::<String, SyncSender<Value>>::new()));
         let blob_waiters = Arc::new(Mutex::new(HashMap::<String, SyncSender<Blob>>::new()));
         let seen = Arc::new(Mutex::new(Vec::new()));
+        let fail_intercepts = Arc::new(AtomicBool::new(false));
         let closed = Arc::new(AtomicBool::new(false));
         {
             let pending = Arc::clone(&pending);
             let seen = Arc::clone(&seen);
+            let fail_intercepts = Arc::clone(&fail_intercepts);
             let closed = Arc::clone(&closed);
             let writer = Arc::clone(&writer);
             let blob_waiters = Arc::clone(&blob_waiters);
@@ -112,6 +115,9 @@ impl WireGuest {
                                 if msg.get("op").is_some() && id.starts_with('h') {
                                     seen.lock().unwrap().push((id.clone(), msg.clone()));
                                     let answer = match msg["op"].as_str().unwrap_or("") {
+                                        "req.intercept" if fail_intercepts.load(Ordering::SeqCst) => {
+                                            json!({"action": "fail", "reason": "net::ERR_ACCESS_DENIED"})
+                                        }
                                         "req.intercept" => json!({"action": "continue"}),
                                         "nav.shouldOverride" => json!({"allow": true}),
                                         _ => json!({"resultJson": "null"}),
@@ -162,6 +168,7 @@ impl WireGuest {
             pending,
             blobs: blob_rx,
             seen,
+            fail_intercepts,
             blob_waiters,
             next: AtomicU32::new(1),
             closed,
@@ -251,6 +258,10 @@ impl WireGuest {
 
     pub fn seen(&self) -> Vec<(String, Value)> {
         self.seen.lock().unwrap().clone()
+    }
+
+    pub fn set_fail_intercepts(&self, fail: bool) {
+        self.fail_intercepts.store(fail, Ordering::SeqCst);
     }
 }
 

@@ -36,6 +36,8 @@ steps:
       selector: {id: status}
       text: {contains: "reject armed"}
       timeout_ms: 5000
+  - tap:
+      selector: {text: {exact: "run rejected setter"}}
   - assert_text:
       selector: {id: status}
       text: {contains: "never reached"}

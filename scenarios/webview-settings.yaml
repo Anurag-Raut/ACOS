@@ -37,11 +37,31 @@ steps:
       timeout_ms: 8000
   - assert_text:
       selector: {id: status}
+      text: {contains: "defaults: fixed=13 encoding=windows-1252 minFont=0 minLogical=0 layout=NORMAL domStorage=true"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
       text: {contains: "settings applied"}
       timeout_ms: 12000
   - assert_text:
       selector: {id: status}
-      text: {contains: "getters: allowFileAccess=false allowContentAccess=false allowFileAccessFromFileURLs=false allowUniversalAccessFromFileURLs=false domStorage=true"}
+      text: {contains: "reject mixed=ACOS WebView provider: WebSettings.setMixedContentMode(0) cannot be honoured"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "reject layout=ACOS WebView provider: WebSettings.setLayoutAlgorithm(SINGLE_COLUMN) cannot be honoured"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "reject focus=ACOS WebView provider: WebSettings.setNeedInitialFocus(false) cannot be honoured"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "reject preraster=ACOS WebView provider: WebSettings.setOffscreenPreRaster(true) cannot be honoured"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "getters: allowFileAccess=false allowContentAccess=false allowFileAccessFromFileURLs=false allowUniversalAccessFromFileURLs=false domStorage=false"}
       timeout_ms: 12000
   - assert_text:
       selector: {id: status}
@@ -49,7 +69,7 @@ steps:
       timeout_ms: 12000
   - assert_text:
       selector: {id: status}
-      text: {contains: "mediaPlaybackGesture=true mixedContent=2 textZoom=120 defaultFontSize=24 defaultFixedFontSize=14 standardFontFamily=DejaVu Sans fixedFontFamily=DejaVu Sans Mono serifFontFamily=DejaVu Serif"}
+      text: {contains: "mediaPlaybackGesture=true mixedContent=2 layout=NORMAL textZoom=120 defaultFontSize=24 defaultFixedFontSize=14 standardFontFamily=DejaVu Sans fixedFontFamily=DejaVu Sans Mono serifFontFamily=DejaVu Serif"}
       timeout_ms: 12000
   - assert_text:
       selector: {id: status}
@@ -57,7 +77,7 @@ steps:
       timeout_ms: 12000
   - assert_text:
       selector: {id: status}
-      text: {contains: "savePassword=false saveFormData=false lightTouch=false smoothTransition=false pluginState=OFF databasePath=/data/local/tmp/db defaultZoom=MEDIUM disabledActionModeMenuItems=1 offscreenPreRaster=false defaultTextEncodingName=UTF-8"}
+      text: {contains: "savePassword=false saveFormData=false lightTouch=false smoothTransition=false pluginState=OFF databasePath=/data/local/tmp/db defaultZoom=MEDIUM disabledActionModeMenuItems=1 offscreenPreRaster=false defaultTextEncodingName=windows-1252"}
       timeout_ms: 12000
   - assert_text:
       selector: {id: status}
@@ -65,7 +85,7 @@ steps:
       timeout_ms: 20000
   - assert_text:
       selector: {id: status}
-      text: {contains: "19.2px|acos settings page"}
+      text: {contains: "19.2px|acos settings page|storage=null"}
       timeout_ms: 20000
   - assert_text:
       selector: {text: {exact: "acos settings page"}}
