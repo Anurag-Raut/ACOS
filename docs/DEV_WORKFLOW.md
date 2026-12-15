@@ -13,6 +13,15 @@ source tools/dev/agent-env.sh
 export CARGO_TARGET_DIR="$PWD/.cache/target"
 ```
 
+For quieter cargo runs, use `tools/dev/q` instead of raw `cargo`. It writes the full output to `.cache/logs/q-<timestamp>-<pid>.log` and prints only compiler errors, failing tests, summaries, exit status and the log path:
+
+```bash
+tools/guard/guarded.sh --mem 4G --time 900 -- tools/dev/q check --workspace --tests
+tools/guard/guarded.sh --mem 4G --time 900 -- tools/dev/q test -p acos-services
+```
+
+`tools/dev/gen-code-map.py` writes a compact crate/symbol index to `.cache/CODE_MAP.md` for targeted navigation.
+
 Verify that the Host has the extracted API-34 boot image, `bwrap`, `pasta`, and optional WebView binaries:
 
 ```bash

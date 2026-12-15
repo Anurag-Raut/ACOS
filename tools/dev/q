@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+
+usage() {
+    echo "usage: tools/dev/q check|build|test|clippy [cargo args...]" >&2
+}
+
+if [ $# -lt 1 ]; then
+    usage
+    exit 2
+fi
+
+mode="$1"
+shift
+case "$mode" in
+    check|build|clippy)
+        cmd=(cargo "$mode" --message-format=short "$@")
+        ;;
+    test)
+        cmd=(cargo test --message-format=short "$@")
+        ;;
+    *)
+        usage
+        exit 2
+        ;;
+esac
+
+mkdir -p "$ROOT/.cache/logs"
+LOG="$ROOT/.cache/logs/q-$(date +%Y%m%d-%H%M%S)-$$.log"
+"${cmd[@]}" >"$LOG" 2>&1
+rc=$?
+
+if [ "$mode" = "test" ]; then
+    awk '
+        /^failures:/ { in_fail = 1 }
+        in_fail { print; if (/^test result:/) in_fail = 0; next }
+        /^test result:/ { print; next }
+        /(^|: )error(\[|:)/ || /^error:/ || /^error\[/ { print; next }
+    ' "$LOG"
+else
+    sed -e '/^   Compiling /d' -e '/^    Checking /d' -e '/^   Finished /d' -e '/^    Blocking waiting/d' "$LOG"
+fi
+
+echo "q: exit $rc"
+echo "q: log $LOG"
+exit "$rc"
