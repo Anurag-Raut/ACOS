@@ -1914,7 +1914,6 @@ impl ArtSession {
     /// Every constructor funnels here: the one place that builds the
     /// `ZygoteStart`/launcher command and calls [`Self::start_inner`].
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub fn start_with_apks_and_session(
         apk: &Path,
         extra_apks: &[PathBuf],

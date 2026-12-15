@@ -5694,12 +5694,19 @@ fn files_unsafe_path(
 }
 
 fn files_io(error: std::io::Error, op: &str, raw_path: &str) -> BackendError {
-    let code = match error.kind() {
-        std::io::ErrorKind::NotFound => ErrorCode::ElementNotFound,
-        std::io::ErrorKind::AlreadyExists => ErrorCode::InvalidArgument,
-        std::io::ErrorKind::PermissionDenied => ErrorCode::UnsafePath,
-        std::io::ErrorKind::InvalidInput => ErrorCode::InvalidArgument,
-        _ => ErrorCode::RenderIo,
+    let code = match error.raw_os_error() {
+        Some(libc::ELOOP) => ErrorCode::UnsafePath,
+        Some(libc::ENOTEMPTY) | Some(libc::ENOTDIR) => ErrorCode::InvalidArgument,
+        Some(libc::ENOENT) => ErrorCode::ElementNotFound,
+        Some(libc::EEXIST) => ErrorCode::InvalidArgument,
+        Some(libc::EACCES) | Some(libc::EPERM) => ErrorCode::UnsafePath,
+        _ => match error.kind() {
+            std::io::ErrorKind::NotFound => ErrorCode::ElementNotFound,
+            std::io::ErrorKind::AlreadyExists => ErrorCode::InvalidArgument,
+            std::io::ErrorKind::PermissionDenied => ErrorCode::UnsafePath,
+            std::io::ErrorKind::InvalidInput => ErrorCode::InvalidArgument,
+            _ => ErrorCode::RenderIo,
+        },
     };
     BackendError::Protocol {
         code,
@@ -5907,6 +5914,13 @@ fn files_verb(
             result["removed"] = json!(true);
             result["kind"] = json!(facts.kind);
             result["bytes"] = json!(facts.bytes);
+            if acos_protocol::is_live_cached(&path) {
+                result["live_cache_warning"] = json!(
+                    "the app process is running and holds this data in memory (SharedPreferencesImpl \
+                     or a SQLite connection/WAL); it will not observe the removal until it reloads. \
+                     Restart the task with acos_reset {scope: \"task\"} (keeps app data)."
+                );
+            }
         }
         "read" => {
             let facts = crate::engine::app_files::read(data, package, &path)
@@ -8876,6 +8890,130 @@ mod tests {
         });
         engine.publish_live("s_serve", &held, &held.session.lock().unwrap());
         (engine, held)
+    }
+
+    fn serve_write_files_script(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let png = dir.join("tiny.png");
+        std::fs::write(&png, crate::engine::fake::TINY_PNG).unwrap();
+        let script = dir.join("fake-acos-art-files-serve.sh");
+        let body = format!(
+            "#!/bin/sh\n\
+             echo '{{\"ok\":true,\"cmd\":\"ready\",\"package\":\"dev.test\",\"activity\":\"dev.test/.Main\",\"width\":1080,\"height\":2400,\"density\":420}}'\n\
+             while IFS= read -r line; do\n\
+               case \"$line\" in\n\
+                 *'\"cmd\":\"tree\"'*)\n\
+                   echo '{{\"ok\":true,\"cmd\":\"tree\",\"frame_seq\":1,\"probe_seq\":1,\"md5\":\"m1\",\"png\":\"{}\",\"settle\":{{\"mode\":\"strict\",\"settled\":true,\"bound\":\"strict-event\"}},\"tree\":{{\"nodes\":[{{\"class\":\"android.widget.TextView\",\"text\":\"Ready\",\"bounds\":\"[0,0][100,100]\",\"visible\":true,\"window\":\"main\"}}]}}}}'\n\
+                   ;;\n\
+                 *'\"cmd\":\"close\"'*)\n\
+                   echo '{{\"ok\":true,\"cmd\":\"close\"}}'\n\
+                   exit 0\n\
+                   ;;\n\
+                 *)\n\
+                   echo '{{\"ok\":true,\"cmd\":\"tree\",\"frame_seq\":1,\"probe_seq\":1,\"md5\":\"m1\",\"png\":\"{}\",\"settle\":{{\"mode\":\"strict\",\"settled\":true,\"bound\":\"strict-event\"}},\"tree\":{{\"nodes\":[]}}}}'\n\
+                   ;;\n\
+               esac\n\
+             done\n",
+            png.display(),
+            png.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        script
+    }
+
+    #[test]
+    fn files_verb_rejects_host_paths_outside_roots_for_every_op_and_warns_live_cache() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = fb2_scratch("serve-files-host-root");
+        let script = serve_write_files_script(&dir);
+        let _guard = crate::engine::art::tests::art_bin_env_lock();
+        let (_engine, held) = serve_held_art_from_script(&dir, &script);
+        let session = held.session.lock().unwrap();
+        let data = session.app_data_dir().expect("app data").to_path_buf();
+        let pkg = acos_art::session_data::create_dir_nofollow(&data, "dev.test").unwrap();
+        std::fs::create_dir_all(pkg.join("files/dir")).unwrap();
+        std::fs::write(pkg.join("files/dir/a.txt"), b"x").unwrap();
+        std::fs::create_dir_all(pkg.join("shared_prefs")).unwrap();
+        std::fs::set_permissions(pkg.join("shared_prefs"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        std::fs::write(pkg.join("shared_prefs/app.xml"), b"x").unwrap();
+
+        let allowed_dir = dir.join("allowed");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        let allowed = vec![allowed_dir.clone()];
+        let outside = dir.join("outside.txt");
+        std::fs::write(&outside, b"x").unwrap();
+        for (op, expected) in [
+            ("push", ErrorCode::UnsafePath),
+            ("pull", ErrorCode::UnsafePath),
+            ("ls", ErrorCode::InvalidArgument),
+            ("rm", ErrorCode::InvalidArgument),
+            ("read", ErrorCode::InvalidArgument),
+        ] {
+            let error = files_verb(
+                &session,
+                &json!({"op": op, "path": "files/x", "host_path": outside}),
+                &allowed,
+            )
+            .expect_err("host_path must be rejected");
+            assert_eq!(error.code(), expected, "op {op}: {error}");
+        }
+
+        let host = allowed_dir.join("seed.xml");
+        std::fs::write(&host, b"seed").unwrap();
+        let pushed = files_verb(
+            &session,
+            &json!({"op": "push", "path": "shared_prefs/new.xml", "host_path": host}),
+            &allowed,
+        )
+        .expect("push");
+        assert!(pushed["live_cache_warning"].as_str().is_some());
+        let pushed = files_verb(
+            &session,
+            &json!({"op": "push", "path": "files/plain.txt", "host_path": host}),
+            &allowed,
+        )
+        .expect("push plain");
+        assert!(pushed.get("live_cache_warning").is_none());
+        let removed = files_verb(
+            &session,
+            &json!({"op": "rm", "path": "shared_prefs/app.xml"}),
+            &allowed,
+        )
+        .expect("rm prefs");
+        assert!(removed["live_cache_warning"].as_str().is_some());
+        let removed = files_verb(
+            &session,
+            &json!({"op": "rm", "path": "files/plain.txt"}),
+            &allowed,
+        )
+        .expect("rm plain");
+        assert!(removed.get("live_cache_warning").is_none());
+
+        symlink(&outside, pkg.join("files/leaf")).unwrap();
+        let error =
+            files_verb(&session, &json!({"op": "read", "path": "files/leaf"}), &allowed)
+                .expect_err("symlink");
+        assert_eq!(error.code(), ErrorCode::UnsafePath);
+        let error =
+            files_verb(&session, &json!({"op": "rm", "path": "files/dir"}), &allowed)
+                .expect_err("non-empty dir");
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+        let error = files_verb(
+            &session,
+            &json!({"op": "ls", "path": "files/dir/a.txt"}),
+            &allowed,
+        )
+        .expect_err("not a directory");
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+
+        drop(session);
+        let _ = held.session.lock().unwrap().close();
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn serve_write_swipe_script(dir: &Path, swipe_reply: &str) -> PathBuf {
