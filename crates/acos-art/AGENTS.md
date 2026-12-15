@@ -10,14 +10,14 @@ Builds the bwrap mini-Android sysroot, runs stock `dalvikvm64` with the real API
 - `src/main.rs`: `acos-art` binary entry point
 - `src/live_view.rs`: live frame channel and encoding
 - `src/session.rs`, `src/host_zygote.rs`, `src/zygote_prod.rs`: session and zygote modes
-- `src/guest/java/dev/acos/art/LaunchMain.java`: guest harness
-- `src/shim/artshim.c`: freestanding `LD_PRELOAD` binder/log/property shim
+- `guest/java/dev/acos/art/LaunchMain.java`: guest harness
+- `shim/artshim.c`: freestanding `LD_PRELOAD` binder/log/property shim
 - `src/boot_image.rs`, `src/props.rs`, `src/logd.rs`, `src/crash.rs`: boot image, properties, log sink, crash records
 
 ## Invariants and traps
 - Never silently fall back to another engine; missing sysroot/binary/boot files are structured layout errors.
 - `launch.rs` tests are split into sibling `*_tests.rs` modules linked by `#[cfg(test)] #[path = "..."]`.
-- `crates/acos-art/src/live_view_tests.rs` and `src/launch.rs` test modules rely on private launch items via `super::*`; keep test modules children of `launch`.
+- Keep the extracted tests under their original parent modules for access to private items. `src/live_view_tests.rs` is a child of `live_view`, and the tests linked from `src/launch.rs` are children of `launch`.
 - The host-side live-view box lives in `crates/acos-cli/src/view`; `live_view.rs` here is the frame producer/channel.
 - Guest-facing env contracts are pinned in tests; do not rename `ACOS_ART_*` / `ACOSLAUNCH_*` keys silently.
 

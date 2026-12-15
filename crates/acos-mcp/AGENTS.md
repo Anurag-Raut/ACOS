@@ -24,9 +24,11 @@ Exposes ACOS agent tools to AI coding agents over MCP. Owns closed tool schemas,
 - The `acos_help` resource mirrors the guide; regenerate rather than patching one copy.
 
 ## Verify
+Build the CLI before running tests that invoke it. For app-backed tests, prepare the fixture and runtime prerequisites in `docs/DEV_WORKFLOW.md`.
 ```bash
 source tools/dev/agent-env.sh
 export CARGO_TARGET_DIR="$PWD/.cache/target"
+tools/guard/guarded.sh --mem 4G --time 900 -- tools/dev/q build -p acos-cli
 tools/guard/guarded.sh --mem 4G --time 900 -- tools/dev/q test -p acos-mcp
 ```
 

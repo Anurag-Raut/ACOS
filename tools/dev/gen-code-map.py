@@ -54,10 +54,7 @@ def scan_symbols(files):
     symbols = []
     for path in files:
         rel = path.relative_to(ROOT).as_posix()
-        try:
-            lines = path.read_text(errors="replace").splitlines()
-        except OSError:
-            continue
+        lines = path.read_text(encoding="utf-8").splitlines()
         for number, line in enumerate(lines, 1):
             match = SYMBOL.match(line)
             if match:
@@ -72,10 +69,7 @@ def key_modules(files):
             continue
         if path.name in {"lib.rs", "main.rs"}:
             continue
-        try:
-            count = len(path.read_text(errors="replace").splitlines())
-        except OSError:
-            count = 0
+        count = len(path.read_text(encoding="utf-8").splitlines())
         top.append((count, path.relative_to(ROOT).as_posix()))
     top.sort(key=lambda item: (-item[0], item[1]))
     return top
