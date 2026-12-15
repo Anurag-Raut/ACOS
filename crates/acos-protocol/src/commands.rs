@@ -850,7 +850,11 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         selector: Option<Selector>,
         /// Text to enter.
-        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        /// Read text from a file under the allowed roots.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_file: Option<String>,
         /// Clear the field first.
         #[serde(default)]
         clear: bool,
@@ -949,10 +953,22 @@ impl Action {
             Action::Type {
                 selector,
                 text,
+                from_file,
                 clear,
             } => {
-                if text.is_empty() && !clear {
-                    errors.push("type needs non-empty `text` (or `clear: true`)".to_string());
+                if from_file.as_deref() == Some("") {
+                    errors.push("type.from_file must not be empty".to_string());
+                }
+                if from_file.is_some() && (text.is_some() || *clear) {
+                    errors.push("type accepts `from_file` with neither `text` nor `clear`".to_string());
+                }
+                if text.as_deref().unwrap_or("").is_empty()
+                    && from_file.is_none()
+                    && !clear
+                {
+                    errors.push(
+                        "type needs non-empty `text`, `from_file`, or `clear: true`".to_string(),
+                    );
                 }
                 if let Some(sel) = selector {
                     errors.extend(
@@ -1535,6 +1551,32 @@ pub enum CommandResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn type_action_accepts_clear_only_and_from_file_only() {
+        let clear_only: ActionRequest = serde_json::from_value(serde_json::json!({
+            "base": {"request_id": "r", "session_id": "s"},
+            "action": {"kind": "type", "clear": true}
+        }))
+        .expect("clear-only type action deserializes");
+        assert!(clear_only.action.validation_errors().is_empty());
+        assert_eq!(
+            serde_json::to_value(&clear_only).unwrap()["action"].get("text"),
+            None
+        );
+        let from_file_only: ActionRequest = serde_json::from_value(serde_json::json!({
+            "base": {"request_id": "r", "session_id": "s"},
+            "action": {"kind": "type", "from_file": "/allowed/secret.txt"}
+        }))
+        .expect("from_file-only type action deserializes");
+        assert!(from_file_only.action.validation_errors().is_empty());
+        let missing_all: ActionRequest = serde_json::from_value(serde_json::json!({
+            "base": {"request_id": "r", "session_id": "s"},
+            "action": {"kind": "type"}
+        }))
+        .expect("type action with no input deserializes");
+        assert!(!missing_all.action.validation_errors().is_empty());
+    }
 
     #[test]
     fn action_validation_catches_ambiguity() {

@@ -708,7 +708,8 @@ fn command_requests_and_responses_round_trip() {
         },
         Action::Type {
             selector: Some(Selector::by_id("input")),
-            text: "World".to_string(),
+            text: Some("World".to_string()),
+            from_file: None,
             clear: true,
         },
         Action::Key {

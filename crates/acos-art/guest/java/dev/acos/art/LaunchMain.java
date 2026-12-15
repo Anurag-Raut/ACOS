@@ -4534,15 +4534,16 @@ public final class LaunchMain {
     static final String RN_BACKGROUND =
             "com.facebook.react.uimanager.drawable.BackgroundDrawable";
     static final Object RN_MISSING = new Object();
-    static final java.util.HashMap<String, java.lang.reflect.Field> RN_FIELDS =
+    static final Object RN_FIELD_ERROR = new Object();
+    static final java.util.HashMap<String, Object> RN_FIELDS =
             new java.util.HashMap<>();
     static final java.util.HashMap<String, java.lang.reflect.Method> RN_METHODS =
             new java.util.HashMap<>();
 
-    static java.lang.reflect.Field rnField(Class<?> cls, String name) {
+    static Object rnFieldLookup(Class<?> cls, String name) {
         String key = cls.getName() + "#" + name;
         if (RN_FIELDS.containsKey(key)) return RN_FIELDS.get(key);
-        java.lang.reflect.Field found = null;
+        Object found = null;
         for (Class<?> k = cls; k != null; k = k.getSuperclass()) {
             try {
                 java.lang.reflect.Field f = k.getDeclaredField(name);
@@ -4551,7 +4552,7 @@ public final class LaunchMain {
                 break;
             } catch (NoSuchFieldException ignored) {
             } catch (Throwable t) {
-                found = null;
+                found = RN_FIELD_ERROR;
                 break;
             }
         }
@@ -4559,8 +4560,13 @@ public final class LaunchMain {
         return found;
     }
 
+    static java.lang.reflect.Field rnField(Class<?> cls, String name) {
+        Object found = rnFieldLookup(cls, name);
+        return found instanceof java.lang.reflect.Field ? (java.lang.reflect.Field) found : null;
+    }
+
     static boolean rnHasField(Class<?> cls, String name) {
-        return rnField(cls, name) != null;
+        return rnFieldLookup(cls, name) != null;
     }
 
     static java.lang.reflect.Method rnMethod(Class<?> cls, String name) {
@@ -4694,8 +4700,10 @@ public final class LaunchMain {
         }
         if (originalBackground != null
                 && originalBackground instanceof android.graphics.drawable.Drawable) {
-            return isOpaqueDrawable((android.graphics.drawable.Drawable) originalBackground,
-                    bounds);
+            android.graphics.drawable.Drawable original =
+                    (android.graphics.drawable.Drawable) originalBackground;
+            if (!bounds.equals(original.getBounds())) return false;
+            return isOpaqueDrawable(original, bounds);
         }
         return false;
     }
@@ -4707,6 +4715,7 @@ public final class LaunchMain {
             if (bg.getAlpha() != 255) return false;
             if (bg.getColorFilter() != null) return false;
             if (bg.getClass() == android.graphics.drawable.ColorDrawable.class) {
+                if (!bounds.equals(bg.getBounds())) return false;
                 int color = ((android.graphics.drawable.ColorDrawable) bg).getColor();
                 return (color >>> 24) == 255;
             }
