@@ -173,31 +173,90 @@ pub struct LaunchArgs {
 ///
 /// `--reference` selects the full phone configuration; `--density` /
 /// `--display` change one axis while keeping the API-34 reference geometry.
-fn display_override_from_args(args: &LaunchArgs) -> Option<acos_runtime::DisplayOverride> {
-    if args.reference {
-        return Some(acos_runtime::DisplayOverride::phone());
-    }
-    if args.density.is_none() && args.display.is_none() {
-        return None;
-    }
-    let mut o = acos_runtime::DisplayOverride {
-        width: 1080,
-        height: 2400,
-        density_dpi: 420,
-        status_bar_top: 128,
-        nav_bar_bottom: 63,
+struct DisplayArgError {
+    message: String,
+    field: &'static str,
+    value: serde_json::Value,
+}
+
+fn display_override_from_args(
+    args: &LaunchArgs,
+) -> Result<Option<acos_runtime::DisplayOverride>, DisplayArgError> {
+    let display_error = |message: String| DisplayArgError {
+        message,
+        field: "display",
+        value: json!(args.display),
     };
-    if let Some(d) = args.density {
-        o.density_dpi = d as i32;
-    }
-    if let Some(spec) = &args.display {
-        let (w, h) = spec.split_once('x').unwrap_or((spec.as_str(), ""));
-        if let (Ok(w), Ok(h)) = (w.parse::<i32>(), h.parse::<i32>()) {
-            o.width = w;
-            o.height = h;
+    let parsed_display = match args.display.as_deref() {
+        Some(spec) => Some(
+            acos_runtime::DisplayOverride::parse_result(spec).map_err(display_error)?,
+        ),
+        None => None,
+    };
+    let validated_density = match args.density {
+        Some(d) => {
+            let density_error = |message: String| DisplayArgError {
+                message,
+                field: "density",
+                value: json!(args.density),
+            };
+            let density = i32::try_from(d)
+                .map_err(|_| density_error(format!("density {d} is out of range")))?;
+            if !(72..=1000).contains(&density) {
+                return Err(density_error(format!(
+                    "density must be 72..=1000, got {density}"
+                )));
+            }
+            Some(density)
         }
+        None => None,
+    };
+    if args.reference {
+        return Ok(Some(acos_runtime::DisplayOverride::phone()));
     }
-    Some(o)
+    if validated_density.is_none() && parsed_display.is_none() {
+        return Ok(None);
+    }
+    let mut o = match parsed_display {
+        Some(o) => o,
+        None => acos_runtime::DisplayOverride {
+            width: 1080,
+            height: 2400,
+            density_dpi: 420,
+            status_bar_top: 128,
+            nav_bar_bottom: 63,
+        },
+    };
+    if let Some(density) = validated_density {
+        o.density_dpi = density;
+    }
+    if let Err(message) = o.validate() {
+        if args.density.is_some() {
+            return Err(DisplayArgError {
+                message,
+                field: "density",
+                value: json!(args.density),
+            });
+        }
+        return Err(display_error(message));
+    }
+    Ok(Some(o))
+}
+
+fn reject_display(request_id: &str, args: &LaunchArgs, error: DisplayArgError) -> ExitCode {
+    let envelope = Envelope::failure(
+        request_id,
+        ProtocolBackend::AcosNative,
+        Fidelity::NativeRuntime,
+        ProtocolError::new(ErrorCode::InvalidArgument, format!("display: {}", error.message))
+            .with_hint(
+                "Use `--display WIDTHxHEIGHT` or `--display WIDTHxHEIGHT@DPI[/STATUS[/NAV]]`, \
+                 for example `--display 1125x2436@420`.",
+            )
+            .with_details(json!({"field": error.field, "value": error.value})),
+        Metrics::wall_ms(0),
+    );
+    finish_daemon(&envelope, args.json)
 }
 
 /// Structurally detect a Flutter APK (engine `.so` and/or `flutter_assets`).
@@ -213,12 +272,11 @@ pub fn detect_react_native(apk: &std::path::Path) -> bool {
 /// Run `acos launch`.
 pub fn run(args: LaunchArgs) -> ExitCode {
     let request_id = new_request_id();
-    let display = display_override_from_args(&args);
+    let display = match display_override_from_args(&args) {
+        Ok(display) => display,
+        Err(error) => return reject_display(&request_id, &args, error),
+    };
     acos_runtime::set_display_override(display);
-    match display {
-        Some(o) => std::env::set_var("ACOS_DISPLAY_OVERRIDE", o.spec()),
-        None => std::env::remove_var("ACOS_DISPLAY_OVERRIDE"),
-    }
     // W7: the inset selector is an environment contract for the WMS shim and
     // the ART guest; `--insets` is the CLI spelling. Validate here so a typo
     // never silently falls back to `carve`.
@@ -427,7 +485,10 @@ fn run_keep(
     engine: Option<Engine>,
     services: &[serde_json::Value],
 ) -> ExitCode {
-    let display = display_override_from_args(args);
+    let display = match display_override_from_args(args) {
+        Ok(display) => display,
+        Err(error) => return reject_display(request_id, args, error),
+    };
     let native = crate::native_launch::native_requested(args.native) || flutter || rn;
     let mut client = match crate::serve::ensure_daemon() {
         Ok(client) => client,

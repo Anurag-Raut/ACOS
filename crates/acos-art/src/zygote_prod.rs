@@ -76,6 +76,8 @@ pub struct ZygoteKey {
     pub width: u32,
     pub height: u32,
     pub density: u32,
+    pub status_inset: u32,
+    pub nav_inset: u32,
     pub insets: String,
     pub animations: String,
     pub theme: String,
@@ -89,9 +91,14 @@ impl ZygoteKey {
     /// A filesystem-safe directory name for this key (stable, sorted, short).
     pub fn dir_name(&self) -> String {
         let mut hash: u64 = 0xcbf29ce484222325;
+        let geometry = format!(
+            "{}x{}@{}/{}/{}",
+            self.width, self.height, self.density, self.status_inset, self.nav_inset
+        );
         let mut parts: Vec<&str> = vec![
             self.apk.as_str(),
             self.boot_image.as_str(),
+            geometry.as_str(),
             self.insets.as_str(),
             self.animations.as_str(),
             self.theme.as_str(),
@@ -124,6 +131,8 @@ impl ZygoteKey {
             "width": self.width,
             "height": self.height,
             "density": self.density,
+            "status_inset": self.status_inset,
+            "nav_inset": self.nav_inset,
             "insets": self.insets,
             "animations": self.animations,
             "theme": self.theme,
@@ -910,6 +919,8 @@ mod tests {
             width: 1080,
             height: 2400,
             density: 400,
+            status_inset: 108,
+            nav_inset: 0,
             insets: "carve".into(),
             animations: "on".into(),
             theme: "light".into(),
@@ -928,6 +939,15 @@ mod tests {
         let mut third = key();
         third.width = 720;
         assert_ne!(a, third.dir_name(), "geometry is part of the key");
+        let mut status = key();
+        status.status_inset = 128;
+        assert_ne!(a, status.dir_name(), "status inset is part of the key");
+        let mut nav = key();
+        nav.nav_inset = 63;
+        assert_ne!(a, nav.dir_name(), "nav inset is part of the key");
+        let json = key().to_json();
+        assert_eq!(json["status_inset"], serde_json::json!(108));
+        assert_eq!(json["nav_inset"], serde_json::json!(0));
         assert!(a
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));

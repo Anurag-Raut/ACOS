@@ -26,6 +26,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -49,7 +50,9 @@ pub use acos_netd_ctl::NETD_SOCK;
 struct Session {
     net: SessionNet,
     name: String,
+    joined_to: Option<String>,
     pid: Option<i32>,
+    pgid: Option<i32>,
     child: Option<Child>,
     offline: bool,
     delay_ms: u32,
@@ -70,6 +73,7 @@ struct Session {
     /// The loopback forwarders this session opted in to (one per port): a
     /// process inside the session netns binding `127.0.0.1:<port>`.
     forwards: Vec<(u16, Child)>,
+    join_token: Option<String>,
 }
 
 impl Session {
@@ -88,6 +92,7 @@ impl Session {
             alive: self.pid.is_some_and(pid_alive),
             exit: self.exit,
             signal: self.signal,
+            joined_target: self.joined_to.clone(),
         }
     }
 }
@@ -149,6 +154,19 @@ impl Relay {
     #[must_use]
     pub fn identity(&self) -> &SupervisorInfo {
         &self.identity
+    }
+
+    fn info_for(&self, s: &Session) -> SessionInfo {
+        let mut info = s.info();
+        if let Some(target) = s.joined_to.as_deref() {
+            if let Some(t) = self.sessions.get(target) {
+                info.offline = t.offline;
+                info.delay_ms = t.delay_ms;
+                info.loss_pct = t.loss_pct;
+                info.host_ports = t.host_ports.iter().copied().collect();
+            }
+        }
+        info
     }
 
     fn log(&self, msg: &str) {
@@ -397,6 +415,9 @@ impl Relay {
                     } else {
                         None
                     };
+                    if let Some(pgid) = s.pgid.take() {
+                        kill_process_group(pgid);
+                    }
                     s.child = None;
                     s.pid = None;
                 }
@@ -493,7 +514,7 @@ impl Relay {
 
     /// Create a session netns and run `argv` inside it, joined to the relay by a
     /// veth pair.
-    pub fn spawn(&mut self, req: &Request) -> Result<(SessionInfo, f64), ProtoError> {
+    pub fn spawn(&mut self, req: &Request) -> Result<(SessionInfo, f64, String), ProtoError> {
         self.spawn_with_fds(req, &[])
     }
 
@@ -503,7 +524,7 @@ impl Relay {
         &mut self,
         req: &Request,
         fds: &[std::os::unix::io::RawFd],
-    ) -> Result<(SessionInfo, f64), ProtoError> {
+    ) -> Result<(SessionInfo, f64, String), ProtoError> {
         let Request::Spawn {
             session,
             argv,
@@ -536,40 +557,19 @@ impl Relay {
                 message: "empty argv".into(),
             });
         }
+        let stdin_f = if fds.first().is_some_and(|fd| *fd >= 0) {
+            session_stdio(&self.state_dir, fds, 0, "session-in.log", None)?
+        } else {
+            Stdio::null()
+        };
+        let stdout_f = session_stdio(&self.state_dir, fds, 1, "session-out.log", stdout.as_deref())?;
+        let stderr_f = session_stdio(&self.state_dir, fds, 2, "session-err.log", stderr.as_deref())?;
+        let join_token = generate_join_token()?;
         let net = self.alloc(session, *index)?;
         let ready = self.state_dir.join(format!("ready-{}.txt", net.idx));
         let _ = std::fs::remove_file(&ready);
         let shim = plan::session_shim(&net, &ready.to_string_lossy());
         let t0 = Instant::now();
-        // Stdio: the caller's own descriptors when they were passed (identical
-        // capture), else per-session log files.
-        let stdio = |i: usize, default: &str, path: Option<&str>| -> Result<Stdio, ProtoError> {
-            match fds.get(i) {
-                Some(fd) if *fd >= 0 => {
-                    // `dup` first: `Stdio::from_raw_fd` takes ownership, and the
-                    // received descriptor must outlive the request handler.
-                    let dup = unsafe { libc::fcntl(*fd, libc::F_DUPFD_CLOEXEC, 3) };
-                    if dup < 0 {
-                        return Err(io_err(std::io::Error::last_os_error()));
-                    }
-                    Ok(Stdio::from(unsafe {
-                        <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(dup)
-                    }))
-                }
-                // No descriptor (or the caller's stdio slot was closed): the
-                // session's own log file, so a missing fd is never a lost log.
-                _ => open_stdio(path, &self.state_dir, default),
-            }
-        };
-        // stdin: the caller's descriptor when it was passed, else `/dev/null`
-        // (a log file opened write-only would give the guest `EBADF`, not EOF).
-        let stdin_f = if fds.first().is_some_and(|fd| *fd >= 0) {
-            stdio(0, "session-in.log", None)?
-        } else {
-            Stdio::null()
-        };
-        let stdout_f = stdio(1, "session-out.log", stdout.as_deref())?;
-        let stderr_f = stdio(2, "session-err.log", stderr.as_deref())?;
         // `unshare -n` in *this* user namespace: the netns is owned by the same
         // user namespace as the relay netns, which is what lets the fabric move
         // the session's veth end into it.
@@ -612,7 +612,9 @@ impl Relay {
         let mut session_state = Session {
             net: net.clone(),
             name: session.clone(),
+            joined_to: None,
             pid: Some(pid),
+            pgid: Some(pid),
             child: Some(child),
             offline: false,
             delay_ms: 0,
@@ -624,6 +626,7 @@ impl Relay {
             signal: None,
             cgroup: cgroup.clone(),
             forwards: Vec::new(),
+            join_token: Some(join_token.clone()),
         };
         // The attach itself: create the pair in the relay netns and move the
         // session end into the new netns.
@@ -631,8 +634,12 @@ impl Relay {
         match result {
             Ok(gates) => session_state.rules.extend(gates),
             Err(e) => {
+                if let Some(pgid) = session_state.pgid.take() {
+                    kill_process_group(pgid);
+                }
                 if let Some(mut c) = session_state.child.take() {
                     let _ = c.kill();
+                    let _ = c.wait();
                 }
                 return Err(e);
             }
@@ -642,7 +649,7 @@ impl Relay {
             if ready.exists() {
                 let ms = t0.elapsed().as_secs_f64() * 1000.0;
                 self.attach_ms_last = Some(ms);
-                let info = session_state.info();
+                let info = self.info_for(&session_state);
                 self.log(&format!(
                     "session {session} attached idx={} addr={} pid={pid} attach_ms={ms:.1}",
                     net.idx,
@@ -654,7 +661,7 @@ impl Relay {
                 // launch traffic (Metro's bundle fetch, METRO1) has no window
                 // between "the netns exists" and "the app connects".
                 self.apply_relay_host_ports(session)?;
-                return Ok((info, ms));
+                return Ok((info, ms, join_token));
             }
             if !pid_alive(pid) {
                 let log = stderr
@@ -678,6 +685,187 @@ impl Relay {
         })
     }
 
+    pub fn join_with_fds(
+        &mut self,
+        req: &Request,
+        fds: &[std::os::unix::io::RawFd],
+    ) -> Result<(SessionInfo, f64), ProtoError> {
+        let Request::Join {
+            session,
+            target,
+            join_token,
+            argv,
+            stdout,
+            stderr,
+            ready_timeout_s: _,
+            die_with_relay: _,
+            fds: fd_count,
+            owner_pid,
+            cgroup,
+        } = req
+        else {
+            unreachable!("join_with_fds() is called with Request::Join");
+        };
+        if fd_count.unwrap_or(0) as usize != fds.len() {
+            return Err(ProtoError {
+                code: ErrorCode::Invalid,
+                message: format!(
+                    "join declares {} fds but {} arrived",
+                    fd_count.unwrap_or(0),
+                    fds.len()
+                ),
+            });
+        }
+        self.require_up()?;
+        if argv.is_empty() {
+            return Err(ProtoError {
+                code: ErrorCode::Invalid,
+                message: "empty argv".into(),
+            });
+        }
+        let stdin_f = if fds.first().is_some_and(|fd| *fd >= 0) {
+            session_stdio(&self.state_dir, fds, 0, "session-in.log", None)?
+        } else {
+            Stdio::null()
+        };
+        let stdout_f = session_stdio(&self.state_dir, fds, 1, "session-out.log", stdout.as_deref())?;
+        let stderr_f = session_stdio(&self.state_dir, fds, 2, "session-err.log", stderr.as_deref())?;
+        let (net, target_pid) = {
+            let Some(target_session) = self.sessions.get(target) else {
+                return Err(ProtoError {
+                    code: ErrorCode::NoSuchSession,
+                    message: format!("no session {target}"),
+                });
+            };
+            if let Some(joined) = target_session.joined_to.as_deref() {
+                return Err(ProtoError {
+                    code: ErrorCode::Invalid,
+                    message: format!("session {target} is joined to {joined}"),
+                });
+            }
+            check_join_token(target_session.join_token.as_deref(), join_token)?;
+            let target_pid = target_session.pid.filter(|p| pid_alive(*p)).ok_or_else(|| {
+                ProtoError {
+                    code: ErrorCode::Invalid,
+                    message: format!("session {target} has no live guest to join"),
+                }
+            })?;
+            (target_session.net.clone(), target_pid)
+        };
+        if self.sessions.contains_key(session) {
+            return Err(ProtoError {
+                code: ErrorCode::Invalid,
+                message: format!("session {session} is already attached"),
+            });
+        }
+        let ns = std::fs::File::open(format!("/proc/{target_pid}/ns/net")).map_err(|e| {
+            ProtoError {
+                code: ErrorCode::Io,
+                message: format!("cannot open /proc/{target_pid}/ns/net for {target}: {e}"),
+            }
+        })?;
+        use std::os::unix::io::AsRawFd;
+        let ns_fd = ns.as_raw_fd();
+        if let Err(e) = inherit_fd(ns_fd) {
+            return Err(io_err(e));
+        }
+        let mut sync_pipe = [0i32; 2];
+        if unsafe { libc::pipe2(sync_pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(io_err(std::io::Error::last_os_error()));
+        }
+        let read_fd = sync_pipe[0];
+        let write_fd = sync_pipe[1];
+        if let Err(e) = inherit_fd(read_fd) {
+            unsafe {
+                libc::close(read_fd);
+                libc::close(write_fd);
+            }
+            return Err(io_err(e));
+        }
+        let exe = std::env::current_exe().map_err(|e| {
+            unsafe {
+                libc::close(read_fd);
+                libc::close(write_fd);
+            }
+            io_err(e)
+        })?;
+        let t0 = Instant::now();
+        let mut cmd = Command::new(exe);
+        cmd.arg("joined-exec")
+            .arg("--netns-fd")
+            .arg(ns_fd.to_string())
+            .arg("--sync-fd")
+            .arg(read_fd.to_string())
+            .arg("--")
+            .args(argv);
+        cmd.stdin(stdin_f).stdout(stdout_f).stderr(stderr_f);
+        cmd.process_group(0);
+        let spawned = cmd.spawn();
+        unsafe { libc::close(read_fd) };
+        drop(ns);
+        let mut child = match spawned {
+            Ok(child) => child,
+            Err(e) => {
+                unsafe { libc::close(write_fd) };
+                return Err(ProtoError {
+                    code: ErrorCode::Io,
+                    message: format!("cannot start joined session: {e}"),
+                });
+            }
+        };
+        let pid = i32::try_from(child.id()).unwrap_or(-1);
+        if let Some(path) = cgroup {
+            if let Err(e) = move_to_cgroup(u32::try_from(pid).unwrap_or(0), path) {
+                unsafe { libc::close(write_fd) };
+                kill_process_group(pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(ProtoError {
+                    code: ErrorCode::Io,
+                    message: format!("cannot place the guest in cgroup {path}: {e}"),
+                });
+            }
+            self.log(&format!(
+                "session {session} guest pid={pid} cgroup={path} joined={target}"
+            ));
+        }
+        if let Err(e) = release_join_barrier(write_fd) {
+            kill_process_group(pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let session_state = Session {
+            net: net.clone(),
+            name: session.clone(),
+            joined_to: Some(target.clone()),
+            pid: Some(pid),
+            pgid: Some(pid),
+            child: Some(child),
+            offline: false,
+            delay_ms: 0,
+            loss_pct: 0,
+            host_ports: BTreeSet::new(),
+            rules: Vec::new(),
+            owner_pid: owner_pid.map(|p| i32::try_from(p).unwrap_or(-1)),
+            exit: None,
+            signal: None,
+            cgroup: cgroup.clone(),
+            forwards: Vec::new(),
+            join_token: None,
+        };
+        let info = self.info_for(&session_state);
+        self.sessions.insert(session.clone(), session_state);
+        self.attach_ms_last = Some(ms);
+        self.log(&format!(
+            "session {session} joined {target} idx={} addr={} pid={pid} attach_ms={ms:.1}",
+            net.idx,
+            net.cidr()
+        ));
+        Ok((info, ms))
+    }
+
     /// Attach an already-running netns (harness/tests). The caller must be in the
     /// supervisor's user namespace for the veth move to be permitted.
     pub fn attach(
@@ -698,7 +886,9 @@ impl Relay {
         let s = Session {
             net,
             name: session.to_string(),
+            joined_to: None,
             pid: Some(i32::try_from(netns_pid).unwrap_or(-1)),
+            pgid: None,
             child: None,
             offline: false,
             delay_ms: 0,
@@ -710,6 +900,7 @@ impl Relay {
             signal: None,
             cgroup: None,
             forwards: Vec::new(),
+            join_token: None,
         };
         let info = s.info();
         self.sessions.insert(session.to_string(), s);
@@ -734,12 +925,42 @@ impl Relay {
     /// Remove the session's veth (which removes its peer in the session netns)
     /// and every rule the relay installed for it.
     pub fn detach(&mut self, session: &str) -> Result<SessionInfo, ProtoError> {
+        let Some(joined_to) = self.sessions.get(session).map(|s| s.joined_to.clone()) else {
+            return Err(ProtoError {
+                code: ErrorCode::NoSuchSession,
+                message: format!("no session {session}"),
+            });
+        };
+        if joined_to.is_none() {
+            let children: Vec<String> = self
+                .sessions
+                .values()
+                .filter(|s| s.joined_to.as_deref() == Some(session))
+                .map(|s| s.name.clone())
+                .collect();
+            for child in children {
+                let _ = self.detach(&child);
+            }
+        }
         let Some(mut s) = self.sessions.remove(session) else {
             return Err(ProtoError {
                 code: ErrorCode::NoSuchSession,
                 message: format!("no session {session}"),
             });
         };
+        if s.joined_to.is_some() {
+            if let Some(pgid) = s.pgid.take() {
+                kill_process_group(pgid);
+            }
+            if let Some(mut child) = s.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+                s.pid = None;
+            }
+            let info = self.info_for(&s);
+            self.log(&format!("session {} detached", s.name));
+            return Ok(info);
+        }
         let mut cmds: Vec<String> = Vec::new();
         if s.offline {
             cmds.push(plan::offline_rule(&s.net, false));
@@ -766,12 +987,15 @@ impl Relay {
                 self.log(&format!("detach {}: {} ({})", s.name, c, e.message));
             }
         }
+        if let Some(pgid) = s.pgid.take() {
+            kill_process_group(pgid);
+        }
         if let Some(mut child) = s.child.take() {
             let _ = child.kill();
             let _ = child.wait();
             s.pid = None;
         }
-        let info = s.info();
+        let info = self.info_for(&s);
         self.log(&format!("session {} detached", s.name));
         Ok(info)
     }
@@ -783,25 +1007,31 @@ impl Relay {
     /// unknown" (the supervision tick is only every `TICK`, so a fast guest can
     /// otherwise be observed as statusless).
     pub fn session(&mut self, name: &str) -> Result<SessionInfo, ProtoError> {
-        let Some(s) = self.sessions.get_mut(name) else {
-            return Err(ProtoError {
-                code: ErrorCode::NoSuchSession,
-                message: format!("no session {name}"),
-            });
-        };
-        if let Some(child) = s.child.as_mut() {
-            if let Ok(Some(status)) = child.try_wait() {
-                s.exit = status.code();
-                s.signal = if status.code().is_none() {
-                    std::os::unix::process::ExitStatusExt::signal(&status)
-                } else {
-                    None
-                };
-                s.child = None;
-                s.pid = None;
+        {
+            let Some(s) = self.sessions.get_mut(name) else {
+                return Err(ProtoError {
+                    code: ErrorCode::NoSuchSession,
+                    message: format!("no session {name}"),
+                });
+            };
+            if let Some(child) = s.child.as_mut() {
+                if let Ok(Some(status)) = child.try_wait() {
+                    s.exit = status.code();
+                    s.signal = if status.code().is_none() {
+                        std::os::unix::process::ExitStatusExt::signal(&status)
+                    } else {
+                        None
+                    };
+                    if let Some(pgid) = s.pgid.take() {
+                        kill_process_group(pgid);
+                    }
+                    s.child = None;
+                    s.pid = None;
+                }
             }
         }
-        Ok(s.info())
+        let s = self.sessions.get(name).expect("session still present");
+        Ok(self.info_for(s))
     }
 
     fn session_mut(&mut self, name: &str) -> Result<&mut Session, ProtoError> {
@@ -829,6 +1059,12 @@ impl Relay {
                 code: ErrorCode::NoSuchSession,
                 message: format!("no session {name}"),
             })?;
+            if let Some(target) = s.joined_to.as_deref() {
+                return Err(ProtoError {
+                    code: ErrorCode::Invalid,
+                    message: format!("session {name} is joined to {target}"),
+                });
+            }
             (s.net.clone(), s.pid)
         };
         if offline {
@@ -862,7 +1098,16 @@ impl Relay {
         loss_pct: u32,
     ) -> Result<SessionInfo, ProtoError> {
         self.require_up()?;
-        let net = self.session_mut(name)?.net.clone();
+        let net = {
+            let s = self.session_mut(name)?;
+            if let Some(target) = s.joined_to.as_deref() {
+                return Err(ProtoError {
+                    code: ErrorCode::Invalid,
+                    message: format!("session {name} is joined to {target}"),
+                });
+            }
+            s.net.clone()
+        };
         if ms == 0 && loss_pct == 0 {
             self.fabric_run(&plan::netem_clear_rule(&net))?;
         } else {
@@ -903,15 +1148,26 @@ impl Relay {
         }
         let targets: Vec<String> = match session {
             Some(name) => {
-                if !self.sessions.contains_key(name) {
+                let Some(s) = self.sessions.get(name) else {
                     return Err(ProtoError {
                         code: ErrorCode::NoSuchSession,
                         message: format!("no session {name}"),
                     });
+                };
+                if let Some(target) = s.joined_to.as_deref() {
+                    return Err(ProtoError {
+                        code: ErrorCode::Invalid,
+                        message: format!("session {name} is joined to {target}"),
+                    });
                 }
                 vec![name.to_string()]
             }
-            None => self.sessions.keys().cloned().collect(),
+            None => self
+                .sessions
+                .values()
+                .filter(|s| s.joined_to.is_none())
+                .map(|s| s.name.clone())
+                .collect(),
         };
         for t in &targets {
             let net = self.session_mut(t)?.net.clone();
@@ -1052,7 +1308,7 @@ impl Relay {
             pasta_version: self.pasta_version.clone(),
             pasta_tag_expected: plan::PASTA_TAG.to_string(),
             host_ports: self.host_ports.iter().copied().collect(),
-            sessions: self.sessions.values().map(Session::info).collect(),
+            sessions: self.sessions.values().map(|s| self.info_for(s)).collect(),
             relay_veths,
             session_rules,
             attach_ms_last: self.attach_ms_last,
@@ -1243,6 +1499,114 @@ fn read_tail(path: &Path, bytes: usize) -> String {
     tail(&s[s.len().saturating_sub(bytes)..])
 }
 
+fn session_stdio(
+    dir: &Path,
+    fds: &[std::os::unix::io::RawFd],
+    i: usize,
+    default: &str,
+    path: Option<&str>,
+) -> Result<Stdio, ProtoError> {
+    match fds.get(i) {
+        Some(fd) if *fd >= 0 => {
+            let dup = unsafe { libc::fcntl(*fd, libc::F_DUPFD_CLOEXEC, 3) };
+            if dup < 0 {
+                return Err(io_err(std::io::Error::last_os_error()));
+            }
+            Ok(Stdio::from(unsafe {
+                <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(dup)
+            }))
+        }
+        _ => open_stdio(path, dir, default),
+    }
+}
+
+fn generate_join_token() -> Result<String, ProtoError> {
+    let mut bytes = [0u8; 32];
+    let mut f = std::fs::File::open("/dev/urandom").map_err(io_err)?;
+    f.read_exact(&mut bytes).map_err(io_err)?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.is_empty() || a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn check_join_token(expected: Option<&str>, provided: &str) -> Result<(), ProtoError> {
+    let Some(expected) = expected.filter(|t| !t.is_empty()) else {
+        return Err(ProtoError {
+            code: ErrorCode::Unauthorized,
+            message: "session has no join token".into(),
+        });
+    };
+    if provided.is_empty() {
+        return Err(ProtoError {
+            code: ErrorCode::Unauthorized,
+            message: "join token required".into(),
+        });
+    }
+    if !constant_time_eq(expected.as_bytes(), provided.as_bytes()) {
+        return Err(ProtoError {
+            code: ErrorCode::Unauthorized,
+            message: "invalid join token".into(),
+        });
+    }
+    Ok(())
+}
+
+fn inherit_fd(fd: libc::c_int) -> std::io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub fn await_join_barrier(fd: libc::c_int) -> Result<(), String> {
+    let mut byte = [0u8; 1];
+    loop {
+        let n = unsafe { libc::read(fd, byte.as_mut_ptr().cast(), 1) };
+        if n == 1 {
+            return Ok(());
+        }
+        if n == 0 {
+            return Err("join barrier closed before release".into());
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(format!("join barrier read failed: {e}"));
+    }
+}
+
+fn release_join_barrier(fd: libc::c_int) -> Result<(), ProtoError> {
+    let go = [1u8; 1];
+    let n = unsafe { libc::write(fd, go.as_ptr().cast(), 1) };
+    let err = std::io::Error::last_os_error();
+    unsafe { libc::close(fd) };
+    if n == 1 {
+        Ok(())
+    } else {
+        Err(io_err(err))
+    }
+}
+
+fn kill_process_group(pid: i32) {
+    if pid > 0 {
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+}
+
 fn open_stdio(path: Option<&str>, dir: &Path, fallback: &str) -> Result<Stdio, ProtoError> {
     let p = match path {
         Some(p) => PathBuf::from(p),
@@ -1314,7 +1678,7 @@ pub fn run_fabric(socket: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn same_uid(s: &UnixStream) -> bool {
+pub(crate) fn same_uid(s: &UnixStream) -> bool {
     use std::os::unix::io::AsRawFd;
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
@@ -1327,5 +1691,76 @@ fn same_uid(s: &UnixStream) -> bool {
             &mut len,
         )
     };
-    rc == 0 && (cred.uid == unsafe { libc::geteuid() } || unsafe { libc::geteuid() } == 0)
+    rc == 0 && cred.uid == unsafe { libc::geteuid() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_token_generation_and_checks() {
+        let a = generate_join_token().expect("token");
+        let b = generate_join_token().expect("token");
+        assert_eq!(a.len(), 64);
+        assert!(a.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+        assert!(check_join_token(Some(&a), &a).is_ok());
+        assert_eq!(
+            check_join_token(Some(&a), "").expect_err("missing").code,
+            ErrorCode::Unauthorized
+        );
+        assert_eq!(
+            check_join_token(Some(&a), &b).expect_err("wrong").code,
+            ErrorCode::Unauthorized
+        );
+        assert_eq!(
+            check_join_token(None, &a).expect_err("none").code,
+            ErrorCode::Unauthorized
+        );
+    }
+
+    #[test]
+    fn join_barrier_blocks_until_release_and_fails_closed_on_close() {
+        let mut pipe = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let (read_fd, write_fd) = (pipe[0], pipe[1]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let result = await_join_barrier(read_fd);
+            tx.send(result).expect("send");
+            unsafe { libc::close(read_fd) };
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "barrier must block until release"
+        );
+        release_join_barrier(write_fd).expect("release");
+        assert!(rx.recv_timeout(Duration::from_secs(2)).expect("unblocked").is_ok());
+        waiter.join().expect("waiter");
+
+        let mut pipe = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let (read_fd, write_fd) = (pipe[0], pipe[1]);
+        unsafe { libc::close(write_fd) };
+        assert!(await_join_barrier(read_fd).is_err());
+        unsafe { libc::close(read_fd) };
+    }
+
+    #[test]
+    fn kill_process_group_cleans_up_descendants() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 30 & wait"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.process_group(0);
+        let mut child = cmd.spawn().expect("spawn group leader");
+        let pid = i32::try_from(child.id()).expect("pid");
+        std::thread::sleep(Duration::from_millis(80));
+        kill_process_group(pid);
+        let status = child.wait().expect("wait leader");
+        assert!(!status.success(), "leader must be killed");
+        let _ = child.kill();
+    }
 }

@@ -1762,8 +1762,15 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   directory. Relative paths resolve against the server's working directory,
   never against the APK's directory.
 
-* **`display` on `acos_launch`** applies to the in-process engine; the ART
-  daemon route reports the display it used rather than overriding it. Plain
+* **`display` on `acos_launch`** applies to both the in-process engine and
+  ART sessions (`WIDTHxHEIGHT` or `WIDTHxHEIGHT@DPI[/STATUS[/NAV]]`, for example
+  `1125x2436`; width and height are `1..=8192`, density is `72..=1000`, insets
+  are non-negative with their total less than the height, and omitted density
+  or insets default to `420`, `128`, and `63`); on a live ART session it is
+  launch-time and a differing value is refused until `acos_destroy` then
+  relaunch. Malformed or out-of-range specs return `INVALID_ARGUMENT` with
+  `details.field` set to `display` or `density` before any session is created
+  or replaced. Plain
   `acos_launch {"apk": "..."}` boots React Native APKs on real ART (`"rn": true`
   is only for `ACOS_MCP_ENGINE=legacy` and adds a non-fatal
   `RN_FLAG_UNNECESSARY_ON_ART` warning on ART).

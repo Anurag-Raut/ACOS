@@ -1,0 +1,94 @@
+version: 1
+name: perm-dialog-network-real
+description: >-
+  requestPermissions under network:real with system.permissions:real: the
+  com.android.permissioncontroller secondary process joins the primary relay
+  network namespace, draws the dialog, and returns the granted result.
+app: fixtures/build/apps/perm-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+services:
+  - id: system.permissions
+    profile: real
+  - id: network
+    profile: real
+expectation: pass
+needs_env: [pasta]
+expectation_reason: >-
+  Needs the pinned host pasta binary for the real session network namespace.
+budgets:
+  memory_mib: 1024
+  wall_ms: 240000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.permprobe/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: state}
+      timeout_ms: 20000
+
+  - assert_text:
+      selector: {id: state}
+      text: {exact: "state before: CAMERA=-1 LOCATION=-1"}
+
+  - tap:
+      selector: {id: request}
+
+  - wait_for:
+      selector: {id: allow_button}
+      timeout_ms: 30000
+
+  - assert_windows:
+      order: [application]
+      focus: application
+      focus_type: TYPE_BASE_APPLICATION
+      types: [TYPE_BASE_APPLICATION]
+
+  - assert_text:
+      selector: {id: title}
+      text: {exact: "Allow dev.acos.fixtures.permprobe to access?"}
+
+  - assert_text:
+      selector: {id: permission_0}
+      text: {exact: "take pictures and videos"}
+      timeout_ms: 10000
+
+  - assert_text:
+      selector: {id: permission_1}
+      text: {exact: "access precise location only in the foreground"}
+      timeout_ms: 10000
+
+  - assert_region:
+      x: 63
+      y: 338
+      w: 954
+      h: 537
+      min_distinct_colors: 3
+
+  - tap:
+      selector: {id: allow_button}
+
+  - wait_for:
+      selector: {id: state}
+      timeout_ms: 30000
+
+  - assert_text:
+      selector: {id: result}
+      text: {exact: "result request=7 n=2 m=2 CAMERA=0 LOCATION=0"}
+      timeout_ms: 20000
+
+  - assert_text:
+      selector: {id: state}
+      text: {exact: "state after: CAMERA=0 LOCATION=0"}
+      timeout_ms: 20000

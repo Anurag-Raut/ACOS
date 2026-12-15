@@ -718,9 +718,62 @@ struct SecondaryShared {
     media_shim: Option<PathBuf>,
     media_session_props: Option<PathBuf>,
     app_data: PathBuf,
+    net_session: Option<String>,
+    net_join_token_file: Option<PathBuf>,
+    net_join_token_cache: Arc<Mutex<Option<String>>>,
 }
 
 impl SecondaryShared {
+    fn load_join_token(&self) -> Result<String> {
+        if let Some(token) = self
+            .net_join_token_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Ok(token);
+        }
+        let Some(path) = self.net_join_token_file.as_deref() else {
+            return Err(Error::Layout(
+                "the relay join arm needs the primary join token file".into(),
+            ));
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Ok(text) = fs::read_to_string(path) {
+                let token = text.trim().to_string();
+                if !token.is_empty() {
+                    *self
+                        .net_join_token_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(token.clone());
+                    return Ok(token);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::Layout(format!(
+                    "the primary join token {} is unavailable",
+                    path.display()
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn apply_network_join(&self, sb: &mut crate::Sandbox<'_>) -> Result<()> {
+        if !crate::spike_net::enabled() {
+            return Ok(());
+        }
+        let Some(id) = self.net_session.as_deref().filter(|id| !id.is_empty()) else {
+            return Ok(());
+        };
+        let target = crate::spike_net::net_session_name(id);
+        let _ = self.load_join_token()?;
+        sb.net_join_session(Some(&target));
+        sb.net_join_token_file(self.net_join_token_file.as_deref());
+        Ok(())
+    }
+
     /// The guest argv after `-cp <dex> <class>`: exactly what `LaunchMain.main`
     /// reads for the primary process, for this package.
     fn guest_args(&self, spec: &SecondarySpec) -> Vec<String> {
@@ -854,6 +907,7 @@ impl SecondaryShared {
         argv.push("/data/app/launch-guest/classes.dex".into());
         argv.push(GUEST_CLASS.into());
         argv.extend(self.guest_args(spec));
+        self.apply_network_join(&mut sb)?;
         sb.command("/system/apex/com.android.art/bin/dalvikvm64", &argv)
     }
 }
@@ -2799,6 +2853,11 @@ pub(crate) fn launch_session(
         secondary_specs.push(build_secondary_spec(tag, extra, run.path(), &out));
     }
     let keystore_env = resolve_keystore_env(&module_specs, inherited_keystore.as_deref());
+    let net_session_id =
+        std::env::var(crate::spike_net::SESSION_ID_ENV).ok().filter(|id| !id.is_empty());
+    let net_join_token_file = net_session_id
+        .as_ref()
+        .map(|_| run.path().join("session/net-join.token"));
     let secondary_shared = SecondaryShared {
         root: root.clone(),
         image: boot_image.as_ref().map(|image| image.dir.clone()),
@@ -2829,6 +2888,9 @@ pub(crate) fn launch_session(
         media_shim: media_shim.clone(),
         media_session_props: media_session_props.clone(),
         app_data: app_data.clone(),
+        net_session: net_session_id.clone(),
+        net_join_token_file: net_join_token_file.clone(),
+        net_join_token_cache: Arc::new(Mutex::new(None)),
     };
     let mut secondary_pool = SecondaryPool::new(
         secondary_specs,
@@ -2872,9 +2934,10 @@ pub(crate) fn launch_session(
     // published (`ACOS_ART_SESSION_ID`) — for an `acos serve` session and for a
     // one-shot `verify` run alike — so the live session API's `acos_net` controls
     // address the session by the id its own client holds.
-    if let Ok(id) = std::env::var(crate::spike_net::SESSION_ID_ENV) {
-        if !id.is_empty() {
-            sb.net_session(Some(&id));
+    if let Some(id) = net_session_id.as_deref() {
+        sb.net_session(Some(id));
+        if let Some(path) = net_join_token_file.as_deref() {
+            sb.net_join_token_file(Some(path));
         }
     }
     // Z4: a foreign-guest session does not spawn ART itself, so the guest
@@ -14678,3 +14741,7 @@ mod recents_key_tests;
 #[cfg(test)]
 #[path = "wait_for_alarm_completion_tests.rs"]
 mod wait_for_alarm_completion_tests;
+
+#[cfg(test)]
+#[path = "network_join_tests.rs"]
+mod network_join_tests;
