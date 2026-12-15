@@ -1,0 +1,26 @@
+version: 1
+name: negative-modal-forward-wrong
+description: >-
+  Same forwarded-child modal, with a deliberately wrong expectation for the
+  dialog button's text. Must fail with ASSERTION_FAILED, never AMBIGUOUS_SELECTOR.
+app: fixtures/build/apps/modal-forward.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 512, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.modalforward/.MainActivity
+      clear_state: true
+  - tap:
+      selector: {id: show}
+  - wait_for:
+      selector: {text: {exact: "Close"}}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {text: {exact: "Close"}}
+      text: {exact: "Not the label"}

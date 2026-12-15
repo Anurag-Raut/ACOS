@@ -4171,7 +4171,7 @@ public final class LaunchMain {
                     break;
                 }
                 View child = g.getChildAt(i);
-                if (child == null) continue;
+                if (child == null || child.getParent() != g) continue;
                 StringBuilder one = new StringBuilder();
                 appendViewJson(child, one, budget, truncated, window, rootOrigin);
                 if (one.length() == 0) continue;

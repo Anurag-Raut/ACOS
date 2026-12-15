@@ -1,0 +1,40 @@
+version: 1
+name: modal-forward
+description: >-
+  A ViewGroup that forwards getChildAt to a Dialog's content must not duplicate
+  the dialog's button under the main window; the text selector taps it once.
+app: fixtures/build/apps/modal-forward.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 512, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.modalforward/.MainActivity
+      clear_state: true
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "Idle"}
+  - tap:
+      selector: {id: show}
+  - wait_for:
+      selector: {text: {exact: "Close"}}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {text: {exact: "Modal body"}}
+      text: {exact: "Modal body"}
+  - assert_text:
+      selector: {text: {exact: "Close"}}
+      text: {exact: "Close"}
+  - tap:
+      selector: {text: {exact: "Close"}}
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "Closed"}
+  - assert_not_visible:
+      selector: {text: {exact: "Modal body"}}
+  - assert_visible:
+      selector: {id: show}
