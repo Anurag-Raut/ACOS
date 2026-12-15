@@ -1346,6 +1346,12 @@ impl Conn {
                         headers,
                         is_asset,
                     } => {
+                        if (url.starts_with("http://") || url.starts_with("https://"))
+                            && view.blocks_network_loads()
+                        {
+                            let _ = view.fail_request(&request_id, "ERR_BLOCKED_BY_CLIENT");
+                            continue;
+                        }
                         if self.intercepts.fetch_add(1, Ordering::SeqCst) >= MAX_INTERCEPTS {
                             self.intercepts.fetch_sub(1, Ordering::SeqCst);
                             let _ = view.fail_request(&request_id, "ERR_INSUFFICIENT_RESOURCES");

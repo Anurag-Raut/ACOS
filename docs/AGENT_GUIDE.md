@@ -1608,6 +1608,66 @@ Two session-specific hints worth memorising:
   work around it: never rewrite the app to hide it and never read it as a pass. A
   session whose app never probes carries no `gms_probed` field and pays nothing.
 
+* **WebView settings (`webview: real`) follow an explicit support matrix, never a silent no-op.**
+  The provider stores every getter's value. Values ACOS cannot honour throw a structured
+  `UnsupportedOperationException` naming the setter and value (the app crashes with that
+  message; the verdict's `error.details.session_exit.guest_crash` carries it).
+  Values applied to the engine (`view.settings`; pre-create values are replayed after
+  `view.create`):
+
+  | setter | applied values | engine action |
+  |---|---|---|
+  | `setJavaScriptEnabled`, `setUserAgentString` | any | `view.create` / `Emulation.setScriptExecutionDisabled`, `view.setUserAgent` |
+  | `setCacheMode` | integer `LOAD_DEFAULT` (-1), `LOAD_NO_CACHE` (2) | `Network.setCacheDisabled` (false / true); non-integer/null is `BAD_REQUEST` |
+  | `setLoadsImagesAutomatically`, `setBlockNetworkImage` | any | `Network.setBlockedURLs` image patterns |
+  | `setBlockNetworkLoads` | any | `Network.setBlockedURLs` `http(s)://*` + `Fetch` fail `BlockedByClient` for main-frame `http(s)` |
+  | `setUseWideViewPort`, `setLoadWithOverviewMode` | any | `Emulation.setDeviceMetricsOverride` (`mobile`) / `Emulation.setPageScaleFactor` |
+  | `setTextZoom` | positive percent | `text-size-adjust` style injected per document + `Emulation.setDeviceMetricsOverride` `textLayoutMode: mobile` |
+  | `setStandardFontFamily`, `setFixedFontFamily`, `setSansSerifFontFamily`, `setSerifFontFamily`, `setCursiveFontFamily`, `setFantasyFontFamily` | any string, once per WebView | `Page.setFontFamilies` (CDP permits one call per target; a later different value is rejected, the same value is accepted) |
+  | `setDefaultFontSize`, `setDefaultFixedFontSize` | clamped 1..72 | `Page.setFontSizes` |
+  | `setDomStorageEnabled` | any bool | per-view `Page.addScriptToEvaluateOnNewDocument` (`runImmediately: true`) overriding `localStorage`/`sessionStorage` getters to `null`; re-enabling removes the script (takes effect on the next navigation) |
+
+  Stored-only because the engine already behaves that way (accepted value; the opposite
+  value throws): `setAllowFileAccess(false)` (all non-asset `file://`, including
+  `file://localhost/...`, is denied in provider intercept; only `file:///android_asset/` is
+  served), `setAllowContentAccess(false)`, `setAllowFileAccessFromFileURLs(false)`,
+  `setAllowUniversalAccessFromFileURLs(false)`, `setSupportMultipleWindows(false)`,
+  `setJavaScriptCanOpenWindowsAutomatically(false)`, `setGeolocationEnabled(false)`,
+  `setSafeBrowsingEnabled(false)`, `setDisplayZoomControls(false)`, `setSupportZoom(false)`,
+  `setBuiltInZoomControls(false)`, `setDatabaseEnabled(false)`,
+  `setMediaPlaybackRequiresUserGesture(true)`, `setMixedContentMode(MIXED_CONTENT_COMPATIBILITY_MODE)`,
+  `setLayoutAlgorithm(NORMAL)`, `setNeedInitialFocus(true)`, `setOffscreenPreRaster(false)`.
+  `setDisabledActionModeMenuItems` accepts and stores any value (there is no action-mode menu
+  to disable). The API-34 deprecated/no-op setters accept and store any value:
+  `setSavePassword`, `setSaveFormData`, `setLightTouchEnabled`, `setEnableSmoothTransition`,
+  `setRenderPriority`, `setPluginState`, `setDatabasePath`, `setGeolocationDatabasePath`,
+  `setDefaultZoom`.
+
+  Rejected values (structured `UnsupportedOperationException` naming the setter and value):
+  the opposite polarity of the stored-only setters above (`setAllowFileAccess(true)`,
+  `setAllowContentAccess(true)`, `setAllowFileAccessFromFileURLs(true)`,
+  `setAllowUniversalAccessFromFileURLs(true)`, `setSupportMultipleWindows(true)`,
+  `setGeolocationEnabled(true)`, `setSafeBrowsingEnabled(true)`,
+  `setDisplayZoomControls(true)`, `setSupportZoom(true)`, `setBuiltInZoomControls(true)`,
+  `setDatabaseEnabled(true)`, `setMediaPlaybackRequiresUserGesture(false)`,
+  `setMixedContentMode(MIXED_CONTENT_ALWAYS_ALLOW|NEVER_ALLOW|other)`,
+  `setLayoutAlgorithm` other than `NORMAL`, `setNeedInitialFocus(false)`,
+  `setOffscreenPreRaster(true)`); `setCacheMode` other than -1 or 2;
+  `setTextZoom(<= 0)`; `setMinimumFontSize`, `setMinimumLogicalFontSize`,
+  `setDefaultTextEncodingName` (always); and a second, different font-family change after
+  `Page.setFontFamilies` was applied to that WebView.
+
+  Engine-default getters: `getDefaultTextEncodingName() == "windows-1252"`,
+  `getMinimumFontSize() == 0`, `getMinimumLogicalFontSize() == 0`,
+  `getLayoutAlgorithm() == NORMAL`, `getDefaultFixedFontSize() == 13`. The provider's
+  `getDomStorageEnabled()` defaults to `true` (the engine has DOM storage enabled; AOSP's
+  `WebSettings` API default is `false`), and `setDomStorageEnabled(false)` replays after
+  `view.create` when set before create. DOM-storage caveats: disabling takes effect
+  immediately and on every new document/iframe via the injected getters; `delete window.localStorage`
+  cannot restore it; another same-origin WebView with DOM storage enabled is unaffected, but
+  cross-window `storage` events from it are not suppressed; re-enabling takes effect only on
+  the next navigation.
+
 * **Started services run like AOSP's `ActiveServices`; a few things are reported, not modelled.**
   `Context.startService` / `startForegroundService` to a service of any installed package
   (the package's process is spawned lazily if it has none) delivers `onCreate` once and then
