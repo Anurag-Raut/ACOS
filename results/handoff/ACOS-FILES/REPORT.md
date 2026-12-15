@@ -57,6 +57,32 @@ Key MCP observations:
 - `path:"../outside.xml"` and `host_path:"/etc/passwd"` both return `UNSAFE_PATH`.
 - `acos_launch` with `app_files` on an already-live session returns `INVALID_ARGUMENT` and names `acos_files`/`replace:true`.
 
+## Review fix round (head 1eb81593b -> this branch)
+
+| Finding | Fix | Proof |
+|---|---|---|
+| M1: `read_guest` could block on a FIFO and follow hard links | Opens with `O_NONBLOCK`, rejects non-regular files, rejects `st_nlink > 1`, clears `O_NONBLOCK` with `fcntl` only after the regular-file check | `every_op_rejects_a_fifo_and_push_rejects_a_host_fifo`, `read_and_pull_reject_hard_links` |
+| M2: ELOOP / ENOTEMPTY / ENOTDIR mapped to `RENDER_IO` | `files_io` maps raw `ELOOP` to `UNSAFE_PATH`, `ENOTEMPTY`/`ENOTDIR` to `INVALID_ARGUMENT` | `files_verb_rejects_host_paths_outside_roots_for_every_op_and_warns_live_cache` (symlink/read, non-empty rm, ls-on-file) |
+| M3: missing committed tests for every op | Added committed unit tests in `app_files.rs` covering all 5 ops for leaf/intermediate/package symlinks, FIFO, `..`, absolute paths and outside-allowlist paths; `serve.rs` test covers `host_path` outside `ACOS_ALLOWED_ROOTS` for all 5 ops; `app_files.rs` covers launch `resolve_spec` host path | `cargo test -p acos-cli --bin acos engine::app_files`, `... files_verb_rejects`, `... session_files_resolves` |
+| m4: non-atomic non-overwrite guest write | Temp `0600` file in parent + `fchmod` + `linkat` (atomic EEXIST) for `overwrite:false`, `renameat` for `overwrite:true`; temp unlinked on any error | `push_pull_round_trip_matches_sha256_and_modes`, `overwrite_is_explicit_and_symlinks_are_never_followed` |
+| m5: host read/write FIFO/race hardening | `read_host` opens `O_RDONLY\|O_NONBLOCK\|O_CLOEXEC`, fstats for regular+size; `write_host` writes a temp and uses `hard_link` (no overwrite) or `rename` (overwrite), cleaning temp on error | `every_op_rejects_a_fifo_and_push_rejects_a_host_fifo`, `pull_without_overwrite_does_not_clobber_an_existing_host_file` |
+| m6: `rm` of prefs/databases missing `live_cache_warning` | `rm` arm returns `live_cache_warning` for `shared_prefs/`/`databases/`, none for `files/` | `files_verb_rejects_host_paths_outside_roots_for_every_op_and_warns_live_cache` |
+| m7: CLI relative `--host-path` sent to daemon as-is | `session_files_daemon_args` resolves relative `--host-path` against the CLI caller's cwd before forwarding | `session_files_resolves_relative_host_path_against_cli_cwd` |
+| n8: dead `stat_mode`, duplicate `#[allow(clippy::too_many_arguments)]` | removed | compile clean |
+
+Fix-round verification:
+
+| Check | Result |
+|---|---|
+| `cargo test -p acos-cli --no-fail-fast` | 392 unit tests pass; all integration pass except the unrelated env-gated `sandbox_s8::hostile_live_run_is_gated_and_recorded_separately` |
+| `cargo test -p acos-protocol`, `-p acos-verify`, `-p acos-mcp` | pass |
+| Doc tests (`docs`, `guide`, `documentation_args`) and `modules_doc` | pass |
+| `prefs-seed.yaml` | pass (`Tally: 7`) |
+| `negative/prefs-seed-wrong.yaml` | expected fail `ASSERTION_FAILED` (`Tally: 99` vs `Tally: 7`) |
+| Regression `reset-scope`, `counter` | pass |
+| `tools/verify/check-layout.sh` | pass |
+| MCP stdio round-trip after fixes | pass (launch seed, push+restart, pull sha256, read, ls, rm, traversal/host-root rejection) |
+
 ## Not done / notes
 
 - `acos_files` is host-side and therefore is refused on a dead guest by the existing `call_art` liveness check (`GUEST_EXITED`); relaunch the session first. This matches the current MCP session contract.

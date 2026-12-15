@@ -1674,7 +1674,16 @@ pub enum SessionFilesCommand {
     },
 }
 
-fn session_files(args: SessionFilesArgs) -> ExitCode {
+fn resolve_cli_host_path(path: &std::path::Path) -> String {
+    if path.is_absolute() {
+        return path.display().to_string();
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let resolved = std::path::absolute(path).unwrap_or_else(|_| cwd.join(path));
+    resolved.display().to_string()
+}
+
+fn session_files_daemon_args(args: &SessionFilesArgs) -> Value {
     let mut daemon_args = json!({"base": daemon_base(&args.session)});
     match &args.command {
         SessionFilesCommand::Push {
@@ -1685,7 +1694,7 @@ fn session_files(args: SessionFilesArgs) -> ExitCode {
         } => {
             daemon_args["op"] = json!("push");
             daemon_args["path"] = json!(path);
-            daemon_args["host_path"] = json!(host_path.display().to_string());
+            daemon_args["host_path"] = json!(resolve_cli_host_path(host_path));
             daemon_args["overwrite"] = json!(overwrite);
             daemon_args["restart_task"] = json!(restart_task);
         }
@@ -1696,7 +1705,7 @@ fn session_files(args: SessionFilesArgs) -> ExitCode {
         } => {
             daemon_args["op"] = json!("pull");
             daemon_args["path"] = json!(path);
-            daemon_args["host_path"] = json!(host_path.display().to_string());
+            daemon_args["host_path"] = json!(resolve_cli_host_path(host_path));
             daemon_args["overwrite"] = json!(overwrite);
         }
         SessionFilesCommand::Ls { path } => {
@@ -1708,6 +1717,11 @@ fn session_files(args: SessionFilesArgs) -> ExitCode {
             daemon_args["path"] = json!(path);
         }
     }
+    daemon_args
+}
+
+fn session_files(args: SessionFilesArgs) -> ExitCode {
+    let daemon_args = session_files_daemon_args(&args);
     if let Some(code) =
         call_ensure_daemon_with("acos_files", &daemon_args, args.json, Some(session_files_text))
     {
@@ -2374,6 +2388,35 @@ mod tests {
         assert_eq!(build_session_swipe_args(&from_without_to).unwrap_err().0, "to");
         let to_without_from = make((None, None), (Some(10), Some(20)), Some(200), false);
         assert_eq!(build_session_swipe_args(&to_without_from).unwrap_err().0, "from");
+    }
+
+    #[test]
+    fn session_files_resolves_relative_host_path_against_cli_cwd() {
+        let cwd = std::env::current_dir().unwrap();
+        for command in [
+            SessionFilesCommand::Push {
+                path: "files/a.bin".to_string(),
+                host_path: PathBuf::from("out/files.xml"),
+                overwrite: false,
+                restart_task: false,
+            },
+            SessionFilesCommand::Pull {
+                path: "files/a.bin".to_string(),
+                host_path: PathBuf::from("out/files.xml"),
+                overwrite: false,
+            },
+        ] {
+            let payload = session_files_daemon_args(&SessionFilesArgs {
+                session: "s_cli".to_string(),
+                json: false,
+                command,
+            });
+            assert_eq!(payload["host_path"], json!(cwd.join("out/files.xml").display().to_string()));
+        }
+        assert_eq!(
+            resolve_cli_host_path(std::path::Path::new("/abs/files.xml")),
+            "/abs/files.xml"
+        );
     }
 
     #[test]
