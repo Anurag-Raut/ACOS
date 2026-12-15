@@ -13,7 +13,7 @@
 | Review 4: explicit `scope:null` | fixed | daemon keeps omitted-scope `all` compatibility only when key absent; explicit null/non-string rejected `INVALID_ARGUMENT` before destruction (unit + MCP checks) |
 | Review 5: launch after task finished | fixed | launch detects `task_finished()`, restarts through reset `task`, preserves data, reports `restarted_finished_task:true`, `data_preserved:true`, `relaunch:true` |
 | Review 6: docs | fixed | migration note in `AGENT_GUIDE`/`AGENT_API`/`MCP`: clean-state automation must use `--scope all`; fixed `--keep-data` wording; legacy Flutter/RN error names `--scope all`; omitted daemon default documented |
-| Zygote | verified | real `reset-scope.yaml` with `ACOS_ART_ZYGOTE=on`: pass; epoch `38299143` unchanged; children 8 -> 42 (task reset) -> 73 (app reset), all killed; `session-data` empty after run; no `app-data` dir in plan |
+| Zygote | verified | real `reset-scope.yaml` with `ACOS_ART_ZYGOTE=on`: pass; epoch `249345014` unchanged; children 8 -> 42 (task reset) -> 73 (app reset), all killed; `session-data` empty after run; no `app-data` dir in plan |
 | Negative twin | fixed | `reset-task-clears-data-wrong.yaml` now asserts both `"Nothing saved yet"` and `"Saved: kept"` after task reset: new code fails at the first claim (`got Saved: kept`), old code would pass the first and fail the second (`got Nothing saved yet`) |
 | Mproc persistence | added | `scenarios/reset-scope-mproc.yaml`: proc-b persists SharedPreferences visits=1, task reset preserves it, next proc-b process reads visits=2 (pass, 13 steps) |
 
