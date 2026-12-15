@@ -62,6 +62,7 @@ pub const SESSION_TOOL_NAMES: &[&str] = &[
     "acos_text",
     "acos_swipe",
     "acos_logs",
+    "acos_files",
     "acos_status",
     "acos_doctor",
     "acos_services",
@@ -617,6 +618,27 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                                     reply echoes the list and `result.extra_packages` names each \
                                     package, uid and guest sourceDir/nativeLibraryDir."
                 },
+                "app_files": {
+                    "type": "array",
+                    "description": "Files seeded into the app's private data directory before \
+                                    the guest starts (SharedPreferences XML, databases, files). \
+                                    `path` is relative to that directory and must start with \
+                                    `files/`, `shared_prefs/`, `databases/`, `cache/` or \
+                                    `no_backup/`; `host_path` is an absolute path under \
+                                    ACOS_ALLOWED_ROOTS. Seeding happens before the guest boots, \
+                                    so the app's own reads observe the bytes. On a live session \
+                                    pass `replace: true` (seeds first, then restarts the task) or \
+                                    use `acos_files {op: \"push\", restart_task: true}`.",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["path", "host_path"],
+                        "properties": {
+                            "path": {"type": "string", "description": "Data-relative path (`shared_prefs/app_prefs.xml`, `files/data.bin`, ...)."},
+                            "host_path": {"type": "string", "description": "Absolute host file path under ACOS_ALLOWED_ROOTS."}
+                        }
+                    }
+                },
                 "intent_action": {
                     "type": "string",
                     "description": "LAUNCHEXTRAS: the Intent action the launched Activity receives \
@@ -1106,6 +1128,51 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                 "min_priority": {"type": ["string", "integer"], "description": "Minimum logcat priority (`V`/`D`/`I`/`W`/`E`/`F` or 2..7). Defaults to `W`."},
                 "all": {"type": "boolean", "description": "Return the whole buffer with no default priority/package filter (the same view as `min_priority: \"V\"`)."}
             })),
+        ),
+        "acos_files" => (
+            "Seed and inspect the held app's private data directory (the Android \
+             `/data/data/<package>` equivalent) without an emulator or `adb run-as`. `op` is \
+             `push` (copy `host_path` to data-relative `path`), `pull` (copy `path` to \
+             `host_path`), `ls` (list one directory), `rm` (remove one file or empty directory) \
+             or `read` (return a file's bytes and sha256, with UTF-8 text inline only when it is \
+             at most 16 KiB). `path` is relative to the app's data directory and must start with \
+             `files/`, `shared_prefs/`, `databases/`, `cache/` or `no_backup/`; `..`, absolute \
+             paths and symlinks anywhere along the path are refused. `host_path` is confined to \
+             ACOS_ALLOWED_ROOTS. Replies report `bytes` and `sha256` (a pull's `sha256` is the \
+             file that was written), never file contents for push/pull. A push to \
+             `shared_prefs/` or `databases/` of a running app returns `live_cache_warning`: the \
+             live SharedPreferencesImpl/SQLite cache will not see it; repeat with \
+             `restart_task: true` (restart the task, keep app data) or call \
+             `acos_reset {scope: \"task\"}`. Common errors: SESSION_NOT_FOUND, UNSAFE_PATH (path \
+             or host_path outside the roots), ELEMENT_NOT_FOUND (missing path), INVALID_ARGUMENT \
+             (an existing file without `overwrite: true`).",
+            {
+                let mut schema = with_base(json!({
+                "op": {
+                    "type": "string",
+                    "enum": ["push", "pull", "ls", "rm", "read"],
+                    "description": "`push`/`pull` copy between `host_path` and `path`; `ls` lists one data directory; `rm` removes one file or empty directory; `read` returns bytes+sha256 with small text inline."
+                },
+                "path": {
+                    "type": "string",
+                    "description": "Path relative to the app's private data directory, rooted at `files/`, `shared_prefs/`, `databases/`, `cache/` or `no_backup/`. `..`, absolute paths and symlinks are refused."
+                },
+                "host_path": {
+                    "type": "string",
+                    "description": "Absolute host path under ACOS_ALLOWED_ROOTS (required by push/pull, refused by ls/rm/read)."
+                },
+                "overwrite": {
+                    "type": "boolean",
+                    "description": "Replace an existing destination file (default false). Without it an existing file is INVALID_ARGUMENT."
+                },
+                "restart_task": {
+                    "type": "boolean",
+                    "description": "push only: after a successful push, restart the task through the reset `task` path (fresh guest process, app data preserved) so the app reads the new bytes on start. The reply reports `restarted:true`, `restart_scope:\"task\"`."
+                }
+            }));
+                schema["required"] = json!(["op", "path"]);
+                schema
+            },
         ),
         "acos_status" => (
             "Report whether the held session has launched, the last launch stage reached, and the \
