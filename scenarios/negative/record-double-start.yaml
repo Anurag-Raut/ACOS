@@ -1,0 +1,19 @@
+version: 1
+name: negative-record-double-start
+description: A second recording start while one is active must be refused with INVALID_ARGUMENT.
+app: fixtures/build/apps/counter.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+expectation: non_pass
+expectation_reason: A session allows only one active recording; the second start must be refused.
+expect_error: {code: INVALID_ARGUMENT}
+budgets: {memory_mib: 512, wall_ms: 120000}
+steps:
+  - launch: {activity: dev.acos.fixtures.counter/.MainActivity, clear_state: true}
+  - wait_for: {selector: {id: count}, timeout_ms: 5000}
+  - record: {action: start}
+  - record: {action: start}

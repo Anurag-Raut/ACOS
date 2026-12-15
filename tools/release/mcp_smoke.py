@@ -157,6 +157,19 @@ class Mcp:
             self.proc.wait()
 
 
+def guide_text(result: dict) -> str:
+    guide = result.get("guide") or ""
+    if guide:
+        return guide
+    path = result.get("guide_path")
+    if not path:
+        return ""
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
 def envelope(result: dict) -> dict:
     """The ACOS envelope carried as the tool result's first text item."""
     content = result.get("content") or []
@@ -564,7 +577,7 @@ def main() -> int:
         help_env = envelope(client.call_tool("acos_help", {}))
         overview = help_env.get("result", {}).get("guide") or ""
         full_env = envelope(client.call_tool("acos_help", {"topic": "all"}))
-        guide = full_env.get("result", {}).get("guide") or ""
+        guide = guide_text(full_env.get("result", {}))
         check(
             "acos_help",
             help_env.get("status") == "pass"
@@ -575,7 +588,7 @@ def main() -> int:
             {"overview_chars": len(overview), "full_chars": len(guide)},
         )
         full_env = envelope(client.call_tool("acos_help", {"topic": "all"}))
-        full_guide = full_env.get("result", {}).get("guide") or ""
+        full_guide = guide_text(full_env.get("result", {}))
         check(
             "acos_help all",
             full_env.get("status") == "pass"

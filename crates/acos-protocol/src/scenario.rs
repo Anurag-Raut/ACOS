@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -130,6 +131,9 @@ pub struct Step {
     /// Tap a selector or point.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tap: Option<TapStep>,
+    /// Long-press a selector or point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_press: Option<LongPressStep>,
     /// Swipe/scroll the screen with a real touch gesture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swipe: Option<SwipeStep>,
@@ -182,6 +186,9 @@ pub struct Step {
     /// Capture a frame into the artifacts directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture: Option<CaptureStep>,
+    /// Start or stop a screen recording.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<RecordStep>,
     /// Reset session/app/data state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset: Option<ResetStep>,
@@ -258,6 +265,8 @@ pub enum StepRef<'a> {
     Wait(&'a WaitStep),
     /// See [`Step::tap`].
     Tap(&'a TapStep),
+    /// See [`Step::long_press`].
+    LongPress(&'a LongPressStep),
     /// See [`Step::swipe`].
     Swipe(&'a SwipeStep),
     /// See [`Step::scroll_until`].
@@ -290,6 +299,8 @@ pub enum StepRef<'a> {
     AssertRegion(&'a RegionAssertion),
     /// See [`Step::capture`].
     Capture(&'a CaptureStep),
+    /// See [`Step::record`].
+    Record(&'a RecordStep),
     /// See [`Step::reset`].
     Reset(&'a ResetStep),
     /// See [`Step::set_network`].
@@ -324,6 +335,7 @@ impl StepRef<'_> {
             StepRef::WaitFor(_) => "wait_for",
             StepRef::Wait(_) => "wait",
             StepRef::Tap(_) => "tap",
+            StepRef::LongPress(_) => "long_press",
             StepRef::Swipe(_) => "swipe",
             StepRef::ScrollUntil(_) => "scroll_until",
             StepRef::Type(_) => "type",
@@ -340,6 +352,7 @@ impl StepRef<'_> {
             StepRef::AssertScreenshot(_) => "assert_screenshot",
             StepRef::AssertRegion(_) => "assert_region",
             StepRef::Capture(_) => "capture",
+            StepRef::Record(_) => "record",
             StepRef::Reset(_) => "reset",
             StepRef::SetNetwork(_) => "set_network",
             StepRef::SetPermission(_) => "set_permission",
@@ -364,6 +377,7 @@ impl Step {
             self.wait_for.is_some(),
             self.wait.is_some(),
             self.tap.is_some(),
+            self.long_press.is_some(),
             self.swipe.is_some(),
             self.scroll_until.is_some(),
             self.r#type.is_some(),
@@ -380,6 +394,7 @@ impl Step {
             self.assert_screenshot.is_some(),
             self.assert_region.is_some(),
             self.capture.is_some(),
+            self.record.is_some(),
             self.reset.is_some(),
             self.set_network.is_some(),
             self.set_permission.is_some(),
@@ -411,6 +426,9 @@ impl Step {
         }
         if self.tap.is_some() {
             return self.tap.as_ref().map(StepRef::Tap);
+        }
+        if self.long_press.is_some() {
+            return self.long_press.as_ref().map(StepRef::LongPress);
         }
         if self.swipe.is_some() {
             return self.swipe.as_ref().map(StepRef::Swipe);
@@ -466,6 +484,9 @@ impl Step {
         if self.capture.is_some() {
             return self.capture.as_ref().map(StepRef::Capture);
         }
+        if self.record.is_some() {
+            return self.record.as_ref().map(StepRef::Record);
+        }
         if self.reset.is_some() {
             return self.reset.as_ref().map(StepRef::Reset);
         }
@@ -520,7 +541,10 @@ impl Step {
     /// launch-time setting (`debug_http_host`) must come before all of them.
     #[must_use]
     pub fn may_boot_guest(&self) -> bool {
-        !matches!(self.as_step(), Some(StepRef::DevServer(_) | StepRef::Wait(_)) | None)
+        !matches!(
+            self.as_step(),
+            Some(StepRef::DevServer(_) | StepRef::Wait(_)) | None
+        )
     }
 
     /// Convenience: a `back` step.
@@ -591,6 +615,11 @@ pub struct LaunchStep {
     /// `acos-art launch --idle-kill-seconds` / `ACOSLAUNCH_IDLE_KILL_SECS`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_kill_seconds: Option<u64>,
+    /// Host files seeded into the app's private data directory before the guest
+    /// starts (`path` is relative to that directory; only `files`,
+    /// `shared_prefs`, `databases`, `cache` and `no_backup` are addressable).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_files: Vec<crate::app_files::AppFile>,
 }
 
 /// `wait`: a fixed timeline delay.
@@ -712,6 +741,41 @@ pub struct TapStep {
     pub expect_handled: Option<bool>,
 }
 
+/// `long_press`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LongPressStep {
+    /// Target selector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<Selector>,
+    /// Explicit x.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<i32>,
+    /// Explicit y.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<i32>,
+    /// Hold duration in milliseconds (default 600).
+    #[serde(default = "default_long_press_ms")]
+    pub duration_ms: u64,
+    /// P12b: strict/fast settle deadline for this long press (milliseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle_timeout_ms: Option<u64>,
+    /// Settle rule for this input (`strict` default, `fast`/`content` opt-in).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle: Option<StepSettle>,
+    /// SE1: fail the step when the settled frame's pixels are unchanged.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub expect_change: bool,
+    /// REL3H2: `true` fails the step with `INPUT_NOT_HANDLED` when nothing
+    /// consumed the gesture; `false` silences the `INPUT_UNHANDLED` warning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_handled: Option<bool>,
+}
+
+const fn default_long_press_ms() -> u64 {
+    600
+}
+
 /// The direction of a swipe gesture (the direction the **finger** travels).
 ///
 /// `up` moves the finger toward the top of the screen, so the content scrolls
@@ -737,7 +801,12 @@ impl SwipeDirection {
     /// `acos_swipe`); the two points are symmetric around the display centre so
     /// the gesture never starts outside the screen for a normal distance.
     #[must_use]
-    pub fn endpoints(self, distance: Option<u32>, width: u32, height: u32) -> ((f32, f32), (f32, f32)) {
+    pub fn endpoints(
+        self,
+        distance: Option<u32>,
+        width: u32,
+        height: u32,
+    ) -> ((f32, f32), (f32, f32)) {
         let (w, h) = (width as f32, height as f32);
         let (cx, cy) = (w / 2.0, h / 2.0);
         let axis = if matches!(self, SwipeDirection::Up | SwipeDirection::Down) {
@@ -899,6 +968,7 @@ pub struct RotateStep {
 
 /// `capture`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CaptureStep {
     /// Artifact name (`frames/<seq>.png` is always written; this names the step).
     pub name: String,
@@ -908,6 +978,94 @@ pub struct CaptureStep {
     /// Require a fresh frame.
     #[serde(default = "default_true")]
     pub fresh: bool,
+    /// Settle rule for the capture's observation (`strict` default, `content` opt-in).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle: Option<StepSettle>,
+    /// P12b: settle deadline for the capture observation (milliseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle_timeout_ms: Option<u64>,
+}
+
+/// `record`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RecordStep {
+    /// `start`, `stop` or `status`.
+    pub action: RecordAction,
+    /// Maximum frames per second (1..=30).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_fps: Option<u32>,
+    /// Downscale factor (0.05..=1.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f32>,
+    /// Output format: `frames`, `apng` or `mp4`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    /// Automatic stop after this many milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_duration_ms: Option<u64>,
+    /// Automatic stop after this many frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_frames: Option<u64>,
+    /// Automatic stop after this many bytes of frame PNGs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+    /// Optional JSON subset the reply must contain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<Value>,
+}
+
+/// Recording action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum RecordAction {
+    /// Start recording.
+    Start,
+    /// Stop and finalize the recording.
+    Stop,
+    /// Report recording status.
+    Status,
+}
+
+impl RecordStep {
+    /// The request object for the session recording verb.
+    pub fn to_request_json(&self) -> Value {
+        let mut doc = serde_json::Map::new();
+        doc.insert(
+            "action".to_string(),
+            Value::String(self.action.as_str().to_string()),
+        );
+        if let Some(value) = self.max_fps {
+            doc.insert("max_fps".to_string(), Value::from(value));
+        }
+        if let Some(value) = self.scale {
+            doc.insert("scale".to_string(), Value::from(value));
+        }
+        if let Some(value) = &self.format {
+            doc.insert("format".to_string(), Value::String(value.clone()));
+        }
+        if let Some(value) = self.max_duration_ms {
+            doc.insert("max_duration_ms".to_string(), Value::from(value));
+        }
+        if let Some(value) = self.max_frames {
+            doc.insert("max_frames".to_string(), Value::from(value));
+        }
+        if let Some(value) = self.max_bytes {
+            doc.insert("max_bytes".to_string(), Value::from(value));
+        }
+        Value::Object(doc)
+    }
+}
+
+impl RecordAction {
+    /// Lowercase wire name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Status => "status",
+        }
+    }
 }
 
 /// `reset`.
@@ -1366,6 +1524,9 @@ pub struct Scenario {
     /// it is never for animation/transition testing. Launch-time only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animations: Option<String>,
+    /// Launch theme.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
     /// ADR-0029 item 4: the service modules this scenario attaches at launch,
     /// in order. Shape is the launch-request shape (`{id, profile, config}`);
     /// the profiles and ids are validated here so a typo is an invalid
@@ -1403,16 +1564,16 @@ pub struct Scenario {
 impl Scenario {
     /// Parse YAML and validate it.
     pub fn from_yaml_str(yaml: &str) -> Result<Scenario, ScenarioValidation> {
-        let scenario: Scenario = serde_yaml_ng::from_str(yaml).map_err(|e| {
-            ScenarioValidation::from_error(ScenarioError::invalid(
-                "$",
-                format!("YAML/format parse failed: {e}"),
-            ))
-        })?;
+        Scenario::from_yaml_str_with_apk(yaml, None)
+    }
+
+    /// Parse YAML and validate it, allowing an omitted `app` when an APK override is given.
+    pub fn from_yaml_str_with_apk(
+        yaml: &str,
+        apk_override: Option<&str>,
+    ) -> Result<Scenario, ScenarioValidation> {
+        let scenario = Scenario::parse_schema(yaml, apk_override)?;
         let mut validation = scenario.validate();
-        // The legacy `engine:` spellings are serde aliases, so the parsed value
-        // no longer knows which spelling it came from; the raw YAML does. One
-        // warning names the canonical word instead of failing the scenario.
         if let Some(warning) = legacy_engine_warning(yaml) {
             validation.warnings.push(warning);
         }
@@ -1423,9 +1584,35 @@ impl Scenario {
         }
     }
 
-    /// Parse YAML without semantic validation (parse errors still fail).
-    pub fn from_yaml_str_unvalidated(yaml: &str) -> Result<Scenario, ScenarioValidation> {
-        serde_yaml_ng::from_str(yaml).map_err(|e| {
+    fn parse_schema(
+        yaml: &str,
+        apk_override: Option<&str>,
+    ) -> Result<Scenario, ScenarioValidation> {
+        let mut raw: Value = serde_yaml_ng::from_str(yaml).map_err(|e| {
+            ScenarioValidation::from_error(ScenarioError::invalid(
+                "$",
+                format!("YAML/format parse failed: {e}"),
+            ))
+        })?;
+        if let Some(apk) = apk_override {
+            if let Some(object) = raw.as_object_mut() {
+                let absent = match object.get("app") {
+                    None | Some(Value::Null) => true,
+                    Some(Value::String(app)) => app.trim().is_empty(),
+                    Some(_) => false,
+                };
+                if absent {
+                    object.insert("app".to_string(), Value::String(apk.to_string()));
+                }
+            }
+        }
+        let schema = scenario_schema();
+        let mut validation = ScenarioValidation::ok();
+        collect_schema_errors(schema, schema, &raw, "$", &mut validation);
+        if !validation.errors.is_empty() {
+            return Err(validation);
+        }
+        serde_json::from_value(raw).map_err(|e| {
             ScenarioValidation::from_error(ScenarioError::invalid(
                 "$",
                 format!("YAML/format parse failed: {e}"),
@@ -1433,15 +1620,28 @@ impl Scenario {
         })
     }
 
-    /// Load, parse and validate a scenario file.
-    pub fn load(path: &Path) -> Result<Scenario, ScenarioValidation> {
+    /// Load, parse and validate a scenario file with an optional APK override.
+    pub fn load_with_apk(
+        path: &Path,
+        apk_override: Option<&str>,
+    ) -> Result<Scenario, ScenarioValidation> {
         let text = std::fs::read_to_string(path).map_err(|e| {
             ScenarioValidation::from_error(ScenarioError::invalid(
                 "$",
                 format!("cannot read scenario {}: {e}", path.display()),
             ))
         })?;
-        Scenario::from_yaml_str(&text)
+        Scenario::from_yaml_str_with_apk(&text, apk_override)
+    }
+
+    /// Parse YAML without semantic validation (parse errors still fail).
+    pub fn from_yaml_str_unvalidated(yaml: &str) -> Result<Scenario, ScenarioValidation> {
+        Scenario::parse_schema(yaml, None)
+    }
+
+    /// Load, parse and validate a scenario file.
+    pub fn load(path: &Path) -> Result<Scenario, ScenarioValidation> {
+        Scenario::load_with_apk(path, None)
     }
 
     /// Load, parse and validate without stopping at the first semantic error.
@@ -1628,9 +1828,24 @@ fn validate_dev_server(
         }
     };
     let is = |op: DevServerOp| dev.op == op;
-    stray(v, "project", dev.project.is_some() && !is(DevServerOp::Start), "op `start`");
-    stray(v, "node_modules", dev.node_modules.is_some() && !is(DevServerOp::Start), "op `start`");
-    stray(v, "port", dev.port.is_some() && !is(DevServerOp::Start), "op `start`");
+    stray(
+        v,
+        "project",
+        dev.project.is_some() && !is(DevServerOp::Start),
+        "op `start`",
+    );
+    stray(
+        v,
+        "node_modules",
+        dev.node_modules.is_some() && !is(DevServerOp::Start),
+        "op `start`",
+    );
+    stray(
+        v,
+        "port",
+        dev.port.is_some() && !is(DevServerOp::Start),
+        "op `start`",
+    );
     stray(
         v,
         "expose_to_guest",
@@ -1713,7 +1928,10 @@ fn validate_dev_server(
                 v.push(path, "a dev server is already running; `stop` it first");
             }
             if dev.debug_http_host == Some(true) {
-                if let Some(boot) = scenario.steps[..index].iter().find(|step| step.may_boot_guest()) {
+                if let Some(boot) = scenario.steps[..index]
+                    .iter()
+                    .find(|step| step.may_boot_guest())
+                {
                     v.push(
                         format!("{path}.debug_http_host"),
                         format!(
@@ -1779,7 +1997,10 @@ fn validate_js_error(v: &mut ScenarioValidation, path: &str, a: &JsErrorAssertio
         || a.line.is_some()
         || a.symbolicated.is_some();
     if a.none == Some(false) {
-        v.push(format!("{path}.none"), "`none: false` says nothing; omit it or assert the error's fields");
+        v.push(
+            format!("{path}.none"),
+            "`none: false` says nothing; omit it or assert the error's fields",
+        );
     }
     if a.bundle_unreachable == Some(false) {
         v.push(
@@ -1788,7 +2009,10 @@ fn validate_js_error(v: &mut ScenarioValidation, path: &str, a: &JsErrorAssertio
         );
     }
     if a.none == Some(true) && (error_fields || a.bundle_unreachable.is_some()) {
-        v.push(path, "`none: true` cannot be combined with other constraints");
+        v.push(
+            path,
+            "`none: true` cannot be combined with other constraints",
+        );
     }
     if a.bundle_unreachable == Some(true) && error_fields {
         v.push(
@@ -1803,16 +2027,29 @@ fn validate_js_error(v: &mut ScenarioValidation, path: &str, a: &JsErrorAssertio
         );
     }
     if a.line.is_some() && a.file.is_none() {
-        v.push(format!("{path}.line"), "`line` needs `file` (the frame it belongs to)");
+        v.push(
+            format!("{path}.line"),
+            "`line` needs `file` (the frame it belongs to)",
+        );
     }
-    for (field, value) in [("name", &a.name), ("message", &a.message), ("file", &a.file)] {
+    for (field, value) in [
+        ("name", &a.name),
+        ("message", &a.message),
+        ("file", &a.file),
+    ] {
         if value.as_deref().is_some_and(|text| text.trim().is_empty()) {
-            v.push(format!("{path}.{field}"), format!("{field} must not be empty"));
+            v.push(
+                format!("{path}.{field}"),
+                format!("{field} must not be empty"),
+            );
         }
     }
     if let Some(timeout) = a.timeout_ms {
         if !(1..=300_000).contains(&timeout) {
-            v.push(format!("{path}.timeout_ms"), "timeout_ms must be between 1 and 300000");
+            v.push(
+                format!("{path}.timeout_ms"),
+                "timeout_ms must be between 1 and 300000",
+            );
         }
     }
     if a.since_last_js_assert && a.since_previous_step {
@@ -1941,7 +2178,8 @@ fn validate_expect_change(
     // effect is transient) asks for *no* evidence, so it may combine with any
     // settle rule; the tap then reports `input_delivery` with "no change
     // claimed" instead of running the tree/pixel comparison.
-    if expect_change == Some(true) && matches!(settle, Some(StepSettle::Fast | StepSettle::Content)) {
+    if expect_change == Some(true) && matches!(settle, Some(StepSettle::Fast | StepSettle::Content))
+    {
         let mode = if matches!(settle, Some(StepSettle::Content)) {
             "content"
         } else {
@@ -2087,6 +2325,11 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
             v.push("$.animations", "animations must be `on` or `off`");
         }
     }
+    if let Some(theme) = &scenario.theme {
+        if !theme.eq_ignore_ascii_case("light") && !theme.eq_ignore_ascii_case("dark") {
+            v.push("$.theme", "theme must be `light` or `dark`");
+        }
+    }
     if let Some(insets) = &scenario.insets {
         if !insets.eq_ignore_ascii_case("carve") && !insets.eq_ignore_ascii_case("report") {
             v.push("$.insets", "insets must be `carve` or `report`");
@@ -2172,7 +2415,10 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
     if matches!(
         scenario.expectation,
         Expectation::NonPass | Expectation::Unsupported
-    ) && scenario.expectation_reason.as_deref().is_none_or(|r| r.trim().is_empty())
+    ) && scenario
+        .expectation_reason
+        .as_deref()
+        .is_none_or(|r| r.trim().is_empty())
     {
         v.push(
             "$.expectation_reason",
@@ -2214,7 +2460,10 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
         }
     }
     if !scenario.needs_env.is_empty()
-        && scenario.expectation_reason.as_deref().is_none_or(|r| r.trim().is_empty())
+        && scenario
+            .expectation_reason
+            .as_deref()
+            .is_none_or(|r| r.trim().is_empty())
     {
         v.push(
             "$.needs_env",
@@ -2289,6 +2538,30 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                         );
                     }
                 }
+                validate_timeout(
+                    &mut v,
+                    &format!("{path}.settle_timeout_ms"),
+                    launch.settle_timeout_ms,
+                );
+                let mut seen = std::collections::BTreeSet::new();
+                for (index, file) in launch.app_files.iter().enumerate() {
+                    let file_path = format!("{path}.app_files[{index}]");
+                    if let Err(reason) = crate::app_files::AppDataPath::parse(&file.path) {
+                        v.push(format!("{file_path}.path"), reason);
+                    }
+                    if file.host_path.trim().is_empty() {
+                        v.push(
+                            format!("{file_path}.host_path"),
+                            "host_path must not be empty",
+                        );
+                    }
+                    if !seen.insert(file.path.clone()) {
+                        v.push(
+                            format!("{file_path}.path"),
+                            format!("duplicate app_files path `{}`", file.path),
+                        );
+                    }
+                }
             }
             StepRef::WaitFor(wait) => {
                 validate_selector(&mut v, &path, &wait.selector, "selector");
@@ -2309,7 +2582,35 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
             }
             StepRef::Tap(tap) => {
                 validate_action_like(&mut v, &format!("steps[{index}]"), tap, "tap");
+                validate_timeout(
+                    &mut v,
+                    &format!("{path}.settle_timeout_ms"),
+                    tap.settle_timeout_ms,
+                );
                 validate_expect_change(&mut v, &path, tap.expect_change, tap.settle);
+            }
+            StepRef::LongPress(press) => {
+                if press.selector.is_none() && (press.x.is_none() || press.y.is_none()) {
+                    v.push(&path, "needs `selector` or both `x` and `y`");
+                }
+                if press.selector.is_some() && (press.x.is_some() || press.y.is_some()) {
+                    v.push(&path, "accepts `selector` or `x`/`y`, not both");
+                }
+                if let Some(selector) = &press.selector {
+                    validate_selector(&mut v, &path, selector, "selector");
+                }
+                if press.duration_ms == 0 || press.duration_ms > 30_000 {
+                    v.push(
+                        format!("{path}.duration_ms"),
+                        "duration_ms must be in 1..=30000",
+                    );
+                }
+                validate_timeout(
+                    &mut v,
+                    &format!("{path}.settle_timeout_ms"),
+                    press.settle_timeout_ms,
+                );
+                validate_expect_change(&mut v, &path, Some(press.expect_change), press.settle);
             }
             StepRef::Swipe(swipe) => {
                 validate_swipe_geometry(
@@ -2360,9 +2661,19 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                 if ty.text.is_empty() && !ty.clear {
                     v.push(&path, "type needs non-empty `text` (or `clear: true`)");
                 }
+                validate_timeout(
+                    &mut v,
+                    &format!("{path}.settle_timeout_ms"),
+                    ty.settle_timeout_ms,
+                );
                 validate_expect_change(&mut v, &path, Some(ty.expect_change), ty.settle);
             }
             StepRef::Key(key) => {
+                validate_timeout(
+                    &mut v,
+                    &format!("{path}.settle_timeout_ms"),
+                    key.settle_timeout_ms,
+                );
                 validate_expect_change(&mut v, &path, Some(key.expect_change), key.settle)
             }
             StepRef::Back(_) | StepRef::Rotate(_) => {}
@@ -2375,11 +2686,7 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                     validate_bounds(&mut v, &format!("{path}.bounds"), bounds);
                 }
                 validate_timeout(&mut v, &format!("{path}.timeout_ms"), assertion.timeout_ms);
-                validate_observation_settle(
-                    &mut v,
-                    &format!("{path}.settle"),
-                    assertion.settle,
-                );
+                validate_observation_settle(&mut v, &format!("{path}.settle"), assertion.settle);
             }
             StepRef::AssertVisible(assertion) | StepRef::AssertNotVisible(assertion) => {
                 validate_selector(&mut v, &path, &assertion.selector, "selector");
@@ -2387,11 +2694,7 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                     validate_bounds(&mut v, &format!("{path}.bounds"), bounds);
                 }
                 validate_timeout(&mut v, &format!("{path}.timeout_ms"), assertion.timeout_ms);
-                validate_observation_settle(
-                    &mut v,
-                    &format!("{path}.settle"),
-                    assertion.settle,
-                );
+                validate_observation_settle(&mut v, &format!("{path}.settle"), assertion.settle);
             }
             StepRef::AssertState(assertion) => {
                 validate_selector(&mut v, &path, &assertion.selector, "selector");
@@ -2408,11 +2711,7 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                     );
                 }
                 validate_timeout(&mut v, &format!("{path}.timeout_ms"), assertion.timeout_ms);
-                validate_observation_settle(
-                    &mut v,
-                    &format!("{path}.settle"),
-                    assertion.settle,
-                );
+                validate_observation_settle(&mut v, &format!("{path}.settle"), assertion.settle);
             }
             StepRef::AssertLog(assertion) => {
                 if assertion.patterns.is_empty() {
@@ -2548,8 +2847,75 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                         ),
                     );
                 }
+                validate_timeout(
+                    &mut v,
+                    &format!("{path}.settle_timeout_ms"),
+                    capture.settle_timeout_ms,
+                );
+                if matches!(capture.settle, Some(StepSettle::Fast)) {
+                    v.push(
+                        format!("{path}.settle"),
+                        "`settle: fast` is navigation-only and cannot back a capture: use \
+                         `settle: strict` (event/pixel settle) or `settle: content` \
+                         (content-stable; the pixels may still be animating)",
+                    );
+                }
             }
-            StepRef::Reset(_) => {}
+            StepRef::Record(record) => {
+                if let Some(fps) = record.max_fps {
+                    if !(1..=30).contains(&fps) {
+                        v.push(format!("{path}.max_fps"), "max_fps must be in 1..=30");
+                    }
+                }
+                if let Some(scale) = record.scale {
+                    if !scale.is_finite() || !(0.05..=1.0).contains(&scale) {
+                        v.push(format!("{path}.scale"), "scale must be in 0.05..=1.0");
+                    }
+                }
+                if let Some(format) = &record.format {
+                    if !matches!(format.as_str(), "frames" | "apng" | "mp4") {
+                        v.push(
+                            format!("{path}.format"),
+                            "format must be one of frames, apng, mp4",
+                        );
+                    }
+                }
+                for (name, value, cap) in [
+                    ("max_duration_ms", record.max_duration_ms, 120_000u64),
+                    ("max_frames", record.max_frames, 3600u64),
+                    ("max_bytes", record.max_bytes, 268_435_456u64),
+                ] {
+                    if let Some(value) = value {
+                        if value == 0 || value > cap {
+                            v.push(
+                                format!("{path}.{name}"),
+                                format!("{name} must be in 1..={cap}"),
+                            );
+                        }
+                    }
+                }
+                if let Some(expect) = &record.expect {
+                    if let Some(object) = expect.as_object() {
+                        for key in ["min_frames", "min_duration_ms"] {
+                            if let Some(value) = object.get(key) {
+                                if value.as_u64().is_none() {
+                                    v.push(
+                                        format!("{path}.expect.{key}"),
+                                        format!("{key} must be a non-negative integer"),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            StepRef::Reset(reset) => {
+                validate_timeout(
+                    &mut v,
+                    &format!("{path}.settle_timeout_ms"),
+                    reset.settle_timeout_ms,
+                );
+            }
             StepRef::SetNetwork(network) => {
                 if network.offline.is_none() && network.rules.is_empty() {
                     v.push(&path, "set_network needs `offline` or at least one rule");
@@ -2735,8 +3101,9 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                 // but the step that *does* the attaching is never one.
                 // `react_native` `reload` / `dev_menu` are the ART session's
                 // own dev-loop controls (METRO5), not an attachable module.
-                let session_control = ctl.module == "react_native"
-                    && matches!(ctl.op.as_str(), "reload" | "dev_menu");
+                let session_control = (ctl.module == "react_native"
+                    && matches!(ctl.op.as_str(), "reload" | "dev_menu"))
+                    || (ctl.module == "ui" && ctl.op == "set_theme");
                 if ctl.op != "attach" && !ctl.module.trim().is_empty() && !session_control {
                     let attached_at_launch = scenario
                         .services
@@ -2802,6 +3169,405 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
     }
 
     v
+}
+
+fn scenario_schema() -> &'static Value {
+    static SCHEMA: OnceLock<Value> = OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        serde_json::to_value(schemars::schema_for!(Scenario))
+            .expect("scenario schema is serializable")
+    })
+}
+
+fn resolve_schema<'a>(root: &'a Value, schema: &'a Value) -> &'a Value {
+    if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+        let pointer = reference.strip_prefix('#').unwrap_or(reference);
+        if let Some(target) = root.pointer(pointer) {
+            return resolve_schema(root, target);
+        }
+    }
+    schema
+}
+
+fn schema_child_path(parent: &str, key: &str) -> String {
+    if parent == "$" && key == "steps" {
+        "steps".to_string()
+    } else if parent == "$" {
+        format!("$.{key}")
+    } else {
+        format!("{parent}.{key}")
+    }
+}
+
+fn schema_item_path(parent: &str, index: usize) -> String {
+    if parent == "steps" {
+        format!("steps[{index}]")
+    } else {
+        format!("{parent}[{index}]")
+    }
+}
+
+fn json_value_type(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(number) if number.is_i64() || number.is_u64() => "integer",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn type_matches(value: &Value, expected: &str) -> bool {
+    match expected {
+        "null" => value.is_null(),
+        "boolean" => value.is_boolean(),
+        "string" => value.is_string(),
+        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+        "number" => value.is_number(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        _ => true,
+    }
+}
+
+fn schema_types_match(value: &Value, schema: &Value) -> bool {
+    match schema.get("type") {
+        None => true,
+        Some(Value::String(expected)) => type_matches(value, expected),
+        Some(Value::Array(expected)) => expected
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|expected| type_matches(value, expected)),
+        Some(_) => true,
+    }
+}
+
+fn schema_enum_matches(value: &Value, schema: &Value, path: &str) -> bool {
+    let Some(values) = schema.get("enum").and_then(Value::as_array) else {
+        return true;
+    };
+    if values.contains(value) {
+        return true;
+    }
+    path == "$.engine"
+        && value.as_str().is_some_and(|engine| {
+            matches!(
+                engine,
+                "native-preferred" | "native-only" | "reference-only"
+            )
+        })
+}
+
+fn schema_matches(root: &Value, schema: &Value, value: &Value, path: &str) -> bool {
+    if schema == &Value::Bool(true) || schema.as_object().is_some_and(|object| object.is_empty()) {
+        return true;
+    }
+    if schema == &Value::Bool(false) {
+        return false;
+    }
+    let schema = resolve_schema(root, schema);
+    if let Some(branches) = schema.get("allOf").and_then(Value::as_array) {
+        if !branches
+            .iter()
+            .all(|branch| schema_matches(root, branch, value, path))
+        {
+            return false;
+        }
+    }
+    if let Some(branches) = schema
+        .get("anyOf")
+        .or_else(|| schema.get("oneOf"))
+        .and_then(Value::as_array)
+    {
+        if !branches
+            .iter()
+            .any(|branch| schema_matches(root, branch, value, path))
+        {
+            return false;
+        }
+    }
+    if !schema_types_match(value, schema) {
+        return false;
+    }
+    if !schema_enum_matches(value, schema, path) {
+        return false;
+    }
+    if let Some(object) = value.as_object() {
+        if let Some(required) = schema.get("required").and_then(Value::as_array) {
+            for field in required.iter().filter_map(Value::as_str) {
+                if !object.contains_key(field) {
+                    return false;
+                }
+            }
+        }
+        let properties = schema.get("properties").and_then(Value::as_object);
+        if let Some(properties) = properties {
+            for (key, child) in object {
+                if let Some(property) = properties.get(key) {
+                    if !schema_matches(root, property, child, &schema_child_path(path, key)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        if schema.get("additionalProperties").and_then(Value::as_bool) == Some(false) {
+            let unknown = match properties {
+                Some(properties) => object.keys().any(|key| !properties.contains_key(key)),
+                None => !object.is_empty(),
+            };
+            if unknown {
+                return false;
+            }
+        }
+    }
+    if let Some(array) = value.as_array() {
+        if let Some(items) = schema.get("items") {
+            for (index, item) in array.iter().enumerate() {
+                if !schema_matches(root, items, item, &schema_item_path(path, index)) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn schema_expected_types(schema: &Value) -> String {
+    match schema.get("type") {
+        Some(Value::String(expected)) => expected.clone(),
+        Some(Value::Array(expected)) => expected
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" or "),
+        _ => "the schema type".to_string(),
+    }
+}
+
+fn schema_enum_values(root: &Value, branches: &[&Value]) -> Vec<String> {
+    let mut values = Vec::new();
+    for branch in branches {
+        let branch = resolve_schema(root, branch);
+        if let Some(items) = branch.get("enum").and_then(Value::as_array) {
+            for item in items {
+                if let Some(text) = item.as_str() {
+                    if !values.iter().any(|seen| seen == text) {
+                        values.push(text.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(inner) = branch
+            .get("anyOf")
+            .or_else(|| branch.get("oneOf"))
+            .and_then(Value::as_array)
+        {
+            let inner: Vec<&Value> = inner
+                .iter()
+                .map(|branch| resolve_schema(root, branch))
+                .collect();
+            for text in schema_enum_values(root, &inner) {
+                if !values.iter().any(|seen| seen == &text) {
+                    values.push(text);
+                }
+            }
+        }
+    }
+    values
+}
+
+fn collect_schema_errors(
+    root: &Value,
+    schema: &Value,
+    value: &Value,
+    path: &str,
+    validation: &mut ScenarioValidation,
+) {
+    if schema == &Value::Bool(true) || schema.as_object().is_some_and(|object| object.is_empty()) {
+        return;
+    }
+    if schema == &Value::Bool(false) {
+        validation.push(
+            path,
+            format!("YAML/format parse failed: {path}: no value is allowed here"),
+        );
+        return;
+    }
+    let schema = resolve_schema(root, schema);
+    if let Some(branches) = schema.get("allOf").and_then(Value::as_array) {
+        for branch in branches {
+            collect_schema_errors(root, branch, value, path, validation);
+        }
+        return;
+    }
+    if let Some(branches) = schema
+        .get("anyOf")
+        .or_else(|| schema.get("oneOf"))
+        .and_then(Value::as_array)
+    {
+        if branches
+            .iter()
+            .any(|branch| schema_matches(root, branch, value, path))
+        {
+            return;
+        }
+        let resolved: Vec<&Value> = branches
+            .iter()
+            .map(|branch| resolve_schema(root, branch))
+            .collect();
+        let enums = schema_enum_values(root, &resolved);
+        if !enums.is_empty() {
+            if let Some(actual) = value.as_str() {
+                validation.push(
+                    path,
+                    format!(
+                        "YAML/format parse failed: {path}: unknown variant `{actual}`, expected one of {}",
+                        enums.join(", ")
+                    ),
+                );
+            } else {
+                validation.push(
+                    path,
+                    format!(
+                        "YAML/format parse failed: {path}: invalid type: {}, expected one of {}",
+                        json_value_type(value),
+                        enums.join(", ")
+                    ),
+                );
+            }
+            return;
+        }
+        if let Some(object) = value.as_object() {
+            let mode = object.get("mode").and_then(Value::as_str);
+            if let Some(mode) = mode {
+                if let Some(branch) = resolved.iter().find(|branch| {
+                    branch
+                        .pointer("/properties/mode/enum")
+                        .and_then(Value::as_array)
+                        .is_some_and(|values| values.iter().any(|item| item.as_str() == Some(mode)))
+                }) {
+                    collect_schema_errors(root, branch, value, path, validation);
+                    return;
+                }
+                let modes = resolved
+                    .iter()
+                    .filter_map(|branch| branch.pointer("/properties/mode/enum"))
+                    .filter_map(Value::as_array)
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>();
+                if !modes.is_empty() {
+                    validation.push(
+                        format!("{path}.mode"),
+                        format!(
+                            "YAML/format parse failed: {path}.mode: unknown variant `{mode}`, expected one of {}",
+                            modes.join(", ")
+                        ),
+                    );
+                    return;
+                }
+            }
+        }
+        if let Some(branch) = resolved
+            .iter()
+            .find(|branch| branch.get("type").and_then(Value::as_str) == Some("object"))
+            .filter(|_| value.is_object())
+        {
+            collect_schema_errors(root, branch, value, path, validation);
+            return;
+        }
+        validation.push(
+            path,
+            format!("YAML/format parse failed: {path}: value does not match the expected shape"),
+        );
+        return;
+    }
+    if !schema_types_match(value, schema) {
+        validation.push(
+            path,
+            format!(
+                "YAML/format parse failed: {path}: invalid type: {}, expected {}",
+                json_value_type(value),
+                schema_expected_types(schema)
+            ),
+        );
+        return;
+    }
+    if !schema_enum_matches(value, schema, path) {
+        let enums = schema
+            .get("enum")
+            .and_then(Value::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        validation.push(
+            path,
+            format!(
+                "YAML/format parse failed: {path}: unknown variant `{}`, expected one of {enums}",
+                value.as_str().unwrap_or("")
+            ),
+        );
+        return;
+    }
+    if let Some(object) = value.as_object() {
+        let properties = schema.get("properties").and_then(Value::as_object);
+        if let Some(required) = schema.get("required").and_then(Value::as_array) {
+            for field in required.iter().filter_map(Value::as_str) {
+                if !object.contains_key(field) {
+                    let child = schema_child_path(path, field);
+                    validation.push(
+                        child,
+                        format!("YAML/format parse failed: {path}: missing field `{field}`"),
+                    );
+                }
+            }
+        }
+        if let Some(properties) = properties {
+            for (key, child) in object {
+                let Some(property) = properties.get(key) else {
+                    continue;
+                };
+                collect_schema_errors(
+                    root,
+                    property,
+                    child,
+                    &schema_child_path(path, key),
+                    validation,
+                );
+            }
+            if schema.get("additionalProperties").and_then(Value::as_bool) == Some(false) {
+                for key in object.keys() {
+                    if !properties.contains_key(key) {
+                        let child = schema_child_path(path, key);
+                        validation.push(
+                            child,
+                            format!("YAML/format parse failed: {path}: unknown field `{key}`"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if let Some(array) = value.as_array() {
+        if let Some(items) = schema.get("items") {
+            for (index, item) in array.iter().enumerate() {
+                collect_schema_errors(
+                    root,
+                    items,
+                    item,
+                    &schema_item_path(path, index),
+                    validation,
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2894,7 +3660,10 @@ steps:
     fn expect_change_parses_as_a_bool_and_defaults_false() {
         let scenario = Scenario::from_yaml_str(EXPECT_CHANGE).expect("valid scenario");
         assert!(scenario.validate().is_ok(), "{:?}", scenario.validate());
-        assert_eq!(scenario.steps[1].tap.as_ref().unwrap().expect_change, Some(true));
+        assert_eq!(
+            scenario.steps[1].tap.as_ref().unwrap().expect_change,
+            Some(true)
+        );
         assert!(scenario.steps[2].back.as_ref().unwrap().expect_change);
 
         let plain = Scenario::from_yaml_str(
@@ -2928,7 +3697,10 @@ steps:
                 scenario.steps[0].tap.as_ref().unwrap().expect_change,
                 Some(false)
             );
-            assert!(scenario.to_yaml_string().unwrap().contains("expect_change: false"));
+            assert!(scenario
+                .to_yaml_string()
+                .unwrap()
+                .contains("expect_change: false"));
         }
         // The pixel claim keeps its strict-only rule.
         let yaml = "version: 1\nname: x\napp: y\nisolation: process\ndisplay: {mode: offscreen, width: 8, height: 8, density_dpi: 420}\nsteps:\n  - tap: {x: 1, y: 2, settle: fast, expect_change: true}\n";
@@ -2996,25 +3768,40 @@ steps:
         );
         assert!(check(&ok).is_empty(), "{:?}", check(&ok));
         // order: nothing before `start`
-        assert!(check("  - dev_server: {op: reload}\n").iter().any(|m| m.contains("no dev server is running")));
+        assert!(check("  - dev_server: {op: reload}\n")
+            .iter()
+            .any(|m| m.contains("no dev server is running")));
         // the original tree and node_modules are never editable
         for bad in ["../x.js", "/etc/passwd", "node_modules/react/index.js"] {
             let body = format!("{start}  - dev_server: {{op: edit, file: {bad}, contents: x}}\n");
             assert!(!check(&body).is_empty(), "{bad} must be refused");
         }
         // an edit says what to change: both forms or neither is an error
-        assert!(!check(&format!("{start}  - dev_server: {{op: edit, file: a.js}}\n")).is_empty());
-        assert!(!check(&format!("{start}  - dev_server: {{op: edit, file: a.js, find: x, replace: y, contents: z}}\n")).is_empty());
+        assert!(!check(&format!(
+            "{start}  - dev_server: {{op: edit, file: a.js}}\n"
+        ))
+        .is_empty());
+        assert!(!check(&format!(
+            "{start}  - dev_server: {{op: edit, file: a.js, find: x, replace: y, contents: z}}\n"
+        ))
+        .is_empty());
         // a wait_serves with nothing to wait for would be a sleep
         assert!(!check(&format!("{start}  - dev_server: {{op: wait_serves}}\n")).is_empty());
         // `metro` must be declared
         let undeclared = format!("{head}{start}").replace("needs_env: [metro]\n", "");
         let scenario = Scenario::from_yaml_str_unvalidated(&undeclared).unwrap();
-        assert!(scenario.validate().errors.iter().any(|e| e.message.contains("needs_env: [metro]")));
+        assert!(scenario
+            .validate()
+            .errors
+            .iter()
+            .any(|e| e.message.contains("needs_env: [metro]")));
         // assert_tree: exactly one mode, and a recorded label to compare with
         assert!(!check("  - assert_tree: {}\n").is_empty());
         assert!(!check("  - assert_tree: {not_grown_since: never}\n").is_empty());
-        assert!(check("  - assert_tree: {record: before}\n  - assert_tree: {not_grown_since: before}\n").is_empty());
+        assert!(check(
+            "  - assert_tree: {record: before}\n  - assert_tree: {not_grown_since: before}\n"
+        )
+        .is_empty());
         assert!(KNOWN_NEEDS_ENV.contains(&"metro"));
     }
 
@@ -3037,7 +3824,10 @@ steps:
         ] {
             let yaml = format!("{head}  - service_ctl: {step}\n");
             let error = format!("{:?}", Scenario::from_yaml_str(&yaml).unwrap_err());
-            assert!(error.contains("not attached by this scenario"), "{step}: {error}");
+            assert!(
+                error.contains("not attached by this scenario"),
+                "{step}: {error}"
+            );
         }
     }
 
@@ -3048,13 +3838,31 @@ steps:
         let head = "version: 1\nname: x\napp: y\nisolation: process\ndisplay: {mode: offscreen, width: 8, height: 8, density_dpi: 420}\nservices:\n  - id: accessibility\n    profile: real\nsteps:\n";
         let ok = format!("{head}  - service_ctl: {{module: accessibility, op: status, expect: {{service_bound: true}}, timeout_ms: 5000}}\n");
         let scenario = Scenario::from_yaml_str(&ok).expect("valid");
-        assert_eq!(scenario.steps[0].service_ctl.as_ref().unwrap().timeout_ms, Some(5000));
-        assert!(scenario.to_yaml_string().unwrap().contains("timeout_ms: 5000"));
+        assert_eq!(
+            scenario.steps[0].service_ctl.as_ref().unwrap().timeout_ms,
+            Some(5000)
+        );
+        assert!(scenario
+            .to_yaml_string()
+            .unwrap()
+            .contains("timeout_ms: 5000"));
         for (step, why) in [
-            ("{module: accessibility, op: status, timeout_ms: 5000}", "no expect"),
-            ("{module: accessibility, op: enable, expect: {a: 1}, timeout_ms: 5000}", "not status"),
-            ("{module: accessibility, op: status, expect: {a: 1}, timeout_ms: 0}", "zero"),
-            ("{module: accessibility, op: status, expect: {a: 1}, timeout_ms: 999999}", "too long"),
+            (
+                "{module: accessibility, op: status, timeout_ms: 5000}",
+                "no expect",
+            ),
+            (
+                "{module: accessibility, op: enable, expect: {a: 1}, timeout_ms: 5000}",
+                "not status",
+            ),
+            (
+                "{module: accessibility, op: status, expect: {a: 1}, timeout_ms: 0}",
+                "zero",
+            ),
+            (
+                "{module: accessibility, op: status, expect: {a: 1}, timeout_ms: 999999}",
+                "too long",
+            ),
         ] {
             let yaml = format!("{head}  - service_ctl: {step}\n");
             let scenario = Scenario::from_yaml_str_unvalidated(&yaml).expect("parses");
@@ -3230,7 +4038,10 @@ steps:
                 "{from: {x: 1, y: 2}, to: {x: 1, y: 900}, direction: up}",
                 "steps[1].swipe",
             ),
-            ("{from: {x: 5, y: 5}, to: {x: 5, y: 5}}", "steps[1].swipe.to"),
+            (
+                "{from: {x: 5, y: 5}, to: {x: 5, y: 5}}",
+                "steps[1].swipe.to",
+            ),
             ("{}", "steps[1].swipe"),
         ] {
             let yaml = format!(
@@ -3266,5 +4077,227 @@ steps:
         assert!(x1 > x2, "left moves the finger toward x=0");
         let ((_, y1), (_, y2)) = SwipeDirection::Down.endpoints(Some(400), 1000, 2000);
         assert!(y1 < y2, "down moves the finger toward the bottom");
+    }
+
+    #[test]
+    fn missing_app_is_allowed_only_with_an_apk_override() {
+        let yaml = "version: 1\nname: x\nisolation: process\ndisplay: {mode: offscreen, width: 8, height: 8, density_dpi: 420}\nsteps:\n  - back: {}\n";
+        let without = Scenario::from_yaml_str(yaml).expect_err("missing app without override");
+        assert!(without.errors.iter().any(|e| e.path == "$.app"));
+        let with = Scenario::from_yaml_str_with_apk(yaml, Some("/tmp/counter.apk"))
+            .expect("apk override makes app optional");
+        assert_eq!(with.app, "/tmp/counter.apk");
+        let wrong_type = "version: 1\nname: x\napp: 123\nisolation: process\ndisplay: {mode: offscreen, width: 8, height: 8, density_dpi: 420}\nsteps:\n  - back: {}\n";
+        let invalid = Scenario::from_yaml_str_with_apk(wrong_type, Some("/tmp/counter.apk"))
+            .expect_err("wrong-type app is not replaced by the override");
+        assert!(
+            invalid
+                .errors
+                .iter()
+                .any(|e| e.path == "$.app" && e.message.contains("invalid type")),
+            "{:?}",
+            invalid.errors
+        );
+    }
+
+    #[test]
+    fn parse_errors_are_collected_for_every_missing_field() {
+        let yaml = "version: 1\nname: x\nisolation: process\ndisplay: {mode: offscreen, width: 8, height: 8, density_dpi: 420}\nsteps:\n  - assert_text: {}\n";
+        let validation = Scenario::from_yaml_str(yaml).expect_err("missing fields");
+        assert!(
+            validation.errors.len() >= 3,
+            "expected every missing field, got {:?}",
+            validation.errors
+        );
+        let paths: Vec<&str> = validation.errors.iter().map(|e| e.path.as_str()).collect();
+        assert!(paths.contains(&"$.app"), "{paths:?}");
+        assert!(
+            paths.contains(&"steps[0].assert_text.selector"),
+            "{paths:?}"
+        );
+        assert!(paths.contains(&"steps[0].assert_text.text"), "{paths:?}");
+        assert!(
+            validation.errors[0]
+                .message
+                .contains("YAML/format parse failed"),
+            "{:?}",
+            validation.errors
+        );
+        assert!(
+            validation
+                .errors
+                .iter()
+                .any(|e| e.message.contains("missing field `selector`")),
+            "{:?}",
+            validation.errors
+        );
+    }
+
+    #[test]
+    fn schema_errors_include_paths_for_wrong_types_and_unknown_fields() {
+        let yaml = "version: 1\nname: x\napp: a.apk\nisolation: process\ndisplay: {mode: offscreen, width: 8, height: 8, density_dpi: 420}\nsteps:\n  - service_ctl: {module: sensors, op: status, bogus: true}\n  - dev_server: {op: start, project: p, bogus: true}\n  - wait: {ms: nope}\n  - tap: {selector: {id: x}, settle: nonsense}\n";
+        let validation = Scenario::from_yaml_str(yaml).expect_err("invalid fields");
+        let paths: Vec<&str> = validation.errors.iter().map(|e| e.path.as_str()).collect();
+        assert!(paths.contains(&"steps[0].service_ctl.bogus"), "{paths:?}");
+        assert!(paths.contains(&"steps[1].dev_server.bogus"), "{paths:?}");
+        assert!(paths.contains(&"steps[2].wait.ms"), "{paths:?}");
+        let settle = validation
+            .errors
+            .iter()
+            .find(|e| e.path == "steps[3].tap.settle")
+            .unwrap_or_else(|| panic!("missing settle error: {:?}", validation.errors));
+        assert!(
+            settle.message.contains("strict, fast, content"),
+            "{}",
+            settle.message
+        );
+    }
+
+    #[test]
+    fn zero_settle_timeouts_are_rejected_on_every_step_that_has_one() {
+        let yaml = r#"
+version: 1
+name: zero-settle
+app: fixtures/build/apps/counter.apk
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+steps:
+  - launch: {activity: .MainActivity, settle_timeout_ms: 0}
+  - tap: {selector: {id: inc}, settle_timeout_ms: 0}
+  - type: {text: "1", settle_timeout_ms: 0}
+  - key: {key: enter, settle_timeout_ms: 0}
+  - long_press: {x: 1, y: 2, settle_timeout_ms: 0}
+  - capture: {name: shot, settle_timeout_ms: 0}
+  - reset: {scope: all, settle_timeout_ms: 0}
+"#;
+        let scenario = Scenario::from_yaml_str_unvalidated(yaml).expect("parses");
+        let validation = scenario.validate();
+        for path in [
+            "steps[0].launch.settle_timeout_ms",
+            "steps[1].tap.settle_timeout_ms",
+            "steps[2].type.settle_timeout_ms",
+            "steps[3].key.settle_timeout_ms",
+            "steps[4].long_press.settle_timeout_ms",
+            "steps[5].capture.settle_timeout_ms",
+            "steps[6].reset.settle_timeout_ms",
+        ] {
+            assert!(
+                validation.errors.iter().any(|error| error.path == path),
+                "expected {path} in {:?}",
+                validation.errors
+            );
+        }
+    }
+
+    #[test]
+    fn capture_settle_and_long_press_parse_and_validate() {
+        let yaml = r#"
+version: 1
+name: capture-settle
+app: fixtures/build/apps/settle-lab.apk
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+steps:
+  - launch: {activity: .MainActivity}
+  - capture: {name: shot, format: png, fresh: true, settle: content, settle_timeout_ms: 5000}
+  - long_press: {selector: {id: longclick}, duration_ms: 700, settle: content}
+  - long_press: {x: 100, y: 200}
+"#;
+        let scenario = Scenario::from_yaml_str(yaml).expect("parses");
+        assert!(scenario.validate().is_ok(), "{:?}", scenario.validate());
+        assert_eq!(scenario.steps[1].kind(), "capture");
+        assert_eq!(scenario.steps[2].kind(), "long_press");
+        let capture = scenario.steps[1].capture.as_ref().expect("capture");
+        assert_eq!(capture.settle, Some(StepSettle::Content));
+        assert_eq!(capture.settle_timeout_ms, Some(5000));
+        let press = scenario.steps[2].long_press.as_ref().expect("long_press");
+        assert_eq!(press.duration_ms, 700);
+        assert_eq!(press.settle, Some(StepSettle::Content));
+        assert_eq!(
+            scenario.steps[3]
+                .long_press
+                .as_ref()
+                .expect("long_press")
+                .duration_ms,
+            600
+        );
+
+        let bad_capture = "version: 1\nname: x\napp: y\nisolation: process\ndisplay: {mode: offscreen, width: 8, height: 8, density_dpi: 420}\nsteps:\n  - capture: {name: shot, settle: fast}\n";
+        let parsed = Scenario::from_yaml_str_unvalidated(bad_capture).expect("parses");
+        let validation = parsed.validate();
+        assert!(
+            validation
+                .errors
+                .iter()
+                .any(|error| error.path == "steps[0].capture.settle"),
+            "{:?}",
+            validation.errors
+        );
+
+        let unknown_capture = "version: 1\nname: x\napp: y\nisolation: process\ndisplay: {mode: offscreen, width: 8, height: 8, density_dpi: 420}\nsteps:\n  - capture: {name: shot, settle: bogus}\n";
+        let error = Scenario::from_yaml_str(unknown_capture).expect_err("unknown settle mode");
+        assert!(error
+            .errors
+            .iter()
+            .any(|error| error.code == ErrorCode::InvalidScenario));
+
+        for (kind, body) in [
+            ("capture", "{name: shot, frame_typo: true}"),
+            ("long_press", "{x: 1, y: 2, typo: true}"),
+        ] {
+            let yaml = format!("version: 1\nname: x\napp: y\nisolation: process\ndisplay: {{mode: offscreen, width: 8, height: 8, density_dpi: 420}}\nsteps:\n  - {kind}: {body}\n");
+            let error = Scenario::from_yaml_str(&yaml)
+                .expect_err("unknown fields on capture/long_press must be rejected");
+            assert!(error
+                .errors
+                .iter()
+                .any(|error| error.code == ErrorCode::InvalidScenario));
+        }
+
+        for (body, expected_path) in [
+            ("{}", "steps[0].long_press"),
+            ("{selector: {id: a}, x: 1, y: 2}", "steps[0].long_press"),
+            (
+                "{selector: {id: a}, duration_ms: 0}",
+                "steps[0].long_press.duration_ms",
+            ),
+            (
+                "{selector: {id: a}, duration_ms: 30001}",
+                "steps[0].long_press.duration_ms",
+            ),
+        ] {
+            let yaml = format!("version: 1\nname: x\napp: y\nisolation: process\ndisplay: {{mode: offscreen, width: 8, height: 8, density_dpi: 420}}\nsteps:\n  - long_press: {body}\n");
+            let scenario = Scenario::from_yaml_str_unvalidated(&yaml).expect("parses");
+            let validation = scenario.validate();
+            assert!(
+                validation
+                    .errors
+                    .iter()
+                    .any(|error| error.path == expected_path),
+                "long_press {body}: expected {expected_path} in {:?}",
+                validation.errors
+            );
+        }
+
+        let both = Action::LongPress {
+            selector: Some(Selector::by_id("a")),
+            x: Some(1),
+            y: Some(2),
+            duration_ms: 600,
+        };
+        assert!(both
+            .validation_errors()
+            .iter()
+            .any(|error| error.contains("not both")));
+        let too_long = Action::LongPress {
+            selector: Some(Selector::by_id("a")),
+            x: None,
+            y: None,
+            duration_ms: 30001,
+        };
+        assert!(too_long
+            .validation_errors()
+            .iter()
+            .any(|error| error.contains("1..=30000")));
     }
 }

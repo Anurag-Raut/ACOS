@@ -20,7 +20,8 @@
 //!   `guest-asserted` for the guest's own tree/logs/input acks), matching the
 //!   provenance labels `verify` records (`crates/acos-cli/src/trust.rs`);
 //! * `acos_reset` is the engine's honest reset: the guest process is stopped and
-//!   the same APK is launched again in a fresh process with empty app-data, so
+//!   the same APK is launched again in a fresh process with session-owned
+//!   app-data (preserved by `task`, replaced by clearing scopes), so
 //!   the frame after a reset is provably newer than the one before it;
 //! * `acos_destroy` closes the guest and reports the teardown check
 //!   (process group empty) — a survivor is a failure, never a quiet success.
@@ -34,12 +35,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use acos_mcp::{CallContext, SessionBackend as LegacyBackend};
+use acos_protocol::commands::ResetScope;
 use acos_protocol::reply::{self, TreeShapeOptions};
 use acos_protocol::ui::{Bounds, UiNode, UiTree};
 use acos_protocol::{
     Backend as ProtocolBackend, Envelope, ErrorCode, Fidelity, LogLevel, Metrics, ProtocolError,
     Selector,
 };
+use acos_verify::backend::LogRecord;
 use acos_verify::BackendError;
 use serde_json::{json, Value};
 
@@ -439,6 +442,7 @@ impl ServeEngine {
         args: &Value,
     ) -> Result<Value, BackendError> {
         // A refused request never touches the guest, so it keeps its identity.
+        reset_scope_arg(args)?;
         reset_bind(args)?;
         let _ = held.rotate_guest_token();
         let mut republished = false;
@@ -515,9 +519,10 @@ impl ServeEngine {
             // A dead guest is reported as dead, with its own exit facts, never
             // as a live frame sequence (W55).
             let exit = session.liveness();
+            let finished = exit.is_none() && session.task_finished();
             sessions.push(json!({
                 "session_id": id,
-                "launched": true,
+                "launched": exit.is_none() && !finished,
                 "package": session.package(),
                 // FB5: the launcher activity and the guest's own pid, so the
                 // owning MCP server can list its sessions with `activity` and a
@@ -539,8 +544,16 @@ impl ServeEngine {
                 },
                 "engine": ENGINE_ART,
                 "boot_image": session.boot_image().cloned().unwrap_or(Value::Null),
-                "mode": if exit.is_some() { "dead" } else { "live" },
+                "mode": if exit.is_some() {
+                    "dead"
+                } else if finished {
+                    "finished"
+                } else {
+                    "live"
+                },
                 "live": exit.is_none(),
+                "task_finished": finished,
+                "reason": if finished { "task_finished" } else { "" },
                 "guest_exit": exit.as_ref().map(GuestExit::to_json),
                 "native": true,
                 "trust": held.trust.as_str(),
@@ -777,6 +790,16 @@ impl ServeEngine {
             self.default_engine
         });
         if engine == Engine::RustVm {
+            if args.get("theme").is_some() {
+                return art_failure(
+                    request_id,
+                    Some(id),
+                    Trust::Trusted,
+                    ErrorCode::UnsupportedBackend,
+                    "theme requires the ART engine",
+                    json!({"capability": "theme", "requested_engine": ENGINE_RUST_VM}),
+                );
+            }
             // Explicit Rust VM request (or a native-child APK): the legacy
             // route is frozen, and every reply is labelled with the engine that
             // actually ran.
@@ -794,6 +817,20 @@ impl ServeEngine {
         ctx: &CallContext,
     ) -> Envelope {
         let trust = trust_arg(args);
+        let replace = match args.get("replace") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(value)) => *value,
+            Some(other) => {
+                return art_failure(
+                    request_id,
+                    Some(id),
+                    trust,
+                    ErrorCode::InvalidArgument,
+                    format!("replace must be a boolean (got {})", json_kind(other)),
+                    json!({"field": "replace"}),
+                )
+            }
+        };
         let agent_label = args
             .get("label")
             .and_then(Value::as_str)
@@ -814,6 +851,9 @@ impl ServeEngine {
             }
         };
         let verb_started = std::time::Instant::now();
+        if let Err(error) = verbose_requested(args) {
+            return art_error(request_id, Some(id), trust, &error);
+        }
         // P9: launch consumes P1/P3b's settle vocabulary. `strict` is the
         // default and unchanged; `fast` binds the first traversal's probe sample
         // instead of waiting out the 150 ms quiet window. The reply says which
@@ -841,7 +881,10 @@ impl ServeEngine {
                 }
             },
         };
-        let settle_timeout_ms = settle_timeout_arg(args);
+        let settle_timeout_ms = match settle_timeout_arg(args) {
+            Ok(value) => value,
+            Err(error) => return art_error(request_id, Some(id), trust, &error),
+        };
         // W7: app-window inset model, launch-time like `animations`. Defaults
         // to the process's `ACOS_WM_INSETS` (and then the compile-time default)
         // so `acos verify` and a direct `acos-art launch` agree.
@@ -861,6 +904,23 @@ impl ServeEngine {
                         ErrorCode::InvalidArgument,
                         format!("insets must be \"carve\" or \"report\" (got {value:?})"),
                         json!({"field": "insets"}),
+                    )
+                }
+            },
+        };
+        let theme: &'static str = match args.get("theme").and_then(Value::as_str) {
+            None => "light",
+            Some(value) => match value.trim().to_ascii_lowercase().as_str() {
+                "light" => "light",
+                "dark" => "dark",
+                other => {
+                    return art_failure(
+                        request_id,
+                        Some(id),
+                        trust,
+                        ErrorCode::InvalidArgument,
+                        format!("theme must be \"light\" or \"dark\" (got {other:?})"),
+                        json!({"field": "theme"}),
                     )
                 }
             },
@@ -911,6 +971,92 @@ impl ServeEngine {
                         json_kind(other)
                     ),
                     json!({"field": "extra_apks"}),
+                )
+            }
+        };
+        let app_files: Vec<acos_protocol::AppFile> = match args.get("app_files") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => {
+                let mut out = Vec::with_capacity(items.len());
+                for (index, item) in items.iter().enumerate() {
+                    if !item.is_object() {
+                        return art_failure(
+                            request_id,
+                            Some(id),
+                            trust,
+                            ErrorCode::InvalidArgument,
+                            format!("app_files[{index}] must be an object with path and host_path"),
+                            json!({"field": format!("app_files[{index}]")}),
+                        );
+                    }
+                    for key in item.as_object().expect("object").keys() {
+                        if key != "path" && key != "host_path" {
+                            return art_failure(
+                                request_id,
+                                Some(id),
+                                trust,
+                                ErrorCode::InvalidArgument,
+                                format!("app_files[{index}] has unknown field `{key}`"),
+                                json!({"field": format!("app_files[{index}].{key}")}),
+                            );
+                        }
+                    }
+                    let (Some(path), Some(host_path)) = (
+                        item.get("path").and_then(Value::as_str),
+                        item.get("host_path").and_then(Value::as_str),
+                    ) else {
+                        return art_failure(
+                            request_id,
+                            Some(id),
+                            trust,
+                            ErrorCode::InvalidArgument,
+                            format!("app_files[{index}] needs string `path` and `host_path`"),
+                            json!({"field": format!("app_files[{index}]")}),
+                        );
+                    };
+                    match crate::engine::app_files::resolve_spec(path, host_path, &ctx.allowed_roots)
+                    {
+                        Ok(spec) => out.push(spec),
+                        Err(reason) => {
+                            return art_failure(
+                                request_id,
+                                Some(id),
+                                trust,
+                                ErrorCode::UnsafePath,
+                                format!("refusing app_files[{index}] `{path}`: {reason}"),
+                                json!({
+                                    "field": format!("app_files[{index}]"),
+                                    "path": path,
+                                    "host_path": host_path,
+                                    "allowed_roots": ctx.allowed_roots.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                                }),
+                            )
+                        }
+                    }
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                for (index, file) in out.iter().enumerate() {
+                    if !seen.insert(file.path.clone()) {
+                        return art_failure(
+                            request_id,
+                            Some(id),
+                            trust,
+                            ErrorCode::InvalidArgument,
+                            format!("duplicate app_files path `{}` at index {index}", file.path),
+                            json!({"field": format!("app_files[{index}].path")}),
+                        );
+                    }
+                }
+                out
+            }
+            Some(other) => {
+                return art_failure(
+                    request_id,
+                    Some(id),
+                    trust,
+                    ErrorCode::InvalidArgument,
+                    format!("app_files must be an array (got {})", json_kind(other)),
+                    json!({"field": "app_files"}),
                 )
             }
         };
@@ -1101,6 +1247,26 @@ impl ServeEngine {
                          acos_launch with the new choice.",
                     );
                 }
+                if args.get("theme").is_some() && session.theme() != theme {
+                    return with_hint(
+                        art_failure(
+                            request_id,
+                            Some(id),
+                            held.trust,
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "session `{id}` runs with theme:{} and a live launch cannot \
+                                 change it",
+                                session.theme()
+                            ),
+                            json!({
+                                "held_theme": session.theme(),
+                                "requested_theme": theme,
+                            }),
+                        ),
+                        "theme is launch-time on acos_launch: use acos_service_ctl {module: \"ui\", op: \"set_theme\", args: {\"theme\": \"dark\"|\"light\"}} for a live change, or acos_destroy then acos_launch.",
+                    );
+                }
                 session.set_settle_timeout(settle_timeout_ms);
                 session.liveness().map(|exit| {
                     let discarded = session.invalidate_frame();
@@ -1146,6 +1312,53 @@ impl ServeEngine {
                     if device_name.is_some() {
                         held.set_device_name(device_name.clone());
                     }
+                    let task_finished = session.task_finished();
+                    if replace || task_finished {
+                        if !app_files.is_empty() {
+                            if let Err(error) = seed_session_files(&session, &app_files) {
+                                return art_error(request_id, Some(id), held.trust, &error);
+                            }
+                        }
+                        let mut task_args = args.clone();
+                        if let Some(object) = task_args.as_object_mut() {
+                            object.insert("scope".into(), json!("task"));
+                        }
+                        if let Err(error) = self.reset_guest(id, &held, &mut session, &task_args) {
+                            return art_error(request_id, Some(id), held.trust, &error);
+                        }
+                        return match session.ensure_bound_tree() {
+                            Ok(tree) => launch_reply(
+                                request_id,
+                                id,
+                                &held,
+                                &mut session,
+                                &tree,
+                                true,
+                                false,
+                                true,
+                                task_finished,
+                                None,
+                                verb_started,
+                                args,
+                            ),
+                            Err(error) => art_error(request_id, Some(id), held.trust, &error),
+                        };
+                    }
+                    if !app_files.is_empty() {
+                        return with_hint(
+                            art_failure(
+                                request_id,
+                                Some(id),
+                                held.trust,
+                                ErrorCode::InvalidArgument,
+                                "app_files is launch-time and this session already has a live guest",
+                                json!({"field": "app_files"}),
+                            ),
+                            "Use `acos_files {op: \"push\", restart_task: true}` to seed this live \
+                             session, or pass `replace: true` on acos_launch so the guest restarts \
+                             after seeding.",
+                        );
+                    }
                     self.publish_live(id, &held, &session);
                     return match session.ensure_launch_tree(settle, pixels) {
                         Ok(tree) => launch_reply(
@@ -1154,6 +1367,9 @@ impl ServeEngine {
                             &held,
                             &mut session,
                             &tree,
+                            false,
+                            true,
+                            false,
                             false,
                             None,
                             verb_started,
@@ -1221,6 +1437,7 @@ impl ServeEngine {
             &artifacts,
             animations,
             insets,
+            theme,
             idle_kill_seconds,
             Some(Arc::clone(&self.zygote)),
             // NET3: the relay session takes this session's id, so `acos_net`
@@ -1228,6 +1445,7 @@ impl ServeEngine {
             Some(id),
             &services,
             &launch_intent,
+            &app_files,
         ) {
             Ok(mut session) => {
                 let default_settle = if settle == "content" {
@@ -1292,6 +1510,9 @@ impl ServeEngine {
                     &mut guard,
                     &started,
                     true,
+                    false,
+                    false,
+                    false,
                     replaced_guest,
                     verb_started,
                     args,
@@ -1478,6 +1699,45 @@ impl ServeEngine {
         {
             return rejection;
         }
+        if tool == "acos_record" {
+            let started = std::time::Instant::now();
+            if args.get("action").and_then(Value::as_str) == Some("start") {
+                if let Some(exit) = session.liveness() {
+                    return guest_exit_envelope(request_id, id, held, &mut session, tool, &exit);
+                }
+            }
+            let verbose = match verbose_requested(args) {
+                Ok(value) => value,
+                Err(error) => return art_error(request_id, Some(id), trust, &error),
+            };
+            return match session.record_action(args) {
+                Ok(mut result) => {
+                    result["session_id"] = json!(id);
+                    label_meta(&mut result, ENGINE_ART, trust, EVIDENCE_HOST_PIXEL);
+                    if let Some(object) = result.as_object_mut() {
+                        object.insert("animations".into(), json!(session.animations()));
+                        object.insert("insets".into(), json!(session.insets()));
+                        object.insert(
+                            "modules_summary".into(),
+                            modules_summary(session.modules()),
+                        );
+                        object.insert("extra_apks".into(), extra_apks_json(session.extra_apks()));
+                    }
+                    label_timing(&mut result, &session, tool, started);
+                    lean_art_result(&mut result, tool, verbose);
+                    Envelope::pass(
+                        request_id,
+                        ProtocolBackend::AcosNative,
+                        Fidelity::ArtReference,
+                        Metrics::wall_ms(started.elapsed().as_millis() as u64),
+                    )
+                    .with_session_id(id.to_string())
+                    .with_value_result(result)
+                    .with_capabilities(capabilities_for(tool))
+                }
+                Err(error) => art_error(request_id, Some(id), trust, &error),
+            };
+        }
         // REL3A: every serve verb starts from the strict observation rule. Serve
         // never asks for a content observation (its tree verbs select
         // `settle: strict|fast|content` explicitly through `tree_with_settle`),
@@ -1487,6 +1747,55 @@ impl ServeEngine {
         // Correctness first: a dead guest must never answer from its cache.
         // Every verb starts with the child's own liveness, not with a frame.
         if let Some(exit) = session.liveness() {
+            if tool == "acos_logs" {
+                let started = std::time::Instant::now();
+                if let Some((assertion, message)) = trust_refusal(trust, tool, args) {
+                    return art_failure(
+                        request_id,
+                        Some(id),
+                        trust,
+                        ErrorCode::InsufficientHostEvidence,
+                        message,
+                        json!({
+                            "engine": ENGINE_ART,
+                            "verb": tool,
+                            "assertion": assertion,
+                            "trust_guard": "crate::trust::TrustGuard (observe/logs_since fail closed)",
+                            "allowed": ["acos_observe (frame only)", "acos_tap", "acos_key", "acos_text", "acos_swipe"],
+                        }),
+                    );
+                }
+                return match dead_logs(&mut session, &held.artifacts, args) {
+                    Ok(result) => {
+                        let mut result = result;
+                        result["session_id"] = json!(id);
+                        label_meta(&mut result, ENGINE_ART, trust, evidence_for(tool));
+                        if let Some(object) = result.as_object_mut() {
+                            object.insert("animations".into(), json!(session.animations()));
+                            object.insert("insets".into(), json!(session.insets()));
+                            object.insert(
+                                "modules_summary".into(),
+                                modules_summary(session.modules()),
+                            );
+                            object.insert(
+                                "extra_apks".into(),
+                                extra_apks_json(session.extra_apks()),
+                            );
+                        }
+                        label_timing(&mut result, &session, tool, started);
+                        Envelope::pass(
+                            request_id,
+                            ProtocolBackend::AcosNative,
+                            Fidelity::ArtReference,
+                            Metrics::wall_ms(started.elapsed().as_millis() as u64),
+                        )
+                        .with_session_id(id.to_string())
+                        .with_value_result(result)
+                        .with_capabilities(capabilities_for(tool))
+                    }
+                    Err(error) => art_error(request_id, Some(id), trust, &error),
+                };
+            }
             return guest_exit_envelope(request_id, id, held, &mut session, tool, &exit);
         }
         // Then policy: the same fail-closed rules verify's TrustGuard applies.
@@ -1510,17 +1819,29 @@ impl ServeEngine {
         // a verb whose *own* preconditions need the tree (tap by selector) is
         // still allowed: navigation only, never a pass.
         let started = std::time::Instant::now();
+        let verbose = match verbose_requested(args) {
+            Ok(value) => value,
+            Err(error) => return art_error(request_id, Some(id), trust, &error),
+        };
+        let include_frame = match include_frame_requested(args) {
+            Ok(value) => value,
+            Err(error) => return art_error(request_id, Some(id), trust, &error),
+        };
         let p3_t_call = m5_now_us();
         // P12b: one per-request settle deadline for whichever verb runs next;
         // the guest still answers a timeout with the latest tree/frame identity.
-        session.set_settle_timeout(settle_timeout_arg(args));
+        let settle_timeout_ms = match settle_timeout_arg(args) {
+            Ok(value) => value,
+            Err(error) => return art_error(request_id, Some(id), trust, &error),
+        };
+        session.set_settle_timeout(settle_timeout_ms);
         // The part of an `acos_logs` reply finished after the session is released.
         let mut rn_pending = None;
         let outcome = match tool {
             "acos_observe_tree" => observe_tree(&mut session, &held.artifacts, allowed_roots, args),
             "acos_observe" => observe(&mut session, &held.artifacts, allowed_roots, args),
             "acos_tap" => tap(&mut session, args),
-            "acos_text" => type_text(&mut session, args),
+            "acos_text" => type_text(&mut session, args, allowed_roots),
             "acos_key" => key(&mut session, args),
             "acos_assert" => assert(&mut session, args, trust),
             "acos_logs" => logs(&mut session, &held.artifacts, args).map(|(reply, rn)| {
@@ -1540,8 +1861,9 @@ impl ServeEngine {
             // op are the session's own vocabulary; nothing is translated here.
             "acos_service_ctl" => service_ctl(&mut session, args),
             "acos_reset" => self.reset_guest(id, held, &mut session, args),
+            "acos_files" => files_verb(&session, args, allowed_roots),
             "acos_swipe" => swipe(&mut session, args),
-            "acos_action" => action(&mut session, args),
+            "acos_action" => action(&mut session, args, allowed_roots),
             // NET2/NET4: the session's own network controls (the module wraps
             // this). Host-side only: the relay supervisor owns the rules, the
             // guest is never asked and nothing in it participates. The arm is
@@ -1564,10 +1886,46 @@ impl ServeEngine {
                 let p3_t_outcome = m5_now_us();
                 let mut result = result;
                 result["session_id"] = json!(id);
+                if tool == "acos_files"
+                    && args.get("op").and_then(Value::as_str) == Some("push")
+                    && args.get("restart_task").and_then(Value::as_bool) == Some(true)
+                {
+                    let task_args = json!({"scope": "task"});
+                    if let Err(error) = self.reset_guest(id, held, &mut session, &task_args) {
+                        let protocol = error.to_protocol_error();
+                        let mut details = protocol
+                            .details
+                            .clone()
+                            .filter(Value::is_object)
+                            .unwrap_or_else(|| json!({}));
+                        details["files"] = result;
+                        return art_error(
+                            request_id,
+                            Some(id),
+                            trust,
+                            &BackendError::Protocol {
+                                code: protocol.code,
+                                detail: format!(
+                                    "the file was pushed, but restarting the task failed: {}",
+                                    protocol.message
+                                ),
+                                hint: Some(
+                                    "The pushed bytes are already in the app's data directory; \
+                                     call acos_reset {scope:\"task\"} again."
+                                        .to_string(),
+                                ),
+                                details: Some(details),
+                            },
+                        );
+                    }
+                    result["restarted"] = json!(true);
+                    result["restart_scope"] = json!("task");
+                }
                 if matches!(
                     tool,
                     "acos_tap" | "acos_text" | "acos_key" | "acos_swipe" | "acos_action"
-                ) {
+                ) && !secret_file_input(args)
+                {
                     if let Err(error) =
                         attach_observation(&mut session, &held.artifacts, &mut result, args)
                     {
@@ -1588,6 +1946,14 @@ impl ServeEngine {
                 }
                 label_frame(&mut result, &session);
                 label_timing(&mut result, &session, tool, started);
+                if tool == "acos_observe" && !include_frame {
+                    if let Some(object) = result.as_object_mut() {
+                        object.remove("frame");
+                        object.remove("last_frame_seq");
+                        object.remove("frame_seq");
+                    }
+                }
+                lean_art_result(&mut result, tool, verbose);
                 // VIEW1a: keep the registry's `activity` in step with the
                 // session's own state (a no-op when it has not changed).
                 self.refresh_live_activity(id, held, &session);
@@ -1596,7 +1962,10 @@ impl ServeEngine {
                 // the tree and the frame identity so an agent can still see the
                 // screen), but the frame it produced is not a settled one and no
                 // assertion may be built on `status: pass`.
-                if matches!(tool, "acos_tap" | "acos_text" | "acos_key" | "acos_action") {
+                if matches!(
+                    tool,
+                    "acos_tap" | "acos_text" | "acos_key" | "acos_swipe" | "acos_action"
+                ) {
                     if let Some(settle) = session.input_settle_timeout() {
                         return settle_timeout_envelope(request_id, id, trust, &settle, result);
                     }
@@ -1614,7 +1983,7 @@ impl ServeEngine {
                     request_id,
                     ProtocolBackend::AcosNative,
                     Fidelity::ArtReference,
-                    Metrics::wall_ms(0),
+                    Metrics::wall_ms(started.elapsed().as_millis() as u64),
                 )
                 .with_session_id(id.to_string())
                 .with_value_result(result);
@@ -2014,8 +2383,79 @@ impl ServeEngine {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(id);
         }
-        relabel_legacy(envelope, label, trust, frozen)
+        let envelope = relabel_legacy(envelope, label, trust, frozen);
+        if matches!(tool, "acos_observe_tree" | "acos_observe") {
+            shape_legacy_tree_reply(envelope, id, args, &self.artifacts_root)
+        } else {
+            envelope
+        }
     }
+}
+
+fn shape_legacy_tree_reply(
+    envelope: Envelope,
+    id: &str,
+    args: &Value,
+    artifacts_root: &Path,
+) -> Envelope {
+    if !envelope.ok() {
+        return envelope;
+    }
+    let Ok(mut value) = serde_json::to_value(&envelope) else {
+        return envelope;
+    };
+    if value.pointer("/result/tree").is_none() {
+        return envelope;
+    }
+    let session = value
+        .get("session_id")
+        .and_then(Value::as_str)
+        .or_else(|| value.pointer("/result/session_id").and_then(Value::as_str))
+        .unwrap_or(id);
+    let safe: String = session
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let dir = artifacts_root
+        .join("legacy-sessions")
+        .join(if safe.is_empty() { "session" } else { &safe });
+    let full = args.get("full").and_then(Value::as_bool).unwrap_or(false)
+        || args
+            .get("full_tree")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || args
+            .get("tree")
+            .and_then(Value::as_str)
+            .is_some_and(|mode| mode.eq_ignore_ascii_case("full"));
+    let cursor = args.get("cursor").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let max_nodes = args
+        .get("max_nodes")
+        .and_then(Value::as_u64)
+        .map(|max| max.max(1) as usize)
+        .unwrap_or(2000);
+    let opts = TreeShapeOptions {
+        cursor,
+        page_size: reply::DEFAULT_PAGE_SIZE,
+        full,
+        artifacts_dir: Some(dir),
+        session: Some(session.to_string()),
+        max_nodes: Some(max_nodes),
+        include_occluded: args
+            .get("include_occluded")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    };
+    if !reply::shape_result_tree(&mut value, None, &opts) {
+        return envelope;
+    }
+    serde_json::from_value(value).unwrap_or(envelope)
 }
 
 /// The trust rules serve applies to an untrusted session, mirroring
@@ -2075,18 +2515,10 @@ fn trust_refusal(trust: Trust, tool: &str, args: &Value) -> Option<(&'static str
 /// `INTERNAL` is never used for a guest death (W53/W55).
 /// Ensure `<artifacts>/logs/logcat.txt` exists and carries any entries written
 /// to `art-frames/logd-final.jsonl` at teardown (trusted runs only).
-fn flush_logcat_from_final(artifacts: &Path) {
-    let logcat = artifacts.join(acos_protocol::artifacts::logcat_file_name());
-    if !logcat.is_file() {
-        let dump = artifacts.join("art-frames").join("logd-final.jsonl");
-        if dump.is_file() {
-            if let Some(parent) = logcat.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::write(&logcat, "--------- beginning of main\n");
-        }
-    }
-    crate::verify::merge_final_logd(artifacts);
+fn flush_logcat_from_final(
+    artifacts: &Path,
+) -> Result<(), crate::verify::LogdMergeError> {
+    crate::verify::merge_final_logd(artifacts)
 }
 
 fn guest_exit_envelope(
@@ -2099,7 +2531,12 @@ fn guest_exit_envelope(
 ) -> Envelope {
     let discarded = session.invalidate_frame();
     if held.trust == Trust::Trusted {
-        flush_logcat_from_final(&held.artifacts);
+        if let Err(error) = flush_logcat_from_final(&held.artifacts) {
+            eprintln!(
+                "acos serve: persisted log merge failed ({}): {}",
+                error.reason, error.detail
+            );
+        }
     }
     let exit_doc = crate::failure::read_session_exit(&held.artifacts);
     let classified = crate::failure::classify_session_exit(&held.artifacts).or_else(|| {
@@ -2111,11 +2548,24 @@ fn guest_exit_envelope(
         Some((code, facts)) => (code, json!(facts)),
         None => (ErrorCode::GuestExited, Value::Null),
     };
-    let detail = format!(
-        "GUEST_EXITED: the ART guest for session `{id}` is not alive ({}), so `{verb}` has no \
-         live frame to observe; the cached frame was discarded, not served",
-        describe_exit(exit)
-    );
+    let crash_summary = (code == ErrorCode::AppCrashed)
+        .then(|| crate::failure::crash_summary(&facts))
+        .flatten();
+    let detail = match crash_summary {
+        Some(summary) => format!(
+            "{}: the ART guest for session `{id}` crashed ({}; {}), so `{verb}` has no live \
+             frame to observe; the cached frame was discarded, not served",
+            code.as_str(),
+            describe_exit(exit),
+            summary
+        ),
+        None => format!(
+            "{}: the ART guest for session `{id}` is not alive ({}), so `{verb}` has no \
+             live frame to observe; the cached frame was discarded, not served",
+            code.as_str(),
+            describe_exit(exit)
+        ),
+    };
     let mut details = json!({
         "verb": verb,
         "guest_exit": exit.to_json(),
@@ -2131,6 +2581,9 @@ fn guest_exit_envelope(
         })),
         "launch_hint": "call acos_launch with this session id to start a fresh guest",
     });
+    if let Some(crash) = crate::failure::crash_record(&details["session_exit"]) {
+        details["crash"] = crash;
+    }
     if let Some(doc) = exit_doc.as_ref() {
         if let Some(error_logs) = doc
             .get("error_logs")
@@ -2160,12 +2613,20 @@ fn guest_exit_envelope(
             details["stderr_tail"] = Value::Array(stderr_tail.clone());
         }
     }
-    with_hint(
-        art_failure(request_id, Some(id), held.trust, code, detail, details),
+    let hint = if code == ErrorCode::AppCrashed {
+        "The app process crashed (uncaught exception or native signal). Read error.message \
+         and details.crash (exception, message, stack, root_cause); `acos_logs` still serves \
+         the persisted logcat and crash record after death (`live:false`). `acos_launch` on \
+         this session id relaunches a fresh guest (the dead session's frame is never returned)."
+    } else {
         "The guest process ended. `acos_launch` on this session id relaunches a fresh guest \
          (it never returns the dead session's frame). Read details.session_exit / \
          details.error_logs / details.unsupported_apis / details.guest_exit and the session's \
-         logcat before retrying the same app.",
+         logcat before retrying the same app."
+    };
+    with_hint(
+        art_failure(request_id, Some(id), held.trust, code, detail, details),
+        hint,
     )
 }
 
@@ -2196,7 +2657,7 @@ fn evidence_for(tool: &str) -> &'static str {
     match tool {
         "acos_observe" | "acos_screenshot" => EVIDENCE_HOST_PIXEL,
         "acos_observe_tree" | "acos_assert" => EVIDENCE_GUEST_ASSERTED,
-        "acos_annotations" => EVIDENCE_NO_GUEST,
+        "acos_annotations" | "acos_files" => EVIDENCE_NO_GUEST,
         _ => EVIDENCE_HOST_PIXEL,
     }
 }
@@ -2208,8 +2669,10 @@ fn capabilities_for(tool: &str) -> Vec<&'static str> {
         "acos_tap" | "acos_text" | "acos_key" | "acos_swipe" | "acos_action" => vec!["input"],
         "acos_logs" => vec!["logs"],
         "acos_reset" => vec!["reset"],
+        "acos_files" => vec!["app.files"],
         "acos_status" => vec!["lifecycle"],
         "acos_annotations" => vec!["annotations"],
+        "acos_record" => vec!["recording"],
         _ => Vec::new(),
     }
 }
@@ -2296,7 +2759,7 @@ fn label_timing(result: &mut Value, session: &ArtSession, tool: &str, started: s
                  acos-art round trip and the host-side absorb",
     });
     match tool {
-        "acos_tap" | "acos_text" | "acos_key" | "acos_action" => {
+        "acos_tap" | "acos_text" | "acos_key" | "acos_swipe" | "acos_action" => {
             if let Some(input) = session.last_input_timing() {
                 let mut input_json = input.to_json();
                 // P1: copy the guest's settle block into `timing.input` as
@@ -2414,12 +2877,14 @@ fn launch_reply(
     session: &mut ArtSession,
     tree: &UiTree,
     fresh_guest: bool,
+    reused_live_session: bool,
+    restarted_on_live_session: bool,
+    restarted_finished_task: bool,
     replaced_guest: Option<Value>,
     started: std::time::Instant,
     args: &Value,
 ) -> Envelope {
-    let (tree_value, max_nodes, node_count, truncated, tree_path, next_cursor) =
-        shaped_tree(&held.artifacts, tree, 2000, args);
+    let shaped = shaped_tree(&held.artifacts, tree, 2000, args);
     // SERVELEAK2/F3: this launch now owns the id. A client that launched the
     // session earlier keeps its old token and can see that its guest was
     // replaced (see `SessionBackend::shutdown`).
@@ -2428,7 +2893,10 @@ fn launch_reply(
         "session_id": id,
         "session_token": session_token,
         "launched": true,
-        "relaunch": !fresh_guest,
+        "relaunch": restarted_on_live_session,
+        "reused_live_session": reused_live_session,
+        "restarted_finished_task": restarted_finished_task,
+        "data_preserved": restarted_on_live_session,
         "replaced_guest": replaced_guest,
         "activity": session.activity(),
         "apk": held.apk.display().to_string(),
@@ -2438,12 +2906,17 @@ fn launch_reply(
             .to_string(),
         "stage_reached": "first_frame",
         "isolation": if fresh_guest { "fresh-guest-process" } else { "live-session" },
-        "tree": tree_value,
-        "tree_max_nodes": max_nodes,
-        "tree_node_count": node_count,
-        "tree_truncated": truncated,
-        "tree_path": tree_path,
-        "tree_next_cursor": next_cursor,
+        "tree": shaped.view,
+        "tree_shaped": true,
+        "tree_max_nodes": shaped.max_nodes,
+        "tree_node_count": shaped.node_count,
+        "tree_truncated": shaped.truncated,
+        "tree_complete": shaped.complete,
+        "tree_truncated_by": shaped.truncated_by,
+        "tree_guest_truncated": shaped.guest_truncated,
+        "tree_max_nodes_truncated": shaped.max_nodes_truncated,
+        "tree_path": shaped.tree_path,
+        "tree_next_cursor": shaped.next_cursor,
         "events": [],
         // FB5: `ms` is the time from launch start to when this rung's evidence
         // was **observed** — not a guess. `acos-art`'s ready line proves
@@ -2466,13 +2939,25 @@ fn launch_reply(
     if let Some(name) = held.device_name() {
         result["device_name"] = json!(name);
     }
+    if restarted_finished_task {
+        result["note"] = json!(
+            "the previous task had finished; the guest was restarted with app-data preserved"
+        );
+    }
     label_meta(&mut result, ENGINE_ART, held.trust, EVIDENCE_HOST_PIXEL);
     // ZPROD3: a session that really runs a zygote child says so, with the facts
     // the keeper acked. With the flag off `merge_zygote_fields` changes nothing,
     // so the launch reply is unchanged byte for byte.
     merge_zygote_fields(&mut result, session);
     result["animations"] = json!(session.animations());
+    result["theme"] = json!(session.theme());
     result["insets"] = json!(session.insets());
+    if session.webview_attached() && session.theme() == "dark" {
+        result["webview_css_color_scheme"] = json!("unchanged");
+        result["fidelity_note"] = json!(
+            "WebView CSS prefers-color-scheme is not changed by ACOS theme control: the host-shared Chromium broker has no theme channel; pages using prefers-color-scheme keep the broker default. Android framework resources (-night) and uiMode are changed."
+        );
+    }
     // ADR-0029 item 4: the attached modules and their fidelity, as the
     // launcher's ready line reported them.
     result["modules"] = json!(session.modules());
@@ -2532,6 +3017,9 @@ fn launch_reply(
         }
     }
     label_timing(&mut result, session, "acos_launch", started);
+    if args.get("full").and_then(Value::as_bool).unwrap_or(false) {
+        result["full_tree"] = json!(true);
+    }
     // FB2: a window whose content never mounted is **not** a launch pass. The
     // placeholder label above was the evidence `acos_launch` used to publish as
     // `pass` / `first_frame` (feedback: launch `pass`, `first_frame`, 9 nodes,
@@ -2597,17 +3085,18 @@ fn launch_reply(
             ProtocolBackend::AcosNative,
             Fidelity::ArtReference,
             error,
-            Metrics::wall_ms(0),
+            Metrics::wall_ms(started.elapsed().as_millis() as u64),
         )
         .with_session_id(id.to_string())
         .with_value_result(result)
         .with_capabilities(["apk.inspect", "lifecycle", "ui.frame", "ui.tree"]);
     }
+    lean_launch_result(&mut result, verbose_requested(args).unwrap_or(false));
     Envelope::pass(
         request_id,
         ProtocolBackend::AcosNative,
         Fidelity::ArtReference,
-        Metrics::wall_ms(0),
+        Metrics::wall_ms(started.elapsed().as_millis() as u64),
     )
     .with_session_id(id.to_string())
     .with_value_result(result)
@@ -2781,6 +3270,7 @@ fn screenshot_request(args: &Value) -> Result<ScreenshotRequest, BackendError> {
             Ok(ScreenshotRequest::None)
         }
         Some(Value::String(path)) if !path.trim().is_empty() => {
+            let path = screenshot_path(path)?;
             Ok(ScreenshotRequest::Path(PathBuf::from(path)))
         }
         Some(other) => Err(BackendError::Error {
@@ -2791,6 +3281,39 @@ fn screenshot_request(args: &Value) -> Result<ScreenshotRequest, BackendError> {
             ),
         }),
     }
+}
+
+fn screenshot_path(raw: &str) -> Result<&str, BackendError> {
+    let trimmed = raw.trim();
+    let Some(first) = trimmed.chars().next() else {
+        return Err(BackendError::Error {
+            code: ErrorCode::InvalidArgument,
+            detail: "`screenshot` path must not be empty".to_string(),
+        });
+    };
+    if first == '"' || first == '\'' {
+        if trimmed.len() < 2 || trimmed.chars().last() != Some(first) {
+            return Err(BackendError::Error {
+                code: ErrorCode::InvalidArgument,
+                detail: "`screenshot` path has an unbalanced surrounding quote".to_string(),
+            });
+        }
+        let inner = &trimmed[first.len_utf8()..trimmed.len() - first.len_utf8()];
+        if inner.trim().is_empty() {
+            return Err(BackendError::Error {
+                code: ErrorCode::InvalidArgument,
+                detail: "`screenshot` path must not be empty".to_string(),
+            });
+        }
+        return Ok(inner);
+    }
+    if matches!(trimmed.chars().last(), Some('"') | Some('\'')) {
+        return Err(BackendError::Error {
+            code: ErrorCode::InvalidArgument,
+            detail: "`screenshot` path has an unbalanced surrounding quote".to_string(),
+        });
+    }
+    Ok(trimmed)
 }
 
 /// `png: true` is the documented shorthand for "write this frame's PNG"
@@ -3236,8 +3759,7 @@ fn observe_tree(
     let tree =
         session.tree_with_settle_pixels(settle, !matches!(screenshot, ScreenshotRequest::None))?;
     let t_tree = m5_now_us();
-    let (tree_value, max_nodes, node_count, truncated, tree_path, next_cursor) =
-        shaped_tree(artifacts, &tree, max_nodes, args);
+    let shaped = shaped_tree(artifacts, &tree, max_nodes, args);
     let t_end = m5_now_us();
     if p3_enabled() {
         p3_trace(
@@ -3249,8 +3771,8 @@ fn observe_tree(
                 "engine_us={} tree_json_us={} nodes={} tree_bytes={}",
                 t_tree.saturating_sub(t_begin),
                 t_end.saturating_sub(t_tree),
-                node_count,
-                serde_json::to_vec(&tree_value)
+                shaped.node_count,
+                serde_json::to_vec(&shaped.view)
                     .map(|v| v.len())
                     .unwrap_or(0)
             ),
@@ -3263,14 +3785,27 @@ fn observe_tree(
         "display": {"w": display_w, "h": display_h},
         "stage_reached": "first_frame",
         "windows": distinct_windows(&tree),
-        "truncated": truncated,
-        "max_nodes": max_nodes,
-        "node_count": node_count,
-        "tree": tree_value,
-        "tree_path": tree_path,
-        "tree_next_cursor": next_cursor,
+        "truncated": shaped.truncated,
+        "tree_complete": shaped.complete,
+        "tree_truncated_by": shaped.truncated_by,
+        "tree_guest_truncated": shaped.guest_truncated,
+        "tree_max_nodes_truncated": shaped.max_nodes_truncated,
+        "max_nodes": shaped.max_nodes,
+        "node_count": shaped.node_count,
+        "tree": shaped.view,
+        "tree_shaped": true,
+        "tree_path": shaped.tree_path,
+        "tree_next_cursor": shaped.next_cursor,
         "settle": session.last_tree_settle().cloned(),
     });
+    if args.get("full").and_then(Value::as_bool).unwrap_or(false)
+        || args
+            .get("full_tree")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    {
+        result["full_tree"] = json!(true);
+    }
     // FB2: the screenshot is of *this* bound frame, and its `display_origin`
     // says how a PNG pixel maps to a tree bound.
     attach_screenshot(
@@ -3336,25 +3871,66 @@ fn observe(
             },
         });
         if want_tree || want_text {
-            let (tree_value, max_nodes, node_count, truncated, tree_path, next_cursor) =
-                shaped_tree(artifacts, &tree, 2000, args);
-            result["tree"] = tree_value;
-            result["truncated"] = json!(truncated);
-            result["node_count"] = json!(node_count);
-            result["tree_max_nodes"] = json!(max_nodes);
-            result["tree_path"] = json!(tree_path);
-            result["tree_next_cursor"] = json!(next_cursor);
-            if want_text {
-                let (_, _, _, full_tree) = tree_json(&tree, 2000);
-                let cursor = args.get("cursor").and_then(Value::as_u64).unwrap_or(0) as usize;
-                let (text, total, text_next) =
-                    reply::compact_text(&full_tree, cursor, reply::DEFAULT_PAGE_SIZE);
+            let max_nodes = args
+                .get("max_nodes")
+                .and_then(Value::as_u64)
+                .unwrap_or(2000) as usize;
+            let shaped = shaped_tree(artifacts, &tree, max_nodes, args);
+            let text_reply = if want_text {
+                if shaped
+                    .view
+                    .get("compact")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                {
+                    let page_nodes = shaped
+                        .view
+                        .get("nodes")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    Some((
+                        reply::compact_page_text(page_nodes),
+                        shaped.node_count,
+                        shaped.next_cursor,
+                    ))
+                } else {
+                    let full_tree = tree_json_full(&tree);
+                    let cursor =
+                        args.get("cursor").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let (text, total, text_next) =
+                        reply::compact_text(&full_tree, cursor, reply::DEFAULT_PAGE_SIZE);
+                    Some((text, total, text_next))
+                }
+            } else {
+                None
+            };
+            result["tree"] = shaped.view;
+            result["tree_shaped"] = json!(true);
+            result["truncated"] = json!(shaped.truncated);
+            result["tree_complete"] = json!(shaped.complete);
+            result["tree_truncated_by"] = json!(shaped.truncated_by);
+            result["tree_guest_truncated"] = json!(shaped.guest_truncated);
+            result["tree_max_nodes_truncated"] = json!(shaped.max_nodes_truncated);
+            result["node_count"] = json!(shaped.node_count);
+            result["tree_max_nodes"] = json!(shaped.max_nodes);
+            result["tree_path"] = json!(shaped.tree_path);
+            result["tree_next_cursor"] = json!(shaped.next_cursor);
+            if let Some((text, total, text_next)) = text_reply {
                 result["text"] = json!(text);
                 result["text_node_count"] = json!(total);
                 result["text_next_cursor"] = json!(text_next);
             }
         }
         result["settle"] = session.last_tree_settle().cloned().unwrap_or(Value::Null);
+        if args.get("full").and_then(Value::as_bool).unwrap_or(false)
+            || args
+                .get("full_tree")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        {
+            result["full_tree"] = json!(true);
+        }
         // FB2: `screenshot` used to be silently ignored on the tree path (the
         // agent got a tree, no file, no error). It is honoured here on the same
         // bound frame.
@@ -3420,11 +3996,12 @@ fn observe(
 fn tap(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError> {
     let settle = requested_settle_or(args, session.default_verb_settle())?;
     // FB3: the reply describes what the action changed (default on).
-    session.set_diff_requested(diff_requested(args)?);
+    let diff = diff_mode(args)?;
+    session.set_diff_requested(diff.requests_diff());
     // SE1: reject an unverifiable pass before the input is injected.
     reject_expect_change_without_pixel_evidence(args)?;
     reject_expect_change_for_settle(args, settle)?;
-    let result = if let Some((selector, describe)) = args_selector(args) {
+    let result = if let Some((selector, describe)) = args_selector(args)? {
         // Input resolution, not evidence resolution: a `text` selector reaches
         // the platform's accessible name (text, else content description among
         // nodes the user can see) -- see `UiTree::find_input_target`. An
@@ -3441,7 +4018,7 @@ fn tap(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError> {
         // the same geometry `tap_point` came from; no extra traversal.
         let target =
             acos_protocol::ui::tap_target_json(Some(&describe), Some(&target), Some(&tree), x, y);
-        input_result(session, "tap", target)
+        input_result(session, "tap", target, diff)
     } else {
         let (Some(x), Some(y)) = (
             args.get("x").and_then(Value::as_i64),
@@ -3461,7 +4038,99 @@ fn tap(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError> {
         session.tap(x as i32, y as i32)?;
         let target =
             acos_protocol::ui::tap_target_json(None, None, tree.as_ref(), x as i32, y as i32);
-        input_result(session, "tap", target)
+        input_result(session, "tap", target, diff)
+    };
+    check_expect_change(args, session, &result)?;
+    Ok(result)
+}
+
+fn long_press(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError> {
+    let settle = requested_settle_or(args, session.default_verb_settle())?;
+    let diff = diff_mode(args)?;
+    session.set_diff_requested(diff.requests_diff());
+    reject_expect_change_without_pixel_evidence(args)?;
+    reject_expect_change_for_settle(args, settle)?;
+    let duration_ms = match args.get("duration_ms") {
+        None | Some(Value::Null) => 600,
+        Some(Value::Number(number)) => match number.as_u64() {
+            Some(ms) if (1..=30_000).contains(&ms) => ms,
+            Some(_) | None => {
+                return Err(BackendError::Protocol {
+                    code: ErrorCode::InvalidArgument,
+                    detail: "invalid argument `duration_ms`: must be an integer in 1..=30000"
+                        .to_string(),
+                    hint: Some("Pass a positive hold duration in milliseconds (1..=30000).".to_string()),
+                    details: Some(json!({"field": "duration_ms", "reason": "must be in 1..=30000"})),
+                })
+            }
+        },
+        Some(other) => {
+            return Err(BackendError::Protocol {
+                code: ErrorCode::InvalidArgument,
+                detail: format!("invalid argument `duration_ms`: must be an integer (got {other})"),
+                hint: None,
+                details: Some(json!({"field": "duration_ms", "reason": "must be a positive integer"})),
+            })
+        }
+    };
+    let has_selector = args.get("selector").is_some_and(|value| !value.is_null())
+        || ["id", "content_desc", "text"].iter().any(|key| {
+            args.get(*key)
+                .and_then(Value::as_str)
+                .is_some()
+        });
+    let has_point = args.get("x").is_some_and(|value| !value.is_null())
+        || args.get("y").is_some_and(|value| !value.is_null());
+    if has_selector && has_point {
+        return Err(BackendError::Protocol {
+            code: ErrorCode::InvalidArgument,
+            detail: "long_press accepts `selector` or `x`/`y`, not both".to_string(),
+            hint: Some("Pass a selector or explicit x and y, never both.".to_string()),
+            details: Some(json!({"field": "selector", "reason": "selector and x/y are mutually exclusive"})),
+        });
+    }
+    let nested_selector = match args.get("selector") {
+        Some(value) if !value.is_null() => Some(
+            serde_json::from_value::<Selector>(value.clone()).map_err(|error| BackendError::Protocol {
+                code: ErrorCode::InvalidArgument,
+                detail: format!("invalid argument `selector`: {error}"),
+                hint: Some("Pass a selector object with `id`, `text` or `content_desc`.".to_string()),
+                details: Some(json!({"field": "selector", "reason": error.to_string()})),
+            })?,
+        ),
+        _ => None,
+    };
+    let selected = nested_selector
+        .map(|selector| {
+            let describe = args.get("selector").cloned().unwrap_or_else(|| json!({}));
+            (selector, describe)
+        })
+        .or(args_selector(args)?);
+    let result = if let Some((selector, describe)) = selected {
+        let tree = session.ensure_bound_tree()?;
+        let target = resolve_input_node_in(&tree, &selector, &describe)?;
+        session.set_settle_mode(settle);
+        session.begin_input();
+        let (x, y) = target.tap_point();
+        session.long_press(x, y, duration_ms)?;
+        let target = acos_protocol::ui::tap_target_json(Some(&describe), Some(&target), Some(&tree), x, y);
+        input_result(session, "long_press", target, diff)
+    } else {
+        let (Some(x), Some(y)) = (
+            args.get("x").and_then(Value::as_i64),
+            args.get("y").and_then(Value::as_i64),
+        ) else {
+            return Err(BackendError::Failed {
+                code: ErrorCode::InvalidArgument,
+                detail: "acos_action long_press needs a selector (`id`, `text`, `content_desc`) or both `x` and `y`".to_string(),
+            });
+        };
+        let tree = session.bound_tree();
+        session.set_settle_mode(settle);
+        session.begin_input();
+        session.long_press(x as i32, y as i32, duration_ms)?;
+        let target = acos_protocol::ui::tap_target_json(None, None, tree.as_ref(), x as i32, y as i32);
+        input_result(session, "long_press", target, diff)
     };
     check_expect_change(args, session, &result)?;
     Ok(result)
@@ -3480,49 +4149,50 @@ fn tap(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError> {
 /// naming the attempts and the last tree's texts.
 fn swipe(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError> {
     let settle = requested_settle_or(args, session.default_verb_settle())?;
-    session.set_diff_requested(diff_requested(args)?);
+    let diff = diff_mode(args)?;
+    session.set_diff_requested(diff.requests_diff());
     reject_expect_change_without_pixel_evidence(args)?;
     reject_expect_change_for_settle(args, settle)?;
     let (from, to, duration_ms) = swipe_points(session, args)?;
     let fling = fling_requested(args);
-    let Some(until) = args.get("until").filter(|value| !value.is_null()) else {
+    let result = if let Some(until) = args.get("until").filter(|value| !value.is_null()) {
+        if settle == "fast" {
+            return Err(BackendError::Failed {
+                code: ErrorCode::InvalidArgument,
+                detail: format!(
+                    "`until` needs a settled observation (`strict` or `content`) so a found node \
+                     is backed by a settled observation; `settle: {settle}` cannot prove that"
+                ),
+            });
+        }
+        let (selector, describe) = selector_of(until)?.ok_or_else(|| BackendError::Failed {
+            code: ErrorCode::InvalidArgument,
+            detail: "`until` needs a selector (`id`, `content_desc` or `text`)".to_string(),
+        })?;
+        let max_attempts = args
+            .get("max_attempts")
+            .and_then(Value::as_u64)
+            .unwrap_or(if fling { 10 } else { 6 })
+            .clamp(1, 50) as usize;
+        session.set_settle_mode(settle);
+        session.begin_input();
+        let report = session.scroll_until(&selector, from, to, duration_ms, fling, max_attempts)?;
+        let mut result = input_result(session, "swipe", Value::Null, diff);
+        result["until"] = json!({
+            "selector": describe,
+            "found": true,
+            "attempts": report.attempts,
+            "frame_seq": report.frame_seq,
+            "settle": settle,
+        });
+        result
+    } else {
         session.set_settle_mode(settle);
         session.begin_input();
         session.swipe(from, to, duration_ms, fling)?;
-        return Ok(input_result(session, "swipe", Value::Null));
+        input_result(session, "swipe", Value::Null, diff)
     };
-    // A repeated search needs every observation to be settled (`strict` or
-    // `content`), and the selector's visibility is checked on the fresh tree
-    // each attempt took. `fast` is navigation-only and cannot prove settled state.
-    if settle == "fast" {
-        return Err(BackendError::Failed {
-            code: ErrorCode::InvalidArgument,
-            detail: format!(
-                "`until` needs a settled observation (`strict` or `content`) so a found node \
-                 is backed by a settled observation; `settle: {settle}` cannot prove that"
-            ),
-        });
-    }
-    let (selector, describe) = selector_of(until).ok_or_else(|| BackendError::Failed {
-        code: ErrorCode::InvalidArgument,
-        detail: "`until` needs a selector (`id`, `content_desc` or `text`)".to_string(),
-    })?;
-    let max_attempts = args
-        .get("max_attempts")
-        .and_then(Value::as_u64)
-        .unwrap_or(if fling { 10 } else { 6 })
-        .clamp(1, 50) as usize;
-    session.set_settle_mode(settle);
-    session.begin_input();
-    let report = session.scroll_until(&selector, from, to, duration_ms, fling, max_attempts)?;
-    let mut result = input_result(session, "swipe", Value::Null);
-    result["until"] = json!({
-        "selector": describe,
-        "found": true,
-        "attempts": report.attempts,
-        "frame_seq": report.frame_seq,
-        "settle": settle,
-    });
+    check_expect_change(args, session, &result)?;
     Ok(result)
 }
 
@@ -3590,18 +4260,53 @@ fn fling_requested(args: &Value) -> bool {
 /// and `text` the accessible-name convenience). `index`, when given, is ANDed
 /// with whichever field was used, so `{"text": "Continue", "index": 1}` is the
 /// escape hatch for a legitimately repeated label.
-fn args_selector(args: &Value) -> Option<(Selector, Value)> {
+fn args_selector(args: &Value) -> Result<Option<(Selector, Value)>, BackendError> {
     selector_of(args)
 }
 
 /// Build a selector from an object's `id` / `content_desc` / `text` (+`index`)
 /// with the JSON that describes it. Shared by an input's own selector and a
 /// `until` search target, so both resolve the same way.
-fn selector_of(args: &Value) -> Option<(Selector, Value)> {
-    let index = args
-        .get("index")
-        .and_then(Value::as_u64)
-        .map(|i| i as usize);
+fn selector_of(args: &Value) -> Result<Option<(Selector, Value)>, BackendError> {
+    let index = match args.get("index") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(number)) => match number.as_u64() {
+            Some(value) => Some(value as usize),
+            None => {
+                return Err(BackendError::Failed {
+                    code: ErrorCode::InvalidArgument,
+                    detail: format!(
+                        "`index` must be a non-negative integer (got {number})"
+                    ),
+                })
+            }
+        },
+        Some(other) => {
+            return Err(BackendError::Failed {
+                code: ErrorCode::InvalidArgument,
+                detail: format!(
+                    "`index` must be a non-negative integer (got {other})"
+                ),
+            })
+        }
+    };
+    let bounds = match args.get("bounds") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.parse::<acos_protocol::ui::Bounds>().map_err(
+            |error| BackendError::Failed {
+                code: ErrorCode::InvalidArgument,
+                detail: format!("`bounds` {error}"),
+            },
+        )?),
+        Some(other) => {
+            return Err(BackendError::Failed {
+                code: ErrorCode::InvalidArgument,
+                detail: format!(
+                    "`bounds` must be the string `[left,top][right,bottom]` (got {other})"
+                ),
+            })
+        }
+    };
     let mut selector = if let Some(id) = args.get("id").and_then(Value::as_str) {
         Selector::by_id(id)
     } else if let Some(desc) = args.get("content_desc").and_then(Value::as_str) {
@@ -3609,11 +4314,15 @@ fn selector_of(args: &Value) -> Option<(Selector, Value)> {
             content_desc: Some(acos_protocol::ui::TextMatch::exact(desc)),
             ..Selector::default()
         }
-    } else {
-        let text = args.get("text").and_then(Value::as_str)?;
+    } else if let Some(text) = args.get("text").and_then(Value::as_str) {
         Selector::by_text(text)
+    } else if bounds.is_some() {
+        Selector::default()
+    } else {
+        return Ok(None);
     };
     selector.index = index;
+    selector.bounds = bounds;
     let mut describe = json!({});
     let map = describe.as_object_mut().expect("object");
     if let Some(id) = selector.id.clone() {
@@ -3625,10 +4334,13 @@ fn selector_of(args: &Value) -> Option<(Selector, Value)> {
     if let Some(desc) = selector.content_desc.as_ref().and_then(|t| t.exact.clone()) {
         map.insert("content_desc".into(), json!(desc));
     }
+    if let Some(bounds) = selector.bounds {
+        map.insert("bounds".into(), json!(bounds.to_string()));
+    }
     if let Some(index) = index {
         map.insert("index".into(), json!(index));
     }
-    Some((selector, describe))
+    Ok(Some((selector, describe)))
 }
 
 /// Resolve a selector to exactly one node the user can see.
@@ -3732,17 +4444,6 @@ fn ambiguous_selector(describe: &Value, candidates: &[&UiNode]) -> BackendError 
     }
 }
 
-/// The node the typed text lands in, by the tree's own evidence: the visible node
-/// that reports `focused`. `None` means the tree names no focused field, so the
-/// target is unknown. No other node is ever substituted: a screen can show an
-/// unfocused credential field next to the one being typed into, and reporting
-/// it as the target would be wrong evidence.
-fn focused_input_node(tree: &UiTree) -> Option<&UiNode> {
-    tree.all_nodes()
-        .into_iter()
-        .find(|node| node.visible && node.focused)
-}
-
 /// The reply's echo decision for `acos_text`: the node the input went to (as the
 /// tree shows it) and, when the typed characters must be withheld, why.
 struct EchoDecision<'a> {
@@ -3757,7 +4458,7 @@ struct EchoDecision<'a> {
 /// - no focused node at all (target unknown) masks, never a guess.
 /// Only a focused, non-password node is echoed.
 fn echo_decision(tree: &UiTree, forced: bool) -> EchoDecision<'_> {
-    let node = focused_input_node(tree);
+    let node = acos_protocol::ui::focused_input_node(tree);
     let mask_reason = if forced {
         Some("requested with mask: true")
     } else {
@@ -3815,49 +4516,185 @@ fn input_target(text: &str, decision: &EchoDecision<'_>) -> Value {
     }
 }
 
-fn type_text(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError> {
-    let settle = requested_settle_or(args, session.default_verb_settle())?;
-    session.set_diff_requested(diff_requested(args)?);
-    reject_expect_change_for_settle(args, settle)?;
-    let Some(text) = args.get("text").and_then(Value::as_str) else {
-        return Err(BackendError::Failed {
+fn clear_requested(args: &Value) -> Result<bool, BackendError> {
+    match args.get("clear") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(other) => Err(BackendError::Protocol {
             code: ErrorCode::InvalidArgument,
-            detail: "acos_text needs a string `text`".to_string(),
-        });
+            detail: format!("invalid argument `clear`: must be a boolean (got {other})"),
+            hint: None,
+            details: Some(json!({"field": "clear", "reason": "must be a boolean"})),
+        }),
+    }
+}
+
+fn secret_file_input(args: &Value) -> bool {
+    args.get("from_file").is_some_and(|value| !value.is_null())
+        || args
+            .get("action")
+            .and_then(Value::as_object)
+            .and_then(|action| action.get("from_file"))
+            .is_some_and(|value| !value.is_null())
+}
+
+fn type_text(
+    session: &mut ArtSession,
+    args: &Value,
+    allowed_roots: &[PathBuf],
+) -> Result<Value, BackendError> {
+    let settle = requested_settle_or(args, session.default_verb_settle())?;
+    let diff = diff_mode(args)?;
+    session.set_diff_requested(diff.requests_diff());
+    reject_expect_change_for_settle(args, settle)?;
+    let clear = clear_requested(args)?;
+    let secret = secret_file_input(args);
+    let text = if let Some(raw) = args.get("from_file").filter(|value| !value.is_null()) {
+        if clear {
+            return Err(BackendError::Protocol {
+                code: ErrorCode::InvalidArgument,
+                detail: "invalid argument `from_file`: cannot be combined with `clear`".to_string(),
+                hint: None,
+                details: Some(json!({"field": "from_file", "reason": "cannot be combined with clear"})),
+            });
+        }
+        if args.get("text").is_some() {
+            return Err(BackendError::Protocol {
+                code: ErrorCode::InvalidArgument,
+                detail: "invalid argument `from_file`: cannot be combined with `text`".to_string(),
+                hint: None,
+                details: Some(json!({"field": "from_file", "reason": "cannot be combined with text"})),
+            });
+        }
+        let Some(raw) = raw.as_str() else {
+            return Err(BackendError::Protocol {
+                code: ErrorCode::InvalidArgument,
+                detail: "invalid argument `from_file`: must be a string".to_string(),
+                hint: None,
+                details: Some(json!({"field": "from_file", "reason": "must be a string"})),
+            });
+        };
+        let contents = acos_mcp::safety::read_text_file(raw, allowed_roots).map_err(|reason| {
+            let code = if reason.contains("outside the allowed roots") {
+                ErrorCode::UnsafePath
+            } else {
+                ErrorCode::InvalidArgument
+            };
+            BackendError::Protocol {
+                code,
+                detail: format!("invalid argument `from_file`: {reason}"),
+                hint: None,
+                details: Some(json!({"field": "from_file", "reason": reason})),
+            }
+        })?;
+        if contents.is_empty() {
+            return Err(BackendError::Protocol {
+                code: ErrorCode::InvalidArgument,
+                detail: "invalid argument `from_file`: the file is empty".to_string(),
+                hint: None,
+                details: Some(json!({"field": "from_file", "reason": "must not be empty"})),
+            });
+        }
+        Some(contents)
+    } else {
+        match args.get("text") {
+            None | Some(Value::Null) if clear => None,
+            Some(Value::String(value)) if value.is_empty() && clear => None,
+            Some(Value::String(value)) if value.is_empty() => {
+                return Err(BackendError::Protocol {
+                    code: ErrorCode::InvalidArgument,
+                    detail: "invalid argument `text`: must not be empty".to_string(),
+                    hint: Some("Pass at least one character to type; an empty text action is a caller error.".to_string()),
+                    details: Some(json!({"field": "text", "reason": "must not be empty"})),
+                })
+            }
+            Some(Value::String(value)) => Some(value.clone()),
+            Some(_) => {
+                return Err(BackendError::Protocol {
+                    code: ErrorCode::InvalidArgument,
+                    detail: "invalid argument `text`: must be a string".to_string(),
+                    hint: None,
+                    details: Some(json!({"field": "text", "reason": "must be a string"})),
+                })
+            }
+            None => {
+                return Err(BackendError::Protocol {
+                    code: ErrorCode::InvalidArgument,
+                    detail: "invalid argument `text`: acos_text needs `text`, `from_file`, or `clear: true`".to_string(),
+                    hint: None,
+                    details: Some(json!({"field": "text", "reason": "must be a string"})),
+                })
+            }
+        }
     };
-    // Typing is the *same* path the scenario `type` step takes: the guest's
-    // `type_text` command drives the focused editor through the real input
-    // connection (or its virtual-keyboard fallback), and the settle decides what
-    // changed. The live channel used to refuse before trying whenever no node
-    // ended in `EditText`, which is every React Native `TextInput` (obfuscated
-    // class, placeholder as its text), so an agent could launch RefApp, focus the
-    // search field and still be told `text.input` does not exist. Parity is the
-    // fix: inject, then judge the settled result.
-    //
-    // The tree still matters for one thing: a password field must not echo the
-    // typed characters anywhere.
     let tree = session.ensure_bound_tree()?;
-    let decision = echo_decision(&tree, mask_requested(args)?);
+    let forced_mask = mask_requested(args)? || secret;
+    let decision = echo_decision(&tree, forced_mask);
     session.set_settle_mode(settle);
     session.begin_input();
-    session.type_text(text)?;
-    let target = input_target(text, &decision);
-    let result = input_result(session, "text", target);
+    if clear {
+        session.clear_text()?;
+    }
+    if let Some(text) = text.as_deref() {
+        if forced_mask {
+            session.type_text_masked(text)?;
+        } else {
+            session.type_text(text)?;
+        }
+    }
+    let target = if secret {
+        let chars = text.as_deref().map_or(0, |text| text.chars().count());
+        json!({
+            "masked": true,
+            "text_masked": true,
+            "chars": chars,
+            "reason": "typed from `from_file`: the text is never echoed",
+        })
+    } else {
+        input_target(text.as_deref().unwrap_or(""), &decision)
+    };
+    let mut result = input_result(session, "text", target, diff);
+    if secret {
+        if let Some(object) = result.as_object_mut() {
+            object.remove("changes");
+        }
+    }
+    let post_tree = session.bound_tree();
+    let focused_after = post_tree
+        .as_ref()
+        .and_then(acos_protocol::ui::focused_input_node);
+    if let Some(delivery) = session.last_input_delivery() {
+        if acos_verify::backend::unhandled_without_focus(&delivery, focused_after) {
+            return Err(acos_verify::backend::unhandled_without_focus_error(
+                "text",
+                &delivery,
+                focused_after,
+            ));
+        }
+    }
     check_expect_change(args, session, &result)?;
     Ok(result)
 }
 
 fn key(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError> {
     let settle = requested_settle_or(args, session.default_verb_settle())?;
-    session.set_diff_requested(diff_requested(args)?);
+    let diff = diff_mode(args)?;
+    session.set_diff_requested(diff.requests_diff());
     reject_expect_change_for_settle(args, settle)?;
     let code = args.get("code").cloned().unwrap_or(Value::Null);
     let value = if let Some(name) = code.as_str() {
-        let name = name.to_ascii_lowercase();
-        session.set_settle_mode(settle);
-        session.begin_input();
-        session.key(&name)?;
-        json!({"key": name})
+        if let Ok(numeric) = name.trim().parse::<i32>() {
+            session.set_settle_mode(settle);
+            session.begin_input();
+            session.key_code_i32(numeric)?;
+            json!({"code": numeric})
+        } else {
+            let name = name.to_ascii_lowercase();
+            session.set_settle_mode(settle);
+            session.begin_input();
+            session.key(&name)?;
+            json!({"key": name})
+        }
     } else if let Some(code) = code.as_i64() {
         session.set_settle_mode(settle);
         session.begin_input();
@@ -3870,12 +4707,16 @@ fn key(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError> {
              (enter, back, tab, ...)",
         ));
     };
-    let result = input_result(session, "key", value);
+    let result = input_result(session, "key", value, diff);
     check_expect_change(args, session, &result)?;
     Ok(result)
 }
 
-fn action(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError> {
+fn action(
+    session: &mut ArtSession,
+    args: &Value,
+    allowed_roots: &[PathBuf],
+) -> Result<Value, BackendError> {
     let mut action = args.get("action").cloned().unwrap_or(Value::Null);
     // A top-level `settle` applies to the inner input verb as well.
     if let (Some(settle), Some(object)) = (args.get("settle"), action.as_object_mut()) {
@@ -3895,12 +4736,26 @@ fn action(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError>
     match kind {
         "tap" => tap(session, &action),
         "key" => key(session, &action),
-        "text" => type_text(session, &action),
+        "type" | "text" => {
+            if action.get("selector").is_some_and(|value| !value.is_null()) {
+                return Err(BackendError::Protocol {
+                    code: ErrorCode::InvalidArgument,
+                    detail: "invalid argument `action.selector`: acos_action type does not tap a selector; tap the field first with acos_tap or acos_action tap, then type".to_string(),
+                    hint: Some("Tap the field to focus it first, then send type without `selector`.".to_string()),
+                    details: Some(json!({
+                        "field": "action.selector",
+                        "reason": "not supported on acos_action type; tap the field first",
+                    })),
+                });
+            }
+            type_text(session, &action, allowed_roots)
+        }
         // REL3S: the generic multi-action path reaches the same real gesture.
+        "long_press" => long_press(session, &action),
         "swipe" | "scroll" => swipe(session, &action),
         other => Err(BackendError::unsupported(
             format!("input.{other}"),
-            "acos_action supports tap, key, text, swipe and scroll on the ART engine",
+            "acos_action supports tap, long_press, key, type, text, swipe and scroll on the ART engine",
         )),
     }
 }
@@ -3991,7 +4846,7 @@ fn assert(session: &mut ArtSession, args: &Value, trust: Trust) -> Result<Value,
             });
         }
     }
-    let (selector, describe) = args_selector(args).ok_or_else(|| BackendError::Failed {
+    let (selector, describe) = args_selector(args)?.ok_or_else(|| BackendError::Failed {
         code: ErrorCode::InvalidArgument,
         detail: "acos_assert needs `id`, `content_desc`, or `text` to select the node".to_string(),
     })?;
@@ -4227,11 +5082,7 @@ impl PendingRn {
 
     /// Symbolicate (or recall) the error and put the block into `reply["rn"]`,
     /// within [`RN_LOGS_BUDGET`].
-    fn finish(
-        self,
-        memo: &Mutex<acos_verify::symbolicate::SymbolicationMemo>,
-        reply: &mut Value,
-    ) {
+    fn finish(self, memo: &Mutex<acos_verify::symbolicate::SymbolicationMemo>, reply: &mut Value) {
         self.finish_within(RN_LOGS_BUDGET, memo, reply);
     }
 
@@ -4284,12 +5135,7 @@ impl PendingRn {
     }
 }
 
-fn logs(
-    session: &mut ArtSession,
-    artifacts: &Path,
-    args: &Value,
-) -> Result<(Value, Option<PendingRn>), BackendError> {
-    // Arguments first: an invalid one fails before the guest buffer is read.
+fn log_filter_args(args: &Value) -> Result<(bool, Option<i32>, Option<String>), BackendError> {
     let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
     let requested = args.get("min_priority");
     let explicit_priority = match requested {
@@ -4306,8 +5152,8 @@ fn logs(
                     return Err(BackendError::Error {
                         code: ErrorCode::InvalidArgument,
                         detail: format!(
-                        "min_priority `{text}` is not a logcat priority; use V/D/I/W/E/F or 2..7"
-                    ),
+                            "min_priority `{text}` is not a logcat priority; use V/D/I/W/E/F or 2..7"
+                        ),
                     })
                 }
             }
@@ -4317,6 +5163,15 @@ fn logs(
         .get("tag")
         .and_then(Value::as_str)
         .map(str::to_ascii_lowercase);
+    Ok((all, explicit_priority, tag))
+}
+
+fn logs(
+    session: &mut ArtSession,
+    artifacts: &Path,
+    args: &Value,
+) -> Result<(Value, Option<PendingRn>), BackendError> {
+    let (all, explicit_priority, tag) = log_filter_args(args)?;
     let records = session.logs_since(0)?;
     // METRO4/METRO6: the React Native redbox as data, read from the whole
     // buffer (not the filtered view).
@@ -4339,9 +5194,51 @@ fn logs(
             .display()
             .to_string()
     });
-    let package = session.package().to_string();
-    // An explicit request disables the default package union: the caller asked
-    // for one filter and must get exactly that.
+    let view = build_log_view(
+        all,
+        explicit_priority,
+        tag.as_deref(),
+        session.package(),
+        false,
+        records,
+    );
+    let total = view.total;
+    let matched = view.matched;
+    let reply = json!({
+        "launched": true,
+        "stage_reached": "first_frame",
+        "total": total,
+        "count": matched,
+        "matched": matched,
+        "collapsed": 0,
+        "filter": view.filter,
+        "logs": view.lines,
+        "log_path": log_path,
+        "crash": crash.map(|crash| json!({
+            "exception": crash.exception,
+            "message": crash.message,
+            "fatal": crash.fatal,
+        })),
+        "note": logs_empty_note(total, matched),
+    });
+    Ok((reply, rn))
+}
+
+struct LogView {
+    lines: Vec<Value>,
+    filter: Value,
+    total: usize,
+    matched: usize,
+}
+
+fn build_log_view(
+    all: bool,
+    explicit_priority: Option<i32>,
+    tag: Option<&str>,
+    package: &str,
+    persisted: bool,
+    records: Vec<LogRecord>,
+) -> LogView {
     let default_view = !all && explicit_priority.is_none() && tag.is_none();
     let floor = if all {
         2
@@ -4351,7 +5248,7 @@ fn logs(
     let package_filter = default_view && !package.is_empty();
     let total = records.len();
     let package = if package_filter {
-        Some(package.as_str())
+        Some(package)
     } else {
         None
     };
@@ -4363,7 +5260,7 @@ fn logs(
                 &record.tag,
                 &record.message,
                 floor,
-                tag.as_deref(),
+                tag,
                 package,
             )
         })
@@ -4397,34 +5294,25 @@ fn logs(
             })
         })
         .collect();
-    let reply = json!({
-        "launched": true,
-        "stage_reached": "first_frame",
-        "total": total,
-        "count": records.len(),
-        "collapsed": 0,
-        "filter": {
+    let note = if default_view {
+        "default view: priority >= W plus records naming the app package; pass \"all\": true (or min_priority \"V\") for the whole buffer"
+    } else if persisted {
+        "explicit filter applied; the persisted logs/logcat.txt keeps every record"
+    } else {
+        "explicit filter applied; the guest buffer and logs/logcat.txt keep every record"
+    };
+    LogView {
+        matched: records.len(),
+        total,
+        lines,
+        filter: json!({
             "min_priority": min_priority,
             "package": if package_filter { json!(package) } else { Value::Null },
             "default_view": default_view,
             "dropped": filtered,
-            "note": if default_view {
-                "default view: priority >= W plus records naming the app package; pass \
-                 \"all\": true (or min_priority \"V\") for the whole buffer"
-            } else {
-                "explicit filter applied; the guest buffer and logs/logcat.txt keep every record"
-            },
-        },
-        "logs": lines,
-        "log_path": log_path,
-        "crash": crash.map(|crash| json!({
-            "exception": crash.exception,
-            "message": crash.message,
-            "fatal": crash.fatal,
-        })),
-        "note": logs_empty_note(total, records.len()),
-    });
-    Ok((reply, rn))
+            "note": note,
+        }),
+    }
 }
 
 fn logs_empty_note(total: usize, matched: usize) -> String {
@@ -4437,6 +5325,193 @@ fn logs_empty_note(total: usize, matched: usize) -> String {
             "0 of {total} buffered log records matched the active filter; pass \"all\": true (or min_priority \"V\") or inspect logs/logcat.txt for the full buffer"
         )
     }
+}
+
+fn parse_logcat_line(line: &str) -> Option<LogRecord> {
+    let mut rest = line.trim_start();
+    let ts_end = rest.find(char::is_whitespace)?;
+    let timestamp_ms: u64 = rest[..ts_end].parse().ok()?;
+    rest = rest[ts_end..].trim_start();
+    let seq_end = rest.find(char::is_whitespace)?;
+    let seq: u64 = rest[..seq_end].parse().ok()?;
+    rest = rest[seq_end..].trim_start();
+    let level_end = rest.find(char::is_whitespace)?;
+    let token = &rest[..level_end];
+    if token.chars().count() != 1 {
+        return None;
+    }
+    let level = match token {
+        "V" => LogLevel::Verbose,
+        "D" => LogLevel::Debug,
+        "W" => LogLevel::Warn,
+        "E" | "F" => LogLevel::Error,
+        "I" => LogLevel::Info,
+        _ => return None,
+    };
+    rest = rest[level_end..].trim_start_matches(' ');
+    let (tag, message) = rest.split_once(": ").unwrap_or((rest, ""));
+    Some(LogRecord {
+        seq,
+        timestamp_ms,
+        level,
+        tag: tag.to_string(),
+        message: message.to_string(),
+    })
+}
+
+fn parse_logcat_records(text: &str) -> Vec<LogRecord> {
+    let mut records: Vec<LogRecord> = Vec::new();
+    for raw in text.lines() {
+        if raw.starts_with("--------- ") || raw.starts_with("--- logcat mirror truncated") {
+            continue;
+        }
+        if let Some(record) = parse_logcat_line(raw) {
+            records.push(record);
+        } else if let Some(last) = records.last_mut() {
+            last.message.push('\n');
+            last.message.push_str(raw);
+        }
+    }
+    records
+}
+
+fn logcat_has_body(text: &str) -> bool {
+    text.lines().any(|raw| {
+        let trimmed = raw.trim();
+        !trimmed.is_empty()
+            && !raw.starts_with("--------- ")
+            && !raw.starts_with("--- logcat mirror truncated")
+    })
+}
+
+fn dead_logs_read_error(
+    artifacts: &Path,
+    logcat_path: &Path,
+    reason: &str,
+    detail: String,
+    crash: &Value,
+) -> BackendError {
+    BackendError::Protocol {
+        code: ErrorCode::ArtifactsInvalid,
+        detail,
+        hint: Some(format!(
+            "The persisted log evidence at {} is unavailable. The session's runtime artifacts are              under {}; check that logs/logcat.txt exists, is a regular file owned by this user,              and is valid logcat text. Never treat missing evidence as an empty log buffer.",
+            logcat_path.display(),
+            artifacts.display()
+        )),
+        details: Some(json!({
+            "reason": reason,
+            "path": logcat_path.display().to_string(),
+            "live": false,
+            "crash": crash,
+        })),
+    }
+}
+
+fn dead_logs(
+    session: &ArtSession,
+    artifacts: &Path,
+    args: &Value,
+) -> Result<Value, BackendError> {
+    let (all, explicit_priority, tag) = log_filter_args(args)?;
+    let logcat_path = artifacts.join(acos_protocol::artifacts::logcat_file_name());
+    let doc = crate::failure::read_session_exit(artifacts);
+    let facts = doc
+        .as_ref()
+        .map(|doc| crate::failure::session_exit_facts_for(doc, artifacts));
+    let crash = facts.as_ref().and_then(crate::failure::crash_record);
+    let crash_json = crash.clone().unwrap_or(Value::Null);
+    if let Err(error) = flush_logcat_from_final(artifacts) {
+        return Err(dead_logs_read_error(
+            artifacts,
+            &logcat_path,
+            error.reason,
+            error.detail,
+            &crash_json,
+        ));
+    }
+    let text = match crate::failure::read_confined_file(&logcat_path) {
+        Ok(bytes) => String::from_utf8(bytes).map_err(|error| {
+            dead_logs_read_error(
+                artifacts,
+                &logcat_path,
+                "logcat_invalid",
+                format!(
+                    "persisted logcat {} is not valid UTF-8: {error}",
+                    logcat_path.display()
+                ),
+                &crash_json,
+            )
+        })?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(dead_logs_read_error(
+                artifacts,
+                &logcat_path,
+                "logcat_missing",
+                format!(
+                    "persisted logcat {} is missing; the guest died before writing log evidence",
+                    logcat_path.display()
+                ),
+                &crash_json,
+            ))
+        }
+        Err(error) => {
+            return Err(dead_logs_read_error(
+                artifacts,
+                &logcat_path,
+                "logcat_unreadable",
+                format!(
+                    "persisted logcat {} cannot be read: {error}",
+                    logcat_path.display()
+                ),
+                &crash_json,
+            ))
+        }
+    };
+    let records = parse_logcat_records(&text);
+    if records.is_empty() && logcat_has_body(&text) {
+        return Err(dead_logs_read_error(
+            artifacts,
+            &logcat_path,
+            "logcat_invalid",
+            format!(
+                "persisted logcat {} contains no valid logcat records",
+                logcat_path.display()
+            ),
+            &crash_json,
+        ));
+    }
+    let view = build_log_view(
+        all,
+        explicit_priority,
+        tag.as_deref(),
+        session.package(),
+        true,
+        records,
+    );
+    let total = view.total;
+    let matched = view.matched;
+    let log_path = Some(
+        std::fs::canonicalize(&logcat_path)
+            .unwrap_or_else(|_| logcat_path.clone())
+            .display()
+            .to_string(),
+    );
+    Ok(json!({
+        "launched": true,
+        "stage_reached": "first_frame",
+        "live": false,
+        "total": total,
+        "count": matched,
+        "matched": matched,
+        "collapsed": 0,
+        "filter": view.filter,
+        "logs": view.lines,
+        "log_path": log_path,
+        "crash": crash,
+        "session_exit": facts,
+        "note": logs_empty_note(total, matched),
+    }))
 }
 
 /// MPROC1: the session's extra APKs as reply data — the caller's spelling of
@@ -4620,8 +5695,9 @@ fn keep_log_record(
 }
 
 fn status_value(session: &ArtSession) -> Value {
+    let finished = session.task_finished();
     let mut status = json!({
-        "launched": true,
+        "launched": !finished,
         "package": session.package(),
         "activity": session.activity(),
         "guest_pid": session.guest_pid(),
@@ -4631,15 +5707,20 @@ fn status_value(session: &ArtSession) -> Value {
         "live": true,
         "mode": "live",
         "animations": session.animations(),
+        "theme": session.theme(),
         "insets": session.insets(),
         "extra_apks": extra_apks_json(session.extra_apks()),
         "capabilities": {
             "tree": true, "screenshot": true, "tap": true, "tap_text": true,
             "type_text": true, "key": true, "reset": true, "logs": true,
-            "assert": true, "swipe": true, "environment": false,
+            "assert": true, "swipe": true, "environment": true,
         },
         "unsupported": [],
     });
+    if finished {
+        status["reason"] = json!("task_finished");
+        status["task_finished"] = json!(true);
+    }
     merge_zygote_fields(&mut status, session);
     status
 }
@@ -4801,6 +5882,344 @@ fn check_expected_launch_token(
     ))
 }
 
+fn files_invalid(message: impl Into<String>, field: &str, value: Option<Value>) -> BackendError {
+    let message = message.into();
+    let mut details = json!({"field": field});
+    if let Some(value) = value {
+        details["value"] = value;
+    }
+    BackendError::Protocol {
+        code: ErrorCode::InvalidArgument,
+        detail: message,
+        hint: None,
+        details: Some(details),
+    }
+}
+
+fn files_unsafe_path(
+    message: impl Into<String>,
+    field: &str,
+    allowed_roots: &[PathBuf],
+) -> BackendError {
+    BackendError::Protocol {
+        code: ErrorCode::UnsafePath,
+        detail: message.into(),
+        hint: Some(acos_mcp::safety::allowed_roots_hint(allowed_roots)),
+        details: Some(json!({
+            "field": field,
+            "allowed_roots": allowed_roots.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+            "allowed_app_dirs": acos_protocol::APP_DATA_DIRS,
+        })),
+    }
+}
+
+fn files_io(error: std::io::Error, op: &str, raw_path: &str) -> BackendError {
+    let code = match error.raw_os_error() {
+        Some(libc::ELOOP) => ErrorCode::UnsafePath,
+        Some(libc::ENOTEMPTY) | Some(libc::ENOTDIR) => ErrorCode::InvalidArgument,
+        Some(libc::ENOENT) => ErrorCode::ElementNotFound,
+        Some(libc::EEXIST) => ErrorCode::InvalidArgument,
+        Some(libc::EACCES) | Some(libc::EPERM) => ErrorCode::UnsafePath,
+        _ => match error.kind() {
+            std::io::ErrorKind::NotFound => ErrorCode::ElementNotFound,
+            std::io::ErrorKind::AlreadyExists => ErrorCode::InvalidArgument,
+            std::io::ErrorKind::PermissionDenied => ErrorCode::UnsafePath,
+            std::io::ErrorKind::InvalidInput => ErrorCode::InvalidArgument,
+            _ => ErrorCode::RenderIo,
+        },
+    };
+    BackendError::Protocol {
+        code,
+        detail: format!("acos_files {op} `{raw_path}`: {error}"),
+        hint: match error.kind() {
+            std::io::ErrorKind::AlreadyExists => {
+                Some("Pass overwrite:true to replace an existing file.".to_string())
+            }
+            std::io::ErrorKind::PermissionDenied => {
+                Some("Only regular files and empty directories inside the app's data directory are addressable; symlinks and non-empty directories are refused.".to_string())
+            }
+            _ => None,
+        },
+        details: Some(json!({
+            "op": op,
+            "path": raw_path,
+            "os_error": error.raw_os_error(),
+        })),
+    }
+}
+
+fn files_verb(
+    session: &ArtSession,
+    args: &Value,
+    allowed_roots: &[PathBuf],
+) -> Result<Value, BackendError> {
+    let op = match args.get("op").and_then(Value::as_str) {
+        Some(op @ ("push" | "pull" | "ls" | "rm" | "read")) => op,
+        Some(other) => {
+            return Err(files_invalid(
+                format!("unknown acos_files op `{other}`; expected push, pull, ls, rm or read"),
+                "op",
+                Some(json!(other)),
+            ))
+        }
+        None => return Err(files_invalid("acos_files needs a string `op`", "op", None)),
+    };
+    let raw_path = match args.get("path").and_then(Value::as_str) {
+        Some(path) => path,
+        None => return Err(files_invalid("acos_files needs a string `path`", "path", None)),
+    };
+    let path = acos_protocol::AppDataPath::parse(raw_path).map_err(|reason| {
+        files_unsafe_path(reason, "path", allowed_roots)
+    })?;
+    let overwrite = match args.get("overwrite") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(other) => {
+            return Err(files_invalid(
+                format!("overwrite must be a boolean (got {})", json_kind(other)),
+                "overwrite",
+                Some(other.clone()),
+            ))
+        }
+    };
+    let restart_task = match args.get("restart_task") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(other) => {
+            return Err(files_invalid(
+                format!("restart_task must be a boolean (got {})", json_kind(other)),
+                "restart_task",
+                Some(other.clone()),
+            ))
+        }
+    };
+    if restart_task && op != "push" {
+        return Err(files_invalid(
+            "restart_task is only valid with op: \"push\"",
+            "restart_task",
+            Some(json!(true)),
+        ));
+    }
+    let host_path = match args.get("host_path") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => Some(raw.as_str()),
+        Some(other) => {
+            return Err(files_invalid(
+                format!("host_path must be a string (got {})", json_kind(other)),
+                "host_path",
+                Some(other.clone()),
+            ))
+        }
+    };
+    if matches!(op, "push" | "pull") && host_path.is_none() {
+        return Err(files_invalid(
+            format!("acos_files {op} needs a string `host_path`"),
+            "host_path",
+            None,
+        ));
+    }
+    if matches!(op, "ls" | "rm" | "read") && host_path.is_some() {
+        return Err(files_invalid(
+            format!("acos_files {op} does not take `host_path`"),
+            "host_path",
+            None,
+        ));
+    }
+    let data = session.app_data_dir().ok_or_else(|| BackendError::Protocol {
+        code: ErrorCode::Internal,
+        detail: "session has no app-data directory".to_string(),
+        hint: None,
+        details: Some(json!({"field": "session_id"})),
+    })?;
+    let package = session.package();
+    if package.is_empty() {
+        return Err(BackendError::Protocol {
+            code: ErrorCode::Internal,
+            detail: "session has no package name".to_string(),
+            hint: None,
+            details: Some(json!({"field": "session_id"})),
+        });
+    }
+    let guest_path = format!("/data/app-data/{package}/{}", path.as_str());
+    let mut result = json!({
+        "op": op,
+        "package": package,
+        "path": path.as_str(),
+        "guest_path": guest_path,
+    });
+    match op {
+        "push" => {
+            let raw_host = host_path.expect("checked");
+            let canonical = acos_mcp::safety::validate_path(raw_host, allowed_roots)
+                .map_err(|reason| {
+                    files_unsafe_path(
+                        format!("refusing host_path `{raw_host}`: {reason}"),
+                        "host_path",
+                        allowed_roots,
+                    )
+                })?;
+            if !canonical.is_file() {
+                return Err(files_invalid(
+                    format!("host_path `{raw_host}` is not a regular file"),
+                    "host_path",
+                    Some(json!(raw_host)),
+                ));
+            }
+            let facts = crate::engine::app_files::push(
+                data,
+                package,
+                &path,
+                &canonical,
+                overwrite,
+            )
+            .map_err(|error| files_io(error, op, raw_path))?;
+            result["bytes"] = json!(facts.bytes);
+            result["sha256"] = json!(facts.sha256);
+            result["mode"] = json!(format!("{:04o}", facts.mode));
+            result["overwritten"] = json!(facts.overwritten);
+            result["overwrite"] = json!(overwrite);
+            if acos_protocol::is_live_cached(&path) && !restart_task {
+                result["live_cache_warning"] = json!(
+                    "the app process is running and holds this data in memory (SharedPreferencesImpl \
+                     or a SQLite connection/WAL); it will not observe the new bytes until it reloads \
+                     them. Restart the task with acos_reset {scope: \"task\"} (keeps app data), or \
+                     repeat this push with restart_task: true."
+                );
+            }
+        }
+        "pull" => {
+            let raw_host = host_path.expect("checked");
+            let canonical = acos_mcp::safety::validate_path(raw_host, allowed_roots)
+                .map_err(|reason| {
+                    files_unsafe_path(
+                        format!("refusing host_path `{raw_host}`: {reason}"),
+                        "host_path",
+                        allowed_roots,
+                    )
+                })?;
+            let facts = crate::engine::app_files::pull(
+                data,
+                package,
+                &path,
+                &canonical,
+                overwrite,
+            )
+            .map_err(|error| files_io(error, op, raw_path))?;
+            result["bytes"] = json!(facts.bytes);
+            result["sha256"] = json!(facts.sha256);
+            result["host_path"] = json!(facts.host_path.display().to_string());
+            result["overwrite"] = json!(overwrite);
+        }
+        "ls" => {
+            let entries = crate::engine::app_files::list(data, package, &path)
+                .map_err(|error| files_io(error, op, raw_path))?;
+            let count = entries.len();
+            let rows: Vec<Value> = entries
+                .into_iter()
+                .map(|entry| {
+                    json!({
+                        "name": entry.name,
+                        "kind": entry.kind,
+                        "bytes": entry.bytes,
+                        "mode": format!("{:04o}", entry.mode),
+                    })
+                })
+                .collect();
+            result["entries"] = json!(rows);
+            result["count"] = json!(count);
+        }
+        "rm" => {
+            let facts = crate::engine::app_files::remove(data, package, &path)
+                .map_err(|error| files_io(error, op, raw_path))?;
+            result["removed"] = json!(true);
+            result["kind"] = json!(facts.kind);
+            result["bytes"] = json!(facts.bytes);
+            if acos_protocol::is_live_cached(&path) {
+                result["live_cache_warning"] = json!(
+                    "the app process is running and holds this data in memory (SharedPreferencesImpl \
+                     or a SQLite connection/WAL); it will not observe the removal until it reloads. \
+                     Restart the task with acos_reset {scope: \"task\"} (keeps app data)."
+                );
+            }
+        }
+        "read" => {
+            let facts = crate::engine::app_files::read(data, package, &path)
+                .map_err(|error| files_io(error, op, raw_path))?;
+            result["bytes"] = json!(facts.bytes);
+            result["sha256"] = json!(facts.sha256);
+            result["mode"] = json!(format!("{:04o}", facts.mode));
+            result["content_inline_cap"] = json!(crate::engine::app_files::READ_INLINE_CAP);
+            match facts.content {
+                Some(content) => result["content"] = json!(content),
+                None => result["content"] = Value::Null,
+            }
+            if let Some(reason) = facts.content_omitted {
+                result["content_omitted"] = json!(reason);
+            }
+        }
+        _ => unreachable!(),
+    }
+    Ok(result)
+}
+
+fn seed_session_files(
+    session: &ArtSession,
+    files: &[acos_protocol::AppFile],
+) -> Result<(), BackendError> {
+    let data = session.app_data_dir().ok_or_else(|| BackendError::Protocol {
+        code: ErrorCode::Internal,
+        detail: "session has no app-data directory to seed".to_string(),
+        hint: None,
+        details: Some(json!({"field": "app_files"})),
+    })?;
+    let package = session.package();
+    if package.is_empty() {
+        return Err(BackendError::Protocol {
+            code: ErrorCode::Internal,
+            detail: "session has no package name to seed".to_string(),
+            hint: None,
+            details: Some(json!({"field": "app_files"})),
+        });
+    }
+    acos_art::session_data::create_dir_nofollow(data, package).map_err(|error| {
+        BackendError::Protocol {
+            code: ErrorCode::RenderIo,
+            detail: format!("cannot create the app data directory: {error}"),
+            hint: None,
+            details: Some(json!({"field": "app_files"})),
+        }
+    })?;
+    crate::engine::app_files::seed(data, package, files)
+        .map(|_| ())
+        .map_err(|error| BackendError::Protocol {
+            code: ErrorCode::InvalidArgument,
+            detail: format!("app_files: {error}"),
+            hint: Some(
+                "app_files.path is relative to the app's data directory (files, shared_prefs, \
+                 databases, cache, no_backup); app_files.host_path must be an existing file under \
+                 ACOS_ALLOWED_ROOTS."
+                    .to_string(),
+            ),
+            details: Some(json!({"field": "app_files"})),
+        })
+}
+
+fn reset_scope_arg(args: &Value) -> Result<ResetScope, BackendError> {
+    let Some(value) = args.get("scope") else {
+        return Ok(ResetScope::All);
+    };
+    match value.as_str() {
+        Some("task") => Ok(ResetScope::Task),
+        Some("app") => Ok(ResetScope::App),
+        Some("data") => Ok(ResetScope::Data),
+        Some("all") => Ok(ResetScope::All),
+        _ => Err(BackendError::Failed {
+            code: ErrorCode::InvalidArgument,
+            detail: "reset scope must be one of task, app, data or all".to_string(),
+        }),
+    }
+}
+
 fn reset<F>(
     session: &mut ArtSession,
     artifacts: &Path,
@@ -4818,10 +6237,11 @@ where
     // relaunched guest's first frame with a strict/fast traversal; a content
     // rule there was silently coerced to strict, which is exactly the kind of
     // quiet downgrade the rule must never allow. Refuse it instead.
+    let scope = reset_scope_arg(args)?;
     let (settle, pixels) = reset_bind(args)?;
     let before = session.last_frame_seq();
-    session.set_reset_bind(settle, pixels, settle_timeout_arg(args));
-    session.reset()?;
+    session.set_reset_bind(settle, pixels, settle_timeout_arg(args)?);
+    session.reset(scope)?;
     // Rotate `guest_token` and republish the live registry entry under the
     // held session lock as soon as the fresh guest process replaces the old
     // one, so stale viewers bound to the pre-reset guest fail closed with
@@ -4831,25 +6251,44 @@ where
     // P9: the reset reply carries the relaunched app's bound tree, so "reset ->
     // first correct screen" is one round trip (the tree was already bound by
     // reset; serializing it costs ~1 ms). Same shape as the launch reply.
-    let (tree_value, max_nodes, node_count, truncated, tree_path, next_cursor) =
-        shaped_tree(artifacts, &tree, 2000, args);
+    let shaped = shaped_tree(artifacts, &tree, 2000, args);
+    let data_cleared = !matches!(scope, ResetScope::Task);
+    let note = match scope {
+        ResetScope::Task => {
+            "the guest process was stopped and the same APK relaunched with preserved app-data"
+        }
+        ResetScope::App => {
+            "the guest process was stopped and the same APK relaunched with empty app-data"
+        }
+        ResetScope::Data => {
+            "the guest process was stopped and the same APK relaunched with empty app-data and caches"
+        }
+        ResetScope::All => {
+            "the guest process was stopped and the same APK relaunched with empty app-data and reset session state"
+        }
+    };
     let mut reply = json!({
         "state_reset": true,
-        "data_cleared": true,
-        "scope": "all",
+        "data_cleared": data_cleared,
+        "scope": scope,
         "isolation": "fresh-guest-process",
         "stage_reached": "first_frame",
         "previous_frame_seq": before,
         "frame_seq": tree.frame.frame_seq,
         "package": session.package(),
-        "tree": tree_value,
-        "tree_max_nodes": max_nodes,
-        "tree_node_count": node_count,
-        "tree_truncated": truncated,
-        "tree_path": tree_path,
-        "tree_next_cursor": next_cursor,
+        "tree": shaped.view,
+        "tree_shaped": true,
+        "tree_max_nodes": shaped.max_nodes,
+        "tree_node_count": shaped.node_count,
+        "tree_truncated": shaped.truncated,
+        "tree_complete": shaped.complete,
+        "tree_truncated_by": shaped.truncated_by,
+        "tree_guest_truncated": shaped.guest_truncated,
+        "tree_max_nodes_truncated": shaped.max_nodes_truncated,
+        "tree_path": shaped.tree_path,
+        "tree_next_cursor": shaped.next_cursor,
         "settle": session.last_tree_settle().cloned().unwrap_or(Value::Null),
-        "note": "the guest process was stopped and the same APK relaunched with empty app-data",
+        "note": note,
     });
     merge_zygote_fields(&mut reply, session);
     // S3b: never a silent retry. The first host-transport failure and the path
@@ -4917,15 +6356,22 @@ fn attach_observation(
         .and_then(Value::as_u64)
         .unwrap_or(2000) as usize;
     let tree = session.ensure_bound_tree()?;
-    let (tree_value, max_nodes, node_count, truncated, tree_path, next_cursor) =
-        shaped_tree(artifacts, &tree, max_nodes, args);
+    let shaped = shaped_tree(artifacts, &tree, max_nodes, args);
     if let Some(object) = result.as_object_mut() {
-        object.insert("tree".into(), tree_value);
-        object.insert("tree_max_nodes".into(), json!(max_nodes));
-        object.insert("tree_node_count".into(), json!(node_count));
-        object.insert("tree_truncated".into(), json!(truncated));
-        object.insert("tree_path".into(), json!(tree_path));
-        object.insert("tree_next_cursor".into(), json!(next_cursor));
+        object.insert("tree".into(), shaped.view);
+        object.insert("tree_shaped".into(), json!(true));
+        object.insert("tree_max_nodes".into(), json!(shaped.max_nodes));
+        object.insert("tree_node_count".into(), json!(shaped.node_count));
+        object.insert("tree_truncated".into(), json!(shaped.truncated));
+        object.insert("tree_complete".into(), json!(shaped.complete));
+        object.insert("tree_truncated_by".into(), json!(shaped.truncated_by));
+        object.insert("tree_guest_truncated".into(), json!(shaped.guest_truncated));
+        object.insert(
+            "tree_max_nodes_truncated".into(),
+            json!(shaped.max_nodes_truncated),
+        );
+        object.insert("tree_path".into(), json!(shaped.tree_path));
+        object.insert("tree_next_cursor".into(), json!(shaped.next_cursor));
         object.insert(
             "observe".into(),
             json!({"tree": true, "png": false, "round_trip": "same-acos-art-reply"}),
@@ -5009,26 +6455,326 @@ fn requested_settle_or(args: &Value, default: &'static str) -> Result<&'static s
 /// documented default. On timeout the guest still answers with the latest tree
 /// and frame identity and `settled:false`, so the agent can use what is on
 /// screen; assertions and `verify` never count that as a pass.
-fn settle_timeout_arg(args: &Value) -> Option<u64> {
-    args.get("settle_timeout_ms")
-        .and_then(Value::as_u64)
-        .map(|ms| ms.clamp(1, 600_000))
+fn settle_timeout_arg(args: &Value) -> Result<Option<u64>, BackendError> {
+    let invalid = |reason: String| {
+        BackendError::Protocol {
+        code: ErrorCode::InvalidArgument,
+        detail: format!("invalid argument `settle_timeout_ms`: {reason}"),
+        hint: Some("settle_timeout_ms is a positive integer in milliseconds (1..=600000); omit it for the engine default.".to_string()),
+        details: Some(json!({"field": "settle_timeout_ms", "reason": reason})),
+    }
+    };
+    match args.get("settle_timeout_ms") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => match number.as_u64() {
+            Some(0) => Err(invalid("must be > 0".to_string())),
+            Some(ms) if ms > 600_000 => Err(invalid("must be in 1..=600000".to_string())),
+            Some(ms) => Ok(Some(ms)),
+            None => Err(invalid(format!(
+                "must be a positive integer (got {})",
+                Value::Number(number.clone())
+            ))),
+        },
+        Some(other) => Err(invalid(format!("must be a positive integer (got {other})"))),
+    }
 }
 
-/// FB3: parse the per-action `diff` flag. Default **on**; a non-bool is an
-/// argument error, never silently ignored.
-fn diff_requested(args: &Value) -> Result<bool, BackendError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffMode {
+    None,
+    Summary,
+    Full,
+}
+
+impl DiffMode {
+    fn requests_diff(self) -> bool {
+        self != DiffMode::None
+    }
+}
+
+/// Parse `diff`: absent = bounded summary, `false` = off, `true` = full (the
+/// pre-v0.8.0 shape), `"full"` = full and `"summary"` = the bounded summary.
+fn diff_mode(args: &Value) -> Result<DiffMode, BackendError> {
     match args.get("diff") {
-        None => Ok(true),
-        Some(Value::Bool(value)) => Ok(*value),
+        None => Ok(DiffMode::Summary),
+        Some(Value::Bool(false)) => Ok(DiffMode::None),
+        Some(Value::Bool(true)) => Ok(DiffMode::Full),
+        Some(Value::String(value)) if value.eq_ignore_ascii_case("full") => Ok(DiffMode::Full),
+        Some(Value::String(value)) if value.eq_ignore_ascii_case("summary") => {
+            Ok(DiffMode::Summary)
+        }
         Some(other) => Err(BackendError::Failed {
             code: ErrorCode::InvalidArgument,
-            detail: format!("`diff` must be a boolean (got {other})"),
+            detail: format!("`diff` must be a boolean or \"full\"/\"summary\" (got {other})"),
         }),
     }
 }
 
-fn input_result(session: &mut ArtSession, kind: &str, target: Value) -> Value {
+/// Parse the v0.8.0 lean-reply opt-in. A non-bool is an argument error: a typo
+/// must never silently leave the compact reply in place.
+fn verbose_requested(args: &Value) -> Result<bool, BackendError> {
+    match args.get("verbose") {
+        None => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(other) => Err(BackendError::Failed {
+            code: ErrorCode::InvalidArgument,
+            detail: format!("`verbose` must be a boolean (got {other})"),
+        }),
+    }
+}
+
+fn include_frame_requested(args: &Value) -> Result<bool, BackendError> {
+    match args.get("include_frame") {
+        None => Ok(true),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(other) => Err(BackendError::Failed {
+            code: ErrorCode::InvalidArgument,
+            detail: format!("`include_frame` must be a boolean (got {other})"),
+        }),
+    }
+}
+
+fn compact_settle(settle: &Value) -> Value {
+    let mut compact = serde_json::Map::new();
+    for key in [
+        "mode",
+        "settled",
+        "bound",
+        "reason",
+        "state_changed",
+        "pixels_changed",
+        "task_finished",
+        "animating",
+        "waited_ms",
+    ] {
+        if let Some(value) = settle.get(key) {
+            compact.insert(key.to_string(), value.clone());
+        }
+    }
+    Value::Object(compact)
+}
+
+fn compact_timing(timing: &Value) -> Value {
+    match timing.get("total_ms") {
+        Some(total) => json!({"total_ms": total}),
+        None => timing.clone(),
+    }
+}
+
+fn compact_node_ref(node: &Value) -> Value {
+    let mut compact = serde_json::Map::new();
+    for key in [
+        "id",
+        "resource_id",
+        "class",
+        "text",
+        "content_desc",
+        "bounds",
+        "clickable",
+        "window",
+    ] {
+        if let Some(value) = node.get(key) {
+            compact.insert(key.to_string(), value.clone());
+        }
+    }
+    Value::Object(compact)
+}
+
+fn compact_target(target: &Value) -> Value {
+    let Some(object) = target.as_object() else {
+        return target.clone();
+    };
+    if !object.contains_key("point") && !object.contains_key("hit") {
+        let mut compact = object.clone();
+        if let Some(node) = object.get("node").filter(|value| value.is_object()) {
+            compact.insert("node".to_string(), compact_node_ref(node));
+        }
+        return Value::Object(compact);
+    }
+    let mut compact = serde_json::Map::new();
+    for key in ["selector", "point"] {
+        if let Some(value) = object.get(key) {
+            compact.insert(key.to_string(), value.clone());
+        }
+    }
+    if let Some(node) = object.get("node").filter(|value| value.is_object()) {
+        compact.insert("node".to_string(), compact_node_ref(node));
+    }
+    if let Some(hit) = object.get("hit").and_then(Value::as_object) {
+        let mut compact_hit = serde_json::Map::new();
+        for key in ["method", "clickable", "note"] {
+            if let Some(value) = hit.get(key) {
+                compact_hit.insert(key.to_string(), value.clone());
+            }
+        }
+        for key in ["node", "consumer", "suggest"] {
+            match hit.get(key) {
+                Some(value) if value.is_object() => {
+                    compact_hit.insert(key.to_string(), compact_node_ref(value));
+                }
+                Some(value) => {
+                    compact_hit.insert(key.to_string(), value.clone());
+                }
+                None => {}
+            }
+        }
+        compact.insert("hit".to_string(), Value::Object(compact_hit));
+    }
+    Value::Object(compact)
+}
+
+fn compact_first_frame(report: &Value) -> Value {
+    let mut compact = serde_json::Map::new();
+    for key in [
+        "traversals",
+        "settled",
+        "bound",
+        "placeholder",
+        "placeholder_suspect",
+        "frame_seq",
+    ] {
+        if let Some(value) = report.get(key) {
+            compact.insert(key.to_string(), value.clone());
+        }
+    }
+    Value::Object(compact)
+}
+
+fn compact_provenance(provenance: &Value) -> Value {
+    let mut compact = serde_json::Map::new();
+    if let Some(apk) = provenance.get("apk").and_then(Value::as_object) {
+        let mut compact_apk = serde_json::Map::new();
+        for key in ["path", "sha256_12", "size_bytes"] {
+            if let Some(value) = apk.get(key) {
+                compact_apk.insert(key.to_string(), value.clone());
+            }
+        }
+        compact.insert("apk".to_string(), Value::Object(compact_apk));
+    }
+    for key in ["engine", "fidelity"] {
+        if let Some(value) = provenance.get(key) {
+            compact.insert(key.to_string(), value.clone());
+        }
+    }
+    Value::Object(compact)
+}
+
+fn is_attached_module(row: &Value) -> bool {
+    let state = row.get("state").and_then(Value::as_str);
+    let attached_flag = row.get("attached").and_then(Value::as_bool);
+    let profile = row.get("profile").and_then(Value::as_str).unwrap_or("off");
+    state == Some("attached")
+        || attached_flag == Some(true)
+        || (state.is_none() && attached_flag.is_none() && profile != "off" && !profile.is_empty())
+}
+
+/// The launch reply's attached-module list: compact rows plus the count of
+/// modules this session did not attach.
+fn attached_modules(modules: &[Value]) -> (Vec<Value>, usize) {
+    let attached: Vec<Value> = modules
+        .iter()
+        .filter(|row| is_attached_module(row))
+        .map(|row| {
+            json!({
+                "id": row.get("id").and_then(Value::as_str).unwrap_or(""),
+                "profile": row.get("profile").and_then(Value::as_str).unwrap_or(""),
+            })
+        })
+        .collect();
+    let off = modules.len().saturating_sub(attached.len());
+    (attached, off)
+}
+
+fn launch_reply_can_compact(result: &Value) -> bool {
+    result
+        .pointer("/settle/settled")
+        .and_then(Value::as_bool)
+        != Some(false)
+        && result
+            .pointer("/first_frame/placeholder")
+            .and_then(Value::as_bool)
+            != Some(true)
+}
+
+fn lean_launch_result(result: &mut Value, verbose: bool) {
+    if verbose || !launch_reply_can_compact(result) {
+        return;
+    }
+    let Some(object) = result.as_object_mut() else {
+        return;
+    };
+    let modules = object.remove("modules").unwrap_or(Value::Null);
+    let rows = modules.as_array().cloned().unwrap_or_default();
+    let (attached, off) = attached_modules(&rows);
+    object.insert("modules".into(), Value::Array(attached));
+    object.insert("modules_off".into(), json!(off));
+    object.insert("modules_total".into(), json!(rows.len()));
+    object.insert("modules_note".into(), json!("full catalog: acos_services"));
+    if let Some(settle) = object
+        .get("settle")
+        .cloned()
+        .filter(|value| value.is_object())
+    {
+        object.insert("settle".into(), compact_settle(&settle));
+    }
+    if let Some(timing) = object
+        .get("timing")
+        .cloned()
+        .filter(|value| value.is_object())
+    {
+        object.insert("timing".into(), compact_timing(&timing));
+    }
+    if let Some(first_frame) = object.get("first_frame").cloned() {
+        object.insert("first_frame".into(), compact_first_frame(&first_frame));
+    }
+    if let Some(provenance) = object.get("provenance").cloned() {
+        object.insert("provenance".into(), compact_provenance(&provenance));
+    }
+    object.remove("boot_image");
+    object.remove("evidence");
+}
+
+fn lean_art_result(result: &mut Value, tool: &str, verbose: bool) {
+    if verbose
+        || result
+            .pointer("/settle/settled")
+            .and_then(Value::as_bool)
+            == Some(false)
+    {
+        return;
+    }
+    let Some(object) = result.as_object_mut() else {
+        return;
+    };
+    if let Some(settle) = object
+        .get("settle")
+        .cloned()
+        .filter(|value| value.is_object())
+    {
+        object.insert("settle".into(), compact_settle(&settle));
+    }
+    if let Some(timing) = object
+        .get("timing")
+        .cloned()
+        .filter(|value| value.is_object())
+    {
+        object.insert("timing".into(), compact_timing(&timing));
+    }
+    if matches!(
+        tool,
+        "acos_tap" | "acos_text" | "acos_key" | "acos_swipe" | "acos_action" | "long_press"
+    ) {
+        if let Some(target) = object
+            .get("target")
+            .cloned()
+            .filter(|value| value.is_object())
+        {
+            object.insert("target".into(), compact_target(&target));
+        }
+    }
+}
+
+fn input_result(session: &mut ArtSession, kind: &str, target: Value, diff: DiffMode) -> Value {
     // REL3E: the resolved target and its hit-test are the action's own evidence,
     // so they travel with the delivery the verifier reads (a scenario step's JSON
     // carries the same block the MCP reply does).
@@ -5075,8 +6821,12 @@ fn input_result(session: &mut ArtSession, kind: &str, target: Value) -> Value {
     // FB3: what the action changed, from the two trees the session already
     // holds (the pre-action tree and the tree this action's settle bound). Only
     // present when asked for: `diff:false` is the pre-FB3 reply, byte for byte.
-    if session.diff_requested() {
-        result["changes"] = serde_json::to_value(session.tree_changes()).unwrap_or(Value::Null);
+    match diff {
+        DiffMode::None => {}
+        DiffMode::Summary => result["changes"] = session.tree_changes_summary(),
+        DiffMode::Full => {
+            result["changes"] = serde_json::to_value(session.tree_changes()).unwrap_or(Value::Null)
+        }
     }
     let prompts = session.last_capability_prompts();
     if !prompts.is_empty() {
@@ -5132,7 +6882,7 @@ fn input_reply(
         "acks": acks,
         "target": target,
         "settle": settle,
-        "input_evidence": "`handled` is the app window's own finishInputEvent(handled) answer (guest-asserted, one ack per InputMessage); state_changed is the host's own pixel+tree comparison in strict mode; in fast mode it is the guest's tree-change verdict and a fast frame may be mid-animation",
+        "input_evidence": "`handled` is the app window's own finishInputEvent(handled) answer (guest-asserted, one ack per InputMessage); state_changed is the host's own strict pixel+tree comparison in strict mode, the content-signature comparison in content mode (icons/geometry animation excluded), and the guest's tree-change verdict in fast mode (a fast frame may be mid-animation)",
     })
 }
 
@@ -5289,30 +7039,22 @@ fn resolve_assert_node(
     })
 }
 
-// -- tree serialization ----------------------------------------------------- //
-
-/// Serialize a live tree for the agent-facing `acos_observe_tree` result.
-///
-/// REL3C: one reply rule for every tree-bearing verb.
-///
-/// The full tree (up to `max_nodes`) is written to the session's
-/// `artifacts/tree/<frame_seq>.json`; the inline value is the compact
-/// visible-text page unless the caller explicitly asked for the full tree.
-/// Returns `(tree_value, max_nodes, node_count, truncated, tree_path,
-/// next_cursor)`.
-fn shaped_tree(
-    artifacts: &Path,
-    tree: &UiTree,
+struct ShapedTreeReply {
+    view: Value,
     max_nodes: usize,
-    args: &Value,
-) -> (Value, usize, usize, bool, Option<String>, Option<usize>) {
-    let (max_nodes, _sampled, truncated, capped_by_max_nodes, inline_value) =
-        tree_json_with_cap(tree, max_nodes);
-    let disk_value = if capped_by_max_nodes {
-        Some(tree_json_with_cap(tree, usize::MAX).4)
-    } else {
-        None
-    };
+    node_count: usize,
+    truncated: bool,
+    complete: bool,
+    truncated_by: Option<&'static str>,
+    guest_truncated: bool,
+    max_nodes_truncated: bool,
+    tree_path: Option<String>,
+    next_cursor: Option<usize>,
+}
+
+fn shaped_tree(artifacts: &Path, tree: &UiTree, max_nodes: usize, args: &Value) -> ShapedTreeReply {
+    let full_value = tree_json_full(tree);
+    let max_nodes = max_nodes.max(1);
     let full = args.get("full").and_then(Value::as_bool).unwrap_or(false)
         || args
             .get("full_tree")
@@ -5329,86 +7071,45 @@ fn shaped_tree(
         full,
         artifacts_dir: Some(artifacts.to_path_buf()),
         session: None,
+        max_nodes: Some(max_nodes),
+        include_occluded: args
+            .get("include_occluded")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     };
-    let shaped = reply::shape_tree_with_disk(
-        &inline_value,
-        disk_value.as_ref().unwrap_or(&inline_value),
-        Some(tree.frame.frame_seq),
-        &opts,
-    );
-    (
-        shaped.view,
+    let shaped =
+        reply::shape_tree_with_disk(&full_value, &full_value, Some(tree.frame.frame_seq), &opts);
+    ShapedTreeReply {
+        view: shaped.view,
         max_nodes,
-        shaped.total,
-        truncated,
-        shaped.tree_path,
-        shaped.next_cursor,
-    )
-}
-
-/// `max_nodes` is a hard host-side cap: the walk stops at the cap and the reply
-/// says `truncated: true`, so absence is never claimed from an incomplete tree.
-fn tree_json(tree: &UiTree, max_nodes: usize) -> (usize, usize, bool, Value) {
-    let (max_nodes, count, truncated, _capped_by_max_nodes, value) =
-        tree_json_with_cap(tree, max_nodes);
-    (max_nodes, count, truncated, value)
-}
-
-fn tree_json_with_cap(tree: &UiTree, max_nodes: usize) -> (usize, usize, bool, bool, Value) {
-    let max_nodes = max_nodes.max(1);
-    let mut budget = max_nodes;
-    let mut count = 0usize;
-    let mut truncated = tree.truncated;
-    let mut capped_by_max_nodes = false;
-    let roots: Vec<Value> = tree
-        .nodes
-        .iter()
-        .filter_map(|node| {
-            let mut node_capped = false;
-            let value = node_json(node, &mut budget, &mut count, &mut node_capped);
-            if node_capped {
-                capped_by_max_nodes = true;
-                truncated = true;
-            }
-            value
-        })
-        .collect();
-    (
-        max_nodes,
-        count,
-        truncated,
-        capped_by_max_nodes,
-        json!({
-            "max_nodes": max_nodes,
-            "truncated": truncated,
-            // LAYER1: the windows in policy z order (bottom first). Short
-            // per-window rows only; nodes carry the same z as `window_z`.
-            "windows": tree.windows,
-            "nodes": roots,
-        }),
-    )
-}
-
-fn node_json(
-    node: &UiNode,
-    budget: &mut usize,
-    count: &mut usize,
-    truncated: &mut bool,
-) -> Option<Value> {
-    if *budget == 0 {
-        *truncated = true;
-        return None;
+        node_count: shaped.total,
+        truncated: !shaped.complete,
+        complete: shaped.complete,
+        truncated_by: shaped.truncated_by,
+        guest_truncated: shaped.guest_truncated,
+        max_nodes_truncated: shaped.max_nodes_truncated,
+        tree_path: shaped.tree_path,
+        next_cursor: shaped.next_cursor,
     }
-    *budget -= 1;
-    *count += 1;
-    let mut children = Vec::new();
-    for child in &node.children {
-        match node_json(child, budget, count, truncated) {
-            Some(value) => children.push(value),
-            None => break,
-        }
+}
+
+fn tree_json_full(tree: &UiTree) -> Value {
+    fn count(nodes: &[UiNode]) -> usize {
+        nodes
+            .iter()
+            .map(|node| usize::from(node.occluded) + count(&node.children))
+            .sum()
     }
-    Some(json!({
+    json!({
+        "truncated": tree.truncated,
+        "windows": tree.windows,
+        "occluded_hidden": count(&tree.nodes),
+        "nodes": tree.nodes.iter().map(node_json_full).collect::<Vec<_>>(),
+    })
+}
+
+fn node_json_full(node: &UiNode) -> Value {
+    let mut value = json!({
         "id": node.id,
         "class": node.class,
         "resource_id": node.resource_id,
@@ -5426,14 +7127,17 @@ fn node_json(
         "selected": node.selected,
         "password": node.password,
         "window": node.window,
-        // LAYER1 window tag (short strings; omitted when the probe has none).
         "window_id": node.window_id,
         "window_type": node.window_type,
         "window_kind": node.window_kind,
         "window_z": node.window_z,
         "package": node.package,
-        "children": children,
-    }))
+        "children": node.children.iter().map(node_json_full).collect::<Vec<_>>(),
+    });
+    if node.occluded {
+        value["occluded"] = json!(true);
+    }
+    value
 }
 
 fn distinct_windows(tree: &UiTree) -> usize {
@@ -5680,17 +7384,34 @@ fn settle_timeout_envelope(
              is the latest observed state, not a settled one"
         ),
         hint: Some(
-            "Not a pass: `status: timeout` means the action landed but the screen did not settle \
-             within the deadline. Read `settle.reason`; for a screen that animates forever use \
-             `settle: \"content\"` (content-stable) instead of waiting for the pixels to stop, or \
-             raise `settle_timeout_ms`. The delivered facts are kept in `details.delivery`."
+            "The input landed in the app; only the settle wait timed out, so this is not a pass. \
+             Read `details.delivery` (handled, state_changed, first_change_ms, acks) to see what \
+             the input did, call `acos_observe_tree` to re-observe the current screen, or use \
+             `settle: \"content\"` for a screen that animates forever and raise `settle_timeout_ms` \
+             for a slow app."
                 .to_string(),
         ),
-        details: Some(json!({
-            "reason": "settle_timeout",
-            "settle": record,
-            "delivery": delivered,
-        })),
+        details: Some({
+            let first_change_ms = settle
+                .get("first_change_ms")
+                .cloned()
+                .or_else(|| {
+                    delivered
+                        .get("settle")
+                        .and_then(|value| value.get("first_change_ms"))
+                        .cloned()
+                })
+                .unwrap_or(Value::Null);
+            json!({
+                "reason": "settle_timeout",
+                "settle": record,
+                "delivery": delivered,
+                "handled": delivered.get("handled").cloned().unwrap_or(Value::Null),
+                "state_changed": delivered.get("state_changed").cloned().unwrap_or(Value::Null),
+                "first_change_ms": first_change_ms,
+                "acks": delivered.get("acks").cloned().unwrap_or_else(|| json!([])),
+            })
+        }),
     };
     let envelope = art_error(request_id, Some(id), trust, &error);
     envelope.with_value_result(delivered)
@@ -6032,25 +7753,30 @@ mod tests {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/acos-serve-reply-tests")
             .join(format!("{}-{}", std::process::id(), 1));
-        let (view, _, count, truncated, path, _next) =
-            shaped_tree(&dir, &tree(nodes), 2000, &json!({}));
-        assert_eq!(count, 80);
-        assert!(!truncated);
-        assert_eq!(view["compact"], true);
-        assert_eq!(view["nodes"].as_array().unwrap().len(), 40);
-        assert_eq!(view["next_cursor"], 40);
-        let path = path.expect("full tree path");
+        let shaped = shaped_tree(&dir, &tree(nodes), 2000, &json!({}));
+        assert_eq!(shaped.node_count, 80);
+        assert!(!shaped.truncated);
+        assert!(shaped.complete);
+        assert_eq!(shaped.truncated_by, None);
+        assert_eq!(shaped.view["compact"], true);
+        assert_eq!(shaped.view["nodes"].as_array().unwrap().len(), 40);
+        assert_eq!(shaped.view["next_cursor"], 40);
+        let path = shaped.tree_path.expect("full tree path");
         let written: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(written["nodes"].as_array().unwrap().len(), 80);
         // The explicit `full` argument restores the old inline tree when it
         // fits the reply cap.
-        let (full, _, _, _, _, _) = shaped_tree(
+        let full = shaped_tree(
             &dir,
             &tree(vec![node("row0", "settings row 0", Vec::new())]),
             2000,
             &json!({"full": true}),
         );
-        assert!(full.get("compact").is_none(), "full mode must not compact");
+        assert!(
+            full.view.get("compact").is_none(),
+            "full mode must not compact"
+        );
+        assert_eq!(full.view["complete"], true);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6060,12 +7786,14 @@ mod tests {
         let (selector, describe) = args_selector(&json!({
             "id": "search", "content_desc": "Search Japanese dictionary", "text": "kayou"
         }))
+        .unwrap()
         .expect("a selector");
         assert_eq!(selector.id.as_deref(), Some("search"));
         assert_eq!(describe, json!({"id": "search"}));
 
         let (selector, describe) =
             args_selector(&json!({"content_desc": "Search Japanese dictionary", "text": "x"}))
+                .unwrap()
                 .expect("a selector");
         assert!(selector.id.is_none() && selector.text.is_none());
         assert_eq!(
@@ -6078,7 +7806,7 @@ mod tests {
         );
 
         let (selector, describe) =
-            args_selector(&json!({"text": "kayou", "index": 1})).expect("a selector");
+            args_selector(&json!({"text": "kayou", "index": 1})).unwrap().expect("a selector");
         assert_eq!(
             selector.text.and_then(|t| t.exact).as_deref(),
             Some("kayou")
@@ -6086,8 +7814,40 @@ mod tests {
         assert_eq!(selector.index, Some(1), "index is ANDed with the field");
         assert_eq!(describe, json!({"text": "kayou", "index": 1}));
 
-        // A point-only tap is not a selector.
-        assert!(args_selector(&json!({"x": 10, "y": 20})).is_none());
+        let (selector, describe) = args_selector(&json!({
+            "text": "Continue", "bounds": "[0,60][100,120]"
+        }))
+        .unwrap()
+        .expect("a selector");
+        assert_eq!(
+            selector.bounds,
+            Some(acos_protocol::ui::Bounds::new(0, 60, 100, 120))
+        );
+        assert_eq!(
+            describe,
+            json!({"text": "Continue", "bounds": "[0,60][100,120]"})
+        );
+
+        let (selector, describe) = args_selector(&json!({"bounds": "[0,60][100,120]"}))
+            .unwrap()
+            .expect("bounds alone is a selector");
+        assert_eq!(
+            selector.bounds,
+            Some(acos_protocol::ui::Bounds::new(0, 60, 100, 120))
+        );
+        assert_eq!(describe, json!({"bounds": "[0,60][100,120]"}));
+
+        let (selector, _) = args_selector(&json!({
+            "bounds": "[0,60][100,120]", "index": 1
+        }))
+        .unwrap()
+        .expect("bounds and index alone are a selector");
+        assert_eq!(selector.index, Some(1));
+
+        assert!(args_selector(&json!({"x": 10, "y": 20})).unwrap().is_none());
+        assert!(args_selector(&json!({"bounds": "not-bounds"})).is_err());
+        assert!(args_selector(&json!({"bounds": "[1,2,3][4,5]", "index": -1})).is_err());
+        assert!(args_selector(&json!({"bounds": "[1,2][3,4]", "index": "one"})).is_err());
     }
 
     /// FB1: two visible nodes with the same label are refused with both
@@ -6239,19 +7999,26 @@ mod tests {
     }
 
     #[test]
-    fn tree_json_caps_nodes_and_reports_truncation() {
+    fn tree_json_full_serializes_every_node_and_keeps_guest_truncation() {
         let child = node("count", "1", vec![]);
         let root = node("", "", vec![child]);
-        let (max, count, truncated, value) = tree_json(&tree(vec![root]), 1);
-        assert_eq!(max, 1);
-        assert_eq!(count, 1, "the cap is a hard node budget");
-        assert!(truncated, "a capped tree must say so");
+        let mut guest_truncated = tree(vec![root]);
+        guest_truncated.truncated = true;
+        let value = tree_json_full(&guest_truncated);
+        assert_eq!(value["truncated"], json!(true));
         assert_eq!(value["nodes"].as_array().unwrap().len(), 1);
-        let (_, _, truncated, value) = tree_json(&tree(vec![node("inc", "0", vec![])]), 2000);
-        assert!(!truncated);
-        assert_eq!(value["nodes"][0]["resource_id"], json!("inc"));
-        assert_eq!(value["nodes"][0]["bounds"], json!("[0,0][10,10]"));
-        assert!(value["nodes"][0]["children"].as_array().unwrap().is_empty());
+        assert_eq!(
+            value["nodes"][0]["children"].as_array().unwrap().len(),
+            1
+        );
+        let complete = tree_json_full(&tree(vec![node("inc", "0", vec![])]));
+        assert_eq!(complete["truncated"], json!(false));
+        assert_eq!(complete["nodes"][0]["resource_id"], json!("inc"));
+        assert_eq!(complete["nodes"][0]["bounds"], json!("[0,0][10,10]"));
+        assert!(complete["nodes"][0]["children"]
+            .as_array()
+            .unwrap()
+            .is_empty());
     }
 
     /// FB3: `diff:false` must be the pre-FB3 reply, byte for byte; the diff is
@@ -6275,8 +8042,9 @@ mod tests {
             "\"handled_evidence\":{\"acked\":0,\"published\":0,\"source\":\"none\"},",
             "\"input_evidence\":\"`handled` is the app window's own ",
             "finishInputEvent(handled) answer (guest-asserted, one ack per InputMessage); ",
-            "state_changed is the host's own pixel+tree comparison in strict mode; in fast ",
-            "mode it is the guest's tree-change verdict and a fast frame may be mid-animation\",",
+            "state_changed is the host's own strict pixel+tree comparison in strict mode, the ",
+            "content-signature comparison in content mode (icons/geometry animation excluded), ",
+            "and the guest's tree-change verdict in fast mode (a fast frame may be mid-animation)\",",
             "\"settle\":{\"mode\":\"strict\",\"settled\":true},\"state_changed\":true,",
             "\"target\":{\"id\":\"inc\"}}"
         );
@@ -6459,18 +8227,542 @@ mod tests {
         assert_eq!(evidence["acked"], json!(0));
     }
 
-    /// FB3: `diff` defaults on and a non-boolean is a typed argument error.
     #[test]
-    fn fb3_diff_defaults_on_and_rejects_non_booleans() {
-        assert!(diff_requested(&json!({})).unwrap());
-        assert!(diff_requested(&json!({"diff": true})).unwrap());
-        assert!(!diff_requested(&json!({"diff": false})).unwrap());
-        let err = diff_requested(&json!({"diff": "no"})).unwrap_err();
+    fn diff_defaults_to_the_bounded_summary_and_rejects_unknown_modes() {
+        assert_eq!(diff_mode(&json!({})).unwrap(), DiffMode::Summary);
+        assert_eq!(diff_mode(&json!({"diff": true})).unwrap(), DiffMode::Full);
+        assert_eq!(diff_mode(&json!({"diff": "full"})).unwrap(), DiffMode::Full);
+        assert_eq!(
+            diff_mode(&json!({"diff": "summary"})).unwrap(),
+            DiffMode::Summary
+        );
+        assert_eq!(diff_mode(&json!({"diff": false})).unwrap(), DiffMode::None);
+        let err = diff_mode(&json!({"diff": "no"})).unwrap_err();
         assert_eq!(err.code(), ErrorCode::InvalidArgument);
         assert!(
             err.to_string().contains("`diff` must be a boolean"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn verbose_and_include_frame_reject_non_booleans() {
+        assert!(!verbose_requested(&json!({})).unwrap());
+        assert!(verbose_requested(&json!({"verbose": true})).unwrap());
+        assert!(verbose_requested(&json!({"verbose": "yes"})).is_err());
+        assert!(include_frame_requested(&json!({})).unwrap());
+        assert!(!include_frame_requested(&json!({"include_frame": false})).unwrap());
+        assert!(include_frame_requested(&json!({"include_frame": "no"})).is_err());
+    }
+
+    #[test]
+    fn lean_launch_lists_attached_modules_only_and_drops_verbose_blocks() {
+        let modules = vec![
+            json!({"id": "core", "profile": "real", "state": "attached", "fidelity": "real",
+                   "reason": "x".repeat(400)}),
+            json!({"id": "network", "profile": "real", "state": "attached"}),
+            json!({"id": "hw.camera", "profile": "off", "state": "off"}),
+        ];
+        let (attached, off) = attached_modules(&modules);
+        assert_eq!(attached.len(), 2);
+        assert_eq!(off, 1);
+        assert_eq!(attached[0], json!({"id": "core", "profile": "real"}));
+
+        let mut result = json!({
+            "modules": modules,
+            "settle": {"mode": "strict", "settled": true, "bound": "strict-event",
+                       "ack_ms": 2, "first_change_ms": 120, "meaning": "x".repeat(300)},
+            "timing": {"total_ms": 12, "note": "x".repeat(100), "input": {"ack_ms": 2}},
+            "first_frame": {"traversals": 1, "waited_ms": 4, "settled": true,
+                            "bound": "strict-event", "nodes": 4, "placeholder": false,
+                            "placeholder_suspect": false, "frame_seq": 1,
+                            "frame_number": 1, "frames_advanced": false,
+                            "pixels_changed": true, "window_ms": 4},
+            "provenance": {"apk": {"path": "/x.apk", "sha256": "ab".repeat(32),
+                                   "sha256_12": "abababababab", "size_bytes": 10},
+                           "engine": "art", "fidelity": "art-reference", "warnings": []},
+            "boot_image": {"boot_image": "x".repeat(200)},
+        });
+        lean_launch_result(&mut result, false);
+        assert_eq!(result["modules"].as_array().unwrap().len(), 2);
+        assert_eq!(result["modules_off"], json!(1));
+        assert_eq!(result["modules_total"], json!(3));
+        assert!(result.get("boot_image").is_none());
+        assert!(result["settle"].get("meaning").is_none());
+        assert!(result["timing"].get("input").is_none());
+        assert!(result["first_frame"].get("window_ms").is_none());
+        assert_eq!(
+            result["provenance"]["apk"]["sha256_12"],
+            json!("abababababab")
+        );
+        assert!(result["provenance"]["apk"].get("sha256").is_none());
+
+        let mut verbose_result = json!({"modules": modules, "boot_image": {"x": 1}});
+        lean_launch_result(&mut verbose_result, true);
+        assert_eq!(verbose_result["modules"].as_array().unwrap().len(), 3);
+        assert!(verbose_result.get("boot_image").is_some());
+    }
+
+    #[test]
+    fn lean_art_result_compacts_target_settle_and_timing() {
+        let mut result = json!({
+            "target": {
+                "selector": {"id": "inc"},
+                "node": {"id": "n1", "resource_id": "inc", "class": "Button", "text": "Increment",
+                         "content_desc": "", "bounds": "[0,0][10,10]", "clickable": true,
+                         "enabled": true, "focused": false, "password": false,
+                         "scrollable": false, "visible_bounds": "[0,0][10,10]", "window": "main"},
+                "point": {"x": 5, "y": 5},
+                "hit": {"method": "tree-geometry",
+                        "node": {"id": "n1", "resource_id": "inc", "class": "Button",
+                                 "text": "Increment", "content_desc": "", "bounds": "[0,0][10,10]",
+                                 "clickable": true, "enabled": true, "focused": false,
+                                 "password": false, "scrollable": false,
+                                 "visible_bounds": "[0,0][10,10]", "window": "main"},
+                        "clickable": true, "consumer": null, "suggest": null}
+            },
+            "settle": {"mode": "strict", "settled": true, "bound": "strict-event",
+                       "ack_ms": 2, "first_change_ms": 120, "meaning": "x".repeat(300)},
+            "timing": {"total_ms": 12, "note": "x", "input": {"ack_ms": 2}},
+        });
+        lean_art_result(&mut result, "acos_tap", false);
+        assert_eq!(result["target"]["node"]["resource_id"], json!("inc"));
+        assert!(result["target"]["node"].get("visible_bounds").is_none());
+        assert_eq!(result["target"]["hit"]["clickable"], json!(true));
+        assert!(result["settle"].get("meaning").is_none());
+        assert_eq!(result["settle"]["reason"], Value::Null);
+        assert!(result["timing"].get("input").is_none());
+        assert_eq!(result["timing"], json!({"total_ms": 12}));
+
+        let mut verbose_result = json!({
+            "target": {"node": {"id": "n1", "visible_bounds": "x"}},
+            "settle": {"mode": "strict", "meaning": "kept"},
+            "timing": {"total_ms": 1, "input": {"ack_ms": 2}},
+        });
+        lean_art_result(&mut verbose_result, "acos_tap", true);
+        assert_eq!(
+            verbose_result["target"]["node"]["visible_bounds"],
+            json!("x")
+        );
+        assert_eq!(verbose_result["settle"]["meaning"], json!("kept"));
+        assert_eq!(verbose_result["timing"]["input"]["ack_ms"], json!(2));
+    }
+
+    #[test]
+    fn lean_text_target_keeps_the_echo_and_compacts_only_the_node() {
+        let mut result = json!({
+            "target": {
+                "text": "Ada",
+                "text_masked": false,
+                "node": {"id": "n1", "text": "Ada", "visible_bounds": "[0,0][10,10]",
+                         "password": false, "scrollable": false},
+            },
+        });
+        lean_art_result(&mut result, "acos_text", false);
+        assert_eq!(result["target"]["text"], json!("Ada"));
+        assert_eq!(result["target"]["text_masked"], json!(false));
+        assert_eq!(result["target"]["node"]["text"], json!("Ada"));
+        assert!(result["target"]["node"].get("visible_bounds").is_none());
+    }
+
+    #[test]
+    fn settle_timeout_envelope_carries_delivery_evidence_and_hint() {
+        let settle = json!({
+            "mode": "strict",
+            "settled": false,
+            "bound": "timeout",
+            "reason": "newer-store",
+            "first_change_ms": 442,
+            "pixels_changed": true
+        });
+        let delivered = json!({
+            "action": "tap",
+            "accepted": true,
+            "handled": true,
+            "state_changed": true,
+            "acks": [{"seq": 1, "handled": true, "latency_us": 5}],
+            "settle": settle
+        });
+        let envelope = settle_timeout_envelope(
+            "req_timeout",
+            "s_timeout",
+            Trust::Trusted,
+            &settle,
+            delivered.clone(),
+        );
+        assert!(!envelope.ok());
+        let error = envelope.error().expect("error");
+        assert_eq!(error.code, ErrorCode::Timeout);
+        let details = error.details.as_ref().expect("details");
+        assert_eq!(details["reason"], "settle_timeout");
+        assert_eq!(details["delivery"]["handled"], true);
+        assert_eq!(details["handled"], true);
+        assert_eq!(details["state_changed"], true);
+        assert_eq!(details["first_change_ms"], 442);
+        assert_eq!(details["acks"][0]["seq"], 1);
+        assert_eq!(envelope.result(), Some(&delivered));
+        let hint = error.hint.as_str();
+        assert!(hint.contains("input landed"), "{hint}");
+        assert!(hint.contains("settle: \"content\""), "{hint}");
+        assert!(hint.contains("acos_observe_tree"), "{hint}");
+    }
+
+    fn budget_tree() -> Value {
+        let nodes: Vec<Value> = (0..4)
+            .map(|i| {
+                json!({
+                    "id": format!("n{i}_dev.acos.fixtures.counter:id/id{i}"),
+                    "resource_id": format!("dev.acos.fixtures.counter:id/id{i}"),
+                    "class": "android.widget.Button",
+                    "text": format!("Control {i}"),
+                    "content_desc": "",
+                    "bounds": format!("[42,{}][1022,{}]", 300 + i * 120, 420 + i * 120),
+                    "clickable": true,
+                    "visible": true,
+                    "window": "main",
+                    "package": "dev.acos.fixtures.counter",
+                    "enabled": true,
+                    "focused": false,
+                    "password": false,
+                    "scrollable": false,
+                    "checked": false,
+                    "selected": false,
+                })
+            })
+            .collect();
+        json!({
+            "compact": true,
+            "complete": true,
+            "truncated": false,
+            "truncated_by": null,
+            "guest_truncated": false,
+            "max_nodes_truncated": false,
+            "max_nodes": 2000,
+            "node_count": 4,
+            "returned": 4,
+            "cursor": 0,
+            "next_cursor": null,
+            "windows": [],
+            "nodes": nodes,
+            "note": "compact view: visible text/content_desc nodes in reading order; full tree: /run/user/1000/acos/art-sessions/s_budget-0123456789abcdef/tree/1.json"
+        })
+    }
+
+    fn budget_settle() -> Value {
+        json!({
+            "mode": "strict",
+            "settled": true,
+            "bound": "strict-event",
+            "ack_ms": 5,
+            "first_change_ms": 120,
+            "frame_ms": 606,
+            "pixels_changed": true,
+            "state_changed": true,
+            "meaning": "mode=strict frames are event-settled; ack_ms is publish -> the gesture's own FINISHED, first_change_ms is publish -> the probe sample that differs from the pre-action tree, frame_ms is publish -> the bound C1 store",
+            "strict_rule": "event",
+        })
+    }
+
+    fn budget_timing() -> Value {
+        json!({
+            "total_ms": 806,
+            "note": "total_ms is the whole serve verb; the other fields are measured around the acos-art round trip and the host-side absorb",
+            "input": {
+                "absorb_ms": 0,
+                "ack_ms": 5,
+                "bound": "strict-event",
+                "first_change_ms": 120,
+                "frame_ms": 606,
+                "frame_seq_after": 4,
+                "frame_seq_before": 2,
+                "guest_command_ms": 805,
+                "host_recovery_ms": 0,
+                "how": "guest_command_ms is the whole tap/key/type_text round trip (guest delivery + its settle window + C1 capture); input_ack_ms is the guest's own delivery ack; absorb_ms is host PNG read + tree parse; settle_estimate_ms is the remainder",
+                "input_ack_ms": 5,
+                "mode": "strict",
+                "recovery_polls": 0,
+                "settle_estimate_ms": 800,
+                "settled": true,
+            }
+        })
+    }
+
+    fn budget_launch_result() -> Value {
+        let modules: Vec<Value> = (0..32)
+            .map(|i| {
+                json!({
+                    "id": if i == 0 { "core".to_string() } else { format!("module.{i}") },
+                    "profile": if i == 0 { "real" } else { "off" },
+                    "attach": "hot",
+                    "state": if i == 0 { "attached" } else { "off" },
+                    "fidelity": if i == 0 { "real" } else { "off" },
+                    "reason": "x".repeat(300),
+                    "details": {"services": 24, "note": "y".repeat(200)},
+                })
+            })
+            .collect();
+        let mut result = json!({
+            "session_id": "s_budget",
+            "session_token": "0123456789abcdef",
+            "launched": true,
+            "relaunch": false,
+            "reused_live_session": false,
+            "restarted_finished_task": false,
+            "data_preserved": false,
+            "replaced_guest": null,
+            "activity": "dev.acos.fixtures.counter/.MainActivity",
+            "apk": "/home/user/acos/fixtures/build/apps/counter.apk",
+            "artifacts_dir": "/run/user/1000/acos/art-sessions/s_budget-0123456789abcdef",
+            "stage_reached": "first_frame",
+            "isolation": "fresh-guest-process",
+            "tree": budget_tree(),
+        });
+        result["tree_shaped"] = json!(true);
+        result["tree_max_nodes"] = json!(2000);
+        result["tree_node_count"] = json!(4);
+        result["tree_truncated"] = json!(false);
+        result["tree_complete"] = json!(true);
+        result["tree_truncated_by"] = Value::Null;
+        result["tree_guest_truncated"] = json!(false);
+        result["tree_max_nodes_truncated"] = json!(false);
+        result["tree_path"] = json!("/run/user/1000/acos/art-sessions/s_budget-0123456789abcdef/tree/1.json");
+        result["tree_next_cursor"] = Value::Null;
+        result["events"] = json!([]);
+        result["boot_ms"] = json!(3);
+        result["ms_basis"] = json!("observed_at_ready");
+        result["stages"] = json!([
+            {"stage": "process", "ok": true, "status": "ok", "ms": 3},
+            {"stage": "activity_resumed", "ok": true, "status": "ok", "ms": 3},
+            {"stage": "first_frame", "ok": true, "status": "ok", "ms": 3}
+        ]);
+        result["provenance"] = json!({
+            "apk": {"path": "/home/user/acos/fixtures/build/apps/counter.apk",
+                    "sha256": "ab".repeat(32), "sha256_12": "abababababab", "size_bytes": 12756},
+            "engine": "art",
+            "fidelity": "art-reference",
+            "warnings": [],
+            "rule": "x".repeat(120),
+        });
+        result["animations"] = json!("on");
+        result["theme"] = json!("light");
+        result["insets"] = json!("carve");
+        result["modules"] = json!(modules);
+        result["extra_apks"] = json!([]);
+        result["boot_image"] = json!({"boot_image": "z".repeat(120), "cache": "hit"});
+        result["frame"] = json!({"frame_seq": 1, "md5": "", "captured_at": "2026-01-01T00:00:00Z",
+                                 "buffer_generation": 1, "frame_number": 1, "pixels": false,
+                                 "identity": "C1 buffer metadata (no pixel copy)"});
+        result["last_frame_seq"] = json!(1);
+        result["settle"] = budget_settle();
+        result["first_frame"] = json!({"traversals": 1, "waited_ms": 4, "event_waits": 0,
+                                       "settled": true, "bound": "strict-event", "nodes": 4,
+                                       "placeholder": false, "placeholder_suspect": false,
+                                       "budget_ms": 3000, "frame_seq": 1, "frame_number": 1,
+                                       "frames": 1, "frames_advanced": false,
+                                       "pixels_compared": false, "pixels_changed": false,
+                                       "window_ms": 3000, "window_spent": false});
+        result["timing"] = json!({"total_ms": 350, "note": "total_ms is the whole serve verb; the other fields are measured around the acos-art round trip and the host-side absorb"});
+        result["engine"] = json!("art");
+        result["engine_frozen"] = json!(false);
+        result["trust"] = json!("trusted");
+        result["evidence_label"] = json!("host-pixel");
+        result["evidence"] = json!({"frame": "host-observed", "tree": "guest-asserted",
+                                    "logs": "guest-asserted", "input_acks": "guest-asserted",
+                                    "state_change": "host-observed"});
+        result
+    }
+
+    fn budget_tap_result() -> Value {
+        let mut button = UiNode::new(
+            "n4_dev.acos.fixtures.counter:id/inc",
+            "android.widget.Button",
+            Bounds::new(42, 368, 273, 494),
+        )
+        .with_resource_id("dev.acos.fixtures.counter:id/inc")
+        .with_text("Increment");
+        button.clickable = true;
+        button.window = "main".into();
+        let target = acos_protocol::ui::tap_target_json(
+            Some(&json!({"id": "inc"})),
+            Some(&button),
+            None,
+            157,
+            431,
+        );
+        let changes = acos_protocol::TreeChanges::none(Default::default(), "Main").summary(0, 0);
+        json!({
+            "action": "tap",
+            "accepted": true,
+            "state_changed": true,
+            "handled": true,
+            "handled_evidence": {"source": "guest", "published": 2, "acked": 2, "unhandled": []},
+            "acks": [{"seq": 1, "handled": true, "latency_us": 5}],
+            "target": target,
+            "settle": budget_settle(),
+            "input_evidence": "`handled` is the app window's own finishInputEvent(handled) answer (guest-asserted, one ack per InputMessage); state_changed is the host's own strict pixel+tree comparison in strict mode, the content-signature comparison in content mode (icons/geometry animation excluded), and the guest's tree-change verdict in fast mode (a fast frame may be mid-animation)",
+            "changes": changes,
+            "timing": budget_timing(),
+            "session_id": "s_budget",
+            "animations": "on",
+            "theme": "light",
+            "insets": "carve",
+            "engine": "art",
+            "engine_frozen": false,
+            "trust": "trusted",
+            "evidence_label": "host-pixel",
+            "evidence": {"frame": "host-observed", "tree": "guest-asserted",
+                         "logs": "guest-asserted", "input_acks": "guest-asserted",
+                         "state_change": "host-observed"},
+            "modules_summary": {"attached": [{"id": "core", "profile": "real"}], "total": 32},
+            "extra_apks": [],
+            "frame": {"frame_seq": 4, "md5": "", "captured_at": "2026-01-01T00:00:00Z",
+                      "buffer_generation": 4, "frame_number": 4, "pixels": false,
+                      "identity": "C1 buffer metadata (no pixel copy)"},
+            "last_frame_seq": 4,
+        })
+    }
+
+    fn budget_observe_result() -> Value {
+        json!({
+            "package": "dev.acos.fixtures.counter",
+            "activity": "dev.acos.fixtures.counter/.MainActivity",
+            "display": {"w": 1080, "h": 2400},
+            "stage_reached": "first_frame",
+            "windows": 1,
+            "truncated": false,
+            "tree_complete": true,
+            "tree_truncated_by": null,
+            "tree_guest_truncated": false,
+            "tree_max_nodes_truncated": false,
+            "max_nodes": 2000,
+            "node_count": 4,
+            "tree": budget_tree(),
+            "tree_shaped": true,
+            "tree_path": "/run/user/1000/acos/art-sessions/s_budget-0123456789abcdef/tree/1.json",
+            "tree_next_cursor": null,
+            "settle": budget_settle(),
+            "timing": {"total_ms": 180, "note": "x".repeat(120), "read": {"traverse_ms": 40}},
+            "session_id": "s_budget",
+            "animations": "on",
+            "theme": "light",
+            "insets": "carve",
+            "engine": "art",
+            "engine_frozen": false,
+            "trust": "trusted",
+            "evidence_label": "guest-asserted",
+            "evidence": {"frame": "host-observed", "tree": "guest-asserted",
+                         "logs": "guest-asserted", "input_acks": "guest-asserted",
+                         "state_change": "host-observed"},
+            "modules_summary": {"attached": [{"id": "core", "profile": "real"}], "total": 32},
+            "extra_apks": [],
+            "frame": {"frame_seq": 1, "md5": "", "captured_at": "2026-01-01T00:00:00Z",
+                      "buffer_generation": 1, "frame_number": 1, "pixels": false,
+                      "identity": "C1 buffer metadata (no pixel copy)"},
+            "last_frame_seq": 1,
+        })
+    }
+
+    fn envelope_bytes(result: Value) -> usize {
+        let envelope = Envelope::pass(
+            "req_budget",
+            ProtocolBackend::AcosNative,
+            Fidelity::ArtReference,
+            Metrics::wall_ms(1),
+        )
+        .with_session_id("s_budget".to_string())
+        .with_value_result(result);
+        serde_json::to_string(&envelope).unwrap().len()
+    }
+
+    #[test]
+    fn default_launch_observe_and_tap_envelopes_fit_the_byte_budgets() {
+        let mut launch = budget_launch_result();
+        lean_launch_result(&mut launch, false);
+        let launch_bytes = envelope_bytes(launch);
+        assert!(
+            launch_bytes < 4096,
+            "default counter-shaped launch envelope is {launch_bytes} bytes"
+        );
+
+        let mut observe = budget_observe_result();
+        lean_art_result(&mut observe, "acos_observe_tree", false);
+        let observe_bytes = envelope_bytes(observe);
+        assert!(
+            observe_bytes < 8192,
+            "default counter-shaped observe_tree envelope is {observe_bytes} bytes"
+        );
+
+        let mut tap = budget_tap_result();
+        lean_art_result(&mut tap, "acos_tap", false);
+        let tap_bytes = envelope_bytes(tap);
+        assert!(
+            tap_bytes < 6144,
+            "default counter-shaped tap envelope is {tap_bytes} bytes"
+        );
+    }
+
+    #[test]
+    fn unsettled_observe_keeps_the_full_settle_diagnostics() {
+        let mut result = budget_observe_result();
+        result["settle"] = json!({
+            "mode": "strict",
+            "settled": false,
+            "bound": "timeout",
+            "reason": "newer-store",
+            "pending": {"views": 2, "messages": 1},
+            "stall_pending_ms": 442,
+            "stale_samples": [{"seq": 1, "age_ms": 900}],
+            "anim_callbacks": 3,
+            "meaning": "strict settle could not prove a quiet window",
+            "waited_ms": 3000,
+        });
+        lean_art_result(&mut result, "acos_observe_tree", false);
+        assert_eq!(result["settle"]["settled"], json!(false));
+        assert_eq!(result["settle"]["reason"], json!("newer-store"));
+        assert!(result["settle"]["meaning"].is_string());
+        assert!(result["settle"]["pending"].is_object());
+        assert_eq!(result["settle"]["stall_pending_ms"], json!(442));
+        assert!(result["settle"]["stale_samples"].is_array());
+        assert_eq!(result["settle"]["anim_callbacks"], json!(3));
+        assert!(result["settle"]["waited_ms"].is_number());
+    }
+
+    #[test]
+    fn unsettled_and_placeholder_launches_keep_full_failure_diagnostics() {
+        let mut unsettled = budget_launch_result();
+        unsettled["settle"] = json!({
+            "mode": "strict",
+            "settled": false,
+            "bound": "timeout",
+            "reason": "newer-store",
+            "meaning": "strict settle could not prove a quiet window",
+            "pending": {"views": 2},
+            "stall_pending_ms": 442,
+            "stale_samples": [{"seq": 1}],
+            "anim_callbacks": 3,
+        });
+        unsettled["first_frame"]["settled"] = json!(false);
+        lean_launch_result(&mut unsettled, false);
+        assert_eq!(unsettled["modules"].as_array().unwrap().len(), 32);
+        assert!(unsettled.get("modules_off").is_none());
+        assert!(unsettled.get("boot_image").is_some());
+        assert!(unsettled.get("evidence").is_some());
+        assert!(unsettled["settle"]["meaning"].is_string());
+        assert!(unsettled["settle"]["pending"].is_object());
+        assert_eq!(unsettled["settle"]["stall_pending_ms"], json!(442));
+        assert!(unsettled["settle"]["stale_samples"].is_array());
+        assert_eq!(unsettled["settle"]["anim_callbacks"], json!(3));
+        assert_eq!(unsettled["first_frame"]["window_ms"], json!(3000));
+
+        let mut placeholder = budget_launch_result();
+        placeholder["first_frame"]["placeholder"] = json!(true);
+        placeholder["settle"]["settled"] = json!(true);
+        lean_launch_result(&mut placeholder, false);
+        assert_eq!(placeholder["modules"].as_array().unwrap().len(), 32);
+        assert!(placeholder.get("modules_off").is_none());
+        assert!(placeholder.get("boot_image").is_some());
+        assert!(placeholder["first_frame"]["placeholder"].is_boolean());
+        assert!(placeholder["settle"]["meaning"].is_string());
     }
 
     #[test]
@@ -6670,6 +8962,21 @@ mod tests {
         assert!(tmp_dest.is_file(), "temp dir destination should succeed");
         let _ = std::fs::remove_dir_all(tmp_dest.parent().unwrap());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_screenshot_path_strips_one_level_of_literal_quotes() {
+        assert_eq!(screenshot_path("\"quoted.png\"").unwrap(), "quoted.png");
+        assert_eq!(screenshot_path(" 'quoted.png' ").unwrap(), "quoted.png");
+        assert_eq!(screenshot_path("relshot.png").unwrap(), "relshot.png");
+        assert_eq!(screenshot_path("\"\"x.png\"\"").unwrap(), "\"x.png\"");
+        assert!(screenshot_path("\"unbalanced.png").is_err());
+        assert!(screenshot_path("unbalanced.png\"").is_err());
+        assert!(screenshot_path("\"\"").is_err());
+        match screenshot_request(&json!({"screenshot": "\"quoted.png\""})).unwrap() {
+            ScreenshotRequest::Path(path) => assert_eq!(path, PathBuf::from("quoted.png")),
+            other => panic!("expected a path request, got {other:?}"),
+        }
     }
 
     /// FB2c item 5: the screenshot destination is caller input, so it is confined
@@ -7318,6 +9625,31 @@ mod tests {
     }
 
     #[test]
+    fn shaped_tree_excludes_occluded_nodes_and_counts_them() {
+        let dir = fb2_scratch("occluded");
+        let mut hidden = node("hidden", "Covered", vec![]);
+        hidden.visible = true;
+        hidden.occluded = true;
+        let mut shown = node("shown", "Visible", vec![]);
+        shown.visible = true;
+        let t = tree(vec![shown, hidden]);
+
+        let default = shaped_tree(&dir, &t, 2000, &json!({}));
+        assert_eq!(default.node_count, 1);
+        assert_eq!(default.view["occluded_hidden"], json!(1));
+        assert_eq!(default.view["nodes"].as_array().unwrap().len(), 1);
+        assert_eq!(default.view["nodes"][0]["text"], json!("Visible"));
+
+        let included = shaped_tree(&dir, &t, 2000, &json!({"include_occluded": true}));
+        assert_eq!(included.node_count, 2);
+        assert_eq!(included.view["occluded_hidden"], json!(1));
+        assert_eq!(included.view["nodes"].as_array().unwrap().len(), 2);
+        assert_eq!(included.view["nodes"][1]["text"], json!("Covered"));
+        assert_eq!(included.view["nodes"][1]["occluded"], json!(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn shaped_tree_with_small_max_nodes_writes_full_tree_to_disk_and_handles_cursor() {
         let mut nodes = Vec::new();
         for i in 0..15 {
@@ -7327,14 +9659,24 @@ mod tests {
             nodes.push(n);
         }
         let dir = fb2_scratch("max-nodes-disk");
-        let (view, max, count, truncated, path, next) =
-            shaped_tree(&dir, &tree(nodes.clone()), 3, &json!({}));
-        assert_eq!(max, 3);
-        assert!(truncated, "inline reply must report max_nodes truncation");
-        assert_eq!(count, 3, "inline compact count reflects max_nodes cap");
-        assert_eq!(next, None);
-        assert_eq!(view["nodes"].as_array().unwrap().len(), 3);
-        let path = path.expect("tree_path");
+        let shaped = shaped_tree(&dir, &tree(nodes.clone()), 3, &json!({}));
+        assert_eq!(shaped.max_nodes, 3);
+        assert!(shaped.truncated, "inline reply must report max_nodes truncation");
+        assert_eq!(
+            shaped.node_count, 3,
+            "inline compact count reflects max_nodes cap"
+        );
+        assert_eq!(shaped.next_cursor, None);
+        assert_eq!(shaped.view["nodes"].as_array().unwrap().len(), 3);
+        assert!(!shaped.complete);
+        assert_eq!(shaped.truncated_by, Some("max_nodes"));
+        assert!(!shaped.guest_truncated);
+        assert!(shaped.max_nodes_truncated);
+        assert_eq!(shaped.view["complete"], json!(false));
+        assert_eq!(shaped.view["truncated_by"], json!("max_nodes"));
+        assert_eq!(shaped.view["guest_truncated"], json!(false));
+        assert_eq!(shaped.view["max_nodes_truncated"], json!(true));
+        let path = shaped.tree_path.expect("tree_path");
         let on_disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(
             on_disk["nodes"].as_array().unwrap().len(),
@@ -7343,17 +9685,127 @@ mod tests {
         );
         assert_eq!(on_disk["truncated"], json!(false));
 
-        let (oor_view, _, oor_count, _, oor_path, oor_next) =
-            shaped_tree(&dir, &tree(nodes), 2000, &json!({"cursor": 99}));
-        assert_eq!(oor_count, 15);
-        assert_eq!(oor_next, None);
-        assert_eq!(oor_view["cursor"], json!(99));
-        assert_eq!(oor_view["cursor_out_of_range"], json!(true));
-        assert_eq!(oor_view["returned"], json!(0));
-        assert_eq!(oor_view["nodes"], json!([]));
-        let note = oor_view["note"].as_str().unwrap();
+        let oor = shaped_tree(&dir, &tree(nodes), 2000, &json!({"cursor": 99}));
+        assert_eq!(oor.node_count, 15);
+        assert_eq!(oor.next_cursor, None);
+        assert_eq!(oor.view["cursor"], json!(99));
+        assert_eq!(oor.view["cursor_out_of_range"], json!(true));
+        assert_eq!(oor.view["returned"], json!(0));
+        assert_eq!(oor.view["nodes"], json!([]));
+        let note = oor.view["note"].as_str().unwrap();
         assert!(note.contains("out of range"), "{note}");
-        assert!(note.contains(&oor_path.unwrap()), "{note}");
+        assert!(note.contains(&oor.tree_path.expect("path")), "{note}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shaped_tree_caps_visible_compact_nodes_not_raw_wrappers() {
+        let dir = fb2_scratch("max-nodes-compact");
+        let mut nodes = Vec::new();
+        for _ in 0..50 {
+            nodes.push(node("", "", vec![]));
+        }
+        let mut first = node("first", "First visible", vec![]);
+        first.visible = true;
+        let mut second = node("second", "Second visible", vec![]);
+        second.visible = true;
+        nodes.push(first);
+        nodes.push(second);
+
+        let one = shaped_tree(&dir, &tree(nodes.clone()), 1, &json!({}));
+        assert_eq!(one.node_count, 1);
+        assert_eq!(one.view["nodes"].as_array().unwrap().len(), 1);
+        assert_eq!(one.view["nodes"][0]["text"], json!("First visible"));
+        assert!(!one.complete);
+        assert_eq!(one.truncated_by, Some("max_nodes"));
+        let path = one.tree_path.expect("tree_path");
+        let on_disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(on_disk["nodes"].as_array().unwrap().len(), 52);
+
+        let all = shaped_tree(&dir, &tree(nodes), 2, &json!({}));
+        assert_eq!(all.node_count, 2);
+        assert_eq!(all.view["nodes"].as_array().unwrap().len(), 2);
+        assert!(all.complete);
+        assert_eq!(all.truncated_by, None);
+
+        let mut guest_truncated = tree(vec![node("only", "Only", vec![])]);
+        guest_truncated.truncated = true;
+        let guest = shaped_tree(&dir, &guest_truncated, 2000, &json!({}));
+        assert_eq!(guest.node_count, 1);
+        assert!(!guest.complete);
+        assert_eq!(guest.truncated_by, Some("guest"));
+        assert!(guest.guest_truncated);
+        assert!(!guest.max_nodes_truncated);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_daemon_tree_reply_shapes_and_echoes_max_nodes() {
+        let dir = fb2_scratch("legacy-max-nodes");
+        let mut raw_nodes = Vec::new();
+        for i in 0..10 {
+            raw_nodes.push(json!({
+                "id": format!("w{i}"),
+                "class": "android.view.View",
+                "resource_id": "",
+                "text": "",
+                "content_desc": "",
+                "bounds": "[0,0][1,1]",
+                "visible": true,
+                "clickable": false,
+                "children": []
+            }));
+        }
+        for (id, text, top) in [("a", "First visible", 0), ("b", "Second visible", 10)] {
+            raw_nodes.push(json!({
+                "id": id,
+                "class": "android.widget.TextView",
+                "resource_id": format!("app:id/{id}"),
+                "text": text,
+                "content_desc": "",
+                "bounds": format!("[0,{top}][100,{}]", top + 10),
+                "visible": true,
+                "clickable": false,
+                "children": []
+            }));
+        }
+        let raw = json!({"nodes": raw_nodes, "truncated": false, "windows": []});
+        let envelope = Envelope::pass(
+            "req_legacy_tree",
+            ProtocolBackend::AcosNative,
+            Fidelity::NativeRuntime,
+            Metrics::wall_ms(0),
+        )
+        .with_session_id("s_legacy".to_string())
+        .with_value_result(json!({"session_id": "s_legacy", "tree": raw}));
+        let shaped =
+            shape_legacy_tree_reply(envelope.clone(), "s_legacy", &json!({"max_nodes": 1}), &dir);
+        let result = shaped.result().expect("result");
+        assert_eq!(result["max_nodes"], json!(1));
+        assert_eq!(result["tree_max_nodes"], json!(1));
+        assert_eq!(result["tree_node_count"], json!(1));
+        assert_eq!(result["tree_returned"], json!(1));
+        assert_eq!(result["tree_complete"], json!(false));
+        assert_eq!(result["tree_truncated_by"], json!("max_nodes"));
+        assert_eq!(result["tree"]["complete"], json!(false));
+        assert_eq!(result["tree"]["truncated_by"], json!("max_nodes"));
+        assert_eq!(result["tree"]["nodes"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            result["tree"]["nodes"][0]["text"],
+            json!("First visible")
+        );
+        let path = result["tree_path"].as_str().expect("tree_path");
+        let on_disk: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(on_disk["nodes"].as_array().unwrap().len(), 12);
+
+        let default = shape_legacy_tree_reply(envelope, "s_legacy", &json!({}), &dir);
+        let result = default.result().expect("result");
+        assert_eq!(result["max_nodes"], json!(2000));
+        assert_eq!(result["tree_max_nodes"], json!(2000));
+        assert_eq!(result["tree_node_count"], json!(2));
+        assert_eq!(result["tree_complete"], json!(true));
+        assert_eq!(result["tree_truncated_by"], Value::Null);
+        assert_eq!(result["tree"]["nodes"].as_array().unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7460,6 +9912,513 @@ mod tests {
             acos_runtime::session::SessionOptions::default(),
         ));
         ServeEngine::new(legacy, Engine::Art, 4, artifacts_root)
+    }
+
+    fn serve_held_art_from_script(
+        dir: &Path,
+        script: &Path,
+    ) -> (ServeEngine, Arc<HeldArtSession>) {
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        std::env::set_var("ACOS_ART_BIN", script);
+        let mut engine = test_serve_engine(dir.join("art-sessions"));
+        engine.live = crate::live_registry::LiveRegistry::at(dir.join("live"));
+        let session = ArtSession::start(&apk, dir).expect("fake session starts");
+        let held = Arc::new(HeldArtSession {
+            apk,
+            artifacts: dir.to_path_buf(),
+            trust: Trust::Trusted,
+            label: Mutex::new(String::new()),
+            device_name: Mutex::new(None),
+            started_ms: Mutex::new(0),
+            launch_token: Mutex::new(String::new()),
+            guest_token: Mutex::new(new_launch_token()),
+            published_guest_token: Mutex::new(PublishedGuestToken::default()),
+            default_settle: Mutex::new("strict"),
+            session: Mutex::new(session),
+            rn_symbols: Mutex::default(),
+            annotations: Mutex::new(crate::engine::annotations::AnnotationStore::new()),
+        });
+        engine.publish_live("s_serve", &held, &held.session.lock().unwrap());
+        (engine, held)
+    }
+
+    fn serve_write_files_script(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let png = dir.join("tiny.png");
+        std::fs::write(&png, crate::engine::fake::TINY_PNG).unwrap();
+        let script = dir.join("fake-acos-art-files-serve.sh");
+        let body = format!(
+            "#!/bin/sh\n\
+             echo '{{\"ok\":true,\"cmd\":\"ready\",\"package\":\"dev.test\",\"activity\":\"dev.test/.Main\",\"width\":1080,\"height\":2400,\"density\":420}}'\n\
+             while IFS= read -r line; do\n\
+               case \"$line\" in\n\
+                 *'\"cmd\":\"tree\"'*)\n\
+                   echo '{{\"ok\":true,\"cmd\":\"tree\",\"frame_seq\":1,\"probe_seq\":1,\"md5\":\"m1\",\"png\":\"{}\",\"settle\":{{\"mode\":\"strict\",\"settled\":true,\"bound\":\"strict-event\"}},\"tree\":{{\"nodes\":[{{\"class\":\"android.widget.TextView\",\"text\":\"Ready\",\"bounds\":\"[0,0][100,100]\",\"visible\":true,\"window\":\"main\"}}]}}}}'\n\
+                   ;;\n\
+                 *'\"cmd\":\"close\"'*)\n\
+                   echo '{{\"ok\":true,\"cmd\":\"close\"}}'\n\
+                   exit 0\n\
+                   ;;\n\
+                 *)\n\
+                   echo '{{\"ok\":true,\"cmd\":\"tree\",\"frame_seq\":1,\"probe_seq\":1,\"md5\":\"m1\",\"png\":\"{}\",\"settle\":{{\"mode\":\"strict\",\"settled\":true,\"bound\":\"strict-event\"}},\"tree\":{{\"nodes\":[]}}}}'\n\
+                   ;;\n\
+               esac\n\
+             done\n",
+            png.display(),
+            png.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        script
+    }
+
+    #[test]
+    fn files_verb_rejects_host_paths_outside_roots_for_every_op_and_warns_live_cache() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = fb2_scratch("serve-files-host-root");
+        let script = serve_write_files_script(&dir);
+        let _guard = crate::engine::art::tests::art_bin_env_lock();
+        let (_engine, held) = serve_held_art_from_script(&dir, &script);
+        let session = held.session.lock().unwrap();
+        let data = session.app_data_dir().expect("app data").to_path_buf();
+        let pkg = acos_art::session_data::create_dir_nofollow(&data, "dev.test").unwrap();
+        std::fs::create_dir_all(pkg.join("files/dir")).unwrap();
+        std::fs::write(pkg.join("files/dir/a.txt"), b"x").unwrap();
+        std::fs::create_dir_all(pkg.join("shared_prefs")).unwrap();
+        std::fs::set_permissions(pkg.join("shared_prefs"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        std::fs::write(pkg.join("shared_prefs/app.xml"), b"x").unwrap();
+
+        let allowed_dir = dir.join("allowed");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        let allowed = vec![allowed_dir.clone()];
+        let outside = dir.join("outside.txt");
+        std::fs::write(&outside, b"x").unwrap();
+        for (op, expected) in [
+            ("push", ErrorCode::UnsafePath),
+            ("pull", ErrorCode::UnsafePath),
+            ("ls", ErrorCode::InvalidArgument),
+            ("rm", ErrorCode::InvalidArgument),
+            ("read", ErrorCode::InvalidArgument),
+        ] {
+            let error = files_verb(
+                &session,
+                &json!({"op": op, "path": "files/x", "host_path": outside}),
+                &allowed,
+            )
+            .expect_err("host_path must be rejected");
+            assert_eq!(error.code(), expected, "op {op}: {error}");
+        }
+
+        let host = allowed_dir.join("seed.xml");
+        std::fs::write(&host, b"seed").unwrap();
+        let pushed = files_verb(
+            &session,
+            &json!({"op": "push", "path": "shared_prefs/new.xml", "host_path": host}),
+            &allowed,
+        )
+        .expect("push");
+        assert!(pushed["live_cache_warning"].as_str().is_some());
+        let pushed = files_verb(
+            &session,
+            &json!({"op": "push", "path": "files/plain.txt", "host_path": host}),
+            &allowed,
+        )
+        .expect("push plain");
+        assert!(pushed.get("live_cache_warning").is_none());
+        let removed = files_verb(
+            &session,
+            &json!({"op": "rm", "path": "shared_prefs/app.xml"}),
+            &allowed,
+        )
+        .expect("rm prefs");
+        assert!(removed["live_cache_warning"].as_str().is_some());
+        let removed = files_verb(
+            &session,
+            &json!({"op": "rm", "path": "files/plain.txt"}),
+            &allowed,
+        )
+        .expect("rm plain");
+        assert!(removed.get("live_cache_warning").is_none());
+
+        symlink(&outside, pkg.join("files/leaf")).unwrap();
+        let error =
+            files_verb(&session, &json!({"op": "read", "path": "files/leaf"}), &allowed)
+                .expect_err("symlink");
+        assert_eq!(error.code(), ErrorCode::UnsafePath);
+        let error =
+            files_verb(&session, &json!({"op": "rm", "path": "files/dir"}), &allowed)
+                .expect_err("non-empty dir");
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+        let error = files_verb(
+            &session,
+            &json!({"op": "ls", "path": "files/dir/a.txt"}),
+            &allowed,
+        )
+        .expect_err("not a directory");
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+
+        drop(session);
+        let _ = held.session.lock().unwrap().close();
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn serve_write_swipe_script(dir: &Path, swipe_reply: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let png = dir.join("tiny.png");
+        std::fs::write(&png, crate::engine::fake::TINY_PNG).unwrap();
+        let script = dir.join("fake-acos-art-swipe-serve.sh");
+        let reply = swipe_reply.replace("__PNG__", &png.display().to_string());
+        let body = format!(
+            "#!/bin/sh\n\
+             echo '{{\"ok\":true,\"cmd\":\"ready\",\"package\":\"dev.test\",\"activity\":\"dev.test/.Main\",\"width\":1080,\"height\":2400,\"density\":420}}'\n\
+             while IFS= read -r line; do\n\
+               case \"$line\" in\n\
+                 *'\"cmd\":\"swipe\"'*)\n\
+                   printf '%s\\n' '{reply}'\n\
+                   ;;\n\
+                 *'\"cmd\":\"tree\"'*)\n\
+                   echo '{{\"ok\":true,\"cmd\":\"tree\",\"frame_seq\":1,\"probe_seq\":1,\"md5\":\"m1\",\"png\":\"{}\",\"settle\":{{\"mode\":\"strict\",\"settled\":true,\"bound\":\"strict-event\"}},\"tree\":{{\"nodes\":[{{\"class\":\"android.widget.TextView\",\"text\":\"Counter\",\"bounds\":\"[0,0][100,100]\",\"visible\":true,\"window\":\"main\"}}]}}}}'\n\
+                   ;;\n\
+                 *'\"cmd\":\"close\"'*)\n\
+                   echo '{{\"ok\":true,\"cmd\":\"close\"}}'\n\
+                   exit 0\n\
+                   ;;\n\
+                 *)\n\
+                   echo '{{\"ok\":false,\"code\":\"UNSUPPORTED_ANDROID_API\",\"error\":\"unsupported\"}}'\n\
+                   ;;\n\
+               esac\n\
+             done\n",
+            png.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        script
+    }
+
+    #[test]
+    fn swipe_strict_settle_timeout_is_not_a_pass() {
+        use crate::engine::art::tests::art_bin_env_lock;
+        let dir = fb2_scratch("serve-swipe-timeout");
+        let script = serve_write_swipe_script(
+            &dir,
+            r#"{"ok":true,"cmd":"swipe","frame_seq":1,"probe_seq":1,"md5":"m1","png":"__PNG__","tree":{"nodes":[{"class":"android.widget.TextView","text":"Counter","bounds":"[0,0][100,100]","visible":true,"window":"main"}]},"gesture":{"seqs":[1,2],"acks":[{"seq":1,"handled":true,"latency_us":10},{"seq":2,"handled":true,"latency_us":10}]},"settle":{"mode":"strict","settled":false,"bound":"timeout","reason":"newer-store","first_change_ms":442,"pixels_changed":true}}"#,
+        );
+        let _guard = art_bin_env_lock();
+        let (engine, held) = serve_held_art_from_script(&dir, &script);
+        let reply = engine.call_art(
+            "r",
+            "s_serve",
+            &held,
+            "acos_swipe",
+            &json!({"from":{"x":1,"y":1},"to":{"x":2,"y":2},"settle":"strict","settle_timeout_ms":100}),
+            &[],
+        );
+        assert!(!reply.ok(), "{reply:?}");
+        let error = reply.error().expect("error envelope");
+        assert_eq!(error.code, ErrorCode::Timeout, "{error:?}");
+        assert_eq!(error.details.as_ref().unwrap()["reason"], "settle_timeout");
+        let _ = held.session.lock().unwrap().close();
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swipe_expect_change_fails_when_the_frame_did_not_change() {
+        use crate::engine::art::tests::art_bin_env_lock;
+        let dir = fb2_scratch("serve-swipe-expect-change");
+        let script = serve_write_swipe_script(
+            &dir,
+            r#"{"ok":true,"cmd":"swipe","frame_seq":1,"probe_seq":1,"md5":"m1","png":"__PNG__","tree":{"nodes":[{"class":"android.widget.TextView","text":"Counter","bounds":"[0,0][100,100]","visible":true,"window":"main"}]},"gesture":{"seqs":[1,2],"acks":[{"seq":1,"handled":true,"latency_us":10},{"seq":2,"handled":true,"latency_us":10}]},"settle":{"mode":"strict","settled":true,"bound":"strict-event","pixels_changed":false}}"#,
+        );
+        let _guard = art_bin_env_lock();
+        let (engine, held) = serve_held_art_from_script(&dir, &script);
+        let reply = engine.call_art(
+            "r",
+            "s_serve",
+            &held,
+            "acos_swipe",
+            &json!({"from":{"x":1,"y":1},"to":{"x":2,"y":2},"expect_change":true}),
+            &[],
+        );
+        assert!(!reply.ok(), "{reply:?}");
+        let error = reply.error().expect("error envelope");
+        assert_eq!(error.code, ErrorCode::AssertionFailed, "{error:?}");
+        assert_eq!(error.details.as_ref().unwrap()["reason"], "expect_change");
+        let _ = held.session.lock().unwrap().close();
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_press_rejects_out_of_range_duration_and_selector_with_point() {
+        use crate::engine::art::tests::{art_bin_env_lock, fake_art_binary};
+        let dir = fb2_scratch("serve-long-press-validation");
+        let script = fake_art_binary(&dir);
+        let _guard = art_bin_env_lock();
+        let (engine, held) = serve_held_art_from_script(&dir, &script);
+        let too_long = engine.call_art(
+            "r",
+            "s_serve",
+            &held,
+            "acos_action",
+            &json!({"action":{"kind":"long_press","x":1,"y":2,"duration_ms":30001}}),
+            &[],
+        );
+        assert_eq!(
+            too_long.error().map(|error| error.code),
+            Some(ErrorCode::InvalidArgument),
+            "{too_long:?}"
+        );
+        let both = engine.call_art(
+            "r",
+            "s_serve",
+            &held,
+            "acos_action",
+            &json!({"action":{"kind":"long_press","selector":{"id":"inc"},"x":1,"y":2}}),
+            &[],
+        );
+        assert_eq!(
+            both.error().map(|error| error.code),
+            Some(ErrorCode::InvalidArgument),
+            "{both:?}"
+        );
+        let _ = held.session.lock().unwrap().close();
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_scope_is_honoured_and_invalid_scope_is_refused_before_destruction() {
+        use crate::engine::art::tests::{art_bin_env_lock, fake_art_binary};
+
+        let dir = fb2_scratch("serve-reset-scope");
+        let script = fake_art_binary(&dir);
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        let _art_bin = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let mut engine = test_serve_engine(dir.join("art-sessions"));
+        engine.live = crate::live_registry::LiveRegistry::at(dir.join("live"));
+        let session = ArtSession::start(&apk, &dir).expect("fake session starts");
+        let app_data = session
+            .app_data_dir()
+            .expect("session owns app-data")
+            .to_path_buf();
+        let state = app_data.join("dev.test/files/state.txt");
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        std::fs::write(&state, b"kept").unwrap();
+        let held = Arc::new(HeldArtSession {
+            apk: apk.clone(),
+            artifacts: dir.clone(),
+            trust: Trust::Trusted,
+            label: Mutex::new(String::new()),
+            device_name: Mutex::new(None),
+            started_ms: Mutex::new(0),
+            launch_token: Mutex::new(String::new()),
+            guest_token: Mutex::new(new_launch_token()),
+            published_guest_token: Mutex::new(PublishedGuestToken::default()),
+            default_settle: Mutex::new("strict"),
+            session: Mutex::new(session),
+            rn_symbols: Mutex::default(),
+            annotations: Mutex::new(crate::engine::annotations::AnnotationStore::new()),
+        });
+        engine.publish_live("s_scope", &held, &held.session.lock().unwrap());
+        let guest_token = held.guest_token();
+
+        let invalid = engine.call_art(
+            "r",
+            "s_scope",
+            &held,
+            "acos_reset",
+            &json!({"scope": "bogus"}),
+            &[],
+        );
+        assert!(!invalid.ok());
+        assert_eq!(
+            invalid.error().unwrap().code,
+            ErrorCode::InvalidArgument,
+            "{invalid:?}"
+        );
+        assert_eq!(held.guest_token(), guest_token);
+        assert_eq!(std::fs::read(&state).unwrap(), b"kept");
+
+        let numeric = engine.call_art(
+            "r",
+            "s_scope",
+            &held,
+            "acos_reset",
+            &json!({"scope": 7}),
+            &[],
+        );
+        assert_eq!(numeric.error().unwrap().code, ErrorCode::InvalidArgument);
+        let null_scope = engine.call_art(
+            "r",
+            "s_scope",
+            &held,
+            "acos_reset",
+            &json!({"scope": null}),
+            &[],
+        );
+        assert_eq!(null_scope.error().unwrap().code, ErrorCode::InvalidArgument);
+        assert_eq!(held.guest_token(), guest_token);
+        assert_eq!(std::fs::read(&state).unwrap(), b"kept");
+
+        let task = engine.call_art(
+            "r",
+            "s_scope",
+            &held,
+            "acos_reset",
+            &json!({"scope": "task"}),
+            &[],
+        );
+        assert!(task.ok(), "{task:?}");
+        assert_eq!(task.result().unwrap()["scope"], json!("task"));
+        assert_eq!(task.result().unwrap()["data_cleared"], json!(false));
+        assert_eq!(std::fs::read(&state).unwrap(), b"kept");
+
+        for scope in ["app", "data", "all"] {
+            std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+            std::fs::write(&state, b"clear").unwrap();
+            let reply = engine.call_art(
+                "r",
+                "s_scope",
+                &held,
+                "acos_reset",
+                &json!({"scope": scope}),
+                &[],
+            );
+            assert!(reply.ok(), "{reply:?}");
+            assert_eq!(reply.result().unwrap()["scope"], json!(scope));
+            assert_eq!(reply.result().unwrap()["data_cleared"], json!(true));
+            assert!(!state.exists(), "scope {scope} must clear app data");
+        }
+
+        held.session.lock().unwrap().close().expect("close");
+        assert!(!app_data.exists(), "close removes session app-data");
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_relaunch_is_honest_and_replace_restarts_the_task() {
+        use crate::engine::art::tests::{art_bin_env_lock, fake_art_binary};
+
+        let dir = fb2_scratch("serve-launch-reuse");
+        let script = fake_art_binary(&dir);
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        let _art_bin = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let engine = test_serve_engine(dir.join("art-sessions"));
+        let ctx = test_call_ctx(&dir);
+        let base = json!({"request_id": "r1", "session_id": "s_live"});
+
+        let first = engine.call(
+            "acos_launch",
+            &json!({"base": base, "apk": apk, "settle": "fast", "pixels": false}),
+            &ctx,
+        );
+        assert!(first.ok(), "{first:?}");
+        assert_eq!(first.result().unwrap()["reused_live_session"], json!(false));
+        assert_eq!(first.result().unwrap()["relaunch"], json!(false));
+        let app_data = engine
+            .held("s_live")
+            .expect("held session")
+            .session
+            .lock()
+            .unwrap()
+            .app_data_dir()
+            .expect("session owns app-data")
+            .to_path_buf();
+        assert_eq!(first.result().unwrap()["data_preserved"], json!(false));
+        let state = app_data.join("dev.test/files/state.txt");
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        std::fs::write(&state, b"kept").unwrap();
+
+        let reused = engine.call(
+            "acos_launch",
+            &json!({"base": base, "apk": apk, "settle": "fast", "pixels": false}),
+            &ctx,
+        );
+        assert!(reused.ok(), "{reused:?}");
+        assert_eq!(reused.result().unwrap()["reused_live_session"], json!(true));
+        assert_eq!(reused.result().unwrap()["relaunch"], json!(false));
+
+        let bad = engine.call(
+            "acos_launch",
+            &json!({"base": base, "apk": apk, "replace": "yes"}),
+            &ctx,
+        );
+        assert_eq!(bad.error().unwrap().code, ErrorCode::InvalidArgument);
+
+        let replaced = engine.call(
+            "acos_launch",
+            &json!({"base": base, "apk": apk, "settle": "fast", "pixels": false, "replace": true}),
+            &ctx,
+        );
+        assert!(replaced.ok(), "{replaced:?}");
+        assert_eq!(replaced.result().unwrap()["reused_live_session"], json!(false));
+        assert_eq!(replaced.result().unwrap()["relaunch"], json!(true));
+        assert_eq!(replaced.result().unwrap()["data_preserved"], json!(true));
+        assert_eq!(std::fs::read(&state).unwrap(), b"kept");
+
+        let destroyed = engine.call("acos_destroy", &json!({"base": base}), &ctx);
+        assert!(destroyed.ok(), "{destroyed:?}");
+        assert!(!app_data.exists(), "destroy removes session app-data");
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_reports_task_finished_after_the_last_window_is_gone() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = fb2_scratch("serve-task-finished");
+        let script = dir.join("fake-acos-art-gone.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             echo '{\"ok\":true,\"cmd\":\"ready\",\"package\":\"dev.test\",\"activity\":\"dev.test/.Main\",\"width\":1080,\"height\":2400,\"density\":420}'\n\
+             while IFS= read -r line; do\n\
+               case \"$line\" in\n\
+                 *'\"cmd\":\"key\"'*)\n\
+                   echo '{\"ok\":true,\"cmd\":\"key\",\"frame_seq\":1,\"window_gone\":true,\"task_finished\":true,\"tree\":{\"nodes\":[],\"windows\":[]},\"gesture\":{\"seqs\":[1,2],\"acks\":[],\"window_removed\":true},\"settle\":{\"mode\":\"strict\",\"settled\":true,\"bound\":\"window-gone\",\"task_finished\":true,\"window_gone\":true}}'\n\
+                   ;;\n\
+                 *'\"cmd\":\"close\"'*)\n\
+                   echo '{\"ok\":true,\"cmd\":\"close\"}'\n\
+                   exit 0\n\
+                   ;;\n\
+                 *)\n\
+                   echo '{\"ok\":false,\"code\":\"UNSUPPORTED_ANDROID_API\",\"error\":\"unsupported\"}'\n\
+                   ;;\n\
+               esac\n\
+             done\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        let _art_bin = crate::engine::art::tests::art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let mut session = ArtSession::start(&apk, &dir).expect("fake session starts");
+        session.key("back").expect("key finishes the task");
+        assert!(session.task_finished());
+        let status = status_value(&session);
+        assert_eq!(status["launched"], json!(false));
+        assert_eq!(status["reason"], json!("task_finished"));
+        assert_eq!(status["task_finished"], json!(true));
+        session.close().expect("clean close");
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `acos_reset` replaces the guest, so a control op validated against the
@@ -7835,6 +10794,7 @@ mod tests {
         CallContext {
             cancel: acos_mcp::CancelToken::new(),
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
+            wall_budget_ms: 30_000,
             budget: acos_protocol::ResourceBudget::default(),
             allowed_roots: vec![dir.to_path_buf()],
             artifacts_dir: dir.to_path_buf(),
@@ -8091,7 +11051,11 @@ mod tests {
 
     /// One `/symbolicate` answer, sent only once the returned sender fires; the
     /// receiver fires when the request has arrived.
-    fn gated_metro() -> (u16, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    fn gated_metro() -> (
+        u16,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -8121,12 +11085,14 @@ mod tests {
         use std::sync::{Arc, Mutex};
         use std::time::{Duration, Instant};
 
-        let record = |port| acos_verify::backend::LogRecord {
+        let record = |port| {
+            acos_verify::backend::LogRecord {
             seq: 1,
             timestamp_ms: 1,
             level: LogLevel::Error,
             tag: "ReactNativeJS".to_string(),
             message: format!("TypeError: x\n    at onPress (http://localhost:{port}/index.bundle?platform=android:1:120)"),
+        }
         };
         let wait = Duration::from_secs(5);
         let poll = |memo: Arc<Mutex<acos_verify::symbolicate::SymbolicationMemo>>, port, budget| {
@@ -8144,7 +11110,9 @@ mod tests {
 
         // held before the poll: no request, an honest reason, back on time
         let (port, asked, _release) = gated_metro();
-        let memo = Arc::new(Mutex::new(acos_verify::symbolicate::SymbolicationMemo::default()));
+        let memo = Arc::new(Mutex::new(
+            acos_verify::symbolicate::SymbolicationMemo::default(),
+        ));
         let held = memo.lock().unwrap();
         let started = Instant::now();
         let reply = poll(Arc::clone(&memo), port, Duration::from_millis(100))
@@ -8188,24 +11156,31 @@ mod tests {
         let fast_port = fast_listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
             for mut stream in fast_listener.incoming().flatten() {
-                let body =
-                    json!({"stack": [{"file": "App.js", "lineNumber": 26, "column": 4}]}).to_string();
+                let body = json!({"stack": [{"file": "App.js", "lineNumber": 26, "column": 4}]})
+                    .to_string();
                 let _ = stream.write_all(
-                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len())
-                        .as_bytes(),
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
                 );
             }
         });
 
-        let record = |seq, p| acos_verify::backend::LogRecord {
+        let record = |seq, p| {
+            acos_verify::backend::LogRecord {
             seq,
             timestamp_ms: seq,
             level: LogLevel::Error,
             tag: "ReactNativeJS".to_string(),
             message: format!("TypeError: x\n    at onPress (http://localhost:{p}/index.bundle?platform=android:1:120)"),
+        }
         };
 
-        let memo = Arc::new(Mutex::new(acos_verify::symbolicate::SymbolicationMemo::default()));
+        let memo = Arc::new(Mutex::new(
+            acos_verify::symbolicate::SymbolicationMemo::default(),
+        ));
         let mut warm_reply = json!({});
         PendingRn::from_records(&[record(1, fast_port)], Some(fast_port), &[])
             .unwrap()
@@ -8302,5 +11277,137 @@ mod tests {
             &json!({ "expected_launch_token": rotated_token }),
         );
         assert!(accepted.is_none(), "post-reset token must be accepted");
+    }
+    #[test]
+    fn type_checks_focus_on_the_fresh_post_action_tree() {
+        use crate::engine::art::tests::art_bin_env_lock;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = fb2_scratch("serve-type-fresh-tree");
+        let png = dir.join("tiny.png");
+        std::fs::write(&png, crate::engine::fake::TINY_PNG).unwrap();
+        let script = dir.join("fake-type-art.sh");
+        let body = format!(
+            "#!/bin/sh\n\
+echo '{{\"ok\":true,\"cmd\":\"ready\",\"package\":\"dev.test\",\"activity\":\"dev.test/.Main\",\"width\":1080,\"height\":2400,\"density\":420}}'\n\
+while IFS= read -r line; do\n\
+  case \"$line\" in\n\
+    *'\"cmd\":\"tree\"'*)\n\
+      echo '{{\"ok\":true,\"cmd\":\"tree\",\"frame_seq\":1,\"md5\":\"m1\",\"png\":\"{png}\",\"tree\":{{\"nodes\":[{{\"id\":\"field\",\"class\":\"android.widget.EditText\",\"text\":\"\",\"bounds\":\"[0,0][100,100]\",\"visible\":true,\"focused\":true,\"window\":\"main\",\"children\":[]}}]}}}}'\n\
+      ;;\n\
+    *'\"cmd\":\"type_text\"'*)\n\
+      echo '{{\"ok\":true,\"cmd\":\"type_text\",\"frame_seq\":2,\"probe_seq\":2,\"md5\":\"m2\",\"png\":\"{png}\",\"tree\":{{\"nodes\":[{{\"id\":\"field\",\"class\":\"android.widget.EditText\",\"text\":\"\",\"bounds\":\"[0,0][100,100]\",\"visible\":true,\"focused\":false,\"window\":\"main\",\"children\":[]}}]}},\"gesture\":{{\"seqs\":[1],\"acks\":[{{\"seq\":1,\"handled\":false,\"latency_us\":10}}]}},\"settle\":{{\"mode\":\"strict\",\"settled\":true,\"bound\":\"event\",\"first_change_ms\":1}}}}'\n\
+      ;;\n\
+    *'\"cmd\":\"close\"'*)\n\
+      echo '{{\"ok\":true,\"cmd\":\"close\"}}'\n\
+      exit 0\n\
+      ;;\n\
+    *)\n\
+      echo '{{\"ok\":false,\"code\":\"UNSUPPORTED_ANDROID_API\",\"error\":\"unsupported\"}}'\n\
+      ;;\n\
+  esac\n\
+done\n",
+            png = png.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+
+        let _guard = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let mut session = ArtSession::start(&apk, &dir).expect("fake session starts");
+        session.frame().expect("bind focused pre-action tree");
+        let error = type_text(&mut session, &json!({"text": "abc"}), &[])
+            .expect_err("focus lost after typing must not pass");
+        assert_eq!(error.code(), ErrorCode::InputNotHandled);
+        let details = error.to_protocol_error().details.expect("details");
+        assert_eq!(details["focused_node"], Value::Null);
+        assert_eq!(details["acks"][0]["handled"], json!(false));
+
+        let empty = type_text(&mut session, &json!({"text": ""}), &[])
+            .expect_err("empty text is a caller error");
+        assert_eq!(empty.code(), ErrorCode::InvalidArgument);
+        let details = empty.to_protocol_error().details.expect("details");
+        assert_eq!(details["field"], json!("text"));
+
+        let _ = session.close();
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settle_timeout_ms_rejects_zero_negative_and_non_integer_values() {
+        for bad in [
+            json!({"settle_timeout_ms": 0}),
+            json!({"settle_timeout_ms": -5}),
+            json!({"settle_timeout_ms": 1.5}),
+            json!({"settle_timeout_ms": "10"}),
+        ] {
+            let error = settle_timeout_arg(&bad).expect_err(&format!("{bad} must be rejected"));
+            assert_eq!(error.code(), ErrorCode::InvalidArgument, "{bad}");
+            let details = error.to_protocol_error().details.expect("details");
+            assert_eq!(details["field"], json!("settle_timeout_ms"), "{bad}");
+            assert!(details["reason"].as_str().is_some(), "{bad}: {details}");
+        }
+        let too_large = settle_timeout_arg(&json!({"settle_timeout_ms": 900000}))
+            .expect_err("above the schema maximum must be rejected");
+        assert_eq!(too_large.code(), ErrorCode::InvalidArgument);
+        let details = too_large.to_protocol_error().details.expect("details");
+        assert_eq!(details["field"], json!("settle_timeout_ms"));
+        assert_eq!(
+            settle_timeout_arg(&json!({})).unwrap(),
+            None
+        );
+        assert_eq!(
+            settle_timeout_arg(&json!({"settle_timeout_ms": null})).unwrap(),
+            None
+        );
+        assert_eq!(
+            settle_timeout_arg(&json!({"settle_timeout_ms": 200})).unwrap(),
+            Some(200)
+        );
+    }
+
+    #[test]
+    fn nested_action_from_file_is_treated_as_secret_file_input() {
+        assert!(secret_file_input(&json!({"from_file": "/allowed/a.txt"})));
+        assert!(secret_file_input(
+            &json!({"action": {"kind": "type", "from_file": "/allowed/a.txt"}})
+        ));
+        assert!(!secret_file_input(&json!({"from_file": null})));
+        assert!(!secret_file_input(
+            &json!({"action": {"kind": "type", "from_file": null}})
+        ));
+        assert!(!secret_file_input(&json!({"action": {"kind": "type", "clear": true}})));
+        assert!(!secret_file_input(&json!({"action": {"kind": "tap"}})));
+    }
+
+    #[test]
+    fn corrupt_final_dump_is_invalid_evidence_not_an_empty_buffer() {
+        let dir = repo_root_for_test().join(format!(
+            "serve-corrupt-dump-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("art-frames")).unwrap();
+        std::fs::write(
+            dir.join("art-frames/logd-final.jsonl"),
+            "{\"seq\":1,\"tag\":\"t\",\"message\":\"ok\"}\nnot json\n",
+        )
+        .unwrap();
+        let error = flush_logcat_from_final(&dir).expect_err("corrupt dump must fail");
+        assert_eq!(error.reason, "dump_invalid", "{}", error.detail);
+        assert!(!dir.join("logs/logcat.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn repo_root_for_test() -> std::path::PathBuf {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let cache = dir.join(".cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::canonicalize(&cache).unwrap_or(cache)
     }
 }

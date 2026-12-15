@@ -16,6 +16,7 @@ use crate::error::ErrorCode;
 use crate::events::Event;
 use crate::frame::FrameMeta;
 use crate::identity::{DisplaySpec, IsolationLevel, ResourceBudget};
+use crate::scenario::StepSettle;
 use crate::ui::{Selector, UiTree};
 use crate::verdict::{ResourceReport, Verdict};
 
@@ -614,11 +615,14 @@ pub struct ObserveRequest {
     /// Include frame metadata.
     #[serde(default = "default_true_bool")]
     pub include_frame: bool,
-    /// Maximum nodes to return (truncation is reported).
+    /// Maximum visible compact nodes to return (truncation is reported separately from guest truncation).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_nodes: Option<usize>,
     /// Write this frame's PNG (`true` = under the session's artifacts and return
-    /// the path; a string = that destination inside the artifacts directory).
+    /// the path; a path string = that destination inside the session's
+    /// artifacts, an allowed workspace root, or the temp directory, with no
+    /// inline image preview; one level of surrounding literal quotes is
+    /// stripped).
     ///
     /// The pixels are always those of the frame the tree in the same reply
     /// describes; a placeholder/no-pixel frame is `NO_FRESH_FRAME`, never an
@@ -652,8 +656,10 @@ fn screenshot_argument_schema(_: &mut schemars::gen::SchemaGenerator) -> schemar
         metadata: Some(Box::new(Metadata {
             description: Some(
                 "Write this frame's PNG: `true` writes under the session's artifacts and \
-                 returns the path; a string is a destination inside that directory. The \
-                 pixels are always the frame the returned tree describes."
+                 returns the path; a path string writes to that destination (inside the \
+                 session's artifacts, an allowed workspace root, or the temp directory) and \
+                 returns no inline image preview. The pixels are always the frame the \
+                 returned tree describes."
                     .to_string(),
             ),
             ..Default::default()
@@ -844,7 +850,11 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         selector: Option<Selector>,
         /// Text to enter.
-        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        /// Read text from a file under the allowed roots.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_file: Option<String>,
         /// Clear the field first.
         #[serde(default)]
         clear: bool,
@@ -917,9 +927,20 @@ impl Action {
                     );
                 }
             }
-            Action::LongPress { selector, x, y, .. } => {
+            Action::LongPress {
+                selector,
+                x,
+                y,
+                duration_ms,
+            } => {
                 if selector.is_none() && (x.is_none() || y.is_none()) {
                     errors.push("long_press needs `selector` or both `x` and `y`".to_string());
+                }
+                if selector.is_some() && (x.is_some() || y.is_some()) {
+                    errors.push("long_press accepts `selector` or `x`/`y`, not both".to_string());
+                }
+                if *duration_ms == 0 || *duration_ms > 30_000 {
+                    errors.push("long_press.duration_ms must be in 1..=30000".to_string());
                 }
                 if let Some(sel) = selector {
                     errors.extend(
@@ -932,10 +953,22 @@ impl Action {
             Action::Type {
                 selector,
                 text,
+                from_file,
                 clear,
             } => {
-                if text.is_empty() && !clear {
-                    errors.push("type needs non-empty `text` (or `clear: true`)".to_string());
+                if from_file.as_deref() == Some("") {
+                    errors.push("type.from_file must not be empty".to_string());
+                }
+                if from_file.is_some() && (text.is_some() || *clear) {
+                    errors.push("type accepts `from_file` with neither `text` nor `clear`".to_string());
+                }
+                if text.as_deref().unwrap_or("").is_empty()
+                    && from_file.is_none()
+                    && !clear
+                {
+                    errors.push(
+                        "type needs non-empty `text`, `from_file`, or `clear: true`".to_string(),
+                    );
                 }
                 if let Some(sel) = selector {
                     errors.extend(
@@ -970,6 +1003,26 @@ impl Action {
     }
 }
 
+/// Named diff mode for an input action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ActionDiffMode {
+    /// Bounded summary.
+    Summary,
+    /// Complete diff.
+    Full,
+}
+
+/// `diff` argument for an input action: boolean or named mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ActionDiff {
+    /// Boolean form: false disables, true selects the full diff.
+    Bool(bool),
+    /// Named form: `"summary"` or `"full"`.
+    Mode(ActionDiffMode),
+}
+
 /// `action`: deliver one input action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ActionRequest {
@@ -977,6 +1030,21 @@ pub struct ActionRequest {
     pub base: RequestBase,
     /// The action.
     pub action: Action,
+    /// Settle rule for the action's frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle: Option<StepSettle>,
+    /// Bound for the action's settle wait in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle_timeout_ms: Option<u64>,
+    /// Include the settled tree diff (`changes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<ActionDiff>,
+    /// Fail when the settled frame did not change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_change: Option<bool>,
+    /// Return the pre-lean verbose blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verbose: Option<bool>,
 }
 
 /// `action` result.
@@ -1088,6 +1156,9 @@ pub struct ResetRequest {
     pub base: RequestBase,
     /// What to reset.
     pub scope: ResetScope,
+    /// Return the pre-lean verbose blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verbose: Option<bool>,
 }
 
 /// `reset` result.
@@ -1480,6 +1551,32 @@ pub enum CommandResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn type_action_accepts_clear_only_and_from_file_only() {
+        let clear_only: ActionRequest = serde_json::from_value(serde_json::json!({
+            "base": {"request_id": "r", "session_id": "s"},
+            "action": {"kind": "type", "clear": true}
+        }))
+        .expect("clear-only type action deserializes");
+        assert!(clear_only.action.validation_errors().is_empty());
+        assert_eq!(
+            serde_json::to_value(&clear_only).unwrap()["action"].get("text"),
+            None
+        );
+        let from_file_only: ActionRequest = serde_json::from_value(serde_json::json!({
+            "base": {"request_id": "r", "session_id": "s"},
+            "action": {"kind": "type", "from_file": "/allowed/secret.txt"}
+        }))
+        .expect("from_file-only type action deserializes");
+        assert!(from_file_only.action.validation_errors().is_empty());
+        let missing_all: ActionRequest = serde_json::from_value(serde_json::json!({
+            "base": {"request_id": "r", "session_id": "s"},
+            "action": {"kind": "type"}
+        }))
+        .expect("type action with no input deserializes");
+        assert!(!missing_all.action.validation_errors().is_empty());
+    }
 
     #[test]
     fn action_validation_catches_ambiguity() {

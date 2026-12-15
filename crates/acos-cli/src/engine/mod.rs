@@ -30,11 +30,13 @@ use acos_verify::{
 };
 
 pub mod annotations;
+pub mod app_files;
 pub mod art;
 #[cfg(test)]
 pub mod fake;
 /// Host memory admission before an ART guest is spawned.
 pub mod host_mem;
+pub mod record;
 pub mod rust_vm;
 pub mod serve;
 pub mod zygote_host;
@@ -374,6 +376,22 @@ pub trait SessionBackend {
         ))
     }
 
+    fn screen_record(
+        &mut self,
+        _request: serde_json::Value,
+    ) -> Result<serde_json::Value, BackendError> {
+        Err(BackendError::unsupported(
+            "recording",
+            format!(
+                "the {} engine has no screen recording command",
+                match self.engine() {
+                    Engine::Art => "ART",
+                    Engine::RustVm => "Rust VM",
+                }
+            ),
+        ))
+    }
+
     /// The live module rows, when the engine can publish them after the run
     /// (the verdict cites the final state, not the launch snapshot).
     fn module_rows_handle(
@@ -388,6 +406,13 @@ pub trait SessionBackend {
     /// step can never ask for a different Intent than the process received.
     fn launch_intent(&self) -> Option<&acos_protocol::LaunchIntent> {
         None
+    }
+
+    fn configure(&mut self, change: &EnvironmentChange) -> Result<(), BackendError> {
+        Err(BackendError::unsupported(
+            "environment",
+            format!("this session engine cannot apply `{}`", change.kind()),
+        ))
     }
 
     /// Start the app and return the first completed frame.
@@ -573,8 +598,23 @@ pub trait SessionBackend {
     /// Tap the first node whose text equals `text` (host-side selector).
     fn tap_text(&mut self, text: &str) -> Result<(), BackendError>;
 
+    /// Hold a touch at `(x, y)` for `duration_ms` then lift.
+    fn long_press(&mut self, _x: i32, _y: i32, _duration_ms: u64) -> Result<(), BackendError> {
+        Err(BackendError::unsupported(
+            "input.long_press",
+            "this session engine has no long-press command",
+        ))
+    }
+
     /// Type UTF-8 text into the focused field.
     fn type_text(&mut self, text: &str) -> Result<(), BackendError>;
+
+    fn clear_text(&mut self) -> Result<(), BackendError> {
+        Err(BackendError::unsupported(
+            "input.clear_text",
+            "this session engine has no clear command",
+        ))
+    }
 
     /// Swipe/scroll from `from` to `to` over `duration_ms` on the live window.
     ///
@@ -736,6 +776,10 @@ pub trait SessionBackend {
         None
     }
 
+    fn observation_crash(&mut self) -> Option<acos_verify::backend::CrashRecord> {
+        self.last_crash()
+    }
+
     /// Log records newer than `since` (monotonic per-session sequence).
     ///
     /// A backend that reports `logs: true` must implement this; the default is
@@ -767,7 +811,7 @@ pub trait SessionBackend {
     }
 
     /// Reset app state (fresh Activity).
-    fn reset(&mut self) -> Result<(), BackendError>;
+    fn reset(&mut self, scope: ResetScope) -> Result<(), BackendError>;
 
     /// Stop the session and reap the process tree.
     fn close(&mut self) -> Result<(), BackendError>;
@@ -883,7 +927,7 @@ impl EngineBackend {
     /// a tree whose `frame_seq` differs from the capture's is a backend defect
     /// and is reported, never patched over.
     fn bind_observation(
-        &self,
+        &mut self,
         observed: ObservedFrame,
     ) -> Result<SessionObservation, BackendError> {
         let seq = observed.frame_seq();
@@ -923,7 +967,7 @@ impl EngineBackend {
         };
         let (crashed, settle) = match self {
             EngineBackend::Session { session, .. } => {
-                (session.last_crash(), session.bound_settle().cloned())
+                (session.observation_crash(), session.bound_settle().cloned())
             }
             EngineBackend::Native(_) => (None, None),
         };
@@ -1033,7 +1077,11 @@ impl EngineBackend {
             }
             EngineBackend::Native(_) => unreachable!("native path forwards input"),
         };
-        let node = match tree.find_one(selector) {
+        let node = match if selector.index.is_some() {
+            tree.find_input_candidates(selector).into_iter().next()
+        } else {
+            tree.find_one(selector)
+        } {
             Some(node) => node,
             None => {
                 // A visible match always wins; only when there is none does the
@@ -1322,7 +1370,13 @@ impl Backend for EngineBackend {
                         let target = if let (Some(text), true) = (
                             selector
                                 .as_ref()
-                                .and_then(|selector| selector.id.is_none().then_some(selector))
+                                .and_then(|selector| {
+                                    (selector.id.is_none()
+                                        && selector.content_desc.is_none()
+                                        && selector.index.is_none()
+                                        && selector.bounds.is_none())
+                                    .then_some(selector)
+                                })
                                 .and_then(|selector| selector.text.as_ref())
                                 .and_then(|text| text.exact.clone()),
                             caps.tap_text,
@@ -1398,6 +1452,54 @@ impl Backend for EngineBackend {
                         }
                         self.action_result(previous, action.kind())
                     }
+                    InputAction::LongPress {
+                        selector,
+                        x,
+                        y,
+                        duration_ms,
+                    } => {
+                        if !caps.tap {
+                            return Err(BackendError::unsupported(
+                                "input.long_press",
+                                "no tap/long-press command",
+                            ));
+                        }
+                        let target = match (selector, x, y) {
+                            (Some(selector), _, _) => self.point_for(selector)?,
+                            (None, Some(x), Some(y)) => (String::new(), *x, *y),
+                            _ => {
+                                return Err(BackendError::Error {
+                                    code: acos_protocol::ErrorCode::InvalidArgument,
+                                    detail: "long_press needs `selector` or both `x` and `y`"
+                                        .to_string(),
+                                })
+                            }
+                        };
+                        let target_json = match &*self {
+                            EngineBackend::Session { session, .. } => {
+                                let tree = session.bound_tree();
+                                Some(acos_protocol::ui::tap_target_json(
+                                    selector
+                                        .as_ref()
+                                        .map(|selector| serde_json::json!({"selector": selector.human()}))
+                                        .as_ref(),
+                                    None,
+                                    tree.as_ref(),
+                                    target.1,
+                                    target.2,
+                                ))
+                            }
+                            EngineBackend::Native(_) => None,
+                        };
+                        let previous = self.current_frame_seq();
+                        if let EngineBackend::Session { session, .. } = &mut *self {
+                            session.long_press(target.1, target.2, *duration_ms)?;
+                            if let Some(target_json) = target_json {
+                                session.attach_input_target(target_json);
+                            }
+                        }
+                        self.action_result(previous, action.kind())
+                    }
                     InputAction::Swipe {
                         from,
                         to,
@@ -1423,7 +1525,7 @@ impl Backend for EngineBackend {
                         self.action_result(previous, action.kind())
                     }
                     InputAction::Type {
-                        selector,
+                        selector: _,
                         text,
                         clear,
                     } => {
@@ -1437,28 +1539,11 @@ impl Backend for EngineBackend {
                         let previous = self.current_frame_seq();
                         if let EngineBackend::Session { session, .. } = self {
                             if *clear {
-                                // `clear: true` is part of the protocol, so the
-                                // engine owes the scenario a cleared field. The
-                                // ART session has no clear command; erase the
-                                // field's current text with real DEL key events
-                                // through the same input channel (host-injected,
-                                // then one type_text for the replacement text).
-                                let length = match selector {
-                                    Some(selector) => session
-                                        .tree()?
-                                        .find_one(selector)
-                                        .map(|node| node.text.chars().count())
-                                        .unwrap_or(0),
-                                    None => 0,
-                                };
-                                // A field can hold more characters than its
-                                // on-screen text if the probe truncates; a small
-                                // margin avoids a leftover tail.
-                                for _ in 0..length {
-                                    session.key("delete")?;
-                                }
+                                session.clear_text()?;
                             }
-                            session.type_text(text)?;
+                            if !text.is_empty() {
+                                session.type_text(text)?;
+                            }
                         }
                         self.action_result(previous, action.kind())
                     }
@@ -1568,7 +1653,7 @@ impl Backend for EngineBackend {
                 if !session.capabilities().reset {
                     return Err(BackendError::unsupported("reset", "no reset command"));
                 }
-                session.reset()?;
+                session.reset(_scope)?;
                 if let Some(settle) = session.tree_settle_timeout() {
                     return Err(settle_timeout_error(
                         settle,
@@ -1584,13 +1669,17 @@ impl Backend for EngineBackend {
     fn configure(&mut self, change: &EnvironmentChange) -> Result<(), BackendError> {
         match self {
             EngineBackend::Native(backend) => backend.configure(change),
-            EngineBackend::Session { .. } => Err(BackendError::unsupported(
-                "environment",
-                format!(
-                    "the ART session protocol has no `{}` command yet",
-                    change.kind()
-                ),
+            EngineBackend::Session { session, .. } => session.configure(change),
+        }
+    }
+
+    fn screen_record(&mut self, request: serde_json::Value) -> Result<serde_json::Value, BackendError> {
+        match self {
+            EngineBackend::Native(_) => Err(BackendError::unsupported(
+                "recording",
+                "the Rust VM backend cannot record the screen",
             )),
+            EngineBackend::Session { session, .. } => session.screen_record(request),
         }
     }
 
@@ -2078,6 +2167,10 @@ fn ui_node_from_json(value: &serde_json::Value, depth: usize) -> UiNode {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     node.visible = visible;
+    node.occluded = value
+        .get("occluded")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     node.visible_bounds = visible_bounds;
     node.enabled = value
         .get("enabled")
@@ -2750,9 +2843,11 @@ mod engine_tests {
             None,
             None,
             None,
+            None,
             &[],
             None,
             &[],
+            false,
             None,
         );
         let verdict = envelope.result().unwrap().get("verdict").unwrap();
@@ -3027,7 +3122,7 @@ mod engine_tests {
             Ok(())
         }
 
-        fn reset(&mut self) -> Result<(), BackendError> {
+        fn reset(&mut self, _scope: ResetScope) -> Result<(), BackendError> {
             self.record("reset");
             self.publish(self.cached_top);
             Ok(())
@@ -3115,9 +3210,11 @@ mod engine_tests {
             None,
             None,
             None,
+            None,
             &[],
             None,
             &[],
+            false,
             None,
         );
         assert!(!envelope.status().is_pass());
@@ -3494,10 +3591,7 @@ mod engine_tests {
     }
 
     #[test]
-    fn type_with_clear_erases_the_field_with_keys_before_typing() {
-        // `clear: true` is protocol, not a hint. The ART session has no clear
-        // command, so the engine must erase the field with real DEL key events
-        // through the same input channel before typing the replacement.
+    fn type_with_clear_clears_the_field_before_typing() {
         let dir = artifacts("clear");
         let fake = FakeSession::live_with_type();
         let calls = fake.calls();
@@ -3507,7 +3601,6 @@ mod engine_tests {
             id: Some("count".to_string()),
             ..Selector::default()
         };
-        // The fake's count node reads "0": exactly one character to erase.
         backend
             .input(&InputAction::Type {
                 selector: Some(selector.clone()),
@@ -3517,24 +3610,20 @@ mod engine_tests {
             .expect("type with clear");
         {
             let calls = calls.lock().unwrap();
-            let deletes: Vec<usize> = calls
+            let clear = calls
                 .iter()
-                .enumerate()
-                .filter(|(_, call)| *call == "key(delete)")
-                .map(|(index, _)| index)
-                .collect();
+                .position(|call| call == "clear_text")
+                .expect("clear must use the guest clear command");
             let typed = calls
                 .iter()
                 .position(|call| call == "type_text(7)")
                 .expect("the replacement text is typed");
-            assert_eq!(
-                deletes.len(),
-                1,
-                "one DEL per existing character: {calls:?}"
+            assert!(clear < typed, "clear must precede typing: {calls:?}");
+            assert!(
+                !calls.iter().any(|call| call.starts_with("key(")),
+                "clear must not fall back to key events: {calls:?}"
             );
-            assert!(deletes[0] < typed, "clear must precede typing: {calls:?}");
         }
-        // Negative control: without clear, no DEL is sent.
         backend
             .input(&InputAction::Type {
                 selector: Some(selector),
@@ -3544,9 +3633,9 @@ mod engine_tests {
             .expect("type without clear");
         let calls = calls.lock().unwrap();
         assert_eq!(
-            calls.iter().filter(|call| *call == "key(delete)").count(),
+            calls.iter().filter(|call| *call == "clear_text").count(),
             1,
-            "clear: false must not delete anything: {calls:?}"
+            "clear: false must not clear anything: {calls:?}"
         );
         assert!(calls.iter().any(|call| call == "type_text(8)"));
     }

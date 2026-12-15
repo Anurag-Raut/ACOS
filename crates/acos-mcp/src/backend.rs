@@ -87,6 +87,29 @@ impl Capabilities {
                 })
             })
             .collect();
+        let ffmpeg = ffmpeg_binary();
+        let mut formats = vec![json!("frames"), json!("apng")];
+        if ffmpeg.is_some() {
+            formats.push(json!("mp4"));
+        }
+        let recording = json!({
+            "available": true,
+            "tool": "acos_record",
+            "actions": ["start", "stop", "status"],
+            "formats": formats,
+            "all_formats": ["frames", "apng", "mp4"],
+            "variable_frame_rate": true,
+            "mp4": {
+                "available": ffmpeg.is_some(),
+                "backend": "ffmpeg",
+                "path": ffmpeg.as_ref().map(|p| p.display().to_string()),
+                "reason": if ffmpeg.is_some() {
+                    Value::Null
+                } else {
+                    json!("ffmpeg is not on PATH; format mp4 is refused with UNSUPPORTED_BACKEND naming ffmpeg")
+                },
+            },
+        });
         json!({
             "binary": self.binary.as_ref().map(|p| p.display().to_string()),
             "version": self.version,
@@ -101,6 +124,8 @@ impl Capabilities {
             // the reason (not installed / `ACOS_GUEST_GLES=off` / override).
             // One implementation: the launcher's own selection rule.
             "gles": gles_json(),
+            "recording": recording,
+            "capture": recording,
         })
     }
 }
@@ -110,6 +135,33 @@ impl Capabilities {
 /// One implementation: the provider contract the launcher itself binds
 /// (`acos-gles-provider`), asked with this server's own resolved guest sysroot.
 /// The MCP server does not link the ART launcher for this.
+fn ffmpeg_binary() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join("ffmpeg");
+        let Ok(metadata) = std::fs::metadata(&candidate) else {
+            continue;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 {
+                return Some(candidate);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if metadata.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 fn gles_json() -> Value {
     let sysroot = crate::paths::sysroot();
     let (provider, detail) = acos_gles_provider::capability_for(sysroot.as_deref());
@@ -123,6 +175,8 @@ pub struct CallContext {
     pub cancel: CancelToken,
     /// Hard wall-clock deadline for the call.
     pub deadline: Instant,
+    /// Effective configured wall-clock budget for the call, in milliseconds.
+    pub wall_budget_ms: u64,
     /// Declared resource budget from `base.budget`.
     pub budget: ResourceBudget,
     /// Canonical allowed path roots.
@@ -419,7 +473,7 @@ impl CliBackend {
         };
         let apk_path = match safety::validate_path(apk, &ctx.allowed_roots) {
             Ok(path) => path,
-            Err(reason) => return unsafe_path(request_id, apk, &reason),
+            Err(reason) => return unsafe_path(request_id, apk, &reason, &ctx.allowed_roots),
         };
         let argv = vec![
             "inspect".to_string(),
@@ -445,7 +499,7 @@ impl CliBackend {
         };
         let dex_path = match safety::validate_path(path, &ctx.allowed_roots) {
             Ok(path) => path,
-            Err(reason) => return unsafe_path(request_id, path, &reason),
+            Err(reason) => return unsafe_path(request_id, path, &reason, &ctx.allowed_roots),
         };
         let main = args
             .get("main")
@@ -507,7 +561,7 @@ impl CliBackend {
         };
         let scenario_path = match safety::validate_path(scenario, &ctx.allowed_roots) {
             Ok(path) => path,
-            Err(reason) => return unsafe_path(request_id, scenario, &reason),
+            Err(reason) => return unsafe_path(request_id, scenario, &reason, &ctx.allowed_roots),
         };
 
         let mut argv = vec![
@@ -521,7 +575,7 @@ impl CliBackend {
                     argv.push("--apk".to_string());
                     argv.push(path.display().to_string());
                 }
-                Err(reason) => return unsafe_path(request_id, apk, &reason),
+                Err(reason) => return unsafe_path(request_id, apk, &reason, &ctx.allowed_roots),
             }
         }
         if let Some(artifacts) = args.get("artifacts").and_then(Value::as_str) {
@@ -530,7 +584,7 @@ impl CliBackend {
                     argv.push("--artifacts".to_string());
                     argv.push(path.display().to_string());
                 }
-                Err(reason) => return unsafe_path(request_id, artifacts, &reason),
+                Err(reason) => return unsafe_path(request_id, artifacts, &reason, &ctx.allowed_roots),
             }
         }
         // FB4: a run owns its artifacts directory. The CLI refuses a non-empty
@@ -549,7 +603,7 @@ impl CliBackend {
                     argv.push("--reference".to_string());
                     argv.push(path.display().to_string());
                 }
-                Err(reason) => return unsafe_path(request_id, reference, &reason),
+                Err(reason) => return unsafe_path(request_id, reference, &reason, &ctx.allowed_roots),
             }
         }
         if let Some(fidelity) = args.get("required_fidelity").and_then(Value::as_str) {
@@ -675,7 +729,7 @@ impl CliBackend {
                     argv.push("--sdk".to_string());
                     argv.push(path.display().to_string());
                 }
-                Err(reason) => return unsafe_path(request_id, sdk, &reason),
+                Err(reason) => return unsafe_path(request_id, sdk, &reason, &ctx.allowed_roots),
             }
         }
         if let Some(build_tools) = args.get("build_tools").and_then(Value::as_str) {
@@ -1147,13 +1201,23 @@ fn invalid_argument(request_id: &str, field: &str, reason: &str) -> Envelope {
     )
 }
 
-fn unsafe_path(request_id: &str, path: &str, reason: &str) -> Envelope {
+fn unsafe_path(
+    request_id: &str,
+    path: &str,
+    reason: &str,
+    roots: &[std::path::PathBuf],
+) -> Envelope {
+    let roots_json: Vec<String> = roots
+        .iter()
+        .map(|root| root.display().to_string())
+        .collect();
     Envelope::failure(
         request_id,
         ProtocolBackend::AcosNative,
         Fidelity::StaticAnalysis,
         ProtocolError::new(ErrorCode::UnsafePath, reason.to_string())
-            .with_details(json!({"path": path})),
+            .with_hint(safety::allowed_roots_hint(roots))
+            .with_details(json!({"path": path, "allowed_roots": roots_json})),
         Metrics::wall_ms(0),
     )
 }
@@ -1170,9 +1234,7 @@ fn run_error_envelope(
             format!(
                 "`acos {}` exceeded its wall-clock budget of {} ms",
                 command.as_str(),
-                ctx.deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis()
+                ctx.wall_budget_ms
             ),
         ),
         RunError::Cancelled => (
@@ -1438,6 +1500,25 @@ mod tests {
         assert_ne!(error.hint, acos_protocol::NO_FRAME_TASK_FINISHED_HINT);
     }
 
+    #[test]
+    fn timeout_message_reports_the_configured_budget_not_remaining_time() {
+        let ctx = CallContext {
+            cancel: crate::CancelToken::new(),
+            deadline: Instant::now(),
+            wall_budget_ms: 4321,
+            budget: ResourceBudget::default(),
+            allowed_roots: Vec::new(),
+            artifacts_dir: PathBuf::from("."),
+            max_arg_chars: 4096,
+            max_output_bytes: 4096,
+        };
+        let envelope = run_error_envelope("req_timeout_budget", CommandName::Verify, RunError::Timeout, &ctx);
+        let error = envelope.error().expect("timeout envelope");
+        assert_eq!(error.code, ErrorCode::Timeout);
+        assert!(error.message.contains("4321 ms"), "{}", error.message);
+        assert!(!error.message.contains("0 ms"), "{}", error.message);
+    }
+
     /// FB4: the MCP `acos_verify` tool runs the CLI, so the run-owns-its-dir
     /// rule and its explicit `--overwrite` opt-in must be relayed verbatim. A
     /// fake binary records the argv it receives.
@@ -1476,6 +1557,7 @@ mod tests {
         let ctx = CallContext {
             cancel: crate::CancelToken::new(),
             deadline: Instant::now() + Duration::from_secs(10),
+            wall_budget_ms: 10_000,
             budget: ResourceBudget::default(),
             allowed_roots: vec![dir.clone()],
             artifacts_dir: dir.clone(),

@@ -15,10 +15,11 @@ use std::time::{Duration, Instant};
 use acos_protocol::assertion::{
     AssertionDiff, AssertionResult, RegionAssertion, ScreenshotAssertion,
 };
-use acos_protocol::commands::{Point, ResetScope};
+use acos_protocol::commands::Point;
 use acos_protocol::events::{Event, EventBody};
 use acos_protocol::scenario::{
-    Expectation, ExpectedError, Scenario, ServiceCtlStep, Step, StepRef, StepSettle, SwipeDirection,
+    Expectation, ExpectedError, RecordAction, RecordStep, Scenario, ServiceCtlStep, Step, StepRef,
+    StepSettle, SwipeDirection,
 };
 use acos_protocol::ui::Bounds;
 use acos_protocol::verdict::{
@@ -39,8 +40,8 @@ use crate::backend::{
 use crate::clock::Clock;
 use crate::error::VerifyError;
 use crate::manifest::sha256_file;
-use crate::settle::ObservationSettle;
 use crate::screenshot;
+use crate::settle::ObservationSettle;
 use sha2::{Digest, Sha256};
 
 /// Pacing between `wait_for` live-tree polls. Each poll is a fresh traversal,
@@ -335,7 +336,8 @@ pub fn run_scenario(
     // them afterwards would describe whatever is on disk at the end, which is
     // how a verdict can name a file the run never saw. The capture also keeps
     // size/mtime for the post-run `INPUT_CHANGED_DURING_RUN` check below.
-    let inputs = acos_protocol::provenance::Inputs::capture(&options.apk, Some(&options.scenario_path));
+    let inputs =
+        acos_protocol::provenance::Inputs::capture(&options.apk, Some(&options.scenario_path));
     let caps = backend.capabilities();
     let manifest = backend.manifest(&options.apk)?;
     artifacts::prepare(&options.artifacts_dir)?;
@@ -450,7 +452,8 @@ pub fn run_scenario(
                     // `since_previous_step: false`, so an already-present line
                     // burned the entire `timeout_ms` — 4.07 s of a 4 s deadline
                     // — and then passed.)
-                    let start = log_scope_start(assertion.since_previous_step, index, &step_log_cursors);
+                    let start =
+                        log_scope_start(assertion.since_previous_step, index, &step_log_cursors);
                     // Real elapsed time, not the injected evidence clock: a
                     // `FixedClock` never advances, and a wait must not depend
                     // on the clock a test uses to stamp evidence.
@@ -1314,7 +1317,8 @@ impl<'a> ObservationScope<'a> {
 
 impl Drop for ObservationScope<'_> {
     fn drop(&mut self) {
-        self.backend.set_observation_settle(ObservationSettle::Strict);
+        self.backend
+            .set_observation_settle(ObservationSettle::Strict);
     }
 }
 
@@ -1459,8 +1463,33 @@ fn execute_step(
             // settled) clears the pending confirmation.
             let content_window = Duration::from_millis(crate::settle::content_window_ms(None));
             let mut content_confirmation: Option<Instant> = None;
+            let mut poll_log_seq = all_logs.last().map(|record| record.seq).unwrap_or(0);
             loop {
                 polls += 1;
+                if caps.logs {
+                    match backend.logs_since(poll_log_seq) {
+                        Ok(records) => {
+                            for record in records {
+                                poll_log_seq = poll_log_seq.max(record.seq);
+                            }
+                        }
+                        Err(error)
+                            if matches!(
+                                error.code(),
+                                ErrorCode::AppCrashed
+                                    | ErrorCode::GuestExited
+                                    | ErrorCode::SeccompUnavailable
+                                    | ErrorCode::HostPanic
+                                    | ErrorCode::HostMemoryLimit
+                                    | ErrorCode::HostDiskFull
+                                    | ErrorCode::ZygoteDead
+                            ) =>
+                        {
+                            return StepExec::backend_error(&error, backend.id(), "wait_for");
+                        }
+                        Err(_) => {}
+                    }
+                }
                 let mode = match requested {
                     Some(mode) => mode,
                     None if fell_back_from.is_some() => ObservationSettle::Content,
@@ -1491,6 +1520,15 @@ fn execute_step(
                     }
                     Ok(observation) => {
                         unsettled = None;
+                        if let Some(record) = &observation.crashed {
+                            let error = BackendError::Crash {
+                                exception: record.exception.clone(),
+                                message: record.message.clone(),
+                                stack: record.stack.clone(),
+                                fatal: record.fatal,
+                            };
+                            return StepExec::backend_error(&error, backend.id(), "wait_for");
+                        }
                         if let Some(failure) = observation_binding_error(backend.id(), &observation)
                         {
                             return failure;
@@ -1512,9 +1550,9 @@ fn execute_step(
                             return failure;
                         }
                         let matched = observation.tree.find_one(&wait.selector).cloned();
-                        let satisfied = matched
-                            .as_ref()
-                            .is_some_and(|node| !wait.require_visible || node.visible);
+                        let satisfied = matched.as_ref().is_some_and(|node| {
+                            !wait.require_visible || (node.visible && !node.occluded)
+                        });
                         let settle_record = settle_record_of(
                             &observation,
                             mode,
@@ -1648,6 +1686,25 @@ fn execute_step(
                 tap.expect_change,
             )
         }
+        StepRef::LongPress(press) => {
+            capabilities_used.insert(Capability::Input.as_str().to_string());
+            if !caps.input {
+                return StepExec::unsupported(
+                    Capability::Input,
+                    "the backend cannot deliver a long press",
+                );
+            }
+            backend.set_settle_timeout(press.settle_timeout_ms);
+            backend.set_input_settle(matches!(press.settle, Some(StepSettle::Fast)));
+            backend.set_input_content_settle(matches!(press.settle, Some(StepSettle::Content)));
+            let action = InputAction::LongPress {
+                selector: press.selector.clone(),
+                x: press.x,
+                y: press.y,
+                duration_ms: press.duration_ms.clamp(1, 30_000),
+            };
+            input_step(backend, &action, caps, previous, last_frame_seq, None)
+        }
         StepRef::Swipe(swipe) => {
             capabilities_used.insert(Capability::Input.as_str().to_string());
             if !caps.input {
@@ -1698,9 +1755,7 @@ fn execute_step(
                 scroll.distance,
             ) {
                 Ok(points) => points,
-                Err(error) => {
-                    return StepExec::backend_error(&error, backend.id(), "scroll_until")
-                }
+                Err(error) => return StepExec::backend_error(&error, backend.id(), "scroll_until"),
             };
             let max_attempts = scroll
                 .max_attempts
@@ -1983,7 +2038,16 @@ fn execute_step(
                     "the backend cannot capture frames",
                 );
             }
-            match backend.capture() {
+            backend.set_settle_timeout(capture.settle_timeout_ms);
+            let mode = match capture.settle {
+                Some(StepSettle::Content) => ObservationSettle::Content,
+                _ => ObservationSettle::Strict,
+            };
+            let captured = {
+                let mut scope = ObservationScope::new(backend, mode);
+                scope.backend().capture()
+            };
+            match captured {
                 Ok(observation) => {
                     if let Some(failure) = observation_binding_error(backend.id(), &observation) {
                         return failure;
@@ -2016,7 +2080,7 @@ fn execute_step(
                 return StepExec::unsupported(Capability::Reset, "the backend cannot reset state");
             }
             backend.set_settle_timeout(reset_step.settle_timeout_ms);
-            match backend.reset(ResetScope::App) {
+            match backend.reset(reset_step.scope) {
                 Ok(()) => {
                     // A reset leaves the app in its initial state, i.e. a new
                     // completed frame. Bind that frame as this step's
@@ -2079,6 +2143,7 @@ fn execute_step(
             "call_activity_method requires an injected debug hook that this build does not provide",
         ),
         StepRef::ServiceCtl(ctl) => service_ctl_step(backend, ctl),
+        StepRef::Record(record) => record_step(backend, record),
         StepRef::DevServer(dev) => dev_server_step(backend, dev_host, dev),
         StepRef::AssertJsError(assertion) => {
             capabilities_used.insert(Capability::Logs.as_str().to_string());
@@ -2204,7 +2269,9 @@ fn dev_server_step(
             let exposed = if expose {
                 match backend.expose_host_port(port) {
                     Ok(reply) => Some(reply),
-                    Err(error) => return StepExec::backend_error(&error, backend.id(), "dev_server start"),
+                    Err(error) => {
+                        return StepExec::backend_error(&error, backend.id(), "dev_server start")
+                    }
                 }
             } else {
                 None
@@ -2226,9 +2293,11 @@ fn dev_server_step(
             dev.replace.as_deref(),
             dev.contents.as_deref(),
         ),
-        DevServerOp::WaitServes => {
-            host.wait_serves(dev.contains.as_deref(), dev.absent.as_deref(), timeout(120_000))
-        }
+        DevServerOp::WaitServes => host.wait_serves(
+            dev.contains.as_deref(),
+            dev.absent.as_deref(),
+            timeout(120_000),
+        ),
         DevServerOp::FastRefresh => host.fast_refresh(timeout(120_000)),
         DevServerOp::Reload => host.reload(),
         DevServerOp::Stop => host.stop(),
@@ -2240,15 +2309,16 @@ fn dev_server_step(
                 map.extend(extra);
             }
             let mut exec = StepExec::pass();
-            exec.assertions.push(acos_protocol::assertion::AssertionResult {
-                kind: "dev_server".to_string(),
-                passed: true,
-                expected: Some(serde_json::json!({"op": dev.op})),
-                actual: Some(reply.clone()),
-                diff: None,
-                matched_node_ids: Vec::new(),
-                message: Some(summarize_reply(&reply)),
-            });
+            exec.assertions
+                .push(acos_protocol::assertion::AssertionResult {
+                    kind: "dev_server".to_string(),
+                    passed: true,
+                    expected: Some(serde_json::json!({"op": dev.op})),
+                    actual: Some(reply.clone()),
+                    diff: None,
+                    matched_node_ids: Vec::new(),
+                    message: Some(summarize_reply(&reply)),
+                });
             exec
         }
         Err(error) => {
@@ -2263,7 +2333,9 @@ fn dev_server_step(
                 }
                 return exec;
             }
-            let code = if error.message.contains("did not reach") || error.message.contains("did not answer") {
+            let code = if error.message.contains("did not reach")
+                || error.message.contains("did not answer")
+            {
                 ErrorCode::Timeout
             } else {
                 ErrorCode::InvalidArgument
@@ -2275,15 +2347,16 @@ fn dev_server_step(
                     .with_hint("The dev server is host-side; read `dev-server/metro.log` in the artifacts and the step's details.")
                     .with_details(error.details.clone()),
             );
-            exec.assertions.push(acos_protocol::assertion::AssertionResult {
-                kind: "dev_server".to_string(),
-                passed: false,
-                expected: Some(serde_json::json!({"op": dev.op})),
-                actual: Some(error.details),
-                diff: None,
-                matched_node_ids: Vec::new(),
-                message: Some(error.message),
-            });
+            exec.assertions
+                .push(acos_protocol::assertion::AssertionResult {
+                    kind: "dev_server".to_string(),
+                    passed: false,
+                    expected: Some(serde_json::json!({"op": dev.op})),
+                    actual: Some(error.details),
+                    diff: None,
+                    matched_node_ids: Vec::new(),
+                    message: Some(error.message),
+                });
             exec
         }
     }
@@ -2370,7 +2443,11 @@ impl RnSymbolication {
 
     fn note_revision(&mut self, from: usize, revision: Option<&str>) {
         if let Some(revision) = revision {
-            if self.revisions.last().is_none_or(|(_, last)| last != revision) {
+            if self
+                .revisions
+                .last()
+                .is_none_or(|(_, last)| last != revision)
+            {
                 self.revisions.push((from, revision.to_string()));
             }
         }
@@ -2398,9 +2475,10 @@ impl RnSymbolication {
         error: &mut acos_protocol::rn::JsError,
         retry_after: Duration,
     ) {
-        let revision = self.revision_of(origin.map(|(at, _)| at)).map(str::to_string);
-        symbolicator.metro_serves_revision =
-            revision.is_none() || revision.as_deref() == current;
+        let revision = self
+            .revision_of(origin.map(|(at, _)| at))
+            .map(str::to_string);
+        symbolicator.metro_serves_revision = revision.is_none() || revision.as_deref() == current;
         symbolicator.revision = revision;
         self.memo.symbolicate(
             &symbolicator,
@@ -2592,7 +2670,13 @@ fn observe_js_error(
 ) -> Option<JsEvidence> {
     let bounded = wait.assertion.timeout_ms.is_some();
     let evidence = poll_js_error(
-        backend, ui_tree, wait, all_logs, last_log_seq, log_failure, symbols,
+        backend,
+        ui_tree,
+        wait,
+        all_logs,
+        last_log_seq,
+        log_failure,
+        symbols,
     );
     if bounded {
         // this step's budget never leaks into a later observation
@@ -2766,11 +2850,7 @@ fn js_error_step(
     let check = if observation.order_unknown {
         JsCheck::Fail(ORDER_UNKNOWN.to_string())
     } else {
-        crate::rn_errors::check(
-            assertion,
-            &observation.state,
-            observation.unreachable_last,
-        )
+        crate::rn_errors::check(assertion, &observation.state, observation.unreachable_last)
     };
     // An unread screen never proves it is clear.
     if let (JsCheck::Pass(_), Some(error)) = (&check, &observation.unread_screen) {
@@ -2799,15 +2879,16 @@ fn js_error_step(
     };
     let mut exec = StepExec::pass();
     exec.observation = observation.screen;
-    exec.assertions.push(acos_protocol::assertion::AssertionResult {
-        kind: "js_error".to_string(),
-        passed,
-        expected: Some(expected),
-        actual: Some(actual.clone()),
-        diff: None,
-        matched_node_ids: Vec::new(),
-        message: Some(message.clone()),
-    });
+    exec.assertions
+        .push(acos_protocol::assertion::AssertionResult {
+            kind: "js_error".to_string(),
+            passed,
+            expected: Some(expected),
+            actual: Some(actual.clone()),
+            diff: None,
+            matched_node_ids: Vec::new(),
+            message: Some(message.clone()),
+        });
     if let Some(code) = code {
         exec.status = code.default_status();
         let hint = if observation.order_unknown {
@@ -2824,6 +2905,158 @@ fn js_error_step(
         );
     }
     exec
+}
+
+fn record_step(backend: &mut dyn Backend, record: &RecordStep) -> StepExec {
+    let request = record.to_request_json();
+    match backend.screen_record(request) {
+        Ok(reply) => {
+            let mut expect_map = record
+                .expect
+                .as_ref()
+                .and_then(serde_json::Value::as_object)
+                .cloned();
+            let mut min_frames = None;
+            let mut min_duration_ms = None;
+            let mut invalid_min = None;
+            if let Some(map) = expect_map.as_mut() {
+                if let Some(value) = map.remove("min_frames") {
+                    match value.as_u64() {
+                        Some(frames) => min_frames = Some(frames),
+                        None => invalid_min = Some(("min_frames", value)),
+                    }
+                }
+                if let Some(value) = map.remove("min_duration_ms") {
+                    match value.as_u64() {
+                        Some(ms) => min_duration_ms = Some(ms),
+                        None => invalid_min = Some(("min_duration_ms", value)),
+                    }
+                }
+            }
+            if let Some((key, value)) = invalid_min {
+                let error = BackendError::Failed {
+                    code: ErrorCode::InvalidArgument,
+                    detail: format!(
+                        "record expect `{key}` must be a non-negative integer (got {value})"
+                    ),
+                };
+                return StepExec::backend_error(&error, backend.id(), "record");
+            }
+            let subset_expected = expect_map
+                .filter(|map| !map.is_empty())
+                .map(serde_json::Value::Object);
+            let subset_mismatch = subset_expected
+                .as_ref()
+                .and_then(|expected| json_subset(expected, &reply));
+            let frames = reply
+                .get("frames")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let duration_ms = reply
+                .get("duration_ms")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let stop_reason = reply
+                .get("stop_reason")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let mut failure: Option<(String, serde_json::Value)> = None;
+            if let Some(path) = &subset_mismatch {
+                failure = Some((
+                    format!(
+                        "record {}: the reply does not match `expect` at {path}",
+                        record.action.as_str()
+                    ),
+                    serde_json::json!({
+                        "reason": "expect_mismatch",
+                        "path": path,
+                        "expected": subset_expected.clone(),
+                        "frames": frames,
+                        "duration_ms": duration_ms,
+                    }),
+                ));
+            } else if record.action == RecordAction::Stop && frames == 0 {
+                failure = Some((
+                    "record stop captured 0 frames: the recording received no screen frame; refusing a silent zero-frame pass".to_string(),
+                    serde_json::json!({
+                        "reason": "zero_frames",
+                        "frames": 0,
+                        "duration_ms": duration_ms,
+                        "stop_reason": stop_reason,
+                        "recording_id": reply.get("recording_id").cloned().unwrap_or(serde_json::Value::Null),
+                        "paths": reply.get("paths").cloned().unwrap_or(serde_json::Value::Null),
+                    }),
+                ));
+            } else if let Some(min) = min_frames.filter(|min| frames < *min) {
+                failure = Some((
+                    format!("record stop: frames {frames} < min_frames {min}"),
+                    serde_json::json!({
+                        "reason": "min_frames",
+                        "frames": frames,
+                        "min_frames": min,
+                        "duration_ms": duration_ms,
+                        "stop_reason": stop_reason,
+                        "recording_id": reply.get("recording_id").cloned().unwrap_or(serde_json::Value::Null),
+                    }),
+                ));
+            } else if let Some(min) = min_duration_ms.filter(|min| duration_ms < *min) {
+                failure = Some((
+                    format!("record stop: duration_ms {duration_ms} < min_duration_ms {min}"),
+                    serde_json::json!({
+                        "reason": "min_duration_ms",
+                        "duration_ms": duration_ms,
+                        "min_duration_ms": min,
+                        "frames": frames,
+                        "stop_reason": stop_reason,
+                        "recording_id": reply.get("recording_id").cloned().unwrap_or(serde_json::Value::Null),
+                    }),
+                ));
+            }
+            let mut exec = StepExec::pass();
+            if let Some((message, details)) = failure {
+                exec.status = Status::Fail;
+                exec.error = Some(
+                    ProtocolError::new(ErrorCode::AssertionFailed, message)
+                        .with_hint(
+                            "The reply is the recording evidence; assert `frames`/`duration_ms` with `min_frames`/`min_duration_ms` and a JSON subset in `expect`.",
+                        )
+                        .with_details(details),
+                );
+            }
+            let passed = exec.status == Status::Pass;
+            let expected = record
+                .expect
+                .clone()
+                .or_else(|| Some(serde_json::json!({"action": record.action.as_str()})));
+            let diff =
+                subset_mismatch
+                    .as_ref()
+                    .map(|path| acos_protocol::assertion::AssertionDiff {
+                        expected: subset_expected.clone().unwrap_or(serde_json::Value::Null),
+                        actual: serde_json::Value::Null,
+                        path: Some(path.clone()),
+                        detail: Some(
+                            "the reply does not contain the expected JSON subset".to_string(),
+                        ),
+                    });
+            exec.assertions
+                .push(acos_protocol::assertion::AssertionResult {
+                    kind: "record".to_string(),
+                    passed,
+                    expected,
+                    actual: Some(reply),
+                    diff,
+                    matched_node_ids: Vec::new(),
+                    message: Some(format!(
+                        "record {}: frames={frames} duration_ms={duration_ms} stop_reason={stop_reason}",
+                        record.action.as_str()
+                    )),
+                });
+            exec
+        }
+        Err(error) => StepExec::backend_error(&error, backend.id(), "record"),
+    }
 }
 
 /// ADR-0029 item 4: one `service_ctl` step (attach/detach/control).
@@ -3038,6 +3271,24 @@ fn input_step(
             if let Some(failure) = observation_binding_error(backend.id(), &observation) {
                 return failure;
             }
+            if matches!(action, InputAction::Type { .. }) {
+                let focused = acos_protocol::ui::focused_input_node(&observation.tree);
+                if let Some(delivery) = observation.input.as_ref() {
+                    if crate::backend::unhandled_without_focus(delivery, focused) {
+                        let error = crate::backend::unhandled_without_focus_error(
+                            action.kind(),
+                            delivery,
+                            focused,
+                        );
+                        let mut failed =
+                            StepExec::backend_error(&error, backend.id(), action.kind());
+                        failed.delivery = observation.input.clone();
+                        failed.settle = observation.settle.clone();
+                        failed.observation = Some(observation);
+                        return failed;
+                    }
+                }
+            }
             // The action must complete a new frame; assertions about its effect
             // bind to it instead of an older traversal.
             if let Some(previous_seq) = last_frame_seq {
@@ -3085,10 +3336,7 @@ fn swipe_endpoints(
     distance: Option<u32>,
 ) -> Result<((f32, f32), (f32, f32)), BackendError> {
     match (from, to) {
-        (Some(from), Some(to)) => Ok((
-            (from.x as f32, from.y as f32),
-            (to.x as f32, to.y as f32),
-        )),
+        (Some(from), Some(to)) => Ok(((from.x as f32, from.y as f32), (to.x as f32, to.y as f32))),
         (None, None) => {
             let direction = direction.ok_or_else(|| BackendError::Error {
                 code: ErrorCode::InvalidArgument,
@@ -3357,7 +3605,12 @@ fn observation_assertion(
                     || (requested.is_none() && bound_is_content));
             if evaluated.result.passed && !needs_content_confirmation {
                 let mut exec = StepExec::passed_assertion(evaluated);
-                exec.settle = settle_record_of(&observation, requested.unwrap_or(ObservationSettle::Strict), 0, None);
+                exec.settle = settle_record_of(
+                    &observation,
+                    requested.unwrap_or(ObservationSettle::Strict),
+                    0,
+                    None,
+                );
                 exec.observation = Some(observation);
                 return exec;
             }
@@ -3374,7 +3627,12 @@ fn observation_assertion(
     let Some(timeout_ms) = timeout_ms else {
         let (observation, evaluated) = first.expect("a failed evaluation is present");
         let mut exec = StepExec::failed(evaluated);
-        exec.settle = settle_record_of(&observation, requested.unwrap_or(ObservationSettle::Strict), 0, None);
+        exec.settle = settle_record_of(
+            &observation,
+            requested.unwrap_or(ObservationSettle::Strict),
+            0,
+            None,
+        );
         exec.observation = Some(observation);
         return exec;
     };
@@ -3416,12 +3674,9 @@ fn observation_assertion(
                 if let Some(failure) = observation_binding_error(backend.id(), &observation) {
                     return failure;
                 }
-                if let Some(failure) = settled_observation_error(
-                    context,
-                    &observation,
-                    mode,
-                    requested.is_some(),
-                ) {
+                if let Some(failure) =
+                    settled_observation_error(context, &observation, mode, requested.is_some())
+                {
                     return failure;
                 }
                 if let Some(failure) = meaningful_error(&observation) {
@@ -3475,9 +3730,7 @@ fn observation_assertion(
             let Some((observation, evaluated)) = last_evaluated.take() else {
                 return StepExec::failed_backend(&BackendError::Protocol {
                     code: ErrorCode::Timeout,
-                    detail: format!(
-                        "{context}: no settled observation within {timeout_ms} ms"
-                    ),
+                    detail: format!("{context}: no settled observation within {timeout_ms} ms"),
                     hint: Some(
                         "An assertion needs a settled observation of the rule it reports. \
                          Nothing it judged was settled, so this is an infra timeout and never a \
@@ -3492,7 +3745,12 @@ fn observation_assertion(
                 });
             };
             let mut exec = StepExec::failed(evaluated);
-            exec.settle = settle_record_of(&observation, requested.unwrap_or(ObservationSettle::Strict), waited_ms, fell_back_from);
+            exec.settle = settle_record_of(
+                &observation,
+                requested.unwrap_or(ObservationSettle::Strict),
+                waited_ms,
+                fell_back_from,
+            );
             exec.observation = Some(observation);
             if let Some(error) = exec.error.as_mut() {
                 let mut details = error
@@ -3501,7 +3759,10 @@ fn observation_assertion(
                     .unwrap_or_else(|| serde_json::json!({}));
                 if let Some(object) = details.as_object_mut() {
                     object.insert("timeout_ms".into(), serde_json::json!(timeout_ms));
-                    object.insert("waited_ms".into(), serde_json::json!(elapsed.as_millis() as u64));
+                    object.insert(
+                        "waited_ms".into(),
+                        serde_json::json!(elapsed.as_millis() as u64),
+                    );
                     object.insert("attempts".into(), serde_json::json!(attempts));
                 }
                 error.details = Some(details);
@@ -3560,12 +3821,8 @@ fn settle_record_of(
             } else {
                 crate::settle::SETTLE_REASON_SETTLED
             };
-            let mut record = crate::settle::observation_settle_record(
-                reported_mode,
-                true,
-                waited_ms,
-                reason,
-            );
+            let mut record =
+                crate::settle::observation_settle_record(reported_mode, true, waited_ms, reason);
             if let Some(object) = record.as_object_mut() {
                 if unconfirmed {
                     object.insert("fallback_unconfirmed".into(), serde_json::json!(true));
@@ -3631,6 +3888,7 @@ fn frame_advancing_step(step: &Step) -> bool {
             StepRef::Launch(_)
                 | StepRef::WaitFor(_)
                 | StepRef::Tap(_)
+                | StepRef::LongPress(_)
                 | StepRef::Swipe(_)
                 | StepRef::ScrollUntil(_)
                 | StepRef::Type(_)
@@ -3728,6 +3986,7 @@ fn meaningful_error(observation: &SessionObservation) -> Option<StepExec> {
 fn fast_input_step(step: &Step) -> bool {
     match step.as_step() {
         Some(StepRef::Tap(tap)) => matches!(tap.settle, Some(StepSettle::Fast)),
+        Some(StepRef::LongPress(press)) => matches!(press.settle, Some(StepSettle::Fast)),
         Some(StepRef::Swipe(swipe)) => matches!(swipe.settle, Some(StepSettle::Fast)),
         Some(StepRef::Type(ty)) => matches!(ty.settle, Some(StepSettle::Fast)),
         Some(StepRef::Key(key)) => matches!(key.settle, Some(StepSettle::Fast)),
@@ -3747,6 +4006,7 @@ fn expect_change_requested(step: &Step) -> bool {
         // and `false` means the effect is transient: delivered, no change
         // claimed.
         Some(StepRef::Tap(tap)) => tap.expect_change == Some(true),
+        Some(StepRef::LongPress(press)) => press.expect_change,
         Some(StepRef::Swipe(swipe)) => swipe.expect_change,
         Some(StepRef::Type(ty)) => ty.expect_change,
         Some(StepRef::Key(key)) => key.expect_change,
@@ -3764,6 +4024,7 @@ fn expect_change_requested(step: &Step) -> bool {
 fn expect_handled_requested(step: &Step) -> Option<bool> {
     match step.as_step() {
         Some(StepRef::Tap(tap)) => tap.expect_handled,
+        Some(StepRef::LongPress(press)) => press.expect_handled,
         Some(StepRef::Swipe(swipe)) => swipe.expect_handled,
         Some(StepRef::Type(ty)) => ty.expect_handled,
         Some(StepRef::Key(key)) => key.expect_handled,
@@ -3888,7 +4149,11 @@ fn expect_handled_failure(step: &Step, exec: &StepExec) -> Option<StepExec> {
 /// and carries a structured `INPUT_UNHANDLED` warning - in the step JSON and in
 /// the verdict's `provenance.warnings[]` - unless the scenario says the no-op
 /// was intended (`expect_handled: false`).
-fn input_unhandled_warning(step: &Step, index: usize, exec: &StepExec) -> Option<serde_json::Value> {
+fn input_unhandled_warning(
+    step: &Step,
+    index: usize,
+    exec: &StepExec,
+) -> Option<serde_json::Value> {
     if exec.status != Status::Pass || expect_handled_requested(step).is_some() {
         return None;
     }
@@ -3903,11 +4168,8 @@ fn input_unhandled_warning(step: &Step, index: usize, exec: &StepExec) -> Option
         .map(|ack| ack.seq)
         .collect();
     let target = delivery.target.clone();
-    let hint = acos_protocol::ui::handling_hint(
-        target.as_ref(),
-        Some(false),
-        delivery.visual_change,
-    );
+    let hint =
+        acos_protocol::ui::handling_hint(target.as_ref(), Some(false), delivery.visual_change);
     Some(serde_json::json!({
         "code": acos_protocol::provenance::WARN_INPUT_UNHANDLED,
         "step": index,
@@ -3951,6 +4213,7 @@ fn step_input(
             Some(claim) => serde_json::json!(claim),
             None => serde_json::json!("auto"),
         },
+        Some(StepRef::LongPress(press)) => serde_json::json!(press.expect_change),
         Some(StepRef::Swipe(swipe)) => serde_json::json!(swipe.expect_change),
         Some(StepRef::ScrollUntil(_)) => serde_json::json!(false),
         Some(StepRef::Type(ty)) => serde_json::json!(ty.expect_change),
@@ -4280,9 +4543,11 @@ fn step_settle(
 fn content_settle_unhonored(step: &Step, exec: &StepExec) -> Option<StepExec> {
     let requested = match step.as_step() {
         Some(StepRef::Tap(tap)) => matches!(tap.settle, Some(StepSettle::Content)),
+        Some(StepRef::LongPress(press)) => matches!(press.settle, Some(StepSettle::Content)),
         Some(StepRef::Swipe(swipe)) => matches!(swipe.settle, Some(StepSettle::Content)),
         Some(StepRef::Type(ty)) => matches!(ty.settle, Some(StepSettle::Content)),
         Some(StepRef::Key(key)) => matches!(key.settle, Some(StepSettle::Content)),
+        Some(StepRef::Capture(capture)) => matches!(capture.settle, Some(StepSettle::Content)),
         Some(StepRef::Launch(launch)) => matches!(launch.settle, Some(StepSettle::Content)),
         _ => false,
     };
@@ -4666,11 +4931,11 @@ fn eval_tap_change(
     // backend). This is the single place the tap contract says so, so no step
     // can claim success from a settle the backend did not handle.
     if let Some(delivery) = &current.input {
-        if delivery.settle.as_ref().and_then(|settle| {
-            settle
-                .get("handled")
-                .and_then(serde_json::Value::as_str)
-        }) == Some("window-removed")
+        if delivery
+            .settle
+            .as_ref()
+            .and_then(|settle| settle.get("handled").and_then(serde_json::Value::as_str))
+            == Some("window-removed")
         {
             let window = delivery
                 .settle
@@ -5384,8 +5649,8 @@ mod region_tests {
     use super::*;
     use crate::backend::InputDelivery;
     use acos_protocol::assertion::RegionAssertion;
-    use acos_protocol::ui::UiTree;
-    use acos_protocol::FrameMeta;
+    use acos_protocol::ui::{UiNode, UiTree};
+    use acos_protocol::{Backend as ProtocolBackend, FrameMeta};
 
     fn png(width: u32, height: u32, pixels: &[[u8; 4]]) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -5517,6 +5782,89 @@ mod region_tests {
         assert!(
             !evaluated.result.passed,
             "a different reference must not match"
+        );
+    }
+
+    struct TypeInputBackend {
+        observation: SessionObservation,
+    }
+
+    impl Backend for TypeInputBackend {
+        fn id(&self) -> &'static str {
+            "type-test"
+        }
+        fn protocol_backend(&self) -> ProtocolBackend {
+            ProtocolBackend::AcosNative
+        }
+        fn fidelity(&self) -> Fidelity {
+            Fidelity::NativeRuntime
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                input: true,
+                ui_tree: true,
+                ..Capabilities::default()
+            }
+        }
+        fn manifest(&mut self, _apk: &Path) -> Result<crate::backend::ManifestInfo, BackendError> {
+            Err(BackendError::unsupported("manifest", "not needed"))
+        }
+        fn input(&mut self, _action: &InputAction) -> Result<SessionObservation, BackendError> {
+            Ok(self.observation.clone())
+        }
+    }
+
+    #[test]
+    fn type_input_fails_input_not_handled_when_every_ack_is_unhandled() {
+        let mut observation = observation(&[[0, 0, 0, 255]], 1, 1);
+        let mut button = UiNode::new(
+            "button",
+            "android.widget.Button",
+            acos_protocol::ui::Bounds::new(0, 0, 100, 40),
+        );
+        button.visible = true;
+        button.focused = true;
+        observation.tree.nodes = vec![button];
+        observation.input = Some(InputDelivery {
+            delivered: true,
+            visual_change: false,
+            handled: Some(false),
+            published: 2,
+            acks: vec![
+                crate::backend::InputAck {
+                    seq: 1,
+                    handled: false,
+                    latency_us: Some(10),
+                },
+                crate::backend::InputAck {
+                    seq: 2,
+                    handled: false,
+                    latency_us: Some(10),
+                },
+            ],
+            no_focused_editor: true,
+            window_removed: false,
+            target: None,
+            settle: None,
+        });
+        let mut backend = TypeInputBackend { observation };
+        let action = InputAction::Type {
+            selector: None,
+            text: "abc".to_string(),
+            clear: false,
+        };
+        let caps = backend.capabilities();
+        let exec = input_step(&mut backend, &action, caps, None, None, None);
+        assert_eq!(exec.status, Status::Fail);
+        let error = exec.error.expect("structured error");
+        assert_eq!(error.code, ErrorCode::InputNotHandled);
+        let details = error.details.expect("details");
+        assert_eq!(details["reason"], serde_json::json!("no_focused_field"));
+        assert_eq!(details["no_focused_editor"], serde_json::json!(true));
+        assert_eq!(details["focused_node"]["id"], serde_json::json!("button"));
+        assert!(
+            exec.observation.is_some(),
+            "the action frame stays as evidence"
         );
     }
 
@@ -5717,6 +6065,7 @@ mod region_tests {
                     latency_us: Some(950),
                 },
             ],
+            no_focused_editor: false,
             window_removed: false,
             target: Some(serde_json::json!({
                 "selector": {"id": "title"},
@@ -5724,8 +6073,8 @@ mod region_tests {
             })),
             settle: None,
         });
-        let input =
-            step_input(step, current.input.as_ref(), None).expect("a tap step always has input evidence");
+        let input = step_input(step, current.input.as_ref(), None)
+            .expect("a tap step always has input evidence");
         assert_eq!(input.handled, Some(false));
         assert_eq!(input.expect_change, serde_json::json!("auto"));
         assert_eq!(
@@ -5742,7 +6091,10 @@ mod region_tests {
         assert_eq!(input.target["selector"]["id"], serde_json::json!("title"));
         // The serialised shape is the one verdict.json has always carried.
         let input_json = serde_json::to_value(&input).expect("the input block serialises");
-        assert_eq!(input_json["handled_evidence"]["source"], serde_json::json!("guest"));
+        assert_eq!(
+            input_json["handled_evidence"]["source"],
+            serde_json::json!("guest")
+        );
 
         // The finding must not turn "nothing consumed it" into a failure, and it
         // must not claim a state change either.
@@ -5763,8 +6115,12 @@ mod region_tests {
              expect_change: true\n"
         ))
         .expect("a flagged tap scenario");
-        let input = step_input(flagged.steps.first().expect("the tap step"), current.input.as_ref(), None)
-            .expect("input evidence");
+        let input = step_input(
+            flagged.steps.first().expect("the tap step"),
+            current.input.as_ref(),
+            None,
+        )
+        .expect("input evidence");
         assert_eq!(input.expect_change, serde_json::json!(true));
 
         // No delivery at all is "unknown", never "not handled".
@@ -5824,10 +6180,8 @@ mod region_tests {
         const HEAD: &str = "version: 1\nname: rel3i3\napp: dev.acos.fixtures.taptargets\n\
              isolation: process\ndisplay: {mode: offscreen, width: 100, height: 100, \
              density_dpi: 420}\n";
-        let scenario = Scenario::from_yaml_str(&format!(
-            "{HEAD}steps:\n  - back: {{}}\n"
-        ))
-        .expect("a one-back scenario");
+        let scenario = Scenario::from_yaml_str(&format!("{HEAD}steps:\n  - back: {{}}\n"))
+            .expect("a one-back scenario");
         let step = scenario.steps.first().expect("the back step");
         assert!(matches!(step.as_step(), Some(StepRef::Back(_))));
 
@@ -5838,6 +6192,7 @@ mod region_tests {
             handled: None,
             published: 2,
             acks: Vec::new(),
+            no_focused_editor: false,
             window_removed: true,
             target: None,
             settle: None,
@@ -5868,6 +6223,7 @@ mod region_tests {
             handled: None,
             published: 2,
             acks: Vec::new(),
+            no_focused_editor: false,
             window_removed: false,
             target: None,
             settle: None,
@@ -5900,6 +6256,7 @@ mod region_tests {
                     latency_us: Some(950),
                 },
             ],
+            no_focused_editor: false,
             window_removed: false,
             target: Some(serde_json::json!({
                 "selector": {"id": "title"},
@@ -5953,7 +6310,10 @@ mod region_tests {
         assert!(message.contains("nothing consumed it"), "{message}");
         // REL3E's neighbour hint is reused, not re-invented.
         assert!(
-            warning["hint"].as_str().unwrap_or_default().contains("Switch"),
+            warning["hint"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Switch"),
             "the hint names the clickable sibling: {warning:#?}"
         );
         // The step's own status is untouched: a warning is a fact, not a verdict.
@@ -5972,10 +6332,8 @@ mod region_tests {
         const HEAD: &str = "version: 1\nname: merge3i3\napp: dev.acos.fixtures.taptargets\n\
              isolation: process\ndisplay: {mode: offscreen, width: 100, height: 100, \
              density_dpi: 420}\n";
-        let scenario = Scenario::from_yaml_str(&format!(
-            "{HEAD}steps:\n  - back: {{}}\n"
-        ))
-        .expect("a one-back scenario");
+        let scenario = Scenario::from_yaml_str(&format!("{HEAD}steps:\n  - back: {{}}\n"))
+            .expect("a one-back scenario");
         let step = scenario.steps.first().expect("the back step");
         // The engine's own mapping (`acos-cli`'s `delivery()`): two events
         // published, both acked `handled: false`, and the host recorded that the
@@ -6048,8 +6406,13 @@ mod region_tests {
         ))
         .expect("a one-tap scenario");
         let step = scenario.steps.first().expect("the tap step");
-        assert!(input_unhandled_warning(step, 0, &tap_exec(Some(unhandled_delivery(Some(true))))).is_none());
-        assert!(input_unhandled_warning(step, 0, &tap_exec(Some(unhandled_delivery(None)))).is_none());
+        assert!(
+            input_unhandled_warning(step, 0, &tap_exec(Some(unhandled_delivery(Some(true)))))
+                .is_none()
+        );
+        assert!(
+            input_unhandled_warning(step, 0, &tap_exec(Some(unhandled_delivery(None)))).is_none()
+        );
         assert!(input_unhandled_warning(step, 0, &tap_exec(None)).is_none());
 
         // A step that failed for its own reason keeps that error; the warning
@@ -6076,7 +6439,10 @@ mod region_tests {
             input_unhandled_warning(step, 0, &exec).is_none(),
             "expect_handled: false says the no-op is intended"
         );
-        assert!(expect_handled_failure(step, &exec).is_none(), "and it is not a claim");
+        assert!(
+            expect_handled_failure(step, &exec).is_none(),
+            "and it is not a claim"
+        );
     }
 
     /// `expect_handled: true` makes the app's handling a hard requirement: the
@@ -6108,7 +6474,10 @@ mod region_tests {
         assert_eq!(details["handled"], serde_json::json!(false));
         assert_eq!(details["published"], serde_json::json!(2));
         assert_eq!(details["acked"], serde_json::json!(2));
-        assert_eq!(details["target"]["selector"]["id"], serde_json::json!("title"));
+        assert_eq!(
+            details["target"]["selector"]["id"],
+            serde_json::json!("title")
+        );
         assert_eq!(
             details["settle"]["reason"],
             serde_json::json!("unhandled_input"),
@@ -6118,8 +6487,9 @@ mod region_tests {
         assert!(failed.delivery.is_some());
 
         // Handled: the claim holds and nothing is reported.
-        assert!(expect_handled_failure(step, &tap_exec(Some(unhandled_delivery(Some(true)))))
-            .is_none());
+        assert!(
+            expect_handled_failure(step, &tap_exec(Some(unhandled_delivery(Some(true))))).is_none()
+        );
 
         // Unknown (no complete ack): the claim cannot be verified - unsupported,
         // never a silent pass.
@@ -6147,6 +6517,7 @@ mod region_tests {
             visual_change: true,
             handled: Some(true),
             published: 1,
+            no_focused_editor: false,
             window_removed: true,
             target: None,
             acks: vec![crate::backend::InputAck {
@@ -6210,6 +6581,7 @@ mod region_tests {
             handled: None,
             published: 0,
             acks: Vec::new(),
+            no_focused_editor: false,
             window_removed: false,
             target: None,
             settle: None,
@@ -6239,6 +6611,7 @@ mod region_tests {
             handled: Some(true),
             published: 2,
             acks: Vec::new(),
+            no_focused_editor: false,
             window_removed: false,
             target: None,
             settle: None,
@@ -6253,7 +6626,10 @@ mod region_tests {
             ..Capabilities::default()
         };
         let implicit = eval_tap_change(Some(&previous), &current, caps, None);
-        assert!(!implicit.result.passed, "an unchanged tap fails the auto rule");
+        assert!(
+            !implicit.result.passed,
+            "an unchanged tap fails the auto rule"
+        );
         assert_eq!(implicit.result.kind, "state_change");
 
         // The explicit `false` is a delivery claim, not a change claim.
@@ -6261,11 +6637,19 @@ mod region_tests {
         assert!(explicit.result.passed);
         assert_eq!(explicit.result.kind, "input_delivery");
         assert_eq!(
-            explicit.result.actual.as_ref().and_then(|a| a.get("change_claimed")),
+            explicit
+                .result
+                .actual
+                .as_ref()
+                .and_then(|a| a.get("change_claimed")),
             Some(&serde_json::json!(false))
         );
         assert_eq!(
-            explicit.result.actual.as_ref().and_then(|a| a.get("expect_change")),
+            explicit
+                .result
+                .actual
+                .as_ref()
+                .and_then(|a| a.get("expect_change")),
             Some(&serde_json::json!(false))
         );
         let message = explicit.result.message.unwrap_or_default();
@@ -6362,6 +6746,7 @@ mod launch_gate_tests {
             settle_timeout_ms: None,
             settle: None,
             idle_kill_seconds: None,
+            app_files: Vec::new(),
         }
     }
 
@@ -6420,6 +6805,7 @@ mod launch_gate_tests {
             settle_timeout_ms: None,
             settle: None,
             idle_kill_seconds: None,
+            app_files: Vec::new(),
         };
         let failure = static_launch_assertion(&manifest, &step).expect("must fail");
         assert_eq!(failure.status, Status::Error);
@@ -6783,6 +7169,7 @@ mod content_settle_tests {
             handled: None,
             published: 0,
             acks: Vec::new(),
+            no_focused_editor: false,
             window_removed: false,
             target: None,
             settle: Some(content_record_for(6)),
@@ -6977,21 +7364,14 @@ mod rel3a_settle_tests {
         }
 
         fn tree(&self, text_ready: bool) -> UiTree {
-            let mut id = UiNode::new(
-                "n1",
-                "android.widget.TextView",
-                Bounds::new(0, 0, 100, 40),
-            )
-            .with_text("Welcome to RefApp");
+            let mut id = UiNode::new("n1", "android.widget.TextView", Bounds::new(0, 0, 100, 40))
+                .with_text("Welcome to RefApp");
             id.resource_id = "dev.acos.fixtures:id/title".to_string();
             let mut children = vec![id];
             if text_ready {
-                let mut results = UiNode::new(
-                    "n2",
-                    "android.widget.TextView",
-                    Bounds::new(0, 40, 100, 80),
-                )
-                .with_text("19 results");
+                let mut results =
+                    UiNode::new("n2", "android.widget.TextView", Bounds::new(0, 40, 100, 80))
+                        .with_text("19 results");
                 results.resource_id = "dev.acos.fixtures:id/results".to_string();
                 children.push(results);
             }
@@ -7022,7 +7402,11 @@ mod rel3a_settle_tests {
             tree
         }
 
-        fn observation(&self, text_ready: bool, settle: Option<serde_json::Value>) -> SessionObservation {
+        fn observation(
+            &self,
+            text_ready: bool,
+            settle: Option<serde_json::Value>,
+        ) -> SessionObservation {
             let tree = self.tree(text_ready);
             SessionObservation {
                 session_id: "s_rel3a".to_string(),
@@ -7098,7 +7482,10 @@ mod rel3a_settle_tests {
             })
         }
 
-        fn launch(&mut self, _request: &LaunchRequest) -> Result<crate::backend::LaunchOutcome, BackendError> {
+        fn launch(
+            &mut self,
+            _request: &LaunchRequest,
+        ) -> Result<crate::backend::LaunchOutcome, BackendError> {
             self.frame_seq += 1;
             let observation = self.observation(false, None);
             Ok(crate::backend::LaunchOutcome {
@@ -7112,11 +7499,9 @@ mod rel3a_settle_tests {
         }
 
         fn observe(&mut self) -> Result<SessionObservation, BackendError> {
-            self.cached
-                .clone()
-                .ok_or_else(|| BackendError::Timeout {
-                    detail: "no observation yet".to_string(),
-                })
+            self.cached.clone().ok_or_else(|| BackendError::Timeout {
+                detail: "no observation yet".to_string(),
+            })
         }
 
         fn refresh(&mut self) -> Result<SessionObservation, BackendError> {
@@ -7127,8 +7512,7 @@ mod rel3a_settle_tests {
             if mode == ObservationSettle::Content {
                 self.content_polls += 1;
             }
-            let text_ready = if self.flip_after_first_content
-                && mode == ObservationSettle::Content
+            let text_ready = if self.flip_after_first_content && mode == ObservationSettle::Content
             {
                 self.content_polls == 1
             } else {
@@ -7221,8 +7605,13 @@ mod rel3a_settle_tests {
             warnings: Vec::new(),
         };
         let parsed = scenario(scenario_yaml);
-        let outcome = run_scenario(&parsed, &options, &mut backend, &crate::clock::FixedClock::new(1_794_318_674_000))
-            .expect("run_scenario succeeds");
+        let outcome = run_scenario(
+            &parsed,
+            &options,
+            &mut backend,
+            &crate::clock::FixedClock::new(1_794_318_674_000),
+        )
+        .expect("run_scenario succeeds");
         let modes = backend.modes.clone();
         let _ = std::fs::remove_dir_all(&temp);
         (outcome, modes)
@@ -7249,7 +7638,11 @@ mod rel3a_settle_tests {
             .filter(|n| n.starts_with("hardware_renderer_fallback:"))
             .collect();
         assert_eq!(notes.len(), 1, "one note per window: {:?}", verdict.notes);
-        assert!(notes[0].contains("package=dev.acos.fixtures.counter"), "{}", notes[0]);
+        assert!(
+            notes[0].contains("package=dev.acos.fixtures.counter"),
+            "{}",
+            notes[0]
+        );
         assert!(notes[0].contains("window=Overlay#1"), "{}", notes[0]);
         let warnings = verdict.provenance.as_ref().expect("provenance")["warnings"]
             .as_array()
@@ -7264,7 +7657,10 @@ mod rel3a_settle_tests {
 
         let clean = run(&yaml, AnimatingBackend::new(true)).verdict;
         assert!(
-            !clean.notes.iter().any(|n| n.contains("hardware_renderer_fallback")),
+            !clean
+                .notes
+                .iter()
+                .any(|n| n.contains("hardware_renderer_fallback")),
             "{:?}",
             clean.notes
         );
@@ -7279,16 +7675,25 @@ mod rel3a_settle_tests {
     #[test]
     fn wait_for_falls_back_to_content_and_reports_it() {
         let outcome = run(
-            &format!("{HEADER}steps:\n  - wait_for: {{selector: {{id: title}}, timeout_ms: 4000}}\n"),
+            &format!(
+                "{HEADER}steps:\n  - wait_for: {{selector: {{id: title}}, timeout_ms: 4000}}\n"
+            ),
             AnimatingBackend::new(true),
         );
         let step = &outcome.verdict.steps[0];
-        assert_eq!(step.status, Status::Pass, "content stability backs a text wait");
+        assert_eq!(
+            step.status,
+            Status::Pass,
+            "content stability backs a text wait"
+        );
         let settle = step.settle.as_ref().expect("a settle record");
         assert_eq!(settle["mode"], "content");
         assert_eq!(settle["settled"], true);
         assert_eq!(settle["fallback_from"], "strict");
-        assert!(settle["waited_ms"].as_u64().is_some(), "waited_ms is present");
+        assert!(
+            settle["waited_ms"].as_u64().is_some(),
+            "waited_ms is present"
+        );
         assert!(settle["reason"].as_str().is_some(), "reason is present");
     }
 
@@ -7455,10 +7860,7 @@ mod rel3a_settle_tests {
                 self.0.set_observation_settle(mode);
             }
         }
-        let temp = std::env::temp_dir().join(format!(
-            "acos-rel3a-never-{}",
-            std::process::id()
-        ));
+        let temp = std::env::temp_dir().join(format!("acos-rel3a-never-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp);
         std::fs::create_dir_all(&temp).expect("scratch dir");
         // `run_scenario` hashes the scenario file for the reproducer, so the path
@@ -7528,13 +7930,8 @@ mod rel3a_settle_tests {
     fn an_unconfirmed_content_observation_is_labelled_strict() {
         let backend = AnimatingBackend::new(false);
         let observation = backend.observation(true, None);
-        let record = settle_record_of(
-            &observation,
-            ObservationSettle::Content,
-            12,
-            Some("strict"),
-        )
-        .expect("a record");
+        let record = settle_record_of(&observation, ObservationSettle::Content, 12, Some("strict"))
+            .expect("a record");
         assert_eq!(record["mode"], "strict");
         assert_eq!(record["fallback_unconfirmed"], true);
         assert_eq!(record["requested_mode"], "content");
@@ -7558,7 +7955,10 @@ mod rel3a_settle_tests {
             let error = Scenario::from_yaml_str(&format!("{HEADER}steps:\n{yaml}"))
                 .expect_err("settle: fast must be INVALID_SCENARIO");
             assert!(
-                error.errors.iter().any(|error| error.path.ends_with(".settle")),
+                error
+                    .errors
+                    .iter()
+                    .any(|error| error.path.ends_with(".settle")),
                 "settle: fast must be rejected at the step's `settle` path for {yaml}: {error:?}"
             );
         }
@@ -7576,13 +7976,25 @@ mod metro3_tests {
 
     #[test]
     fn tree_size_records_then_fails_when_the_tree_grew() {
-        assert!(eval_tree_size(8, None).result.passed, "record a non-empty tree");
-        assert!(!eval_tree_size(0, None).result.passed, "an empty tree is no baseline");
+        assert!(
+            eval_tree_size(8, None).result.passed,
+            "record a non-empty tree"
+        );
+        assert!(
+            !eval_tree_size(0, None).result.passed,
+            "an empty tree is no baseline"
+        );
         let base = ("before".to_string(), Some(8usize));
         assert!(eval_tree_size(8, Some(&base)).result.passed);
-        assert!(eval_tree_size(5, Some(&base)).result.passed, "fewer nodes is fine");
+        assert!(
+            eval_tree_size(5, Some(&base)).result.passed,
+            "fewer nodes is fine"
+        );
         let doubled = eval_tree_size(16, Some(&base));
-        assert!(!doubled.result.passed, "a doubled tree (stale root) must fail");
+        assert!(
+            !doubled.result.passed,
+            "a doubled tree (stale root) must fail"
+        );
         assert!(doubled
             .result
             .diff
@@ -7703,7 +8115,10 @@ mod rn_symbolication_tests {
     /// while it is read).
     #[derive(Default)]
     struct Screens {
-        reads: std::collections::VecDeque<(Result<Vec<acos_protocol::ui::UiNode>, ()>, Vec<LogRecord>)>,
+        reads: std::collections::VecDeque<(
+            Result<Vec<acos_protocol::ui::UiNode>, ()>,
+            Vec<LogRecord>,
+        )>,
         pending: Vec<LogRecord>,
         refreshes: usize,
         /// How long the n-th traversal takes (none: instant).
@@ -7730,10 +8145,15 @@ mod rn_symbolication_tests {
 
     impl Screens {
         fn wait(&self, delay: Duration) -> Result<(), BackendError> {
-            match self.read_timeout.filter(|limit| self.cuts_reads_off && *limit < delay) {
+            match self
+                .read_timeout
+                .filter(|limit| self.cuts_reads_off && *limit < delay)
+            {
                 Some(limit) => {
                     std::thread::sleep(limit);
-                    Err(BackendError::Timeout { detail: "read cut off".into() })
+                    Err(BackendError::Timeout {
+                        detail: "read cut off".into(),
+                    })
                 }
                 None => {
                     std::thread::sleep(delay);
@@ -7754,7 +8174,11 @@ mod rn_symbolication_tests {
             acos_protocol::Fidelity::NativeRuntime
         }
         fn capabilities(&self) -> Capabilities {
-            Capabilities { logs: true, ui_tree: true, ..Capabilities::default() }
+            Capabilities {
+                logs: true,
+                ui_tree: true,
+                ..Capabilities::default()
+            }
         }
         fn manifest(&mut self, apk: &Path) -> Result<crate::backend::ManifestInfo, BackendError> {
             crate::manifest::load_manifest(apk)
@@ -7764,15 +8188,27 @@ mod rn_symbolication_tests {
             self.read_at.push(std::time::Instant::now());
             self.screen_timeouts.push(self.read_timeout);
             let delay = self.delays.pop_front().unwrap_or_default();
-            let (nodes, logged) = self.reads.pop_front().unwrap_or((Ok(Vec::new()), Vec::new()));
+            let (nodes, logged) = self
+                .reads
+                .pop_front()
+                .unwrap_or((Ok(Vec::new()), Vec::new()));
             self.pending.extend(logged);
             self.wait(delay)?;
-            let nodes = nodes.map_err(|()| BackendError::Timeout { detail: "no settle".into() })?;
+            let nodes = nodes.map_err(|()| BackendError::Timeout {
+                detail: "no settle".into(),
+            })?;
             let frame = acos_protocol::frame::FrameMeta::new(
-                8, "2026-11-28T00:00:00.000Z", "t", 10, 10, 420, "h",
+                8,
+                "2026-11-28T00:00:00.000Z",
+                "t",
+                10,
+                10,
+                420,
+                "h",
                 self.refreshes > self.blank_frames,
             );
-            let mut tree = acos_protocol::ui::UiTree::new(frame.clone(), "dev.acos.fixtures.rnhello", nodes);
+            let mut tree =
+                acos_protocol::ui::UiTree::new(frame.clone(), "dev.acos.fixtures.rnhello", nodes);
             if self.unbound {
                 tree.frame.frame_seq = 9;
             }
@@ -7798,7 +8234,9 @@ mod rn_symbolication_tests {
             let delay = self.log_delays.pop_front().unwrap_or_default();
             self.wait(delay)?;
             if self.log_fetch_fails {
-                return Err(BackendError::Timeout { detail: "logd is gone".into() });
+                return Err(BackendError::Timeout {
+                    detail: "logd is gone".into(),
+                });
             }
             Ok(std::mem::take(&mut self.pending))
         }
@@ -7832,7 +8270,10 @@ mod rn_symbolication_tests {
         (observation, failure)
     }
 
-    fn judged(assertion: &acos_protocol::scenario::JsErrorAssertion, backend: &mut Screens) -> StepExec {
+    fn judged(
+        assertion: &acos_protocol::scenario::JsErrorAssertion,
+        backend: &mut Screens,
+    ) -> StepExec {
         let (observation, failure) = observed(backend, wait_for(1, None, assertion));
         assert!(failure.is_none(), "{failure:?}");
         js_error_step("screens", assertion, observation)
@@ -7843,7 +8284,11 @@ mod rn_symbolication_tests {
     fn none_waits_for_a_clear_screen_and_judges_that_read() {
         let timed = assertion(serde_json::json!({"none": true, "timeout_ms": 2000}));
         let mut backend = Screens::default();
-        backend.reads.extend([(Ok(redbox()), vec![]), (Ok(redbox()), vec![]), (Ok(vec![]), vec![])]);
+        backend.reads.extend([
+            (Ok(redbox()), vec![]),
+            (Ok(redbox()), vec![]),
+            (Ok(vec![]), vec![]),
+        ]);
         // a dialog that would appear on any later read must not be consulted
         backend.reads.push_back((Ok(redbox()), vec![]));
         let step = judged(&timed, &mut backend);
@@ -7859,7 +8304,9 @@ mod rn_symbolication_tests {
         // still up at the deadline: a fail, from the last read
         let short = assertion(serde_json::json!({"none": true, "timeout_ms": 40}));
         let mut backend = Screens::default();
-        backend.reads.extend((0..100).map(|_| (Ok(redbox()), vec![])));
+        backend
+            .reads
+            .extend((0..100).map(|_| (Ok(redbox()), vec![])));
         let step = judged(&short, &mut backend);
         assert_eq!(step.status, Status::Fail);
         assert_eq!(backend.refreshes, 100 - backend.reads.len());
@@ -7872,7 +8319,12 @@ mod rn_symbolication_tests {
             let mut backend = Screens::default();
             backend.reads.extend((0..100).map(|_| (Err(()), vec![])));
             let step = judged(&none, &mut backend);
-            assert_eq!(step.status, Status::Timeout, "{timeout:?}: {:?}", step.error);
+            assert_eq!(
+                step.status,
+                Status::Timeout,
+                "{timeout:?}: {:?}",
+                step.error
+            );
         }
         // the log alone still proves an error that is asked for
         let named = assertion(serde_json::json!({"name": "TypeError"}));
@@ -7886,18 +8338,32 @@ mod rn_symbolication_tests {
     fn none_never_passes_on_a_non_meaningful_frame() {
         for timeout in [None, Some(40)] {
             let none = assertion(serde_json::json!({"none": true, "timeout_ms": timeout}));
-            let mut backend = Screens { blank_frames: usize::MAX, ..Screens::default() };
+            let mut backend = Screens {
+                blank_frames: usize::MAX,
+                ..Screens::default()
+            };
             let step = judged(&none, &mut backend);
             assert_ne!(step.status, Status::Pass, "{timeout:?}");
             let error = step.error.expect("structured");
-            assert_eq!(error.code, ErrorCode::NoFreshFrame, "{timeout:?}: {error:?}");
+            assert_eq!(
+                error.code,
+                ErrorCode::NoFreshFrame,
+                "{timeout:?}: {error:?}"
+            );
             assert!(step.observation.is_none() && step.assertions.is_empty());
-            assert_eq!(backend.refreshes > 1, timeout.is_some(), "a timed step reads again");
+            assert_eq!(
+                backend.refreshes > 1,
+                timeout.is_some(),
+                "a timed step reads again"
+            );
         }
 
         // a timed wait goes on until a meaningful frame shows the clear screen
         let timed = assertion(serde_json::json!({"none": true, "timeout_ms": 2000}));
-        let mut backend = Screens { blank_frames: 2, ..Screens::default() };
+        let mut backend = Screens {
+            blank_frames: 2,
+            ..Screens::default()
+        };
         let step = judged(&timed, &mut backend);
         assert_eq!(step.status, Status::Pass, "{:?}", step.error);
         assert_eq!(backend.refreshes, 3);
@@ -7905,10 +8371,18 @@ mod rn_symbolication_tests {
 
         // a blank frame read in time stands when the next read ends late
         let short = assertion(serde_json::json!({"none": true, "timeout_ms": 150}));
-        let mut backend = Screens { blank_frames: 1, ..Screens::default() };
-        backend.delays.extend([Duration::ZERO, Duration::from_millis(400)]);
+        let mut backend = Screens {
+            blank_frames: 1,
+            ..Screens::default()
+        };
+        backend
+            .delays
+            .extend([Duration::ZERO, Duration::from_millis(400)]);
         let step = judged(&short, &mut backend);
-        assert_eq!(step.error.expect("structured").code, ErrorCode::NoFreshFrame);
+        assert_eq!(
+            step.error.expect("structured").code,
+            ErrorCode::NoFreshFrame
+        );
         assert_eq!(backend.refreshes, 2);
     }
 
@@ -7916,7 +8390,10 @@ mod rn_symbolication_tests {
     /// proves nothing.
     #[test]
     fn a_non_meaningful_frame_leaves_the_log_evidence_alone() {
-        let blank = || Screens { blank_frames: usize::MAX, ..Screens::default() };
+        let blank = || Screens {
+            blank_frames: usize::MAX,
+            ..Screens::default()
+        };
         let named = assertion(serde_json::json!({"name": "TypeError"}));
         let mut backend = blank();
         backend.reads.push_back((Ok(vec![]), vec![thrown(1, 2)]));
@@ -7952,17 +8429,29 @@ mod rn_symbolication_tests {
         }
         // and a log that cannot be fetched afterwards is not "no error"
         let none = assertion(serde_json::json!({"none": true}));
-        let mut backend = Screens { log_fetch_fails: true, ..Screens::default() };
+        let mut backend = Screens {
+            log_fetch_fails: true,
+            ..Screens::default()
+        };
         let (observation, failure) = observed(&mut backend, wait_for(1, None, &none));
         assert!(observation.is_none());
-        assert!(matches!(failure, Some(BackendError::Timeout { .. })), "{failure:?}");
+        assert!(
+            matches!(failure, Some(BackendError::Timeout { .. })),
+            "{failure:?}"
+        );
     }
 
     #[test]
     fn an_unbound_observation_is_never_evidence() {
-        for yaml in [serde_json::json!({"none": true}), serde_json::json!({"name": "TypeError"})] {
+        for yaml in [
+            serde_json::json!({"none": true}),
+            serde_json::json!({"name": "TypeError"}),
+        ] {
             let asserted = assertion(yaml);
-            let mut backend = Screens { unbound: true, ..Screens::default() };
+            let mut backend = Screens {
+                unbound: true,
+                ..Screens::default()
+            };
             backend.reads.push_back((Ok(redbox()), vec![]));
             let step = judged(&asserted, &mut backend);
             assert_eq!(step.error.expect("refused").code, ErrorCode::Internal);
@@ -7989,7 +8478,10 @@ mod rn_symbolication_tests {
         ] {
             let mut backend = Screens::default();
             backend.reads.push_back((Ok(redbox()), vec![failed()]));
-            assert_order_unknown(judged(&assertion(asserted.clone()), &mut backend), &asserted);
+            assert_order_unknown(
+                judged(&assertion(asserted.clone()), &mut backend),
+                &asserted,
+            );
         }
 
         // a timed wait reads the screen again: the failure is still the latest
@@ -8003,7 +8495,9 @@ mod rn_symbolication_tests {
         // or the later screen still shows JavaScript: it ran after the failure
         let timed = assertion(serde_json::json!({"name": "TypeError", "timeout_ms": 2000}));
         let mut backend = Screens::default();
-        backend.reads.extend([(Ok(redbox()), vec![failed()]), (Ok(redbox()), vec![])]);
+        backend
+            .reads
+            .extend([(Ok(redbox()), vec![failed()]), (Ok(redbox()), vec![])]);
         let step = judged(&timed, &mut backend);
         assert_eq!(step.status, Status::Pass, "{:?}", step.error);
         assert_eq!(backend.refreshes, 2);
@@ -8013,7 +8507,11 @@ mod rn_symbolication_tests {
         assert_eq!(step.status, Status::Fail, "{case}: {:?}", step.error);
         let error = step.error.expect("structured");
         assert_eq!(error.code, ErrorCode::AssertionFailed, "{case}");
-        assert!(error.message.contains("order unknown"), "{case}: {}", error.message);
+        assert!(
+            error.message.contains("order unknown"),
+            "{case}: {}",
+            error.message
+        );
         assert!(!step.assertions[0].passed, "{case}");
     }
 
@@ -8033,8 +8531,13 @@ mod rn_symbolication_tests {
             serde_json::json!({"none": true}),
         ] {
             let mut backend = Screens::default();
-            backend.reads.push_back((Ok(loader_redbox()), vec![thrown(1, 2)]));
-            assert_order_unknown(judged(&assertion(asserted.clone()), &mut backend), &asserted);
+            backend
+                .reads
+                .push_back((Ok(loader_redbox()), vec![thrown(1, 2)]));
+            assert_order_unknown(
+                judged(&assertion(asserted.clone()), &mut backend),
+                &asserted,
+            );
             assert_eq!(backend.refreshes, 1);
         }
 
@@ -8048,7 +8551,10 @@ mod rn_symbolication_tests {
             backend
                 .reads
                 .extend((1..100).map(|seq| (Ok(loader_redbox()), vec![thrown(seq, 2)])));
-            assert_order_unknown(judged(&assertion(asserted.clone()), &mut backend), &asserted);
+            assert_order_unknown(
+                judged(&assertion(asserted.clone()), &mut backend),
+                &asserted,
+            );
             assert!(backend.refreshes > 1, "a timed step reads again");
         }
 
@@ -8065,9 +8571,10 @@ mod rn_symbolication_tests {
         // or the redbox is gone: the JavaScript line is the current state
         let timed = assertion(serde_json::json!({"name": "TypeError", "timeout_ms": 2000}));
         let mut backend = Screens::default();
-        backend
-            .reads
-            .extend([(Ok(loader_redbox()), vec![thrown(1, 2)]), (Ok(vec![]), vec![])]);
+        backend.reads.extend([
+            (Ok(loader_redbox()), vec![thrown(1, 2)]),
+            (Ok(vec![]), vec![]),
+        ]);
         let step = judged(&timed, &mut backend);
         assert_eq!(step.status, Status::Pass, "{:?}", step.error);
         assert_eq!(backend.refreshes, 2);
@@ -8088,8 +8595,7 @@ mod rn_symbolication_tests {
             let mapped = assertion(
                 serde_json::json!({"file": "App.js", "line": 7, "timeout_ms": timeout_ms}),
             );
-            let mut symbolicator =
-                crate::symbolicate::Symbolicator::new(None, Some(dir.clone()));
+            let mut symbolicator = crate::symbolicate::Symbolicator::new(None, Some(dir.clone()));
             symbolicator.bundle_path = "/index.bundle".into();
             let wait = JsWait {
                 assertion: &mapped,
@@ -8118,7 +8624,11 @@ mod rn_symbolication_tests {
 
         // the same read, answering late: a FIFO holds it until a writer comes
         std::fs::remove_file(&index).unwrap();
-        assert!(std::process::Command::new("mkfifo").arg(&index).status().unwrap().success());
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&index)
+            .status()
+            .unwrap()
+            .success());
         let writer = {
             let index = index.clone();
             std::thread::spawn(move || {
@@ -8138,8 +8648,12 @@ mod rn_symbolication_tests {
     fn late_evidence_never_passes_the_step() {
         let none = assertion(serde_json::json!({"none": true, "timeout_ms": 150}));
         let mut backend = Screens::default();
-        backend.reads.extend([(Ok(redbox()), vec![]), (Ok(vec![]), vec![])]);
-        backend.delays.extend([Duration::ZERO, Duration::from_millis(400)]);
+        backend
+            .reads
+            .extend([(Ok(redbox()), vec![]), (Ok(vec![]), vec![])]);
+        backend
+            .delays
+            .extend([Duration::ZERO, Duration::from_millis(400)]);
         let step = judged(&none, &mut backend);
         assert_eq!(backend.refreshes, 2);
         assert_eq!(step.status, Status::Fail, "{:?}", step.error);
@@ -8172,17 +8686,28 @@ mod rn_symbolication_tests {
     fn no_read_starts_after_the_deadline_and_reads_get_what_is_left() {
         let short = assertion(serde_json::json!({"none": true, "timeout_ms": 60}));
         let mut backend = Screens::default();
-        backend.reads.extend((0..100).map(|_| (Ok(redbox()), vec![])));
+        backend
+            .reads
+            .extend((0..100).map(|_| (Ok(redbox()), vec![])));
         let started = std::time::Instant::now();
         assert_eq!(judged(&short, &mut backend).status, Status::Fail);
         for at in &backend.read_at {
             // the deadline is set just after `started`
-            assert!(at.duration_since(started) < Duration::from_millis(70), "{:?}", backend.read_at);
+            assert!(
+                at.duration_since(started) < Duration::from_millis(70),
+                "{:?}",
+                backend.read_at
+            );
         }
         let (last, during) = backend.budgets.split_last().expect("budgets");
         assert_eq!(*last, None, "restored after the step");
         assert_eq!(during.len(), backend.refreshes);
-        assert!(during.iter().all(|budget| budget.is_some_and(|ms| (1..=60).contains(&ms))), "{during:?}");
+        assert!(
+            during
+                .iter()
+                .all(|budget| budget.is_some_and(|ms| (1..=60).contains(&ms))),
+            "{during:?}"
+        );
 
         // far from the deadline a read keeps the engine's own budget
         let long = assertion(serde_json::json!({"none": true, "timeout_ms": 60000}));
@@ -8211,8 +8736,15 @@ mod rn_symbolication_tests {
         for asserted in [&none, &named] {
             for slow_screen in [true, false] {
                 for cuts_reads_off in [true, false] {
-                    let delay = if cuts_reads_off { SLOW } else { Duration::from_millis(250) };
-                    let mut backend = Screens { cuts_reads_off, ..Screens::default() };
+                    let delay = if cuts_reads_off {
+                        SLOW
+                    } else {
+                        Duration::from_millis(250)
+                    };
+                    let mut backend = Screens {
+                        cuts_reads_off,
+                        ..Screens::default()
+                    };
                     // late evidence that would satisfy the assertion
                     if asserted == &named {
                         backend.reads.push_back((Ok(vec![]), vec![thrown(1, 2)]));
@@ -8227,7 +8759,11 @@ mod rn_symbolication_tests {
                     assert_eq!(step.status, Status::Timeout, "{case}: {:?}", step.error);
                     assert_eq!(backend.refreshes, 1, "{case}");
                     // no log fetch starts once the screen read used the budget
-                    assert_eq!(backend.log_timeouts.len(), usize::from(!slow_screen), "{case}");
+                    assert_eq!(
+                        backend.log_timeouts.len(),
+                        usize::from(!slow_screen),
+                        "{case}"
+                    );
                     for limit in backend.screen_timeouts.iter().chain(&backend.log_timeouts) {
                         assert!(
                             limit.is_some_and(|limit| limit <= Duration::from_millis(100)),
@@ -8243,8 +8779,13 @@ mod rn_symbolication_tests {
 
         // after a read completed in time, a cut-off one leaves that verdict
         for slow_screen in [true, false] {
-            let mut backend = Screens { cuts_reads_off: true, ..Screens::default() };
-            backend.reads.extend([(Ok(redbox()), vec![]), (Ok(vec![]), vec![])]);
+            let mut backend = Screens {
+                cuts_reads_off: true,
+                ..Screens::default()
+            };
+            backend
+                .reads
+                .extend([(Ok(redbox()), vec![]), (Ok(vec![]), vec![])]);
             let delays = [Duration::ZERO, SLOW];
             if slow_screen {
                 backend.delays.extend(delays);
@@ -8259,7 +8800,10 @@ mod rn_symbolication_tests {
         }
 
         // an error `none: true` did see stays a failure with the log unread
-        let mut backend = Screens { cuts_reads_off: true, ..Screens::default() };
+        let mut backend = Screens {
+            cuts_reads_off: true,
+            ..Screens::default()
+        };
         backend.reads.push_back((Ok(redbox()), vec![]));
         backend.log_delays.push_back(SLOW);
         let (step, _) = run(none, &mut backend);
@@ -8269,12 +8813,17 @@ mod rn_symbolication_tests {
         let mut backend = Screens::default();
         let (step, _) = run(serde_json::json!({"none": true}), &mut backend);
         assert_eq!(step.status, Status::Pass);
-        assert_eq!((backend.screen_timeouts, backend.log_timeouts), (vec![None], vec![None]));
+        assert_eq!(
+            (backend.screen_timeouts, backend.log_timeouts),
+            (vec![None], vec![None])
+        );
     }
 
     #[test]
     fn saved_screen_evidence_fills_the_final_read_without_replacing_it() {
-        let logged = crate::rn_errors::parse_logs(&[thrown(1, 2)]).js_error.unwrap();
+        let logged = crate::rn_errors::parse_logs(&[thrown(1, 2)])
+            .js_error
+            .unwrap();
         let mut stackless = logged.clone();
         stackless.frames.clear();
         stackless.kind = "fatal".into();
@@ -8304,7 +8853,11 @@ mod rn_symbolication_tests {
     /// one learned about the logged error.
     #[test]
     fn screen_only_evidence_never_replaces_the_logged_errors() {
-        let error = |line| crate::rn_errors::parse_logs(&[thrown(1, line)]).js_error.unwrap();
+        let error = |line| {
+            crate::rn_errors::parse_logs(&[thrown(1, line)])
+                .js_error
+                .unwrap()
+        };
         let mut symbols = RnSymbolication::default();
         symbols.keep_screen(Some(10), 0, error(1));
         symbols.keep_screen(None, 0, error(2));
@@ -8335,7 +8888,11 @@ mod rn_symbolication_tests {
         let started = std::time::Instant::now();
         let (observation, _) = observed(&mut backend, wait_for(port, None, &timed));
         let step = js_error_step("screens", &timed, observation);
-        assert!(started.elapsed() < Duration::from_millis(900), "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "{:?}",
+            started.elapsed()
+        );
         assert_eq!(step.status, Status::Fail);
         assert!(step.error.unwrap().message.contains("not symbolicated"));
         // one `/symbolicate` and, the budget then being spent, no map download
@@ -8354,26 +8911,35 @@ mod rn_symbolication_tests {
         let mut symbols = RnSymbolication::default();
         symbols.note_revision(0, host.bundle_revision());
         let revision = host.bundle_revision().map(str::to_string);
-        let ask = |symbols: &mut RnSymbolication, host: &crate::dev_server::DevServerHost, seq: u64| {
-            let mut error = crate::rn_errors::parse_logs(&[thrown(seq, 2)]).js_error.unwrap();
-            symbols.symbolicate(
-                run_symbolicator(host, &scratch),
-                Some((0, seq)),
-                host.bundle_revision(),
-                &mut error,
-                Duration::ZERO,
-            );
-            error
-        };
+        let ask =
+            |symbols: &mut RnSymbolication, host: &crate::dev_server::DevServerHost, seq: u64| {
+                let mut error = crate::rn_errors::parse_logs(&[thrown(seq, 2)])
+                    .js_error
+                    .unwrap();
+                symbols.symbolicate(
+                    run_symbolicator(host, &scratch),
+                    Some((0, seq)),
+                    host.bundle_revision(),
+                    &mut error,
+                    Duration::ZERO,
+                );
+                error
+            };
         assert!(ask(&mut symbols, &host, 1).symbolicated);
         let asked = *requests.lock().unwrap();
         host.stop().unwrap();
         assert_eq!(host.bundle_revision().map(str::to_string), revision);
         assert_eq!(run_symbolicator(&host, &scratch).port, None);
-        assert!(ask(&mut symbols, &host, 1).symbolicated, "the memo of that revision");
+        assert!(
+            ask(&mut symbols, &host, 1).symbolicated,
+            "the memo of that revision"
+        );
         let unseen = ask(&mut symbols, &host, 7);
         assert!(!unseen.symbolicated);
-        assert!(unseen.symbolication_reason.unwrap().contains("the dev server was stopped"));
+        assert!(unseen
+            .symbolication_reason
+            .unwrap()
+            .contains("the dev server was stopped"));
         assert_eq!(*requests.lock().unwrap(), asked);
         let _ = std::fs::remove_dir_all(&scratch);
     }
@@ -8381,7 +8947,8 @@ mod rn_symbolication_tests {
     #[test]
     fn a_wait_continues_past_an_error_that_maps_to_another_file() {
         let assertion: acos_protocol::scenario::JsErrorAssertion =
-            serde_json::from_value(serde_json::json!({"name": "TypeError", "file": "App.js"})).unwrap();
+            serde_json::from_value(serde_json::json!({"name": "TypeError", "file": "App.js"}))
+                .unwrap();
         let (port, requests) = mock_metro();
         let mut symbols = RnSymbolication::default();
         let mut logs = vec![thrown(1, 1)];
@@ -8404,7 +8971,11 @@ mod rn_symbolication_tests {
         let mut symbols = RnSymbolication::default();
         assert_eq!(symbols.revision_of(Some(0)), None);
         symbols.note_revision(0, Some("a"));
-        assert_eq!(symbols.revision_of(None), Some("a"), "one revision: the screen's too");
+        assert_eq!(
+            symbols.revision_of(None),
+            Some("a"),
+            "one revision: the screen's too"
+        );
         symbols.note_revision(0, Some("a"));
         symbols.note_revision(3, Some("b"));
         assert_eq!(symbols.revision_of(Some(2)), Some("a"));
@@ -8413,18 +8984,155 @@ mod rn_symbolication_tests {
 
         // an error older than the served bundle is never sent to Metro
         let (port, requests) = mock_metro();
-        let mut error = crate::rn_errors::parse_logs(&[thrown(1, 2)]).js_error.unwrap();
+        let mut error = crate::rn_errors::parse_logs(&[thrown(1, 2)])
+            .js_error
+            .unwrap();
         let symbolicator = crate::symbolicate::Symbolicator::new(Some(port), None);
-        symbols.symbolicate(symbolicator.clone(), Some((1, 1)), Some("b"), &mut error, Duration::ZERO);
+        symbols.symbolicate(
+            symbolicator.clone(),
+            Some((1, 1)),
+            Some("b"),
+            &mut error,
+            Duration::ZERO,
+        );
         assert!(!error.symbolicated);
-        assert!(error.symbolication_reason.as_deref().unwrap().contains("the bundle changed"));
+        assert!(error
+            .symbolication_reason
+            .as_deref()
+            .unwrap()
+            .contains("the bundle changed"));
         assert_eq!(*requests.lock().unwrap(), 0);
         // mapped while its revision was served, it keeps that answer afterwards
-        symbols.symbolicate(symbolicator.clone(), Some((4, 9)), Some("b"), &mut error, Duration::ZERO);
+        symbols.symbolicate(
+            symbolicator.clone(),
+            Some((4, 9)),
+            Some("b"),
+            &mut error,
+            Duration::ZERO,
+        );
         assert!(error.symbolicated);
-        let mut again = crate::rn_errors::parse_logs(&[thrown(9, 2)]).js_error.unwrap();
-        symbols.symbolicate(symbolicator, Some((4, 9)), Some("c"), &mut again, Duration::ZERO);
+        let mut again = crate::rn_errors::parse_logs(&[thrown(9, 2)])
+            .js_error
+            .unwrap();
+        symbols.symbolicate(
+            symbolicator,
+            Some((4, 9)),
+            Some("c"),
+            &mut again,
+            Duration::ZERO,
+        );
         assert_eq!(again.frames, error.frames);
         assert_eq!(*requests.lock().unwrap(), 1);
+    }
+}
+
+#[cfg(test)]
+mod record_step_tests {
+    use super::*;
+    use crate::backend::ManifestInfo;
+    use acos_protocol::scenario::RecordAction;
+
+    struct ReplyBackend(serde_json::Value);
+
+    impl Backend for ReplyBackend {
+        fn id(&self) -> &'static str {
+            "record-test"
+        }
+        fn protocol_backend(&self) -> acos_protocol::Backend {
+            acos_protocol::Backend::AcosNative
+        }
+        fn fidelity(&self) -> Fidelity {
+            Fidelity::NativeRuntime
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+        fn manifest(&mut self, _apk: &Path) -> Result<ManifestInfo, BackendError> {
+            Err(BackendError::unsupported("manifest", "not used"))
+        }
+        fn screen_record(
+            &mut self,
+            _request: serde_json::Value,
+        ) -> Result<serde_json::Value, BackendError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn stop_step(expect: Option<serde_json::Value>) -> RecordStep {
+        RecordStep {
+            action: RecordAction::Stop,
+            max_fps: None,
+            scale: None,
+            format: None,
+            max_duration_ms: None,
+            max_frames: None,
+            max_bytes: None,
+            expect,
+        }
+    }
+
+    fn reply(frames: u64, duration_ms: u64) -> serde_json::Value {
+        serde_json::json!({
+            "recording_id": "rec-test",
+            "active": false,
+            "stopped": true,
+            "frames": frames,
+            "duration_ms": duration_ms,
+            "fps": 1.0,
+            "variable_frame_rate": true,
+            "stop_reason": "stopped"
+        })
+    }
+
+    #[test]
+    fn zero_frame_record_stop_never_passes_silently() {
+        let mut backend = ReplyBackend(reply(0, 51));
+        let exec = record_step(&mut backend, &stop_step(None));
+        assert_eq!(exec.status, Status::Fail);
+        let error = exec.error.as_ref().expect("structured error");
+        assert_eq!(error.code, ErrorCode::AssertionFailed);
+        let details = error.details.as_ref().expect("details");
+        assert_eq!(details["reason"], "zero_frames");
+        assert_eq!(details["frames"], 0);
+        assert!(!exec.assertions[0].passed);
+        assert!(exec.assertions[0]
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("frames=0"));
+    }
+
+    #[test]
+    fn record_stop_min_frames_and_duration_are_lower_bounds() {
+        let expect = serde_json::json!({
+            "active": false,
+            "variable_frame_rate": true,
+            "min_frames": 4,
+            "min_duration_ms": 1000
+        });
+        let mut backend = ReplyBackend(reply(3, 1200));
+        let exec = record_step(&mut backend, &stop_step(Some(expect.clone())));
+        assert_eq!(exec.status, Status::Fail);
+        let error = exec.error.as_ref().expect("structured error");
+        assert_eq!(error.code, ErrorCode::AssertionFailed);
+        assert_eq!(error.details.as_ref().unwrap()["reason"], "min_frames");
+        assert_eq!(error.details.as_ref().unwrap()["frames"], 3);
+        assert_eq!(error.details.as_ref().unwrap()["min_frames"], 4);
+
+        let mut backend = ReplyBackend(reply(4, 999));
+        let exec = record_step(&mut backend, &stop_step(Some(expect.clone())));
+        assert_eq!(exec.status, Status::Fail);
+        let error = exec.error.as_ref().expect("structured error");
+        assert_eq!(error.details.as_ref().unwrap()["reason"], "min_duration_ms");
+
+        let mut backend = ReplyBackend(reply(4, 1000));
+        let exec = record_step(&mut backend, &stop_step(Some(expect)));
+        assert_eq!(exec.status, Status::Pass, "{:?}", exec.error);
+        assert!(exec.assertions[0].passed);
+        assert!(exec.assertions[0]
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("frames=4 duration_ms=1000"));
     }
 }

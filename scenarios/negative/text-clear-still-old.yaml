@@ -1,0 +1,34 @@
+version: 1
+name: negative-text-clear-still-old
+description: >-
+  Clear the focused field and then assert the old value is still there: the
+  assertion fails, which proves `clear: true` really removed the text instead of
+  appending or doing nothing.
+app: fixtures/build/apps/text-input.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.textinput/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: input}
+      timeout_ms: 10000
+  - tap:
+      selector: {id: input}
+  - type:
+      selector: {id: input}
+      text: old
+  - type:
+      selector: {id: input}
+      text: ""
+      clear: true
+  - assert_text:
+      selector: {id: input}
+      text: {exact: old}

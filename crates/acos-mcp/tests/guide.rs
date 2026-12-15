@@ -188,7 +188,6 @@ fn help_tool_serves_the_guide_and_its_topics() {
         "no topic was asked for"
     );
 
-    // `topic: "all"` is the escape hatch for the complete guide.
     let all = client.call_tool("acos_help", json!({"topic": "all"}));
     let envelope = common::envelope_of(&all);
     assert_eq!(
@@ -197,10 +196,13 @@ fn help_tool_serves_the_guide_and_its_topics() {
             .and_then(Value::as_str),
         Some("all")
     );
-    assert_eq!(
-        envelope.pointer("/result/guide").and_then(Value::as_str),
-        Some(acos_mcp::help::full_guide().as_str())
-    );
+    let path = envelope
+        .pointer("/result/guide_path")
+        .and_then(Value::as_str)
+        .expect("guide_path");
+    let written = std::fs::read_to_string(path).expect("read guide_path");
+    assert_eq!(written, acos_mcp::help::full_guide());
+    assert!(envelope.pointer("/result/guide").is_none());
     assert_eq!(
         envelope
             .pointer("/result/guide_source")
@@ -230,10 +232,23 @@ fn help_tool_serves_the_guide_and_its_topics() {
         .pointer("/result/guide")
         .and_then(Value::as_str)
         .expect("result.guide");
-    assert_eq!(section, acos_mcp::help::guide(Some("scenarios")));
+    assert!(section.len() <= acos_mcp::help::MAX_HELP_TOPIC_BYTES + 512);
     // A real section, not the whole document: the CLI reference is elsewhere.
     assert!(!section.contains("## CLI reference"));
     assert!(section.contains("## Writing a scenario"));
+    if envelope
+        .pointer("/result/guide_truncated")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        let path = envelope
+            .pointer("/result/guide_path")
+            .and_then(Value::as_str)
+            .expect("guide_path for a bounded topic");
+        let full = std::fs::read_to_string(path).expect("read bounded topic");
+        assert_eq!(full, acos_mcp::help::guide(Some("scenarios")));
+        assert!(section.contains("Full text:"));
+    }
 }
 
 /// `resources/list` advertises the guide and its topics; `resources/read`
@@ -536,10 +551,16 @@ fn no_help_topic_mentions_internal_tooling() {
     ] {
         let reply = client.call_tool("acos_help", json!({"topic": topic}));
         let envelope = common::envelope_of(&reply);
-        let text = envelope
-            .pointer("/result/guide")
-            .and_then(Value::as_str)
-            .unwrap_or_else(|| panic!("no guide text for topic {topic}"));
+        let text = match envelope.pointer("/result/guide").and_then(Value::as_str) {
+            Some(text) => text.to_string(),
+            None => {
+                let path = envelope
+                    .pointer("/result/guide_path")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| panic!("no guide text for topic {topic}"));
+                std::fs::read_to_string(path).expect("read guide_path")
+            }
+        };
         for forbidden in [
             "run-exclusive",
             "art.lock",
@@ -628,7 +649,6 @@ fn meta_tools_report_fidelity_not_applicable() {
 /// to what the build actually served.
 #[test]
 fn the_limits_section_is_generated_from_the_module_registry() {
-    use acos_mcp::help::MODULES_MARKER;
     let registry = acos_services::module::ModuleRegistry::standard();
     let generated = registry.limits_markdown();
 

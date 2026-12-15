@@ -24,6 +24,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod app_files;
 pub mod artifacts;
 pub mod assertion;
 pub mod commands;
@@ -43,6 +44,7 @@ pub mod schema;
 pub mod ui;
 pub mod verdict;
 
+pub use app_files::{is_live_cached, AppDataPath, AppFile, APP_DATA_DIRS};
 pub use artifacts::{
     frame_file_name, step_file_name, tree_file_name, validate_artifacts_dir, ArtifactIssue,
     ArtifactValidation, EVENTS_JSONL, FRAMES_DIR, REPRO_JSON, REPRO_SH, RESOURCES_JSON, STEPS_DIR,
@@ -77,9 +79,10 @@ pub use identity::{DisplaySpec, IsolationLevel, ResourceBudget};
 pub use launch::{ExtraValue, LaunchIntent};
 pub use mcp::{mcp_tools, McpToolDescriptor, McpToolsList};
 pub use reply::{
-    compact_nodes, compact_text, enforce_cap, enforce_cap_pretty, shape_result_tree, shape_tree,
-    shape_tree_with_disk, write_full_tree, ShapedTree, TreeShapeOptions, DEFAULT_PAGE_SIZE,
-    MAX_REPLY_BYTES,
+    compact_nodes, compact_page_text, compact_text, enforce_cap, enforce_cap_pretty,
+    shape_result_tree, shape_tree, shape_tree_with_disk, shrink_tree_page_for_text_cap,
+    strip_internal_reply_markers, write_full_tree, ShapedTree, TreeShapeOptions,
+    DEFAULT_PAGE_SIZE, MAX_REPLY_BYTES,
 };
 pub use scenario::{
     validate_scenario, CaptureStep, DensitySetup, Engine, Expectation, FallbackPolicy, LaunchStep,

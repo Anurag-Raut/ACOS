@@ -1,0 +1,26 @@
+version: 1
+name: long-press-too-short
+description: >-
+  A 100 ms hold is shorter than Android's long-press timeout, so the
+  OnLongClickListener on the touch-probe fixture must not fire.
+app: fixtures/build/apps/touch-probe.apk
+engine: art
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+animations: off
+expectation: pass
+steps:
+  - launch:
+      activity: dev.acos.fixtures.touchprobe/.MainActivity
+  - long_press:
+      selector: {id: longclick}
+      duration_ms: 100
+      settle: content
+      settle_timeout_ms: 15000
+  - assert_text:
+      selector: {id: longclick_status}
+      text: {exact: idle}

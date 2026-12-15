@@ -414,6 +414,8 @@ pub struct InputDelivery {
     pub published: usize,
     /// Guest acknowledgments, in delivery order.
     pub acks: Vec<InputAck>,
+    /// The guest's `InputConnection.commitText` reported no focused editor.
+    pub no_focused_editor: bool,
     /// REL3I3: the host's own fact that the window this input was delivered to
     /// was removed during the step.
     ///
@@ -458,6 +460,70 @@ pub struct SessionObservation {
     pub settle: Option<serde_json::Value>,
 }
 
+/// True when the ack list is complete, non-empty, every ack is unhandled, and no focused editable field exists.
+pub fn unhandled_without_focus(
+    delivery: &InputDelivery,
+    focused: Option<&acos_protocol::ui::UiNode>,
+) -> bool {
+    (focused.is_none() || delivery.no_focused_editor)
+        && delivery.handled == Some(false)
+        && !delivery.window_removed
+        && delivery.published > 0
+        && !delivery.acks.is_empty()
+        && delivery.acks.len() == delivery.published
+        && delivery.acks.iter().all(|ack| !ack.handled)
+}
+
+/// Build the structured `INPUT_NOT_HANDLED` error for typed input nothing consumed with no focused field.
+pub fn unhandled_without_focus_error(
+    step_kind: &str,
+    delivery: &InputDelivery,
+    focused: Option<&acos_protocol::ui::UiNode>,
+) -> BackendError {
+    let acks: Vec<serde_json::Value> = delivery
+        .acks
+        .iter()
+        .map(|ack| {
+            serde_json::json!({
+                "seq": ack.seq,
+                "handled": ack.handled,
+                "latency_us": ack.latency_us,
+            })
+        })
+        .collect();
+    let focused_node = focused
+        .map(|node| acos_protocol::ui::node_input_json(node, false))
+        .unwrap_or(serde_json::Value::Null);
+    let hint = "Tap the text field first (observe the tree, then `acos_tap` the field), then type again; text is committed to the focused field."
+        .to_string();
+    let reason_text = if delivery.no_focused_editor {
+        "no editable field accepted the text (InputConnection.commitText reported no focused editor)"
+    } else {
+        "the tree names no focused field"
+    };
+    BackendError::Protocol {
+        code: ErrorCode::InputNotHandled,
+        detail: format!(
+            "{step_kind}: every key event was delivered and the app window acknowledged \
+             `finishInputEvent(handled) = false`, and {reason_text} - nothing consumed the text"
+        ),
+        hint: Some(hint.clone()),
+        details: Some(serde_json::json!({
+            "reason": "no_focused_field",
+            "step_kind": step_kind,
+            "handled": false,
+            "no_focused_editor": delivery.no_focused_editor,
+            "published": delivery.published,
+            "acked": delivery.acks.len(),
+            "acks": acks,
+            "focused_node": focused_node,
+            "target": delivery.target,
+            "settle": delivery.settle,
+            "hint": hint,
+        })),
+    }
+}
+
 /// The parameters for a `launch` step.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LaunchRequest {
@@ -498,6 +564,17 @@ pub enum InputAction {
         /// Explicit y.
         y: Option<i32>,
     },
+    /// Long-press a selector or point.
+    LongPress {
+        /// Target selector.
+        selector: Option<Selector>,
+        /// Explicit x.
+        x: Option<i32>,
+        /// Explicit y.
+        y: Option<i32>,
+        /// Hold duration in milliseconds.
+        duration_ms: u64,
+    },
     /// Swipe/scroll with a real touch gesture.
     ///
     /// The engine publishes `DOWN`, interpolated `MOVE`s and `UP` on the live
@@ -535,6 +612,7 @@ impl InputAction {
     pub const fn kind(&self) -> &'static str {
         match self {
             InputAction::Tap { .. } => "tap",
+            InputAction::LongPress { .. } => "long_press",
             InputAction::Swipe { .. } => "swipe",
             InputAction::Type { .. } => "type",
             InputAction::Key(_) => "key",
@@ -1058,8 +1136,15 @@ impl BackendError {
             } => ProtocolError::new(ErrorCode::AppCrashed, format!("{exception}: {message}"))
                 .with_details(serde_json::json!({
                     "exception": exception,
+                    "message": message,
                     "stack": stack,
                     "fatal": fatal,
+                    "crash": {
+                        "exception": exception,
+                        "message": message,
+                        "stack": stack,
+                        "fatal": fatal,
+                    },
                 })),
             BackendError::Timeout { detail } => ProtocolError::new(ErrorCode::Timeout, detail),
             BackendError::Failed { code, detail } => ProtocolError::new(*code, detail.clone()),
@@ -1242,7 +1327,7 @@ pub trait Backend {
             let hit = observation
                 .tree
                 .find_one(selector)
-                .is_some_and(|node| node.visible);
+                .is_some_and(|node| node.visible && !node.occluded);
             last = Some((frame_seq, attempt, seen.clone()));
             if hit {
                 return Ok((
@@ -1300,6 +1385,14 @@ pub trait Backend {
         Err(BackendError::unsupported(
             Capability::Environment,
             format!("this backend cannot apply `{}`", change.kind()),
+        ))
+    }
+
+    /// Screen recording start/stop/status.
+    fn screen_record(&mut self, _request: serde_json::Value) -> Result<serde_json::Value, BackendError> {
+        Err(BackendError::unsupported(
+            "recording",
+            "this backend cannot record the screen",
         ))
     }
 
@@ -1518,6 +1611,7 @@ mod tests {
                         latency_us: Some(1_000),
                     })
                     .collect(),
+                no_focused_editor: false,
                 window_removed: false,
                 target: None,
                 settle: self.settle.clone(),
@@ -1887,5 +1981,81 @@ mod tests {
         assert_eq!(error.status(), Status::Unsupported);
         let protocol = error.to_protocol_error();
         assert_eq!(protocol.details.as_ref().unwrap()["capability"], "ui.tree");
+    }
+
+    fn delivery(handled: Option<bool>, acks: &[bool]) -> InputDelivery {
+        InputDelivery {
+            delivered: true,
+            visual_change: false,
+            handled,
+            published: acks.len(),
+            acks: acks
+                .iter()
+                .enumerate()
+                .map(|(index, handled)| InputAck {
+                    seq: index as u64 + 1,
+                    handled: *handled,
+                    latency_us: Some(10),
+                })
+                .collect(),
+            no_focused_editor: false,
+            window_removed: false,
+            target: None,
+            settle: None,
+        }
+    }
+
+    #[test]
+    fn unhandled_without_focus_requires_every_complete_ack_unhandled() {
+        let all_unhandled = delivery(Some(false), &[false, false]);
+        assert!(unhandled_without_focus(&all_unhandled, None));
+        let error = unhandled_without_focus_error("type", &all_unhandled, None);
+        let protocol = error.to_protocol_error();
+        assert_eq!(protocol.code, ErrorCode::InputNotHandled);
+        let details = protocol.details.expect("details");
+        assert_eq!(details["reason"], serde_json::json!("no_focused_field"));
+        assert_eq!(details["acks"][0]["handled"], serde_json::json!(false));
+        assert_eq!(details["focused_node"], serde_json::Value::Null);
+        assert!(details["hint"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Tap the text field first"));
+        assert!(protocol.hint.contains("Tap the text field first"));
+
+        let focused = acos_protocol::ui::UiNode::new(
+            "field",
+            "android.widget.EditText",
+            acos_protocol::ui::Bounds::new(0, 0, 10, 10),
+        );
+        assert!(!unhandled_without_focus(
+            &all_unhandled,
+            Some(&focused)
+        ));
+        assert!(!unhandled_without_focus(
+            &delivery(Some(false), &[true, false]),
+            None
+        ));
+        assert!(!unhandled_without_focus(
+            &delivery(Some(true), &[true, true]),
+            None
+        ));
+        let mut incomplete = delivery(Some(false), &[false, false]);
+        incomplete.published = 3;
+        assert!(!unhandled_without_focus(&incomplete, None));
+        assert!(!unhandled_without_focus(
+            &delivery(Some(false), &[]),
+            None
+        ));
+        let mut removed = delivery(Some(false), &[false, false]);
+        removed.window_removed = true;
+        assert!(!unhandled_without_focus(&removed, None));
+
+        let mut non_editable = delivery(Some(false), &[false, false]);
+        non_editable.no_focused_editor = true;
+        assert!(unhandled_without_focus(&non_editable, Some(&focused)));
+        let error = unhandled_without_focus_error("type", &non_editable, Some(&focused));
+        let details = error.to_protocol_error().details.expect("details");
+        assert_eq!(details["no_focused_editor"], serde_json::json!(true));
+        assert_eq!(details["focused_node"]["id"], serde_json::json!("field"));
     }
 }

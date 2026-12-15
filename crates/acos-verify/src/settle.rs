@@ -266,9 +266,36 @@ pub const CONTENT_NOT_STABLE: &str = "content-not-stable";
 /// were fresh, distinct samples (a stale probe sample is never evidence).
 pub const CONTENT_PROBE_UNPROVEN: &str = "content-probe-unproven";
 
+fn visible_root_count(children: &[UiNode]) -> usize {
+    children
+        .iter()
+        .map(|child| {
+            if child.occluded {
+                visible_root_count(&child.children)
+            } else {
+                1
+            }
+        })
+        .sum()
+}
+
+fn hash_visible_children<H: std::hash::Hasher>(children: &[UiNode], hasher: &mut H) {
+    for child in children {
+        if child.occluded {
+            hash_visible_children(&child.children, hasher);
+        } else {
+            hash_node(child, hasher);
+        }
+    }
+}
+
 /// Hash one node subtree in visible (tree) order.
 fn hash_node<H: std::hash::Hasher>(node: &UiNode, hasher: &mut H) {
     use std::hash::Hash;
+    if node.occluded {
+        hash_visible_children(&node.children, hasher);
+        return;
+    }
     node.class.hash(hasher);
     node.resource_id.hash(hasher);
     node.text.hash(hasher);
@@ -290,10 +317,8 @@ fn hash_node<H: std::hash::Hasher>(node: &UiNode, hasher: &mut H) {
     node.package.hash(hasher);
     // The child count is hashed so a subtree cannot collide with its sibling
     // sequence by concatenation alone.
-    node.children.len().hash(hasher);
-    for child in &node.children {
-        hash_node(child, hasher);
-    }
+    visible_root_count(&node.children).hash(hasher);
+    hash_visible_children(&node.children, hasher);
 }
 
 /// The content signature of a UI tree (SE2).
@@ -308,10 +333,8 @@ pub fn content_signature(tree: &UiTree) -> u64 {
     tree.package.hash(&mut hasher);
     tree.truncated.hash(&mut hasher);
     tree.text_available.hash(&mut hasher);
-    tree.nodes.len().hash(&mut hasher);
-    for node in &tree.nodes {
-        hash_node(node, &mut hasher);
-    }
+    visible_root_count(&tree.nodes).hash(&mut hasher);
+    hash_visible_children(&tree.nodes, &mut hasher);
     hasher.finish()
 }
 
@@ -585,6 +608,23 @@ mod tests {
         b.frame.content_hash = "different-pixels".to_string();
         b.frame.frame_seq = 99;
         assert_eq!(content_signature(&a), content_signature(&b));
+    }
+
+    #[test]
+    fn occluded_nodes_are_excluded_from_the_signature() {
+        let visible = node("n1", "Visible", Bounds::new(0, 0, 10, 10));
+        let mut hidden_a = node("n2", "Covered A", Bounds::new(0, 10, 10, 20));
+        hidden_a.occluded = true;
+        let mut hidden_b = hidden_a.clone();
+        hidden_b.text = "Covered B".to_string();
+        let a = tree(vec![visible.clone(), hidden_a]);
+        let b = tree(vec![visible, hidden_b]);
+        assert_eq!(content_signature(&a), content_signature(&b));
+        let mut visible_changed = node("n1", "Visible 2", Bounds::new(0, 0, 10, 10));
+        visible_changed.visible = true;
+        let mut hidden = node("n2", "Covered A", Bounds::new(0, 10, 10, 20));
+        hidden.occluded = true;
+        assert_ne!(content_signature(&a), content_signature(&tree(vec![visible_changed, hidden])));
     }
 
     #[test]

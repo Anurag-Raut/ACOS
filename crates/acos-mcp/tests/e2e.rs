@@ -95,7 +95,7 @@ fn end_to_end_mcp_session_over_stdio() {
     let list = client.request(2, "tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().expect("tools");
     assert!(
-        tools.len() >= 15 && tools.len() < 24,
+        tools.len() >= 15 && tools.len() < 26,
         "tools/list advertised {} tools",
         tools.len()
     );
@@ -164,6 +164,30 @@ fn end_to_end_mcp_session_over_stdio() {
     assert_eq!(envelope["fidelity"], "native-runtime");
     let expected = common::fixture("fixtures/expected/dexprogs/01_hello.stdout");
     assert_eq!(envelope["result"]["stdout"].as_str().unwrap(), expected);
+
+    let bad_budget = client.request(
+        6,
+        "tools/call",
+        json!({
+            "name": "acos_inspect",
+            "arguments": {
+                "base": {"request_id": "e2e_budget_zero", "budget": {"wall_ms": 0}},
+                "apk": fixture_path("fixtures/build/apps/hello-views.apk"),
+            },
+        }),
+    );
+    assert!(is_error(&bad_budget));
+    let envelope = envelope_of(&bad_budget);
+    assert_eq!(envelope["status"], "error");
+    assert_eq!(envelope["error"]["code"], "INVALID_ARGUMENT");
+    assert_eq!(
+        envelope["error"]["details"]["field"],
+        "base.budget.wall_ms"
+    );
+    assert!(envelope["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("base.budget.wall_ms"));
 
     // 5. an unimplemented command is a tool error, not a pass
     let unsupported = client.request(

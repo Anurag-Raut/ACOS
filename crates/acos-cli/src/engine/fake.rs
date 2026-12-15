@@ -15,6 +15,7 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use acos_protocol::commands::ResetScope;
 use acos_protocol::ui::{Bounds, UiNode, UiTree};
 use acos_protocol::{FrameMeta, Selector};
 use acos_verify::{BackendError, LaunchOutcome};
@@ -415,6 +416,12 @@ impl SessionBackend for FakeSession {
         }
     }
 
+    fn long_press(&mut self, x: i32, y: i32, duration_ms: u64) -> Result<(), BackendError> {
+        self.record(&format!("long_press({x},{y},{duration_ms})"));
+        self.publish(self.seq);
+        Ok(())
+    }
+
     fn tap_text(&mut self, text: &str) -> Result<(), BackendError> {
         self.record(&format!("tap_text({text})"));
         if self.fault == Fault::StaleTap {
@@ -438,6 +445,13 @@ impl SessionBackend for FakeSession {
         ))
     }
 
+    fn clear_text(&mut self) -> Result<(), BackendError> {
+        self.record("clear_text");
+        let previous = self.seq;
+        self.publish(previous);
+        Ok(())
+    }
+
     fn key(&mut self, key: &str) -> Result<(), BackendError> {
         self.record(&format!("key({key})"));
         let previous = self.seq;
@@ -445,7 +459,7 @@ impl SessionBackend for FakeSession {
         Ok(())
     }
 
-    fn reset(&mut self) -> Result<(), BackendError> {
+    fn reset(&mut self, _scope: ResetScope) -> Result<(), BackendError> {
         self.record("reset");
         self.count = 0;
         self.settle_timed_out = false;
@@ -476,6 +490,7 @@ impl SessionBackend for FakeSession {
             handled: None,
             published: 0,
             acks: Vec::new(),
+            no_focused_editor: false,
             window_removed: false,
             target: None,
             settle: Some(settle.clone()),

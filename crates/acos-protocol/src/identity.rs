@@ -3,6 +3,7 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// How independent a session is from other sessions.
 ///
@@ -168,6 +169,40 @@ impl ResourceBudget {
     pub const fn is_empty(self) -> bool {
         self.memory_mib.is_none() && self.wall_ms.is_none() && self.cpu_ms.is_none()
     }
+
+    /// Parse a raw JSON budget object, rejecting zero, negative and non-integer values.
+    pub fn from_json(value: &Value) -> Result<Self, (String, String)> {
+        if value.is_null() {
+            return Ok(Self::default());
+        }
+        let Some(object) = value.as_object() else {
+            return Err(("budget".to_string(), "budget must be an object".to_string()));
+        };
+        let mut budget = Self::default();
+        for (field, slot) in [
+            ("memory_mib", &mut budget.memory_mib),
+            ("wall_ms", &mut budget.wall_ms),
+            ("cpu_ms", &mut budget.cpu_ms),
+        ] {
+            let Some(raw) = object.get(field) else {
+                continue;
+            };
+            if raw.is_null() {
+                continue;
+            }
+            let Some(number) = raw.as_u64() else {
+                return Err((
+                    field.to_string(),
+                    "must be a positive integer".to_string(),
+                ));
+            };
+            if number == 0 {
+                return Err((field.to_string(), "must be > 0".to_string()));
+            }
+            *slot = Some(number);
+        }
+        Ok(budget)
+    }
 }
 
 #[cfg(test)]
@@ -194,5 +229,53 @@ mod tests {
         assert!(!IsolationLevel::Process.guarantees_independent_data());
         assert!(IsolationLevel::Sandbox.guarantees_independent_data());
         assert!(IsolationLevel::Vm.rank() > IsolationLevel::Core.rank());
+    }
+
+    #[test]
+    fn resource_budget_rejects_zero_negative_and_non_integer_fields() {
+        assert_eq!(
+            ResourceBudget::from_json(&serde_json::json!({"wall_ms": 0, "memory_mib": 512})),
+            Err(("wall_ms".to_string(), "must be > 0".to_string()))
+        );
+        assert_eq!(
+            ResourceBudget::from_json(&serde_json::json!({"memory_mib": 0})),
+            Err(("memory_mib".to_string(), "must be > 0".to_string()))
+        );
+        assert_eq!(
+            ResourceBudget::from_json(&serde_json::json!({"cpu_ms": 0})),
+            Err(("cpu_ms".to_string(), "must be > 0".to_string()))
+        );
+        assert_eq!(
+            ResourceBudget::from_json(&serde_json::json!({"wall_ms": -1})),
+            Err(("wall_ms".to_string(), "must be a positive integer".to_string()))
+        );
+        assert_eq!(
+            ResourceBudget::from_json(&serde_json::json!({"wall_ms": 1.5})),
+            Err(("wall_ms".to_string(), "must be a positive integer".to_string()))
+        );
+        assert_eq!(
+            ResourceBudget::from_json(&serde_json::json!({"wall_ms": "100"})),
+            Err(("wall_ms".to_string(), "must be a positive integer".to_string()))
+        );
+        assert_eq!(
+            ResourceBudget::from_json(&serde_json::json!([])),
+            Err(("budget".to_string(), "budget must be an object".to_string()))
+        );
+        assert_eq!(
+            ResourceBudget::from_json(&serde_json::json!({"wall_ms": 200, "memory_mib": 512})),
+            Ok(ResourceBudget {
+                memory_mib: Some(512),
+                wall_ms: Some(200),
+                cpu_ms: None,
+            })
+        );
+        assert_eq!(
+            ResourceBudget::from_json(&serde_json::json!({})),
+            Ok(ResourceBudget::default())
+        );
+        assert_eq!(
+            ResourceBudget::from_json(&Value::Null),
+            Ok(ResourceBudget::default())
+        );
     }
 }

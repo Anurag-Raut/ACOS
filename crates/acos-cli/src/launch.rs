@@ -72,6 +72,9 @@ pub struct LaunchArgs {
     #[arg(long)]
     pub keep: bool,
 
+    #[arg(long, help = "Restart the task of a live session with this id and APK (app data preserved).")]
+    pub replace: bool,
+
     /// Optional agent label for the session (the MCP `acos_launch {label}`).
     /// `acos session list` / `acos_status` print it, so a parked session is
     /// recognisable without remembering its id.
@@ -161,6 +164,9 @@ pub struct LaunchArgs {
     /// the idle kill. Launch-time only, ART sessions only.
     #[arg(long, value_name = "SECS")]
     pub idle_kill_seconds: Option<u64>,
+
+    #[arg(long, value_name = "light|dark")]
+    pub theme: Option<String>,
 }
 
 /// Build the display override for `acos launch` from its flags.
@@ -335,6 +341,34 @@ pub fn run(args: LaunchArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
+    if args.replace && !(args.keep || flutter || rn || art) {
+        let envelope = Envelope::failure(
+            request_id,
+            ProtocolBackend::AcosNative,
+            Fidelity::NativeRuntime,
+            ProtocolError::new(
+                ErrorCode::InvalidArgument,
+                "--replace restarts a live daemon session",
+            )
+            .with_hint("Add `--engine art` or `--keep` so the launch goes through the session daemon.")
+            .with_details(json!({"field": "replace", "value": true})),
+            Metrics::wall_ms(0),
+        );
+        return finish_daemon(&envelope, args.json);
+    }
+    if let Some(value) = args.theme.as_deref() {
+        if !value.eq_ignore_ascii_case("light") && !value.eq_ignore_ascii_case("dark") {
+            eprintln!("launch: theme must be \"light\" or \"dark\" (got {value:?})");
+            return ExitCode::FAILURE;
+        }
+        if !(args.keep || art) || engine == Some(Engine::RustVm) {
+            eprintln!(
+                "launch: theme is an ART-session setting; add --engine art (or --keep) so \
+                 the session achieves a real Android UI mode."
+            );
+            return ExitCode::FAILURE;
+        }
+    }
     if args.keep || flutter || rn || art {
         // The ABI gate (UNSUPPORTED_ABI, ADR-0018 W59-A) must run here too: the
         // daemon route's own backends report an ABI miss as WRONG_ABI. Only the
@@ -402,6 +436,8 @@ fn run_keep(
             return finish_daemon(&envelope, args.json);
         }
     };
+    let daemon_pid = client.daemon_identity().pid();
+    let daemon_socket = client.socket_path().to_path_buf();
     // The daemon's path check rejects `..`, so send a canonical absolute path.
     let apk = std::fs::canonicalize(&args.apk).unwrap_or_else(|_| args.apk.clone());
     let mut daemon_args = json!({
@@ -431,8 +467,14 @@ fn run_keep(
     if let Some(seconds) = args.idle_kill_seconds {
         daemon_args["idle_kill_seconds"] = json!(seconds);
     }
+    if let Some(theme) = args.theme.as_deref() {
+        daemon_args["theme"] = json!(theme);
+    }
     if let Some(device_name) = args.device_name.as_deref() {
         daemon_args["device_name"] = json!(device_name);
+    }
+    if args.replace {
+        daemon_args["replace"] = json!(true);
     }
     // LAUNCHEXTRAS: the same three fields the MCP tool takes, and only the ones
     // the caller set (like every other optional wire field above).
@@ -468,10 +510,20 @@ fn run_keep(
     if let Some(engine) = engine {
         daemon_args["engine"] = json!(engine.as_str());
     }
-    let envelope = match client.call("acos_launch", &daemon_args) {
+    let mut envelope = match client.call("acos_launch", &daemon_args) {
         Ok(envelope) => envelope,
         Err(e) => daemon_failure(request_id, format!("session daemon: {e}")),
     };
+    if let Some(result) = envelope.result_mut() {
+        if let Some(object) = result.as_object_mut() {
+            object.insert("kept".into(), json!(true));
+            object.insert("daemon_pid".into(), json!(daemon_pid));
+            object.insert(
+                "socket".into(),
+                json!(daemon_socket.display().to_string()),
+            );
+        }
+    }
     finish_daemon(&envelope, args.json)
 }
 

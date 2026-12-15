@@ -103,20 +103,28 @@ impl std::str::FromStr for Bounds {
         let (first, second) = inner
             .split_once("][")
             .ok_or_else(|| BoundsParseError(s.to_string()))?;
-        let mut nums = Vec::with_capacity(4);
-        for part in [first, second] {
-            for n in part.split(',') {
-                nums.push(
-                    n.trim()
-                        .parse::<i32>()
-                        .map_err(|_| BoundsParseError(s.to_string()))?,
-                );
+        let pair = |part: &str| -> Result<(i32, i32), BoundsParseError> {
+            let mut nums = part.split(',');
+            let left = nums
+                .next()
+                .ok_or_else(|| BoundsParseError(s.to_string()))?
+                .trim()
+                .parse::<i32>()
+                .map_err(|_| BoundsParseError(s.to_string()))?;
+            let right = nums
+                .next()
+                .ok_or_else(|| BoundsParseError(s.to_string()))?
+                .trim()
+                .parse::<i32>()
+                .map_err(|_| BoundsParseError(s.to_string()))?;
+            if nums.next().is_some() {
+                return Err(BoundsParseError(s.to_string()));
             }
-        }
-        if nums.len() != 4 {
-            return Err(BoundsParseError(s.to_string()));
-        }
-        Ok(Bounds([nums[0], nums[1], nums[2], nums[3]]))
+            Ok((left, right))
+        };
+        let (left, top) = pair(first)?;
+        let (right, bottom) = pair(second)?;
+        Ok(Bounds([left, top, right, bottom]))
     }
 }
 
@@ -400,7 +408,7 @@ impl Selector {
     /// the user-visibility rule (a selector matches only user-visible nodes
     /// unless it explicitly opts into invisible ones).
     pub fn accepts_node(&self, node: &UiNode) -> bool {
-        (self.include_invisible || node.visible) && self.matches_node(node)
+        (self.include_invisible || (node.visible && !node.occluded)) && self.matches_node(node)
     }
 
     /// The human form used in error messages and the stderr trailer.
@@ -490,6 +498,9 @@ pub struct UiNode {
     /// visible rect, clipped by every ancestor and the window/display, is
     /// non-empty).
     pub visible: bool,
+    /// Whether a later-drawn opaque sibling subtree fully covers this node.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub occluded: bool,
     /// Whether the node is enabled.
     pub enabled: bool,
     /// Whether the node has input focus.
@@ -611,6 +622,7 @@ impl UiNode {
             bounds,
             visible_bounds: None,
             visible: true,
+            occluded: false,
             enabled: true,
             focused: false,
             clickable: false,
@@ -760,7 +772,7 @@ fn sibling_nodes<'a>(nodes: &'a [UiNode], id: &str) -> Option<&'a [UiNode]> {
 /// A hidden node hides its whole subtree, matching `visible`'s definition (a
 /// node is visible only when it and every ancestor are shown).
 fn hit_path<'a>(node: &'a UiNode, x: i32, y: i32, out: &mut Vec<&'a UiNode>) -> bool {
-    if !node.visible {
+    if !node.visible || node.occluded {
         return false;
     }
     let rect = node.visible_rect();
@@ -775,6 +787,13 @@ fn hit_path<'a>(node: &'a UiNode, x: i32, y: i32, out: &mut Vec<&'a UiNode>) -> 
         }
     }
     true
+}
+
+/// The visible focused node the tree names, when one exists.
+pub fn focused_input_node(tree: &UiTree) -> Option<&UiNode> {
+    tree.all_nodes()
+        .into_iter()
+        .find(|node| node.visible && !node.occluded && node.focused)
 }
 
 /// One node as an input reply describes it: identity, its accessible name, its
@@ -1156,14 +1175,19 @@ impl UiTree {
                     sibling_nodes(&self.nodes, &on_path.id).and_then(|siblings| {
                         siblings
                             .iter()
-                            .filter(|node| node.id != on_path.id && node.visible && node.clickable)
+                            .filter(|node| {
+                                node.id != on_path.id
+                                    && node.visible
+                                    && !node.occluded
+                                    && node.clickable
+                            })
                             .min_by_key(|node| TapHit::distance(node, x, y))
                     })
                 })
                 .or_else(|| {
                     self.all_nodes()
                         .into_iter()
-                        .filter(|node| node.visible && node.clickable)
+                        .filter(|node| node.visible && !node.occluded && node.clickable)
                         .filter(|node| !best.iter().any(|on_path| on_path.id == node.id))
                         .min_by_key(|node| TapHit::distance(node, x, y))
                 })
@@ -1187,7 +1211,7 @@ impl UiTree {
         probe.index = None;
         self.all_nodes()
             .into_iter()
-            .find(|node| !node.visible && probe.matches_node(node))
+            .find(|node| (!node.visible || node.occluded) && probe.matches_node(node))
     }
 
     /// Find the node a pointer action should target for `selector`.
@@ -1255,6 +1279,7 @@ impl UiTree {
             .into_iter()
             .filter(|node| {
                 node.visible
+                    && !node.occluded
                     && node.text.is_empty()
                     && probe.matches_node(node)
                     && text.matches(&node.content_desc)
@@ -1267,7 +1292,9 @@ impl UiTree {
     pub fn text_lines(&self) -> Vec<String> {
         self.all_nodes()
             .into_iter()
-            .filter(|node| !node.text.is_empty() || !node.content_desc.is_empty())
+            .filter(|node| {
+                !node.occluded && (!node.text.is_empty() || !node.content_desc.is_empty())
+            })
             .map(UiNode::text_line)
             .collect()
     }
@@ -1348,6 +1375,10 @@ mod tests {
         assert!(b.is_valid());
         assert!(!Bounds::new(10, 0, 5, 1).is_valid());
         assert!("nope".parse::<Bounds>().is_err());
+        assert!("[1,2,3][4]".parse::<Bounds>().is_err());
+        assert!("[1][2,3,4]".parse::<Bounds>().is_err());
+        assert!("[1,2][3,4,5]".parse::<Bounds>().is_err());
+        assert!("[1,][2,3]".parse::<Bounds>().is_err());
     }
 
     #[test]
@@ -1433,6 +1464,29 @@ mod tests {
         .with_visible_bounds(Bounds::new(120, 317, 196, 368));
         assert_eq!(clipped.tap_point(), (158, 342));
         assert_ne!(clipped.tap_point(), clipped.bounds.center());
+    }
+
+    #[test]
+    fn occluded_nodes_are_excluded_from_selector_resolution() {
+        let mut covered = UiNode::new(
+            "n2",
+            "android.widget.TextView",
+            Bounds::new(0, 0, 100, 40),
+        )
+        .with_text("Covered");
+        covered.occluded = true;
+        let tree = UiTree::new(
+            frame(),
+            "pkg",
+            vec![UiNode::new("n1", "android.view.View", Bounds::new(0, 0, 100, 100))
+                .with_children(vec![covered])],
+        );
+        assert!(tree.find_one(&Selector::by_text("Covered")).is_none());
+        assert!(tree.find_invisible(&Selector::by_text("Covered")).is_some());
+        let mut all = Selector::by_text("Covered");
+        all.include_invisible = true;
+        assert_eq!(tree.find_all(&all).len(), 1);
+        assert!(tree.text_lines().is_empty());
     }
 
     #[test]

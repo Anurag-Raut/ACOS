@@ -28,6 +28,8 @@ mapfile -t SRC < <(
         "$GUEST/crates/acos-art/guest/java/dev/acos/art/LaunchMain.java" \
         "$GUEST/crates/acos-art/guest/java/dev/acos/art/RenderNat.java" \
         "$GUEST/crates/acos-art/guest/java/dev/acos/art/Nat.java" \
+        "$GUEST/crates/acos-art/guest/java/dev/acos/art/SoftwareKeyStore.java" \
+        "$GUEST/crates/acos-art/guest/java/dev/acos/art/ViewChildren.java" \
         "$HERE/java/dev/acos/art/ZygoteApp.java" \
         "$PROTO/java/dev/acos/z1/Nat.java" \
         "$PROTO/java/dalvik/system/ZygoteHooks.java"

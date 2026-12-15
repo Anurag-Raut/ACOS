@@ -62,11 +62,13 @@ pub const SESSION_TOOL_NAMES: &[&str] = &[
     "acos_text",
     "acos_swipe",
     "acos_logs",
+    "acos_files",
     "acos_status",
     "acos_doctor",
     "acos_services",
     "acos_service_ctl",
     "acos_annotations",
+    "acos_record",
 ];
 
 /// Identify a command from its wire name (`run-dex`).
@@ -262,7 +264,7 @@ pub fn tool_infos(caps: &Capabilities) -> Vec<ToolInfo> {
 /// documented call (`tools/release/mcp_smoke.py`'s
 /// `acos_destroy {"session_id": sid}`) is not rejected by our own schema.
 pub const SESSION_ADDRESSED_PROTOCOL_TOOLS: &[&str] =
-    &["acos_observe", "acos_reset", "acos_destroy", "acos_run"];
+    &["acos_observe", "acos_reset", "acos_destroy", "acos_run", "acos_action"];
 
 /// The `settle_timeout_ms` property the session verbs publish.
 ///
@@ -280,14 +282,25 @@ fn settle_timeout_property() -> Value {
     })
 }
 
+fn verbose_property() -> Value {
+    json!({
+        "type": "boolean",
+        "description": "v0.8.0: return the pre-lean verbose blocks. Launch replies keep the \
+                        full module catalog (`modules`), input replies keep the full hit-test \
+                        `target`, and observation/action replies keep every settle/timing \
+                        field. Default false."
+    })
+}
+
 /// The `session_id` property every session-addressed tool publishes.
 fn session_id_property() -> Value {
     json!({
         "type": "string",
         "description": "Session to address, the same value as `base.session_id` (the \
                         documented short form: `acos_observe_tree {\"session_id\": \
-                        \"mcp-1234\", \"screenshot\": true}`). Omit it for this server \
-                        process's default session."
+                        \"mcp-1234\", \"screenshot\": true}`). Omit it when exactly one \
+                        live session exists; with zero or two or more live sessions the \
+                        tool returns SESSION_NOT_FOUND listing the live session ids."
     })
 }
 
@@ -380,6 +393,13 @@ fn protocol_tool_schema(tool_name: &str, mut schema: Value) -> Value {
     let settle = SETTLE_PROTOCOL_TOOLS.contains(&tool_name);
     if paging || settle {
         schema = with_reply_arguments(schema, paging, settle);
+    }
+    if tool_name == "acos_observe" {
+        if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+            properties
+                .entry("verbose".to_string())
+                .or_insert_with(verbose_property);
+        }
     }
     schema
 }
@@ -540,14 +560,23 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              the honest launch stage ladder (apk_parsed -> process_booted -> bind_application -> \
              application_on_create -> client_transaction -> activity_on_create -> on_resume -> \
              first_frame), `session_id`, `artifacts_dir`, `reached_stage`, `classes_loaded`, and \
-             the full `modules` catalog (`id`, `profile`, `state`, `fidelity`). `ok:true` is \
+             the attached `modules` only (compact `id`/`profile`, plus `modules_off` and a \
+             pointer to `acos_services`; pass `verbose:true` for the full catalog). \
+             `{theme: \"light\"|\"dark\"}` sets the launch-time Android UI theme before the first \
+             frame (`-night` resources apply); change it live with `acos_service_ctl {module: \
+             \"ui\", op: \"set_theme\"}`. `ok:true` is \
              only returned when every rung ran; otherwise the first blocked rung carries the \
-             structured blocker with a code and `details`. Re-launching the same session id \
-             replaces the previous task. Common errors: APK_*, WRONG_ABI, CONFINEMENT_UNAVAILABLE \
+             structured blocker with a code and `details`. Re-launching the same session id on \
+             a live guest is idempotent: it returns the existing tree with \
+             `reused_live_session:true` and `relaunch:false` without restarting anything. Pass \
+             `replace:true` to restart the task on a live guest (via the reset task path); app \
+             data is preserved. A launch after the task has finished restarts it with app data \
+             preserved and reports `restarted_finished_task:true`. Common errors: APK_*, WRONG_ABI, CONFINEMENT_UNAVAILABLE \
              (native), TIMEOUT, RESOURCE_LIMIT, UNSUPPORTED_JAVA_API/UNSUPPORTED_ANDROID_API (a \
              framework native the engine does not implement yet, naming `details.api`).",
             with_base(json!({
                 "apk": {"type": "string", "description": "Path to the .apk, under ACOS_ALLOWED_ROOTS."},
+                "verbose": verbose_property(),
                 "full": {
                     "type": "boolean",
                     "description": "Include the full tree inline instead of the compact screen (default false). \
@@ -559,6 +588,13 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                     "description": "Compact-screen page cursor from a previous reply's `tree_next_cursor`."
                 },
                 "timeout_ms": {"type": "integer", "minimum": 1, "description": "Wall-clock ceiling for the launch (defaults to the server call budget)."},
+                "replace": {
+                    "type": "boolean",
+                    "description": "E3: on a live session with the same APK, restart the guest \
+                                    process (task reset, app data preserved) instead of returning \
+                                    the existing live tree. The reply reports `relaunch:true` and \
+                                    `reused_live_session:false`."
+                },
                 "display": {
                     "type": "string",
                     "description": "Display override for the in-process session, `WIDTHxHEIGHT@DPI` (for \
@@ -601,6 +637,27 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                                     installed packages (acos_destroy, then relaunch). The launch \
                                     reply echoes the list and `result.extra_packages` names each \
                                     package, uid and guest sourceDir/nativeLibraryDir."
+                },
+                "app_files": {
+                    "type": "array",
+                    "description": "Files seeded into the app's private data directory before \
+                                    the guest starts (SharedPreferences XML, databases, files). \
+                                    `path` is relative to that directory and must start with \
+                                    `files/`, `shared_prefs/`, `databases/`, `cache/` or \
+                                    `no_backup/`; `host_path` is an absolute path under \
+                                    ACOS_ALLOWED_ROOTS. Seeding happens before the guest boots, \
+                                    so the app's own reads observe the bytes. On a live session \
+                                    pass `replace: true` (seeds first, then restarts the task) or \
+                                    use `acos_files {op: \"push\", restart_task: true}`.",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["path", "host_path"],
+                        "properties": {
+                            "path": {"type": "string", "description": "Data-relative path (`shared_prefs/app_prefs.xml`, `files/data.bin`, ...)."},
+                            "host_path": {"type": "string", "description": "Absolute host file path under ACOS_ALLOWED_ROOTS."}
+                        }
+                    }
                 },
                 "intent_action": {
                     "type": "string",
@@ -660,6 +717,16 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                                     framework's ~0.9 s press/elevation animator; never use it for \
                                     animation/transition testing. Launch-time only: every reply states \
                                     `animations`."
+                },
+                "theme": {
+                    "type": "string", "enum": ["light", "dark"],
+                    "description": "Launch-time Android UI theme (`light` default, `dark` night mode). \
+                                    Sets `Configuration.uiMode` before the first frame so `-night` \
+                                    resources and day/night themes resolve dark. Launch-time only: \
+                                    change it live with `acos_service_ctl {module: \"ui\", op: \
+                                    \"set_theme\", args: {\"theme\": \"dark\"|\"light\"}}`. WebView CSS \
+                                    `prefers-color-scheme` is not changed; an attached `webview` \
+                                    module returns an explicit fidelity note."
                 },
                 "native": {
                     "type": "boolean",
@@ -735,7 +802,14 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
             "Walk the live framework View hierarchy of the held session (WindowManagerGlobal -> \
              ViewRootImpl -> ViewGroup) and return a COMPACT screen by default: the visible \
              text/content_desc nodes in reading order with bounds, clickable flag and ids, paged \
-             with `cursor` (never head/tail-cut). The full untruncated tree is always written to \
+             with `cursor` (never head/tail-cut). `max_nodes` caps the compact visible nodes after \
+             filtering (so `max_nodes:1` returns the first visible node); the reply's \
+             `tree.complete` / `tree.truncated_by` distinguish a complete tree from one truncated \
+             by `max_nodes` or by the guest probe. A truncated or empty truncated tree is never \
+             proof that a node is absent. Nodes fully covered by a later-drawn opaque sibling \
+             subtree are omitted and counted in `tree.occluded_hidden` (the raw occluded node count, \
+             including when `include_occluded:true`); `include_occluded:true` returns them flagged \
+             `occluded:true`. The full untruncated tree is always written to \
              `tree_path` (even when `max_nodes` caps the inline reply); `full:true` returns it \
              inline when it fits the reply cap. Out-of-range `cursor` values report \
              `cursor_out_of_range: true` with `returned: 0` and keep `tree_path`. Call it after \
@@ -743,7 +817,8 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              `UNSUPPORTED_BACKEND` with `details.reason=not_ready` and `details.stage_reached`, \
              never an empty tree. Common errors: UNSUPPORTED_BACKEND (not_ready), TIMEOUT.",
             with_base(json!({
-                "max_nodes": {"type": "integer", "minimum": 1, "description": "Cap the inline walk after this many nodes; `tree_path` on disk still contains the full untruncated tree."},
+                "max_nodes": {"type": "integer", "minimum": 1, "description": "Cap the visible compact text/content_desc nodes returned (after filtering, before paging); default 2000. `tree_path` on disk still contains the full untruncated tree; omissions set `tree.complete:false` and `tree.truncated_by:\"max_nodes\"`."},
+                "verbose": verbose_property(),
                 "full": {
                     "type": "boolean",
                     "description": "Include the full tree inline instead of the compact screen (default false). \
@@ -753,6 +828,10 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                 "cursor": {
                     "type": "integer", "minimum": 0,
                     "description": "Compact-screen page cursor from a previous reply's `tree_next_cursor`."
+                },
+                "include_occluded": {
+                    "type": "boolean",
+                    "description": "Include nodes fully covered by a later-drawn opaque sibling subtree in the compact tree, flagged `occluded:true` (default false: they are omitted and counted in `tree.occluded_hidden`, which always reports the raw occluded node count)."
                 },
                 "settle": {
                     "type": "string", "enum": ["fast", "strict", "content"],
@@ -773,12 +852,15 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                                     artifacts (`<verb>-<frame_seq>.png`, appending `-1`/`-2`... if that \
                                     file already exists) and returns `screenshot.path` (absolute), \
                                     `width`, `height`, `display_size`, `display_origin` and `frame_seq`, \
-                                    plus a bounded inline preview in this reply. A string writes to \
-                                    that path instead (\"true\"/\"false\" strings are treated as \
-                                    booleans, never literal filenames). A placeholder/no-pixel frame \
-                                    answers NO_FRESH_FRAME, never an empty success. `display_origin` \
-                                    is the offset between PNG pixels and tree bounds: png_y = \
-                                    display_y - display_origin.y."
+                                    plus a bounded inline preview in this reply. A path string writes \
+                                    to that path instead (inside the session's artifacts, an allowed \
+                                    workspace root, or the temp directory) and returns no inline image \
+                                    preview (\"true\"/\"false\" strings are treated as booleans, never \
+                                    literal filenames; one level of surrounding literal quotes is \
+                                    stripped). \
+                                    A placeholder/no-pixel frame answers NO_FRESH_FRAME, never an empty \
+                                    success. `display_origin` is the offset between PNG pixels and tree \
+                                    bounds: png_y = display_y - display_origin.y."
                 }
             })),
         ),
@@ -795,34 +877,34 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              `AMBIGUOUS_SELECTOR` with every candidate (`id`, `text`, `content_desc`, `bounds`) \
              — narrow it or pass `index`; nothing is tapped silently. Requires \
              `acos_observe_tree` first for selector taps. Returns action/accepted/input_ack_seq \
-             plus `changes`, the settled tree diff of the tap (`added`/`removed`/`changed` \
-             nodes, current activity, focused node) so the next step usually needs no \
-             `acos_observe_tree`; `diff:false` turns it off. \
+             plus `changes`, the settled tree diff of the tap as a bounded summary (`counts`, \
+             `screen_replaced`, at most 20 entries per list) so the next step usually needs no \
+             `acos_observe_tree`; `diff:\"full\"` (or `true`) returns the complete diff, \
+             `diff:false` turns it off. \
              Common errors: AMBIGUOUS_SELECTOR (several matches), ELEMENT_NOT_FOUND with \
              `details.kind=NoSuchNode`/`NoUiTree` (observe first), ELEMENT_OFFSCREEN (only an \
              invisible node matches), TIMEOUT. A React Native session has no View tree and no \
              pixel frame, so point taps are unsupported there.",
             with_base(json!({
                 "diff": {
-                    "type": "boolean",
-                    "description": "FB3: include `changes`, the settled UI-tree diff of this action \
-                                    (added/removed/changed nodes with `id`/`text`/`content_desc`/ \
-                                    `class`/`bounds`; a changed node also lists which `fields` \
-                                    changed, old -> new; plus the current activity and the focused \
-                                    node). Computed from trees the session already holds, so it \
-                                    costs no extra traversal and no extra guest round trip. \
-                                    Default `true`; `false` returns the pre-FB3 reply byte for \
-                                    byte. Each list is capped at 40 entries with \
-                                    `truncated:true` and the true `counts`; \
-                                    `changes.baseline:\"none\"` means the session held no \
+                    "type": ["boolean", "string"],
+                    "description": "v0.8.0: `changes` is a bounded summary by default: `counts`, \
+                                    `screen_replaced` (true when most of the screen changed) and \
+                                    at most 20 entries per list. `false` turns it off; `true` or \
+                                    \"full\" returns the pre-v0.8.0 complete diff (40 entries per \
+                                    list, `truncated` with the true counts); \"summary\" is the \
+                                    default explicitly. Computed from trees the session already \
+                                    holds. `changes.baseline:\"none\"` means the session held no \
                                     pre-action tree (no diff is invented)."
                 },
+                "verbose": verbose_property(),
                 "x": {"type": "integer", "description": "X coordinate for a point tap (requires `y`)."},
                 "y": {"type": "integer", "description": "Y coordinate for a point tap (requires `x`)."},
                 "text": {"type": "string", "description": "Node label to tap: the platform's accessible name (text, else content description) among visible nodes."},
                 "content_desc": {"type": "string", "description": "Node `content_desc` to tap (exact). Prefer it for React Native `accessibilityLabel`s; takes precedence over `text`."},
                 "id": {"type": "string", "description": "Node `resource_id` (or bare local name) to tap; takes precedence over content_desc/text and x/y."},
                 "index": {"type": "integer", "minimum": 0, "description": "Pick the Nth match of the other fields, document order. Use it only when the same label is legitimately repeated."},
+                "bounds": {"type": "string", "description": "Exact screen bounds in the uiautomator form `[left,top][right,bottom]` (pixels). Use it to name one of several nodes that share a label."},
                 "testID": {"type": "string", "description": "React Native testID to tap (resolves to the nearest clickable ancestor); used when `id` and `text` are absent."},
                 "settle": {
                     "type": "string", "enum": ["fast", "strict", "content"],
@@ -852,25 +934,36 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
         ),
         "acos_key" => (
             "Press a key in the held session. `code` is an Android key code (4=BACK, 66=ENTER, \
-             3=HOME) or a name (`back`, `home`, `enter`, `menu`, `tab`, `escape`, `delete`). \
-             Returns `changes` (the settled tree diff of the key) by default. \
-             Common errors: ELEMENT_NOT_FOUND with `details.kind=NoFocusedWindow` (launch/observe first).",
+             3=HOME) or a name (`back`, `home`, `enter`, `menu`, `tab`, `escape`, `delete`, \
+             `volume_up`, `volume_down`, `power`, `dpad_up`, `dpad_down`, `dpad_left`, \
+             `dpad_right`). HOME needs the guest launcher attached at launch (`services: \
+             [{\"id\":\"system.launcher\",\"profile\":\"real\"}]`); without it HOME returns \
+             UNSUPPORTED_ANDROID_API / HOME_UNAVAILABLE. APP_SWITCH (187, recents) returns \
+             UNSUPPORTED_ANDROID_API (`recents not implemented`). Returns `changes` (the settled \
+             tree diff of the key) as a bounded summary by default; `diff:\"full\"` returns the \
+             complete diff. Common errors: ELEMENT_NOT_FOUND with \
+             `details.kind=NoFocusedWindow` (launch/observe first).",
             with_base(json!({
                 "diff": {
-                    "type": "boolean",
-                    "description": "FB3: include `changes`, the settled UI-tree diff of this action \
-                                    (added/removed/changed nodes with `id`/`text`/`content_desc`/ \
-                                    `class`/`bounds`; a changed node also lists which `fields` \
-                                    changed, old -> new; plus the current activity and the focused \
-                                    node). Computed from trees the session already holds, so it \
-                                    costs no extra traversal and no extra guest round trip. \
-                                    Default `true`; `false` returns the pre-FB3 reply byte for \
-                                    byte. Each list is capped at 40 entries with \
-                                    `truncated:true` and the true `counts`; \
-                                    `changes.baseline:\"none\"` means the session held no \
+                    "type": ["boolean", "string"],
+                    "description": "v0.8.0: `changes` is a bounded summary by default: `counts`, \
+                                    `screen_replaced` (true when most of the screen changed) and \
+                                    at most 20 entries per list. `false` turns it off; `true` or \
+                                    \"full\" returns the pre-v0.8.0 complete diff (40 entries per \
+                                    list, `truncated` with the true counts); \"summary\" is the \
+                                    default explicitly. Computed from trees the session already \
+                                    holds. `changes.baseline:\"none\"` means the session held no \
                                     pre-action tree (no diff is invented)."
                 },
+                "verbose": verbose_property(),
                 "code": {"type": ["integer", "string"], "description": "Numeric key code or name."},
+                "settle": {
+                    "type": "string", "enum": ["fast", "strict", "content"],
+                    "description": "`fast` for navigation (may be mid-animation); `strict` (default) is \
+                                    the event-settled rule; `content` (SE2) is the content-stable rule \
+                                    for a screen that animates forever in pixels (tree content proven \
+                                    stable >=300 ms; never pixel evidence)."
+                },
                 "settle_timeout_ms": settle_timeout_property(),
                 "expect_change": {
                     "type": "boolean",
@@ -897,28 +990,43 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              as the tree shows it (the focused node). The typed text is echoed only for a focused non-password field; \
              otherwise it is masked (`target.text_masked = true`, `chars` only, `reason`): a \
              password field, `mask: true`, or an unknown target (the tree names no focused field \
-             -- nothing is guessed). Common errors: UNSUPPORTED_BACKEND when a character cannot be \
-             represented on the key-event fallback, TIMEOUT when the screen never settles. Composing text and IME \
-             actions are not modelled. Returns `changes` (the settled tree diff of the typing) \
-             by default; `diff:false` turns it off.",
+             -- nothing is guessed). When the tree names no focused field and every key ack is \
+             unhandled, the call fails INPUT_NOT_HANDLED with `details.acks`, `details.focused_node: \
+             null` and a hint to tap the field first instead of passing with nothing typed. Common \
+             errors: INPUT_NOT_HANDLED (no focused field), UNSUPPORTED_BACKEND when a character \
+             cannot be represented on the key-event fallback, TIMEOUT when the screen never settles. \
+             Composing text and IME actions are not modelled. `clear: true` selects the focused \
+             field's whole text and deletes it through the InputConnection before typing \
+             (`text` is optional then, so clear-only is allowed). `from_file` reads the text from \
+             a file under `ACOS_ALLOWED_ROOTS`; its contents are never echoed in the reply, the \
+             logs or the artifacts, and the reply reports only `chars` and `masked: true`. \
+             Returns `changes` (the settled tree diff of the typing) by default; `diff:false` \
+             turns it off.",
             with_base(json!({
                 "diff": {
-                    "type": "boolean",
-                    "description": "FB3: include `changes`, the settled UI-tree diff of this action \
-                                    (added/removed/changed nodes with `id`/`text`/`content_desc`/ \
-                                    `class`/`bounds`; a changed node also lists which `fields` \
-                                    changed, old -> new; plus the current activity and the focused \
-                                    node). Computed from trees the session already holds, so it \
-                                    costs no extra traversal and no extra guest round trip. \
-                                    Default `true`; `false` returns the pre-FB3 reply byte for \
-                                    byte. Each list is capped at 40 entries with \
-                                    `truncated:true` and the true `counts`; \
-                                    `changes.baseline:\"none\"` means the session held no \
+                    "type": ["boolean", "string"],
+                    "description": "v0.8.0: `changes` is a bounded summary by default: `counts`, \
+                                    `screen_replaced` (true when most of the screen changed) and \
+                                    at most 20 entries per list. `false` turns it off; `true` or \
+                                    \"full\" returns the pre-v0.8.0 complete diff (40 entries per \
+                                    list, `truncated` with the true counts); \"summary\" is the \
+                                    default explicitly. Computed from trees the session already \
+                                    holds. `changes.baseline:\"none\"` means the session held no \
                                     pre-action tree (no diff is invented)."
                 },
+                "verbose": verbose_property(),
                 "text": {"type": "string", "description": "Text to type into the focused field."},
+                "settle": {
+                    "type": "string", "enum": ["fast", "strict", "content"],
+                    "description": "`fast` for navigation (may be mid-animation); `strict` (default) is \
+                                    the event-settled rule; `content` (SE2) is the content-stable rule \
+                                    for a screen that animates forever in pixels (tree content proven \
+                                    stable >=300 ms; never pixel evidence)."
+                },
                 "settle_timeout_ms": settle_timeout_property(),
                 "mask": {"type": "boolean", "description": "Withhold the typed text from the reply (`target.text_masked`, `target.chars`). Use it for a secret whose field the tree does not report as focused. Without it, a focused non-password field is echoed and any other target is masked."},
+                "clear": {"type": "boolean", "description": "Select the focused field's whole text and delete it through the InputConnection before typing. `text` may be omitted (clear only) or given (replace). Needs an editable focused field; otherwise the call fails instead of claiming a clear."},
+                "from_file": {"type": "string", "description": "Read the text from this file under ACOS_ALLOWED_ROOTS instead of `text`; one trailing newline (`\\n` or `\\r\\n`) is stripped. The secret never appears in the reply, logs or artifacts: only `chars` and `masked: true` are reported. Mutually exclusive with `text` and `clear`."},
                 "expect_change": {
                     "type": "boolean",
                     "description": "SE1: opt-in verification of the action's effect. After the \
@@ -941,7 +1049,8 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              timestamps, UP) through the same input channel a tap uses, so a ListView/RecyclerView/ \
              RN FlatList flings with its own physics; `duration_ms` defaults to 400 (120 when \
              `fling: true`). `handled` is the window's own `finishInputEvent` bit per event \
-             (REL3E), and `changes` is the settled tree diff (FB3).\n\n`until` (a selector object, \
+             (REL3E), and `changes` is the settled tree diff as a bounded summary (FB3); \
+             `diff:\"full\"` returns the complete diff.\n\n`until` (a selector object, \
              e.g. `{\"text\": \"Row 80\"}`) turns the call into a bounded `scroll_until` search: it \
              swipes, takes a fresh **settled** traversal and repeats up to `max_attempts` (default \
              6, 10 with `fling`). `until.found` is only ever reported from such a traversal; a miss \
@@ -971,6 +1080,7 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                     "description": "Direction-based gesture length in pixels (default 60% of the \
                                     display along the direction's axis)."
                 },
+                "verbose": verbose_property(),
                 "fling": {
                     "type": "boolean",
                     "description": "A fast gesture (short duration, high velocity) instead of a slow \
@@ -988,22 +1098,37 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                                     `fling`)."
                 },
                 "diff": {
-                    "type": "boolean",
-                    "description": "FB3: include `changes`, the settled UI-tree diff of this action \
-                                    (added/removed/changed nodes with `id`/`text`/`content_desc`/ \
-                                    `class`/`bounds`; a changed node also lists which `fields` \
-                                    changed, old -> new; plus the current activity and the focused \
-                                    node). Computed from trees the session already holds, so it \
-                                    costs no extra traversal and no extra guest round trip. \
-                                    Default `true`; `false` returns the pre-FB3 reply byte for \
-                                    byte. Each list is capped at 40 entries with \
-                                    `truncated:true` and the true `counts`; \
-                                    `changes.baseline:\"none\"` means the session held no \
+                    "type": ["boolean", "string"],
+                    "description": "v0.8.0: `changes` is a bounded summary by default: `counts`, \
+                                    `screen_replaced` (true when most of the screen changed) and \
+                                    at most 20 entries per list. `false` turns it off; `true` or \
+                                    \"full\" returns the pre-v0.8.0 complete diff (40 entries per \
+                                    list, `truncated` with the true counts); \"summary\" is the \
+                                    default explicitly. Computed from trees the session already \
+                                    holds. `changes.baseline:\"none\"` means the session held no \
                                     pre-action tree (no diff is invented)."
                 },
                 "from": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}, "required": ["x", "y"]},
                 "to": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}, "required": ["x", "y"]},
-                "duration_ms": {"type": "integer", "minimum": 1}
+                "duration_ms": {"type": "integer", "minimum": 1},
+                "settle": {
+                    "type": "string", "enum": ["fast", "strict", "content"],
+                    "description": "`fast` for navigation (may be mid-animation); `strict` (default) is \
+                                    the event-settled rule; `content` (SE2) is the content-stable rule \
+                                    for a screen that animates forever in pixels (tree content proven \
+                                    stable >=300 ms; never pixel evidence)."
+                },
+                "settle_timeout_ms": settle_timeout_property(),
+                "expect_change": {
+                    "type": "boolean",
+                    "description": "SE1: opt-in verification of the action's effect. After the \
+                                    strict settle, fail the action (ASSERTION_FAILED, \
+                                    `details.reason=\"expect_change\"`, `pixels_changed:false`, \
+                                    before/after frame refs) when the settled frame's pixels are \
+                                    identical to the pre-action frame. `settle:fast` with \
+                                    `expect_change:true` is rejected, and a reply with no measured \
+                                    `pixels_changed` is UNSUPPORTED_ASSERTION, never a pass."
+                }
             })),
         ),
         "acos_logs" => (
@@ -1017,17 +1142,66 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              its `line` gains a `(repeated N times)` suffix. Returns `total`, `count`, `collapsed`, \
              `filter` (the defaults that were applied) plus `launched` and `stage_reached`. An empty \
              buffer is a valid pass, but is only meaningful once the app reached `onCreate`; check \
-             `stage_reached` before concluding the run was clean. It never fabricates lifecycle lines.",
+             `stage_reached` before concluding the run was clean. It never fabricates lifecycle lines. \
+             After the guest dies (including an app crash) it still succeeds with `live: false`, \
+             serving the persisted `logs/logcat.txt` and the `session-exit.json` crash record in \
+             `crash` (`exception`, `message`, `stack`).",
             with_base(json!({
                 "tag": {"type": "string", "description": "Keep only records whose tag contains this substring."},
                 "min_priority": {"type": ["string", "integer"], "description": "Minimum logcat priority (`V`/`D`/`I`/`W`/`E`/`F` or 2..7). Defaults to `W`."},
                 "all": {"type": "boolean", "description": "Return the whole buffer with no default priority/package filter (the same view as `min_priority: \"V\"`)."}
             })),
         ),
+        "acos_files" => (
+            "Seed and inspect the held app's private data directory (the Android \
+             `/data/data/<package>` equivalent) without an emulator or `adb run-as`. `op` is \
+             `push` (copy `host_path` to data-relative `path`), `pull` (copy `path` to \
+             `host_path`), `ls` (list one directory), `rm` (remove one file or empty directory) \
+             or `read` (return a file's bytes and sha256, with UTF-8 text inline only when it is \
+             at most 16 KiB). `path` is relative to the app's data directory and must start with \
+             `files/`, `shared_prefs/`, `databases/`, `cache/` or `no_backup/`; `..`, absolute \
+             paths and symlinks anywhere along the path are refused. `host_path` is confined to \
+             ACOS_ALLOWED_ROOTS. Replies report `bytes` and `sha256` (a pull's `sha256` is the \
+             file that was written), never file contents for push/pull. A push to \
+             `shared_prefs/` or `databases/` of a running app returns `live_cache_warning`: the \
+             live SharedPreferencesImpl/SQLite cache will not see it; repeat with \
+             `restart_task: true` (restart the task, keep app data) or call \
+             `acos_reset {scope: \"task\"}`. Common errors: SESSION_NOT_FOUND, UNSAFE_PATH (path \
+             or host_path outside the roots), ELEMENT_NOT_FOUND (missing path), INVALID_ARGUMENT \
+             (an existing file without `overwrite: true`).",
+            {
+                let mut schema = with_base(json!({
+                "op": {
+                    "type": "string",
+                    "enum": ["push", "pull", "ls", "rm", "read"],
+                    "description": "`push`/`pull` copy between `host_path` and `path`; `ls` lists one data directory; `rm` removes one file or empty directory; `read` returns bytes+sha256 with small text inline."
+                },
+                "path": {
+                    "type": "string",
+                    "description": "Path relative to the app's private data directory, rooted at `files/`, `shared_prefs/`, `databases/`, `cache/` or `no_backup/`. `..`, absolute paths and symlinks are refused."
+                },
+                "host_path": {
+                    "type": "string",
+                    "description": "Absolute host path under ACOS_ALLOWED_ROOTS (required by push/pull, refused by ls/rm/read)."
+                },
+                "overwrite": {
+                    "type": "boolean",
+                    "description": "Replace an existing destination file (default false). Without it an existing file is INVALID_ARGUMENT."
+                },
+                "restart_task": {
+                    "type": "boolean",
+                    "description": "push only: after a successful push, restart the task through the reset `task` path (fresh guest process, app data preserved) so the app reads the new bytes on start. The reply reports `restarted:true`, `restart_scope:\"task\"`."
+                }
+            }));
+                schema["required"] = json!(["op", "path"]);
+                schema
+            },
+        ),
         "acos_status" => (
             "Report whether the held session has launched, the last launch stage reached, and the \
              published frame count. Use it to tell 'app never started' from 'app started but no \
-             window/frame yet' before reading logs or observing. Also lists **this server's** \
+             window/frame yet' before reading logs or observing. After the app's last activity \
+             finishes, reports `launched:false` with `reason:\"task_finished\"`. Also lists **this server's** \
              sessions under `sessions[]` (FB5): `session_id`, `label`, `package`, `activity`, \
              `age_s`, `idle_s`, the applicable `idle_ttl_s`, the guest's `guest_pid` and \
              `guest_rss_kb`, and `live`. Use it to find and clean up every session you left \
@@ -1071,7 +1245,11 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              session (`acos_service_ctl`). `module` is the id (`intents`, `net.telephony`, \
              `hw.biometric`, ...), `op` is the module's own control operation (`open_url`, \
              `pick_file`, `last`, `list`, `result`, `clear`, `calls`, `reset`, `sms`, \
-             `call_state`, `scan`, `auth`, ...) and `args` is that op's object. For `intents`: \
+             `call_state`, `scan`, `auth`, ...) and `args` is that op's object. The built-in \
+             `module: ui` has `op: set_theme` with `args: {\"theme\": \"dark\"|\"light\"}` for \
+             a live Android `uiMode` change; when the `webview` module is attached the reply \
+             carries an explicit fidelity note that WebView CSS `prefers-color-scheme` is not \
+             changed. For `intents`: \
              `open_url` (`{url, package?, mime_type?, flags?}`) resolves and delivers an \
              `ACTION_VIEW` deep link / App Link (when unmatched, `error.code` is \
              `INVALID_ARGUMENT` and clients should check `error.details.art_code` for \
@@ -1191,6 +1369,54 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                 }
             })),
         ),
+        "acos_record" => (
+            "Record the live screen of the held session off the off-path live-view frame stream. \
+             `action: start` starts a recording (default `max_fps: 10`, cap 30; `scale: 0.5`; \
+             `format: frames|apng|mp4`, default `frames`) and returns a `recording_id`; a second \
+             start while one is active is refused with INVALID_ARGUMENT. Every recording writes \
+             timestamped PNG frames and `manifest.json` under `<session artifacts>/recordings/`; \
+             `format: apng` also encodes an animated PNG in pure Rust, and `format: mp4` encodes a \
+             variable-frame-rate H.264 stream from the manifest timestamps via `ffmpeg` when it is \
+             on PATH (absent ffmpeg is a structured UNSUPPORTED_BACKEND naming ffmpeg). \
+             `action: stop` finalises and returns paths and stats; `action: status` reports the \
+             active recording. Replies always report `frames`, `dropped` (C1 frames the recorder \
+             missed), `duration_ms`, actual `fps`, and `variable_frame_rate: true`; frames are never \
+             duplicated or padded to fake an fps. Limits `max_duration_ms` (default 120000), \
+             `max_frames` (default 3600) and `max_bytes` (default 256 MiB) stop automatically and \
+             report `stop_reason`. Only one recording may run per session.",
+            with_base(json!({
+                "action": {
+                    "type": "string",
+                    "enum": ["start", "stop", "status"],
+                    "description": "`start`, `stop` or `status` (default `status`)."
+                },
+                "max_fps": {
+                    "type": "integer", "minimum": 1, "maximum": 30,
+                    "description": "Frame rate cap for `start` (default 10, cap 30)."
+                },
+                "scale": {
+                    "type": "number", "minimum": 0.05, "maximum": 1.0,
+                    "description": "Downscale factor for `start` (default 0.5)."
+                },
+                "format": {
+                    "type": "string", "enum": ["frames", "apng", "mp4"],
+                    "description": "Output format for `start` (default `frames`): PNG frames + manifest, optional APNG, or optional MP4 via ffmpeg."
+                },
+                "max_duration_ms": {
+                    "type": "integer", "minimum": 1, "maximum": 120000,
+                    "description": "Automatic stop after this many milliseconds (default 120000, hard maximum 120000)."
+                },
+                "max_frames": {
+                    "type": "integer", "minimum": 1, "maximum": 3600,
+                    "description": "Automatic stop after this many frames (default 3600, hard maximum 3600)."
+                },
+                "max_bytes": {
+                    "type": "integer", "minimum": 1, "maximum": 268435456,
+                    "description": "Automatic stop after this many bytes of frame PNGs (default 268435456, hard maximum 268435456)."
+                },
+                "verbose": verbose_property()
+            })),
+        ),
         "acos_doctor" => (
             "Run the host preflight (`acos doctor`) and return its JSON report. Call it FIRST when \
              a build or launch fails before the app runs: it checks the Android SDK/build-tools, \
@@ -1295,8 +1521,9 @@ pub fn help_tool() -> ToolInfo {
             "tool descriptors), `workflow` (the loop plus the screenshot/type/content_desc/prove-a-flow ",
             "recipes), `cli` (every command with a runnable example), `scenarios` (writing a verify YAML), ",
             "`errors` (code -> action), `limits` (one support row per route for native Views, React ",
-            "Native and Flutter; API 34, x86_64, rotation, memory admission). `topic: \"all\"` returns the ",
-            "complete guide; an unknown topic returns the skeleton again."
+            "Native and Flutter; API 34, x86_64, rotation, memory admission). Each topic is bounded; ",
+            "a long one names `guide_path` for the complete text. `topic: \"all\"` writes the complete ",
+            "guide to `guide_path` instead of inlining it; an unknown topic returns the skeleton again."
         )
         .to_string(),
         input_schema: json!({
@@ -1319,8 +1546,8 @@ pub fn help_tool() -> ToolInfo {
 /// Instructions returned by `initialize` (and embedded in `acos_help`).
 pub const INSTRUCTIONS: &str = concat!(
     "ACOS exposes an agent-oriented Android verification API. ",
-    "Start with acos_help (the full agent guide: loop, CLI examples, scenario YAML, error playbook, limits) ",
-    "and acos_capabilities for what is implemented. ",
+    "Start with acos_help (a short skeleton; ask for one topic: loop, CLI examples, scenario YAML, ",
+    "errors, limits) and acos_capabilities for what is implemented. ",
     "The core loop is inspect -> verify -> read the verdict -> fix -> rerun. ",
     "`unsupported` means the engine cannot do it: never rewrite the app to hide it, never call it a pass. ",
     "`fail` means the app ran and a check did not hold: read the assertion diff. ",
@@ -1364,6 +1591,59 @@ mod tests {
                 assert!(info.command.is_some(), "{}", info.tool_name);
             }
         }
+    }
+
+    #[test]
+    fn action_and_reset_schemas_publish_verbose_and_diff_modes() {
+        let caps = Capabilities::unprobed();
+        let infos = tool_infos(&caps);
+        let action = infos
+            .iter()
+            .find(|t| t.tool_name == "acos_action")
+            .expect("acos_action");
+        let reset = infos
+            .iter()
+            .find(|t| t.tool_name == "acos_reset")
+            .expect("acos_reset");
+        assert!(action.input_schema["properties"].get("verbose").is_some());
+        assert!(action.input_schema["properties"].get("diff").is_some());
+        assert!(reset.input_schema["properties"].get("verbose").is_some());
+        let text = serde_json::to_string(&action.input_schema).unwrap();
+        assert!(text.contains("boolean"), "{text}");
+        assert!(text.contains("summary") && text.contains("full"), "{text}");
+        let parsed: acos_protocol::commands::ActionRequest = serde_json::from_value(json!({
+            "base": {"request_id": "r", "session_id": "s"},
+            "action": {"kind": "tap", "x": 1, "y": 2},
+            "diff": "full",
+            "verbose": true
+        }))
+        .expect("diff union and verbose accepted");
+        assert!(parsed.verbose == Some(true));
+        let reset: acos_protocol::commands::ResetRequest = serde_json::from_value(json!({
+            "base": {"request_id": "r", "session_id": "s"},
+            "scope": "task",
+            "verbose": true
+        }))
+        .expect("reset verbose accepted");
+        assert!(reset.verbose == Some(true));
+    }
+
+    #[test]
+    fn occluded_hidden_description_reports_raw_occluded_count() {
+        let observe = session_tools()
+            .into_iter()
+            .find(|t| t.tool_name == "acos_observe_tree")
+            .expect("acos_observe_tree descriptor");
+        assert!(
+            observe.description.contains("raw occluded node count"),
+            "{}",
+            observe.description
+        );
+        assert!(observe.description.contains("including when `include_occluded:true`"));
+        let property = observe.input_schema["properties"]["include_occluded"]["description"]
+            .as_str()
+            .expect("include_occluded description");
+        assert!(property.contains("raw occluded node count"), "{property}");
     }
 
     #[test]

@@ -152,6 +152,13 @@
               "description": "Clear the field first.",
               "type": "boolean"
             },
+            "from_file": {
+              "description": "Read text from a file under the allowed roots.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "kind": {
               "enum": [
                 "type"
@@ -171,12 +178,14 @@
             },
             "text": {
               "description": "Text to enter.",
-              "type": "string"
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
-            "kind",
-            "text"
+            "kind"
           ],
           "type": "object"
         },
@@ -273,6 +282,42 @@
             "selector"
           ],
           "type": "object"
+        }
+      ]
+    },
+    "ActionDiff": {
+      "anyOf": [
+        {
+          "description": "Boolean form: false disables, true selects the full diff.",
+          "type": "boolean"
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ActionDiffMode"
+            }
+          ],
+          "description": "Named form: `\"summary\"` or `\"full\"`."
+        }
+      ],
+      "description": "`diff` argument for an input action: boolean or named mode."
+    },
+    "ActionDiffMode": {
+      "description": "Named diff mode for an input action.",
+      "oneOf": [
+        {
+          "description": "Bounded summary.",
+          "enum": [
+            "summary"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Complete diff.",
+          "enum": [
+            "full"
+          ],
+          "type": "string"
         }
       ]
     },
@@ -710,6 +755,32 @@
       },
       "type": "object"
     },
+    "StepSettle": {
+      "description": "The settle rule an input step asks for. `strict` is the default and evidence for every assertion; `fast` is the navigation rule for a screen that never settles (a JS auto-advance timer, an endless animation) and never backs a pass; `content` (SE2, ADR-0026 decision 3) is the content-stable rule for a screen that animates forever in pixels: it is settled when the UI tree content signature is unchanged for a bounded window. Content settle backs UI/text assertions only; a pixel/frame assertion bound to it fails closed.",
+      "oneOf": [
+        {
+          "description": "Strict event settle (default).",
+          "enum": [
+            "strict"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Fast navigation settle (never assertion evidence).",
+          "enum": [
+            "fast"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Content-stable settle: the UI tree content signature is unchanged for the bounded window even if pixels keep animating (SE2). Backs UI/text assertions; never a pixel/frame assertion.",
+          "enum": [
+            "content"
+          ],
+          "type": "string"
+        }
+      ]
+    },
     "TextMatch": {
       "description": "A text matching rule: exactly one of `exact`, `contains`, `regex`.\n\nA struct rather than an enum so the agent-facing YAML/JSON form is a plain map (`text: {exact: \"Greet\"}`) and not a YAML `!tag`.",
       "properties": {
@@ -755,6 +826,51 @@
         }
       ],
       "description": "Identity fields."
+    },
+    "diff": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ActionDiff"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Include the settled tree diff (`changes`)."
+    },
+    "expect_change": {
+      "description": "Fail when the settled frame did not change.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "settle": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/StepSettle"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Settle rule for the action's frame."
+    },
+    "settle_timeout_ms": {
+      "description": "Bound for the action's settle wait in milliseconds.",
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "verbose": {
+      "description": "Return the pre-lean verbose blocks.",
+      "type": [
+        "boolean",
+        "null"
+      ]
     }
   },
   "required": [
