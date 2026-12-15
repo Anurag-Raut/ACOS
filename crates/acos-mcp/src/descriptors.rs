@@ -735,7 +735,11 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
             "Walk the live framework View hierarchy of the held session (WindowManagerGlobal -> \
              ViewRootImpl -> ViewGroup) and return a COMPACT screen by default: the visible \
              text/content_desc nodes in reading order with bounds, clickable flag and ids, paged \
-             with `cursor` (never head/tail-cut). The full untruncated tree is always written to \
+             with `cursor` (never head/tail-cut). `max_nodes` caps the compact visible nodes after \
+             filtering (so `max_nodes:1` returns the first visible node); the reply's \
+             `tree.complete` / `tree.truncated_by` distinguish a complete tree from one truncated \
+             by `max_nodes` or by the guest probe. A truncated or empty truncated tree is never \
+             proof that a node is absent. The full untruncated tree is always written to \
              `tree_path` (even when `max_nodes` caps the inline reply); `full:true` returns it \
              inline when it fits the reply cap. Out-of-range `cursor` values report \
              `cursor_out_of_range: true` with `returned: 0` and keep `tree_path`. Call it after \
@@ -743,7 +747,7 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              `UNSUPPORTED_BACKEND` with `details.reason=not_ready` and `details.stage_reached`, \
              never an empty tree. Common errors: UNSUPPORTED_BACKEND (not_ready), TIMEOUT.",
             with_base(json!({
-                "max_nodes": {"type": "integer", "minimum": 1, "description": "Cap the inline walk after this many nodes; `tree_path` on disk still contains the full untruncated tree."},
+                "max_nodes": {"type": "integer", "minimum": 1, "description": "Cap the visible compact text/content_desc nodes returned (after filtering, before paging); default 2000. `tree_path` on disk still contains the full untruncated tree; omissions set `tree.complete:false` and `tree.truncated_by:\"max_nodes\"`."},
                 "full": {
                     "type": "boolean",
                     "description": "Include the full tree inline instead of the compact screen (default false). \

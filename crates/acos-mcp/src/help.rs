@@ -350,7 +350,7 @@ fn tool_returns(tool: &ToolInfo) -> &'static str {
             "the launch ladder (`stages[]`), `reached_stage`, `package`/`activity`, \n`session_id`, `artifacts_dir`, `settle`, full `modules[]` and the frame identity; a non-ok rung carries the blocker"
         }
         "acos_observe_tree" => {
-            "`nodes[]` (id, class, resource_id, text, content_desc, bounds, visible/\nenabled/focused/clickable/scrollable), `windows`, `truncated`, `max_nodes`, `tree_path`, `modules_summary`"
+            "`nodes[]` (id, class, resource_id, text, content_desc, bounds, visible/\nenabled/focused/clickable/scrollable), `windows`, `truncated`, `tree.complete`, `tree.truncated_by`, `max_nodes`, `tree_path`, `modules_summary`"
         }
         "acos_tap" => {
             "`handled` (the app window's own `finishInputEvent` answer), `accepted`, \n`state_changed`, `target` (resolved node + the hit-test at the injected point, \nwith the clickable node to tap instead), `acks`, `modules_summary` and `pixels_changed` when measured"

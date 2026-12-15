@@ -70,6 +70,8 @@ pub struct TreeShapeOptions {
     /// Session id, used to build a stable per-session directory when the caller
     /// did not choose one.
     pub session: Option<String>,
+    /// Maximum visible compact nodes returned before paging.
+    pub max_nodes: Option<usize>,
 }
 
 impl TreeShapeOptions {
@@ -97,6 +99,14 @@ pub struct ShapedTree {
     pub next_cursor: Option<usize>,
     /// Absolute path of the full tree on disk, when one was written.
     pub tree_path: Option<String>,
+    /// True when neither the guest tree nor `max_nodes` omitted any nodes.
+    pub complete: bool,
+    /// Why the tree is incomplete: `guest`, `max_nodes`, or none.
+    pub truncated_by: Option<&'static str>,
+    /// True when the guest probe itself truncated the tree.
+    pub guest_truncated: bool,
+    /// True when `max_nodes` omitted visible compact nodes.
+    pub max_nodes_truncated: bool,
 }
 
 /// Compact tree nodes in document (pre-order) order.
@@ -308,8 +318,24 @@ pub fn shape_tree_with_disk(
     sequence: Option<u64>,
     opts: &TreeShapeOptions,
 ) -> ShapedTree {
-    let nodes = compact_nodes(inline_tree);
-    let total = nodes.len();
+    let all_nodes = compact_nodes(inline_tree);
+    let uncapped_total = all_nodes.len();
+    let guest_truncated = inline_tree
+        .get("truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let requested_max = opts.max_nodes.map(|max| max.max(1));
+    let max_nodes_truncated = requested_max.is_some_and(|max| uncapped_total > max);
+    let total = requested_max.map_or(uncapped_total, |max| uncapped_total.min(max));
+    let nodes = &all_nodes[..total];
+    let complete = !guest_truncated && !max_nodes_truncated;
+    let truncated_by = if guest_truncated {
+        Some("guest")
+    } else if max_nodes_truncated {
+        Some("max_nodes")
+    } else {
+        None
+    };
     let tree_path = opts.artifacts_dir.as_ref().and_then(|dir| {
         let seq = sequence.unwrap_or(0);
         write_full_tree(dir, seq, disk_tree)
@@ -317,12 +343,27 @@ pub fn shape_tree_with_disk(
             .map(|path| path.display().to_string())
     });
     if opts.full {
+        let full_truncated_by = if guest_truncated { Some("guest") } else { None };
+        let mut full_view = inline_tree.clone();
+        if let Some(map) = full_view.as_object_mut() {
+            map.insert("complete".into(), Value::Bool(!guest_truncated));
+            map.insert(
+                "truncated_by".into(),
+                full_truncated_by.map_or(Value::Null, |reason| json!(reason)),
+            );
+            map.insert("guest_truncated".into(), Value::Bool(guest_truncated));
+            map.insert("max_nodes_truncated".into(), Value::Bool(false));
+        }
         return ShapedTree {
-            view: inline_tree.clone(),
-            total,
-            returned: total,
+            view: full_view,
+            total: uncapped_total,
+            returned: uncapped_total,
             next_cursor: None,
             tree_path,
+            complete: !guest_truncated,
+            truncated_by: full_truncated_by,
+            guest_truncated,
+            max_nodes_truncated: false,
         };
     }
     let page_size = opts.page();
@@ -338,6 +379,20 @@ pub fn shape_tree_with_disk(
             compact.insert("compact".into(), Value::Bool(true));
             compact.insert("node_count".into(), json!(total));
             compact.insert("returned".into(), json!(end - start));
+            compact.insert("complete".into(), Value::Bool(complete));
+            compact.insert("truncated".into(), Value::Bool(!complete));
+            compact.insert(
+                "truncated_by".into(),
+                truncated_by.map_or(Value::Null, |reason| json!(reason)),
+            );
+            compact.insert("guest_truncated".into(), Value::Bool(guest_truncated));
+            compact.insert(
+                "max_nodes_truncated".into(),
+                Value::Bool(max_nodes_truncated),
+            );
+            if let Some(max) = requested_max {
+                compact.insert("max_nodes".into(), json!(max));
+            }
             compact.insert(
                 "cursor".into(),
                 json!(if out_of_range { opts.cursor } else { start }),
@@ -368,11 +423,18 @@ pub fn shape_tree_with_disk(
                     None => base_note,
                 }
             } else {
-                match &tree_path {
+                let base_note = match &tree_path {
                     Some(path) => format!(
                         "compact view: visible text/content_desc nodes in reading order; full tree: {path}"
                     ),
                     None => "compact view: visible text/content_desc nodes in reading order".into(),
+                };
+                match truncated_by {
+                    Some("max_nodes") => format!(
+                        "{base_note}; truncated by max_nodes ({total} of {uncapped_total} visible compact nodes returned)"
+                    ),
+                    Some("guest") => format!("{base_note}; guest tree was truncated"),
+                    _ => base_note,
                 }
             };
             compact.insert("note".into(), Value::String(note));
@@ -386,6 +448,10 @@ pub fn shape_tree_with_disk(
         returned: end - start,
         next_cursor,
         tree_path,
+        complete,
+        truncated_by,
+        guest_truncated,
+        max_nodes_truncated,
     }
 }
 
@@ -536,6 +602,20 @@ pub fn shape_result_tree(
     let shaped = shape_tree(&tree, seq, opts);
     if let Some(result) = value.get_mut("result").and_then(Value::as_object_mut) {
         result.insert("tree".into(), shaped.view);
+        result.insert("truncated".into(), json!(!shaped.complete));
+        result.insert("tree_truncated".into(), json!(!shaped.complete));
+        result.insert("tree_complete".into(), json!(shaped.complete));
+        result.insert(
+            "tree_truncated_by".into(),
+            shaped
+                .truncated_by
+                .map_or(Value::Null, |reason| json!(reason)),
+        );
+        result.insert("tree_guest_truncated".into(), json!(shaped.guest_truncated));
+        result.insert(
+            "tree_max_nodes_truncated".into(),
+            json!(shaped.max_nodes_truncated),
+        );
         result.insert("tree_node_count".into(), json!(shaped.total));
         result.insert("tree_returned".into(), json!(shaped.returned));
         result.insert(
@@ -1572,6 +1652,175 @@ mod tests {
         let ok_empty = shape_tree(&empty_tree, None, &TreeShapeOptions::default());
         assert!(ok_empty.view.get("cursor_out_of_range").is_none());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn max_nodes_caps_visible_compact_nodes_after_filtering_and_pages() {
+        let dir = reply_test_dir("max-nodes-compact");
+        let mut nodes = Vec::new();
+        for i in 0..50 {
+            nodes.push(json!({
+                "id": format!("w{i}"),
+                "class": "android.view.View",
+                "resource_id": "",
+                "text": "",
+                "content_desc": "",
+                "bounds": "[0,0][1,1]",
+                "visible": true,
+                "clickable": false,
+                "children": []
+            }));
+        }
+        for i in 0..45 {
+            nodes.push(node(
+                &format!("Settings row {i} — the content in the middle"),
+                i as i32 * 50,
+                false,
+            ));
+        }
+        let tree = json!({"max_nodes": 2000, "truncated": false, "nodes": nodes});
+        let one_opts = TreeShapeOptions {
+            max_nodes: Some(1),
+            artifacts_dir: Some(dir.clone()),
+            ..TreeShapeOptions::default()
+        };
+        let one = shape_tree(&tree, Some(7), &one_opts);
+        assert_eq!(one.total, 1);
+        assert_eq!(one.returned, 1);
+        assert_eq!(
+            one.view["nodes"][0]["text"],
+            "Settings row 0 — the content in the middle"
+        );
+        assert!(!one.complete);
+        assert_eq!(one.truncated_by, Some("max_nodes"));
+        assert!(!one.guest_truncated);
+        assert!(one.max_nodes_truncated);
+        assert_eq!(one.view["complete"], false);
+        assert_eq!(one.view["truncated_by"], "max_nodes");
+        assert_eq!(one.view["guest_truncated"], false);
+        assert_eq!(one.view["max_nodes_truncated"], true);
+        let path = one.tree_path.expect("tree_path");
+        let on_disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(on_disk["nodes"].as_array().unwrap().len(), 95);
+        assert_eq!(on_disk["truncated"], false);
+
+        let capped_opts = TreeShapeOptions {
+            max_nodes: Some(44),
+            artifacts_dir: Some(dir.clone()),
+            ..TreeShapeOptions::default()
+        };
+        let page1 = shape_tree(&tree, Some(7), &capped_opts);
+        assert_eq!(page1.total, 44);
+        assert_eq!(page1.returned, 40);
+        assert_eq!(page1.next_cursor, Some(40));
+        assert!(!page1.complete);
+        let page2_opts = TreeShapeOptions {
+            cursor: 40,
+            max_nodes: Some(44),
+            artifacts_dir: Some(dir.clone()),
+            ..TreeShapeOptions::default()
+        };
+        let page2 = shape_tree(&tree, Some(7), &page2_opts);
+        assert_eq!(page2.returned, 4);
+        assert_eq!(page2.next_cursor, None);
+        assert_eq!(
+            page2.view["nodes"][0]["text"],
+            "Settings row 40 — the content in the middle"
+        );
+
+        let all_opts = TreeShapeOptions {
+            max_nodes: Some(45),
+            artifacts_dir: Some(dir.clone()),
+            ..TreeShapeOptions::default()
+        };
+        let exact = shape_tree(&tree, Some(7), &all_opts);
+        assert!(exact.complete);
+        assert_eq!(exact.truncated_by, None);
+        let uncapped = shape_tree(&tree, Some(7), &TreeShapeOptions::default());
+        assert_eq!(uncapped.total, 45);
+        assert!(uncapped.complete);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn guest_truncation_and_max_nodes_are_reported_separately() {
+        let mut tree = json!({
+            "max_nodes": 2000,
+            "truncated": true,
+            "nodes": [node("Only", 0, false)]
+        });
+        let shaped = shape_tree(&tree, None, &TreeShapeOptions::default());
+        assert!(!shaped.complete);
+        assert_eq!(shaped.truncated_by, Some("guest"));
+        assert!(shaped.guest_truncated);
+        assert!(!shaped.max_nodes_truncated);
+        assert_eq!(shaped.view["complete"], false);
+        assert_eq!(shaped.view["truncated_by"], "guest");
+        assert_eq!(shaped.view["guest_truncated"], true);
+        assert_eq!(shaped.view["max_nodes_truncated"], false);
+
+        let empty = json!({"max_nodes": 2000, "truncated": false, "nodes": []});
+        let empty_shaped = shape_tree(&empty, None, &TreeShapeOptions::default());
+        assert_eq!(empty_shaped.total, 0);
+        assert!(empty_shaped.complete);
+        assert_eq!(empty_shaped.truncated_by, None);
+        assert_eq!(empty_shaped.view["complete"], true);
+        assert_eq!(empty_shaped.view["truncated_by"], Value::Null);
+
+        let empty_guest = json!({"max_nodes": 2000, "truncated": true, "nodes": []});
+        let empty_guest_shaped = shape_tree(&empty_guest, None, &TreeShapeOptions::default());
+        assert!(!empty_guest_shaped.complete);
+        assert_eq!(empty_guest_shaped.truncated_by, Some("guest"));
+
+        tree["nodes"] = json!([node("A", 0, false), node("B", 1, false)]);
+        let capped_opts = TreeShapeOptions {
+            max_nodes: Some(1),
+            ..TreeShapeOptions::default()
+        };
+        let both = shape_tree(&tree, None, &capped_opts);
+        assert_eq!(both.total, 1);
+        assert!(!both.complete);
+        assert_eq!(both.truncated_by, Some("guest"));
+        assert!(both.guest_truncated);
+        assert!(both.max_nodes_truncated);
+        assert_eq!(both.view["truncated_by"], "guest");
+        assert_eq!(both.view["max_nodes_truncated"], true);
+    }
+
+    #[test]
+    fn shape_result_tree_publishes_completeness_fields() {
+        let mut value = json!({"result": {"tree": large_tree(4)}});
+        let opts = TreeShapeOptions {
+            max_nodes: Some(2),
+            ..TreeShapeOptions::default()
+        };
+        assert!(shape_result_tree(&mut value, Some(5), &opts));
+        assert_eq!(value.pointer("/result/tree_complete"), Some(&json!(false)));
+        assert_eq!(
+            value.pointer("/result/tree_truncated_by"),
+            Some(&json!("max_nodes"))
+        );
+        assert_eq!(value.pointer("/result/truncated"), Some(&json!(true)));
+        assert_eq!(value.pointer("/result/tree_guest_truncated"), Some(&json!(false)));
+        assert_eq!(
+            value.pointer("/result/tree_max_nodes_truncated"),
+            Some(&json!(true))
+        );
+
+        let mut complete = json!({"result": {"tree": large_tree(2)}});
+        assert!(shape_result_tree(
+            &mut complete,
+            Some(5),
+            &TreeShapeOptions::default()
+        ));
+        assert_eq!(
+            complete.pointer("/result/tree_complete"),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            complete.pointer("/result/tree_truncated_by"),
+            Some(&Value::Null)
+        );
     }
 }
 

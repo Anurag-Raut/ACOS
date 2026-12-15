@@ -614,7 +614,7 @@ pub struct ObserveRequest {
     /// Include frame metadata.
     #[serde(default = "default_true_bool")]
     pub include_frame: bool,
-    /// Maximum nodes to return (truncation is reported).
+    /// Maximum visible compact nodes to return (truncation is reported separately from guest truncation).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_nodes: Option<usize>,
     /// Write this frame's PNG (`true` = under the session's artifacts and return

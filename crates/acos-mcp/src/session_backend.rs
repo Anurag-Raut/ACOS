@@ -1137,15 +1137,13 @@ impl SessionBackend {
         .with_capabilities(capabilities)
     }
 
-    fn observe_tree_flutter(&self, request_id: &str, id: &str, max_nodes: usize) -> Envelope {
+    fn observe_tree_flutter(&self, request_id: &str, id: &str) -> Envelope {
         let nodes = match self.flutter.semantics(id) {
             Ok(nodes) => nodes,
             Err(e) => return flutter_session_error(request_id, Some(id), &e),
         };
-        let truncated = nodes.len() > max_nodes;
         let nodes: Vec<Value> = nodes
             .iter()
-            .take(max_nodes)
             .map(|n| {
                 json!({
                     "id": n.id,
@@ -1172,7 +1170,7 @@ impl SessionBackend {
             "package": "",
             "stage_reached": "first_frame",
             "windows": 1,
-            "truncated": truncated,
+            "truncated": false,
             "tree": nodes,
         }))
         .with_capabilities(["ui.tree"])
@@ -1363,12 +1361,8 @@ impl SessionBackend {
         let tree = args.get("tree").and_then(Value::as_bool).unwrap_or(false)
             || args.get("text").and_then(Value::as_bool).unwrap_or(false);
         if tree {
-            let max_nodes = args
-                .get("max_nodes")
-                .and_then(Value::as_u64)
-                .unwrap_or(2000) as usize;
             let text = args.get("text").and_then(Value::as_bool).unwrap_or(false);
-            return self.observe_tree_rn(request_id, id, max_nodes, text);
+            return self.observe_tree_rn(request_id, id, text);
         }
         // The legacy (Paper) bridge here registers no native view managers, so
         // no pixel frame exists. Report it honestly instead of a blank image.
@@ -1380,25 +1374,18 @@ impl SessionBackend {
         )
     }
 
-    fn observe_tree_rn(
-        &self,
-        request_id: &str,
-        id: &str,
-        max_nodes: usize,
-        with_text: bool,
-    ) -> Envelope {
+    fn observe_tree_rn(&self, request_id: &str, id: &str, with_text: bool) -> Envelope {
         let tree = match self.rn.tree(id) {
             Ok(tree) => tree,
             Err(e) => return rn_session_error(request_id, Some(id), &e),
         };
         let nodes = tree.node_count();
-        let truncated = nodes > max_nodes;
         let mut result = json!({
             "session_id": id,
             "package": "",
             "stage_reached": "ui_tree",
             "windows": 1,
-            "truncated": truncated,
+            "truncated": false,
             "nodes": nodes,
             "ops": tree.op_count,
             "renderer": false,
@@ -1704,32 +1691,20 @@ impl SessionBackend {
     fn call_observe_tree(&self, request_id: &str, args: &Value, _ctx: &CallContext) -> Envelope {
         let id = session_id(args);
         if self.rn.contains(&id) {
-            let max_nodes = args
-                .get("max_nodes")
-                .and_then(Value::as_u64)
-                .unwrap_or(2000) as usize;
             let text = args.get("text").and_then(Value::as_bool).unwrap_or(false);
-            return self.observe_tree_rn(request_id, &id, max_nodes, text);
+            return self.observe_tree_rn(request_id, &id, text);
         }
         if self.flutter.contains(&id) {
-            let max_nodes = args
-                .get("max_nodes")
-                .and_then(Value::as_u64)
-                .unwrap_or(2000) as usize;
-            return self.observe_tree_flutter(request_id, &id, max_nodes);
+            return self.observe_tree_flutter(request_id, &id);
         }
         if self.has_native_child(&id) {
             if let Some(env) = self.forward_native(&id, "acos_observe_tree", args) {
                 return env;
             }
         }
-        let max_nodes = args
-            .get("max_nodes")
-            .and_then(Value::as_u64)
-            .unwrap_or(2000) as usize;
         self.with_session(&id, |session| {
             let status = session.status().ok();
-            match session.observe_tree(max_nodes) {
+            match session.observe_tree(acos_runtime::view_tree::DEFAULT_MAX_NODES) {
                 Ok(tree) => {
                     let package = status
                         .as_ref()

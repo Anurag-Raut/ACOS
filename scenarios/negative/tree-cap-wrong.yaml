@@ -1,0 +1,33 @@
+version: 1
+name: negative-tree-cap-wrong
+description: >-
+  Negative control: the fixture renders "First visible", so asserting a wrong
+  text must fail with ASSERTION_FAILED, never pass from an empty compact tree.
+app: fixtures/build/apps/tree-cap.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 512
+  wall_ms: 60000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.treecap/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: first}
+      timeout_ms: 10000
+  - assert_text:
+      selector: {id: first}
+      text: {exact: "Not the visible text"}
