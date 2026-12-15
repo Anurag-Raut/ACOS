@@ -6539,6 +6539,7 @@ mod launch_gate_tests {
             settle_timeout_ms: None,
             settle: None,
             idle_kill_seconds: None,
+            app_files: Vec::new(),
         }
     }
 
@@ -6597,6 +6598,7 @@ mod launch_gate_tests {
             settle_timeout_ms: None,
             settle: None,
             idle_kill_seconds: None,
+            app_files: Vec::new(),
         };
         let failure = static_launch_assertion(&manifest, &step).expect("must fail");
         assert_eq!(failure.status, Status::Error);

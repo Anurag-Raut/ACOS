@@ -174,7 +174,7 @@ Server limits (all optional):
 
 **Real ART, by default.** The MCP session tools (`acos_launch`, `acos_observe`,
 `acos_observe_tree`, `acos_tap`, `acos_text`, `acos_key`, `acos_logs`,
-`acos_status`, `acos_reset`, `acos_destroy`, and the network module's
+`acos_files`, `acos_status`, `acos_reset`, `acos_destroy`, and the network module's
 `acos_net` — same name and arguments as the session API's verb) do not run on the
 frozen in-process
 Rust VM any more. On the first session tool call the server lazily spawns **its
@@ -567,6 +567,7 @@ server.
 | `acos_text` | server | - | `native-runtime` | - |
 | `acos_swipe` | server | - | `native-runtime` | - |
 | `acos_logs` | server | - | `native-runtime` | - |
+| `acos_files` | server | - | `native-runtime` | `op`, `path` |
 | `acos_status` | server | - | `native-runtime` | - |
 | `acos_doctor` | server | - | `n/a` | - |
 | `acos_services` | server | - | `native-runtime` | `op` |
@@ -659,6 +660,29 @@ the defaults that were applied. The guest buffer is untouched —
 `logs/logcat.txt` in a verify run is still the full log — and `"log_path"` in a
 live session reply names that complete file. `{"all": true}` (or
 `min_priority: "V"`) returns every record, subject to the 20 KiB reply cap.
+
+### App-data seeding: `acos_files`
+
+`acos_files` is the emulator-free replacement for `adb run-as`: it reads and
+writes the held app's private data directory (`/data/data/<package>` in the
+sandbox). `op` is `push`, `pull`, `ls`, `rm` or `read`; `path` is relative to
+that directory and must start with `files/`, `shared_prefs/`, `databases/`,
+`cache/` or `no_backup/`. `..`, absolute paths and symlinks anywhere along the
+path are refused (`UNSAFE_PATH`), and `host_path` is confined to
+`ACOS_ALLOWED_ROOTS`. Replies report `bytes` and `sha256` (push/pull/read) —
+never file contents for push/pull. `read` may inline UTF-8 text only when the
+file is at most 16 KiB; otherwise it returns `content_omitted: "too_large"` (or
+`"not_utf8"`).
+
+A push to `shared_prefs/` or `databases/` while the app is running returns
+`live_cache_warning`: the live `SharedPreferencesImpl` / SQLite connection and
+WAL will not observe the new bytes. Repeat with `restart_task: true` (push, then
+restart the task through the reset `task` path: fresh guest, app data
+preserved) or call `acos_reset {"scope": "task"}`. To seed before the guest
+ever starts, pass `acos_launch {"app_files": [{"path": "...", "host_path":
+"/abs/..."}]}`; a live session refuses `app_files` unless `replace: true`
+(seed, then restart the task). Scenarios use the same shape as
+`launch.app_files`. CLI: `acos session files push|pull|ls|rm`.
 
 ### Service modules (ADR-0029)
 

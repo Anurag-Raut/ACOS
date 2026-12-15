@@ -1845,6 +1845,7 @@ impl ArtSession {
             None,
             &[],
             &acos_protocol::LaunchIntent::default(),
+            &[],
         )
     }
 
@@ -1902,6 +1903,7 @@ impl ArtSession {
             session_id,
             services,
             &acos_protocol::LaunchIntent::default(),
+            &[],
         )
     }
 
@@ -1924,6 +1926,7 @@ impl ArtSession {
         session_id: Option<&str>,
         services: &[serde_json::Value],
         intent: &acos_protocol::LaunchIntent,
+        app_files: &[acos_protocol::AppFile],
     ) -> Result<ArtSession, BackendError> {
         Self::start_with_apks_session_and_rn(
             apk,
@@ -1938,6 +1941,7 @@ impl ArtSession {
             services,
             intent,
             None,
+            app_files,
         )
     }
 
@@ -1957,6 +1961,7 @@ impl ArtSession {
         services: &[serde_json::Value],
         intent: &acos_protocol::LaunchIntent,
         rn_debug_http_host: Option<&str>,
+        app_files: &[acos_protocol::AppFile],
     ) -> Result<ArtSession, BackendError> {
         let start = zygote.map(|host| ZygoteStart {
             key: zygote_key_of(apk, insets, animations, extra_apks, theme),
@@ -1977,6 +1982,7 @@ impl ArtSession {
             intent,
             rn_debug_http_host,
             None,
+            app_files,
         )
     }
 
@@ -1994,6 +2000,7 @@ impl ArtSession {
         intent: &acos_protocol::LaunchIntent,
         rn_debug_http_host: Option<&str>,
         reuse_data: Option<&Path>,
+        app_files: &[acos_protocol::AppFile],
     ) -> Result<ArtSession, BackendError> {
         // NET4: every session has an id. `acos serve` supplies its own (the id
         // a client addresses); a one-shot run gets one from this process, which
@@ -2262,6 +2269,29 @@ impl ArtSession {
             (data.path().to_path_buf(), Some(data))
         };
         command.env(acos_art::launch::ENV_APP_DATA_DIR, &app_data);
+        if !app_files.is_empty() {
+            let package = read_apk_package(apk).ok_or_else(|| BackendError::Protocol {
+                code: ErrorCode::InvalidArgument,
+                detail: "app_files: cannot read the APK's package name".to_string(),
+                hint: None,
+                details: Some(serde_json::json!({"field": "app_files"})),
+            })?;
+            acos_art::session_data::create_dir_nofollow(&app_data, &package)
+                .map_err(|error| session_data_error(error, "create app package data", None))?;
+            crate::engine::app_files::seed(&app_data, &package, app_files).map_err(|error| {
+                BackendError::Protocol {
+                    code: ErrorCode::InvalidArgument,
+                    detail: format!("app_files: {error}"),
+                    hint: Some(
+                        "app_files.path is relative to the app's data directory (files, \
+                         shared_prefs, databases, cache, no_backup); app_files.host_path must be \
+                         an existing file under ACOS_ALLOWED_ROOTS."
+                            .to_string(),
+                    ),
+                    details: Some(serde_json::json!({"field": "app_files"})),
+                }
+            })?;
+        }
         // Display geometry. The defaults are the API-34 emulator profile the
         // existing baselines were captured on; `ACOS_ART_*` lets a caller match
         // a *reference device* exactly (1080x2400 @ 400 dpi with a 108 px status
@@ -7012,6 +7042,7 @@ impl SessionBackend for ArtSession {
                 &self.intent,
                 self.rn_debug_http_host.as_deref(),
                 Some(&data_path),
+                &[],
             ) {
                 Ok(session) => {
                     fresh = Some(session);
@@ -7179,6 +7210,7 @@ pub struct DeferredArtStart {
     pub session_id: Option<String>,
     pub services: Vec<serde_json::Value>,
     pub intent: acos_protocol::LaunchIntent,
+    pub app_files: Vec<acos_protocol::AppFile>,
     pub on_started: Option<Box<dyn FnOnce(&ArtSession) + Send>>,
     /// METRO5: `dev_server: {op: start, debug_http_host: true}` before launch.
     pub rn_debug_http_host: Option<String>,
@@ -7257,6 +7289,7 @@ impl DeferredArtSession {
                 &cfg.services,
                 &cfg.intent,
                 cfg.rn_debug_http_host.as_deref(),
+                &cfg.app_files,
             )?;
             if let Ok(mut meta) = self.meta.lock() {
                 meta.session_id = Some(session.session_id().to_string());
