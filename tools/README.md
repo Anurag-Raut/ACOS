@@ -12,7 +12,7 @@ Scripts live in a topic folder, never loose in `tools/` (only this README does;
 | `guard/` | `guarded.sh` (mandatory host memory/wall-clock wrapper) and `ramguard.sh` |
 | `dev/` | developer environment: `agent-env.sh`, `q` (quiet cargo wrapper), `gen-code-map.py` (crate/symbol index), `link-worktree-prereqs.sh`, `check-tree-clean.sh` |
 | `verify/` | gates and suites: `verify-all.sh`, `run-suite.sh`, `run-matrix.sh`, `accept-bundle.sh`, `check-layout.sh`, … |
-| `bench/` | benchmark harnesses, A/B drivers and `benchlib.py` |
+| `bench/` | benchmark harnesses, A/B drivers, the unified metrics runner, statistical comparison and `benchlib.py` |
 | `probes/` | one-off investigation probes and comparison drivers |
 | `phone/`, `parity/`, `oracle/`, `compat/`, `art-runtime/`, `release/`, `view/`, `metro/`, `sccache/`, `wvkill/`, `tests/`, `keystore-k5b/` | as named |
 
@@ -54,6 +54,41 @@ a patch, also check the feature scenarios, negative controls and latency and mem
 with `tools/bench/ab-compare.py`. Record the hypothesis, revisions and outcome
 in the experiment log. Pass the eligible suite JSON to `emu_gate.py --suite`
 alongside the matching ACOS timing and emulator results.
+
+Fixture and suite APK builds are deterministic: `tools/build/apk_append.py`
+normalizes ZIP entries and timestamps, and `tools/build/gen-debug-keystore.py`
+derives a deterministic PKCS12 debug keystore at build time from a fixed seed
+(zero checked-in keys or binaries). The frozen suite input manifest lives at
+`scenarios/suite/frozen-inputs.json`; `run-suite.sh --frozen` verifies every
+APK, reference image and scenario against it before running.
+
+## Metrics and regression suite
+
+| Script | What it does |
+|---|---|
+| `tools/bench/metrics.sh` | Wraps `tools/bench/run-metrics.py` in a host-wide ART lock and `guarded.sh` when not already inside one, then forwards all arguments. |
+| `tools/bench/run-metrics.py` | Unified metrics runner (`--tier pr\|release\|ab`) emitting `acos-metrics-report/1` JSON, with `--compare`, `--accept-baseline`, `--emit-release` and host-gate waiting. |
+| `tools/bench/metrics_compare.py` | Compares two report JSONs with statistical and practical thresholds into four states (`PASS`, `WARN`, `REGRESSION`, `INCONCLUSIVE`), exit codes 0/0/1/2. |
+| `tools/bench/agent_efficiency.py` | Live MCP budget suite for help size, counter replies, covered-node ratio, tree caps and MCP-vs-CLI inspection overhead. |
+| `tools/bench/render_metrics_md.py` | Renders an accepted report into `results/metrics/vX.Y.Z.md` and updates the trend table and snapshot links in `results/metrics/README.md`. |
+| `tools/bench/acos_bench.py` | Phase benchmark harness (latency, cold, memory, loop1/5/10) merged into reports by the runner. |
+| `tools/bench/benchlib.py` | Shared statistics (`iqr`, `mad`, `trimmed_mean`, `summary`, `mann_whitney_u`, `bootstrap_diff_ci`), host gate and JSON helpers. |
+
+```bash
+python3 tools/bench/agent_efficiency.py --out .cache/metrics/agent-eff.json
+tools/bench/metrics.sh --tier pr --out .cache/metrics/pr.json --artifacts .cache/metrics/pr
+python3 tools/bench/metrics_compare.py --baseline tools/bench/baselines/vX.Y.Z.json --candidate .cache/metrics/pr.json
+tools/bench/metrics.sh --tier release --accept-baseline tools/bench/baselines/vX.Y.Z.json --emit-release vX.Y.Z
+```
+
+Accepted baselines are report JSON files under `tools/bench/baselines/` (see
+`tools/bench/baselines/README.md`). Raw phase outputs stay under
+`.cache/metrics/` and are never committed. Run the unit tests with:
+
+```bash
+python3 tools/tests/test-metrics-compare.py
+python3 tools/tests/test-agent-efficiency.py
+```
 
 ## Fixture tooling
 

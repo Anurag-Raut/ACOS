@@ -35,7 +35,8 @@ fi
 APPS_DIR="$ROOT/fixtures/apps"
 BUILD_DIR="$ROOT/fixtures/build/apps"
 APPEND_PY="$ROOT/tools/build/apk_append.py"
-KEYSTORE="$BUILD_DIR/debug.keystore"
+KEYSTORE_PY="$ROOT/tools/build/gen-debug-keystore.py"
+KEYSTORE="$BUILD_DIR/debug.p12"
 KEY_ALIAS="androiddebugkey"
 KEY_PASS="android"
 
@@ -78,17 +79,10 @@ done
 
 mkdir -p "$BUILD_DIR"
 
-if [ ! -f "$KEYSTORE" ]; then
-    echo "build-dogfood-apps: generating throwaway debug keystore"
-    keytool -genkeypair \
-        -keystore "$KEYSTORE" \
-        -storepass "$KEY_PASS" -keypass "$KEY_PASS" \
-        -alias "$KEY_ALIAS" \
-        -dname "CN=Android Debug,O=Android,C=US" \
-        -keyalg RSA -keysize 2048 -validity 10000 \
-        -deststoretype pkcs12 >/dev/null 2>&1 \
-        || die "keytool failed to create $KEYSTORE"
-fi
+[ -f "$KEYSTORE_PY" ] || die "helper not found: $KEYSTORE_PY"
+command -v openssl >/dev/null 2>&1 || die "openssl not found on PATH"
+python3 "$KEYSTORE_PY" "$KEYSTORE" "$KEY_ALIAS" "$KEY_PASS" \
+    || die "failed to create $KEYSTORE"
 
 build_apk() {
     local name="$1"

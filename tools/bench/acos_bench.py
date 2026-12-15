@@ -67,6 +67,8 @@ APPS = REPO / "fixtures/build/apps"
 COUNTER = APPS / "counter.apk"
 FORM = APPS / "form-validation.apk"
 SETTLE_LAB = APPS / "settle-lab.apk"
+NET_CHECK = APPS / "net-check.apk"
+WEBVIEW_PROBE = APPS / "webview-probe.apk"
 P5_LOOP = REPO / "results/art-runtime/evidence/P5/p5_loop.py"
 P7_HARNESS = REPO / "results/art-runtime/evidence/P7/p7.py"
 P11_MEASURE = REPO / "results/art-runtime/evidence/P11/p11_measure.py"
@@ -232,11 +234,37 @@ METRICS = {
         "unit": "ms", "category": "latency", "direction": "lower",
         "method": "empty form, tap submit settle=fast; same strict post-check",
     },
+    "m8_type_form_strict_ms": {
+        "metric": "M8", "label": "M8 type -> settled, form (strict)",
+        "unit": "ms", "category": "latency", "direction": "lower",
+        "method": "form-validation, focus id=name then acos_text settle=strict with "
+                  "text 'Ada'; following strict tree must read name='Ada'; fast "
+                  "reset before each rep",
+    },
+    "daemon_netd_anon_shmem_mib": {
+        "metric": "daemon", "label": "acos-netd + pasta anon+shmem",
+        "unit": "MiB", "category": "memory", "direction": "lower",
+        "method": "steady acos-netd + pasta RssAnon+RssShmem while an N=1 net-check "
+                  "session with the network module at profile real is live",
+    },
+    "daemon_webview_anon_shmem_mib": {
+        "metric": "daemon", "label": "acos-webview anon+shmem",
+        "unit": "MiB", "category": "memory", "direction": "lower",
+        "method": "steady acos-webview + chrome-headless-shell RssAnon+RssShmem while "
+                  "an N=1 webview-probe session with the webview module at profile real "
+                  "is live",
+    },
     "tap_ack_ms": {
         "metric": "tap ack", "label": "tap acknowledgement (settle.ack_ms)",
         "unit": "ms", "category": "latency", "direction": "lower",
         "method": "input ack latency reported in the tap reply's settle block "
                   "(counter + form, strict and fast)",
+    },
+    "text_ack_ms": {
+        "metric": "text ack", "label": "text acknowledgement (settle.ack_ms)",
+        "unit": "ms", "category": "latency", "direction": "lower",
+        "method": "input ack latency reported in the acos_text reply's settle "
+                  "block (form type, strict)",
     },
     "teardown_ms": {
         "metric": "teardown", "label": "acos_destroy teardown_ms (GL1)",
@@ -656,6 +684,244 @@ def memory_snapshot(serve_pid, sampler):
     }
 
 
+def wait_host_load(max_load=3.5, timeout=120.0, poll=2.0):
+    t0 = time.time()
+    while True:
+        h = host_now()
+        waited = round(time.time() - t0, 3)
+        if (h.get("loadavg1") or 0.0) <= max_load:
+            return {"ok": True, "loadavg1": h.get("loadavg1"),
+                    "waited_s": waited, "max_load": max_load}
+        if time.time() - t0 >= timeout:
+            return {"ok": False, "loadavg1": h.get("loadavg1"),
+                    "waited_s": waited, "max_load": max_load}
+        time.sleep(poll)
+
+
+def process_anon_shmem_mib(pid):
+    try:
+        anon = shmem = None
+        for line in Path("/proc/%d/status" % int(pid)).read_text().splitlines():
+            if line.startswith("RssAnon:"):
+                anon = int(line.split()[1]) / 1024.0
+            elif line.startswith("RssShmem:"):
+                shmem = int(line.split()[1]) / 1024.0
+        if anon is None:
+            return None
+        return round(anon + (shmem or 0.0), 3)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def daemon_socket_path(kind):
+    uid = os.getuid()
+    if kind == "netd":
+        base = os.environ.get("ACOS_NETD_STATE") or ("/run/user/%d/acos-netd" % uid)
+        return Path(base) / "netd.sock"
+    if kind == "webview":
+        override = os.environ.get("ACOS_WEBVIEW_BROKER_SOCKET")
+        if override:
+            return Path(override)
+        runtime = os.environ.get("XDG_RUNTIME_DIR") or ("/run/user/%d" % uid)
+        return Path(runtime) / "acos-wv" / "broker.sock"
+    return None
+
+
+def unix_socket_inodes(path):
+    targets = {str(path)}
+    try:
+        targets.add(str(Path(path).resolve()))
+    except OSError:
+        pass
+    inodes = set()
+    try:
+        lines = Path("/proc/net/unix").read_text().splitlines()
+    except OSError:
+        return inodes
+    for line in lines[1:]:
+        parts = line.split()
+        if len(parts) < 8:
+            continue
+        sock_path = parts[7].lstrip("@")
+        if sock_path in targets:
+            try:
+                inodes.add(int(parts[6]))
+            except ValueError:
+                continue
+    return inodes
+
+
+def socket_holder_pids(inodes):
+    if isinstance(inodes, int):
+        targets = {"socket:[%d]" % inodes}
+    else:
+        targets = {"socket:[%d]" % int(ino) for ino in inodes}
+    out = set()
+    if not targets:
+        return out
+    uid = os.getuid()
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        fd_dir = "/proc/%d/fd" % pid
+        try:
+            if Path("/proc/%d" % pid).stat().st_uid != uid:
+                continue
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                if os.readlink(os.path.join(fd_dir, fd)) in targets:
+                    out.add(pid)
+                    break
+            except OSError:
+                continue
+    return out
+
+
+def daemon_memory_snapshot(kind):
+    sock = daemon_socket_path(kind)
+    inodes = unix_socket_inodes(sock) if sock is not None else set()
+    base = {"total_mib": None, "n_procs": 0, "processes": [],
+            "socket": str(sock) if sock is not None else None}
+    if not inodes:
+        base["reason"] = "daemon socket not found in /proc/net/unix"
+        return base
+    roots = socket_holder_pids(inodes)
+    if not roots:
+        base["reason"] = "no process holds the daemon socket"
+        return base
+    pids = set()
+    for root in roots:
+        pids.add(root)
+        pids |= d2_warm.descendants(root)
+    rows = []
+    total = 0.0
+    for pid in sorted(pids):
+        try:
+            comm = Path("/proc/%d/comm" % pid).read_text().strip()
+            raw = Path("/proc/%d/cmdline" % pid).read_bytes()
+        except OSError:
+            continue
+        args = [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
+        mib = process_anon_shmem_mib(pid)
+        if mib is None:
+            continue
+        total += mib
+        rows.append({"pid": pid, "comm": comm,
+                     "argv0": os.path.basename(args[0]) if args else "",
+                     "anon_shmem_mib": mib})
+    base.update({"total_mib": round(total, 3) if rows else None,
+                 "n_procs": len(rows), "processes": rows,
+                 "root_pids": sorted(roots)})
+    if not rows:
+        base["reason"] = "daemon processes disappeared before sampling"
+    return base
+
+
+def daemon_prereqs(acos_bin, apk, kind):
+    missing = []
+    if not Path(apk).is_file():
+        missing.append("fixture %s" % apk)
+    acos_path = Path(acos_bin)
+    if kind == "netd":
+        netd = os.environ.get("ACOS_NETD_BIN") or str(acos_path.with_name("acos-netd"))
+        if not (Path(netd).is_file() and os.access(netd, os.X_OK)):
+            missing.append("acos-netd (%s)" % netd)
+        pasta = (os.environ.get("ACOS_SPIKE_NET_PASTA")
+                 or os.environ.get("ACOS_NET_PASTA"))
+        if not pasta:
+            candidates = [REPO / "libexec/pasta", Path("/home/Qui/Projects/acos/libexec/pasta")]
+            pasta = next((str(p) for p in candidates if p.is_file()), None)
+            if not pasta:
+                pasta = shutil.which("pasta")
+        if not pasta or not os.access(pasta, os.X_OK):
+            missing.append("pasta")
+        return missing
+    if kind == "webview":
+        provider = os.environ.get("ACOS_WEBVIEW_PROVIDER_APK")
+        if not provider:
+            candidates = [
+                REPO / ".cache/boot/android-34/system-apps/com.android.webview.apk",
+                REPO / "fixtures/build/apps/webview-provider.apk",
+            ]
+            provider = next((str(p) for p in candidates if p.is_file()), None)
+        if not provider or not Path(provider).is_file():
+            missing.append("webview provider APK")
+        broker = os.environ.get("ACOS_WEBVIEW_BIN") or str(acos_path.with_name("acos-webview"))
+        if not (Path(broker).is_file() and os.access(broker, os.X_OK)):
+            missing.append("acos-webview (%s)" % broker)
+        cache = os.environ.get("ACOS_WEBVIEW_CACHE")
+        cache_roots = [Path(cache)] if cache else [REPO / ".cache/webview"]
+        engine = None
+        for root in cache_roots:
+            found = sorted(root.glob("engine/*/chrome-headless-shell-linux64/chrome-headless-shell"))
+            if found:
+                engine = found[-1]
+                break
+        if engine is None:
+            missing.append("chrome-headless-shell engine cache")
+        return missing
+    return missing
+
+
+def wait_tree_text(d, base, node_id, predicate, timeout=30.0, poll=0.5):
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        rr = d.call("acos_observe_tree", {"base": base, "settle": "strict",
+                                          "max_nodes": 500})
+        env = rr.get("envelope") or {}
+        if env.get("ok"):
+            _value, tree = bench_reply.require_tree_read(env, "daemon probe tree")
+            text = node_text(tree, node_id)
+            last = text
+            if text is not None and predicate(text):
+                return text
+        time.sleep(poll)
+    return last
+
+
+def probe_daemon_memory(d, base, apk, services, kind, node_id, predicate,
+                        wait_timeout):
+    r = d.call("acos_launch", {"base": base, "apk": str(apk),
+                               "settle": "strict", "services": services})
+    env = r.get("envelope") or {}
+    if not env.get("ok"):
+        err = env.get("error") or {}
+        return {"launched": False, "measured": False,
+                "error": "%s: %s" % (err.get("code"), err.get("message"))}
+    text = wait_tree_text(d, base, node_id, predicate, timeout=wait_timeout)
+    if text is None or not predicate(text):
+        return {"launched": True, "measured": False, "node_text": text,
+                "error": "readiness text not observed within %.1f s" % wait_timeout}
+    time.sleep(3.0)
+    snapshots = []
+    for _ in range(5):
+        snapshots.append(daemon_memory_snapshot(kind))
+        time.sleep(1.0)
+    valid = [s for s in snapshots if (s.get("n_procs") or 0) > 0
+             and s.get("total_mib") is not None]
+    if not valid:
+        return {"launched": True, "measured": False, "node_text": text,
+                "error": "no %s processes found via socket (%s)"
+                         % (kind, (snapshots[0].get("reason") if snapshots else None)),
+                "snapshots": snapshots}
+    totals = [s["total_mib"] for s in valid]
+    return {
+        "launched": True,
+        "measured": True,
+        "node_text": text,
+        "samples_mib": totals,
+        "median_mib": round(median(totals), 3) if totals else None,
+        "n_procs": max((s["n_procs"] for s in valid), default=0),
+        "socket": snapshots[0].get("socket") if snapshots else None,
+        "snapshots": snapshots,
+    }
+
+
 def host_cpu_times(path="/proc/stat"):
     """Host-wide CPU counters (S3 cohort load record; any-users aggregate)."""
     try:
@@ -1007,7 +1273,7 @@ def phase_latency(args):
                 ok = ok and verify_ok
                 # P12: a timed-out settle is not a pass, even when the tree looks
                 # right; the reply says settled:false / bound:timeout.
-                ok = ok and settle.get("settled") is not False
+                ok = ok and settle.get("settled") is True
                 if not ok:
                     failures.add("%s-%d" % (tag, i), "launch", r,
                                  detail={"verify_ok": verify_ok,
@@ -1041,7 +1307,7 @@ def phase_latency(args):
             for i in range(n_mode + 1):      # rep 0 is the discarded warm-up
                 task = "%s-%d" % (tag, i)
                 tr = d.call("acos_tap", {"base": base, "id": "inc",
-                                         "settle": "fast"})
+                                         "settle": "fast", "verbose": True})
                 tap_ok = bool((tr.get("envelope") or {}).get("ok"))
                 if not tap_ok:
                     failures.add(task, "tap", tr)
@@ -1073,7 +1339,7 @@ def phase_latency(args):
                           and value.get("data_cleared") and count_text(tree) == "0"
                           and verify_ok and count_text(vtree) == "0"
                           and count_text(before) not in (None, "0")
-                          and settle.get("settled") is not False)
+                          and settle.get("settled") is True)
                 if not ok:
                     failures.add(task, "reset", r,
                                  detail={"before": count_text(before),
@@ -1132,7 +1398,7 @@ def phase_latency(args):
                 own_count = count_text(tree)
                 ok = bool(env.get("ok") and nodes > 0
                           and not value.get("truncated")
-                          and settle.get("settled") is not False)
+                          and settle.get("settled") is True)
                 if mode == "fast":
                     vr = d.call("acos_observe_tree", {"base": base,
                                                       "settle": "strict",
@@ -1168,7 +1434,8 @@ def phase_latency(args):
             cpu0 = tree_snapshot(serve.proc.pid) if mode == "strict" else None
             t_cpu0 = time.time() if cpu0 is not None else None
             for i in range(n_mode + 1):
-                r = d.call("acos_tap", {"base": base, "id": "inc", "settle": mode})
+                r = d.call("acos_tap", {"base": base, "id": "inc", "settle": mode,
+                                        "verbose": True})
                 env = r.get("envelope") or {}
                 tres = {}
                 if env.get("ok"):
@@ -1179,7 +1446,7 @@ def phase_latency(args):
                 # strict replies name the settled frame, fast replies name the
                 # state commit; state_changed is only present on the fast path.
                 ok = bool(env.get("ok") and tres.get("state_changed") is not False
-                          and settle.get("settled") is not False
+                          and settle.get("settled") is True
                           and (settle.get("frame_ms") is not None
                                or settle.get("first_change_ms") is not None))
                 taps_expected += 1
@@ -1232,7 +1499,7 @@ def phase_latency(args):
                 if not reset_ok:
                     failures.add("m8-form-%s-%d" % (mode, i), "reset", rr)
                 r = d.call("acos_tap", {"base": base, "id": "submit",
-                                        "settle": mode})
+                                        "settle": mode, "verbose": True})
                 env = r.get("envelope") or {}
                 tres = {}
                 if env.get("ok"):
@@ -1249,7 +1516,7 @@ def phase_latency(args):
                 ok = bool(reset_ok and env.get("ok")
                           and vtree is not None
                           and node_text(vtree, "error") == FORM_ERROR
-                          and settle.get("settled") is not False)
+                          and settle.get("settled") is True)
                 if not ok:
                     failures.add("m8-form-%s-%d" % (mode, i), "tap", r,
                                  detail={"reset_ok": reset_ok,
@@ -1270,6 +1537,60 @@ def phase_latency(args):
             mode_wall["m8-form-%s" % mode] = round(time.time() - t_mode, 3)
         checks["m8_form_error_text"] = node_text(vtree, "error")
         destroy(d, base, teardowns, "m8-form")
+
+        base = new_base("type", 0)
+        r = launch(d, base, "strict", apk=FORM)
+        fok, fvalue = launch_ok(r, require_count=False)
+        if not (fok and node_text(bench_tree(fvalue, "form acos_launch"),
+                                  "submit") == "Submit"):
+            raise RuntimeError("form type session did not launch: %s" % (r["envelope"],))
+        t_mode = time.time()
+        vtree = None
+        for i in range(reps + 1):
+            rr = d.call("acos_reset", {"base": base, "settle": "fast"})
+            reset_ok = bool((rr.get("envelope") or {}).get("ok"))
+            if not reset_ok:
+                failures.add("m8-type-%d" % i, "reset", rr)
+            focus = d.call("acos_tap", {"base": base, "id": "name",
+                                        "settle": "fast", "verbose": True})
+            focus_ok = bool((focus.get("envelope") or {}).get("ok"))
+            if not focus_ok:
+                failures.add("m8-type-%d-focus" % i, "tap", focus)
+            r = d.call("acos_text", {"base": base, "text": "Ada",
+                                     "settle": "strict", "verbose": True})
+            env = r.get("envelope") or {}
+            tres = env.get("result") or {}
+            settle = tres.get("settle") or {}
+            vr = d.call("acos_observe_tree", {"base": base, "settle": "strict"})
+            vrev = vr.get("envelope") or {}
+            vtree = None
+            if vrev.get("ok"):
+                _vres, vtree = bench_reply.require_tree_read(
+                    vrev, "m8-type-%d verify tree" % i)
+            ok = bool(reset_ok and focus_ok and env.get("ok")
+                      and vtree is not None
+                      and node_text(vtree, "name") == "Ada"
+                      and settle.get("settled") is True)
+            if not ok:
+                failures.add("m8-type-%d" % i, "type", r,
+                             detail={"reset_ok": reset_ok, "focus_ok": focus_ok,
+                                     "name": node_text(vtree, "name"),
+                                     "settled": settle.get("settled")})
+            if i == 0:
+                continue
+            add(samples, "m8_type_form_strict_ms", r["wall_ms"], ok,
+                {"ack_ms": settle.get("ack_ms"),
+                 "first_change_ms": settle.get("first_change_ms"),
+                 "frame_ms": settle.get("frame_ms"),
+                 "bound": settle.get("bound"),
+                 "settled": settle.get("settled"),
+                 "pixels_changed": settle.get("pixels_changed"),
+                 "name": node_text(vtree, "name")})
+            if settle.get("ack_ms") is not None:
+                add(samples, "text_ack_ms", settle.get("ack_ms"), ok)
+        mode_wall["m8-type-strict"] = round(time.time() - t_mode, 3)
+        checks["m8_type_form_name_text"] = node_text(vtree, "name")
+        destroy(d, base, teardowns, "m8-type")
 
         checks["mode_wall_s"] = mode_wall
         checks["reps"] = {"other": reps, "fast": fast_reps}
@@ -1577,6 +1898,54 @@ def phase_memory(args):
             add(samples, "wakeups_idle_n%d_per_s" % n, delta["wakeups_per_s"], True)
         for base in sessions:
             destroy(d, base, teardowns, "memory-n10")
+        netd_missing = daemon_prereqs(args.acos, NET_CHECK, "netd")
+        if netd_missing:
+            checks["daemon_netd"] = {"measured": False,
+                                     "reason": "missing: " + ", ".join(netd_missing)}
+        else:
+            base = new_base("daemon-netd", 0)
+            try:
+                probe = probe_daemon_memory(
+                    d, base, NET_CHECK,
+                    [{"id": "network", "profile": "real"}],
+                    "netd", "status", lambda t: t != "pending", 60.0)
+            except Exception as exc:
+                probe = {"launched": False, "measured": False,
+                         "error": "%s: %s" % (type(exc).__name__, exc)}
+            checks["daemon_netd"] = probe
+            if probe.get("measured"):
+                add(samples, "daemon_netd_anon_shmem_mib", probe["median_mib"],
+                    True, {"n_procs": probe.get("n_procs"),
+                           "node_text": probe.get("node_text"),
+                           "socket": probe.get("socket")})
+            else:
+                errors.append("daemon_netd memory probe failed: %s"
+                              % probe.get("error"))
+            destroy(d, base, teardowns, "daemon-netd")
+        webview_missing = daemon_prereqs(args.acos, WEBVIEW_PROBE, "webview")
+        if webview_missing:
+            checks["daemon_webview"] = {"measured": False,
+                                        "reason": "missing: " + ", ".join(webview_missing)}
+        else:
+            base = new_base("daemon-webview", 0)
+            try:
+                probe = probe_daemon_memory(
+                    d, base, WEBVIEW_PROBE,
+                    [{"id": "webview", "profile": "real"}],
+                    "webview", "status", lambda t: "WebView created:" in t, 30.0)
+            except Exception as exc:
+                probe = {"launched": False, "measured": False,
+                         "error": "%s: %s" % (type(exc).__name__, exc)}
+            checks["daemon_webview"] = probe
+            if probe.get("measured"):
+                add(samples, "daemon_webview_anon_shmem_mib", probe["median_mib"],
+                    True, {"n_procs": probe.get("n_procs"),
+                           "node_text": probe.get("node_text"),
+                           "socket": probe.get("socket")})
+            else:
+                errors.append("daemon_webview memory probe failed: %s"
+                              % probe.get("error"))
+            destroy(d, base, teardowns, "daemon-webview")
         # BENCHFIX: this phase used to end on `checks["mode_wall_s"] = mode_wall`
         # (and `reps`/`fast_reps`), copy-pasted from phase_latency where those
         # exist. The NameError came *after* every sample was taken, so the whole
@@ -1784,6 +2153,8 @@ def phase_cold(args):
     samples = {}
     errors = []
     checks = {}
+    host_before = host_now()
+    host_after = None
     try:
         p7 = load_module("h6_p7", P7_HARNESS)
         p7.BIN = Path(args.acos)
@@ -1803,6 +2174,8 @@ def phase_cold(args):
         ref = p7.make_reference(scratch)
         checks["reference_md5"] = ref.get("md5")
         out_json = scratch / "m3-cold.json"
+        checks["cooldown"] = wait_host_load(3.5, 120.0)
+        host_before = host_now()
         payload = p7.phase_m3(scratch, args.reps, ref, out_json, drop=True)
         rows = payload.get("rows") or []
         checks["page_cache_dropped"] = payload.get("page_cache_dropped")
@@ -1820,16 +2193,24 @@ def phase_cold(args):
         checks["cache_evicted"] = (sum(resident_after) < 0.1 * max(
             1, sum(resident_before))) if resident_before else None
         checks["verified"] = sum(1 for row in rows if row.get("ok"))
+        host_after = host_now()
+        checks["noisy"] = bool(host_before.get("noisy") or host_before.get("other_acos")
+                               or host_after.get("noisy"))
+        checks["gate_eligible"] = bool(
+            checks["cooldown"].get("ok") and not checks["noisy"] and not errors
+            and checks.get("cache_evicted") is not False)
     except Exception as exc:  # noqa: BLE001
         errors.append("%s: %s" % (type(exc).__name__, exc))
     finally:
+        if host_after is None:
+            host_after = host_now()
         if scratch.exists():
             shutil.rmtree(scratch, ignore_errors=True)
     finish_samples(samples)
     return {
         "schema": "acos-bench-phase/2", "phase": "cold", "utc": utc(),
         "acos": args.acos, "binary_sha256": benchlib.sha256_file(args.acos),
-        "host_before": host_now(), "host_after": host_now(),
+        "host_before": host_before, "host_after": host_after,
         "samples": samples, "checks": checks,
         "ok": not errors, "errors": errors,
     }
@@ -2161,18 +2542,35 @@ def merge(args):
             if name in ("loop1", "loop5", "loop10", "loop20", "loop30"):
                 p5 = phase.get("p5") or {}
                 ok_flag = (not p5.get("false_pass")) and bool(p5.get("measured_tasks"))
+            host_before = phase.get("host_before") or {}
+            host_after = phase.get("host_after") or {}
+            if name == "cold":
+                cold_checks = phase.get("checks") or {}
+                cold_stats = (((phase.get("samples") or {}).get("m3_cold_start_ms") or {})
+                              .get("stats") or {})
+                cold_spread = cold_stats.get("spread")
+                cooldown = cold_checks.get("cooldown") or {}
+                noisy_flag = bool(host_before.get("noisy")
+                                  or host_before.get("other_acos")
+                                  or (cold_spread is not None
+                                      and cold_spread > benchlib.MAX_SPREAD)
+                                  or cooldown.get("ok") is False
+                                  or cold_checks.get("noisy") is True
+                                  or cold_checks.get("gate_eligible") is False)
+            else:
+                noisy_flag = bool(host_before.get("noisy")
+                                  or host_after.get("noisy"))
             phase_rows.append({
                 "rep": rep["rep"], "phase": name,
                 "ok": ok_flag,
                 "errors": phase.get("errors") or [],
                 "bundle": group.get("name"),
-                "host_before_loadavg1": (phase.get("host_before") or {}).get("loadavg1"),
-                "host_after_loadavg1": (phase.get("host_after") or {}).get("loadavg1"),
-                "host_before_mem_avail_gib": (phase.get("host_before") or {}).get(
+                "host_before_loadavg1": host_before.get("loadavg1"),
+                "host_after_loadavg1": host_after.get("loadavg1"),
+                "host_before_mem_avail_gib": host_before.get(
                     "mem_available_gib"),
-                "noisy": bool((phase.get("host_before") or {}).get("noisy")
-                              or (phase.get("host_after") or {}).get("noisy")),
-                "other_acos": (phase.get("host_before") or {}).get("other_acos") or [],
+                "noisy": noisy_flag,
+                "other_acos": host_before.get("other_acos") or [],
                 "queue_wait_s": (group.get("queue_wait_s")
                                  if group else (meta.get("queue_wait_s") or {}).get(name)),
                 "wall_s": (phase.get("bundle_wall_s")
