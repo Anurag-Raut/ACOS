@@ -445,6 +445,13 @@ impl SessionBackend for FakeSession {
         ))
     }
 
+    fn clear_text(&mut self) -> Result<(), BackendError> {
+        self.record("clear_text");
+        let previous = self.seq;
+        self.publish(previous);
+        Ok(())
+    }
+
     fn key(&mut self, key: &str) -> Result<(), BackendError> {
         self.record(&format!("key({key})"));
         let previous = self.seq;

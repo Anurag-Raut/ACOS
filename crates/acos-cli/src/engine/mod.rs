@@ -609,6 +609,13 @@ pub trait SessionBackend {
     /// Type UTF-8 text into the focused field.
     fn type_text(&mut self, text: &str) -> Result<(), BackendError>;
 
+    fn clear_text(&mut self) -> Result<(), BackendError> {
+        Err(BackendError::unsupported(
+            "input.clear_text",
+            "this session engine has no clear command",
+        ))
+    }
+
     /// Swipe/scroll from `from` to `to` over `duration_ms` on the live window.
     ///
     /// This is a real touch gesture: `DOWN`, interpolated `MOVE`s at the display
@@ -1070,7 +1077,11 @@ impl EngineBackend {
             }
             EngineBackend::Native(_) => unreachable!("native path forwards input"),
         };
-        let node = match tree.find_one(selector) {
+        let node = match if selector.index.is_some() {
+            tree.find_input_candidates(selector).into_iter().next()
+        } else {
+            tree.find_one(selector)
+        } {
             Some(node) => node,
             None => {
                 // A visible match always wins; only when there is none does the
@@ -1359,7 +1370,13 @@ impl Backend for EngineBackend {
                         let target = if let (Some(text), true) = (
                             selector
                                 .as_ref()
-                                .and_then(|selector| selector.id.is_none().then_some(selector))
+                                .and_then(|selector| {
+                                    (selector.id.is_none()
+                                        && selector.content_desc.is_none()
+                                        && selector.index.is_none()
+                                        && selector.bounds.is_none())
+                                    .then_some(selector)
+                                })
                                 .and_then(|selector| selector.text.as_ref())
                                 .and_then(|text| text.exact.clone()),
                             caps.tap_text,
@@ -1508,7 +1525,7 @@ impl Backend for EngineBackend {
                         self.action_result(previous, action.kind())
                     }
                     InputAction::Type {
-                        selector,
+                        selector: _,
                         text,
                         clear,
                     } => {
@@ -1522,28 +1539,11 @@ impl Backend for EngineBackend {
                         let previous = self.current_frame_seq();
                         if let EngineBackend::Session { session, .. } = self {
                             if *clear {
-                                // `clear: true` is part of the protocol, so the
-                                // engine owes the scenario a cleared field. The
-                                // ART session has no clear command; erase the
-                                // field's current text with real DEL key events
-                                // through the same input channel (host-injected,
-                                // then one type_text for the replacement text).
-                                let length = match selector {
-                                    Some(selector) => session
-                                        .tree()?
-                                        .find_one(selector)
-                                        .map(|node| node.text.chars().count())
-                                        .unwrap_or(0),
-                                    None => 0,
-                                };
-                                // A field can hold more characters than its
-                                // on-screen text if the probe truncates; a small
-                                // margin avoids a leftover tail.
-                                for _ in 0..length {
-                                    session.key("delete")?;
-                                }
+                                session.clear_text()?;
                             }
-                            session.type_text(text)?;
+                            if !text.is_empty() {
+                                session.type_text(text)?;
+                            }
                         }
                         self.action_result(previous, action.kind())
                     }
@@ -3587,10 +3587,7 @@ mod engine_tests {
     }
 
     #[test]
-    fn type_with_clear_erases_the_field_with_keys_before_typing() {
-        // `clear: true` is protocol, not a hint. The ART session has no clear
-        // command, so the engine must erase the field with real DEL key events
-        // through the same input channel before typing the replacement.
+    fn type_with_clear_clears_the_field_before_typing() {
         let dir = artifacts("clear");
         let fake = FakeSession::live_with_type();
         let calls = fake.calls();
@@ -3600,7 +3597,6 @@ mod engine_tests {
             id: Some("count".to_string()),
             ..Selector::default()
         };
-        // The fake's count node reads "0": exactly one character to erase.
         backend
             .input(&InputAction::Type {
                 selector: Some(selector.clone()),
@@ -3610,24 +3606,20 @@ mod engine_tests {
             .expect("type with clear");
         {
             let calls = calls.lock().unwrap();
-            let deletes: Vec<usize> = calls
+            let clear = calls
                 .iter()
-                .enumerate()
-                .filter(|(_, call)| *call == "key(delete)")
-                .map(|(index, _)| index)
-                .collect();
+                .position(|call| call == "clear_text")
+                .expect("clear must use the guest clear command");
             let typed = calls
                 .iter()
                 .position(|call| call == "type_text(7)")
                 .expect("the replacement text is typed");
-            assert_eq!(
-                deletes.len(),
-                1,
-                "one DEL per existing character: {calls:?}"
+            assert!(clear < typed, "clear must precede typing: {calls:?}");
+            assert!(
+                !calls.iter().any(|call| call.starts_with("key(")),
+                "clear must not fall back to key events: {calls:?}"
             );
-            assert!(deletes[0] < typed, "clear must precede typing: {calls:?}");
         }
-        // Negative control: without clear, no DEL is sent.
         backend
             .input(&InputAction::Type {
                 selector: Some(selector),
@@ -3637,9 +3629,9 @@ mod engine_tests {
             .expect("type without clear");
         let calls = calls.lock().unwrap();
         assert_eq!(
-            calls.iter().filter(|call| *call == "key(delete)").count(),
+            calls.iter().filter(|call| *call == "clear_text").count(),
             1,
-            "clear: false must not delete anything: {calls:?}"
+            "clear: false must not clear anything: {calls:?}"
         );
         assert!(calls.iter().any(|call| call == "type_text(8)"));
     }

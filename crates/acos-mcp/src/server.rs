@@ -704,8 +704,30 @@ fn parse_call_budget(args: &Value) -> Result<ResourceBudget, (String, String)> {
 
 fn validate_call_arguments(tool: &str, args: &Value) -> Result<(), (String, String)> {
     parse_call_budget(args)?;
-    if tool == "acos_text" && args.get("text").and_then(Value::as_str) == Some("") {
-        return Err(("text".to_string(), "must not be empty".to_string()));
+    if tool == "acos_text" {
+        let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
+        let from_file = args.get("from_file").and_then(Value::as_str);
+        if from_file.is_some() && args.get("text").is_some() {
+            return Err((
+                "from_file".to_string(),
+                "cannot be combined with `text`".to_string(),
+            ));
+        }
+        if from_file.is_some() && clear {
+            return Err((
+                "from_file".to_string(),
+                "cannot be combined with `clear`".to_string(),
+            ));
+        }
+        if args.get("from_file").is_some() && from_file.is_none() {
+            return Err(("from_file".to_string(), "must be a string".to_string()));
+        }
+        if from_file == Some("") {
+            return Err(("from_file".to_string(), "must not be empty".to_string()));
+        }
+        if !clear && args.get("text").and_then(Value::as_str) == Some("") {
+            return Err(("text".to_string(), "must not be empty".to_string()));
+        }
     }
     if tool == "acos_action" {
         if let Some(action) = args.get("action") {
