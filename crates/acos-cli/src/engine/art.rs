@@ -9178,7 +9178,9 @@ pub(crate) mod tests {
         std::env::set_var("ACOS_ART_BIN", &script);
         std::env::set_var("ACOS_ART_DATA", &data);
         let error = ArtSession::start(&apk, &dir).err().expect("startup fails");
-        assert!(error.to_string().contains("ART_CRASH"), "{error}");
+        assert!(error.to_string().contains("APP_CRASHED"), "{error}");
+        let details = error.to_protocol_error().details.expect("details");
+        assert_eq!(details["art_code"], serde_json::json!("ART_CRASH"));
         let sessions = data.join("session-data");
         let leftovers: Vec<_> = std::fs::read_dir(&sessions)
             .map(|rd| rd.flatten().map(|e| e.file_name()).collect())
