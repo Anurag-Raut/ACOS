@@ -987,6 +987,26 @@ impl Action {
     }
 }
 
+/// Named diff mode for an input action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ActionDiffMode {
+    /// Bounded summary.
+    Summary,
+    /// Complete diff.
+    Full,
+}
+
+/// `diff` argument for an input action: boolean or named mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ActionDiff {
+    /// Boolean form: false disables, true selects the full diff.
+    Bool(bool),
+    /// Named form: `"summary"` or `"full"`.
+    Mode(ActionDiffMode),
+}
+
 /// `action`: deliver one input action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ActionRequest {
@@ -1002,10 +1022,13 @@ pub struct ActionRequest {
     pub settle_timeout_ms: Option<u64>,
     /// Include the settled tree diff (`changes`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub diff: Option<bool>,
+    pub diff: Option<ActionDiff>,
     /// Fail when the settled frame did not change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect_change: Option<bool>,
+    /// Return the pre-lean verbose blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verbose: Option<bool>,
 }
 
 /// `action` result.
@@ -1117,6 +1140,9 @@ pub struct ResetRequest {
     pub base: RequestBase,
     /// What to reset.
     pub scope: ResetScope,
+    /// Return the pre-lean verbose blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verbose: Option<bool>,
 }
 
 /// `reset` result.

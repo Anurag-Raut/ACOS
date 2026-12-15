@@ -712,7 +712,8 @@ fn validate_call_arguments(tool: &str, args: &Value) -> Result<(), (String, Stri
     parse_call_budget(args)?;
     if tool == "acos_text" {
         let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
-        let from_file = args.get("from_file").and_then(Value::as_str);
+        let from_file_arg = args.get("from_file").filter(|value| !value.is_null());
+        let from_file = from_file_arg.and_then(Value::as_str);
         if from_file.is_some() && args.get("text").is_some() {
             return Err((
                 "from_file".to_string(),
@@ -725,7 +726,7 @@ fn validate_call_arguments(tool: &str, args: &Value) -> Result<(), (String, Stri
                 "cannot be combined with `clear`".to_string(),
             ));
         }
-        if args.get("from_file").is_some() && from_file.is_none() {
+        if from_file_arg.is_some() && from_file.is_none() {
             return Err(("from_file".to_string(), "must be a string".to_string()));
         }
         if from_file == Some("") {
@@ -794,6 +795,9 @@ fn invalid_call_argument_envelope(args: &Value, field: &str, reason: &str) -> En
         .with_hint(if field == "text" || field == "action.text" {
             "Pass the characters to type as a non-empty string. To delete characters, use acos_key \
              delete; to replace a field's contents, use a scenario `type: {clear: true}` step."
+        } else if field == "from_file" {
+            "Pass `from_file` as a non-empty file path string under ACOS_ALLOWED_ROOTS, or omit it; \
+             `from_file` cannot be combined with `text` or `clear`."
         } else {
             "Budget and timeout arguments are positive integers: raise wall_ms/memory_mib/cpu_ms/\
              settle_timeout_ms above 0, or omit the field to use the engine default. Zero is \
@@ -1381,6 +1385,32 @@ mod tests {
 
     /// FB2c item 5: the MCP server inlines an image only when it lives under one
     /// of its allowed roots; a symlink out of a root and a file elsewhere are refused.
+    #[test]
+    fn from_file_validation_uses_a_from_file_hint_and_treats_null_as_omitted() {
+        assert!(
+            validate_call_arguments("acos_text", &json!({"from_file": null, "text": "ok"}))
+                .is_ok()
+        );
+        for args in [
+            json!({"from_file": ""}),
+            json!({"from_file": "/a", "text": "b"}),
+            json!({"from_file": "/a", "clear": true}),
+        ] {
+            let (field, reason) =
+                validate_call_arguments("acos_text", &args).expect_err("invalid from_file");
+            assert_eq!(field, "from_file");
+            let envelope = invalid_call_argument_envelope(
+                &json!({"base": {"request_id": "r"}}),
+                &field,
+                &reason,
+            );
+            let value = serde_json::to_value(&envelope).unwrap();
+            let hint = value["error"]["hint"].as_str().unwrap_or_default();
+            assert!(hint.contains("from_file"), "{hint}");
+            assert!(!hint.contains("Budget and timeout"), "{hint}");
+        }
+    }
+
     #[test]
     fn a_screenshot_is_inlined_only_from_an_allowed_root() {
         let dir = std::env::temp_dir().join(format!("acos-roots-{}", std::process::id()));
