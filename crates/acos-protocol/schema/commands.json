@@ -294,6 +294,40 @@
             }
           ],
           "description": "Identity fields."
+        },
+        "diff": {
+          "description": "Include the settled tree diff (`changes`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "expect_change": {
+          "description": "Fail when the settled frame did not change.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "settle": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StepSettle"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Settle rule for the action's frame."
+        },
+        "settle_timeout_ms": {
+          "description": "Bound for the action's settle wait in milliseconds.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [

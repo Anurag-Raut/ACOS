@@ -187,7 +187,17 @@ for line in sys.stdin:
         print(json.dumps(frame("tap", settle=settle, include_tree=not omit_tree)), flush=True)
     elif cmd == "swipe":
         state["swipes"] += 1
-        print(json.dumps(frame("swipe", settle=settle, include_tree=True)), flush=True)
+        reply = frame("swipe", settle=settle, include_tree=True)
+        if os.path.exists(os.path.join(out, "swipe_timeout")):
+            reply["settle"] = {
+                "mode": settle,
+                "settled": False,
+                "bound": "timeout",
+                "reason": "newer-store",
+                "first_change_ms": 442,
+                "pixels_changed": True,
+            }
+        print(json.dumps(reply), flush=True)
     elif cmd == "type_text":
         if os.path.exists(os.path.join(out, "fail_input_unavailable")):
             print(json.dumps({
@@ -659,6 +669,37 @@ fn swipe_until_allows_content_settle_and_rejects_fast() {
         &after[before..]
     );
 
+    let _ = conn.call("acos_destroy", json!({"base": b}));
+}
+
+#[test]
+fn swipe_strict_settle_timeout_is_not_a_pass_on_the_live_channel() {
+    let daemon = Daemon::start_fake("swipe-timeout");
+    let mut conn = daemon.connect(120);
+    let b = base("s_swipe_timeout");
+
+    let launch = conn.call("acos_launch", json!({"base": b, "apk": daemon.fake_apk()}));
+    assert_eq!(launch["ok"], json!(true), "{launch:#?}");
+    let tree = conn.call("acos_observe_tree", json!({"base": b}));
+    assert_eq!(tree["ok"], json!(true), "{tree:#?}");
+    std::fs::write(daemon.art_home.join("swipe_timeout"), b"1").unwrap();
+    let swipe = conn.call(
+        "acos_swipe",
+        json!({"base": b, "direction": "up", "settle": "strict", "settle_timeout_ms": 3000}),
+    );
+    assert_eq!(swipe["status"], json!("timeout"), "{swipe:#?}");
+    assert_eq!(swipe["error"]["code"], json!("TIMEOUT"), "{swipe:#?}");
+    let details = &swipe["error"]["details"];
+    assert_eq!(details["reason"], json!("settle_timeout"), "{swipe:#?}");
+    assert_eq!(details["handled"], json!(true), "{swipe:#?}");
+    assert!(details["state_changed"].is_boolean(), "{swipe:#?}");
+    assert_eq!(details["first_change_ms"], json!(442), "{swipe:#?}");
+    assert!(details["acks"].is_array(), "{swipe:#?}");
+    assert!(details["delivery"]["state_changed"].is_boolean(), "{swipe:#?}");
+    assert!(swipe["error"]["hint"]
+        .as_str()
+        .unwrap()
+        .contains("settle: \"content\""));
     let _ = conn.call("acos_destroy", json!({"base": b}));
 }
 

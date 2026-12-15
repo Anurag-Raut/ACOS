@@ -564,6 +564,17 @@ pub enum InputAction {
         /// Explicit y.
         y: Option<i32>,
     },
+    /// Long-press a selector or point.
+    LongPress {
+        /// Target selector.
+        selector: Option<Selector>,
+        /// Explicit x.
+        x: Option<i32>,
+        /// Explicit y.
+        y: Option<i32>,
+        /// Hold duration in milliseconds.
+        duration_ms: u64,
+    },
     /// Swipe/scroll with a real touch gesture.
     ///
     /// The engine publishes `DOWN`, interpolated `MOVE`s and `UP` on the live
@@ -601,6 +612,7 @@ impl InputAction {
     pub const fn kind(&self) -> &'static str {
         match self {
             InputAction::Tap { .. } => "tap",
+            InputAction::LongPress { .. } => "long_press",
             InputAction::Swipe { .. } => "swipe",
             InputAction::Type { .. } => "type",
             InputAction::Key(_) => "key",
