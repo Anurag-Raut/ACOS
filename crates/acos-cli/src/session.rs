@@ -213,14 +213,34 @@ pub struct ObserveArgs {
     pub json: bool,
 }
 
+fn observe_flag_conflict(
+    frame: bool,
+    tree: bool,
+    text: bool,
+    full: bool,
+) -> Option<(&'static str, &'static str)> {
+    if frame && (tree || text) {
+        return Some(("`--frame` cannot be combined with `--tree`/`--text`", "frame"));
+    }
+    if full && text {
+        return Some((
+            "`--full` cannot be combined with `--text`; text renders the compact visible page",
+            "full",
+        ));
+    }
+    None
+}
+
 /// Run `acos observe`.
 pub fn observe(args: ObserveArgs) -> ExitCode {
-    if args.frame && (args.tree || args.text) {
+    if let Some((message, field)) =
+        observe_flag_conflict(args.frame, args.tree, args.text, args.full)
+    {
         let envelope = fail(
             &new_request_id(),
             ErrorCode::InvalidArgument,
-            "`--frame` cannot be combined with `--tree`/`--text`",
-            json!({"field": "frame"}),
+            message,
+            json!({"field": field}),
         );
         return emit(&envelope, args.json);
     }
@@ -1159,6 +1179,17 @@ fn session_status(args: SessionCmdArgs) -> ExitCode {
 }
 
 fn session_observe(args: SessionObserveArgs) -> ExitCode {
+    if let Some((message, field)) =
+        observe_flag_conflict(args.frame, args.tree, args.text, args.full)
+    {
+        let envelope = fail(
+            &new_request_id(),
+            ErrorCode::InvalidArgument,
+            message,
+            json!({"field": field}),
+        );
+        return emit(&envelope, args.json);
+    }
     let tool = if args.tree || args.text {
         "acos_observe_tree"
     } else {
@@ -1837,5 +1868,16 @@ mod tests {
         assert_eq!(payload["mime_type"], "application/pdf");
         assert_eq!(payload["writable"], true);
         assert_eq!(payload["capture_seq"], 5);
+    }
+
+    #[test]
+    fn observe_rejects_full_with_text_and_frame_with_tree() {
+        let frame_tree = observe_flag_conflict(true, true, false, false).expect("frame/tree");
+        assert_eq!(frame_tree.1, "frame");
+        let full_text = observe_flag_conflict(false, true, true, true).expect("full/text");
+        assert_eq!(full_text.1, "full");
+        assert!(full_text.0.contains("--full"));
+        assert!(observe_flag_conflict(false, true, true, false).is_none());
+        assert!(observe_flag_conflict(false, true, false, true).is_none());
     }
 }

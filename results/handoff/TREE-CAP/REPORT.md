@@ -35,6 +35,15 @@ Branch: `v080/tree-cap`. Fixes v0.8.0 PR1 ("Tree cap"): A1, A3, A4 from
 | 3 | Text/tree pagination diverged; RN and CLI text rendered raw tree | `shape_result_tree`, full-tree conversion and `shrink_tree_page` regenerate `result.text`, `text_node_count` and `text_next_cursor` from the final compact page. Legacy RN text and standalone CLI text now render from the compact page too. Test `text_is_regenerated_from_final_compact_page_after_shaping_and_shrink` verifies line count/text/cursor after shaping and after byte-cap shrinking. |
 | 4 | Public docs suppressed | Restored short `///` field docs on `TreeShapeOptions` and `ShapedTree`; removed `#[allow(missing_docs)]`. |
 
+### Review round 4 fixes
+
+| # | Finding | Fix |
+|---|---|---|
+| 1 | Oversized RN/Flutter compact array pages falsely reported completion and skipped due cursor 0 | Added internal `tree_compact` / `tree_cursor` result markers alongside `tree_shaped`: compact arrays are no longer re-compacted, full arrays still convert with `max_nodes`; `tree_page_len` and `shrink_tree_page` now handle compact array pages using the original `tree_node_count` total and advancing `tree_cursor`/`tree_next_cursor` correctly. Regression `capped_shaped_array_page_shrinks_and_pages_all_nodes` uses 100 array nodes with 500-byte labels, goes through `enforce_cap(MAX_REPLY_BYTES)`, and pages all 100 (and 60 under `max_nodes:60`) with no gaps/repeats and honest completeness. |
+| 2 | ART `result.node_count` stale after full-tree conversion | Both `tree_node_count` and existing `node_count` now update from the same capped total during conversion and shrinking; covered by `oversized_full_tree_respects_max_nodes_and_marks_incomplete` and live Gaten `full:true, max_nodes:1` (`node_count:1`, `tree_node_count:1`). |
+| 3 | Text consistency: MCP string bound cut text; CLI `--full --text` mismatch | MCP `tool_result` now shrinks the compact page before string bounding (`shrink_tree_page_for_text_cap`), regenerating text/cursor; `/result/text` is exempt from string middle-cutting and page shrinks keep text lines aligned with tree nodes. `final_mcp_reply_shrinks_text_pages_and_strips_internal_markers` proves final serialized reply keeps `text` ≤ cap, line count == page nodes, cursor sync, no marker leak. CLI rejects `--full` with `--text` as `INVALID_ARGUMENT` in both `observe` and `session observe`, covered by unit test. |
+| 4 | `tree_shaped` leaked to public replies | Added `strip_internal_reply_markers` removing `tree_shaped`, `tree_compact`, `tree_cursor`; called at final MCP `tool_result` and CLI `prepare_reply`/`print_json` boundary, leaving markers only on the daemon→client hop. Covered by reply and CLI tests plus Gaten `markers: []`. |
+
 ## Gaten Settings MCP repro (built `acos-mcp`, real ART)
 
 Before (v0.7.0, from verdicts): Settings `acos_observe_tree {settle:"content", max_nodes:60}`
@@ -72,11 +81,12 @@ release benchmark), so treat these as same-profile before/after evidence only.
 | Test | Result |
 |---|---|
 | `cargo test -p acos-protocol` | pass (full crate incl. schemas and scenarios) |
-| `cargo test -p acos-cli --bin acos` | pass (349) |
+| `cargo test -p acos-cli --bin acos` | pass (357) |
 | `cargo test -p acos-verify --lib` | pass (224) |
-| `cargo test -p acos-mcp --lib` | pass (104) |
+| `cargo test -p acos-mcp --lib` | pass (105) |
 | `cargo test -p acos-mcp --test docs --test guide --test documentation_args --test compact_reply` | pass |
 | `ACOS_BIN=$PWD/.cache/target/debug/acos cargo test -p acos-mcp --test e2e` | pass |
+| `acos observe --full --text --json` | `status:error`, `INVALID_ARGUMENT` as required |
 | Full `cargo test -p acos-mcp` | lib + args/art_default/bounded/compact_reply/docs/documentation_args/e2e/fb5 pass; `flutter_session` blocked by missing `.cache/flutter-1` prereq in this worktree (environmental) |
 | `cargo test -p acos-services --test modules_doc` | pass |
 | `scenarios/tree-cap.yaml` (fixture sanity check, 120 non-text views before 3 visible text nodes) | pass |
