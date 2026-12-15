@@ -123,6 +123,8 @@ pub struct CallContext {
     pub cancel: CancelToken,
     /// Hard wall-clock deadline for the call.
     pub deadline: Instant,
+    /// Effective configured wall-clock budget for the call, in milliseconds.
+    pub wall_budget_ms: u64,
     /// Declared resource budget from `base.budget`.
     pub budget: ResourceBudget,
     /// Canonical allowed path roots.
@@ -1170,9 +1172,7 @@ fn run_error_envelope(
             format!(
                 "`acos {}` exceeded its wall-clock budget of {} ms",
                 command.as_str(),
-                ctx.deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis()
+                ctx.wall_budget_ms
             ),
         ),
         RunError::Cancelled => (
@@ -1438,6 +1438,25 @@ mod tests {
         assert_ne!(error.hint, acos_protocol::NO_FRAME_TASK_FINISHED_HINT);
     }
 
+    #[test]
+    fn timeout_message_reports_the_configured_budget_not_remaining_time() {
+        let ctx = CallContext {
+            cancel: crate::CancelToken::new(),
+            deadline: Instant::now(),
+            wall_budget_ms: 4321,
+            budget: ResourceBudget::default(),
+            allowed_roots: Vec::new(),
+            artifacts_dir: PathBuf::from("."),
+            max_arg_chars: 4096,
+            max_output_bytes: 4096,
+        };
+        let envelope = run_error_envelope("req_timeout_budget", CommandName::Verify, RunError::Timeout, &ctx);
+        let error = envelope.error().expect("timeout envelope");
+        assert_eq!(error.code, ErrorCode::Timeout);
+        assert!(error.message.contains("4321 ms"), "{}", error.message);
+        assert!(!error.message.contains("0 ms"), "{}", error.message);
+    }
+
     /// FB4: the MCP `acos_verify` tool runs the CLI, so the run-owns-its-dir
     /// rule and its explicit `--overwrite` opt-in must be relayed verbatim. A
     /// fake binary records the argv it receives.
@@ -1476,6 +1495,7 @@ mod tests {
         let ctx = CallContext {
             cancel: crate::CancelToken::new(),
             deadline: Instant::now() + Duration::from_secs(10),
+            wall_budget_ms: 10_000,
             budget: ResourceBudget::default(),
             allowed_roots: vec![dir.clone()],
             artifacts_dir: dir.clone(),
