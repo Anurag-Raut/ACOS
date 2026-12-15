@@ -85,3 +85,31 @@ omits `changes`, `verbose:true` keeps the full `target.hit.node` and
 - The full `acos-protocol` scenario test skips four fixture-gated scenarios in
   this worktree because `modal-forward.apk` is not part of the shared fixture
   build; the four named regression scenarios all ran and passed.
+
+## Merge update (settle-input + webview-settings + small-fixes)
+
+Merged `origin/release/0.8.0` again (`e18b3bc2d`) into the branch. The
+`serve.rs` conflict was resolved by keeping the settle-input `check_expect_change`
+call on swipe (inside the branch's `until`/plain-swipe structure), its
+`state_changed`/settle-timeout delivery evidence, and the small-fixes `logs`
+`matched` field, with the lean `target`/`settle`/`timing` shaping applied on top.
+The branch's `long_press` integration now uses the same `DiffMode` parsing as the
+other input verbs, so its `changes` reply follows the compact default and
+`diff:"full"` opt-in. `docs/MCP.md` was regenerated from the merged descriptors.
+
+Final merged verification:
+
+| Check | Result |
+|---|---|
+| `cargo test -p acos-cli --bin acos` | 384 passed |
+| `cargo test -p acos-mcp --lib` | 107 passed |
+| `cargo test -p acos-mcp --test docs --test guide --test documentation_args` | passed |
+| `cargo test -p acos-protocol` (`ACOS_ALLOW_ART_SKIP=1`, 12 fixture-gated skips) | passed |
+| `cargo test -p acos-mcp --test lean_replies -- --ignored` (real ART, counter + Gaten) | 2 passed |
+| `scenarios/counter.yaml` | pass |
+| `scenarios/form-validation.yaml` | pass |
+| `scenarios/a11y-probe.yaml` | pass |
+| `scenarios/long-press.yaml` | pass |
+| `scenarios/negative/settle-timeout-delivery.yaml` | timeout / `TIMEOUT` as expected |
+| `cargo test -p acos-services --test modules_doc` | passed |
+| `tools/verify/check-layout.sh` | ok |
