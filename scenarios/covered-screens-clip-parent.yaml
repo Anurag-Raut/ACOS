@@ -1,0 +1,21 @@
+version: 1
+name: covered-screens-clip-parent
+description: >-
+  A cover inside an ancestor clipped to a rounded outline does not hide a node
+  behind the clipped corner.
+app: fixtures/build/apps/covered-screens.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 512, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.coveredscreens/.MainActivity
+      clear_state: true
+      extras:
+        mode: clip-parent
+  - assert_visible:
+      selector: {text: {exact: "Corner target"}}

@@ -1,0 +1,23 @@
+version: 1
+name: negative-covered-screens-stacked-close-state
+description: >-
+  Two stacked screens both contain Close; assert_state visible:false must fail
+  because a visible Close is on top even though an occluded Close appears first.
+app: fixtures/build/apps/covered-screens.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 512, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.coveredscreens/.MainActivity
+      clear_state: true
+      extras:
+        mode: stacked
+  - assert_state:
+      selector: {text: {exact: "Close"}}
+      visible: false

@@ -1,0 +1,23 @@
+version: 1
+name: covered-screens-rounded-card
+description: >-
+  A rounded OPAQUE-reporting RN-style drawable does not hide a node behind its
+  transparent corner.
+app: fixtures/build/apps/covered-screens.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 512, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.coveredscreens/.MainActivity
+      clear_state: true
+      extras:
+        mode: rounded-card
+  - assert_visible:
+      selector: {text: {exact: "Corner target"}}
+  - assert_visible:
+      selector: {text: {exact: "Rounded card"}}
