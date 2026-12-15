@@ -105,6 +105,7 @@ import benchlib  # noqa: E402  (stats, host gate, provenance, scope denominators
 
 SUITE_DIR = ROOT / "scenarios/suite"
 INDEX = SUITE_DIR / "INDEX.yaml"
+FROZEN_INPUTS = SUITE_DIR / "frozen-inputs.json"
 BENCH_DIR = ROOT / "results/bench"
 DEFAULT_ARTIFACT_DIR = ROOT / ".cache/w30-suite"
 LEGACY_BAR = benchlib.LEGACY_DERIVED_BAR
@@ -125,7 +126,7 @@ def parse_args(argv):
             "out": None, "host_gate": True, "timeout": 180, "mem": "8G",
             "keep_artifacts": False, "artifacts": str(DEFAULT_ARTIFACT_DIR),
             "sampler": str(ROOT / "tools/bench/benchlib.py"), "concurrency": 1,
-            "interval": benchlib.MEMORY_SAMPLE_MS / 1000.0}
+            "interval": benchlib.MEMORY_SAMPLE_MS / 1000.0, "frozen": False}
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -142,6 +143,8 @@ def parse_args(argv):
         elif a in ("--inputs", "--freeze-inputs"):
             i += 1
             opts[a] = Path(argv[i])
+        elif a == "--frozen":
+            opts["frozen"] = True
         elif a == "--out":
             i += 1; opts["out"] = argv[i]
         elif a == "--timeout":
@@ -162,7 +165,8 @@ def parse_args(argv):
             print("run-suite.sh [--rounds N] [--concurrency N] [--only T01,T02] "
                   "[--acos PATH] [--acos-art PATH] [--out FILE] [--timeout S] "
                   "[--mem 8G] [--artifacts DIR] [--sampler PATH] [--interval S] "
-                  "[--no-host-gate] [--keep-artifacts] [--inputs FILE | --freeze-inputs FILE]")
+                  "[--no-host-gate] [--keep-artifacts] "
+                  "[--inputs FILE | --freeze-inputs FILE | --frozen]")
             raise SystemExit(0)
         else:
             die(f"unknown argument {a!r}")
@@ -534,8 +538,11 @@ def main():
     tasks = index.get("tasks", [])
     if not tasks:
         die("empty task index")
-    if "--freeze-inputs" in opts and ("--inputs" in opts or opts["only"] is not None):
+    if "--freeze-inputs" in opts and ("--inputs" in opts or opts["frozen"]
+                                      or opts["only"] is not None):
         die("freeze the whole suite separately before selecting tasks")
+    if opts["frozen"] and "--inputs" in opts:
+        die("--frozen and --inputs are mutually exclusive")
     if opts["only"] is not None:
         if not opts["only"] or opts["only"] - {t["id"] for t in tasks}:
             die("empty or unknown task selection")
@@ -560,9 +567,10 @@ def main():
         except OSError as error:
             die(f"cannot freeze inputs: {error}")
         return
-    if "--inputs" in opts:
+    frozen_path = FROZEN_INPUTS if opts["frozen"] else opts.get("--inputs")
+    if frozen_path is not None:
         try:
-            frozen = json.loads(opts["--inputs"].read_text())
+            frozen = json.loads(frozen_path.read_text())
         except (OSError, ValueError) as error:
             die(f"cannot read frozen inputs: {error}")
         if not isinstance(frozen, dict):
@@ -807,7 +815,7 @@ def main():
     gate_reasons = []
     if opts["only"] is not None or not active:
         gate_reasons.append("full suite required")
-    if "--inputs" not in opts:
+    if "--inputs" not in opts and not opts["frozen"]:
         gate_reasons.append("frozen inputs required")
     if not gate or not provenance["verdict_eligible"]:
         gate_reasons.append("eligible release build and host gate required")
@@ -818,8 +826,8 @@ def main():
         gate_reasons.append("missing throughput or host cross-check")
     if opts["concurrency"] != 10:
         gate_reasons.append("N=%d (gate requires N=10)" % opts["concurrency"])
-    if opts["rounds"] < 3:
-        gate_reasons.append("rounds=%d (gate requires 3)" % opts["rounds"])
+    if opts["rounds"] != 3:
+        gate_reasons.append("rounds=%d (gate requires exactly 3)" % opts["rounds"])
     if contaminated:
         gate_reasons.append("host gate failed")
     if not scope_check["ok"]:
