@@ -634,6 +634,7 @@ impl SessionRecorder {
                 last_seq: None,
             }),
         });
+        let shared_wait = Arc::clone(&shared);
         let job = RecordingJob {
             id: recording_id.clone(),
             session_id: session_id.to_string(),
@@ -668,16 +669,60 @@ impl SessionRecorder {
         });
         self.auto_pending = false;
         self.auto_error = None;
+        let first_frame_deadline = Instant::now() + Duration::from_secs(5);
+        let (first_frames, first_width, first_height) = loop {
+            let (frames, width, height) = {
+                let snapshot = shared_wait
+                    .snapshot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                (snapshot.frames, snapshot.width, snapshot.height)
+            };
+            if frames > 0 {
+                break (frames, width, height);
+            }
+            let finished = self
+                .active
+                .as_ref()
+                .and_then(|active| active.join.as_ref())
+                .is_some_and(JoinHandle::is_finished);
+            if finished || Instant::now() >= first_frame_deadline {
+                if let Some(mut active) = self.active.take() {
+                    active.shared.cancel.store(true, Ordering::Release);
+                    active.shared.stop.store(true, Ordering::Release);
+                    if let Some(join) = active.join.take() {
+                        let _ = join.join();
+                    }
+                }
+                return Err(BackendError::Failed {
+                    code: ErrorCode::Timeout,
+                    detail: format!(
+                        "record start: no frame arrived from the live-view stream within 5 s ({}); the recording did not capture the screen",
+                        abs_dir.display()
+                    ),
+                });
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let first_duration_ms = started.elapsed().as_millis() as u64;
+        let first_fps = if first_duration_ms > 0 {
+            round3(first_frames as f64 * 1000.0 / first_duration_ms as f64)
+        } else {
+            0.0
+        };
         Ok(json!({
             "recording_id": recording_id,
             "active": true,
             "session_id": session_id,
-            "frames": 0,
+            "frames": first_frames,
             "dropped": 0,
-            "duration_ms": 0,
-            "fps": 0.0,
-            "actual_fps": 0.0,
+            "duration_ms": first_duration_ms,
+            "fps": first_fps,
+            "actual_fps": first_fps,
             "variable_frame_rate": true,
+            "bytes": 0,
+            "width": first_width,
+            "height": first_height,
             "format": options.format.as_str(),
             "requested": options.to_json(),
             "stream": {
@@ -823,13 +868,26 @@ impl RecordingJob {
         let mut height: u32 = 0;
         let mut stop_reason = "stream_closed";
         let mut stream_error: Option<String> = None;
+        let mut stopping = false;
+        let mut drain_deadline: Option<Instant> = None;
         loop {
             let elapsed_ms = self.started.elapsed().as_millis() as u64;
-            if self.shared.stop.load(Ordering::Acquire) {
-                stop_reason = "stopped";
-                break;
+            if self.shared.stop.load(Ordering::Acquire) && !stopping {
+                if self.shared.cancel.load(Ordering::Acquire) {
+                    stop_reason = "stopped";
+                    break;
+                }
+                stopping = true;
+                drain_deadline = Some(Instant::now() + Duration::from_millis(300));
             }
-            if let Some(reason) = limit_reason(
+            if stopping {
+                if self.shared.cancel.load(Ordering::Acquire)
+                    || drain_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    stop_reason = "stopped";
+                    break;
+                }
+            } else if let Some(reason) = limit_reason(
                 elapsed_ms,
                 frames.len() as u64,
                 bytes_written,
@@ -839,11 +897,22 @@ impl RecordingJob {
                 stop_reason = reason;
                 break;
             }
-            let message = match reader.read_until(Instant::now() + Duration::from_millis(50)) {
+            let read_wait = if stopping {
+                Duration::from_millis(120)
+            } else {
+                Duration::from_millis(50)
+            };
+            let message = match reader.read_until(Instant::now() + read_wait) {
                 Ok(Some(message)) => message,
-                Ok(None) => continue,
+                Ok(None) => {
+                    if stopping {
+                        stop_reason = "stopped";
+                        break;
+                    }
+                    continue;
+                }
                 Err(error) => {
-                    if self.shared.stop.load(Ordering::Acquire) {
+                    if stopping || self.shared.stop.load(Ordering::Acquire) {
                         stop_reason = "stopped";
                     } else {
                         stop_reason = "stream_closed";
@@ -1854,7 +1923,10 @@ exec sleep 30"#,
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn fake_producer(socket: &Path, frames: Vec<(u64, Vec<u8>)>) -> std::thread::JoinHandle<()> {
+    fn fake_producer(
+        socket: &Path,
+        frames: Vec<(u64, Vec<u8>, u64)>,
+    ) -> std::thread::JoinHandle<()> {
         use std::io::BufRead;
         let listener = std::os::unix::net::UnixListener::bind(socket).expect("bind producer");
         std::thread::spawn(move || {
@@ -1876,7 +1948,10 @@ exec sleep 30"#,
                     hello.to_string().as_bytes(),
                 ))
                 .expect("write hello");
-            for (seq, image) in frames {
+            for (seq, image, delay_ms) in frames {
+                if delay_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                }
                 let header = json!({
                     "seq": seq,
                     "generation": seq,
@@ -1893,17 +1968,72 @@ exec sleep 30"#,
                     .write_all(&acos_art::live_view::frame_message(TYPE_FRAME, &payload))
                     .expect("write frame");
                 writer.flush().expect("flush frame");
-                std::thread::sleep(Duration::from_millis(20));
             }
             std::thread::sleep(Duration::from_millis(300));
         })
     }
 
     #[test]
+    fn start_waits_for_first_frame_before_returning() {
+        let dir = test_dir("start-wait");
+        let socket = dir.join("view.sock");
+        let producer = fake_producer(&socket, vec![(1, vec![b'a'; 4], 150)]);
+        let artifacts = dir.join("artifacts");
+        let mut recorder = SessionRecorder::default();
+        let started = Instant::now();
+        let start = recorder
+            .start(
+                &json!({"action": "start", "format": "frames"}),
+                Some(&socket),
+                &artifacts,
+                "sess",
+            )
+            .expect("start waits for first frame");
+        assert!(
+            started.elapsed() >= Duration::from_millis(100),
+            "start returned before the delayed first frame: {:?}",
+            started.elapsed()
+        );
+        assert!(start["frames"].as_u64().unwrap_or(0) >= 1, "{start}");
+        let stop = recorder.stop().expect("stop");
+        assert_eq!(stop["frames"], 1, "{stop}");
+        producer.join().expect("producer");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_drains_frames_that_arrive_after_stop_request() {
+        let dir = test_dir("stop-drain");
+        let socket = dir.join("view.sock");
+        let producer = fake_producer(&socket, vec![(1, vec![b'a'; 4], 0), (2, vec![b'b'; 4], 40)]);
+        let artifacts = dir.join("artifacts");
+        let mut recorder = SessionRecorder::default();
+        recorder
+            .start(
+                &json!({"action": "start", "format": "frames"}),
+                Some(&socket),
+                &artifacts,
+                "sess",
+            )
+            .expect("start");
+        let stop = recorder.stop().expect("stop");
+        assert_eq!(
+            stop["frames"], 2,
+            "stop must drain queued/pending frames: {stop}"
+        );
+        assert_eq!(stop["stop_reason"], "stopped", "{stop}");
+        producer.join().expect("producer");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn dropped_does_not_count_a_frame_rejected_on_max_bytes() {
         let dir = test_dir("dropped");
         let socket = dir.join("view.sock");
-        let producer = fake_producer(&socket, vec![(5, vec![b'a'; 4]), (8, vec![b'b'; 100])]);
+        let producer = fake_producer(
+            &socket,
+            vec![(5, vec![b'a'; 4], 0), (8, vec![b'b'; 100], 20)],
+        );
         let artifacts = dir.join("artifacts");
         let mut recorder = SessionRecorder::default();
         recorder

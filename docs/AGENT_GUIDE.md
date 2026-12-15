@@ -96,8 +96,11 @@ frame size; a size change (for example a `FLAG_SECURE` placeholder or rotation)
 is an honest structured error while the PNG frames and manifest are kept (use
 `frames` or `mp4` for such recordings). `dropped` counts observed C1 `frame_seq`
 gaps between recorded frames; drops after the last received frame are not
-observable from the stream. Frames are never duplicated or padded to fake an
-fps. CLI:
+observable from the stream. A scenario `record: stop` reports its `frames` and
+`duration_ms` in the step evidence, fails on zero frames, and supports
+`expect: {min_frames: N, min_duration_ms: M}` alongside a JSON subset (so the
+scenario can prove the recording covered the interaction). Frames are never
+duplicated or padded to fake an fps. CLI:
 `acos session record start|stop|status [--session ID] [--format frames|apng|mp4]
 [--max-fps 10] [--scale 0.5] --json`; scenario steps:
 `record: {action: start, ...}` and `record: {action: stop}`.
@@ -602,7 +605,7 @@ A step is a **one-key map**. Valid keys:
 | `assert_screenshot` | `baseline`, `tolerance` (0..1), `region_masks` (display pixels) |
 | `assert_region` | `x`, `y`, `w`, `h` (**display pixels**) plus `equals_png` / `hash` / `min_distinct_colors` / `max_distinct_colors` |
 | `capture` | `name`, `format: png\|raw`, `fresh`, `settle` (`strict` default or `content`), `settle_timeout_ms` |
-| `record` | `action: start\|stop\|status`; `start` also takes `max_fps` (1..=30), `scale` (0.05..=1.0), `format: frames\|apng\|mp4`, `max_duration_ms`, `max_frames`, `max_bytes`; optional `expect` JSON subset |
+| `record` | `action: start\|stop\|status`; `start` also takes `max_fps` (1..=30), `scale` (0.05..=1.0), `format: frames\|apng\|mp4`, `max_duration_ms`, `max_frames`, `max_bytes`; optional `expect` JSON subset, plus `expect.min_frames` / `expect.min_duration_ms` lower bounds on `stop`. `stop` fails on 0 frames |
 | `reset` | `scope: task\|app\|data\|all` — `task` restarts the guest and keeps app data; `app`/`data`/`all` clear it |
 | `set_network` | `offline`, `rules[]` (`method`,`url`,`status`,`headers`,`body`,`delay_ms`,`times`) — unsupported on ART (`environment: false`; use `service_ctl` `network`) |
 | `set_permission` | `permission`, `state: grant\|deny\|revoke\|reset` — unsupported on ART (`environment: false`; use `service_ctl` `system.permissions`) |
@@ -1481,8 +1484,11 @@ Two session-specific hints worth memorising:
   `variable_frame_rate: true` are always reported; frames are never duplicated.
   One recording per session; bounded by `max_duration_ms` (default and maximum
   120000), `max_frames` (default and maximum 3600) and `max_bytes` (default and
-  maximum 256 MiB). APNG refuses mixed frame sizes with an honest structured
-  error and keeps the PNG frames and manifest. `dropped` counts observed C1
+  maximum 256 MiB). `start` waits for the initial captured frame (bounded 5 s)
+  and `stop` drains pending frames before finalising; a scenario `record: stop`
+  fails on 0 frames and asserts `expect.min_frames` / `expect.min_duration_ms`
+  when supplied. APNG refuses mixed frame sizes with an honest structured error
+  and keeps the PNG frames and manifest. `dropped` counts observed C1
   `frame_seq` gaps between recorded frames; drops after the last received frame
   are not observable from the stream. No recording attached means no live-view
   subscriber and zero added work on the frame path.
