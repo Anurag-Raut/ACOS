@@ -1217,6 +1217,15 @@ fn session_text(args: SessionTextArgs) -> ExitCode {
             return emit(&envelope, args.json);
         }
     };
+    if text.is_empty() {
+        let envelope = fail(
+            &new_request_id(),
+            ErrorCode::InvalidArgument,
+            "`text` must not be empty",
+            json!({"field": "text", "reason": "must not be empty"}),
+        );
+        return emit(&envelope, args.json);
+    }
     let daemon_args = json!({
         "base": daemon_base(&args.session),
         "text": text.clone(),

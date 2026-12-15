@@ -358,9 +358,10 @@ search flow no longer has to become a scenario. In four calls:
 * **No focus means no pass.** When the tree names no focused field and every
   delivered key event was acknowledged `finishInputEvent(handled) = false`, the
   call fails `INPUT_NOT_HANDLED` (`details.reason: "no_focused_field"`,
-  `details.acks`, `details.focused_node: null`, hint to tap the field first).
-  Partially handled key events (or a complete handled set) keep their measured
-  result.
+  `details.acks`, `details.focused_node`, and a hint to tap the field first; a
+  focused non-editable view is reported with `details.no_focused_editor: true`).
+  An empty `text` is `INVALID_ARGUMENT`. Partially handled key events (or a
+  complete handled set) keep their measured result.
 * **The tree proves it.** After `acos_text {"text": "kayou"}` on RefApp, the next
   tree carries `kayou` in the field and the result list (`19 results`, `歌謡`,
   `かよう`, ...). Assert on those texts (or in a scenario with
@@ -979,8 +980,9 @@ frame), so a `bounds` claim — an assertion's own `bounds` **or**
   * `type` with no focused field is stricter still: when the tree names no
     focused node and the ack list is complete, non-empty and every ack is
     unhandled, the step fails `INPUT_NOT_HANDLED` (`details.reason:
-    "no_focused_field"` with the acks, `focused_node: null` and a hint to tap
-    the field first) even without `expect_handled`. Partially handled input
+    "no_focused_field"` with the acks, `focused_node` and a hint to tap the
+    field first, and `details.no_focused_editor` when the focused view has no
+    editable connection) even without `expect_handled`. Partially handled input
     keeps its measured result.
 * A step that provokes no draw at all *and was handled* (or whose acks are
   unknown) cannot settle and ends as `TIMEOUT`
