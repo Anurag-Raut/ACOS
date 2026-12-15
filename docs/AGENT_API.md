@@ -1111,7 +1111,7 @@ A step is a **one-key map**. Valid keys:
 
 | step key | payload |
 |---|---|
-| `launch` | `activity` / `intent_action` / `data` / `extras` / `clear_state` |
+| `launch` | `activity` / `intent_action` / `data` / `extras` / `clear_state` / `app_files[]` (`path` data-relative, `host_path` under the allowed roots) |
 | `wait_for` | `selector`, `timeout_ms`, `require_visible` |
 | `tap` | `selector` or `x`+`y`, optional `timeout_ms`, `settle`, `settle_timeout_ms`, `expect_change` |
 | `long_press` | `selector` or `x`+`y`, `duration_ms` (default 600), `settle`, `settle_timeout_ms`, `expect_change` |
@@ -2289,6 +2289,7 @@ tools hold their state across `tools/call` requests:
 | `acos_key` | — | `{code}` |
 | `acos_swipe` | — | `{from,to,duration_ms}` |
 | `acos_logs` | — | guest log buffer |
+| `acos_files` | — | `push`/`pull`/`ls`/`rm`/`read` inside the app's private data directory |
 | `acos_status` | — | launched/stage/frames |
 | `acos_reset` | `reset` | recreate task state |
 | `acos_destroy` | `destroy` | drop the session |

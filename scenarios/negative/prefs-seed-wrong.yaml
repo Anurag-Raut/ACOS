@@ -1,0 +1,33 @@
+version: 1
+name: prefs-seed-wrong
+description: >-
+  Negative twin: the seed writes tally=7, so asserting a different value must
+  fail with ASSERTION_FAILED (the seed is visible to the app, not a place-holder).
+app: fixtures/build/apps/prefs-seed.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 1024
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.prefsseed/.MainActivity
+      clear_state: true
+      app_files:
+        - path: shared_prefs/refapp_lookup_tally.xml
+          host_path: ../../fixtures/app-files/refapp_lookup_tally.xml
+  - wait_for:
+      selector: {id: tally}
+      timeout_ms: 10000
+  - assert_text:
+      selector: {id: tally}
+      text: {exact: "Tally: 99"}
