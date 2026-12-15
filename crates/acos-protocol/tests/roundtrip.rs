@@ -908,6 +908,7 @@ fn scenario_all_steps_round_trip_json_and_yaml() {
         settle: None,
         idle_kill_seconds: None,
         settle_timeout_ms: None,
+        app_files: Vec::new(),
     }));
     steps.push(Step {
         wait_for: Some(WaitForStep {

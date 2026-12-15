@@ -971,6 +971,92 @@ impl ServeEngine {
                 )
             }
         };
+        let app_files: Vec<acos_protocol::AppFile> = match args.get("app_files") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => {
+                let mut out = Vec::with_capacity(items.len());
+                for (index, item) in items.iter().enumerate() {
+                    if !item.is_object() {
+                        return art_failure(
+                            request_id,
+                            Some(id),
+                            trust,
+                            ErrorCode::InvalidArgument,
+                            format!("app_files[{index}] must be an object with path and host_path"),
+                            json!({"field": format!("app_files[{index}]")}),
+                        );
+                    }
+                    for key in item.as_object().expect("object").keys() {
+                        if key != "path" && key != "host_path" {
+                            return art_failure(
+                                request_id,
+                                Some(id),
+                                trust,
+                                ErrorCode::InvalidArgument,
+                                format!("app_files[{index}] has unknown field `{key}`"),
+                                json!({"field": format!("app_files[{index}].{key}")}),
+                            );
+                        }
+                    }
+                    let (Some(path), Some(host_path)) = (
+                        item.get("path").and_then(Value::as_str),
+                        item.get("host_path").and_then(Value::as_str),
+                    ) else {
+                        return art_failure(
+                            request_id,
+                            Some(id),
+                            trust,
+                            ErrorCode::InvalidArgument,
+                            format!("app_files[{index}] needs string `path` and `host_path`"),
+                            json!({"field": format!("app_files[{index}]")}),
+                        );
+                    };
+                    match crate::engine::app_files::resolve_spec(path, host_path, &ctx.allowed_roots)
+                    {
+                        Ok(spec) => out.push(spec),
+                        Err(reason) => {
+                            return art_failure(
+                                request_id,
+                                Some(id),
+                                trust,
+                                ErrorCode::UnsafePath,
+                                format!("refusing app_files[{index}] `{path}`: {reason}"),
+                                json!({
+                                    "field": format!("app_files[{index}]"),
+                                    "path": path,
+                                    "host_path": host_path,
+                                    "allowed_roots": ctx.allowed_roots.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                                }),
+                            )
+                        }
+                    }
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                for (index, file) in out.iter().enumerate() {
+                    if !seen.insert(file.path.clone()) {
+                        return art_failure(
+                            request_id,
+                            Some(id),
+                            trust,
+                            ErrorCode::InvalidArgument,
+                            format!("duplicate app_files path `{}` at index {index}", file.path),
+                            json!({"field": format!("app_files[{index}].path")}),
+                        );
+                    }
+                }
+                out
+            }
+            Some(other) => {
+                return art_failure(
+                    request_id,
+                    Some(id),
+                    trust,
+                    ErrorCode::InvalidArgument,
+                    format!("app_files must be an array (got {})", json_kind(other)),
+                    json!({"field": "app_files"}),
+                )
+            }
+        };
         // MPROC7: the launcher's idle kill, launch-time like `extra_apks`.
         // `0` disables it. The same value the scenario launch step carries and
         // `acos-art launch --idle-kill-seconds` takes. An explicit JSON `null`
@@ -1225,6 +1311,11 @@ impl ServeEngine {
                     }
                     let task_finished = session.task_finished();
                     if replace || task_finished {
+                        if !app_files.is_empty() {
+                            if let Err(error) = seed_session_files(&session, &app_files) {
+                                return art_error(request_id, Some(id), held.trust, &error);
+                            }
+                        }
                         let mut task_args = args.clone();
                         if let Some(object) = task_args.as_object_mut() {
                             object.insert("scope".into(), json!("task"));
@@ -1249,6 +1340,21 @@ impl ServeEngine {
                             ),
                             Err(error) => art_error(request_id, Some(id), held.trust, &error),
                         };
+                    }
+                    if !app_files.is_empty() {
+                        return with_hint(
+                            art_failure(
+                                request_id,
+                                Some(id),
+                                held.trust,
+                                ErrorCode::InvalidArgument,
+                                "app_files is launch-time and this session already has a live guest",
+                                json!({"field": "app_files"}),
+                            ),
+                            "Use `acos_files {op: \"push\", restart_task: true}` to seed this live \
+                             session, or pass `replace: true` on acos_launch so the guest restarts \
+                             after seeding.",
+                        );
                     }
                     self.publish_live(id, &held, &session);
                     return match session.ensure_launch_tree(settle, pixels) {
@@ -1336,6 +1442,7 @@ impl ServeEngine {
             Some(id),
             &services,
             &launch_intent,
+            &app_files,
         ) {
             Ok(mut session) => {
                 let default_settle = if settle == "content" {
@@ -1704,6 +1811,7 @@ impl ServeEngine {
             // op are the session's own vocabulary; nothing is translated here.
             "acos_service_ctl" => service_ctl(&mut session, args),
             "acos_reset" => self.reset_guest(id, held, &mut session, args),
+            "acos_files" => files_verb(&session, args, allowed_roots),
             "acos_swipe" => swipe(&mut session, args),
             "acos_action" => action(&mut session, args),
             // NET2/NET4: the session's own network controls (the module wraps
@@ -1728,6 +1836,41 @@ impl ServeEngine {
                 let p3_t_outcome = m5_now_us();
                 let mut result = result;
                 result["session_id"] = json!(id);
+                if tool == "acos_files"
+                    && args.get("op").and_then(Value::as_str) == Some("push")
+                    && args.get("restart_task").and_then(Value::as_bool) == Some(true)
+                {
+                    let task_args = json!({"scope": "task"});
+                    if let Err(error) = self.reset_guest(id, held, &mut session, &task_args) {
+                        let protocol = error.to_protocol_error();
+                        let mut details = protocol
+                            .details
+                            .clone()
+                            .filter(Value::is_object)
+                            .unwrap_or_else(|| json!({}));
+                        details["files"] = result;
+                        return art_error(
+                            request_id,
+                            Some(id),
+                            trust,
+                            &BackendError::Protocol {
+                                code: protocol.code,
+                                detail: format!(
+                                    "the file was pushed, but restarting the task failed: {}",
+                                    protocol.message
+                                ),
+                                hint: Some(
+                                    "The pushed bytes are already in the app's data directory; \
+                                     call acos_reset {scope:\"task\"} again."
+                                        .to_string(),
+                                ),
+                                details: Some(details),
+                            },
+                        );
+                    }
+                    result["restarted"] = json!(true);
+                    result["restart_scope"] = json!("task");
+                }
                 if matches!(
                     tool,
                     "acos_tap" | "acos_text" | "acos_key" | "acos_swipe" | "acos_action"
@@ -2448,7 +2591,7 @@ fn evidence_for(tool: &str) -> &'static str {
     match tool {
         "acos_observe" | "acos_screenshot" => EVIDENCE_HOST_PIXEL,
         "acos_observe_tree" | "acos_assert" => EVIDENCE_GUEST_ASSERTED,
-        "acos_annotations" => EVIDENCE_NO_GUEST,
+        "acos_annotations" | "acos_files" => EVIDENCE_NO_GUEST,
         _ => EVIDENCE_HOST_PIXEL,
     }
 }
@@ -2460,6 +2603,7 @@ fn capabilities_for(tool: &str) -> Vec<&'static str> {
         "acos_tap" | "acos_text" | "acos_key" | "acos_swipe" | "acos_action" => vec!["input"],
         "acos_logs" => vec!["logs"],
         "acos_reset" => vec!["reset"],
+        "acos_files" => vec!["app.files"],
         "acos_status" => vec!["lifecycle"],
         "acos_annotations" => vec!["annotations"],
         _ => Vec::new(),
@@ -5421,6 +5565,314 @@ fn check_expected_launch_token(
             "expected_launch_token": expected,
         }),
     ))
+}
+
+fn files_invalid(message: impl Into<String>, field: &str, value: Option<Value>) -> BackendError {
+    let message = message.into();
+    let mut details = json!({"field": field});
+    if let Some(value) = value {
+        details["value"] = value;
+    }
+    BackendError::Protocol {
+        code: ErrorCode::InvalidArgument,
+        detail: message,
+        hint: None,
+        details: Some(details),
+    }
+}
+
+fn files_unsafe_path(
+    message: impl Into<String>,
+    field: &str,
+    allowed_roots: &[PathBuf],
+) -> BackendError {
+    BackendError::Protocol {
+        code: ErrorCode::UnsafePath,
+        detail: message.into(),
+        hint: Some(acos_mcp::safety::allowed_roots_hint(allowed_roots)),
+        details: Some(json!({
+            "field": field,
+            "allowed_roots": allowed_roots.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+            "allowed_app_dirs": acos_protocol::APP_DATA_DIRS,
+        })),
+    }
+}
+
+fn files_io(error: std::io::Error, op: &str, raw_path: &str) -> BackendError {
+    let code = match error.kind() {
+        std::io::ErrorKind::NotFound => ErrorCode::ElementNotFound,
+        std::io::ErrorKind::AlreadyExists => ErrorCode::InvalidArgument,
+        std::io::ErrorKind::PermissionDenied => ErrorCode::UnsafePath,
+        std::io::ErrorKind::InvalidInput => ErrorCode::InvalidArgument,
+        _ => ErrorCode::RenderIo,
+    };
+    BackendError::Protocol {
+        code,
+        detail: format!("acos_files {op} `{raw_path}`: {error}"),
+        hint: match error.kind() {
+            std::io::ErrorKind::AlreadyExists => {
+                Some("Pass overwrite:true to replace an existing file.".to_string())
+            }
+            std::io::ErrorKind::PermissionDenied => {
+                Some("Only regular files and empty directories inside the app's data directory are addressable; symlinks and non-empty directories are refused.".to_string())
+            }
+            _ => None,
+        },
+        details: Some(json!({
+            "op": op,
+            "path": raw_path,
+            "os_error": error.raw_os_error(),
+        })),
+    }
+}
+
+fn files_verb(
+    session: &ArtSession,
+    args: &Value,
+    allowed_roots: &[PathBuf],
+) -> Result<Value, BackendError> {
+    let op = match args.get("op").and_then(Value::as_str) {
+        Some(op @ ("push" | "pull" | "ls" | "rm" | "read")) => op,
+        Some(other) => {
+            return Err(files_invalid(
+                format!("unknown acos_files op `{other}`; expected push, pull, ls, rm or read"),
+                "op",
+                Some(json!(other)),
+            ))
+        }
+        None => return Err(files_invalid("acos_files needs a string `op`", "op", None)),
+    };
+    let raw_path = match args.get("path").and_then(Value::as_str) {
+        Some(path) => path,
+        None => return Err(files_invalid("acos_files needs a string `path`", "path", None)),
+    };
+    let path = acos_protocol::AppDataPath::parse(raw_path).map_err(|reason| {
+        files_unsafe_path(reason, "path", allowed_roots)
+    })?;
+    let overwrite = match args.get("overwrite") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(other) => {
+            return Err(files_invalid(
+                format!("overwrite must be a boolean (got {})", json_kind(other)),
+                "overwrite",
+                Some(other.clone()),
+            ))
+        }
+    };
+    let restart_task = match args.get("restart_task") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(other) => {
+            return Err(files_invalid(
+                format!("restart_task must be a boolean (got {})", json_kind(other)),
+                "restart_task",
+                Some(other.clone()),
+            ))
+        }
+    };
+    if restart_task && op != "push" {
+        return Err(files_invalid(
+            "restart_task is only valid with op: \"push\"",
+            "restart_task",
+            Some(json!(true)),
+        ));
+    }
+    let host_path = match args.get("host_path") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => Some(raw.as_str()),
+        Some(other) => {
+            return Err(files_invalid(
+                format!("host_path must be a string (got {})", json_kind(other)),
+                "host_path",
+                Some(other.clone()),
+            ))
+        }
+    };
+    if matches!(op, "push" | "pull") && host_path.is_none() {
+        return Err(files_invalid(
+            format!("acos_files {op} needs a string `host_path`"),
+            "host_path",
+            None,
+        ));
+    }
+    if matches!(op, "ls" | "rm" | "read") && host_path.is_some() {
+        return Err(files_invalid(
+            format!("acos_files {op} does not take `host_path`"),
+            "host_path",
+            None,
+        ));
+    }
+    let data = session.app_data_dir().ok_or_else(|| BackendError::Protocol {
+        code: ErrorCode::Internal,
+        detail: "session has no app-data directory".to_string(),
+        hint: None,
+        details: Some(json!({"field": "session_id"})),
+    })?;
+    let package = session.package();
+    if package.is_empty() {
+        return Err(BackendError::Protocol {
+            code: ErrorCode::Internal,
+            detail: "session has no package name".to_string(),
+            hint: None,
+            details: Some(json!({"field": "session_id"})),
+        });
+    }
+    let guest_path = format!("/data/app-data/{package}/{}", path.as_str());
+    let mut result = json!({
+        "op": op,
+        "package": package,
+        "path": path.as_str(),
+        "guest_path": guest_path,
+    });
+    match op {
+        "push" => {
+            let raw_host = host_path.expect("checked");
+            let canonical = acos_mcp::safety::validate_path(raw_host, allowed_roots)
+                .map_err(|reason| {
+                    files_unsafe_path(
+                        format!("refusing host_path `{raw_host}`: {reason}"),
+                        "host_path",
+                        allowed_roots,
+                    )
+                })?;
+            if !canonical.is_file() {
+                return Err(files_invalid(
+                    format!("host_path `{raw_host}` is not a regular file"),
+                    "host_path",
+                    Some(json!(raw_host)),
+                ));
+            }
+            let facts = crate::engine::app_files::push(
+                data,
+                package,
+                &path,
+                &canonical,
+                overwrite,
+            )
+            .map_err(|error| files_io(error, op, raw_path))?;
+            result["bytes"] = json!(facts.bytes);
+            result["sha256"] = json!(facts.sha256);
+            result["mode"] = json!(format!("{:04o}", facts.mode));
+            result["overwritten"] = json!(facts.overwritten);
+            result["overwrite"] = json!(overwrite);
+            if acos_protocol::is_live_cached(&path) && !restart_task {
+                result["live_cache_warning"] = json!(
+                    "the app process is running and holds this data in memory (SharedPreferencesImpl \
+                     or a SQLite connection/WAL); it will not observe the new bytes until it reloads \
+                     them. Restart the task with acos_reset {scope: \"task\"} (keeps app data), or \
+                     repeat this push with restart_task: true."
+                );
+            }
+        }
+        "pull" => {
+            let raw_host = host_path.expect("checked");
+            let canonical = acos_mcp::safety::validate_path(raw_host, allowed_roots)
+                .map_err(|reason| {
+                    files_unsafe_path(
+                        format!("refusing host_path `{raw_host}`: {reason}"),
+                        "host_path",
+                        allowed_roots,
+                    )
+                })?;
+            let facts = crate::engine::app_files::pull(
+                data,
+                package,
+                &path,
+                &canonical,
+                overwrite,
+            )
+            .map_err(|error| files_io(error, op, raw_path))?;
+            result["bytes"] = json!(facts.bytes);
+            result["sha256"] = json!(facts.sha256);
+            result["host_path"] = json!(facts.host_path.display().to_string());
+            result["overwrite"] = json!(overwrite);
+        }
+        "ls" => {
+            let entries = crate::engine::app_files::list(data, package, &path)
+                .map_err(|error| files_io(error, op, raw_path))?;
+            let count = entries.len();
+            let rows: Vec<Value> = entries
+                .into_iter()
+                .map(|entry| {
+                    json!({
+                        "name": entry.name,
+                        "kind": entry.kind,
+                        "bytes": entry.bytes,
+                        "mode": format!("{:04o}", entry.mode),
+                    })
+                })
+                .collect();
+            result["entries"] = json!(rows);
+            result["count"] = json!(count);
+        }
+        "rm" => {
+            let facts = crate::engine::app_files::remove(data, package, &path)
+                .map_err(|error| files_io(error, op, raw_path))?;
+            result["removed"] = json!(true);
+            result["kind"] = json!(facts.kind);
+            result["bytes"] = json!(facts.bytes);
+        }
+        "read" => {
+            let facts = crate::engine::app_files::read(data, package, &path)
+                .map_err(|error| files_io(error, op, raw_path))?;
+            result["bytes"] = json!(facts.bytes);
+            result["sha256"] = json!(facts.sha256);
+            result["mode"] = json!(format!("{:04o}", facts.mode));
+            result["content_inline_cap"] = json!(crate::engine::app_files::READ_INLINE_CAP);
+            match facts.content {
+                Some(content) => result["content"] = json!(content),
+                None => result["content"] = Value::Null,
+            }
+            if let Some(reason) = facts.content_omitted {
+                result["content_omitted"] = json!(reason);
+            }
+        }
+        _ => unreachable!(),
+    }
+    Ok(result)
+}
+
+fn seed_session_files(
+    session: &ArtSession,
+    files: &[acos_protocol::AppFile],
+) -> Result<(), BackendError> {
+    let data = session.app_data_dir().ok_or_else(|| BackendError::Protocol {
+        code: ErrorCode::Internal,
+        detail: "session has no app-data directory to seed".to_string(),
+        hint: None,
+        details: Some(json!({"field": "app_files"})),
+    })?;
+    let package = session.package();
+    if package.is_empty() {
+        return Err(BackendError::Protocol {
+            code: ErrorCode::Internal,
+            detail: "session has no package name to seed".to_string(),
+            hint: None,
+            details: Some(json!({"field": "app_files"})),
+        });
+    }
+    acos_art::session_data::create_dir_nofollow(data, package).map_err(|error| {
+        BackendError::Protocol {
+            code: ErrorCode::RenderIo,
+            detail: format!("cannot create the app data directory: {error}"),
+            hint: None,
+            details: Some(json!({"field": "app_files"})),
+        }
+    })?;
+    crate::engine::app_files::seed(data, package, files)
+        .map(|_| ())
+        .map_err(|error| BackendError::Protocol {
+            code: ErrorCode::InvalidArgument,
+            detail: format!("app_files: {error}"),
+            hint: Some(
+                "app_files.path is relative to the app's data directory (files, shared_prefs, \
+                 databases, cache, no_backup); app_files.host_path must be an existing file under \
+                 ACOS_ALLOWED_ROOTS."
+                    .to_string(),
+            ),
+            details: Some(json!({"field": "app_files"})),
+        })
 }
 
 fn reset_scope_arg(args: &Value) -> Result<ResetScope, BackendError> {
