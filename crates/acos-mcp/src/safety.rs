@@ -21,23 +21,40 @@ pub const DEFAULT_MAX_ARG_CHARS: usize = 8 * 1024;
 /// writes `out/counter` means *its own* directory, and the server resolves it
 /// against wherever it was started. A relative path is therefore refused with
 /// the absolute path the server would have used, so the agent can decide.
-pub const PATH_ARG_FIELDS: &[&str] = &["apk", "scenario", "artifacts", "from_file"];
+pub const PATH_ARG_FIELDS: &[&str] = &["apk", "scenario", "artifacts", "host_path", "from_file"];
 
 /// The first relative path argument in `args`: `(field, raw, resolved)`.
 #[must_use]
 pub fn relative_path_arg(args: &Value) -> Option<(String, String, PathBuf)> {
     for field in PATH_ARG_FIELDS {
-        let Some(raw) = args.get(*field).and_then(Value::as_str) else {
-            continue;
-        };
-        if raw.trim().is_empty() || Path::new(raw).is_absolute() {
-            continue;
+        if let Some(found) = relative_path_field(args.get(*field), field) {
+            return Some(found);
         }
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let resolved = cwd.join(raw);
-        return Some(((*field).to_string(), raw.to_string(), resolved));
+    }
+    if let Some(items) = args.get("app_files").and_then(Value::as_array) {
+        for (index, item) in items.iter().enumerate() {
+            if let Some(found) = relative_path_field(
+                item.get("host_path"),
+                &format!("app_files[{index}].host_path"),
+            ) {
+                return Some(found);
+            }
+        }
     }
     None
+}
+
+fn relative_path_field(
+    value: Option<&Value>,
+    label: &str,
+) -> Option<(String, String, PathBuf)> {
+    let raw = value.and_then(Value::as_str)?;
+    if raw.trim().is_empty() || Path::new(raw).is_absolute() {
+        return None;
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let resolved = cwd.join(raw);
+    Some((label.to_string(), raw.to_string(), resolved))
 }
 
 /// `INVALID_ARGUMENT` for a relative path argument, with the resolved absolute
