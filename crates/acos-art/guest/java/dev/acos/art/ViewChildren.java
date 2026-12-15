@@ -5,6 +5,8 @@ import android.view.ViewGroup;
 import android.view.ViewParent;
 
 final class ViewChildren {
+    private static final int MAX_DEPTH = 256;
+
     private ViewChildren() {
     }
 
@@ -18,7 +20,8 @@ final class ViewChildren {
         if (child == null) return null;
         try {
             ViewParent p = child.getParent();
-            while (p != null) {
+            int hops = 0;
+            while (p != null && hops++ < MAX_DEPTH) {
                 if (p == parent) return child;
                 if (!(p instanceof View)) return null;
                 p = ((View) p).getParent();

@@ -55,10 +55,19 @@ impl Daemon {
             .stderr(Stdio::from(
                 std::fs::File::create(dir.join("serve.err")).unwrap(),
             ));
-        let sibling = Path::new(acos_bin()).with_file_name("acos-art");
-        if sibling.is_file() {
-            cmd.env("ACOS_ART_BIN", sibling);
-        }
+        let art_bin = std::env::var_os("ACOS_ART_BIN")
+            .map(PathBuf::from)
+            .or_else(|| {
+                let sibling = Path::new(acos_bin()).with_file_name("acos-art");
+                sibling.is_file().then_some(sibling)
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "acos-art not found: build it with `cargo build -p acos-art --bin acos-art` \
+                     next to acos, or set ACOS_ART_BIN"
+                )
+            });
+        cmd.env("ACOS_ART_BIN", art_bin);
         let child = cmd.spawn().expect("spawn acos serve");
         let deadline = Instant::now() + Duration::from_secs(20);
         while !socket.exists() {
