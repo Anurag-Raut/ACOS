@@ -130,7 +130,7 @@ impl ZygoteHost {
     /// lengths instead of letting a launcher die into a timeout.
     ///
     /// Note for a **memory** measurement: a relocated root sits on a tmpfs, so a
-    /// session's run root (dalvik-cache, app-data, tmp) is tmpfs-backed there.
+    /// session's run root (dalvik-cache, tmp) is tmpfs-backed there.
     /// Latency is unaffected; a memory row must use an on-disk
     /// `ACOS_ART_ZYGOTE_ROOT` (F3 follow-up).
     pub fn for_artifacts(artifacts: &Path) -> Self {
@@ -252,6 +252,8 @@ impl ZygoteHost {
             .ok()
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| "lz4".to_string());
+        let session_data_root = acos_art::session_data::sessions_root()
+            .map_err(|error| ZygoteError::Io(error.to_string()))?;
         let keeper_env: Vec<(String, String)> = vec![
             ("ACOSLAUNCH_INTERACTIVE".into(), "1".into()),
             ("ACOSLAUNCH_LIVE_PROBE".into(), "1".into()),
@@ -259,6 +261,10 @@ impl ZygoteHost {
             ("ACOS_INPUT_ACK_MS".into(), "2500".into()),
             ("ACOS_ZYGOTE_PROBE".into(), "1".into()),
             ("ACOS_ART_BOOT_IMAGE".into(), boot_image),
+            (
+                acos_art::launch::ENV_ZYGOTE_SESSION_DATA_DIR.into(),
+                session_data_root.display().to_string(),
+            ),
         ];
         let mut keepers = self.lock();
         // ZPROD4 (design §6): a keeper that died is not "a keeper". It is removed

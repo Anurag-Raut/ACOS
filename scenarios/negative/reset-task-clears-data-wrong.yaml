@@ -1,0 +1,45 @@
+version: 1
+name: reset-task-clears-data-wrong
+description: >-
+  Negative twin: scope task must preserve app data, so asserting that the saved
+  SharedPreferences value was cleared after a task reset must fail.
+app: fixtures/build/apps/text-input.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 1024
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.textinput/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: input}
+      timeout_ms: 10000
+  - tap:
+      selector: {id: input}
+  - type:
+      selector: {id: input}
+      text: "kept"
+  - tap:
+      selector: {id: save}
+  - assert_text:
+      selector: {id: saved}
+      text: {exact: "Saved: kept"}
+  - reset:
+      scope: task
+  - assert_text:
+      selector: {id: saved}
+      text: {exact: "Nothing saved yet"}
+  - assert_text:
+      selector: {id: saved}
+      text: {exact: "Saved: kept"}

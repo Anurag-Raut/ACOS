@@ -767,7 +767,7 @@ pub trait SessionBackend {
     }
 
     /// Reset app state (fresh Activity).
-    fn reset(&mut self) -> Result<(), BackendError>;
+    fn reset(&mut self, scope: ResetScope) -> Result<(), BackendError>;
 
     /// Stop the session and reap the process tree.
     fn close(&mut self) -> Result<(), BackendError>;
@@ -1568,7 +1568,7 @@ impl Backend for EngineBackend {
                 if !session.capabilities().reset {
                     return Err(BackendError::unsupported("reset", "no reset command"));
                 }
-                session.reset()?;
+                session.reset(_scope)?;
                 if let Some(settle) = session.tree_settle_timeout() {
                     return Err(settle_timeout_error(
                         settle,
@@ -3027,7 +3027,7 @@ mod engine_tests {
             Ok(())
         }
 
-        fn reset(&mut self) -> Result<(), BackendError> {
+        fn reset(&mut self, _scope: ResetScope) -> Result<(), BackendError> {
             self.record("reset");
             self.publish(self.cached_top);
             Ok(())
