@@ -4529,6 +4529,177 @@ public final class LaunchMain {
         }
     }
 
+    static final String RN_COMPOSITE_BACKGROUND =
+            "com.facebook.react.uimanager.drawable.CompositeBackgroundDrawable";
+    static final String RN_BACKGROUND =
+            "com.facebook.react.uimanager.drawable.BackgroundDrawable";
+    static final Object RN_MISSING = new Object();
+    static final java.util.HashMap<String, java.lang.reflect.Field> RN_FIELDS =
+            new java.util.HashMap<>();
+    static final java.util.HashMap<String, java.lang.reflect.Method> RN_METHODS =
+            new java.util.HashMap<>();
+
+    static java.lang.reflect.Field rnField(Class<?> cls, String name) {
+        String key = cls.getName() + "#" + name;
+        if (RN_FIELDS.containsKey(key)) return RN_FIELDS.get(key);
+        java.lang.reflect.Field found = null;
+        for (Class<?> k = cls; k != null; k = k.getSuperclass()) {
+            try {
+                java.lang.reflect.Field f = k.getDeclaredField(name);
+                f.setAccessible(true);
+                found = f;
+                break;
+            } catch (NoSuchFieldException ignored) {
+            } catch (Throwable t) {
+                found = null;
+                break;
+            }
+        }
+        RN_FIELDS.put(key, found);
+        return found;
+    }
+
+    static boolean rnHasField(Class<?> cls, String name) {
+        return rnField(cls, name) != null;
+    }
+
+    static java.lang.reflect.Method rnMethod(Class<?> cls, String name) {
+        String key = cls.getName() + "#" + name;
+        if (RN_METHODS.containsKey(key)) return RN_METHODS.get(key);
+        java.lang.reflect.Method found = null;
+        try {
+            found = declaredMethod(cls, name);
+        } catch (Throwable ignored) {
+        }
+        RN_METHODS.put(key, found);
+        return found;
+    }
+
+    static Object rnGet(Object target, String name) {
+        if (target == null) return RN_MISSING;
+        java.lang.reflect.Field f = rnField(target.getClass(), name);
+        if (f == null) return RN_MISSING;
+        try {
+            return f.get(target);
+        } catch (Throwable t) {
+            return RN_MISSING;
+        }
+    }
+
+    static boolean rnHasRoundedBorders(Object style) {
+        if (style == null) return false;
+        java.lang.reflect.Method m = rnMethod(style.getClass(), "hasRoundedBorders");
+        if (m == null) return true;
+        try {
+            Object value = m.invoke(style);
+            if (!(value instanceof Boolean)) return true;
+            return ((Boolean) value).booleanValue();
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    static boolean rnBorderRadiusUnrounded(Object style) {
+        if (style == RN_MISSING) return false;
+        return !rnHasRoundedBorders(style);
+    }
+
+    static boolean rnEmptyList(Object value) {
+        if (value == RN_MISSING) return false;
+        if (value == null) return true;
+        if (!(value instanceof java.util.List)) return false;
+        return ((java.util.List<?>) value).isEmpty();
+    }
+
+    static boolean isOpaqueRnBackground(android.graphics.drawable.Drawable bg,
+            android.graphics.Rect bounds) {
+        if (!bounds.equals(bg.getBounds())) return false;
+        Object backgroundColor = rnGet(bg, "backgroundColor");
+        if (backgroundColor == RN_MISSING || !(backgroundColor instanceof Integer)) return false;
+        if ((((Integer) backgroundColor).intValue() >>> 24) != 0xFF) return false;
+        Object paint = rnGet(bg, "backgroundPaint");
+        if (paint == RN_MISSING || !(paint instanceof android.graphics.Paint)) return false;
+        android.graphics.Paint backgroundPaint = (android.graphics.Paint) paint;
+        if (backgroundPaint.getAlpha() != 255) return false;
+        if (backgroundPaint.getShader() != null) return false;
+        if (rnHasField(bg.getClass(), "backgroundImageLayers")) {
+            if (!rnEmptyList(rnGet(bg, "backgroundImageLayers"))) return false;
+        }
+        if (!rnBorderRadiusUnrounded(rnGet(bg, "borderRadius"))) return false;
+        Object computed = rnGet(bg, "computedBorderRadius");
+        if (computed == RN_MISSING) return false;
+        if (computed != null && rnHasRoundedBorders(computed)) return false;
+        return true;
+    }
+
+    static boolean isNonTranslucentCssBackground(android.graphics.drawable.Drawable bg,
+            android.graphics.Rect bounds) {
+        if (!bounds.equals(bg.getBounds())) return false;
+        Object color = rnGet(bg, "mColor");
+        if (color == RN_MISSING || !(color instanceof Integer)) return false;
+        Object alphaValue = rnGet(bg, "mAlpha");
+        if (alphaValue == RN_MISSING || !(alphaValue instanceof Integer)) return false;
+        if (!rnEmptyList(rnGet(bg, "mBackgroundImageLayers"))) return false;
+        if (!rnBorderRadiusUnrounded(rnGet(bg, "mBorderRadius"))) return false;
+        int colorAlpha = ((Integer) color).intValue() >>> 24;
+        if (colorAlpha == 0) return true;
+        return colorAlpha == 0xFF && ((Integer) alphaValue).intValue() == 255;
+    }
+
+    static boolean isOpaqueRnBackgroundImage(android.graphics.drawable.Drawable bgImage,
+            android.graphics.Rect bounds) {
+        if (!(bgImage instanceof android.graphics.drawable.Drawable)) return false;
+        if (!rnHasField(bgImage.getClass(), "backgroundImageLayers")) return false;
+        if (!rnEmptyList(rnGet(bgImage, "backgroundImageLayers"))) return false;
+        if (!rnBorderRadiusUnrounded(rnGet(bgImage, "borderRadius"))) return false;
+        return true;
+    }
+
+    static boolean isOpaqueRnCompositeBackground(android.graphics.drawable.Drawable bg,
+            android.graphics.Rect bounds) {
+        Object background = rnGet(bg, "background");
+        if (background == RN_MISSING) return false;
+        if (!rnBorderRadiusUnrounded(rnGet(bg, "borderRadius"))) return false;
+        Object originalBackground = rnGet(bg, "originalBackground");
+        if (originalBackground == RN_MISSING) return false;
+        boolean hasCssBackground = rnHasField(bg.getClass(), "cssBackground");
+        boolean hasBackgroundImage = rnHasField(bg.getClass(), "backgroundImage");
+        if (!hasCssBackground && !hasBackgroundImage) return false;
+        if (hasCssBackground) {
+            Object cssBackground = rnGet(bg, "cssBackground");
+            if (cssBackground == RN_MISSING) return false;
+            if (cssBackground != null) {
+                if (!(cssBackground instanceof android.graphics.drawable.Drawable)) return false;
+                if (!isNonTranslucentCssBackground(
+                        (android.graphics.drawable.Drawable) cssBackground, bounds)) {
+                    return false;
+                }
+            }
+        }
+        if (hasBackgroundImage) {
+            Object backgroundImage = rnGet(bg, "backgroundImage");
+            if (backgroundImage == RN_MISSING) return false;
+            if (backgroundImage != null) {
+                if (!(backgroundImage instanceof android.graphics.drawable.Drawable)) return false;
+                if (!isOpaqueRnBackgroundImage(
+                        (android.graphics.drawable.Drawable) backgroundImage, bounds)) {
+                    return false;
+                }
+            }
+        }
+        if (background != null) {
+            if (!(background instanceof android.graphics.drawable.Drawable)) return false;
+            if (!background.getClass().getName().equals(RN_BACKGROUND)) return false;
+            return isOpaqueRnBackground((android.graphics.drawable.Drawable) background, bounds);
+        }
+        if (originalBackground != null
+                && originalBackground instanceof android.graphics.drawable.Drawable) {
+            return isOpaqueDrawable((android.graphics.drawable.Drawable) originalBackground,
+                    bounds);
+        }
+        return false;
+    }
+
     static boolean isOpaqueDrawable(android.graphics.drawable.Drawable bg,
             android.graphics.Rect bounds) {
         if (bg == null) return false;
@@ -4545,6 +4716,17 @@ public final class LaunchMain {
                 bg.getOutline(outline);
                 android.graphics.Rect r = new android.graphics.Rect();
                 return outline.getRadius() <= 0f && outline.getRect(r) && r.equals(bounds);
+            }
+            if (bg.getClass().getName().equals(RN_BACKGROUND)) {
+                return isOpaqueRnBackground(bg, bounds);
+            }
+            if (bg.getClass().getName().equals(RN_COMPOSITE_BACKGROUND)) {
+                android.graphics.Outline outline = new android.graphics.Outline();
+                bg.getOutline(outline);
+                android.graphics.Rect r = new android.graphics.Rect();
+                if (outline.isEmpty() || outline.getRadius() > 0f || !outline.getRect(r)
+                        || !r.equals(bounds)) return false;
+                return isOpaqueRnCompositeBackground(bg, bounds);
             }
             if (bg instanceof android.graphics.drawable.LayerDrawable) {
                 android.graphics.Outline outline = new android.graphics.Outline();
