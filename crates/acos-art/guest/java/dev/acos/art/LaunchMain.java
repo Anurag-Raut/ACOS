@@ -3772,7 +3772,11 @@ public final class LaunchMain {
             // the host silently kept the last single-window sample).
             StringBuilder one = new StringBuilder(4096);
             try {
-                appendViewJson(root, one, budget, truncated, label, rootOrigin(root));
+                int[] origin = rootOrigin(root);
+                java.util.IdentityHashMap<View, Boolean> occluded = new java.util.IdentityHashMap<>();
+                markOcclusionTree(root, origin, new java.util.ArrayList<int[]>(),
+                        true, occluded, new java.util.IdentityHashMap<View, java.util.List<int[]>>());
+                appendViewJson(root, one, budget, truncated, label, origin, occluded);
             } catch (Throwable t) {
                 // A probe must never disturb the app; skip one bad window, but
                 // say which window failed and why (W36).
@@ -3790,8 +3794,11 @@ public final class LaunchMain {
             int[] budget = new int[]{PROBE_NODE_BUDGET};
             StringBuilder one = new StringBuilder(4096);
             try {
-                appendViewJson((View) decor, one, budget, truncated, "main",
-                        rootOrigin((View) decor));
+                int[] origin = rootOrigin((View) decor);
+                java.util.IdentityHashMap<View, Boolean> occluded = new java.util.IdentityHashMap<>();
+                markOcclusionTree((View) decor, origin, new java.util.ArrayList<int[]>(),
+                        true, occluded, new java.util.IdentityHashMap<View, java.util.List<int[]>>());
+                appendViewJson((View) decor, one, budget, truncated, "main", origin, occluded);
             } catch (Throwable t) {
                 probeError("decor-fallback", seq, "main", t);
                 return;
@@ -4209,8 +4216,269 @@ public final class LaunchMain {
         }
     }
 
+    static java.lang.reflect.Method declaredMethod(Class<?> cls, String name, Class<?>... params) {
+        for (Class<?> k = cls; k != null; k = k.getSuperclass()) {
+            try {
+                java.lang.reflect.Method m = k.getDeclaredMethod(name, params);
+                m.setAccessible(true);
+                return m;
+            } catch (NoSuchMethodException ignored) {
+            } catch (Throwable t) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    static boolean ownAlphaIsOne(View v) {
+        try {
+            return v.getAlpha() == 1f && v.getTransitionAlpha() == 1f;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    static boolean hasOpaqueBackground(View v) {
+        try {
+            android.graphics.drawable.Drawable bg = v.getBackground();
+            if (bg == null) return false;
+            if (bg.getAlpha() != 255) return false;
+            if (bg instanceof android.graphics.drawable.ColorDrawable) {
+                int color = ((android.graphics.drawable.ColorDrawable) bg).getColor();
+                if ((color >>> 24) != 255) return false;
+            }
+            return bg.getOpacity() == android.graphics.PixelFormat.OPAQUE;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    static int[] childDrawingOrder(ViewGroup g, int count) {
+        if (count <= 0) return new int[0];
+        boolean custom = false;
+        try {
+            java.lang.reflect.Method m = declaredMethod(g.getClass(),
+                    "isChildrenDrawingOrderEnabled");
+            if (m != null) {
+                Object value = m.invoke(g);
+                custom = Boolean.TRUE.equals(value);
+            } else {
+                Object flags = get(g, "mGroupFlags");
+                if (flags instanceof Integer) custom = (((Integer) flags).intValue() & 0x400) != 0;
+            }
+        } catch (Throwable t) {
+            return null;
+        }
+        int[] order = new int[count];
+        for (int i = 0; i < count; i++) order[i] = i;
+        if (custom) {
+            try {
+                java.lang.reflect.Method m = declaredMethod(ViewGroup.class,
+                        "getChildDrawingOrder", int.class);
+                if (m == null) return null;
+                boolean[] seen = new boolean[count];
+                for (int i = 0; i < count; i++) {
+                    Object value = m.invoke(g, i);
+                    if (!(value instanceof Integer)) return null;
+                    int idx = ((Integer) value).intValue();
+                    if (idx < 0 || idx >= count || seen[idx]) return null;
+                    seen[idx] = true;
+                    order[i] = idx;
+                }
+            } catch (Throwable t) {
+                return null;
+            }
+        }
+        boolean hasZ = false;
+        float[] z = new float[count];
+        for (int i = 0; i < count; i++) {
+            try {
+                View child = g.getChildAt(i);
+                if (child == null) continue;
+                z[i] = child.getZ();
+                if (z[i] != 0f) hasZ = true;
+            } catch (Throwable ignored) {
+            }
+        }
+        if (hasZ) {
+            for (int i = 1; i < count; i++) {
+                int idx = order[i];
+                float value = z[idx];
+                int j = i;
+                while (j > 0 && z[order[j - 1]] > value) {
+                    order[j] = order[j - 1];
+                    j--;
+                }
+                order[j] = idx;
+            }
+        }
+        return order;
+    }
+
+    static boolean intersectRect(int[] rect, int[] clip) {
+        if (clip[0] > rect[0]) rect[0] = clip[0];
+        if (clip[1] > rect[1]) rect[1] = clip[1];
+        if (clip[2] < rect[2]) rect[2] = clip[2];
+        if (clip[3] < rect[3]) rect[3] = clip[3];
+        return rect[2] > rect[0] && rect[3] > rect[1];
+    }
+
+    static boolean rectContains(int[] outer, int[] inner) {
+        return outer[0] <= inner[0] && outer[1] <= inner[1]
+                && outer[2] >= inner[2] && outer[3] >= inner[3];
+    }
+
+    static int[] coverRectOnScreen(View v, int[] rootOrigin) {
+        try {
+            if (!v.getMatrix().isIdentity()) return null;
+            if (v.getClipToOutline()) return null;
+            android.view.ViewParent p = v.getParent();
+            int guard = 0;
+            while (p instanceof View && guard++ < 256) {
+                View ancestor = (View) p;
+                if (!ancestor.getMatrix().isIdentity()) return null;
+                p = ancestor.getParent();
+            }
+        } catch (Throwable t) {
+            return null;
+        }
+        int[] rect = visibleRectOnScreen(v, rootOrigin);
+        if (rect == null) return null;
+        try {
+            android.graphics.Rect clip = new android.graphics.Rect();
+            if (v.getClipBounds(clip)) {
+                if (clip.isEmpty()) return null;
+                int[] loc = new int[2];
+                v.getLocationOnScreen(loc);
+                if (!intersectRect(rect, new int[]{loc[0] + clip.left, loc[1] + clip.top,
+                        loc[0] + clip.right, loc[1] + clip.bottom})) return null;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            android.view.ViewParent p = v.getParent();
+            int guard = 0;
+            while (p instanceof ViewGroup && guard++ < 256) {
+                ViewGroup g = (ViewGroup) p;
+                boolean clipChildren = true;
+                try {
+                    clipChildren = g.getClipChildren();
+                } catch (Throwable ignored) {
+                }
+                if (clipChildren) {
+                    int[] loc = new int[2];
+                    g.getLocationOnScreen(loc);
+                    int left = loc[0];
+                    int top = loc[1];
+                    int right = loc[0] + g.getWidth();
+                    int bottom = loc[1] + g.getHeight();
+                    try {
+                        if (g.getClipToPadding()) {
+                            left += g.getPaddingLeft();
+                            top += g.getPaddingTop();
+                            right -= g.getPaddingRight();
+                            bottom -= g.getPaddingBottom();
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    if (!intersectRect(rect, new int[]{left, top, right, bottom})) return null;
+                }
+                p = g.getParent();
+            }
+        } catch (Throwable ignored) {
+        }
+        if (rect[2] <= rect[0] || rect[3] <= rect[1]) return null;
+        return rect;
+    }
+
+    static java.util.List<int[]> opaqueCoversInSubtree(View v, int[] rootOrigin,
+            java.util.IdentityHashMap<View, java.util.List<int[]>> cache) {
+        java.util.List<int[]> cached = cache.get(v);
+        if (cached != null) return cached;
+        java.util.List<int[]> out = new java.util.ArrayList<>();
+        cache.put(v, out);
+        try {
+            if (!v.isShown() || v.getVisibility() != View.VISIBLE || !ownAlphaIsOne(v)) {
+                return out;
+            }
+            if (hasOpaqueBackground(v) && visibleToUser(v)) {
+                int[] rect = coverRectOnScreen(v, rootOrigin);
+                if (rect != null) out.add(rect);
+            }
+            if (v instanceof ViewGroup) {
+                ViewGroup g = (ViewGroup) v;
+                int n = g.getChildCount();
+                for (int i = 0; i < n; i++) {
+                    View child = ViewChildren.childAt(g, i);
+                    if (child == null) continue;
+                    out.addAll(opaqueCoversInSubtree(child, rootOrigin, cache));
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return out;
+    }
+
+    static void markOcclusionTree(View v, int[] rootOrigin, java.util.List<int[]> inherited,
+            boolean ancestorsAlphaOne, java.util.IdentityHashMap<View, Boolean> occluded,
+            java.util.IdentityHashMap<View, java.util.List<int[]>> cache) {
+        if (!inherited.isEmpty() && visibleToUser(v)) {
+            int[] rect = visibleRectOnScreen(v, rootOrigin);
+            if (rect != null) {
+                for (int[] cover : inherited) {
+                    if (rectContains(cover, rect)) {
+                        occluded.put(v, Boolean.TRUE);
+                        break;
+                    }
+                }
+            }
+        }
+        if (!(v instanceof ViewGroup)) return;
+        ViewGroup g = (ViewGroup) v;
+        boolean selfAlphaOne = ancestorsAlphaOne && ownAlphaIsOne(v);
+        int rawCount = g.getChildCount();
+        int[] order = childDrawingOrder(g, rawCount);
+        if (order == null) {
+            for (int i = 0; i < rawCount; i++) {
+                View child = ViewChildren.childAt(g, i);
+                if (child != null) {
+                    markOcclusionTree(child, rootOrigin, inherited, false, occluded, cache);
+                }
+            }
+            return;
+        }
+        java.util.List<int[]> later = new java.util.ArrayList<>();
+        boolean[] seen = new boolean[rawCount];
+        for (int pos = order.length - 1; pos >= 0; pos--) {
+            int idx = order[pos];
+            if (idx < 0 || idx >= rawCount || seen[idx]) continue;
+            seen[idx] = true;
+            View child = ViewChildren.childAt(g, idx);
+            if (child == null) continue;
+            if (child.getParent() != g) {
+                markOcclusionTree(child, rootOrigin, inherited, false, occluded, cache);
+                continue;
+            }
+            java.util.List<int[]> covers =
+                    new java.util.ArrayList<>(inherited.size() + later.size());
+            covers.addAll(inherited);
+            covers.addAll(later);
+            markOcclusionTree(child, rootOrigin, covers, selfAlphaOne, occluded, cache);
+            if (selfAlphaOne) {
+                java.util.List<int[]> local = opaqueCoversInSubtree(child, rootOrigin, cache);
+                if (!local.isEmpty()) later.addAll(local);
+            }
+        }
+        for (int i = 0; i < rawCount; i++) {
+            View child = ViewChildren.childAt(g, i);
+            if (child != null && child.getParent() != g) {
+                markOcclusionTree(child, rootOrigin, inherited, false, occluded, cache);
+            }
+        }
+    }
+
     static void appendViewJson(View v, StringBuilder out, int[] budget, boolean[] truncated,
-            String window, int[] rootOrigin) {
+            String window, int[] rootOrigin, java.util.IdentityHashMap<View, Boolean> occluded) {
         if (budget[0]-- <= 0) {
             truncated[0] = true;
             return;
@@ -4374,6 +4642,7 @@ public final class LaunchMain {
         // it. The rect is the framework's clipped global rect in display space.
         int[] visibleRect = visibleRectOnScreen(v, rootOrigin);
         boolean visible = visibleRect != null && visibleToUser(v);
+        boolean isOccluded = Boolean.TRUE.equals(occluded.get(v));
         out.append("{\"class\":\"").append(jesc(cls)).append('"')
                 .append(",\"id\":\"").append(jesc(idName)).append('"')
                 .append(",\"text\":\"").append(jesc(text)).append('"')
@@ -4394,6 +4663,7 @@ public final class LaunchMain {
                                 + visibleRect[2] + "," + visibleRect[3] + "]")
                 .append('"')
                 .append(",\"visible\":").append(visible)
+                .append(isOccluded ? ",\"occluded\":true" : "")
                 .append(",\"visibility\":").append(vis)
                 .append(",\"clickable\":").append(clickable)
                 .append(",\"enabled\":").append(enabled)
@@ -4414,7 +4684,7 @@ public final class LaunchMain {
                     break;
                 }
                 StringBuilder one = new StringBuilder();
-                appendViewJson(child, one, budget, truncated, window, rootOrigin);
+                appendViewJson(child, one, budget, truncated, window, rootOrigin, occluded);
                 if (one.length() == 0) continue;
                 if (!first) kids.append(',');
                 kids.append(one);
@@ -4459,7 +4729,7 @@ public final class LaunchMain {
                         break;
                     }
                     StringBuilder one = new StringBuilder();
-                    appendVirtualNodeJson(v, info, one, budget, truncated, window);
+                    appendVirtualNodeJson(v, info, one, budget, truncated, window, isOccluded);
                     info.recycle();
                     if (one.length() == 0) continue;
                     if (!first) kids.append(',');
@@ -4524,7 +4794,7 @@ public final class LaunchMain {
      * own visible rect, so a selector cannot tap text clipped out of the view.
      */
     static void appendVirtualNodeJson(View host, AccessibilityNodeInfo info,
-            StringBuilder out, int[] budget, boolean[] truncated, String window) {
+            StringBuilder out, int[] budget, boolean[] truncated, String window, boolean occluded) {
         if (info == null || budget[0]-- <= 0) {
             truncated[0] = true;
             return;
@@ -4590,6 +4860,7 @@ public final class LaunchMain {
                                 + visibleRect.right + "," + visibleRect.bottom + "]")
                 .append('"')
                 .append(",\"visible\":").append(visible)
+                .append(occluded ? ",\"occluded\":true" : "")
                 .append(",\"visibility\":0")
                 .append(",\"clickable\":").append(clickable)
                 .append(",\"enabled\":").append(enabled)

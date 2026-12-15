@@ -328,7 +328,7 @@ pub fn eval_visible(
         );
     };
     let matched = vec![node.id.clone()];
-    if !node.visible {
+    if !node.visible || node.occluded {
         return Evaluated::fail(
             "visible",
             matched,
@@ -399,7 +399,7 @@ pub fn eval_not_visible(
         );
     };
     let matched = vec![node.id.clone()];
-    if node.visible {
+    if node.visible && !node.occluded {
         return Evaluated::fail(
             "not_visible",
             matched,
@@ -566,8 +566,9 @@ pub fn eval_state(assertion: &StateAssertion, observation: &SessionObservation) 
         );
     };
     let matched = vec![node.id.clone()];
+    let user_visible = node.visible && !node.occluded;
     let checks: [(&str, Option<bool>, bool); 7] = [
-        ("visible", assertion.visible, node.visible),
+        ("visible", assertion.visible, user_visible),
         ("enabled", assertion.enabled, node.enabled),
         ("focused", assertion.focused, node.focused),
         ("clickable", assertion.clickable, node.clickable),
@@ -611,7 +612,7 @@ pub fn eval_state(assertion: &StateAssertion, observation: &SessionObservation) 
         }),
         json!({
             "node": node.id,
-            "visible": node.visible,
+            "visible": user_visible,
             "enabled": node.enabled,
             "focused": node.focused,
             "clickable": node.clickable,

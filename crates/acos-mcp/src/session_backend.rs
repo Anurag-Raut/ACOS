@@ -1425,6 +1425,7 @@ impl SessionBackend {
                 artifacts_dir: None,
                 session: None,
                 max_nodes: Some(max_nodes),
+                include_occluded: false,
             };
             let shaped = acos_protocol::reply::shape_tree(&tree_value, None, &opts);
             let page_nodes = shaped.view.as_array().map(Vec::as_slice).unwrap_or(&[]);

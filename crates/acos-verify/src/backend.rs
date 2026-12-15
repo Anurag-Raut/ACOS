@@ -1315,7 +1315,7 @@ pub trait Backend {
             let hit = observation
                 .tree
                 .find_one(selector)
-                .is_some_and(|node| node.visible);
+                .is_some_and(|node| node.visible && !node.occluded);
             last = Some((frame_seq, attempt, seen.clone()));
             if hit {
                 return Ok((

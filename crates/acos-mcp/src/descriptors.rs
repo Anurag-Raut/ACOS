@@ -764,7 +764,9 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              filtering (so `max_nodes:1` returns the first visible node); the reply's \
              `tree.complete` / `tree.truncated_by` distinguish a complete tree from one truncated \
              by `max_nodes` or by the guest probe. A truncated or empty truncated tree is never \
-             proof that a node is absent. The full untruncated tree is always written to \
+             proof that a node is absent. Nodes fully covered by a later-drawn opaque sibling \
+             subtree are omitted and counted in `tree.occluded_hidden`; `include_occluded:true` \
+             returns them flagged `occluded:true`. The full untruncated tree is always written to \
              `tree_path` (even when `max_nodes` caps the inline reply); `full:true` returns it \
              inline when it fits the reply cap. Out-of-range `cursor` values report \
              `cursor_out_of_range: true` with `returned: 0` and keep `tree_path`. Call it after \
@@ -782,6 +784,10 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                 "cursor": {
                     "type": "integer", "minimum": 0,
                     "description": "Compact-screen page cursor from a previous reply's `tree_next_cursor`."
+                },
+                "include_occluded": {
+                    "type": "boolean",
+                    "description": "Include nodes fully covered by a later-drawn opaque sibling subtree in the compact tree, flagged `occluded:true` (default false: they are omitted and counted in `tree.occluded_hidden`)."
                 },
                 "settle": {
                     "type": "string", "enum": ["fast", "strict", "content"],
