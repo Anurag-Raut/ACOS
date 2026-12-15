@@ -446,7 +446,7 @@ One input action: `tap`, `long_press`, `swipe`, `type`, `key`, `back`, `rotate`,
 Other action shapes:
 
 ```json
-{"kind": "type", "selector": {"id": "input"}, "text": "World", "clear": false}
+{"kind": "type", "text": "World"}
 {"kind": "key", "key": "enter"}
 {"kind": "swipe", "from": {"x": 540, "y": 1800}, "to": {"x": 540, "y": 600}, "duration_ms": 300}
 {"kind": "rotate", "orientation": "landscape"}

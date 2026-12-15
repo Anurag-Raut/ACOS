@@ -367,6 +367,16 @@ impl<B: Backend> Server<B> {
                 &args,
             );
         }
+        if let Err((field, reason)) = validate_call_arguments(name, &args) {
+            let envelope = invalid_call_argument_envelope(&args, &field, &reason);
+            return tool_result(
+                id,
+                &envelope,
+                &self.negotiated_version(),
+                &self.config,
+                &args,
+            );
+        }
 
         let permit = match self.gate.acquire(self.config.queue_timeout, token) {
             Ok(permit) => permit,
@@ -473,17 +483,21 @@ impl<B: Backend> Server<B> {
     }
 
     fn call_context(&self, token: &CancelToken, args: &Value) -> CallContext {
-        let budget = args
-            .pointer("/base/budget")
-            .and_then(|value| serde_json::from_value::<ResourceBudget>(value.clone()).ok())
-            .unwrap_or_default();
-        let wall = budget
+        let budget = parse_call_budget(args).unwrap_or_default();
+        let default_ms = u64::try_from(self.config.default_call_timeout.as_millis())
+            .unwrap_or(u64::MAX);
+        let started = Instant::now();
+        let (deadline, configured_wall_ms) = match budget
             .wall_ms
-            .map(Duration::from_millis)
-            .unwrap_or(self.config.default_call_timeout);
+            .and_then(|ms| started.checked_add(Duration::from_millis(ms)).map(|d| (d, ms)))
+        {
+            Some(found) => found,
+            None => (started + self.config.default_call_timeout, default_ms),
+        };
         CallContext {
             cancel: token.clone(),
-            deadline: Instant::now() + wall,
+            deadline,
+            wall_budget_ms: configured_wall_ms,
             budget,
             allowed_roots: self.config.allowed_roots.clone(),
             artifacts_dir: self.config.artifacts_dir.clone(),
@@ -672,6 +686,94 @@ fn pass_with_result(request_id: &str, result: Value) -> Envelope {
         Metrics::wall_ms(0),
     )
     .with_value_result(result)
+}
+
+fn parse_call_budget(args: &Value) -> Result<ResourceBudget, (String, String)> {
+    let Some(value) = args.pointer("/base/budget") else {
+        return Ok(ResourceBudget::default());
+    };
+    ResourceBudget::from_json(value).map_err(|(field, reason)| {
+        let field = if field == "budget" {
+            "base.budget".to_string()
+        } else {
+            format!("base.budget.{field}")
+        };
+        (field, reason)
+    })
+}
+
+fn validate_call_arguments(tool: &str, args: &Value) -> Result<(), (String, String)> {
+    parse_call_budget(args)?;
+    if tool == "acos_text" && args.get("text").and_then(Value::as_str) == Some("") {
+        return Err(("text".to_string(), "must not be empty".to_string()));
+    }
+    if tool == "acos_action" {
+        if let Some(action) = args.get("action") {
+            let kind = action.get("kind").and_then(Value::as_str).unwrap_or("tap");
+            if matches!(kind, "type" | "text")
+                && action.get("text").and_then(Value::as_str) == Some("")
+            {
+                return Err(("action.text".to_string(), "must not be empty".to_string()));
+            }
+        }
+    }
+    match args.get("settle_timeout_ms") {
+        None | Some(Value::Null) => {}
+        Some(Value::Number(number)) => match number.as_u64() {
+            Some(0) => {
+                return Err((
+                    "settle_timeout_ms".to_string(),
+                    "must be > 0".to_string(),
+                ))
+            }
+            Some(ms) if ms > 600_000 => {
+                return Err((
+                    "settle_timeout_ms".to_string(),
+                    "must be in 1..=600000".to_string(),
+                ))
+            }
+            Some(_) => {}
+            None => {
+                return Err((
+                    "settle_timeout_ms".to_string(),
+                    format!("must be a positive integer (got {})", Value::Number(number.clone())),
+                ))
+            }
+        },
+        Some(other) => {
+            return Err((
+                "settle_timeout_ms".to_string(),
+                format!("must be a positive integer (got {other})"),
+            ))
+        }
+    }
+    Ok(())
+}
+
+fn invalid_call_argument_envelope(args: &Value, field: &str, reason: &str) -> Envelope {
+    let request_id = args
+        .pointer("/base/request_id")
+        .and_then(Value::as_str)
+        .unwrap_or("req_invalid_argument");
+    Envelope::failure(
+        request_id,
+        ProtocolBackend::AcosNative,
+        Fidelity::StaticAnalysis,
+        ProtocolError::new(
+            ErrorCode::InvalidArgument,
+            format!("invalid argument `{field}`: {reason}"),
+        )
+        .with_hint(if field == "text" || field == "action.text" {
+            "Pass the characters to type as a non-empty string. To delete characters, use acos_key \
+             delete; to replace a field's contents, use a scenario `type: {clear: true}` step."
+        } else {
+            "Budget and timeout arguments are positive integers: raise wall_ms/memory_mib/cpu_ms/\
+             settle_timeout_ms above 0, or omit the field to use the engine default. Zero is \
+             rejected because it would expire immediately instead of meaning 'no limit'."
+        })
+        .with_details(json!({"field": field, "reason": reason})),
+        Metrics::wall_ms(0),
+    )
 }
 
 fn cancelled_envelope(tool: &str) -> Envelope {

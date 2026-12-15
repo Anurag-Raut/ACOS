@@ -917,7 +917,7 @@ pub struct SessionObserveArgs {
     #[arg(long)]
     pub screenshot: Option<PathBuf>,
     /// P12b: strict/fast settle deadline in milliseconds (default: engine).
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=600000))]
     pub settle_timeout_ms: Option<u64>,
     /// Emit the standard ACOS JSON envelope instead of a text summary.
     #[arg(long)]
@@ -948,7 +948,7 @@ pub struct SessionTapArgs {
     #[arg(long = "testID")]
     pub test_id: Option<String>,
     /// P12b: strict/fast settle deadline in milliseconds (default: engine).
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=600000))]
     pub settle_timeout_ms: Option<u64>,
     /// Emit the standard ACOS JSON envelope instead of a text summary.
     #[arg(long)]
@@ -964,7 +964,7 @@ pub struct SessionKeyArgs {
     /// Key code (`4` = BACK, `66` = ENTER) or a name (`back`, `home`, `enter`).
     pub code: String,
     /// P12b: strict/fast settle deadline in milliseconds (default: engine).
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=600000))]
     pub settle_timeout_ms: Option<u64>,
     /// Emit the standard ACOS JSON envelope instead of a text summary.
     #[arg(long)]
@@ -983,7 +983,7 @@ pub struct SessionTextArgs {
     #[arg(long = "text", value_name = "TEXT")]
     pub text_flag: Option<String>,
     /// P12b: strict/fast settle deadline in milliseconds (default: engine).
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=600000))]
     pub settle_timeout_ms: Option<u64>,
     /// Emit the standard ACOS JSON envelope instead of a text summary.
     #[arg(long)]
@@ -1234,6 +1234,15 @@ fn session_text(args: SessionTextArgs) -> ExitCode {
             return emit(&envelope, args.json);
         }
     };
+    if text.is_empty() {
+        let envelope = fail(
+            &new_request_id(),
+            ErrorCode::InvalidArgument,
+            "`text` must not be empty",
+            json!({"field": "text", "reason": "must not be empty"}),
+        );
+        return emit(&envelope, args.json);
+    }
     let daemon_args = json!({
         "base": daemon_base(&args.session),
         "text": text.clone(),

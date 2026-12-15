@@ -972,9 +972,13 @@ snapshot is in [`results/mcp/tools.md`](../results/mcp/tools.md) and
   `requestId`. The worker kills the child process **and its whole process group**
   and replies with an `INTERNAL` envelope carrying `details.cancelled: true`.
 * **Timeouts and limits.** A request budget (`base.budget.wall_ms`) is a hard
-  wall-clock limit → `TIMEOUT`. The captured-output cap, queue wait and memory
-  budget map to `RESOURCE_LIMIT`. Exceeding `base.budget.memory_mib` when the
-  backend reports peak RSS converts the result to `RESOURCE_LIMIT`.
+  wall-clock limit → `TIMEOUT`. Budget fields (`wall_ms`, `memory_mib`, `cpu_ms`)
+  and `settle_timeout_ms` must be positive integers > 0; `0`, negative and
+  non-integer values are rejected with `INVALID_ARGUMENT` naming the field
+  (`details.field`) before anything launches. The captured-output cap, queue
+  wait and memory budget map to `RESOURCE_LIMIT`. Exceeding
+  `base.budget.memory_mib` when the backend reports peak RSS converts the result
+  to `RESOURCE_LIMIT`.
 * **Concurrency.** At most `ACOS_MCP_MAX_CONCURRENCY` calls run at once;
   additional calls queue up to `ACOS_MCP_QUEUE_TIMEOUT_MS`, then return a
   structured `RESOURCE_LIMIT`.
