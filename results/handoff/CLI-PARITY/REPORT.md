@@ -2,7 +2,8 @@
 
 Branch: `v080/cli-parity` (based on `origin/release/0.8.0`, with
 `origin/v080/settle-input` merged for `session swipe`/settle work and
-`origin/release/0.8.0` merged again after it moved).
+`origin/release/0.8.0` merged again after it gained webview-settings and
+settle-input).
 No PR opened. One report for the whole task.
 
 ## Summary
@@ -64,9 +65,9 @@ No PR opened. One report for the whole task.
 
 | Test | Result |
 |---|---|
-| `cargo test -p acos-cli --bin acos` (367 tests) | pass |
+| `cargo test -p acos-cli --bin acos` (379 tests) | pass |
 | `cargo test -p acos-cli --test cli_parity` (11 tests) | pass |
-| `cargo test -p acos-cli --test v060_input_settle` (9 passed, 3 ignored live) | pass |
+| `cargo test -p acos-cli --test v060_input_settle` (10 passed, 3 ignored live) | pass |
 | `cargo test -p acos-mcp --lib` (106 tests) | pass |
 | `cargo test -p acos-mcp --test art_default` (8 tests) | pass |
 | `cargo test -p acos-mcp --test docs --test guide --test documentation_args` | pass |
@@ -74,7 +75,8 @@ No PR opened. One report for the whole task.
 | `scenarios/negative/tap-duplicate-bounds-wrong.yaml` | fail as expected (`INPUT_NOT_HANDLED`) |
 | `scenarios/text-clear.yaml` (live ART) | pass |
 | `scenarios/negative/text-clear-still-old.yaml` | fail as expected (`ASSERTION_FAILED`) |
-| `scenarios/counter.yaml`, `form-validation.yaml`, `w16-text-input.yaml` | pass |
+| `scenarios/counter.yaml` | pass |
+| `scenarios/long-press.yaml` and `negative/swipe-noop-expect-change.yaml` | pass / expected `ASSERTION_FAILED` |
 | `net-check.yaml`, `net-check-offline.yaml`, `net-network-off.yaml`, `net-network-offline.yaml`, `net-network-real.yaml` | pass |
 
 ## Notes / not done
