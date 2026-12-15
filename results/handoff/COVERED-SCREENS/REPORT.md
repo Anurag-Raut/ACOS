@@ -8,19 +8,57 @@
 | A2 bug | Warm-mounted old RN screen mixed into compact tree / selectors / content settle |
 | Fix | Guest marks a node `occluded` only when a later-drawn opaque sibling subtree fully covers it; host excludes occluded nodes from compact tree, selectors and content-settle hash |
 | New reply fields | raw tree node `occluded: true`; tree metadata `occluded_hidden`; opt-in `acos_observe_tree {include_occluded:true}` returns occluded nodes flagged |
-| New tests | fixture `covered-screens` (opaque cover, translucent + partial sheet), Gaten fresh onboarding; 3 positive scenarios + 3 negative twins; unit tests in protocol/verify/serve |
+| New tests | fixture `covered-screens` (opaque cover, translucent + partial sheet, rounded card, clip parent, alpha animation, SurfaceView), Gaten fresh onboarding; 7 positive scenarios + 5 negative twins; unit tests in protocol/verify/serve |
 | Regression table | 36/36 pass, including `theme-backstack` (5/5 repeated runs) and `metro-reload` |
-| Docs / schemas | `docs/AGENT_GUIDE.md` workflow topic updated; generated `crates/acos-protocol/schema/ui-tree.json` refreshed |
+| Docs / schemas | `docs/AGENT_GUIDE.md` workflow topic updated; `docs/AGENT_API.md` occlusion/assertion contract added; generated `crates/acos-protocol/schema/ui-tree.json` refreshed |
+| Review round | All 10 findings addressed and tested; pushed on `v080/covered-screens` |
+
+## Review round (fc2d83efb) fixes
+
+| # | Finding | Result |
+|---|---|---|
+| 1 | `assert_not_visible` / `assert_state visible:false` false pass with stacked matches | Fixed: user-visible non-occluded match checked first; occluded fallback only when no visible match. Passing occluded actual carries `occluded:true` and message says occluded. Unit tests + `negative/covered-screens-stacked-close{,-state}`. |
+| 2 | `getOpacity()` trusted for rounded drawables | Fixed: strict allowlist — exact `ColorDrawable` (alpha 255, color alpha 255, no filter), rectangular opaque `GradientDrawable`, rectangular `LayerDrawable`/RN composite whose outline has radius 0 and matches bounds and that has a provably opaque full-bounds layer. Everything else rejected. Fixture mode `rounded-card` + scenario. |
+| 3 | Missed clip outline / legacy animations | Fixed: `hasNonRectangularOutlineClip` checks `getClipToOutline()` on the view and ancestors (full-bounds rect outline allowed for DecorView); `getAnimation()!=null` rejected on view and ancestors in both `ownAlphaIsOne` and `coverRectOnScreen`. Fixture modes `clip-parent`, `alpha-animation` + scenarios. |
+| 4 | Main-thread O(N²) / allocation cost | Fixed: Method caches for `isChildrenDrawingOrderEnabled`/`getChildDrawingOrder`, bottom-up cover returns, `CoverCache` deleted, `pos==0` propagation skipped, `inherited` passed through when `later` empty, cover subsumption, layout-index boolean array replaces ViewSet scans (no `identityHashCode`). Identity-order cache for default child order. Latency below. |
+| 5 | Document v0.8.0 assertion occlusion contract | Fixed: `AGENT_GUIDE.md` workflow topic and `AGENT_API.md` new §9.1.1; passing occluded actual/message include occluded. |
+| 6 | Duplicate forwarded-child recursion | Fixed: forwarded children walked once in the trailing layout-order loop. |
+| 7 | `SurfaceView` as opaque cover | Fixed: rejected in `hasOpaqueBackground` and ancestor checks. Fixture mode `surface` + scenario. |
+| 8 | `sActivityLaunchOrder` thread safety/pruning | Fixed: access synchronized; tokens no longer in live `mActivities` pruned on record. |
+| 9 | Virtual child occluded flag when not visible | Fixed: `occluded:true` emitted only when `visible` too. |
+| 10 | `occluded_hidden` field description | Fixed: MCP descriptors and docs state it is the raw occluded node count including when `include_occluded:true`. |
+
+### Assertion tests failing on fc2d83efb
+
+- `assert_not_visible_fails_when_a_visible_match_sits_above_an_occluded_one` and `assert_state_visible_false_fails_when_a_visible_match_sits_above_an_occluded_one` (unit tests) fail on the old first-match `locate_including_invisible` logic.
+- `passing_not_visible_and_state_on_an_occluded_node_report_occluded` verifies `occluded:true` and message on occluded passes.
+- Running the new scenarios against an old `fc2d83efb` build:
+  - `covered-screens-rounded-card`, `covered-screens-clip-parent`, `covered-screens-alpha-animation`, `covered-screens-surface` fail on old with `ELEMENT_OFFSCREEN` (the old code wrongly marked the corner/covered target occluded).
+  - `negative/covered-screens-stacked-close` and `negative/covered-screens-stacked-close-state` fail on old as negative scenarios: old assertions pass incorrectly (INTERNAL: expected `ASSERTION_FAILED`).
+
+### Performance approach and latency
+
+- The occlusion walk first runs one pre-order size pass recording each node's subtree slot in a `LayoutIndex`; a `boolean[]` sized to the tree marks occluded nodes by traversal start index during a single draw-order walk. Compact output consumes the boolean array in pre-order. No `ViewSet`, `CoverCache`, `IdentityHashMap` or `System.identityHashCode` remains in the walk.
+- Covers are returned bottom-up (no cache), merged/subsumed in `addCover`, and only propagated when `pos > 0`; when no later covers exist the parent's `inherited` list is passed through unchanged.
+- `isChildrenDrawingOrderEnabled`/`getChildDrawingOrder` are cached in static fields; the common identity order is returned from a static cache (no per-group `order`/`seen`/`z` allocations).
+- Measured with 10 `acos_observe_tree {settle:"fast"}` calls per run, fresh MCP daemon, old vs new binary:
+
+| Target | Nodes | Before median (mean) | After median (mean) |
+|---|---:|---:|---:|
+| ~2000-node tree (1561 compact) | 1561 | 208.25 ms (208.04) | 211.32 ms (211.18); repeat run 205.52 ms |
+| Gaten Settings | 33 | 117.08 ms (113.30) | 112.13 ms (108.71) |
+
+The large-tree difference is within run-to-run variance (repeat medians 205–211 ms); Gaten Settings is ~5–11 ms faster and now reports `occluded_hidden:0` instead of `1`.
 
 ## AOSP reference and ACOS extension
 
 - `frameworks/base/core/java/android/view/View.java:11477` `isVisibleToUser(Rect)` checks attachment/window visibility, VISIBLE + alpha/transitionAlpha ancestors, and a non-empty `getGlobalVisibleRect`. It does **not** consider a later-drawn sibling covering the view.
 - `frameworks/base/core/java/android/view/AccessibilityInteractionController.java:965` `adjustIsVisibleToUserIfNeeded` only rejects nodes outside an interactive `Region`; it does not inspect sibling draw order or opacity.
-- ACOS keeps `visible` (framework geometry/a11y visibility) and `occluded` separate, and goes further only with a strict positive proof: a covering sibling subtree must be later in real draw order (`getChildDrawingOrder` + Z/elevation stable sort), have effective alpha 1 through the root chain, have an opaque background (`Drawable.getOpacity() == PixelFormat.OPAQUE`, drawable alpha 255, and ColorDrawable color alpha 255), and after `getGlobalVisibleRect` clipping/transforms plus explicit ancestor `clipChildren`/`clipToPadding`/clip-bounds clipping fully contain the target's visible rect. Transformed covering views (`Matrix` non-identity) and `clipToOutline` covers are skipped to avoid false negatives. Transparent wrappers, translucent overlays and partial sheets do not satisfy containment/opacity and never hide the target.
+- ACOS keeps `visible` (framework geometry/a11y visibility) and `occluded` separate, and goes further only with a strict positive proof: a covering sibling subtree must be later in real draw order (`getChildDrawingOrder` + Z/elevation stable sort), have effective alpha 1 and no running animation through the root chain, have a provably rectangular-opaque background (exact `ColorDrawable` with alpha/color alpha 255 and no filter; rectangular `GradientDrawable` with `OPAQUE` opacity; rectangular `LayerDrawable`/RN composite whose outline radius is 0 and matches bounds and that has a provably opaque full-bounds layer), and after `getGlobalVisibleRect` clipping/transforms plus explicit ancestor `clipChildren`/`clipToPadding`/clip-bounds clipping fully contain the target's visible rect. Transformed covering views (`Matrix` non-identity), `SurfaceView`, and non-rectangular `clipToOutline` makes/ancestors are skipped to avoid false negatives. Transparent wrappers, translucent overlays and partial sheets do not satisfy containment/opacity and never hide the target. React Native's `CompositeBackgroundDrawable` wrapping `BackgroundDrawable` is conservatively not provably opaque, so Gaten's old Home remains visible rather than being hidden (see below).
 
 ## Behaviour
 
-- Guest (`LaunchMain.java`): precomputes per-root occluded views and writes `"occluded":true` on raw nodes (View nodes and virtual WebView children inherit host occlusion). Raw nodes stay in the full tree. The occlusion state uses reference-equality `ViewSet`/`CoverCache` containers (no `IdentityHashMap`/`System.identityHashCode`) so probes do not perturb the app's identity-hash sequence.
+- Guest (`LaunchMain.java`): precomputes per-root occluded booleans indexed by pre-order layout position and writes `"occluded":true` on raw nodes (View nodes and virtual WebView children inherit host occlusion; virtual children emit it only when also `visible`). Raw nodes stay in the full tree. The occlusion walk uses no `IdentityHashMap`/`System.identityHashCode` and (review round) no ViewSet/CoverCache, so probes do not perturb the app's identity-hash sequence.
 - Protocol (`ui.rs`): `UiNode.occluded`; selectors skip occluded nodes unless `include_invisible`; `text_lines`, focused-node lookup and hit-testing skip occluded nodes.
 - Reply (`reply.rs`, `serve.rs`): compact tree omits occluded nodes by default; `compact_nodes_with(_, true)` includes them flagged; `occluded_hidden` is emitted in tree metadata and preserved through compact shaping; `include_occluded:true` is accepted by `acos_observe_tree` and wired through shaping. No text/bounds dedupe was added.
 - Verify (`settle.rs`): `content_signature` hashes only non-occluded nodes (occluded subtrees are spliced out); `assert_not_visible`/`assert_state visible:false` treat occluded nodes as not user-visible.
@@ -44,14 +82,24 @@
 
 ## New fixture and scenario results
 
+Final 12-scenario run on the fixed build (all outcomes as expected):
+
 | Scenario | Result | Before compact | After compact | occluded_hidden |
 |---|---|---:|---:|---:|
 | `covered-screens.yaml` | pass | 5 | 2 | 4 |
 | `negative/covered-screens-wrong.yaml` | fail as expected (`ELEMENT_OFFSCREEN`) | - | - | - |
 | `covered-screens-overlays.yaml` | pass | 5 | 5 | 0 |
 | `negative/covered-screens-overlays-wrong.yaml` | fail as expected (`ASSERTION_FAILED`) | - | - | - |
-| `gaten-covered-screens.yaml` | pass | 52 | 17 | 159 |
-| `negative/gaten-covered-screens-wrong.yaml` | fail as expected (`ELEMENT_OFFSCREEN`) | - | - | - |
+| `covered-screens-rounded-card.yaml` | pass (old: failed `ELEMENT_OFFSCREEN`) | - | - | - |
+| `covered-screens-clip-parent.yaml` | pass (old: failed `ELEMENT_OFFSCREEN`) | - | - | - |
+| `covered-screens-alpha-animation.yaml` | pass (old: failed `ELEMENT_OFFSCREEN`) | - | - | - |
+| `covered-screens-surface.yaml` | pass (old: failed `ELEMENT_OFFSCREEN`) | - | - | - |
+| `negative/covered-screens-stacked-close.yaml` | fail as expected (`ASSERTION_FAILED`; old wrongly passed) | - | - | - |
+| `negative/covered-screens-stacked-close-state.yaml` | fail as expected (`ASSERTION_FAILED`; old wrongly passed) | - | - | - |
+| `gaten-covered-screens.yaml` | pass (conservative: old Home visible) | 52 | 52 | 0 (old: 17 / 159) |
+| `negative/gaten-covered-screens-wrong.yaml` | fail as expected (`ASSERTION_FAILED`) | - | - | - |
+
+Gaten honest outcome under the strict drawable allowlist: `CompositeBackgroundDrawable` wraps RN `BackgroundDrawable`, whose `getOpacity()` is opaque but which is not provably rectangular-opaque per the review rule (it may carry border radius); the composite is therefore rejected. On the `Connect WaniKani` step the old Home remains visible: final compact visible nodes 52 (text/content_desc-bearing nodes included; matches the old 52 before count), `occluded_hidden:0`. The scenario asserts both the current step and old Home (`Daily streak`) visible; the negative asserts `assert_not_visible Daily streak` fails `ASSERTION_FAILED`. This is accepted conservative behavior; the old screen is no longer claimed hidden.
 
 MCP check on the native fixture (`mode=covered`): default compact returned `node_count:2` (`Opaque cover`, `Covered Screens`) with `occluded_hidden:4`; `include_occluded:true` returned `node_count:5` with `Base screen`, `Covered target`, `Partial target` flagged `occluded:true`.
 
@@ -114,3 +162,4 @@ Explanations:
 - `cargo test -p acos-mcp --test docs --test guide --test documentation_args` — pass.
 - `tools/verify/check-layout.sh` — pass.
 - New scenarios + negative twins above, MCP `include_occluded` check, `theme-backstack` 5/5 repeated, and full 36-scenario regression table — pass as expected.
+- Review round rerun: `cargo test -p acos-protocol -p acos-verify` (including new assertion unit tests) pass; `cargo test -p acos-art --lib` 279 passed, 1 ignored; `cargo test -p acos-cli --bin acos` 380 passed; `cargo test -p acos-mcp --test docs --test guide --test documentation_args` pass; `tools/verify/check-layout.sh` pass; all 12 covered-screen scenarios above pass/fail as expected; all 36 regression scenarios pass, including `theme-backstack`, `metro-reload` and all Gaten RN scenarios.

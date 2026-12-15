@@ -1,8 +1,9 @@
 version: 1
 name: negative-gaten-covered-screens-wrong
 description: >-
-  On the Connect WaniKani step the warm-mounted Home screen is hidden, so
-  asserting Daily streak visible must fail as ELEMENT_OFFSCREEN.
+  On the Connect WaniKani step the conservative drawable rule keeps the old
+  Home visible, so asserting Daily streak not visible must fail with
+  ASSERTION_FAILED rather than hide it.
 app: /home/Qui/Projects/acos/.cache/gaten/gaten-dev-f52df4f-x86_64-debug.apk
 engine: native-preferred
 fallback: forbid
@@ -11,7 +12,7 @@ isolation: process
 display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 400}
 animations: off
 expectation: fail
-expect_error: {code: ELEMENT_OFFSCREEN}
+expect_error: {code: ASSERTION_FAILED}
 budgets: {memory_mib: 4096, wall_ms: 240000}
 steps:
   - launch:
@@ -36,5 +37,5 @@ steps:
       timeout_ms: 30000
       settle: content
       settle_timeout_ms: 20000
-  - assert_visible:
+  - assert_not_visible:
       selector: {text: {contains: "Daily streak"}}
