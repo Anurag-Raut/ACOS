@@ -419,7 +419,7 @@ impl CliBackend {
         };
         let apk_path = match safety::validate_path(apk, &ctx.allowed_roots) {
             Ok(path) => path,
-            Err(reason) => return unsafe_path(request_id, apk, &reason),
+            Err(reason) => return unsafe_path(request_id, apk, &reason, &ctx.allowed_roots),
         };
         let argv = vec![
             "inspect".to_string(),
@@ -445,7 +445,7 @@ impl CliBackend {
         };
         let dex_path = match safety::validate_path(path, &ctx.allowed_roots) {
             Ok(path) => path,
-            Err(reason) => return unsafe_path(request_id, path, &reason),
+            Err(reason) => return unsafe_path(request_id, path, &reason, &ctx.allowed_roots),
         };
         let main = args
             .get("main")
@@ -507,7 +507,7 @@ impl CliBackend {
         };
         let scenario_path = match safety::validate_path(scenario, &ctx.allowed_roots) {
             Ok(path) => path,
-            Err(reason) => return unsafe_path(request_id, scenario, &reason),
+            Err(reason) => return unsafe_path(request_id, scenario, &reason, &ctx.allowed_roots),
         };
 
         let mut argv = vec![
@@ -521,7 +521,7 @@ impl CliBackend {
                     argv.push("--apk".to_string());
                     argv.push(path.display().to_string());
                 }
-                Err(reason) => return unsafe_path(request_id, apk, &reason),
+                Err(reason) => return unsafe_path(request_id, apk, &reason, &ctx.allowed_roots),
             }
         }
         if let Some(artifacts) = args.get("artifacts").and_then(Value::as_str) {
@@ -530,7 +530,7 @@ impl CliBackend {
                     argv.push("--artifacts".to_string());
                     argv.push(path.display().to_string());
                 }
-                Err(reason) => return unsafe_path(request_id, artifacts, &reason),
+                Err(reason) => return unsafe_path(request_id, artifacts, &reason, &ctx.allowed_roots),
             }
         }
         // FB4: a run owns its artifacts directory. The CLI refuses a non-empty
@@ -549,7 +549,7 @@ impl CliBackend {
                     argv.push("--reference".to_string());
                     argv.push(path.display().to_string());
                 }
-                Err(reason) => return unsafe_path(request_id, reference, &reason),
+                Err(reason) => return unsafe_path(request_id, reference, &reason, &ctx.allowed_roots),
             }
         }
         if let Some(fidelity) = args.get("required_fidelity").and_then(Value::as_str) {
@@ -675,7 +675,7 @@ impl CliBackend {
                     argv.push("--sdk".to_string());
                     argv.push(path.display().to_string());
                 }
-                Err(reason) => return unsafe_path(request_id, sdk, &reason),
+                Err(reason) => return unsafe_path(request_id, sdk, &reason, &ctx.allowed_roots),
             }
         }
         if let Some(build_tools) = args.get("build_tools").and_then(Value::as_str) {
@@ -1147,13 +1147,23 @@ fn invalid_argument(request_id: &str, field: &str, reason: &str) -> Envelope {
     )
 }
 
-fn unsafe_path(request_id: &str, path: &str, reason: &str) -> Envelope {
+fn unsafe_path(
+    request_id: &str,
+    path: &str,
+    reason: &str,
+    roots: &[std::path::PathBuf],
+) -> Envelope {
+    let roots_json: Vec<String> = roots
+        .iter()
+        .map(|root| root.display().to_string())
+        .collect();
     Envelope::failure(
         request_id,
         ProtocolBackend::AcosNative,
         Fidelity::StaticAnalysis,
         ProtocolError::new(ErrorCode::UnsafePath, reason.to_string())
-            .with_details(json!({"path": path})),
+            .with_hint(safety::allowed_roots_hint(roots))
+            .with_details(json!({"path": path, "allowed_roots": roots_json})),
         Metrics::wall_ms(0),
     )
 }

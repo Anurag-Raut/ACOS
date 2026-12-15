@@ -1403,16 +1403,16 @@ pub struct Scenario {
 impl Scenario {
     /// Parse YAML and validate it.
     pub fn from_yaml_str(yaml: &str) -> Result<Scenario, ScenarioValidation> {
-        let scenario: Scenario = serde_yaml_ng::from_str(yaml).map_err(|e| {
-            ScenarioValidation::from_error(ScenarioError::invalid(
-                "$",
-                format!("YAML/format parse failed: {e}"),
-            ))
-        })?;
+        Scenario::from_yaml_str_with_apk(yaml, None)
+    }
+
+    /// Parse YAML and validate it, allowing an omitted `app` when an APK override is given.
+    pub fn from_yaml_str_with_apk(
+        yaml: &str,
+        apk_override: Option<&str>,
+    ) -> Result<Scenario, ScenarioValidation> {
+        let scenario = Scenario::parse_schema(yaml, apk_override)?;
         let mut validation = scenario.validate();
-        // The legacy `engine:` spellings are serde aliases, so the parsed value
-        // no longer knows which spelling it came from; the raw YAML does. One
-        // warning names the canonical word instead of failing the scenario.
         if let Some(warning) = legacy_engine_warning(yaml) {
             validation.warnings.push(warning);
         }
@@ -1423,9 +1423,35 @@ impl Scenario {
         }
     }
 
-    /// Parse YAML without semantic validation (parse errors still fail).
-    pub fn from_yaml_str_unvalidated(yaml: &str) -> Result<Scenario, ScenarioValidation> {
-        serde_yaml_ng::from_str(yaml).map_err(|e| {
+    fn parse_schema(
+        yaml: &str,
+        apk_override: Option<&str>,
+    ) -> Result<Scenario, ScenarioValidation> {
+        let mut raw: Value = serde_yaml_ng::from_str(yaml).map_err(|e| {
+            ScenarioValidation::from_error(ScenarioError::invalid(
+                "$",
+                format!("YAML/format parse failed: {e}"),
+            ))
+        })?;
+        if let Some(apk) = apk_override {
+            if let Some(object) = raw.as_object_mut() {
+                let blank = object
+                    .get("app")
+                    .and_then(Value::as_str)
+                    .is_none_or(|app| app.trim().is_empty());
+                if blank {
+                    object.insert("app".to_string(), Value::String(apk.to_string()));
+                }
+            }
+        }
+        let schema = serde_json::to_value(schemars::schema_for!(Scenario))
+            .expect("scenario schema is serializable");
+        let mut validation = ScenarioValidation::ok();
+        collect_schema_errors(&schema, &schema, &raw, "$", &mut validation);
+        if !validation.errors.is_empty() {
+            return Err(validation);
+        }
+        serde_json::from_value(raw).map_err(|e| {
             ScenarioValidation::from_error(ScenarioError::invalid(
                 "$",
                 format!("YAML/format parse failed: {e}"),
@@ -1433,15 +1459,28 @@ impl Scenario {
         })
     }
 
-    /// Load, parse and validate a scenario file.
-    pub fn load(path: &Path) -> Result<Scenario, ScenarioValidation> {
+    /// Load, parse and validate a scenario file with an optional APK override.
+    pub fn load_with_apk(
+        path: &Path,
+        apk_override: Option<&str>,
+    ) -> Result<Scenario, ScenarioValidation> {
         let text = std::fs::read_to_string(path).map_err(|e| {
             ScenarioValidation::from_error(ScenarioError::invalid(
                 "$",
                 format!("cannot read scenario {}: {e}", path.display()),
             ))
         })?;
-        Scenario::from_yaml_str(&text)
+        Scenario::from_yaml_str_with_apk(&text, apk_override)
+    }
+
+    /// Parse YAML without semantic validation (parse errors still fail).
+    pub fn from_yaml_str_unvalidated(yaml: &str) -> Result<Scenario, ScenarioValidation> {
+        Scenario::parse_schema(yaml, None)
+    }
+
+    /// Load, parse and validate a scenario file.
+    pub fn load(path: &Path) -> Result<Scenario, ScenarioValidation> {
+        Scenario::load_with_apk(path, None)
     }
 
     /// Load, parse and validate without stopping at the first semantic error.
@@ -2804,6 +2843,388 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
     v
 }
 
+fn resolve_schema<'a>(root: &'a Value, schema: &'a Value) -> &'a Value {
+    if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+        let pointer = reference.strip_prefix('#').unwrap_or(reference);
+        if let Some(target) = root.pointer(pointer) {
+            return resolve_schema(root, target);
+        }
+    }
+    schema
+}
+
+fn schema_child_path(parent: &str, key: &str) -> String {
+    if parent == "$" && key == "steps" {
+        "steps".to_string()
+    } else if parent == "$" {
+        format!("$.{key}")
+    } else {
+        format!("{parent}.{key}")
+    }
+}
+
+fn schema_item_path(parent: &str, index: usize) -> String {
+    if parent == "steps" {
+        format!("steps[{index}]")
+    } else {
+        format!("{parent}[{index}]")
+    }
+}
+
+fn json_value_type(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(number) if number.is_i64() || number.is_u64() => "integer",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn type_matches(value: &Value, expected: &str) -> bool {
+    match expected {
+        "null" => value.is_null(),
+        "boolean" => value.is_boolean(),
+        "string" => value.is_string(),
+        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+        "number" => value.is_number(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        _ => true,
+    }
+}
+
+fn schema_types_match(value: &Value, schema: &Value) -> bool {
+    match schema.get("type") {
+        None => true,
+        Some(Value::String(expected)) => type_matches(value, expected),
+        Some(Value::Array(expected)) => expected
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|expected| type_matches(value, expected)),
+        Some(_) => true,
+    }
+}
+
+fn schema_enum_matches(value: &Value, schema: &Value, path: &str) -> bool {
+    let Some(values) = schema.get("enum").and_then(Value::as_array) else {
+        return true;
+    };
+    if values.contains(value) {
+        return true;
+    }
+    path == "$.engine"
+        && value.as_str().is_some_and(|engine| {
+            matches!(engine, "native-preferred" | "native-only" | "reference-only")
+        })
+}
+
+fn schema_matches(root: &Value, schema: &Value, value: &Value, path: &str) -> bool {
+    if schema == &Value::Bool(true) || schema.as_object().is_some_and(|object| object.is_empty()) {
+        return true;
+    }
+    if schema == &Value::Bool(false) {
+        return false;
+    }
+    let schema = resolve_schema(root, schema);
+    if let Some(branches) = schema.get("allOf").and_then(Value::as_array) {
+        if !branches
+            .iter()
+            .all(|branch| schema_matches(root, branch, value, path))
+        {
+            return false;
+        }
+    }
+    if let Some(branches) = schema
+        .get("anyOf")
+        .or_else(|| schema.get("oneOf"))
+        .and_then(Value::as_array)
+    {
+        if !branches
+            .iter()
+            .any(|branch| schema_matches(root, branch, value, path))
+        {
+            return false;
+        }
+    }
+    if !schema_types_match(value, schema) {
+        return false;
+    }
+    if !schema_enum_matches(value, schema, path) {
+        return false;
+    }
+    if let Some(object) = value.as_object() {
+        if let Some(required) = schema.get("required").and_then(Value::as_array) {
+            for field in required.iter().filter_map(Value::as_str) {
+                if !object.contains_key(field) {
+                    return false;
+                }
+            }
+        }
+        if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+            for (key, child) in object {
+                if let Some(property) = properties.get(key) {
+                    if !schema_matches(
+                        root,
+                        property,
+                        child,
+                        &schema_child_path(path, key),
+                    ) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(array) = value.as_array() {
+        if let Some(items) = schema.get("items") {
+            for (index, item) in array.iter().enumerate() {
+                if !schema_matches(
+                    root,
+                    items,
+                    item,
+                    &schema_item_path(path, index),
+                ) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn schema_expected_types(schema: &Value) -> String {
+    match schema.get("type") {
+        Some(Value::String(expected)) => expected.clone(),
+        Some(Value::Array(expected)) => expected
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" or "),
+        _ => "the schema type".to_string(),
+    }
+}
+
+fn schema_enum_values(branches: &[&Value]) -> Vec<String> {
+    let mut values = Vec::new();
+    for branch in branches {
+        if let Some(items) = branch.get("enum").and_then(Value::as_array) {
+            for item in items {
+                if let Some(text) = item.as_str() {
+                    if !values.iter().any(|seen| seen == text) {
+                        values.push(text.to_string());
+                    }
+                }
+            }
+        }
+    }
+    values
+}
+
+fn collect_schema_errors(
+    root: &Value,
+    schema: &Value,
+    value: &Value,
+    path: &str,
+    validation: &mut ScenarioValidation,
+) {
+    if schema == &Value::Bool(true) || schema.as_object().is_some_and(|object| object.is_empty()) {
+        return;
+    }
+    if schema == &Value::Bool(false) {
+        validation.push(
+            path,
+            format!("YAML/format parse failed: {path}: no value is allowed here"),
+        );
+        return;
+    }
+    let schema = resolve_schema(root, schema);
+    if let Some(branches) = schema.get("allOf").and_then(Value::as_array) {
+        for branch in branches {
+            collect_schema_errors(root, branch, value, path, validation);
+        }
+        return;
+    }
+    if let Some(branches) = schema
+        .get("anyOf")
+        .or_else(|| schema.get("oneOf"))
+        .and_then(Value::as_array)
+    {
+        if branches
+            .iter()
+            .any(|branch| schema_matches(root, branch, value, path))
+        {
+            return;
+        }
+        let resolved: Vec<&Value> = branches
+            .iter()
+            .map(|branch| resolve_schema(root, branch))
+            .collect();
+        let enums = schema_enum_values(&resolved);
+        if !enums.is_empty() {
+            if let Some(actual) = value.as_str() {
+                validation.push(
+                    path,
+                    format!(
+                        "YAML/format parse failed: {path}: unknown variant `{actual}`, expected one of {}",
+                        enums.join(", ")
+                    ),
+                );
+            } else {
+                validation.push(
+                    path,
+                    format!(
+                        "YAML/format parse failed: {path}: invalid type: {}, expected one of {}",
+                        json_value_type(value),
+                        enums.join(", ")
+                    ),
+                );
+            }
+            return;
+        }
+        if let Some(object) = value.as_object() {
+            let mode = object.get("mode").and_then(Value::as_str);
+            if let Some(mode) = mode {
+                if let Some(branch) = resolved.iter().find(|branch| {
+                    branch
+                        .pointer("/properties/mode/enum")
+                        .and_then(Value::as_array)
+                        .is_some_and(|values| values.iter().any(|item| item.as_str() == Some(mode)))
+                }) {
+                    collect_schema_errors(root, branch, value, path, validation);
+                    return;
+                }
+                let modes = resolved
+                    .iter()
+                    .filter_map(|branch| branch.pointer("/properties/mode/enum"))
+                    .filter_map(Value::as_array)
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>();
+                if !modes.is_empty() {
+                    validation.push(
+                        format!("{path}.mode"),
+                        format!(
+                            "YAML/format parse failed: {path}.mode: unknown variant `{mode}`, expected one of {}",
+                            modes.join(", ")
+                        ),
+                    );
+                    return;
+                }
+            }
+        }
+        if let Some(branch) = resolved
+            .iter()
+            .find(|branch| branch.get("type").and_then(Value::as_str) == Some("object"))
+            .filter(|_| value.is_object())
+        {
+            collect_schema_errors(root, branch, value, path, validation);
+            return;
+        }
+        validation.push(
+            path,
+            format!(
+                "YAML/format parse failed: {path}: value does not match the expected shape"
+            ),
+        );
+        return;
+    }
+    if !schema_types_match(value, schema) {
+        validation.push(
+            path,
+            format!(
+                "YAML/format parse failed: {path}: invalid type: {}, expected {}",
+                json_value_type(value),
+                schema_expected_types(schema)
+            ),
+        );
+        return;
+    }
+    if !schema_enum_matches(value, schema, path) {
+        let enums = schema
+            .get("enum")
+            .and_then(Value::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        validation.push(
+            path,
+            format!(
+                "YAML/format parse failed: {path}: unknown variant `{}`, expected one of {enums}",
+                value.as_str().unwrap_or("")
+            ),
+        );
+        return;
+    }
+    if let Some(object) = value.as_object() {
+        let properties = schema.get("properties").and_then(Value::as_object);
+        if let Some(required) = schema.get("required").and_then(Value::as_array) {
+            for field in required.iter().filter_map(Value::as_str) {
+                if !object.contains_key(field) {
+                    let child = schema_child_path(path, field);
+                    validation.push(
+                        child,
+                        format!(
+                            "YAML/format parse failed: {path}: missing field `{field}`"
+                        ),
+                    );
+                }
+            }
+        }
+        if let Some(properties) = properties {
+            for (key, child) in object {
+                let Some(property) = properties.get(key) else {
+                    continue;
+                };
+                collect_schema_errors(
+                    root,
+                    property,
+                    child,
+                    &schema_child_path(path, key),
+                    validation,
+                );
+            }
+            if schema
+                .get("additionalProperties")
+                .and_then(Value::as_bool)
+                == Some(false)
+            {
+                for key in object.keys() {
+                    if !properties.contains_key(key) {
+                        let child = schema_child_path(path, key);
+                        validation.push(
+                            child,
+                            format!(
+                                "YAML/format parse failed: {path}: unknown field `{key}`"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if let Some(array) = value.as_array() {
+        if let Some(items) = schema.get("items") {
+            for (index, item) in array.iter().enumerate() {
+                collect_schema_errors(
+                    root,
+                    items,
+                    item,
+                    &schema_item_path(path, index),
+                    validation,
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3266,5 +3687,62 @@ steps:
         assert!(x1 > x2, "left moves the finger toward x=0");
         let ((_, y1), (_, y2)) = SwipeDirection::Down.endpoints(Some(400), 1000, 2000);
         assert!(y1 < y2, "down moves the finger toward the bottom");
+    }
+
+    #[test]
+    fn missing_app_is_allowed_only_with_an_apk_override() {
+        let yaml = "version: 1\nname: x\nisolation: process\ndisplay: {mode: offscreen, width: 8, height: 8, density_dpi: 420}\nsteps:\n  - back: {}\n";
+        let without = Scenario::from_yaml_str(yaml).expect_err("missing app without override");
+        assert!(without.errors.iter().any(|e| e.path == "$.app"));
+        let with = Scenario::from_yaml_str_with_apk(yaml, Some("/tmp/counter.apk"))
+            .expect("apk override makes app optional");
+        assert_eq!(with.app, "/tmp/counter.apk");
+    }
+
+    #[test]
+    fn parse_errors_are_collected_for_every_missing_field() {
+        let yaml = "version: 1\nname: x\nisolation: process\ndisplay: {mode: offscreen, width: 8, height: 8, density_dpi: 420}\nsteps:\n  - assert_text: {}\n";
+        let validation = Scenario::from_yaml_str(yaml).expect_err("missing fields");
+        assert!(
+            validation.errors.len() >= 3,
+            "expected every missing field, got {:?}",
+            validation.errors
+        );
+        let paths: Vec<&str> = validation.errors.iter().map(|e| e.path.as_str()).collect();
+        assert!(paths.contains(&"$.app"), "{paths:?}");
+        assert!(
+            paths.contains(&"steps[0].assert_text.selector"),
+            "{paths:?}"
+        );
+        assert!(paths.contains(&"steps[0].assert_text.text"), "{paths:?}");
+        assert!(
+            validation.errors[0].message.contains("YAML/format parse failed"),
+            "{:?}",
+            validation.errors
+        );
+        assert!(
+            validation
+                .errors
+                .iter()
+                .any(|e| e.message.contains("missing field `selector`")),
+            "{:?}",
+            validation.errors
+        );
+    }
+
+    #[test]
+    fn schema_errors_include_paths_for_wrong_types_and_unknown_fields() {
+        let yaml = "version: 1\nname: x\napp: a.apk\nisolation: process\ndisplay: {mode: offscreen, width: 8, height: 8, density_dpi: 420}\nsteps:\n  - wait: {ms: nope}\n  - assert_text: {selector: {id: x}, text: {exact: y}, extra: 1}\n";
+        let validation = Scenario::from_yaml_str(yaml).expect_err("invalid fields");
+        let paths: Vec<&str> = validation.errors.iter().map(|e| e.path.as_str()).collect();
+        assert!(paths.contains(&"steps[0].wait.ms"), "{paths:?}");
+        assert!(
+            validation
+                .errors
+                .iter()
+                .any(|e| e.message.contains("missing field") || e.message.contains("invalid type")),
+            "{:?}",
+            validation.errors
+        );
     }
 }

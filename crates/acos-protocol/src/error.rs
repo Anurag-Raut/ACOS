@@ -713,7 +713,7 @@ impl ErrorCode {
                 "Fix the named request argument. Read error.details for the field and accepted values."
             }
             ErrorCode::UnsafePath => {
-                "Use a path inside the workspace/artifacts directory. Absolute paths, `..` and symlink escapes are rejected."
+                "Use a path inside one of the allowed roots named in error.hint. Absolute paths outside them, `..` and symlink escapes are rejected."
             }
             ErrorCode::ZipSlip => {
                 "A native-library entry name escaped its target directory and was rejected. Treat the APK as hostile; do not extract it."

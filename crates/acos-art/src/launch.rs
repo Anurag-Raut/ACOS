@@ -10679,6 +10679,15 @@ fn interactive_serve(
                     .get("device_id")
                     .and_then(|v| v.as_i64())
                     .unwrap_or(1) as i32;
+                if code == 187 {
+                    protocol_write(&serde_json::json!({
+                        "ok": false,
+                        "cmd": "panel_key",
+                        "code": "UNSUPPORTED_ANDROID_API",
+                        "error": "recents not implemented",
+                    }));
+                    continue;
+                }
                 if code == 3 {
                     if event_type == "up" {
                         protocol_write(&serde_json::json!({"ok": true, "cmd": "panel_key", "code": code}));
@@ -11615,6 +11624,12 @@ fn interactive_serve(
                 // 8.7-9.2 ms per tap (`diagnosis/tap-split-*.txt`), the entire
                 // v0.3.0 M8 regression. See `unhandled_entry_fnv` below for where
                 // the value is taken now and why moving it changes nothing.
+                if cmd == "key" && key_code == Some(187) {
+                    let reply = unsupported_recents_reply(cmd);
+                    protocol_write(&reply);
+                    evidence.push(reply);
+                    continue;
+                }
                 let is_home_key = cmd == "key" && key_code == Some(3);
                 let injected = if is_home_key {
                     match control.submit(
@@ -18248,6 +18263,28 @@ mod picker_routing_tests {
             .expect("register trailing-space file");
         assert_eq!(entry.host_path, std::fs::canonicalize(&trailing).unwrap());
         assert_eq!(std::fs::read(&entry.host_path).unwrap(), b"untrimmed");
+    }
+}
+
+fn unsupported_recents_reply(cmd: &str) -> serde_json::Value {
+    serde_json::json!({
+        "ok": false,
+        "cmd": cmd,
+        "code": "UNSUPPORTED_ANDROID_API",
+        "error": "recents not implemented",
+    })
+}
+
+#[cfg(test)]
+mod recents_key_tests {
+    use super::*;
+
+    #[test]
+    fn recents_key_returns_a_structured_unsupported_reply() {
+        let reply = unsupported_recents_reply("key");
+        assert_eq!(reply["ok"], serde_json::json!(false));
+        assert_eq!(reply["code"], serde_json::json!("UNSUPPORTED_ANDROID_API"));
+        assert_eq!(reply["error"], serde_json::json!("recents not implemented"));
     }
 }
 

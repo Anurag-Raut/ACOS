@@ -618,7 +618,10 @@ pub struct ObserveRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_nodes: Option<usize>,
     /// Write this frame's PNG (`true` = under the session's artifacts and return
-    /// the path; a string = that destination inside the artifacts directory).
+    /// the path; a path string = that destination inside the session's
+    /// artifacts, an allowed workspace root, or the temp directory, with no
+    /// inline image preview; one level of surrounding literal quotes is
+    /// stripped).
     ///
     /// The pixels are always those of the frame the tree in the same reply
     /// describes; a placeholder/no-pixel frame is `NO_FRESH_FRAME`, never an
@@ -652,8 +655,10 @@ fn screenshot_argument_schema(_: &mut schemars::gen::SchemaGenerator) -> schemar
         metadata: Some(Box::new(Metadata {
             description: Some(
                 "Write this frame's PNG: `true` writes under the session's artifacts and \
-                 returns the path; a string is a destination inside that directory. The \
-                 pixels are always the frame the returned tree describes."
+                 returns the path; a path string writes to that destination (inside the \
+                 session's artifacts, an allowed workspace root, or the temp directory) and \
+                 returns no inline image preview. The pixels are always the frame the \
+                 returned tree describes."
                     .to_string(),
             ),
             ..Default::default()

@@ -733,6 +733,58 @@ fn status_without_session_id_lists_live_owned_sessions() {
 /// `acos_status` into `ok: true, count: 0, sessions: []`: only the daemon's own
 /// `SESSION_NOT_FOUND` reply means "nothing is running".
 #[test]
+fn omitted_session_id_uses_the_only_live_session_and_lists_ids_otherwise() {
+    let dir = scratch("only-session");
+    let socket = dir.join("session.sock");
+    let fake = fake_daemon(&socket, Mode::Healthy);
+    let backend = backend(&socket);
+    let ctx = context(&dir);
+
+    let zero = backend
+        .session_call("acos_observe_tree", &json!({}), &ctx)
+        .expect("answered");
+    assert!(!zero.ok());
+    let zero_error = zero.error().expect("error");
+    assert_eq!(zero_error.code, ErrorCode::SessionNotFound);
+    assert_eq!(
+        zero_error.details.as_ref().unwrap()["live_session_ids"],
+        json!([])
+    );
+
+    launch(&backend, &ctx, &dir, Some("s_only"), 600);
+    drain(&fake.seen, "acos_launch").expect("launch seen");
+
+    let only = backend
+        .session_call("acos_observe_tree", &json!({}), &ctx)
+        .expect("answered");
+    assert!(only.ok(), "{only:?}");
+    let seen = drain(&fake.seen, "acos_observe_tree").expect("observe forwarded");
+    assert_eq!(seen["session_id"], json!("s_only"));
+
+    launch(&backend, &ctx, &dir, Some("s_second"), 600);
+    drain(&fake.seen, "acos_launch").expect("second launch seen");
+
+    let ambiguous = backend
+        .session_call("acos_tap", &json!({"x": 10, "y": 10}), &ctx)
+        .expect("answered");
+    assert!(!ambiguous.ok());
+    let error = ambiguous.error().expect("error");
+    assert_eq!(error.code, ErrorCode::SessionNotFound);
+    let ids: Vec<&str> = error.details.as_ref().unwrap()["live_session_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(ids, vec!["s_only", "s_second"]);
+    assert!(error.message.contains("s_only"), "{}", error.message);
+    assert!(error.message.contains("s_second"), "{}", error.message);
+
+    let _ = fake.stop.send(());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn status_without_a_session_keeps_a_daemon_transport_error() {
     let dir = scratch("status-eof");
     let socket = dir.join("session.sock");
