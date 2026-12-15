@@ -803,6 +803,7 @@ pub fn logs(args: LogsArgs) -> ExitCode {
                 "stage_reached": stage_reached,
                 "total": lines.len(),
                 "count": records.len(),
+                "matched": records.len(),
                 "collapsed": collapsed,
                 "filter": {
                     "min_priority": args.min_priority.clone().unwrap_or_else(|| "W".to_string()),
@@ -819,7 +820,30 @@ pub fn logs(args: LogsArgs) -> ExitCode {
         }
         Err(err) => session_error_envelope(&request_id, &err),
     };
-    emit(&envelope, args.json)
+    emit_with_text(&envelope, args.json, Some(session_logs_text))
+}
+
+fn session_logs_text(envelope: &Envelope) -> String {
+    let Some(result) = envelope.result() else {
+        return String::new();
+    };
+    let matched = result
+        .get("matched")
+        .and_then(Value::as_u64)
+        .or_else(|| result.get("count").and_then(Value::as_u64))
+        .unwrap_or(0);
+    let total = result.get("total").and_then(Value::as_u64).unwrap_or(0);
+    let mut out = String::new();
+    if let Some(logs) = result.get("logs").and_then(Value::as_array) {
+        for record in logs {
+            if let Some(line) = record.get("line").and_then(Value::as_str) {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    out.push_str(&format!("{matched} records matched (total {total})\n"));
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1238,7 +1262,12 @@ fn session_logs(args: SessionCmdArgs) -> ExitCode {
         "tag": args.tag,
         "min_priority": args.min_priority,
     });
-    if let Some(code) = call_ensure_daemon("acos_logs", &daemon_args, args.json) {
+    if let Some(code) = call_ensure_daemon_with(
+        "acos_logs",
+        &daemon_args,
+        args.json,
+        Some(session_logs_text),
+    ) {
         return code;
     }
     logs(LogsArgs {
@@ -1769,5 +1798,16 @@ mod tests {
         assert_eq!(payload["mime_type"], "application/pdf");
         assert_eq!(payload["writable"], true);
         assert_eq!(payload["capture_seq"], 5);
+    }
+
+    #[test]
+    fn logs_text_reports_zero_records_when_the_filter_matches_nothing() {
+        let envelope = pass_with(json!({
+            "total": 40,
+            "count": 0,
+            "matched": 0,
+            "logs": [],
+        }));
+        assert_eq!(session_logs_text(&envelope), "0 records matched (total 40)\n");
     }
 }

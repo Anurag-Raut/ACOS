@@ -76,6 +76,23 @@ frame carries no pixels. Alternatives: (a) a
 scenario (`frames/<seq>.png`), or (b) on the CLI against a live daemon session,
 `acos observe --screenshot out/shot.png --json`.
 
+**Background the app and return.** Attach the guest launcher at launch with
+`services: [{"id": "system.launcher", "profile": "real"}]` (CLI
+`--service system.launcher:real`). Sending HOME (`acos_key {"code": "home"}` /
+`key: {key: home}`) pauses and stops the app (`onPause`, `onStop`) and brings the
+launcher to the foreground; returning by launching the app from the launcher
+(for example tapping its row) or relaunching the task restarts and resumes the
+same task (`onRestart`, `onResume`). Without `system.launcher:real`, HOME returns
+`UNSUPPORTED_ANDROID_API` with `HOME_UNAVAILABLE`; APP_SWITCH/recents (187) is
+`UNSUPPORTED_ANDROID_API` (`recents not implemented`).
+
+**Screenshot paths.** `screenshot: true` writes under the session's artifacts
+and inlines a preview. `screenshot: "<path>"` writes the PNG to that path (inside
+the session's artifacts, an allowed workspace root, or the OS temp directory)
+and returns only the path metadata (`screenshot.path`, `bytes`, `md5`,
+`frame_seq`, geometry) with no inline image; one level of surrounding literal
+quotes is stripped (and unbalanced quotes are refused).
+
 **Type into a field.** Observe the tree, tap the field (`acos_tap {"id": ...}`
 or `{"text": ...}`), type with `acos_text {"text": "Ada"}`, then observe again to
 read the value. Text goes to the *focused* editor through the real

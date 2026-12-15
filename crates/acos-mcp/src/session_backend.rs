@@ -478,24 +478,43 @@ impl SessionBackend {
         args: &Value,
         restart: Restart,
     ) -> Option<Envelope> {
-        // Fill the default identity here, not in the daemon: the default session
-        // id is unique per MCP server process (`mcp-<pid>-<rand>`), and a shared
-        // external daemon must never invent one for us.
+        if tool == crate::daemon::TOOL_LIST {
+            let mut normalized = args.clone();
+            if let Some(object) = normalized.as_object_mut() {
+                object.insert("base".to_string(), session_base(args));
+            }
+            return self.forward_to_daemon_opts(tool, &normalized, restart);
+        }
+        let resolved_omitted = if explicit_session_id(args).is_none()
+            && session_target_tool(tool)
+            && (self.daemon.is_some() || self.private_acos.is_some())
+        {
+            match self.resolve_omitted_session(&request_id(args), tool) {
+                Ok(id) => Some(id),
+                Err(envelope) => return Some(envelope),
+            }
+        } else {
+            None
+        };
         let mut normalized = args.clone();
+        if let Some(id) = resolved_omitted {
+            if let Some(object) = normalized.as_object_mut() {
+                let mut base = object
+                    .get("base")
+                    .cloned()
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({}));
+                if let Some(base_object) = base.as_object_mut() {
+                    base_object.insert("session_id".to_string(), json!(id));
+                }
+                object.insert("base".to_string(), base);
+            }
+        }
+        let base = session_base(&normalized);
         if let Some(object) = normalized.as_object_mut() {
-            // Older clients (and `tools/release/mcp_smoke.py`'s first form) sent
-            // `session_id` at the top level; `session_base` accepts it as
-            // `base.session_id` (same rule as `explicit_session_id`), so a blank
-            // id never reaches the daemon and the ownership map agrees with it.
-            object.insert("base".to_string(), session_base(args));
+            object.insert("base".to_string(), base);
         }
         let args = &normalized;
-        // FB5b/H1: a listing is about the *daemon*, not about any session of
-        // ours. It must never hit the default session's tombstone and never
-        // renew its idle clock.
-        if tool == crate::daemon::TOOL_LIST {
-            return self.forward_to_daemon_opts(tool, args, restart);
-        }
         let id = session_id(args);
         // FB5: a session this server reclaimed for idleness answers with the
         // reason, on the very tool the agent reaches for next.
@@ -1534,7 +1553,7 @@ impl SessionBackend {
         };
         let apk = match crate::safety::validate_path(apk, &ctx.allowed_roots) {
             Ok(path) => path,
-            Err(reason) => return unsafe_path(request_id, apk, &reason),
+            Err(reason) => return unsafe_path(request_id, apk, &reason, &ctx.allowed_roots),
         };
         let id = session_id(args);
         // `acos launch --density/--display/--reference` rides along as a compact
@@ -2407,6 +2426,10 @@ impl SessionBackend {
     /// FB5b/H1: goes **straight** to the daemon — never through the default
     /// session's tombstone, never touching any idle clock.
     fn daemon_sessions(&self, _ctx: &CallContext, restart: Restart) -> Option<Vec<Value>> {
+        self.daemon_sessions_now(restart)
+    }
+
+    fn daemon_sessions_now(&self, restart: Restart) -> Option<Vec<Value>> {
         let args = json!({"base": {"request_id": "req_hygiene_list"}});
         let envelope = self.forward_to_daemon_opts(crate::daemon::TOOL_LIST, &args, restart)?;
         if !envelope.ok() {
@@ -2417,6 +2440,69 @@ impl SessionBackend {
             .and_then(|result| result.get("sessions"))
             .and_then(Value::as_array)
             .cloned()
+    }
+
+    fn live_owned_session_ids(&self) -> Vec<String> {
+        let owned: Vec<(String, OwnedSession)> = self
+            .owned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, session)| !session.expiring)
+            .map(|(id, session)| (id.clone(), session.clone()))
+            .collect();
+        if owned.is_empty() {
+            return Vec::new();
+        }
+        let external = self.daemon.is_some();
+        let listed = self.daemon_sessions_now(Restart::OnFailure);
+        let by_id: HashMap<String, Value> = listed
+            .as_ref()
+            .map(|sessions| {
+                sessions
+                    .iter()
+                    .filter_map(|session| {
+                        let id = session.get("session_id").and_then(Value::as_str)?;
+                        Some((id.to_string(), session.clone()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut ids: Vec<String> = owned
+            .into_iter()
+            .filter_map(|(id, session)| {
+                let entry = by_id.get(&id);
+                if listed.is_some() && entry.is_none() {
+                    return None;
+                }
+                if let Some(entry) = entry {
+                    let current = entry
+                        .get("session_token")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if session.token.is_empty() {
+                        if !external {
+                            return Some(id);
+                        }
+                        return None;
+                    }
+                    if current != session.token {
+                        return None;
+                    }
+                }
+                Some(id)
+            })
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    fn resolve_omitted_session(&self, request_id: &str, tool: &str) -> Result<String, Envelope> {
+        let live = self.live_owned_session_ids();
+        match live.as_slice() {
+            [only] => Ok(only.clone()),
+            _ => Err(omitted_session_error(request_id, tool, &live)),
+        }
     }
 
     pub fn session_call(&self, name: &str, args: &Value, ctx: &CallContext) -> Option<Envelope> {
@@ -2584,6 +2670,7 @@ impl SessionBackend {
                     "stage_reached": stage_reached,
                     "total": total_lines,
                     "count": records.len(),
+                    "matched": records.len(),
                     "collapsed": collapsed,
                     "logs": records,
                     "log_path": log_path,
@@ -2812,6 +2899,50 @@ impl Backend for SessionBackend {
     fn shutdown(&self) {
         SessionBackend::shutdown(self);
     }
+}
+
+fn session_target_tool(tool: &str) -> bool {
+    !matches!(
+        tool,
+        "acos_launch" | "acos_status" | "acos_doctor" | crate::daemon::TOOL_LIST
+    )
+}
+
+fn omitted_session_error(request_id: &str, tool: &str, live: &[String]) -> Envelope {
+    let (reason, message, hint) = if live.is_empty() {
+        (
+            "no_live_session",
+            format!(
+                "no live sessions; `{tool}` needs a live session id (live session ids: none)"
+            ),
+            "Launch a session with `acos_launch`, then pass its `session_id` (or omit it when exactly one session is live).",
+        )
+    } else {
+        (
+            "ambiguous_session",
+            format!(
+                "session_id is required: {} live sessions ({})",
+                live.len(),
+                live.join(", ")
+            ),
+            "Pass `base.session_id` set to one of the live session ids.",
+        )
+    };
+    Envelope::failure(
+        request_id,
+        ProtocolBackend::AcosNative,
+        Fidelity::NativeRuntime,
+        ProtocolError::new(ErrorCode::SessionNotFound, message)
+            .with_hint(hint)
+            .with_details(json!({
+                "reason": reason,
+                "tool": tool,
+                "live_session_ids": live,
+                "sessions": live,
+                "live_sessions": live,
+            })),
+        Metrics::wall_ms(0),
+    )
 }
 
 fn explicit_session_id(args: &Value) -> Option<String> {
@@ -3359,13 +3490,23 @@ fn invalid_argument(request_id: &str, field: &str, reason: &str) -> Envelope {
     )
 }
 
-fn unsafe_path(request_id: &str, path: &str, reason: &str) -> Envelope {
+fn unsafe_path(
+    request_id: &str,
+    path: &str,
+    reason: &str,
+    roots: &[std::path::PathBuf],
+) -> Envelope {
+    let roots_json: Vec<String> = roots
+        .iter()
+        .map(|root| root.display().to_string())
+        .collect();
     Envelope::failure(
         request_id,
         ProtocolBackend::AcosNative,
         Fidelity::NativeRuntime,
         ProtocolError::new(ErrorCode::UnsafePath, reason.to_string())
-            .with_details(json!({"path": path})),
+            .with_hint(crate::safety::allowed_roots_hint(roots))
+            .with_details(json!({"path": path, "allowed_roots": roots_json})),
         Metrics::wall_ms(0),
     )
 }

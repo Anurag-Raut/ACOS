@@ -1,0 +1,40 @@
+version: 1
+name: negative-launcher-lifecycle-wrong
+description: HOME backgrounds the app; it must not deliver onRestart before returning.
+app: fixtures/build/apps/counter.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.text
+  - input
+services:
+  - id: system.launcher
+    profile: real
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 1024
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.counter/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: inc}
+      timeout_ms: 20000
+  - key:
+      key: home
+  - assert_log:
+      tag: AcosCounter
+      since_previous_step: true
+      ordered: true
+      patterns:
+        - '^onRestart$'
