@@ -459,7 +459,21 @@ fling with their own physics instead of jumping.
   neither can prove a settled observation.
 * `fling`/`direction`/`distance`/`until`/`max_attempts` on the frozen Rust VM are
   refused (`until` explicitly: only ART has settled-observation proof).
+* `acos_swipe` accepts `settle` (`strict` default, `content`, `fast`) and
+  `settle_timeout_ms` like `acos_tap`; `acos_text` and `acos_key` accept the
+  same pair. A swipe that changes nothing reports `state_changed: false`
+  (compared from the frame/tree identity before and after the gesture).
 
+## 1d-ter. `long_press`
+
+`acos_action {"action": {"kind": "long_press", "x": .., "y": .., "duration_ms": ..}}`
+(or a `selector`) publishes a real touch stream on the live input channel:
+`DOWN` at the target, a hold for `duration_ms` (default 600 ms), then `UP` at
+the same point. `OnLongClickListener`s and `GestureDetector.onLongPress` fire
+while the pointer is still down. The reply carries the same `accepted`,
+`state_changed`, `handled`, `acked`/`acks`, `target` and `changes` evidence as
+other inputs; scenario `long_press` steps and CLI `acos session long-press`
+reach the same path.
 
 ## 1e. Watching and interacting with a session (live view)
 
@@ -575,11 +589,17 @@ assertions (`assert_text`, `assert_visible`, `assert_not_visible`,
 `assert_state`) default to *auto* — strict, then the content-stable rule when
 strict never settles — and honour `timeout_ms`. A step whose settle timed out is
 never a pass: in a scenario it is `status: timeout` with error class
-`infra_timeout`; the live channel answers `acos_tap`/`acos_text`/`acos_key` with
-`status: timeout`, `details.reason: "settle_timeout"` and the delivered facts in
-`details.delivery`. Content stability backs tree/text/state claims only: a pixel
-claim (`assert_region`, `assert_screenshot`) on a content-settled frame fails
-with `details.reason: "content_settle_pixel"`, and a bounds claim with
+`infra_timeout`; the live channel answers `acos_tap`/`acos_text`/`acos_key`/
+`acos_swipe` with `status: timeout`, `details.reason: "settle_timeout"`, the
+delivered facts in `details.delivery` and `handled`/`state_changed`/
+`first_change_ms`/`acks` at the top level of `details`; the hint says the input
+landed and suggests re-observing or `settle: "content"`. The scenario `capture`
+step accepts `settle: strict|content` and `settle_timeout_ms`; `content` really
+applies the content-stable rule, and an unknown mode is `INVALID_ARGUMENT` on
+the live verbs / `INVALID_SCENARIO` in YAML. Content stability backs
+tree/text/state claims only: a pixel claim (`assert_region`,
+`assert_screenshot`) on a content-settled frame fails with
+`details.reason: "content_settle_pixel"`, and a bounds claim with
 `"content_settle_geometry"`. See `docs/AGENT_GUIDE.md` ("Settle modes").
 
 A run owns its `artifacts` directory: a non-empty directory written by another

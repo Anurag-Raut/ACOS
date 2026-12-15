@@ -86,6 +86,16 @@ public class MainActivity extends Activity {
         GestureProbeView gesture = (GestureProbeView) findViewById(R.id.gesture);
         gesture.setStatusView(statusView);
 
+        final TextView longClickStatus = (TextView) findViewById(R.id.longclick_status);
+        findViewById(R.id.longclick).setOnLongClickListener(new View.OnLongClickListener() {
+            @Override
+            public boolean onLongClick(View v) {
+                Log.i(TAG, "longclick fired");
+                longClickStatus.setText(R.string.long_clicked);
+                return true;
+            }
+        });
+
         ((Button) findViewById(R.id.inc)).setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {

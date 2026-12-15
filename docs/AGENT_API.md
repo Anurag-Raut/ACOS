@@ -425,7 +425,9 @@ Common errors: `SESSION_NOT_FOUND`, `NO_DISPLAY`, `NO_TEXT`, `NO_FRESH_FRAME`,
 
 ### 8.5 `capture`
 
-Capture a fresh frame.
+Capture a fresh frame. The scenario `capture` step accepts `settle: strict|content`
+and `settle_timeout_ms`; `content` explicitly takes a content-stable observation
+whose pixels may still be animating.
 
 ```json
 {"base": {"request_id": "req_5", "session_id": "s_views", "frame_seq": 4}, "format": "png", "fresh": true, "after_seq": 4, "after_cause": "req_4", "output": "frames/5.png"}
@@ -440,7 +442,8 @@ Common errors: `NO_FRESH_FRAME` (retry/wait), `NO_DISPLAY`, `SESSION_NOT_FOUND`.
 ### 8.6 `action`
 
 One input action: `tap`, `long_press`, `swipe`, `type`, `key`, `back`, `rotate`,
-`wait`.
+`wait`. `long_press` holds the pointer at the selector or `x`/`y` for
+`duration_ms` (default 600) before lifting.
 
 ```json
 {"base": {"request_id": "req_6", "session_id": "s_views"}, "action": {"kind": "tap", "selector": {"id": "btn"}}}
@@ -1106,6 +1109,7 @@ A step is a **one-key map**. Valid keys:
 | `launch` | `activity` / `intent_action` / `data` / `extras` / `clear_state` |
 | `wait_for` | `selector`, `timeout_ms`, `require_visible` |
 | `tap` | `selector` or `x`+`y`, optional `timeout_ms`, `settle`, `settle_timeout_ms`, `expect_change` |
+| `long_press` | `selector` or `x`+`y`, `duration_ms` (default 600), `settle`, `settle_timeout_ms`, `expect_change` |
 | `type` | optional `selector`, `text`, `clear`, `settle`, `settle_timeout_ms`, `expect_change` |
 | `key` | `key` (`back`, `home`, `enter`, `tab`, `delete`, `escape`, `volume_up`, `volume_down`, `power`, `menu`, `dpad_*`), `settle`, `settle_timeout_ms`, `expect_change` |
 | `back` | `{}` or `{expect_change: true}` |
@@ -1117,7 +1121,7 @@ A step is a **one-key map**. Valid keys:
 | `assert_no_crash` | optional `since_seq` |
 | `assert_screenshot` | `baseline`, `tolerance` (0..1), `region_masks` (display pixels) |
 | `assert_region` | `x`, `y`, `w`, `h` (**display pixels**), plus `equals_png` / `hash` / `min_distinct_colors` / `max_distinct_colors` |
-| `capture` | `name`, `format: png\|raw`, `fresh` |
+| `capture` | `name`, `format: png\|raw`, `fresh`, `settle`, `settle_timeout_ms` |
 | `reset` | `scope: task\|app\|data\|all` |
 | `set_network` | `offline`, `rules[]` (`method`,`url`,`status`,`headers`,`body`,`delay_ms`,`times`) |
 | `set_permission` | `permission`, `state: grant\|deny\|revoke\|reset` |

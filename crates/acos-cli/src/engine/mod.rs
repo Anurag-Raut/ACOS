@@ -573,6 +573,14 @@ pub trait SessionBackend {
     /// Tap the first node whose text equals `text` (host-side selector).
     fn tap_text(&mut self, text: &str) -> Result<(), BackendError>;
 
+    /// Hold a touch at `(x, y)` for `duration_ms` then lift.
+    fn long_press(&mut self, _x: i32, _y: i32, _duration_ms: u64) -> Result<(), BackendError> {
+        Err(BackendError::unsupported(
+            "input.long_press",
+            "this session engine has no long-press command",
+        ))
+    }
+
     /// Type UTF-8 text into the focused field.
     fn type_text(&mut self, text: &str) -> Result<(), BackendError>;
 
@@ -1399,6 +1407,54 @@ impl Backend for EngineBackend {
                             (tap_target, &mut *self)
                         {
                             session.attach_input_target(target);
+                        }
+                        self.action_result(previous, action.kind())
+                    }
+                    InputAction::LongPress {
+                        selector,
+                        x,
+                        y,
+                        duration_ms,
+                    } => {
+                        if !caps.tap {
+                            return Err(BackendError::unsupported(
+                                "input.long_press",
+                                "no tap/long-press command",
+                            ));
+                        }
+                        let target = match (selector, x, y) {
+                            (Some(selector), _, _) => self.point_for(selector)?,
+                            (None, Some(x), Some(y)) => (String::new(), *x, *y),
+                            _ => {
+                                return Err(BackendError::Error {
+                                    code: acos_protocol::ErrorCode::InvalidArgument,
+                                    detail: "long_press needs `selector` or both `x` and `y`"
+                                        .to_string(),
+                                })
+                            }
+                        };
+                        let target_json = match &*self {
+                            EngineBackend::Session { session, .. } => {
+                                let tree = session.bound_tree();
+                                Some(acos_protocol::ui::tap_target_json(
+                                    selector
+                                        .as_ref()
+                                        .map(|selector| serde_json::json!({"selector": selector.human()}))
+                                        .as_ref(),
+                                    None,
+                                    tree.as_ref(),
+                                    target.1,
+                                    target.2,
+                                ))
+                            }
+                            EngineBackend::Native(_) => None,
+                        };
+                        let previous = self.current_frame_seq();
+                        if let EngineBackend::Session { session, .. } = &mut *self {
+                            session.long_press(target.1, target.2, *duration_ms)?;
+                            if let Some(target_json) = target_json {
+                                session.attach_input_target(target_json);
+                            }
                         }
                         self.action_result(previous, action.kind())
                     }
