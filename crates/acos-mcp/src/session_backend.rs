@@ -1871,23 +1871,24 @@ impl SessionBackend {
             "back" => input_envelope(request_id, &id, session.key(4), "key"),
             "type" | "text" => {
                 if action.get("selector").is_some_and(|value| !value.is_null()) {
-                    return rn_error(
-                        request_id,
-                        Some(&id),
-                        "UNSUPPORTED_BACKEND",
-                        "`type` with a selector needs the ART engine (`--engine art`); the in-process Rust VM types into the focused field only",
-                    );
-                }
-                if action
-                    .get("clear")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                {
                     return invalid_argument(
                         request_id,
-                        "action.clear",
-                        "`clear` is not supported by the in-process Rust VM",
+                        "action.selector",
+                        "acos_action type does not tap a selector; tap the field first, then type",
                     );
+                }
+                match action.get("clear") {
+                    None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+                    Some(Value::Bool(true)) => {
+                        return invalid_argument(
+                            request_id,
+                            "action.clear",
+                            "acos_action type does not clear the field",
+                        );
+                    }
+                    Some(_) => {
+                        return invalid_argument(request_id, "action.clear", "must be a boolean");
+                    }
                 }
                 let Some(text) = action.get("text").and_then(Value::as_str) else {
                     return invalid_argument(request_id, "action.text", "`type` needs a string `text`");

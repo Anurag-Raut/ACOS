@@ -486,12 +486,14 @@ impl<B: Backend> Server<B> {
         let budget = parse_call_budget(args).unwrap_or_default();
         let default_ms = u64::try_from(self.config.default_call_timeout.as_millis())
             .unwrap_or(u64::MAX);
-        let configured_wall_ms = budget.wall_ms.unwrap_or(default_ms);
-        let wall = Duration::from_millis(configured_wall_ms);
         let started = Instant::now();
-        let deadline = started
-            .checked_add(wall)
-            .unwrap_or_else(|| started + self.config.default_call_timeout);
+        let (deadline, configured_wall_ms) = match budget
+            .wall_ms
+            .and_then(|ms| started.checked_add(Duration::from_millis(ms)).map(|d| (d, ms)))
+        {
+            Some(found) => found,
+            None => (started + self.config.default_call_timeout, default_ms),
+        };
         CallContext {
             cancel: token.clone(),
             deadline,
@@ -761,11 +763,14 @@ fn invalid_call_argument_envelope(args: &Value, field: &str, reason: &str) -> En
             ErrorCode::InvalidArgument,
             format!("invalid argument `{field}`: {reason}"),
         )
-        .with_hint(
+        .with_hint(if field == "text" || field == "action.text" {
+            "Pass the characters to type as a non-empty string. To delete characters, use acos_key \
+             delete; to replace a field's contents, use a scenario `type: {clear: true}` step."
+        } else {
             "Budget and timeout arguments are positive integers: raise wall_ms/memory_mib/cpu_ms/\
              settle_timeout_ms above 0, or omit the field to use the engine default. Zero is \
-             rejected because it would expire immediately instead of meaning 'no limit'.",
-        )
+             rejected because it would expire immediately instead of meaning 'no limit'."
+        })
         .with_details(json!({"field": field, "reason": reason})),
         Metrics::wall_ms(0),
     )
