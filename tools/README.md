@@ -10,13 +10,20 @@ Scripts live in a topic folder, never loose in `tools/` (only this README does;
 | `build/` | fixture, app, Flutter, RN, arm64 and WebView-provider builds; generators (`gen-*.py`); `apk_append.py` |
 | `fetch/` | one-time downloads/extracts: AOSP reference, bionic sysroot, qemu, boot classpath |
 | `guard/` | `guarded.sh` (mandatory host memory/wall-clock wrapper) and `ramguard.sh` |
-| `dev/` | developer environment: `agent-env.sh`, `link-worktree-prereqs.sh`, `check-tree-clean.sh` |
+| `dev/` | developer environment: `agent-env.sh`, `q` (quiet cargo wrapper), `gen-code-map.py` (crate/symbol index), `link-worktree-prereqs.sh`, `check-tree-clean.sh` |
 | `verify/` | gates and suites: `verify-all.sh`, `run-suite.sh`, `run-matrix.sh`, `accept-bundle.sh`, `check-layout.sh`, … |
 | `bench/` | benchmark harnesses, A/B drivers and `benchlib.py` |
 | `probes/` | one-off investigation probes and comparison drivers |
 | `phone/`, `parity/`, `oracle/`, `compat/`, `art-runtime/`, `release/`, `view/`, `metro/`, `sccache/`, `wvkill/`, `tests/`, `keystore-k5b/` | as named |
 
 New script? Pick the folder above; if none fits, add a folder and a row here.
+
+## Agent ergonomics
+
+| Command | What it does |
+|---|---|
+| `tools/dev/q check\|build\|test\|clippy [cargo args...]` | Runs cargo with full output in `.cache/logs/q-<timestamp>-<pid>.log` and prints only errors, failing tests, summaries, exit status and the log path. Respects `CARGO_TARGET_DIR` and wraps cleanly under `tools/guard/guarded.sh`. |
+| `python3 tools/dev/gen-code-map.py [--out PATH]` | Writes a compact crate/module/public-symbol index to `.cache/CODE_MAP.md` (or `PATH`), excluding frozen crates, generated AIDL tables and tests. |
 
 ## Hill climbing with the ART task suite
 
