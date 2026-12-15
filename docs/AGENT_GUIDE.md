@@ -206,7 +206,13 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> ver
    `acos_tap {"id": "inc"}`, `acos_tap {"x":.., "y":..}`,
    `acos_key {"code": "back"}`, `acos_text {"text": "hello"}` (types into the
    focused editor — the same guest `type_text` command a scenario `type` step
-   sends), `acos_swipe {"from":{"x":x1,"y":y1}, "to":{"x":x2,"y":y2}}`. `text` names a node the
+   sends), `acos_swipe {"from":{"x":x1,"y":y1}, "to":{"x":x2,"y":y2}}`,
+   `acos_action {"action":{"kind":"long_press","x":..,"y":..,"duration_ms":..}}`
+   (or a `selector`; the pointer is held for `duration_ms`, default 600 ms).
+   `acos_text`, `acos_swipe`, `acos_key` and `acos_tap` all accept `settle`
+   (`strict`|`content`|`fast`) and `settle_timeout_ms`; the scenario `capture`
+   and shortcut steps take the same rule, and the CLI exposes `--settle` on
+   `acos session tap|text|swipe|key|long-press`. `text` names a node the
    way the platform does — its text, else its content description — so a React
    Native pressable (`accessibilityLabel`, e.g. a bottom tab) is reachable by the
    label you read on screen. `content_desc` and `id` are the *explicit* fields:
@@ -271,7 +277,12 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> ver
    `handled` works per event: a scrolling gesture reports
    `handled_evidence.published` equal to `acked` (a 300 ms swipe is ~20 events,
    not 2) and `unhandled` lists any event the window dropped — e.g. a gesture
-   that lands on a non-scrollable view.
+   that lands on a non-scrollable view. `state_changed` compares the frame/tree
+   before and after: `strict` requires changed pixels **and** a changed full
+   tree signature; `content` compares only the content signature (animated
+   bounds/pixels are ignored); `fast` reports the guest's tree-change verdict.
+   A missing pre-action baseline never claims a change, so a swipe that changes
+   nothing reports `state_changed: false`.
 
    **The same two steps in a scenario (REL3S).** A scenario scrolls with the
    same gesture and the same search:
@@ -284,7 +295,10 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> ver
 
    `swipe` takes `from`/`to` points or `direction` (+ `distance`), `duration_ms`,
    `fling`, the per-step `settle`/`settle_timeout_ms` rules and SE1's
-   `expect_change`. `scroll_until` takes the same geometry plus the `selector`
+   `expect_change`. `long_press` takes `selector` or `x`+`y`, `duration_ms`
+   (default 600), the same `settle`/`settle_timeout_ms` rules and
+   `expect_change`/`expect_handled`; the pointer stays down for `duration_ms`
+   before lifting. `scroll_until` takes the same geometry plus the `selector`
    to find and `max_attempts` (1..50); it always runs strict. Both report REL3E's
    `input` block (`handled`, `handled_evidence`, `target`), and `scroll_until`
    also reports `input.until {selector, found, end_of_list, attempts, frame_seq}`;
@@ -440,6 +454,11 @@ acos tap 100 400 --json
 acos key back --json
 acos swipe 540 1800 540 600 --duration-ms 300 --json
 acos scroll 540 1800 600 --json                   # x, from-y, to-y
+acos session tap --id inc --settle content --json
+acos session text --text Ada --settle content --json
+acos session swipe --direction up --distance 900 --settle content --json
+acos session long-press --id longclick --duration-ms 700 --json
+acos session key back --settle content --json
 acos type --text "Ada" --json                     # focused editor only
 acos logs --tag AcosCounter --min-priority I --json
 acos session list --json
@@ -545,6 +564,7 @@ A step is a **one-key map**. Valid keys:
 | `launch` | `activity` / `intent_action` / `data` / `extras` / `clear_state`, `settle`, `settle_timeout_ms` |
 | `wait_for` | `selector`, `timeout_ms`, `require_visible`, `settle`, `settle_timeout_ms` |
 | `tap` | `selector` or `x`+`y`, optional `timeout_ms`, `settle`, `settle_timeout_ms`, `expect_change` (`true` = must change, `false` = transient effect / no change claimed, unset = the auto tree rule), `expect_handled` |
+| `long_press` | `selector` or `x`+`y`, `duration_ms` (default 600), `settle`, `settle_timeout_ms`, `expect_change`, `expect_handled` |
 | `type` | optional `selector`, `text`, `clear`, `settle`, `settle_timeout_ms`, `expect_change`, `expect_handled` |
 | `key` | `key` (`back`, `home`, `enter`, `tab`, `delete`, `escape`, `menu`, `dpad_*`), `settle`, `settle_timeout_ms`, `expect_change`, `expect_handled` |
 | `back` | `{}`, `{expect_change: true}` or `{expect_handled: false}` |
@@ -556,7 +576,7 @@ A step is a **one-key map**. Valid keys:
 | `assert_no_crash` | optional `since_seq` |
 | `assert_screenshot` | `baseline`, `tolerance` (0..1), `region_masks` (display pixels) |
 | `assert_region` | `x`, `y`, `w`, `h` (**display pixels**) plus `equals_png` / `hash` / `min_distinct_colors` / `max_distinct_colors` |
-| `capture` | `name`, `format: png\|raw`, `fresh` |
+| `capture` | `name`, `format: png\|raw`, `fresh`, `settle` (`strict` default or `content`), `settle_timeout_ms` |
 | `reset` | `scope: task\|app\|data\|all` — `task` restarts the guest and keeps app data; `app`/`data`/`all` clear it |
 | `set_network` | `offline`, `rules[]` (`method`,`url`,`status`,`headers`,`body`,`delay_ms`,`times`) — unsupported on ART (`environment: false`; use `service_ctl` `network`) |
 | `set_permission` | `permission`, `state: grant\|deny\|revoke\|reset` — unsupported on ART (`environment: false`; use `service_ctl` `system.permissions`) |
@@ -914,14 +934,16 @@ spinner, an indefinite `ProgressBar`, a splash that never stops drawing.
     tree instead of spending its whole timeout on a rule that can never win, and
     the step's `settle` record says `mode: content` with `fallback_from: strict`,
     `pixels_evidence: false`.
-  * `tap`/`type`/`key`/`back`/`swipe`/`launch`/`reset` are **strict** (an action's frame
+  * `tap`/`long_press`/`type`/`key`/`back`/`swipe`/`launch`/`reset` are **strict** (an action's frame
     is evidence; an endless animation there is a real `TIMEOUT`). Pass
     `settle: content` on the action when you only need the tree to be stable.
     `scroll_until` takes no `settle` option: every attempt is one real gesture
     followed by its own fresh settled traversal.
-  * `capture`, `assert_screenshot` and `assert_region` are **pixels**: they take
-    their own fresh capture and need pixel settle. They never accept content
-    stability as evidence.
+  * `capture` is **strict pixels** by default; `capture {settle: content}`
+    explicitly takes a content-stable observation and records `mode: content`
+    (the pixels may still be animating). `settle: fast` is rejected on a
+    capture. `assert_screenshot` and `assert_region` always take their own
+    strict pixel capture and never accept content stability as evidence.
 
 Never weakened: an assertion still requires its condition on a *settled*
 observation, of the mode it reports.
@@ -941,17 +963,18 @@ observation, of the mode it reports.
   ready flag the app sets) instead of the start button or the spinner, and only
   then assert. Two observations reduce this window; they cannot eliminate it.
 * **The rule never leaks.** A content observation is scoped to the step that
-  asked for it. `capture`, `assert_screenshot` and `assert_region` always take
-  their own strict pixel capture; a capture whose frame is somehow bound by a
-  content record is refused with `details.reason: "content_settle_pixel"` rather
-  than reported as pixel evidence.
+  asked for it. A `capture` without an explicit `settle` always takes its own
+  strict pixel capture; a frame bound by a content record (including an explicit
+  `capture {settle: content}`) is refused as evidence for
+  `assert_screenshot`/`assert_region` with `details.reason:
+  "content_settle_pixel"` rather than reported as pixel evidence.
 
 * **Content settle backs UI/text/state claims only.** The content signature does
 not hash geometry (a view translated by an animation changes its `bounds` every
 frame), so a `bounds` claim — an assertion's own `bounds` **or**
 `selector.bounds` — on a content-settled frame fails closed with
 `details.reason: "content_settle_geometry"`, and a pixel claim
-(`assert_region`/`assert_screenshot`/`capture`) fails with
+(`assert_region`/`assert_screenshot`) on a content-bound frame fails with
 `"content_settle_pixel"`. Assert the text/state instead, or settle strictly.
 * **A `tap` step always runs its own state-change check**
   (`expect_change: "auto"`). The step JSON's `input` block says
@@ -1032,8 +1055,11 @@ frame), so a `bounds` claim — an assertion's own `bounds` **or**
 * **A settle that timed out is never a pass.** In a scenario the step is
   `status: timeout` with `error.code: TIMEOUT` (error class `infra_timeout`);
   on the live channel (`acos_tap` & co.) the reply is `status: timeout` with
-  `details.reason: "settle_timeout"`, `details.settle` and the delivered facts in
-  `details.delivery`. `settle_timeout_ms` moves the deadline; it never turns a
+  `details.reason: "settle_timeout"`, `details.settle`, the delivered facts in
+  `details.delivery` and the same evidence at the top level of `details`
+  (`handled`, `state_changed`, `first_change_ms`, `acks`). The hint says the
+  input landed and suggests re-observing (`acos_observe_tree`) or
+  `settle: "content"`. `settle_timeout_ms` moves the deadline; it never turns a
   still-changing screen into a pass.
 * `animations: off` is *not* the answer for an app that animates in its own code
   (RN `Animated`, a custom `ValueAnimator`, a spinner). It only zeroes Android's
@@ -1610,6 +1636,66 @@ Two session-specific hints worth memorising:
   to explain a failure ("the screen shows an error because the app wanted GMS"), not to
   work around it: never rewrite the app to hide it and never read it as a pass. A
   session whose app never probes carries no `gms_probed` field and pays nothing.
+
+* **WebView settings (`webview: real`) follow an explicit support matrix, never a silent no-op.**
+  The provider stores every getter's value. Values ACOS cannot honour throw a structured
+  `UnsupportedOperationException` naming the setter and value (the app crashes with that
+  message; the verdict's `error.details.session_exit.guest_crash` carries it).
+  Values applied to the engine (`view.settings`; pre-create values are replayed after
+  `view.create`):
+
+  | setter | applied values | engine action |
+  |---|---|---|
+  | `setJavaScriptEnabled`, `setUserAgentString` | any | `view.create` / `Emulation.setScriptExecutionDisabled`, `view.setUserAgent` |
+  | `setCacheMode` | integer `LOAD_DEFAULT` (-1), `LOAD_NO_CACHE` (2) | `Network.setCacheDisabled` (false / true); non-integer/null is `BAD_REQUEST` |
+  | `setLoadsImagesAutomatically`, `setBlockNetworkImage` | any | `Network.setBlockedURLs` image patterns |
+  | `setBlockNetworkLoads` | any | `Network.setBlockedURLs` `http(s)://*` + `Fetch` fail `BlockedByClient` for main-frame `http(s)` |
+  | `setUseWideViewPort`, `setLoadWithOverviewMode` | any | `Emulation.setDeviceMetricsOverride` (`mobile`) / `Emulation.setPageScaleFactor` |
+  | `setTextZoom` | positive percent | `text-size-adjust` style injected per document + `Emulation.setDeviceMetricsOverride` `textLayoutMode: mobile` |
+  | `setStandardFontFamily`, `setFixedFontFamily`, `setSansSerifFontFamily`, `setSerifFontFamily`, `setCursiveFontFamily`, `setFantasyFontFamily` | any string, once per WebView | `Page.setFontFamilies` (CDP permits one call per target; a later different value is rejected, the same value is accepted) |
+  | `setDefaultFontSize`, `setDefaultFixedFontSize` | clamped 1..72 | `Page.setFontSizes` |
+  | `setDomStorageEnabled` | any bool | per-view `Page.addScriptToEvaluateOnNewDocument` (`runImmediately: true`) overriding `localStorage`/`sessionStorage` getters to `null`; re-enabling removes the script (takes effect on the next navigation) |
+
+  Stored-only because the engine already behaves that way (accepted value; the opposite
+  value throws): `setAllowFileAccess(false)` (all non-asset `file://`, including
+  `file://localhost/...`, is denied in provider intercept; only `file:///android_asset/` is
+  served), `setAllowContentAccess(false)`, `setAllowFileAccessFromFileURLs(false)`,
+  `setAllowUniversalAccessFromFileURLs(false)`, `setSupportMultipleWindows(false)`,
+  `setJavaScriptCanOpenWindowsAutomatically(false)`, `setGeolocationEnabled(false)`,
+  `setSafeBrowsingEnabled(false)`, `setDisplayZoomControls(false)`, `setSupportZoom(false)`,
+  `setBuiltInZoomControls(false)`, `setDatabaseEnabled(false)`,
+  `setMediaPlaybackRequiresUserGesture(true)`, `setMixedContentMode(MIXED_CONTENT_COMPATIBILITY_MODE)`,
+  `setLayoutAlgorithm(NORMAL)`, `setNeedInitialFocus(true)`, `setOffscreenPreRaster(false)`.
+  `setDisabledActionModeMenuItems` accepts and stores any value (there is no action-mode menu
+  to disable). The API-34 deprecated/no-op setters accept and store any value:
+  `setSavePassword`, `setSaveFormData`, `setLightTouchEnabled`, `setEnableSmoothTransition`,
+  `setRenderPriority`, `setPluginState`, `setDatabasePath`, `setGeolocationDatabasePath`,
+  `setDefaultZoom`.
+
+  Rejected values (structured `UnsupportedOperationException` naming the setter and value):
+  the opposite polarity of the stored-only setters above (`setAllowFileAccess(true)`,
+  `setAllowContentAccess(true)`, `setAllowFileAccessFromFileURLs(true)`,
+  `setAllowUniversalAccessFromFileURLs(true)`, `setSupportMultipleWindows(true)`,
+  `setGeolocationEnabled(true)`, `setSafeBrowsingEnabled(true)`,
+  `setDisplayZoomControls(true)`, `setSupportZoom(true)`, `setBuiltInZoomControls(true)`,
+  `setDatabaseEnabled(true)`, `setMediaPlaybackRequiresUserGesture(false)`,
+  `setMixedContentMode(MIXED_CONTENT_ALWAYS_ALLOW|NEVER_ALLOW|other)`,
+  `setLayoutAlgorithm` other than `NORMAL`, `setNeedInitialFocus(false)`,
+  `setOffscreenPreRaster(true)`); `setCacheMode` other than -1 or 2;
+  `setTextZoom(<= 0)`; `setMinimumFontSize`, `setMinimumLogicalFontSize`,
+  `setDefaultTextEncodingName` (always); and a second, different font-family change after
+  `Page.setFontFamilies` was applied to that WebView.
+
+  Engine-default getters: `getDefaultTextEncodingName() == "windows-1252"`,
+  `getMinimumFontSize() == 0`, `getMinimumLogicalFontSize() == 0`,
+  `getLayoutAlgorithm() == NORMAL`, `getDefaultFixedFontSize() == 13`. The provider's
+  `getDomStorageEnabled()` defaults to `true` (the engine has DOM storage enabled; AOSP's
+  `WebSettings` API default is `false`), and `setDomStorageEnabled(false)` replays after
+  `view.create` when set before create. DOM-storage caveats: disabling takes effect
+  immediately and on every new document/iframe via the injected getters; `delete window.localStorage`
+  cannot restore it; another same-origin WebView with DOM storage enabled is unaffected, but
+  cross-window `storage` events from it are not suppressed; re-enabling takes effect only on
+  the next navigation.
 
 * **Started services run like AOSP's `ActiveServices`; a few things are reported, not modelled.**
   `Context.startService` / `startForegroundService` to a service of any installed package

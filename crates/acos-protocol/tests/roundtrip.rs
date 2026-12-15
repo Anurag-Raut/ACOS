@@ -632,6 +632,10 @@ fn command_requests_and_responses_round_trip() {
                 to: Point { x: 3, y: 4 },
                 duration_ms: 300,
             },
+            settle: None,
+            settle_timeout_ms: None,
+            diff: None,
+            expect_change: None,
         }),
         CommandRequest::Assert(AssertRequest {
             base: base(),
@@ -1035,6 +1039,8 @@ fn scenario_all_steps_round_trip_json_and_yaml() {
             name: "shot".to_string(),
             format: CaptureFormat::Png,
             fresh: true,
+            settle: None,
+            settle_timeout_ms: None,
         }),
         ..Step::default()
     });

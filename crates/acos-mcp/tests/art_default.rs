@@ -395,6 +395,93 @@ fn acos_key_back_goes_to_the_art_daemon_and_reports_handled() {
 }
 
 #[test]
+fn settle_modes_and_long_press_reach_the_art_daemon() {
+    let (dir, runtime, fake, log, pid_file) = setup("settle-input");
+    let mut server = Server::spawn(&[
+        ("ACOS_BIN", &fake),
+        ("XDG_RUNTIME_DIR", &runtime),
+        ("ACOS_ALLOWED_ROOTS", &dir),
+        ("ACOS_FAKE_LOG", &log),
+        ("ACOS_FAKE_PID_FILE", &pid_file),
+    ]);
+    server.initialize();
+    let base = json!({"request_id": "req_settle_input", "session_id": "s_settle"});
+    let launch = server.tool(
+        "acos_launch",
+        json!({"base": base, "apk": dir.join("app.apk").display().to_string()}),
+    );
+    assert_eq!(launch["status"], "pass", "{launch}");
+
+    let text = server.tool(
+        "acos_text",
+        json!({"base": base, "text": "x", "settle": "content", "settle_timeout_ms": 2500}),
+    );
+    assert_eq!(text["status"], "pass", "{text}");
+
+    let swipe = server.tool(
+        "acos_swipe",
+        json!({"base": base, "direction": "up", "settle": "fast"}),
+    );
+    assert_eq!(swipe["status"], "pass", "{swipe}");
+
+    let key = server.tool(
+        "acos_key",
+        json!({"base": base, "code": "back", "settle": "content"}),
+    );
+    assert_eq!(key["status"], "pass", "{key}");
+
+    let press = server.tool(
+        "acos_action",
+        json!({
+            "session_id": "s_settle",
+            "action": {"kind": "long_press", "x": 100, "y": 120, "duration_ms": 700},
+            "settle": "content",
+            "settle_timeout_ms": 2500,
+            "diff": false,
+            "expect_change": false
+        }),
+    );
+    assert_eq!(press["status"], "pass", "{press}");
+
+    let list = server.request("tools/list", json!({}));
+    let action_schema = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "acos_action")
+        .expect("acos_action in tools/list")["inputSchema"]
+        .clone();
+    for field in ["settle", "settle_timeout_ms", "diff", "expect_change", "session_id"] {
+        assert!(
+            action_schema["properties"].get(field).is_some(),
+            "acos_action schema must publish `{field}`: {action_schema}"
+        );
+    }
+
+    let calls = log_lines(&log);
+    let call = |tool: &str| {
+        calls
+            .iter()
+            .find(|line| line["kind"] == "call" && line["tool"] == tool)
+            .unwrap_or_else(|| panic!("no {tool} call reached the daemon: {calls:?}"))
+    };
+    let text_call = call("acos_text");
+    assert_eq!(text_call["args"]["settle"], "content", "{text_call}");
+    assert_eq!(text_call["args"]["settle_timeout_ms"], 2500, "{text_call}");
+    assert_eq!(call("acos_swipe")["args"]["settle"], "fast");
+    assert_eq!(call("acos_key")["args"]["settle"], "content");
+    let press_call = call("acos_action");
+    assert_eq!(press_call["args"]["action"]["kind"], "long_press");
+    assert_eq!(press_call["args"]["action"]["duration_ms"], 700);
+    assert_eq!(press_call["args"]["settle"], "content");
+    assert_eq!(press_call["args"]["settle_timeout_ms"], 2500);
+    assert_eq!(press_call["args"]["diff"], false);
+    assert_eq!(press_call["args"]["expect_change"], false);
+    assert_eq!(press_call["session_id"], "s_settle");
+    let _ = server.close();
+}
+
+#[test]
 fn default_session_ids_are_unique_per_server() {
     let mut ids = Vec::new();
     for name in ["unique-a", "unique-b"] {
