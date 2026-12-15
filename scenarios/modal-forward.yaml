@@ -1,8 +1,8 @@
 version: 1
 name: modal-forward
 description: >-
-  A ViewGroup that forwards getChildAt to a Dialog's content must not duplicate
-  the dialog's button under the main window; the text selector taps it once.
+  A ViewGroup that forwards getChildAt to a Dialog's content: the dialog opens,
+  its Close button is tapped by text, and the status updates.
 app: fixtures/build/apps/modal-forward.apk
 engine: native-preferred
 fallback: forbid
@@ -18,6 +18,9 @@ steps:
   - assert_text:
       selector: {id: status}
       text: {exact: "Idle"}
+  - assert_text:
+      selector: {text: {exact: "Wrapped label"}}
+      text: {exact: "Wrapped label"}
   - tap:
       selector: {id: show}
   - wait_for:

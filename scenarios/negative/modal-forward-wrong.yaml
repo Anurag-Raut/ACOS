@@ -2,7 +2,7 @@ version: 1
 name: negative-modal-forward-wrong
 description: >-
   Same forwarded-child modal, with a deliberately wrong expectation for the
-  dialog button's text. Must fail with ASSERTION_FAILED, never AMBIGUOUS_SELECTOR.
+  dialog button's text. Must fail with ASSERTION_FAILED.
 app: fixtures/build/apps/modal-forward.apk
 engine: native-preferred
 fallback: forbid
