@@ -11781,7 +11781,7 @@ fn interactive_serve(
                 protocol_write(&reply);
                 evidence.push(reply);
             }
-            "tap" | "key" | "type_text" | "swipe" => {
+            "tap" | "key" | "type_text" | "swipe" | "long_press" => {
                 let text_arg = request
                     .get("text")
                     .and_then(|v| v.as_str())
@@ -11792,6 +11792,7 @@ fn interactive_serve(
                 let mut swipe_from = (0.0f32, 0.0f32);
                 let mut swipe_to = (0.0f32, 0.0f32);
                 let mut swipe_duration = Duration::from_millis(300);
+                let mut long_press_duration = Duration::from_millis(600);
                 let (x, y, key_code) = if cmd == "swipe" {
                     let point = |suffix: &str| {
                         let x = request.get(&format!("x{suffix}")).and_then(|v| v.as_i64());
@@ -11833,6 +11834,30 @@ fn interactive_serve(
                             let reply = serde_json::json!({
                                 "ok": false, "cmd": cmd, "code": "BAD_REQUEST",
                                 "error": "tap needs integer x and y",
+                            });
+                            protocol_write(&reply);
+                            evidence.push(reply);
+                            continue;
+                        }
+                    }
+                } else if cmd == "long_press" {
+                    let x = request.get("x").and_then(|v| v.as_i64());
+                    let y = request.get("y").and_then(|v| v.as_i64());
+                    match (x, y) {
+                        (Some(x), Some(y)) => {
+                            long_press_duration = Duration::from_millis(
+                                request
+                                    .get("duration_ms")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(600)
+                                    .clamp(1, 30_000),
+                            );
+                            (x as f32, y as f32, None)
+                        }
+                        _ => {
+                            let reply = serde_json::json!({
+                                "ok": false, "cmd": cmd, "code": "BAD_REQUEST",
+                                "error": "long_press needs integer x and y",
                             });
                             protocol_write(&reply);
                             evidence.push(reply);
@@ -11883,7 +11908,7 @@ fn interactive_serve(
                         continue;
                     }
                 };
-                if cmd == "tap" || cmd == "swipe" {
+                if cmd == "tap" || cmd == "swipe" || cmd == "long_press" {
                     if let Err(reply) = split_focus_handoff(
                         live,
                         probe_state,
@@ -11929,6 +11954,8 @@ fn interactive_serve(
                         swipe_to.1,
                         swipe_duration.as_millis()
                     )
+                } else if cmd == "long_press" {
+                    format!("at ({x},{y}) held {} ms", long_press_duration.as_millis())
                 } else {
                     format!("at ({x},{y})")
                 };
@@ -12003,6 +12030,9 @@ fn interactive_serve(
                 } else {
                     match (cmd, key_code) {
                         ("tap", _) => live.input.tap(x, y, ack_wait),
+                        ("long_press", _) => live
+                            .input
+                            .long_press(x, y, long_press_duration, ack_wait),
                         ("swipe", _) => live
                             .input
                             .swipe(swipe_from, swipe_to, swipe_duration, ack_wait),

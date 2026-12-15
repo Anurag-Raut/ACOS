@@ -1,0 +1,36 @@
+version: 1
+name: long-press
+description: >-
+  A long press holds the pointer down for the requested duration before lifting:
+  an OnLongClickListener fires and a GestureDetector on a non-clickable view
+  receives onLongPress, by selector and by coordinate.
+app: fixtures/build/apps/touch-probe.apk
+engine: art
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+animations: off
+expectation: pass
+steps:
+  - launch:
+      activity: dev.acos.fixtures.touchprobe/.MainActivity
+  - long_press:
+      selector: {id: longclick}
+      duration_ms: 700
+  - assert_text:
+      selector: {id: longclick_status}
+      text: {exact: long-clicked}
+  - assert_log:
+      tag: AcosTouchProbe
+      patterns: ['^longclick fired$']
+      timeout_ms: 10000
+  - long_press:
+      x: 540
+      y: 1325
+      duration_ms: 700
+  - assert_text:
+      selector: {id: status}
+      text: {exact: long-pressed}
