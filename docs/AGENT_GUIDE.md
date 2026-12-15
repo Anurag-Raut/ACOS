@@ -170,7 +170,7 @@ A step settles on the screen its action produced; a change the app makes **later
 ## The loop
 
 ```
-doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> verify -> reset -> destroy
+doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> files -> verify -> reset -> destroy
 ```
 
 1. **Preflight the host.** `acos doctor --json` (CLI) or `acos_doctor` (MCP).
@@ -455,6 +455,52 @@ search flow no longer has to become a scenario. In four calls:
   shows what the app displays, so prove typing with the next `acos_observe_tree`,
   not with the reply.
 
+### Recipe: seed app data (SharedPreferences, databases, files)
+
+An app that only shows state built over time (a tally, a saved list, a database
+row) is testable without an emulator `adb run-as`. `acos_files` is confined to
+the app's private data directory: `path` must start with `files/`,
+`shared_prefs/`, `databases/`, `cache/` or `no_backup/`, and `..`, absolute
+paths and symlinks are refused. `host_path` is an absolute path under
+`ACOS_ALLOWED_ROOTS`.
+
+Seed **before the guest starts** with a scenario `launch.app_files`, so the
+app's own first read sees the bytes:
+
+```yaml
+- launch:
+    activity: dev.acos.fixtures.prefsseed/.MainActivity
+    app_files:
+      - path: shared_prefs/refapp_lookup_tally.xml
+        host_path: fixtures/app-files/refapp_lookup_tally.xml
+- assert_text: {selector: {id: tally}, text: {exact: "Tally: 7"}}
+```
+
+The same seed at launch through MCP:
+
+```
+acos_launch {"apk": "/abs/prefs-seed.apk", "app_files": [{"path": "shared_prefs/refapp_lookup_tally.xml", "host_path": "/abs/refapp_lookup_tally.xml"}]}
+```
+
+On a **live** app, push and restart the task in one call; app data is kept, so
+the new guest reads the new value:
+
+```
+acos_files {"op": "push", "path": "shared_prefs/refapp_lookup_tally.xml", "host_path": "/abs/prefs.xml", "overwrite": true, "restart_task": true}
+```
+
+A push to `shared_prefs/` or `databases/` without `restart_task` returns
+`live_cache_warning`: the running app's in-memory `SharedPreferencesImpl` or
+SQLite connection/WAL will not observe the new bytes. Restart the task
+(`acos_reset {"scope": "task"}`, app data preserved) or repeat with
+`restart_task: true`.
+
+`pull` writes a host file and reports the `sha256` of the bytes written, so a
+round trip is checkable; `ls` lists one data directory; `rm` removes one file or
+empty directory; `read` returns `bytes` + `sha256` with UTF-8 text inline only
+when it is at most 16 KiB (`content_omitted` says `too_large` or `not_utf8`
+otherwise).
+
 <!-- /topic:workflow -->
 
 <!-- topic:cli -->
@@ -491,6 +537,10 @@ acos session list --json
 acos session status --json
 acos session record start --session s_cli --format apng --json
 acos session record stop --session s_cli --json
+acos session files push shared_prefs/refapp_lookup_tally.xml --host-path fixtures/app-files/refapp_lookup_tally.xml --restart-task --json
+acos session files pull shared_prefs/refapp_lookup_tally.xml --host-path /abs/out/refapp.xml --json
+acos session files ls shared_prefs --json
+acos session files rm files/seed.bin --json
 acos session reset --json
 acos session destroy --json
 acos verify scenarios/counter.yaml --artifacts out/counter --json
@@ -589,7 +639,7 @@ A step is a **one-key map**. Valid keys:
 
 | step key | payload |
 |---|---|
-| `launch` | `activity` / `intent_action` / `data` / `extras` / `clear_state`, `settle`, `settle_timeout_ms` |
+| `launch` | `activity` / `intent_action` / `data` / `extras` / `clear_state`, `settle`, `settle_timeout_ms`, `app_files[]` (`path` data-relative, `host_path` under the allowed roots; seeded before the guest starts) |
 | `wait_for` | `selector`, `timeout_ms`, `require_visible`, `settle`, `settle_timeout_ms` |
 | `tap` | `selector` or `x`+`y`, optional `timeout_ms`, `settle`, `settle_timeout_ms`, `expect_change` (`true` = must change, `false` = transient effect / no change claimed, unset = the auto tree rule), `expect_handled` |
 | `long_press` | `selector` or `x`+`y`, `duration_ms` (default 600), `settle`, `settle_timeout_ms`, `expect_change`, `expect_handled` |
@@ -1571,6 +1621,13 @@ Two session-specific hints worth memorising:
   `reset` step honours the same scopes, and an unsupported or explicit `null`
   scope is `INVALID_ARGUMENT` before anything is deleted. The app's own Reset
   button is never tapped for you.
+* **App data is addressable without an emulator (`acos_files`).** `push`,
+  `pull`, `ls`, `rm` and `read` are confined to the app's private data directory
+  (`files/`, `shared_prefs/`, `databases/`, `cache/`, `no_backup/`) and reject
+  `..`, absolute paths and symlinks. A push to prefs/databases of a running app
+  warns that the live in-memory cache will not see it; `restart_task: true` (or
+  `acos_reset {"scope": "task"}`) restarts the guest with app data preserved.
+  A scenario seeds before boot with `launch.app_files[]`.
 * **v0.8.0 reset-scope migration**: `task` is now the CLI default and preserves
   app data. Existing clean-state automation that relied on bare `acos session
   reset` wiping data must pass `--scope all` (or `--scope app`). For 0.7

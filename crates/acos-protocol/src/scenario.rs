@@ -615,6 +615,11 @@ pub struct LaunchStep {
     /// `acos-art launch --idle-kill-seconds` / `ACOSLAUNCH_IDLE_KILL_SECS`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_kill_seconds: Option<u64>,
+    /// Host files seeded into the app's private data directory before the guest
+    /// starts (`path` is relative to that directory; only `files`,
+    /// `shared_prefs`, `databases`, `cache` and `no_backup` are addressable).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_files: Vec<crate::app_files::AppFile>,
 }
 
 /// `wait`: a fixed timeline delay.
@@ -2538,6 +2543,25 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                     &format!("{path}.settle_timeout_ms"),
                     launch.settle_timeout_ms,
                 );
+                let mut seen = std::collections::BTreeSet::new();
+                for (index, file) in launch.app_files.iter().enumerate() {
+                    let file_path = format!("{path}.app_files[{index}]");
+                    if let Err(reason) = crate::app_files::AppDataPath::parse(&file.path) {
+                        v.push(format!("{file_path}.path"), reason);
+                    }
+                    if file.host_path.trim().is_empty() {
+                        v.push(
+                            format!("{file_path}.host_path"),
+                            "host_path must not be empty",
+                        );
+                    }
+                    if !seen.insert(file.path.clone()) {
+                        v.push(
+                            format!("{file_path}.path"),
+                            format!("duplicate app_files path `{}`", file.path),
+                        );
+                    }
+                }
             }
             StepRef::WaitFor(wait) => {
                 validate_selector(&mut v, &path, &wait.selector, "selector");

@@ -24,6 +24,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod app_files;
 pub mod artifacts;
 pub mod assertion;
 pub mod commands;
@@ -43,6 +44,7 @@ pub mod schema;
 pub mod ui;
 pub mod verdict;
 
+pub use app_files::{is_live_cached, AppDataPath, AppFile, APP_DATA_DIRS};
 pub use artifacts::{
     frame_file_name, step_file_name, tree_file_name, validate_artifacts_dir, ArtifactIssue,
     ArtifactValidation, EVENTS_JSONL, FRAMES_DIR, REPRO_JSON, REPRO_SH, RESOURCES_JSON, STEPS_DIR,
