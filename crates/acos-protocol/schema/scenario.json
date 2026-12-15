@@ -1208,6 +1208,104 @@
       ],
       "type": "object"
     },
+    "RecordAction": {
+      "description": "Recording action.",
+      "oneOf": [
+        {
+          "description": "Start recording.",
+          "enum": [
+            "start"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Stop and finalize the recording.",
+          "enum": [
+            "stop"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Report recording status.",
+          "enum": [
+            "status"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "RecordStep": {
+      "additionalProperties": false,
+      "description": "`record`.",
+      "properties": {
+        "action": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/RecordAction"
+            }
+          ],
+          "description": "`start`, `stop` or `status`."
+        },
+        "expect": {
+          "description": "Optional JSON subset the reply must contain."
+        },
+        "format": {
+          "description": "Output format: `frames`, `apng` or `mp4`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_bytes": {
+          "description": "Automatic stop after this many bytes of frame PNGs.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_duration_ms": {
+          "description": "Automatic stop after this many milliseconds.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_fps": {
+          "description": "Maximum frames per second (1..=30).",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_frames": {
+          "description": "Automatic stop after this many frames.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "scale": {
+          "description": "Downscale factor (0.05..=1.0).",
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "type": "object"
+    },
     "RegionAssertion": {
       "description": "A host-side pixel/region assertion over one freshly captured frame.\n\n**Coordinates are display pixels** (the same space as UI-tree bounds and tap `x`/`y`), not PNG pixels. The executor converts them with the frame's [`acos_protocol::FrameMeta::display_origin`]; a region the frame does not cover (the status bar or navigation band above/below the ART app-area capture) fails loudly instead of cropping a shifted region.\n\nAt least one criterion must be present; `text_ocr` is recognised but has no implementation in this build (the executor returns `UNSUPPORTED_ASSERTION`, never a pass). `hash` is the lowercase/uppercase hex SHA-256 of the cropped region's tightly packed RGBA8 bytes (row-major). `equals_png` names a PNG relative to the scenario file; it must be the same size as the region, or the same size as the frame (in which case the same region is cropped from it).",
       "properties": {
@@ -1962,6 +2060,17 @@
             }
           ],
           "description": "Long-press a selector or point."
+        },
+        "record": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RecordStep"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Start or stop a screen recording."
         },
         "requires_services": {
           "description": "ADR-0029 item 4/5: module ids this step needs attached (`feedback.vibrator`).\n\nA step whose module is `off` is `unsupported`, never `pass`: the executor refuses to run an assertion against behaviour the session does not have.",

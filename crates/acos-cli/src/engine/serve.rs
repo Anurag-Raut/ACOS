@@ -1696,6 +1696,35 @@ impl ServeEngine {
         {
             return rejection;
         }
+        if tool == "acos_record" {
+            let started = std::time::Instant::now();
+            return match session.record_action(args) {
+                Ok(mut result) => {
+                    result["session_id"] = json!(id);
+                    label_meta(&mut result, ENGINE_ART, trust, EVIDENCE_HOST_PIXEL);
+                    if let Some(object) = result.as_object_mut() {
+                        object.insert("animations".into(), json!(session.animations()));
+                        object.insert("insets".into(), json!(session.insets()));
+                        object.insert(
+                            "modules_summary".into(),
+                            modules_summary(session.modules()),
+                        );
+                        object.insert("extra_apks".into(), extra_apks_json(session.extra_apks()));
+                    }
+                    label_timing(&mut result, &session, tool, started);
+                    Envelope::pass(
+                        request_id,
+                        ProtocolBackend::AcosNative,
+                        Fidelity::ArtReference,
+                        Metrics::wall_ms(0),
+                    )
+                    .with_session_id(id.to_string())
+                    .with_value_result(result)
+                    .with_capabilities(capabilities_for(tool))
+                }
+                Err(error) => art_error(request_id, Some(id), trust, &error),
+            };
+        }
         // REL3A: every serve verb starts from the strict observation rule. Serve
         // never asks for a content observation (its tree verbs select
         // `settle: strict|fast|content` explicitly through `tree_with_settle`),
@@ -2610,6 +2639,7 @@ fn capabilities_for(tool: &str) -> Vec<&'static str> {
         "acos_files" => vec!["app.files"],
         "acos_status" => vec!["lifecycle"],
         "acos_annotations" => vec!["annotations"],
+        "acos_record" => vec!["recording"],
         _ => Vec::new(),
     }
 }

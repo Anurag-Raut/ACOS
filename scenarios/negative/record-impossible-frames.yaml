@@ -1,0 +1,29 @@
+version: 1
+name: negative-record-impossible-frames
+description: A record stop that captured real frames must fail when the scenario demands an impossible frame count.
+app: fixtures/build/apps/counter.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+expectation: fail
+expectation_reason: The recording captures frames but the scenario asserts an impossible min_frames, so stop must fail with ASSERTION_FAILED.
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 512, wall_ms: 120000}
+steps:
+  - launch: {activity: dev.acos.fixtures.counter/.MainActivity, clear_state: true}
+  - wait_for: {selector: {id: count}, timeout_ms: 5000}
+  - record: {action: start, max_fps: 10, scale: 0.5, format: frames}
+  - tap: {selector: {id: inc}, expect_change: true}
+  - tap: {selector: {id: inc}, expect_change: true}
+  - tap: {selector: {id: inc}, expect_change: true}
+  - record:
+      action: stop
+      expect:
+        active: false
+        stopped: true
+        variable_frame_rate: true
+        stop_reason: stopped
+        min_frames: 99

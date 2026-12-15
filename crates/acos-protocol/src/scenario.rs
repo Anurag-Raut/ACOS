@@ -186,6 +186,9 @@ pub struct Step {
     /// Capture a frame into the artifacts directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture: Option<CaptureStep>,
+    /// Start or stop a screen recording.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<RecordStep>,
     /// Reset session/app/data state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset: Option<ResetStep>,
@@ -296,6 +299,8 @@ pub enum StepRef<'a> {
     AssertRegion(&'a RegionAssertion),
     /// See [`Step::capture`].
     Capture(&'a CaptureStep),
+    /// See [`Step::record`].
+    Record(&'a RecordStep),
     /// See [`Step::reset`].
     Reset(&'a ResetStep),
     /// See [`Step::set_network`].
@@ -347,6 +352,7 @@ impl StepRef<'_> {
             StepRef::AssertScreenshot(_) => "assert_screenshot",
             StepRef::AssertRegion(_) => "assert_region",
             StepRef::Capture(_) => "capture",
+            StepRef::Record(_) => "record",
             StepRef::Reset(_) => "reset",
             StepRef::SetNetwork(_) => "set_network",
             StepRef::SetPermission(_) => "set_permission",
@@ -388,6 +394,7 @@ impl Step {
             self.assert_screenshot.is_some(),
             self.assert_region.is_some(),
             self.capture.is_some(),
+            self.record.is_some(),
             self.reset.is_some(),
             self.set_network.is_some(),
             self.set_permission.is_some(),
@@ -477,6 +484,9 @@ impl Step {
         if self.capture.is_some() {
             return self.capture.as_ref().map(StepRef::Capture);
         }
+        if self.record.is_some() {
+            return self.record.as_ref().map(StepRef::Record);
+        }
         if self.reset.is_some() {
             return self.reset.as_ref().map(StepRef::Reset);
         }
@@ -531,7 +541,10 @@ impl Step {
     /// launch-time setting (`debug_http_host`) must come before all of them.
     #[must_use]
     pub fn may_boot_guest(&self) -> bool {
-        !matches!(self.as_step(), Some(StepRef::DevServer(_) | StepRef::Wait(_)) | None)
+        !matches!(
+            self.as_step(),
+            Some(StepRef::DevServer(_) | StepRef::Wait(_)) | None
+        )
     }
 
     /// Convenience: a `back` step.
@@ -788,7 +801,12 @@ impl SwipeDirection {
     /// `acos_swipe`); the two points are symmetric around the display centre so
     /// the gesture never starts outside the screen for a normal distance.
     #[must_use]
-    pub fn endpoints(self, distance: Option<u32>, width: u32, height: u32) -> ((f32, f32), (f32, f32)) {
+    pub fn endpoints(
+        self,
+        distance: Option<u32>,
+        width: u32,
+        height: u32,
+    ) -> ((f32, f32), (f32, f32)) {
         let (w, h) = (width as f32, height as f32);
         let (cx, cy) = (w / 2.0, h / 2.0);
         let axis = if matches!(self, SwipeDirection::Up | SwipeDirection::Down) {
@@ -966,6 +984,88 @@ pub struct CaptureStep {
     /// P12b: settle deadline for the capture observation (milliseconds).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settle_timeout_ms: Option<u64>,
+}
+
+/// `record`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RecordStep {
+    /// `start`, `stop` or `status`.
+    pub action: RecordAction,
+    /// Maximum frames per second (1..=30).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_fps: Option<u32>,
+    /// Downscale factor (0.05..=1.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f32>,
+    /// Output format: `frames`, `apng` or `mp4`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    /// Automatic stop after this many milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_duration_ms: Option<u64>,
+    /// Automatic stop after this many frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_frames: Option<u64>,
+    /// Automatic stop after this many bytes of frame PNGs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+    /// Optional JSON subset the reply must contain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<Value>,
+}
+
+/// Recording action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum RecordAction {
+    /// Start recording.
+    Start,
+    /// Stop and finalize the recording.
+    Stop,
+    /// Report recording status.
+    Status,
+}
+
+impl RecordStep {
+    /// The request object for the session recording verb.
+    pub fn to_request_json(&self) -> Value {
+        let mut doc = serde_json::Map::new();
+        doc.insert(
+            "action".to_string(),
+            Value::String(self.action.as_str().to_string()),
+        );
+        if let Some(value) = self.max_fps {
+            doc.insert("max_fps".to_string(), Value::from(value));
+        }
+        if let Some(value) = self.scale {
+            doc.insert("scale".to_string(), Value::from(value));
+        }
+        if let Some(value) = &self.format {
+            doc.insert("format".to_string(), Value::String(value.clone()));
+        }
+        if let Some(value) = self.max_duration_ms {
+            doc.insert("max_duration_ms".to_string(), Value::from(value));
+        }
+        if let Some(value) = self.max_frames {
+            doc.insert("max_frames".to_string(), Value::from(value));
+        }
+        if let Some(value) = self.max_bytes {
+            doc.insert("max_bytes".to_string(), Value::from(value));
+        }
+        Value::Object(doc)
+    }
+}
+
+impl RecordAction {
+    /// Lowercase wire name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Status => "status",
+        }
+    }
 }
 
 /// `reset`.
@@ -1728,9 +1828,24 @@ fn validate_dev_server(
         }
     };
     let is = |op: DevServerOp| dev.op == op;
-    stray(v, "project", dev.project.is_some() && !is(DevServerOp::Start), "op `start`");
-    stray(v, "node_modules", dev.node_modules.is_some() && !is(DevServerOp::Start), "op `start`");
-    stray(v, "port", dev.port.is_some() && !is(DevServerOp::Start), "op `start`");
+    stray(
+        v,
+        "project",
+        dev.project.is_some() && !is(DevServerOp::Start),
+        "op `start`",
+    );
+    stray(
+        v,
+        "node_modules",
+        dev.node_modules.is_some() && !is(DevServerOp::Start),
+        "op `start`",
+    );
+    stray(
+        v,
+        "port",
+        dev.port.is_some() && !is(DevServerOp::Start),
+        "op `start`",
+    );
     stray(
         v,
         "expose_to_guest",
@@ -1813,7 +1928,10 @@ fn validate_dev_server(
                 v.push(path, "a dev server is already running; `stop` it first");
             }
             if dev.debug_http_host == Some(true) {
-                if let Some(boot) = scenario.steps[..index].iter().find(|step| step.may_boot_guest()) {
+                if let Some(boot) = scenario.steps[..index]
+                    .iter()
+                    .find(|step| step.may_boot_guest())
+                {
                     v.push(
                         format!("{path}.debug_http_host"),
                         format!(
@@ -1879,7 +1997,10 @@ fn validate_js_error(v: &mut ScenarioValidation, path: &str, a: &JsErrorAssertio
         || a.line.is_some()
         || a.symbolicated.is_some();
     if a.none == Some(false) {
-        v.push(format!("{path}.none"), "`none: false` says nothing; omit it or assert the error's fields");
+        v.push(
+            format!("{path}.none"),
+            "`none: false` says nothing; omit it or assert the error's fields",
+        );
     }
     if a.bundle_unreachable == Some(false) {
         v.push(
@@ -1888,7 +2009,10 @@ fn validate_js_error(v: &mut ScenarioValidation, path: &str, a: &JsErrorAssertio
         );
     }
     if a.none == Some(true) && (error_fields || a.bundle_unreachable.is_some()) {
-        v.push(path, "`none: true` cannot be combined with other constraints");
+        v.push(
+            path,
+            "`none: true` cannot be combined with other constraints",
+        );
     }
     if a.bundle_unreachable == Some(true) && error_fields {
         v.push(
@@ -1903,16 +2027,29 @@ fn validate_js_error(v: &mut ScenarioValidation, path: &str, a: &JsErrorAssertio
         );
     }
     if a.line.is_some() && a.file.is_none() {
-        v.push(format!("{path}.line"), "`line` needs `file` (the frame it belongs to)");
+        v.push(
+            format!("{path}.line"),
+            "`line` needs `file` (the frame it belongs to)",
+        );
     }
-    for (field, value) in [("name", &a.name), ("message", &a.message), ("file", &a.file)] {
+    for (field, value) in [
+        ("name", &a.name),
+        ("message", &a.message),
+        ("file", &a.file),
+    ] {
         if value.as_deref().is_some_and(|text| text.trim().is_empty()) {
-            v.push(format!("{path}.{field}"), format!("{field} must not be empty"));
+            v.push(
+                format!("{path}.{field}"),
+                format!("{field} must not be empty"),
+            );
         }
     }
     if let Some(timeout) = a.timeout_ms {
         if !(1..=300_000).contains(&timeout) {
-            v.push(format!("{path}.timeout_ms"), "timeout_ms must be between 1 and 300000");
+            v.push(
+                format!("{path}.timeout_ms"),
+                "timeout_ms must be between 1 and 300000",
+            );
         }
     }
     if a.since_last_js_assert && a.since_previous_step {
@@ -2041,7 +2178,8 @@ fn validate_expect_change(
     // effect is transient) asks for *no* evidence, so it may combine with any
     // settle rule; the tap then reports `input_delivery` with "no change
     // claimed" instead of running the tree/pixel comparison.
-    if expect_change == Some(true) && matches!(settle, Some(StepSettle::Fast | StepSettle::Content)) {
+    if expect_change == Some(true) && matches!(settle, Some(StepSettle::Fast | StepSettle::Content))
+    {
         let mode = if matches!(settle, Some(StepSettle::Content)) {
             "content"
         } else {
@@ -2277,7 +2415,10 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
     if matches!(
         scenario.expectation,
         Expectation::NonPass | Expectation::Unsupported
-    ) && scenario.expectation_reason.as_deref().is_none_or(|r| r.trim().is_empty())
+    ) && scenario
+        .expectation_reason
+        .as_deref()
+        .is_none_or(|r| r.trim().is_empty())
     {
         v.push(
             "$.expectation_reason",
@@ -2319,7 +2460,10 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
         }
     }
     if !scenario.needs_env.is_empty()
-        && scenario.expectation_reason.as_deref().is_none_or(|r| r.trim().is_empty())
+        && scenario
+            .expectation_reason
+            .as_deref()
+            .is_none_or(|r| r.trim().is_empty())
     {
         v.push(
             "$.needs_env",
@@ -2542,11 +2686,7 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                     validate_bounds(&mut v, &format!("{path}.bounds"), bounds);
                 }
                 validate_timeout(&mut v, &format!("{path}.timeout_ms"), assertion.timeout_ms);
-                validate_observation_settle(
-                    &mut v,
-                    &format!("{path}.settle"),
-                    assertion.settle,
-                );
+                validate_observation_settle(&mut v, &format!("{path}.settle"), assertion.settle);
             }
             StepRef::AssertVisible(assertion) | StepRef::AssertNotVisible(assertion) => {
                 validate_selector(&mut v, &path, &assertion.selector, "selector");
@@ -2554,11 +2694,7 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                     validate_bounds(&mut v, &format!("{path}.bounds"), bounds);
                 }
                 validate_timeout(&mut v, &format!("{path}.timeout_ms"), assertion.timeout_ms);
-                validate_observation_settle(
-                    &mut v,
-                    &format!("{path}.settle"),
-                    assertion.settle,
-                );
+                validate_observation_settle(&mut v, &format!("{path}.settle"), assertion.settle);
             }
             StepRef::AssertState(assertion) => {
                 validate_selector(&mut v, &path, &assertion.selector, "selector");
@@ -2575,11 +2711,7 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                     );
                 }
                 validate_timeout(&mut v, &format!("{path}.timeout_ms"), assertion.timeout_ms);
-                validate_observation_settle(
-                    &mut v,
-                    &format!("{path}.settle"),
-                    assertion.settle,
-                );
+                validate_observation_settle(&mut v, &format!("{path}.settle"), assertion.settle);
             }
             StepRef::AssertLog(assertion) => {
                 if assertion.patterns.is_empty() {
@@ -2727,6 +2859,54 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                          `settle: strict` (event/pixel settle) or `settle: content` \
                          (content-stable; the pixels may still be animating)",
                     );
+                }
+            }
+            StepRef::Record(record) => {
+                if let Some(fps) = record.max_fps {
+                    if !(1..=30).contains(&fps) {
+                        v.push(format!("{path}.max_fps"), "max_fps must be in 1..=30");
+                    }
+                }
+                if let Some(scale) = record.scale {
+                    if !scale.is_finite() || !(0.05..=1.0).contains(&scale) {
+                        v.push(format!("{path}.scale"), "scale must be in 0.05..=1.0");
+                    }
+                }
+                if let Some(format) = &record.format {
+                    if !matches!(format.as_str(), "frames" | "apng" | "mp4") {
+                        v.push(
+                            format!("{path}.format"),
+                            "format must be one of frames, apng, mp4",
+                        );
+                    }
+                }
+                for (name, value, cap) in [
+                    ("max_duration_ms", record.max_duration_ms, 120_000u64),
+                    ("max_frames", record.max_frames, 3600u64),
+                    ("max_bytes", record.max_bytes, 268_435_456u64),
+                ] {
+                    if let Some(value) = value {
+                        if value == 0 || value > cap {
+                            v.push(
+                                format!("{path}.{name}"),
+                                format!("{name} must be in 1..={cap}"),
+                            );
+                        }
+                    }
+                }
+                if let Some(expect) = &record.expect {
+                    if let Some(object) = expect.as_object() {
+                        for key in ["min_frames", "min_duration_ms"] {
+                            if let Some(value) = object.get(key) {
+                                if value.as_u64().is_none() {
+                                    v.push(
+                                        format!("{path}.expect.{key}"),
+                                        format!("{key} must be a non-negative integer"),
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
             StepRef::Reset(reset) => {
@@ -3073,7 +3253,10 @@ fn schema_enum_matches(value: &Value, schema: &Value, path: &str) -> bool {
     }
     path == "$.engine"
         && value.as_str().is_some_and(|engine| {
-            matches!(engine, "native-preferred" | "native-only" | "reference-only")
+            matches!(
+                engine,
+                "native-preferred" | "native-only" | "reference-only"
+            )
         })
 }
 
@@ -3123,22 +3306,13 @@ fn schema_matches(root: &Value, schema: &Value, value: &Value, path: &str) -> bo
         if let Some(properties) = properties {
             for (key, child) in object {
                 if let Some(property) = properties.get(key) {
-                    if !schema_matches(
-                        root,
-                        property,
-                        child,
-                        &schema_child_path(path, key),
-                    ) {
+                    if !schema_matches(root, property, child, &schema_child_path(path, key)) {
                         return false;
                     }
                 }
             }
         }
-        if schema
-            .get("additionalProperties")
-            .and_then(Value::as_bool)
-            == Some(false)
-        {
+        if schema.get("additionalProperties").and_then(Value::as_bool) == Some(false) {
             let unknown = match properties {
                 Some(properties) => object.keys().any(|key| !properties.contains_key(key)),
                 None => !object.is_empty(),
@@ -3151,12 +3325,7 @@ fn schema_matches(root: &Value, schema: &Value, value: &Value, path: &str) -> bo
     if let Some(array) = value.as_array() {
         if let Some(items) = schema.get("items") {
             for (index, item) in array.iter().enumerate() {
-                if !schema_matches(
-                    root,
-                    items,
-                    item,
-                    &schema_item_path(path, index),
-                ) {
+                if !schema_matches(root, items, item, &schema_item_path(path, index)) {
                     return false;
                 }
             }
@@ -3311,9 +3480,7 @@ fn collect_schema_errors(
         }
         validation.push(
             path,
-            format!(
-                "YAML/format parse failed: {path}: value does not match the expected shape"
-            ),
+            format!("YAML/format parse failed: {path}: value does not match the expected shape"),
         );
         return;
     }
@@ -3357,9 +3524,7 @@ fn collect_schema_errors(
                     let child = schema_child_path(path, field);
                     validation.push(
                         child,
-                        format!(
-                            "YAML/format parse failed: {path}: missing field `{field}`"
-                        ),
+                        format!("YAML/format parse failed: {path}: missing field `{field}`"),
                     );
                 }
             }
@@ -3377,19 +3542,13 @@ fn collect_schema_errors(
                     validation,
                 );
             }
-            if schema
-                .get("additionalProperties")
-                .and_then(Value::as_bool)
-                == Some(false)
-            {
+            if schema.get("additionalProperties").and_then(Value::as_bool) == Some(false) {
                 for key in object.keys() {
                     if !properties.contains_key(key) {
                         let child = schema_child_path(path, key);
                         validation.push(
                             child,
-                            format!(
-                                "YAML/format parse failed: {path}: unknown field `{key}`"
-                            ),
+                            format!("YAML/format parse failed: {path}: unknown field `{key}`"),
                         );
                     }
                 }
@@ -3501,7 +3660,10 @@ steps:
     fn expect_change_parses_as_a_bool_and_defaults_false() {
         let scenario = Scenario::from_yaml_str(EXPECT_CHANGE).expect("valid scenario");
         assert!(scenario.validate().is_ok(), "{:?}", scenario.validate());
-        assert_eq!(scenario.steps[1].tap.as_ref().unwrap().expect_change, Some(true));
+        assert_eq!(
+            scenario.steps[1].tap.as_ref().unwrap().expect_change,
+            Some(true)
+        );
         assert!(scenario.steps[2].back.as_ref().unwrap().expect_change);
 
         let plain = Scenario::from_yaml_str(
@@ -3535,7 +3697,10 @@ steps:
                 scenario.steps[0].tap.as_ref().unwrap().expect_change,
                 Some(false)
             );
-            assert!(scenario.to_yaml_string().unwrap().contains("expect_change: false"));
+            assert!(scenario
+                .to_yaml_string()
+                .unwrap()
+                .contains("expect_change: false"));
         }
         // The pixel claim keeps its strict-only rule.
         let yaml = "version: 1\nname: x\napp: y\nisolation: process\ndisplay: {mode: offscreen, width: 8, height: 8, density_dpi: 420}\nsteps:\n  - tap: {x: 1, y: 2, settle: fast, expect_change: true}\n";
@@ -3603,25 +3768,40 @@ steps:
         );
         assert!(check(&ok).is_empty(), "{:?}", check(&ok));
         // order: nothing before `start`
-        assert!(check("  - dev_server: {op: reload}\n").iter().any(|m| m.contains("no dev server is running")));
+        assert!(check("  - dev_server: {op: reload}\n")
+            .iter()
+            .any(|m| m.contains("no dev server is running")));
         // the original tree and node_modules are never editable
         for bad in ["../x.js", "/etc/passwd", "node_modules/react/index.js"] {
             let body = format!("{start}  - dev_server: {{op: edit, file: {bad}, contents: x}}\n");
             assert!(!check(&body).is_empty(), "{bad} must be refused");
         }
         // an edit says what to change: both forms or neither is an error
-        assert!(!check(&format!("{start}  - dev_server: {{op: edit, file: a.js}}\n")).is_empty());
-        assert!(!check(&format!("{start}  - dev_server: {{op: edit, file: a.js, find: x, replace: y, contents: z}}\n")).is_empty());
+        assert!(!check(&format!(
+            "{start}  - dev_server: {{op: edit, file: a.js}}\n"
+        ))
+        .is_empty());
+        assert!(!check(&format!(
+            "{start}  - dev_server: {{op: edit, file: a.js, find: x, replace: y, contents: z}}\n"
+        ))
+        .is_empty());
         // a wait_serves with nothing to wait for would be a sleep
         assert!(!check(&format!("{start}  - dev_server: {{op: wait_serves}}\n")).is_empty());
         // `metro` must be declared
         let undeclared = format!("{head}{start}").replace("needs_env: [metro]\n", "");
         let scenario = Scenario::from_yaml_str_unvalidated(&undeclared).unwrap();
-        assert!(scenario.validate().errors.iter().any(|e| e.message.contains("needs_env: [metro]")));
+        assert!(scenario
+            .validate()
+            .errors
+            .iter()
+            .any(|e| e.message.contains("needs_env: [metro]")));
         // assert_tree: exactly one mode, and a recorded label to compare with
         assert!(!check("  - assert_tree: {}\n").is_empty());
         assert!(!check("  - assert_tree: {not_grown_since: never}\n").is_empty());
-        assert!(check("  - assert_tree: {record: before}\n  - assert_tree: {not_grown_since: before}\n").is_empty());
+        assert!(check(
+            "  - assert_tree: {record: before}\n  - assert_tree: {not_grown_since: before}\n"
+        )
+        .is_empty());
         assert!(KNOWN_NEEDS_ENV.contains(&"metro"));
     }
 
@@ -3644,7 +3824,10 @@ steps:
         ] {
             let yaml = format!("{head}  - service_ctl: {step}\n");
             let error = format!("{:?}", Scenario::from_yaml_str(&yaml).unwrap_err());
-            assert!(error.contains("not attached by this scenario"), "{step}: {error}");
+            assert!(
+                error.contains("not attached by this scenario"),
+                "{step}: {error}"
+            );
         }
     }
 
@@ -3655,13 +3838,31 @@ steps:
         let head = "version: 1\nname: x\napp: y\nisolation: process\ndisplay: {mode: offscreen, width: 8, height: 8, density_dpi: 420}\nservices:\n  - id: accessibility\n    profile: real\nsteps:\n";
         let ok = format!("{head}  - service_ctl: {{module: accessibility, op: status, expect: {{service_bound: true}}, timeout_ms: 5000}}\n");
         let scenario = Scenario::from_yaml_str(&ok).expect("valid");
-        assert_eq!(scenario.steps[0].service_ctl.as_ref().unwrap().timeout_ms, Some(5000));
-        assert!(scenario.to_yaml_string().unwrap().contains("timeout_ms: 5000"));
+        assert_eq!(
+            scenario.steps[0].service_ctl.as_ref().unwrap().timeout_ms,
+            Some(5000)
+        );
+        assert!(scenario
+            .to_yaml_string()
+            .unwrap()
+            .contains("timeout_ms: 5000"));
         for (step, why) in [
-            ("{module: accessibility, op: status, timeout_ms: 5000}", "no expect"),
-            ("{module: accessibility, op: enable, expect: {a: 1}, timeout_ms: 5000}", "not status"),
-            ("{module: accessibility, op: status, expect: {a: 1}, timeout_ms: 0}", "zero"),
-            ("{module: accessibility, op: status, expect: {a: 1}, timeout_ms: 999999}", "too long"),
+            (
+                "{module: accessibility, op: status, timeout_ms: 5000}",
+                "no expect",
+            ),
+            (
+                "{module: accessibility, op: enable, expect: {a: 1}, timeout_ms: 5000}",
+                "not status",
+            ),
+            (
+                "{module: accessibility, op: status, expect: {a: 1}, timeout_ms: 0}",
+                "zero",
+            ),
+            (
+                "{module: accessibility, op: status, expect: {a: 1}, timeout_ms: 999999}",
+                "too long",
+            ),
         ] {
             let yaml = format!("{head}  - service_ctl: {step}\n");
             let scenario = Scenario::from_yaml_str_unvalidated(&yaml).expect("parses");
@@ -3837,7 +4038,10 @@ steps:
                 "{from: {x: 1, y: 2}, to: {x: 1, y: 900}, direction: up}",
                 "steps[1].swipe",
             ),
-            ("{from: {x: 5, y: 5}, to: {x: 5, y: 5}}", "steps[1].swipe.to"),
+            (
+                "{from: {x: 5, y: 5}, to: {x: 5, y: 5}}",
+                "steps[1].swipe.to",
+            ),
             ("{}", "steps[1].swipe"),
         ] {
             let yaml = format!(
@@ -3913,7 +4117,9 @@ steps:
         );
         assert!(paths.contains(&"steps[0].assert_text.text"), "{paths:?}");
         assert!(
-            validation.errors[0].message.contains("YAML/format parse failed"),
+            validation.errors[0]
+                .message
+                .contains("YAML/format parse failed"),
             "{:?}",
             validation.errors
         );
@@ -4051,14 +4257,23 @@ steps:
         for (body, expected_path) in [
             ("{}", "steps[0].long_press"),
             ("{selector: {id: a}, x: 1, y: 2}", "steps[0].long_press"),
-            ("{selector: {id: a}, duration_ms: 0}", "steps[0].long_press.duration_ms"),
-            ("{selector: {id: a}, duration_ms: 30001}", "steps[0].long_press.duration_ms"),
+            (
+                "{selector: {id: a}, duration_ms: 0}",
+                "steps[0].long_press.duration_ms",
+            ),
+            (
+                "{selector: {id: a}, duration_ms: 30001}",
+                "steps[0].long_press.duration_ms",
+            ),
         ] {
             let yaml = format!("version: 1\nname: x\napp: y\nisolation: process\ndisplay: {{mode: offscreen, width: 8, height: 8, density_dpi: 420}}\nsteps:\n  - long_press: {body}\n");
             let scenario = Scenario::from_yaml_str_unvalidated(&yaml).expect("parses");
             let validation = scenario.validate();
             assert!(
-                validation.errors.iter().any(|error| error.path == expected_path),
+                validation
+                    .errors
+                    .iter()
+                    .any(|error| error.path == expected_path),
                 "long_press {body}: expected {expected_path} in {:?}",
                 validation.errors
             );

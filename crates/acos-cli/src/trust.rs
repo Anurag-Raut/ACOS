@@ -389,6 +389,10 @@ impl Backend for TrustGuard {
         self.inner.service_ctl(request)
     }
 
+    fn screen_record(&mut self, request: serde_json::Value) -> Result<serde_json::Value, BackendError> {
+        self.inner.screen_record(request)
+    }
+
     fn expose_host_port(&mut self, port: u16) -> Result<serde_json::Value, BackendError> {
         self.inner.expose_host_port(port)
     }

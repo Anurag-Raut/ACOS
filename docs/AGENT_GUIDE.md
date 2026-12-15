@@ -76,6 +76,35 @@ frame carries no pixels. Alternatives: (a) a
 scenario (`frames/<seq>.png`), or (b) on the CLI against a live daemon session,
 `acos observe --screenshot out/shot.png --json`.
 
+**Record the screen.** Use `acos_record` on a live session: `{"action":"start"}`
+(or `{"action":"start","format":"apng"|"mp4","max_fps":10,"scale":0.5}`) returns
+a `recording_id`; run the interaction; `{"action":"stop"}` finalises and returns
+`paths` (`dir`, `frames_dir`, `manifest`, plus `apng`/`mp4` when requested) and
+`{frames, dropped, duration_ms, fps, variable_frame_rate: true, stop_reason}`.
+The recording consumes the off-path live-view stream, so it never perturbs
+`frame_seq`, settle or the idle cost of an unrecorded session. Every recording
+writes timestamped PNG frames and `manifest.json` (ordered `frame_seq`,
+`monotonic_ms`, `wall_ms`, `width`, `height`) under
+`<session artifacts>/recordings/`; `format: apng` adds a pure-Rust APNG, and
+`format: mp4` adds a variable-frame-rate H.264 MP4 through `ffmpeg` when it is
+on `PATH` (absent ffmpeg is `UNSUPPORTED_BACKEND` naming ffmpeg; frames and APNG
+still work). Only one recording runs per session (a second `start` is
+`INVALID_ARGUMENT`); `max_duration_ms`, `max_frames` and `max_bytes` stop
+automatically and report `stop_reason`, with hard caps of 120000 ms, 3600
+frames and 256 MiB (larger values are `INVALID_ARGUMENT`). APNG requires one
+frame size; a size change (for example a `FLAG_SECURE` placeholder or rotation)
+is an honest structured error while the PNG frames and manifest are kept (use
+`frames` or `mp4` for such recordings). `dropped` counts observed C1 `frame_seq`
+gaps between recorded frames; drops after the last received frame are not
+observable from the stream. A scenario `record: stop` reports its `frames` and
+`duration_ms` in the step evidence, fails on zero frames, and supports
+`expect: {min_frames: N, min_duration_ms: M}` alongside a JSON subset (so the
+scenario can prove the recording covered the interaction). Frames are never
+duplicated or padded to fake an fps. CLI:
+`acos session record start|stop|status [--session ID] [--format frames|apng|mp4]
+[--max-fps 10] [--scale 0.5] --json`; scenario steps:
+`record: {action: start, ...}` and `record: {action: stop}`.
+
 **Background the app and return.** Attach the guest launcher at launch with
 `services: [{"id": "system.launcher", "profile": "real"}]` (CLI
 `--service system.launcher:real`). Sending HOME (`acos_key {"code": "home"}` /
@@ -525,6 +554,8 @@ acos type --text "Ada" --json                     # focused editor only
 acos logs --tag AcosCounter --min-priority I --json
 acos session list --json
 acos session status --json
+acos session record start --session s_cli --format apng --json
+acos session record stop --session s_cli --json
 acos session files push shared_prefs/gaten_lookup_tally.xml --host-path fixtures/app-files/gaten_lookup_tally.xml --restart-task --json
 acos session files pull shared_prefs/gaten_lookup_tally.xml --host-path /abs/out/gaten.xml --json
 acos session files ls shared_prefs --json
@@ -652,6 +683,7 @@ A step is a **one-key map**. Valid keys:
 | `assert_screenshot` | `baseline`, `tolerance` (0..1), `region_masks` (display pixels) |
 | `assert_region` | `x`, `y`, `w`, `h` (**display pixels**) plus `equals_png` / `hash` / `min_distinct_colors` / `max_distinct_colors` |
 | `capture` | `name`, `format: png\|raw`, `fresh`, `settle` (`strict` default or `content`), `settle_timeout_ms` |
+| `record` | `action: start\|stop\|status`; `start` also takes `max_fps` (1..=30), `scale` (0.05..=1.0), `format: frames\|apng\|mp4`, `max_duration_ms`, `max_frames`, `max_bytes`; optional `expect` JSON subset, plus `expect.min_frames` / `expect.min_duration_ms` lower bounds on `stop`. `stop` fails on 0 frames |
 | `reset` | `scope: task\|app\|data\|all` — `task` restarts the guest and keeps app data; `app`/`data`/`all` clear it |
 | `set_network` | `offline`, `rules[]` (`method`,`url`,`status`,`headers`,`body`,`delay_ms`,`times`) — unsupported on ART (`environment: false`; use `service_ctl` `network`) |
 | `set_permission` | `permission`, `state: grant\|deny\|revoke\|reset` — unsupported on ART (`environment: false`; use `service_ctl` `system.permissions`) |
@@ -1521,6 +1553,23 @@ Two session-specific hints worth memorising:
   libhwui asks for a context, and its file digests are cached per host next to
   the provider (`<sysroot>/gles/<tag>/.verified`), re-hashed only when a file's
   size/mtime/inode moves.
+* **Screen recording is off the live-view stream.** `acos_record {action: start|stop|status}` /
+  `acos session record start|stop|status` records timestamped PNG frames plus
+  `manifest.json` under `<session artifacts>/recordings/`, with optional
+  pure-Rust APNG and `ffmpeg`-backed variable-frame-rate MP4 (MP4 is refused
+  with `UNSUPPORTED_BACKEND` naming `ffmpeg` when `ffmpeg` is not on `PATH`).
+  `frames`, `dropped`, `duration_ms`, actual `fps` and
+  `variable_frame_rate: true` are always reported; frames are never duplicated.
+  One recording per session; bounded by `max_duration_ms` (default and maximum
+  120000), `max_frames` (default and maximum 3600) and `max_bytes` (default and
+  maximum 256 MiB). `start` waits for the initial captured frame (bounded 5 s)
+  and `stop` drains pending frames before finalising; a scenario `record: stop`
+  fails on 0 frames and asserts `expect.min_frames` / `expect.min_duration_ms`
+  when supplied. APNG refuses mixed frame sizes with an honest structured error
+  and keeps the PNG frames and manifest. `dropped` counts observed C1
+  `frame_seq` gaps between recorded frames; drops after the last received frame
+  are not observable from the stream. No recording attached means no live-view
+  subscriber and zero added work on the frame path.
 * **Live view (`acos view`) is interactive for normal sessions, watch-only for verify runs, and zero-cost when unused (ADR-0027 + ADR-0033).** A live
   session publishes a registry entry (`$XDG_RUNTIME_DIR/acos/live/`, using
   `device_name` when supplied to `acos_launch` / `acos launch --device-name`)
