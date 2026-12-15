@@ -907,22 +907,18 @@ fn unhandled_text_without_focus_is_input_not_handled() {
     assert_eq!(empty["error"]["details"]["field"], json!("text"));
     assert_eq!(daemon.guest_requests().len(), before);
 
-    for (action, field) in [
-        (
-            json!({"kind": "type", "selector": {"id": "search"}, "text": "abc"}),
-            "action.selector",
-        ),
-        (
-            json!({"kind": "type", "text": "abc", "clear": true}),
-            "action.clear",
-        ),
-    ] {
-        let reply = conn.call("acos_action", json!({"base": b, "action": action}));
-        assert_eq!(reply["ok"], json!(false), "{reply:#?}");
-        assert_eq!(reply["error"]["code"], json!("INVALID_ARGUMENT"), "{reply:#?}");
-        assert_eq!(reply["error"]["details"]["field"], json!(field), "{reply:#?}");
-        assert_eq!(daemon.guest_requests().len(), before);
-    }
+    let reply = conn.call(
+        "acos_action",
+        json!({"base": b, "action": {"kind": "type", "selector": {"id": "search"}, "text": "abc"}}),
+    );
+    assert_eq!(reply["ok"], json!(false), "{reply:#?}");
+    assert_eq!(reply["error"]["code"], json!("INVALID_ARGUMENT"), "{reply:#?}");
+    assert_eq!(
+        reply["error"]["details"]["field"],
+        json!("action.selector"),
+        "{reply:#?}"
+    );
+    assert_eq!(daemon.guest_requests().len(), before);
 
     let _ = conn.call("acos_destroy", json!({"base": b}));
 }
@@ -941,6 +937,16 @@ fn text_clear_and_from_file_reach_the_guest_and_keep_the_secret_out_of_the_reply
     assert!(
         requests.iter().any(|request| request["cmd"] == "clear_text"),
         "clear must reach the guest: {requests:#?}"
+    );
+    let action_clear = conn.call(
+        "acos_action",
+        json!({"base": b, "action": {"kind": "type", "clear": true}}),
+    );
+    assert_eq!(action_clear["ok"], json!(true), "{action_clear:#?}");
+    let requests = daemon.guest_requests();
+    assert!(
+        requests.iter().filter(|request| request["cmd"] == "clear_text").count() >= 2,
+        "acos_action clear must reach the guest: {requests:#?}"
     );
 
     let secret = "correct-horse-battery-staple-9f3";
@@ -1001,6 +1007,15 @@ fn text_clear_and_from_file_reach_the_guest_and_keep_the_secret_out_of_the_reply
         assert!(!log.contains(secret), "the secret leaked into the log: {log}");
     }
 
+    let action_file = conn.call(
+        "acos_action",
+        json!({"base": b, "action": {"kind": "type", "from_file": secret_path.display().to_string()}}),
+    );
+    assert_eq!(action_file["ok"], json!(true), "{action_file:#?}");
+    assert!(
+        !action_file.to_string().contains(secret),
+        "the reply must not echo the secret: {action_file:#?}"
+    );
     let outside = conn.call(
         "acos_text",
         json!({"base": b, "from_file": "/etc/hostname"}),

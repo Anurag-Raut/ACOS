@@ -803,7 +803,7 @@ Where it is accepted:
 |---|---|
 | scenario `tap` / `type` / `key` | yes — the action is delivered, then its tree content is proven stable |
 | scenario `launch` | yes — the first tree is bound by the content rule, and its frame is **not** pixel evidence |
-| serve/MCP `acos_observe`, `acos_observe_tree`, `acos_launch`, `acos_reset` | yes (tree-only; `pixels:true` with `content` is refused like `fast`) |
+| serve/MCP `acos_observe`, `acos_observe_tree`, `acos_launch` | yes (tree-only; `pixels:true` with `content` is refused like `fast`); `acos_reset` takes only `strict` or `fast` |
 | serve/MCP `acos_tap`, `acos_text`, `acos_key`, `acos_action` | yes |
 | `acos_assert` | no argument needed: an assertion after a content step evaluates the **content-settled bound tree** (no strict re-traversal, which would only time out) |
 | scenario `assert_screenshot` / `assert_region` (pixel/frame claims) | **never** — a pixel assertion bound only by content settle fails closed, see below |

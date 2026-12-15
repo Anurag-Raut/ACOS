@@ -1056,7 +1056,22 @@ impl RecordingJob {
         let mut apng_output: Option<String> = None;
         let mut mp4_output: Option<String> = None;
         match self.options.format {
-            RecordFormat::Frames => {}
+            RecordFormat::Frames => {
+                if frames.is_empty() {
+                    extra_error = Some(BackendError::Protocol {
+                        code: ErrorCode::NoFreshFrame,
+                        detail:
+                            "recording produced 0 frames; frames cannot be stopped without frames"
+                                .to_string(),
+                        hint: None,
+                        details: Some(json!({
+                            "recording_id": self.id,
+                            "dir": self.dir.display().to_string(),
+                            "manifest_path": self.manifest_path.display().to_string(),
+                        })),
+                    });
+                }
+            }
             RecordFormat::Apng => {
                 if frames.is_empty() {
                     extra_error = Some(BackendError::Protocol {
