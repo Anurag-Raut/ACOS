@@ -1,8 +1,11 @@
+# Negative fixture sanity check: the fixture renders "First visible", so a
+# wrong text assertion fails. This YAML does not exercise max_nodes; the
+# regression gate is the ignored crates/acos-cli/tests/tree_cap.rs.
 version: 1
 name: negative-tree-cap-wrong
 description: >-
-  Negative control: the fixture renders "First visible", so asserting a wrong
-  text must fail with ASSERTION_FAILED, never pass from an empty compact tree.
+  Negative fixture sanity check: the fixture renders "First visible", so
+  asserting a wrong text must fail with ASSERTION_FAILED.
 app: fixtures/build/apps/tree-cap.apk
 engine: art
 fallback: forbid

@@ -164,6 +164,20 @@ fn tree_cap_max_nodes_returns_visible_text_nodes_and_preserves_full_tree() {
     assert_eq!(texts, vec!["First visible"]);
     assert!(!texts.contains(&"Second visible"));
 
+    let combined = conn.call(
+        "acos_observe",
+        json!({"base": base, "tree": true, "text": true, "settle": "content", "max_nodes": 1}),
+    );
+    assert_eq!(combined["ok"], json!(true), "{combined:#?}");
+    assert_eq!(combined["result"]["node_count"], json!(1));
+    assert_eq!(combined["result"]["tree_complete"], json!(false));
+    assert_eq!(combined["result"]["tree_truncated_by"], json!("max_nodes"));
+    assert_eq!(combined["result"]["text_node_count"], json!(1));
+    assert_eq!(combined["result"]["text_next_cursor"], Value::Null);
+    let text = combined["result"]["text"].as_str().unwrap();
+    assert!(text.contains("First visible"), "{text}");
+    assert!(!text.contains("Second visible"), "{text}");
+
     let two = conn.call(
         "acos_observe_tree",
         json!({"base": base, "settle": "content", "max_nodes": 2}),
