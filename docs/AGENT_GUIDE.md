@@ -1064,11 +1064,13 @@ and frame assertions decode it, so nothing about them changed) in roughly
 reply says which. Read the file for exact pixels:
 `acos observe --screenshot out/counter.png`.
 
-**In an MCP reply the image is a bounded preview.** `acos_observe` (and any tool
-that returns a screenshot) inlines at most 1280 px on the long side and 512 KiB
-(`ACOS_MCP_PREVIEW_MAX_SIDE`, `ACOS_MCP_MAX_IMAGE_BYTES`); a 1080x2400 capture
-arrives as a 576x1280 PNG plus the path of the lossless file. Use the file when
-you need to compare pixels, and the inline preview for "is it the right screen".
+**In an MCP reply `screenshot: true` inlines a bounded preview.** `acos_observe`
+(and any tool that returns a screenshot) inlines at most 1280 px on the long
+side and 512 KiB (`ACOS_MCP_PREVIEW_MAX_SIDE`, `ACOS_MCP_MAX_IMAGE_BYTES`); a
+1080x2400 capture arrives as a 576x1280 PNG plus the path of the lossless file.
+Use the file when you need to compare pixels, and the inline preview for "is it
+the right screen". A path-valued screenshot (`screenshot: "<path>"`) writes the
+file and returns no inline image; it reports the path metadata only.
 
 **Ask the observe verb for the frame you just read.**
 `acos_observe_tree {"screenshot": true}` (or `screenshot: "<path>"`) writes a PNG
@@ -1485,6 +1487,16 @@ Two session-specific hints worth memorising:
   `all`, while an explicit `scope:null` is rejected; MCP `acos_reset` requires
   an explicit scope. Legacy Flutter/RN sessions accept only `scope all`, and the
   CLI default returns an error naming `--scope all` for them.
+* **v0.8.0 contract changes (session addressing, recents, screenshot paths):**
+  omitting `session_id` on a session-targeted MCP tool resolves to the only live
+  session; with two or more live sessions it returns `SESSION_NOT_FOUND` with
+  `details.reason=ambiguous_session` and the live ids in
+  `details.live_session_ids` (zero live sessions returns `SESSION_NOT_FOUND`
+  with `details.reason=no_live_session`). Key 187 / `APP_SWITCH` (recents)
+  returns `UNSUPPORTED_ANDROID_API` (`recents not implemented`) instead of a
+  no-op pass. A path-valued screenshot (`screenshot: "<path>"`) writes the PNG
+  without inlining an image preview in the MCP reply; only `screenshot: true`
+  inlines a preview.
 * **Launching a live session id is idempotent**: `acos_launch` with the same APK
   returns the existing tree with `reused_live_session:true` and
   `relaunch:false`. Pass `replace:true` to restart the task through the reset

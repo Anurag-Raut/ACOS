@@ -786,6 +786,90 @@ fn omitted_session_id_uses_the_only_live_session_and_lists_ids_otherwise() {
 }
 
 #[test]
+fn omitted_session_id_surfaces_the_idle_ttl_tombstone() {
+    let dir = scratch("omitted-expired");
+    let socket = dir.join("session.sock");
+    let fake = fake_daemon(&socket, Mode::Healthy);
+    let backend1 = backend(&socket);
+    let ctx = context(&dir);
+    launch(&backend1, &ctx, &dir, None, 1);
+    drain(&fake.seen, "acos_launch").expect("launch seen");
+    std::thread::sleep(Duration::from_millis(1200));
+    backend1.sweep_idle();
+    let expired = backend1
+        .session_call("acos_observe_tree", &json!({}), &ctx)
+        .expect("answered");
+    assert!(!expired.ok(), "{expired:?}");
+    let error = expired.error().expect("error");
+    assert_eq!(error.code, ErrorCode::SessionNotFound);
+    assert_eq!(
+        error.details.as_ref().unwrap()["reason"],
+        json!("idle_ttl_expired"),
+        "{error:?}"
+    );
+    assert_eq!(error.details.as_ref().unwrap()["idle_ttl_s"], json!(1));
+    let _ = fake.stop.send(());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let dir = scratch("omitted-expired-single");
+    let socket = dir.join("session.sock");
+    let fake = fake_daemon(&socket, Mode::Healthy);
+    let backend2 = backend(&socket);
+    let ctx = context(&dir);
+    launch(&backend2, &ctx, &dir, Some("s_single"), 1);
+    drain(&fake.seen, "acos_launch").expect("launch seen");
+    std::thread::sleep(Duration::from_millis(1200));
+    backend2.sweep_idle();
+    let expired = backend2
+        .session_call("acos_tap", &json!({"x": 1, "y": 2}), &ctx)
+        .expect("answered");
+    assert!(!expired.ok(), "{expired:?}");
+    let error = expired.error().expect("error");
+    assert_eq!(error.code, ErrorCode::SessionNotFound);
+    assert_eq!(
+        error.details.as_ref().unwrap()["reason"],
+        json!("idle_ttl_expired"),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.details.as_ref().unwrap()["session_id"],
+        json!("s_single")
+    );
+    let _ = fake.stop.send(());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn omitted_session_id_excludes_dead_owned_sessions() {
+    let dir = scratch("omitted-dead");
+    let socket = dir.join("session.sock");
+    let fake = fake_daemon(&socket, Mode::Healthy);
+    let backend = backend(&socket);
+    let ctx = context(&dir);
+    launch(&backend, &ctx, &dir, Some("s_dead"), 600);
+    drain(&fake.seen, "acos_launch").expect("first launch seen");
+    for entry in fake.sessions.lock().unwrap().iter_mut() {
+        if entry["session_id"] == json!("s_dead") {
+            entry["live"] = json!(false);
+        }
+    }
+    launch(&backend, &ctx, &dir, Some("s_alive"), 600);
+    drain(&fake.seen, "acos_launch").expect("second launch seen");
+    let observed = backend
+        .session_call("acos_observe_tree", &json!({}), &ctx)
+        .expect("answered");
+    assert!(observed.ok(), "{observed:?}");
+    let seen = drain(&fake.seen, "acos_observe_tree").expect("observe forwarded");
+    assert_eq!(
+        seen["session_id"],
+        json!("s_alive"),
+        "the dead live:false session is not counted as live"
+    );
+    let _ = fake.stop.send(());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn status_without_a_session_keeps_a_daemon_transport_error() {
     let dir = scratch("status-eof");
     let socket = dir.join("session.sock");

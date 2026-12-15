@@ -10693,13 +10693,8 @@ fn interactive_serve(
                     .get("device_id")
                     .and_then(|v| v.as_i64())
                     .unwrap_or(1) as i32;
-                if code == 187 {
-                    protocol_write(&serde_json::json!({
-                        "ok": false,
-                        "cmd": "panel_key",
-                        "code": "UNSUPPORTED_ANDROID_API",
-                        "error": "recents not implemented",
-                    }));
+                if let Some(reply) = recents_key_reply("panel_key", code) {
+                    protocol_write(&reply);
                     continue;
                 }
                 if code == 3 {
@@ -11638,11 +11633,12 @@ fn interactive_serve(
                 // 8.7-9.2 ms per tap (`diagnosis/tap-split-*.txt`), the entire
                 // v0.3.0 M8 regression. See `unhandled_entry_fnv` below for where
                 // the value is taken now and why moving it changes nothing.
-                if cmd == "key" && key_code == Some(187) {
-                    let reply = unsupported_recents_reply(cmd);
-                    protocol_write(&reply);
-                    evidence.push(reply);
-                    continue;
+                if cmd == "key" {
+                    if let Some(reply) = key_code.and_then(|code| recents_key_reply(cmd, code)) {
+                        protocol_write(&reply);
+                        evidence.push(reply);
+                        continue;
+                    }
                 }
                 let is_home_key = cmd == "key" && key_code == Some(3);
                 let mut no_focused_editor = false;
@@ -18314,16 +18310,25 @@ fn unsupported_recents_reply(cmd: &str) -> serde_json::Value {
     })
 }
 
+fn recents_key_reply(cmd: &str, key_code: i32) -> Option<serde_json::Value> {
+    (key_code == 187).then(|| unsupported_recents_reply(cmd))
+}
+
 #[cfg(test)]
 mod recents_key_tests {
     use super::*;
 
     #[test]
     fn recents_key_returns_a_structured_unsupported_reply() {
-        let reply = unsupported_recents_reply("key");
-        assert_eq!(reply["ok"], serde_json::json!(false));
-        assert_eq!(reply["code"], serde_json::json!("UNSUPPORTED_ANDROID_API"));
-        assert_eq!(reply["error"], serde_json::json!("recents not implemented"));
+        for cmd in ["key", "panel_key"] {
+            let reply = recents_key_reply(cmd, 187).expect("187 is recents");
+            assert_eq!(reply["ok"], serde_json::json!(false));
+            assert_eq!(reply["cmd"], serde_json::json!(cmd));
+            assert_eq!(reply["code"], serde_json::json!("UNSUPPORTED_ANDROID_API"));
+            assert_eq!(reply["error"], serde_json::json!("recents not implemented"));
+        }
+        assert!(recents_key_reply("key", 3).is_none());
+        assert!(recents_key_reply("panel_key", 4).is_none());
     }
 }
 

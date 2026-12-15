@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -1435,19 +1436,19 @@ impl Scenario {
         })?;
         if let Some(apk) = apk_override {
             if let Some(object) = raw.as_object_mut() {
-                let blank = object
-                    .get("app")
-                    .and_then(Value::as_str)
-                    .is_none_or(|app| app.trim().is_empty());
-                if blank {
+                let absent = match object.get("app") {
+                    None | Some(Value::Null) => true,
+                    Some(Value::String(app)) => app.trim().is_empty(),
+                    Some(_) => false,
+                };
+                if absent {
                     object.insert("app".to_string(), Value::String(apk.to_string()));
                 }
             }
         }
-        let schema = serde_json::to_value(schemars::schema_for!(Scenario))
-            .expect("scenario schema is serializable");
+        let schema = scenario_schema();
         let mut validation = ScenarioValidation::ok();
-        collect_schema_errors(&schema, &schema, &raw, "$", &mut validation);
+        collect_schema_errors(schema, schema, &raw, "$", &mut validation);
         if !validation.errors.is_empty() {
             return Err(validation);
         }
@@ -2869,6 +2870,14 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
     v
 }
 
+fn scenario_schema() -> &'static Value {
+    static SCHEMA: OnceLock<Value> = OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        serde_json::to_value(schemars::schema_for!(Scenario))
+            .expect("scenario schema is serializable")
+    })
+}
+
 fn resolve_schema<'a>(root: &'a Value, schema: &'a Value) -> &'a Value {
     if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
         let pointer = reference.strip_prefix('#').unwrap_or(reference);
@@ -2989,7 +2998,8 @@ fn schema_matches(root: &Value, schema: &Value, value: &Value, path: &str) -> bo
                 }
             }
         }
-        if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+        let properties = schema.get("properties").and_then(Value::as_object);
+        if let Some(properties) = properties {
             for (key, child) in object {
                 if let Some(property) = properties.get(key) {
                     if !schema_matches(
@@ -3001,6 +3011,19 @@ fn schema_matches(root: &Value, schema: &Value, value: &Value, path: &str) -> bo
                         return false;
                     }
                 }
+            }
+        }
+        if schema
+            .get("additionalProperties")
+            .and_then(Value::as_bool)
+            == Some(false)
+        {
+            let unknown = match properties {
+                Some(properties) => object.keys().any(|key| !properties.contains_key(key)),
+                None => !object.is_empty(),
+            };
+            if unknown {
+                return false;
             }
         }
     }
@@ -3033,15 +3056,31 @@ fn schema_expected_types(schema: &Value) -> String {
     }
 }
 
-fn schema_enum_values(branches: &[&Value]) -> Vec<String> {
+fn schema_enum_values(root: &Value, branches: &[&Value]) -> Vec<String> {
     let mut values = Vec::new();
     for branch in branches {
+        let branch = resolve_schema(root, branch);
         if let Some(items) = branch.get("enum").and_then(Value::as_array) {
             for item in items {
                 if let Some(text) = item.as_str() {
                     if !values.iter().any(|seen| seen == text) {
                         values.push(text.to_string());
                     }
+                }
+            }
+        }
+        if let Some(inner) = branch
+            .get("anyOf")
+            .or_else(|| branch.get("oneOf"))
+            .and_then(Value::as_array)
+        {
+            let inner: Vec<&Value> = inner
+                .iter()
+                .map(|branch| resolve_schema(root, branch))
+                .collect();
+            for text in schema_enum_values(root, &inner) {
+                if !values.iter().any(|seen| seen == &text) {
+                    values.push(text);
                 }
             }
         }
@@ -3088,7 +3127,7 @@ fn collect_schema_errors(
             .iter()
             .map(|branch| resolve_schema(root, branch))
             .collect();
-        let enums = schema_enum_values(&resolved);
+        let enums = schema_enum_values(root, &resolved);
         if !enums.is_empty() {
             if let Some(actual) = value.as_str() {
                 validation.push(
@@ -3723,6 +3762,17 @@ steps:
         let with = Scenario::from_yaml_str_with_apk(yaml, Some("/tmp/counter.apk"))
             .expect("apk override makes app optional");
         assert_eq!(with.app, "/tmp/counter.apk");
+        let wrong_type = "version: 1\nname: x\napp: 123\nisolation: process\ndisplay: {mode: offscreen, width: 8, height: 8, density_dpi: 420}\nsteps:\n  - back: {}\n";
+        let invalid = Scenario::from_yaml_str_with_apk(wrong_type, Some("/tmp/counter.apk"))
+            .expect_err("wrong-type app is not replaced by the override");
+        assert!(
+            invalid
+                .errors
+                .iter()
+                .any(|e| e.path == "$.app" && e.message.contains("invalid type")),
+            "{:?}",
+            invalid.errors
+        );
     }
 
     #[test]
@@ -3758,17 +3808,21 @@ steps:
 
     #[test]
     fn schema_errors_include_paths_for_wrong_types_and_unknown_fields() {
-        let yaml = "version: 1\nname: x\napp: a.apk\nisolation: process\ndisplay: {mode: offscreen, width: 8, height: 8, density_dpi: 420}\nsteps:\n  - wait: {ms: nope}\n  - assert_text: {selector: {id: x}, text: {exact: y}, extra: 1}\n";
+        let yaml = "version: 1\nname: x\napp: a.apk\nisolation: process\ndisplay: {mode: offscreen, width: 8, height: 8, density_dpi: 420}\nsteps:\n  - service_ctl: {module: sensors, op: status, bogus: true}\n  - dev_server: {op: start, project: p, bogus: true}\n  - wait: {ms: nope}\n  - tap: {selector: {id: x}, settle: nonsense}\n";
         let validation = Scenario::from_yaml_str(yaml).expect_err("invalid fields");
         let paths: Vec<&str> = validation.errors.iter().map(|e| e.path.as_str()).collect();
-        assert!(paths.contains(&"steps[0].wait.ms"), "{paths:?}");
+        assert!(paths.contains(&"steps[0].service_ctl.bogus"), "{paths:?}");
+        assert!(paths.contains(&"steps[1].dev_server.bogus"), "{paths:?}");
+        assert!(paths.contains(&"steps[2].wait.ms"), "{paths:?}");
+        let settle = validation
+            .errors
+            .iter()
+            .find(|e| e.path == "steps[3].tap.settle")
+            .unwrap_or_else(|| panic!("missing settle error: {:?}", validation.errors));
         assert!(
-            validation
-                .errors
-                .iter()
-                .any(|e| e.message.contains("missing field") || e.message.contains("invalid type")),
-            "{:?}",
-            validation.errors
+            settle.message.contains("strict, fast, content"),
+            "{}",
+            settle.message
         );
     }
 
