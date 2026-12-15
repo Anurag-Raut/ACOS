@@ -163,8 +163,11 @@ fn gaten_nodes(client: &mut ChildClient, session: &str) -> Vec<Value> {
 
 #[test]
 fn gaten_inspect_keeps_its_summary_and_full_result_path() {
-    let Some(apk) = gaten_apk() else {
-        eprintln!("skipping: no Gaten x86_64 release APK (set ACOS_GATEN_APK)");
+    let Some(apk) = acos_test_support::require_some(
+        gaten_apk(),
+        "gaten_inspect_keeps_its_summary_and_full_result_path",
+        "no Gaten x86_64 release APK (set ACOS_GATEN_APK)",
+    ) else {
         return;
     };
     let mut client = ChildClient::spawn();
@@ -341,8 +344,11 @@ fn counter_replies_are_lean_and_the_opt_ins_restore_the_verbose_shape() {
 #[test]
 #[ignore = "boots a real ART guest; run under tools/guard/guarded.sh + run-exclusive.sh"]
 fn gaten_settings_launch_observe_and_tap_replies_stay_below_the_budgets() {
-    let Some(apk) = gaten_apk() else {
-        eprintln!("skipping: no Gaten x86_64 release APK (set ACOS_GATEN_APK)");
+    let Some(apk) = acos_test_support::require_some(
+        gaten_apk(),
+        "gaten_settings_launch_observe_and_tap_replies_stay_below_the_budgets",
+        "no Gaten x86_64 release APK (set ACOS_GATEN_APK)",
+    ) else {
         return;
     };
     let mut client = ChildClient::spawn();
