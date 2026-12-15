@@ -52,6 +52,7 @@ struct Session {
     name: String,
     joined_to: Option<String>,
     pid: Option<i32>,
+    pgid: Option<i32>,
     child: Option<Child>,
     offline: bool,
     delay_ms: u32,
@@ -414,6 +415,9 @@ impl Relay {
                     } else {
                         None
                     };
+                    if let Some(pgid) = s.pgid.take() {
+                        kill_process_group(pgid);
+                    }
                     s.child = None;
                     s.pid = None;
                 }
@@ -610,6 +614,7 @@ impl Relay {
             name: session.clone(),
             joined_to: None,
             pid: Some(pid),
+            pgid: Some(pid),
             child: Some(child),
             offline: false,
             delay_ms: 0,
@@ -629,8 +634,12 @@ impl Relay {
         match result {
             Ok(gates) => session_state.rules.extend(gates),
             Err(e) => {
+                if let Some(pgid) = session_state.pgid.take() {
+                    kill_process_group(pgid);
+                }
                 if let Some(mut c) = session_state.child.take() {
                     let _ = c.kill();
+                    let _ = c.wait();
                 }
                 return Err(e);
             }
@@ -832,6 +841,7 @@ impl Relay {
             name: session.clone(),
             joined_to: Some(target.clone()),
             pid: Some(pid),
+            pgid: Some(pid),
             child: Some(child),
             offline: false,
             delay_ms: 0,
@@ -878,6 +888,7 @@ impl Relay {
             name: session.to_string(),
             joined_to: None,
             pid: Some(i32::try_from(netns_pid).unwrap_or(-1)),
+            pgid: None,
             child: None,
             offline: false,
             delay_ms: 0,
@@ -938,10 +949,10 @@ impl Relay {
             });
         };
         if s.joined_to.is_some() {
+            if let Some(pgid) = s.pgid.take() {
+                kill_process_group(pgid);
+            }
             if let Some(mut child) = s.child.take() {
-                if let Some(pid) = s.pid {
-                    kill_process_group(pid);
-                }
                 let _ = child.kill();
                 let _ = child.wait();
                 s.pid = None;
@@ -976,10 +987,10 @@ impl Relay {
                 self.log(&format!("detach {}: {} ({})", s.name, c, e.message));
             }
         }
+        if let Some(pgid) = s.pgid.take() {
+            kill_process_group(pgid);
+        }
         if let Some(mut child) = s.child.take() {
-            if let Some(pid) = s.pid {
-                kill_process_group(pid);
-            }
             let _ = child.kill();
             let _ = child.wait();
             s.pid = None;
@@ -1011,6 +1022,9 @@ impl Relay {
                     } else {
                         None
                     };
+                    if let Some(pgid) = s.pgid.take() {
+                        kill_process_group(pgid);
+                    }
                     s.child = None;
                     s.pid = None;
                 }

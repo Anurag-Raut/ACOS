@@ -26,7 +26,6 @@ pub enum ErrorCode {
     RelayCommand,
     /// The supervisor is gone (socket closed, never started).
     SupervisorGone,
-    /// The caller is not allowed to perform this request.
     Unauthorized,
     /// I/O or JSON failure.
     Io,
@@ -94,7 +93,6 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cgroup: Option<String>,
     },
-    /// Join an existing session's network namespace with the primary's token.
     Join {
         session: String,
         target: String,

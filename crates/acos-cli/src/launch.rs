@@ -193,10 +193,28 @@ fn display_override_from_args(
         ),
         None => None,
     };
+    let validated_density = match args.density {
+        Some(d) => {
+            let density_error = |message: String| DisplayArgError {
+                message,
+                field: "density",
+                value: json!(args.density),
+            };
+            let density = i32::try_from(d)
+                .map_err(|_| density_error(format!("density {d} is out of range")))?;
+            if !(72..=1000).contains(&density) {
+                return Err(density_error(format!(
+                    "density must be 72..=1000, got {density}"
+                )));
+            }
+            Some(density)
+        }
+        None => None,
+    };
     if args.reference {
         return Ok(Some(acos_runtime::DisplayOverride::phone()));
     }
-    if args.density.is_none() && parsed_display.is_none() {
+    if validated_density.is_none() && parsed_display.is_none() {
         return Ok(None);
     }
     let mut o = match parsed_display {
@@ -209,19 +227,7 @@ fn display_override_from_args(
             nav_bar_bottom: 63,
         },
     };
-    if let Some(d) = args.density {
-        let density_error = |message: String| DisplayArgError {
-            message,
-            field: "density",
-            value: json!(args.density),
-        };
-        let density = i32::try_from(d)
-            .map_err(|_| density_error(format!("density {d} is out of range")))?;
-        if !(72..=1000).contains(&density) {
-            return Err(density_error(format!(
-                "density must be 72..=1000, got {density}"
-            )));
-        }
+    if let Some(density) = validated_density {
         o.density_dpi = density;
     }
     if let Err(message) = o.validate() {

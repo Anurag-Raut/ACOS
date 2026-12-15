@@ -782,9 +782,9 @@ impl SecondaryShared {
             return Ok(());
         };
         let target = crate::spike_net::net_session_name(id);
-        let token = self.load_join_token()?;
+        let _ = self.load_join_token()?;
         sb.net_join_session(Some(&target));
-        sb.net_join_token(Some(&token));
+        sb.net_join_token_file(self.net_join_token_file.as_deref());
         Ok(())
     }
 
@@ -19390,10 +19390,14 @@ mod network_join_tests {
         assert_eq!(program, "/bin/true");
         assert_eq!(args[0], "join");
         assert_eq!(args[1], "acos-fitmedik");
-        assert_eq!(args[2], "--token");
-        assert_eq!(args[3], "join-token-123");
+        assert_eq!(args[2], "--token-file");
+        assert_eq!(
+            args[3],
+            run_root.join("session/net-join.token").to_string_lossy()
+        );
         assert_eq!(args[4], "--");
         assert_eq!(args[5], "bwrap");
+        assert!(!args.iter().any(|a| a.contains("join-token-123")));
         assert!(!args.iter().any(|a| a == "--unshare-net"));
 
         acos_services::network::clear();
