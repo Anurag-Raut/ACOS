@@ -988,6 +988,7 @@ fn start_daemon(socket: &Path, auto_started: bool) -> Result<DaemonClient, Strin
         command.arg("--idle-timeout").arg(idle);
     }
     command
+        .env_remove("ACOS_DISPLAY_OVERRIDE")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());

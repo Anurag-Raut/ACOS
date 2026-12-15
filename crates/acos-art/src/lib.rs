@@ -1559,6 +1559,8 @@ pub struct Sandbox<'a> {
     /// session after it, so the live session API addresses the same session.
     net_session: Option<String>,
     net_join: Option<String>,
+    net_join_token: Option<String>,
+    net_join_token_file: Option<PathBuf>,
 }
 
 /// The guest's `ANDROID_ROOT`.
@@ -1626,6 +1628,8 @@ impl<'a> Sandbox<'a> {
             staging: false,
             net_session: None,
             net_join: None,
+            net_join_token: None,
+            net_join_token_file: None,
         }
     }
 
@@ -1638,6 +1642,16 @@ impl<'a> Sandbox<'a> {
 
     pub fn net_join_session(&mut self, target: Option<&str>) -> &mut Self {
         self.net_join = target.map(str::to_string);
+        self
+    }
+
+    pub fn net_join_token(&mut self, token: Option<&str>) -> &mut Self {
+        self.net_join_token = token.map(str::to_string);
+        self
+    }
+
+    pub fn net_join_token_file(&mut self, path: Option<&Path>) -> &mut Self {
+        self.net_join_token_file = path.map(Path::to_path_buf);
         self
     }
 
@@ -2126,7 +2140,16 @@ impl<'a> Sandbox<'a> {
                     if self.active_run_root().is_some() {
                         if let Some(target) = self.net_join.as_deref() {
                             spike_net::netd_bin_resolved().map_err(Error::Layout)?;
-                            return Ok(spike_net::relay_join_wrap(&a, target));
+                            let Some(token) = self
+                                .net_join_token
+                                .as_deref()
+                                .filter(|token| !token.is_empty())
+                            else {
+                                return Err(Error::Layout(
+                                    "the relay join arm needs the primary join token".into(),
+                                ));
+                            };
+                            return Ok(spike_net::relay_join_wrap(&a, target, token));
                         }
                         // NET4: a relay session is *named by the session id* and
                         // nothing else. A session without one could not be
@@ -2141,7 +2164,12 @@ impl<'a> Sandbox<'a> {
                             )));
                         };
                         spike_net::netd_bin_resolved().map_err(Error::Layout)?;
-                        return Ok(spike_net::relay_wrap(&a, id));
+                        let Some(token_file) = self.net_join_token_file.as_deref() else {
+                            return Err(Error::Layout(
+                                "the relay arm needs a join token file path".into(),
+                            ));
+                        };
+                        return Ok(spike_net::relay_wrap(&a, id, token_file));
                     }
                 }
                 Err(e) => return Err(Error::Layout(format!("{e}"))),

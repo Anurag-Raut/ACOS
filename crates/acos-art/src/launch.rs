@@ -733,18 +733,59 @@ struct SecondaryShared {
     media_session_props: Option<PathBuf>,
     app_data: PathBuf,
     net_session: Option<String>,
+    net_join_token_file: Option<PathBuf>,
+    net_join_token_cache: Arc<Mutex<Option<String>>>,
 }
 
 impl SecondaryShared {
-    fn apply_network_join(&self, sb: &mut crate::Sandbox<'_>) {
+    fn load_join_token(&self) -> Result<String> {
+        if let Some(token) = self
+            .net_join_token_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Ok(token);
+        }
+        let Some(path) = self.net_join_token_file.as_deref() else {
+            return Err(Error::Layout(
+                "the relay join arm needs the primary join token file".into(),
+            ));
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Ok(text) = fs::read_to_string(path) {
+                let token = text.trim().to_string();
+                if !token.is_empty() {
+                    *self
+                        .net_join_token_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(token.clone());
+                    return Ok(token);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::Layout(format!(
+                    "the primary join token {} is unavailable",
+                    path.display()
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn apply_network_join(&self, sb: &mut crate::Sandbox<'_>) -> Result<()> {
         if !crate::spike_net::enabled() {
-            return;
+            return Ok(());
         }
         let Some(id) = self.net_session.as_deref().filter(|id| !id.is_empty()) else {
-            return;
+            return Ok(());
         };
         let target = crate::spike_net::net_session_name(id);
+        let token = self.load_join_token()?;
         sb.net_join_session(Some(&target));
+        sb.net_join_token(Some(&token));
+        Ok(())
     }
 
     /// The guest argv after `-cp <dex> <class>`: exactly what `LaunchMain.main`
@@ -880,7 +921,7 @@ impl SecondaryShared {
         argv.push("/data/app/launch-guest/classes.dex".into());
         argv.push(GUEST_CLASS.into());
         argv.extend(self.guest_args(spec));
-        self.apply_network_join(&mut sb);
+        self.apply_network_join(&mut sb)?;
         sb.command("/system/apex/com.android.art/bin/dalvikvm64", &argv)
     }
 }
@@ -2828,6 +2869,9 @@ pub(crate) fn launch_session(
     let keystore_env = resolve_keystore_env(&module_specs, inherited_keystore.as_deref());
     let net_session_id =
         std::env::var(crate::spike_net::SESSION_ID_ENV).ok().filter(|id| !id.is_empty());
+    let net_join_token_file = net_session_id
+        .as_ref()
+        .map(|_| run.path().join("session/net-join.token"));
     let secondary_shared = SecondaryShared {
         root: root.clone(),
         image: boot_image.as_ref().map(|image| image.dir.clone()),
@@ -2859,6 +2903,8 @@ pub(crate) fn launch_session(
         media_session_props: media_session_props.clone(),
         app_data: app_data.clone(),
         net_session: net_session_id.clone(),
+        net_join_token_file: net_join_token_file.clone(),
+        net_join_token_cache: Arc::new(Mutex::new(None)),
     };
     let mut secondary_pool = SecondaryPool::new(
         secondary_specs,
@@ -2904,6 +2950,9 @@ pub(crate) fn launch_session(
     // address the session by the id its own client holds.
     if let Some(id) = net_session_id.as_deref() {
         sb.net_session(Some(id));
+        if let Some(path) = net_join_token_file.as_deref() {
+            sb.net_join_token_file(Some(path));
+        }
     }
     // Z4: a foreign-guest session does not spawn ART itself, so the guest
     // seccomp/Landlock guard is applied per forked child (the child loads the
@@ -19302,7 +19351,11 @@ mod network_join_tests {
             media_session_props: None,
             app_data: data.join("app-data"),
             net_session: Some("fitmedik".to_string()),
+            net_join_token_file: Some(run_root.join("session/net-join.token")),
+            net_join_token_cache: Arc::new(Mutex::new(None)),
         };
+        std::fs::create_dir_all(run_root.join("session")).unwrap();
+        std::fs::write(run_root.join("session/net-join.token"), "join-token-123\n").unwrap();
         let spec = SecondarySpec {
             tag: 1,
             instance: 1,
@@ -19337,8 +19390,10 @@ mod network_join_tests {
         assert_eq!(program, "/bin/true");
         assert_eq!(args[0], "join");
         assert_eq!(args[1], "acos-fitmedik");
-        assert_eq!(args[2], "--");
-        assert_eq!(args[3], "bwrap");
+        assert_eq!(args[2], "--token");
+        assert_eq!(args[3], "join-token-123");
+        assert_eq!(args[4], "--");
+        assert_eq!(args[5], "bwrap");
         assert!(!args.iter().any(|a| a == "--unshare-net"));
 
         acos_services::network::clear();
