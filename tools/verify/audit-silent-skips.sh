@@ -13,6 +13,7 @@
 set -uo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$root" || exit 2
+mkdir -p .cache
 hits=0
 while IFS= read -r file; do
   awk -v F="$file" '

@@ -21,10 +21,13 @@ SELF_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd -- "$SELF_DIR/../.." && pwd)
 
 FROM_TARGET=
+PROFILE=release
 while [ $# -gt 0 ]; do
     case "$1" in
         --from-target) FROM_TARGET=$2; shift 2 ;;
         --from-target=*) FROM_TARGET=${1#*=}; shift ;;
+        --profile) PROFILE=$2; shift 2 ;;
+        --profile=*) PROFILE=${1#*=}; shift ;;
         -h|--help)
             sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
@@ -35,14 +38,19 @@ while [ $# -gt 0 ]; do
             ;;
     esac
 done
+case "$PROFILE" in release|debug) ;; *)
+    printf 'smoke-system-apps: --profile must be release|debug (got %s)\n' "$PROFILE" >&2
+    exit 2
+    ;;
+esac
 
 if [ -z "$FROM_TARGET" ]; then
     CAND_TARGET="${CARGO_TARGET_DIR:-$REPO/.cache/target}"
-    if [ -x "$CAND_TARGET/release/acos" ] \
-        && [ -x "$CAND_TARGET/release/acos-art" ] \
-        && [ -x "$CAND_TARGET/release/acos-mcp" ] \
-        && [ -x "$CAND_TARGET/release/acos-netd" ] \
-        && [ -x "$CAND_TARGET/release/acos-webview" ]; then
+    if [ -x "$CAND_TARGET/$PROFILE/acos" ] \
+        && [ -x "$CAND_TARGET/$PROFILE/acos-art" ] \
+        && [ -x "$CAND_TARGET/$PROFILE/acos-mcp" ] \
+        && [ -x "$CAND_TARGET/$PROFILE/acos-netd" ] \
+        && [ -x "$CAND_TARGET/$PROFILE/acos-webview" ]; then
         FROM_TARGET="$CAND_TARGET"
     fi
 fi
@@ -69,7 +77,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 printf '[smoke-system-apps] installing into private prefix %s\n' "$TMP_PREFIX"
-INSTALL_ARGS=(--prefix "$TMP_PREFIX")
+INSTALL_ARGS=(--prefix "$TMP_PREFIX" --profile "$PROFILE")
 if [ -n "$FROM_TARGET" ]; then
     INSTALL_ARGS+=(--from-target "$FROM_TARGET")
 fi
