@@ -5,9 +5,7 @@ emulator. **Every number here is copied from a tracked repo source and cites it;
 estimated.** A cell that was not measured says so. Raw JSON stays out of git (AGENTS.md "What may be
 committed"); the cited `.md` reports are the record.
 
-Per-release snapshots: [`v0.3.0`](v0.3.0.md) · [`v0.4.0`](v0.4.0.md) · [`v0.4.1`](v0.4.1.md) ·
-[`v0.6.3`](v0.6.3.md) · [`v0.6.4`](v0.6.4.md) · [`v0.7.0`](v0.7.0.md) ·
-[`v0.8.0`](v0.8.0.md)
+Per-release snapshots: [`v0.3.0`](v0.3.0.md) · [`v0.4.0`](v0.4.0.md) · [`v0.4.1`](v0.4.1.md) · [`v0.6.3`](v0.6.3.md) · [`v0.6.4`](v0.6.4.md) · [`v0.7.0`](v0.7.0.md) · [`v0.8.0`](v0.8.0.md) · [`v0.8.1`](v0.8.1.md)
 
 ## Latest comparison: stock emulator vs ACOS
 
@@ -45,25 +43,25 @@ ACOS-only. Fast M4/M6/M8 = ADR-0028 trimmed mean; other latency (incl. tree fast
 where marked). `inh.` = inherited from v0.4.1 relgate6 (not re-run; 0 ms / 0 MiB off-path invariant
 verified).
 
-| Metric | [v0.3.0](v0.3.0.md) | [v0.4.0](v0.4.0.md) | [v0.4.1](v0.4.1.md) | [v0.6.3](v0.6.3.md) | [v0.6.4](v0.6.4.md) | [v0.7.0](v0.7.0.md)¹¹ | [v0.8.0](v0.8.0.md)¹⁵ | main `c5baf3c9d` (2026-12-09, unreleased)⁵ |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Cold start `m3` (ms) | 4148.25 | 4087.76 | 4079.06 | inh. | inh. | inh.¹¹ | inh.¹⁵ | 4132.80 |
-| Warm launch strict / fast (ms) | 288.4¹ / 143.59 | 287.33 / 148.50 | 300.61 / 147.48 | inh. | inh. | inh.¹¹ | inh.¹⁵ | 301.19 / 157.24 |
-| Install → APK ready (ms) | 10.0 | 0.0 | 10.0 | inh. | inh. | inh.¹¹ | inh.¹⁵ | 10.0 |
-| Tap counter strict / fast (ms) | 949.2¹ / 24.93 | 953.78 / 24.76 | 947.50 / 24.80 | inh. | inh. | inh.¹¹ | inh.¹⁵ | 477.80¹⁰ / 25.22 |
-| Tap form strict / fast (ms) | 920.0¹ / 29.60 | 924.52 / 29.16 | 923.91 / 29.64 | inh. | inh. | inh.¹¹ | inh.¹⁵ | 464.19¹⁰ / 26.81 |
-| UI tree strict / fast (ms) | 41.4¹ / 0.627 | 41.64 / 0.61 | 41.65 / 0.63 | inh. | inh. | inh.¹¹ | inh.¹⁵ | 41.61 / 0.51 |
-| Screenshot (ms) | 11.7¹ | 11.99 | 12.13 | inh. | inh. | inh.¹¹ | inh.¹⁵ | 11.43 |
-| Reset strict / fast (ms) | 308.8¹ / 185.46 | 332.94 / 185.09 | 337.76 / 189.73 | inh. | inh. | inh.¹¹ | inh.¹⁵ | 321.50 / 182.64 |
-| Idle PSS / anon+shmem N=1 (MiB) | 233.49 / 57.94 | 239.99 / 59.36 | 241.14 / 59.78 | inh. | inh. | inh.¹¹ | inh.¹⁵ | 264.26 / 59.35 |
-| Per-session PSS N=10 (MiB) | 54.62 | 55.28 | 55.60 | inh. | inh. | inh.¹¹ | inh.¹⁵ | 57.56 |
-| Idle CPU N=1 / 5 / 10 (%) | 0.65 / 2.31 / 3.60 | 0.531 / 2.424 / 4.249 | 0.216 / 0.989 / 1.962 | inh. | inh. | inh.¹¹ | inh.¹⁵ | 0.266 / 1.121 / 1.994 |
-| Verified tasks / GiB-min | 62.84² | 62.84² | 62.84² | 62.84² | 62.84² | 281.28 (diag.)¹⁴ | 274.14 (diag.)¹⁶ | not re-measured⁶ |
-| Service modules | n/a³ | 24 | 28 | 29 | 31 | 32⁷ | 32⁷ | 32⁷ |
-| Scenario YAML files at tag | 165 | 213 | 237 | 246 | 259⁴ | 305¹² | 361¹⁷ | 274⁸ |
-| Release matrix (`false_pass`) | 33 rows (0) | 34 rows (0) | 43 rows (0) | not run | not run | 72 rows (0)¹³ | 99 rows (0)¹⁸ | not run |
-| Emulator gate | 12/12 better | 12/12 better | 12/12 better | not run | not run | not run | not run¹⁵ | 12/12 better⁹ |
-| Release gate | RELGATE3 PASS | RELGATE4 + RELFIX4 PASS | RELGATE5 FAIL → RELGATE6 PASS | per-PR only | per-PR only | RC gate `b649a6903` + clean-host `7fc38b6ac`, local¹³ | clean-host `423cda95f`, local¹⁵ (2 initial failures fixed on `v080/gate-2fixes`) | METRICS-REFRESH A/B PASS |
+| Metric | [v0.3.0](v0.3.0.md) | [v0.4.0](v0.4.0.md) | [v0.4.1](v0.4.1.md) | [v0.6.3](v0.6.3.md) | [v0.6.4](v0.6.4.md) | [v0.7.0](v0.7.0.md)¹¹ | [v0.8.0](v0.8.0.md)¹⁵ | main `c5baf3c9d` (2026-12-09, unreleased)⁵ | [v0.8.1](v0.8.1.md) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cold start `m3` (ms) | 4148.25 | 4087.76 | 4079.06 | inh. | inh. | inh.¹¹ | inh.¹⁵ | 4132.80 | 4011.3 |
+| Warm launch strict / fast (ms) | 288.4¹ / 143.59 | 287.33 / 148.50 | 300.61 / 147.48 | inh. | inh. | inh.¹¹ | inh.¹⁵ | 301.19 / 157.24 | 302.81 / 149.28 |
+| Install → APK ready (ms) | 10.0 | 0.0 | 10.0 | inh. | inh. | inh.¹¹ | inh.¹⁵ | 10.0 | 10.00 |
+| Tap counter strict / fast (ms) | 949.2¹ / 24.93 | 953.78 / 24.76 | 947.50 / 24.80 | inh. | inh. | inh.¹¹ | inh.¹⁵ | 477.80¹⁰ / 25.22 | 484.01 / 49.77 |
+| Tap form strict / fast (ms) | 920.0¹ / 29.60 | 924.52 / 29.16 | 923.91 / 29.64 | inh. | inh. | inh.¹¹ | inh.¹⁵ | 464.19¹⁰ / 26.81 | 466.01 / 28.51 |
+| UI tree strict / fast (ms) | 41.4¹ / 0.627 | 41.64 / 0.61 | 41.65 / 0.63 | inh. | inh. | inh.¹¹ | inh.¹⁵ | 41.61 / 0.51 | 41.63 / 0.65 |
+| Screenshot (ms) | 11.7¹ | 11.99 | 12.13 | inh. | inh. | inh.¹¹ | inh.¹⁵ | 11.43 | 11.80 |
+| Reset strict / fast (ms) | 308.8¹ / 185.46 | 332.94 / 185.09 | 337.76 / 189.73 | inh. | inh. | inh.¹¹ | inh.¹⁵ | 321.50 / 182.64 | 333.34 / 189.99 |
+| Idle PSS / anon+shmem N=1 (MiB) | 233.49 / 57.94 | 239.99 / 59.36 | 241.14 / 59.78 | inh. | inh. | inh.¹¹ | inh.¹⁵ | 264.26 / 59.35 | 244.10 / 80.54 |
+| Per-session PSS N=10 (MiB) | 54.62 | 55.28 | 55.60 | inh. | inh. | inh.¹¹ | inh.¹⁵ | 57.56 | 56.33 |
+| Idle CPU N=1 / 5 / 10 (%) | 0.65 / 2.31 / 3.60 | 0.531 / 2.424 / 4.249 | 0.216 / 0.989 / 1.962 | inh. | inh. | inh.¹¹ | inh.¹⁵ | 0.266 / 1.121 / 1.994 | 0.28 / 1.12 / 2.00 |
+| Verified tasks / GiB-min | 62.84² | 62.84² | 62.84² | 62.84² | 62.84² | 281.28 (diag.)¹⁴ | 274.14 (diag.)¹⁶ | not re-measured⁶ | 281.26¹⁹ |
+| Service modules | n/a³ | 24 | 28 | 29 | 31 | 32⁷ | 32⁷ | 32⁷ | 32⁷ |
+| Scenario YAML files at tag | 165 | 213 | 237 | 246 | 259⁴ | 305¹² | 361¹⁷ | 274⁸ | 376²⁰ |
+| Release matrix (`false_pass`) | 33 rows (0) | 34 rows (0) | 43 rows (0) | not run | not run | 72 rows (0)¹³ | 99 rows (0)¹⁸ | not run | Tier 1 46 items (0)²¹ |
+| Emulator gate | 12/12 better | 12/12 better | 12/12 better | not run | not run | not run | not run¹⁵ | 12/12 better⁹ | not run |
+| Release gate | RELGATE3 PASS | RELGATE4 + RELFIX4 PASS | RELGATE5 FAIL → RELGATE6 PASS | per-PR only | per-PR only | RC gate `b649a6903` + clean-host `7fc38b6ac`, local¹³ | clean-host `423cda95f`, local¹⁵ (2 initial failures fixed on `v080/gate-2fixes`) | METRICS-REFRESH A/B PASS | Metrics + Tier 1 PASS¹⁹ |
 
 1. `BENCHMARKS.md` §13.4 (RELGATE2, RC `169bfa5e`); the final v0.3.0 gate (RELGATE3) reported these
    strict rows only as within noise. v0.3.0 fast/memory/CPU come from RELGATE3; v0.4.0 from the
@@ -85,6 +83,9 @@ verified).
 16. `run-suite.sh --rounds 3 --concurrency 10` on `423cda95f`: `274.14` tasks/GiB-min (rounds 273.27 / 270.75 / 278.51, spread 2.833%, 11/11 verified per round, 0 false pass), **`gate_eligible=false` (`frozen inputs required`: historical APK sha256 pins differ)**. Diagnostic on an unfrozen workload; **not comparable** to the W52 `62.84` or the v0.7 diagnostic `281.28`.
 17. `git ls-tree -r --name-only 423cda95f scenarios | grep -c '\.yaml$'` = 361 (release branch; no tag yet).
 18. Strict matrix (`run-matrix.sh --strict --no-build --profile release`) on `423cda95f`: 99/99 correct (1 positive, 98 negative), 0 false pass / false fail / unclassified / harness-or-timeout; both `summary` and `provenance` `verdict_eligible=true`; local evidence archived outside git; caveats in [`v0.8.0.md`](v0.8.0.md).
+19. `v0.8.1` (`release/0.8.1` off `fbf4ae705`, [`v0.8.1.md`](v0.8.1.md), baseline [`tools/bench/baselines/v0.8.1.json`](../../tools/bench/baselines/v0.8.1.json)): **all 73 metrics freshly measured** by `tools/bench/metrics.sh --tier release` on an idle host (`loadavg1=0.69`, `54.86 GiB` free RAM; **zero `inh.` cells**). First frozen, **`gate_eligible=true`** M11 measurement (`run-suite.sh --frozen --rounds 3 --concurrency 10`): `281.26` median / `282.19` mean tasks/GiB-min (`round_spread_pct: 1.74%`, `66/66` distinct scopes, `0` false pass, `workload_sha256: 0972d152...`). Self-comparison via `tools/bench/metrics_compare.py` returned `PASS` (`73/73` PASS, exit 0). Emulator gate not re-run.
+20. `git ls-tree -r --name-only HEAD scenarios | grep -c '\.yaml$'` = 376 at `v0.8.1` (`fbf4ae705`).
+21. Workability Tier 1 (`tools/verify/workability.sh --tier 1 --profile release --no-build`): **46/46 items PASS** (`28` passed including 18 curated positive scenarios, `mcp:full` 25-tool sweep, `smoke:system-apps`, protocol/doc/layout/silent-skip/status checks + `18` pinned negative twins `FAIL(pinned)`, `0` failed, `0` false pass, `0` expectation mismatches); Tier 0 **7/7 PASS**. Local evidence in `.cache/verify/`.
 
 ## Release checklist
 

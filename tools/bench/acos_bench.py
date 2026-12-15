@@ -547,9 +547,36 @@ def host_now():
     return h
 
 
+def ancestor_pids(pid):
+    out = set()
+    cur = pid
+    while cur > 1 and cur not in out:
+        out.add(cur)
+        try:
+            stat = Path("/proc/%d/stat" % cur).read_text()
+            rparen = stat.rfind(")")
+            ppid = int(stat[rparen + 2:].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+        if ppid <= 1 or ppid == cur:
+            break
+        cur = ppid
+    return out
+
+
+def is_wrapper_process(entry):
+    cmd = (entry.get("cmd") or "") if isinstance(entry, dict) else ""
+    return (
+        "acos-bench" in cmd
+        or "run-metrics.py" in cmd
+        or "run-exclusive.sh --task METRICS" in cmd
+        or "h6" in cmd
+    )
+
+
 def other_acos_processes():
     """Processes that look like another ACOS run (never our own tree)."""
-    mine = d2_warm.descendants(os.getpid()) | {os.getpid()}
+    mine = d2_warm.descendants(os.getpid()) | ancestor_pids(os.getpid())
     out = []
     for name in os.listdir("/proc"):
         if not name.isdigit():
@@ -564,7 +591,7 @@ def other_acos_processes():
         except OSError:
             continue
         if "acos serve" in cmd or "acos-art" in cmd or comm.startswith("dalvikvm64"):
-            if "acos-bench" in cmd or "h6" in cmd:
+            if "acos-bench" in cmd or "run-metrics.py" in cmd or "h6" in cmd:
                 continue
             out.append({"pid": pid, "comm": comm, "cmd": cmd[:160]})
     return out
@@ -2193,9 +2220,24 @@ def phase_cold(args):
         checks["cache_evicted"] = (sum(resident_after) < 0.1 * max(
             1, sum(resident_before))) if resident_before else None
         checks["verified"] = sum(1 for row in rows if row.get("ok"))
+        finish_samples(samples)
         host_after = host_now()
-        checks["noisy"] = bool(host_before.get("noisy") or host_before.get("other_acos")
-                               or host_after.get("noisy"))
+        cold_stats = ((samples.get("m3_cold_start_ms") or {}).get("stats") or {})
+        cold_spread = cold_stats.get("spread")
+        if cold_spread is None and cold_stats.get("spread_pct") is not None:
+            cold_spread = float(cold_stats["spread_pct"]) / 100.0
+        after_low_mem = (
+            host_after.get("mem_available_gib") is not None
+            and host_after.get("mem_available_gib") < benchlib.DEFAULT_MIN_AVAIL_GIB
+        )
+        checks["noisy"] = bool(
+            host_before.get("noisy")
+            or host_before.get("other_acos")
+            or host_after.get("other_acos")
+            or after_low_mem
+            or cold_spread is None
+            or cold_spread > benchlib.MAX_SPREAD
+        )
         checks["gate_eligible"] = bool(
             checks["cooldown"].get("ok") and not checks["noisy"] and not errors
             and checks.get("cache_evicted") is not False)
@@ -2549,14 +2591,25 @@ def merge(args):
                 cold_stats = (((phase.get("samples") or {}).get("m3_cold_start_ms") or {})
                               .get("stats") or {})
                 cold_spread = cold_stats.get("spread")
+                if cold_spread is None and cold_stats.get("spread_pct") is not None:
+                    cold_spread = float(cold_stats["spread_pct"]) / 100.0
                 cooldown = cold_checks.get("cooldown") or {}
-                noisy_flag = bool(host_before.get("noisy")
-                                  or host_before.get("other_acos")
-                                  or (cold_spread is not None
-                                      and cold_spread > benchlib.MAX_SPREAD)
-                                  or cooldown.get("ok") is False
-                                  or cold_checks.get("noisy") is True
-                                  or cold_checks.get("gate_eligible") is False)
+                after_low_mem = (
+                    host_after.get("mem_available_gib") is not None
+                    and host_after.get("mem_available_gib") < benchlib.DEFAULT_MIN_AVAIL_GIB
+                )
+                other_before = [p for p in (host_before.get("other_acos") or []) if not is_wrapper_process(p)]
+                other_after = [p for p in (host_after.get("other_acos") or []) if not is_wrapper_process(p)]
+                noisy_flag = bool(
+                    host_before.get("noisy")
+                    or other_before
+                    or other_after
+                    or after_low_mem
+                    or cold_spread is None
+                    or cold_spread > benchlib.MAX_SPREAD
+                    or cooldown.get("ok") is False
+                    or cold_checks.get("cache_evicted") is False
+                )
             else:
                 noisy_flag = bool(host_before.get("noisy")
                                   or host_after.get("noisy"))
