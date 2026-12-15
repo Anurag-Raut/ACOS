@@ -27,6 +27,7 @@ FROM_TARGET=
 FORCE=0
 REGISTER_MCP=0
 PASTA=
+PROFILE=release
 
 die() {
     printf 'install.sh: %s\n' "$*" >&2
@@ -37,14 +38,15 @@ usage() {
     cat <<EOF
 Usage: $(basename "$0") [options]
 
-Builds (or takes) the ACOS release binaries, installs them plus their runtime
+Builds (or takes) the ACOS binaries, installs them plus their runtime
 assets into <prefix>/share/acos/<version>/, points <prefix>/share/acos/current
 at it, and writes <prefix>/bin/{acos,acos-mcp} wrappers that export ACOS_HOME.
 
 Options:
   --prefix DIR       install prefix (default: \$ACOS_PREFIX, else ~/.local)
   --version V        version directory to install into (default: $VERSION)
-  --from-target DIR  use DIR/release binaries instead of building
+  --from-target DIR  use DIR/<profile> binaries instead of building
+  --profile P        release (default) | debug
   --pasta PATH       install this \`pasta\` binary as the relay's transport
                      (default: \$ACOS_NET_PASTA, then <repo>/libexec/pasta, then
                      \`pasta\` on PATH); without one the network module stays
@@ -80,6 +82,8 @@ while [ $# -gt 0 ]; do
         --version=*) VERSION=${1#*=}; shift ;;
         --from-target) FROM_TARGET=$2; shift 2 ;;
         --from-target=*) FROM_TARGET=${1#*=}; shift ;;
+        --profile) PROFILE=$2; shift 2 ;;
+        --profile=*) PROFILE=${1#*=}; shift ;;
         --pasta) PASTA=$2; shift 2 ;;
         --pasta=*) PASTA=${1#*=}; shift ;;
         --force) FORCE=1; shift ;;
@@ -91,6 +95,7 @@ done
 
 [ -n "$PREFIX" ] || die "--prefix must not be empty"
 [ -n "$VERSION" ] || die "--version must not be empty"
+case "$PROFILE" in release|debug) ;; *) die "--profile must be release|debug (got '$PROFILE')" ;; esac
 case "$VERSION" in
     */*|.*) die "--version must be a plain directory name (got '$VERSION')" ;;
 esac
@@ -108,8 +113,8 @@ BINS=(acos acos-art acos-mcp acos-netd acos-webview)
 if [ -n "$FROM_TARGET" ]; then
     BIN_DIR=$(cd -- "$FROM_TARGET" 2>/dev/null && pwd) ||
         die "--from-target $FROM_TARGET does not exist"
-    BIN_DIR="$BIN_DIR/release"
-    [ -d "$BIN_DIR" ] || die "--from-target $FROM_TARGET has no release/ directory"
+    BIN_DIR="$BIN_DIR/$PROFILE"
+    [ -d "$BIN_DIR" ] || die "--from-target $FROM_TARGET has no $PROFILE/ directory"
     printf 'using binaries from %s\n' "$BIN_DIR"
 else
     [ -f "$REPO/Cargo.toml" ] || die "no Cargo.toml at $REPO (run from a checkout)"
@@ -119,10 +124,15 @@ else
         /*) ;;
         *) TARGET_DIR="$REPO/$TARGET_DIR" ;;
     esac
-    printf 'building release binaries (%s)\n' "$TARGET_DIR"
-    ( cd "$REPO" && CARGO_TARGET_DIR="$TARGET_DIR" \
-        cargo build --release --offline -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview )
-    BIN_DIR="$TARGET_DIR/release"
+    printf 'building %s binaries (%s)\n' "$PROFILE" "$TARGET_DIR"
+    if [ "$PROFILE" = release ]; then
+        ( cd "$REPO" && CARGO_TARGET_DIR="$TARGET_DIR" \
+            cargo build --release --offline -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview )
+    else
+        ( cd "$REPO" && CARGO_TARGET_DIR="$TARGET_DIR" \
+            cargo build --offline -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview )
+    fi
+    BIN_DIR="$TARGET_DIR/$PROFILE"
 fi
 for bin in "${BINS[@]}"; do
     [ -x "$BIN_DIR/$bin" ] || die "missing $BIN_DIR/$bin"

@@ -11,8 +11,13 @@ Scripts live in a topic folder, never loose in `tools/` (only this README does;
 | `fetch/` | one-time downloads/extracts: AOSP reference, bionic sysroot, qemu, boot classpath |
 | `guard/` | `guarded.sh` (mandatory host memory/wall-clock wrapper) and `ramguard.sh` |
 | `dev/` | developer environment: `agent-env.sh`, `q` (quiet cargo wrapper), `gen-code-map.py` (crate/symbol index), `link-worktree-prereqs.sh`, `check-tree-clean.sh` |
+<<<<<<< HEAD
+| `verify/` | gates and suites: `workability.sh`, `verify-all.sh`, `run-suite.sh`, `run-matrix.sh`, `accept-bundle.sh`, `check-layout.sh`, … |
+| `bench/` | benchmark harnesses, A/B drivers and `benchlib.py` |
+=======
 | `verify/` | gates and suites: `verify-all.sh`, `run-suite.sh`, `run-matrix.sh`, `accept-bundle.sh`, `check-layout.sh`, … |
 | `bench/` | benchmark harnesses, A/B drivers, the unified metrics runner, statistical comparison and `benchlib.py` |
+>>>>>>> origin/main
 | `probes/` | one-off investigation probes and comparison drivers |
 | `phone/`, `parity/`, `oracle/`, `compat/`, `art-runtime/`, `release/`, `view/`, `metro/`, `sccache/`, `wvkill/`, `tests/`, `keystore-k5b/` | as named |
 
@@ -61,6 +66,41 @@ derives a deterministic PKCS12 debug keystore at build time from a fixed seed
 (zero checked-in keys or binaries). The frozen suite input manifest lives at
 `scenarios/suite/frozen-inputs.json`; `run-suite.sh --frozen` verifies every
 APK, reference image and scenario against it before running.
+
+## Workability regression suite
+
+`tools/verify/workability.sh` runs static checks, curated real-ART scenarios,
+the full 25-tool MCP stdio smoke, system-app install smoke, ignored real-ART
+Rust tests, and opt-in heavy tests, then writes an `acos.workability.v1`
+report matching `tools/verify/schemas/workability.schema.json`.
+
+```bash
+tools/verify/workability.sh --tier 0 --profile debug
+tools/verify/workability.sh --tier 1 --profile debug
+tools/verify/workability.sh --tier 2 --strict --profile release
+tools/verify/workability.sh --diff-only base.json candidate.json
+python3 tools/tests/test-workability.py
+```
+
+- Tier 0 (<60s, no ART): layout, status, silent-skip audit, `acos-protocol`
+  tests, MCP doc/contract tests, `acos-services` module-kit and module-doc
+  tests, and the scenario `app:` path audit.
+- Tier 1 (~3-5 min, real ART): Tier 0 plus the curated pillar manifest
+  `tools/verify/suites/tier1-workability.yaml` (18 positive scenarios and 18
+  pinned negative twins), `tools/release/mcp_smoke.py --mode full`, and
+  `tools/release/smoke-system-apps.sh`.
+- Tier 2 (release gate): Tier 0/1 plus every scenario YAML, the ignored
+  real-ART `acos-cli` and `acos-mcp` tests, `test-webview-heavy.sh`,
+  `test-s8-live.sh`, and optional installed-prefix smoke with `--with-install`.
+- Flags: `--tier 0|1|2`, `--strict`, `--profile debug|release`,
+  `--baseline FILE`, `--diff-only BASE CAND`, `--only PATTERN`,
+  `--list`, `--no-build`, `--with-install`, `--out FILE`.
+- `--only PATTERN` marks the run `partial: true`; strict mode rejects partial
+  runs. Known waivers live in `tools/verify/quarantine.yaml`; expired entries
+  hard-fail, and quarantine never hides expected-negative pins or false passes.
+- The runner resolves `app:` and `extra_apks:` in both repo-root and
+  scenario-parent coordinates (see `tools/verify/run-matrix.sh` as well), and
+  records SHA-256 provenance for manifests, quarantine, baseline, and binaries.
 
 ## Metrics and regression suite
 

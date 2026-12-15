@@ -34,16 +34,44 @@ import argparse
 import json
 import os
 import select
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 PROTOCOL_VERSION = "2025-03-26"
 
-# Seconds a bottom-tab press may take to mount its screen (the Analytics screen
-# fetches and then draws), polled one `acos_observe_tree` per second.
 TAB_WAIT_SECONDS = 20
+
+FULL_MODE_TOOLS = {
+    "acos_action",
+    "acos_annotations",
+    "acos_capabilities",
+    "acos_destroy",
+    "acos_doctor",
+    "acos_files",
+    "acos_help",
+    "acos_inspect",
+    "acos_key",
+    "acos_launch",
+    "acos_logs",
+    "acos_net",
+    "acos_observe",
+    "acos_observe_tree",
+    "acos_record",
+    "acos_reset",
+    "acos_run",
+    "acos_run_dex",
+    "acos_service_ctl",
+    "acos_services",
+    "acos_status",
+    "acos_swipe",
+    "acos_tap",
+    "acos_text",
+    "acos_verify",
+}
 
 
 class SmokeError(Exception):
@@ -77,6 +105,7 @@ class Mcp:
     def __init__(self, bin_path: Path, env: dict[str, str]):
         self.next_id = 1
         self.buf = b""
+        self.called: set[str] = set()
         self.proc = subprocess.Popen(
             [str(bin_path)],
             stdin=subprocess.PIPE,
@@ -140,6 +169,7 @@ class Mcp:
         self.send(frame)
 
     def call_tool(self, name: str, arguments: dict, timeout: float = 120.0) -> dict:
+        self.called.add(name)
         return self.request(
             "tools/call", {"name": name, "arguments": arguments}, timeout=timeout
         )
@@ -465,6 +495,579 @@ def destroy_and_check(client: "Mcp", sid: str, args):
     )
 
 
+def full_work_root() -> Path:
+    roots = os.environ.get("ACOS_ALLOWED_ROOTS")
+    if roots:
+        for raw in roots.split(os.pathsep):
+            candidate = Path(raw)
+            if candidate.is_dir():
+                return candidate
+    return Path.cwd()
+
+
+def full_prelaunch(client: "Mcp", args, apk: Path, dex: Path):
+    caps = envelope(client.call_tool("acos_capabilities", {}))
+    check(
+        "acos_capabilities",
+        caps.get("status") == "pass" and isinstance(caps.get("result"), dict),
+        {"status": caps.get("status"), "error": caps.get("error")},
+    )
+    doctor = envelope(
+        client.call_tool("acos_doctor", {"base": {}}, timeout=args.timeout)
+    )
+    doctor_result = doctor.get("result") or {}
+    check(
+        "acos_doctor",
+        doctor.get("status") == "pass"
+        and isinstance(doctor_result.get("checks"), list)
+        and len(doctor_result.get("checks") or []) > 0,
+        {
+            "status": doctor.get("status"),
+            "ok": doctor_result.get("ok"),
+            "error": doctor.get("error"),
+        },
+    )
+    inspected = envelope(
+        client.call_tool(
+            "acos_inspect",
+            {"apk": str(apk), "base": {}},
+            timeout=args.timeout,
+        )
+    )
+    check(
+        "acos_inspect",
+        inspected.get("status") == "pass"
+        and isinstance(inspected.get("result"), dict)
+        and bool(inspected.get("result")),
+        {"status": inspected.get("status"), "error": inspected.get("error")},
+    )
+    ran_dex = envelope(
+        client.call_tool(
+            "acos_run_dex",
+            {"base": {}, "path": str(dex)},
+            timeout=args.timeout,
+        )
+    )
+    dex_result = ran_dex.get("result") or {}
+    check(
+        "acos_run_dex",
+        ran_dex.get("status") == "pass"
+        and dex_result.get("exit_code") == 0
+        and "Hello, ACOS!" in (dex_result.get("stdout") or ""),
+        {
+            "status": ran_dex.get("status"),
+            "exit_code": dex_result.get("exit_code"),
+            "stdout": (dex_result.get("stdout") or "")[:120],
+            "error": ran_dex.get("error"),
+        },
+    )
+    ran = envelope(
+        client.call_tool(
+            "acos_run",
+            {"apk": str(apk), "name": "mcp-full-smoke"},
+            timeout=args.timeout,
+        )
+    )
+    run_sid = ran.get("session_id") or (ran.get("result") or {}).get("session_id")
+    check(
+        "acos_run",
+        ran.get("status") == "pass" and bool(run_sid),
+        {
+            "status": ran.get("status"),
+            "session_id": run_sid,
+            "error": ran.get("error"),
+        },
+    )
+    run_status = envelope(
+        client.call_tool(
+            "acos_status", {"session_id": run_sid}, timeout=args.timeout
+        )
+    )
+    check(
+        "acos_run_session_status",
+        run_status.get("status") == "pass",
+        {"status": run_status.get("status"), "error": run_status.get("error")},
+    )
+    run_destroyed = envelope(
+        client.call_tool(
+            "acos_destroy", {"session_id": run_sid}, timeout=args.timeout
+        )
+    )
+    check(
+        "acos_run_session_destroy",
+        run_destroyed.get("status") == "pass"
+        and (run_destroyed.get("result") or {}).get("destroyed") is True,
+        {
+            "status": run_destroyed.get("status"),
+            "result": run_destroyed.get("result"),
+        },
+    )
+
+
+def full_primary_extras(client: "Mcp", args, sid: str, host_dir: Path):
+    observed = envelope(
+        client.call_tool(
+            "acos_observe",
+            {"session_id": sid, "tree": True},
+            timeout=args.timeout,
+        )
+    )
+    check(
+        "acos_observe",
+        observed.get("status") == "pass"
+        and isinstance(observed.get("result"), dict),
+        {"status": observed.get("status"), "error": observed.get("error")},
+    )
+    action = envelope(
+        client.call_tool(
+            "acos_action",
+            {
+                "session_id": sid,
+                "action": {"kind": "tap", "text": "Increment"},
+            },
+            timeout=args.timeout,
+        )
+    )
+    check(
+        "acos_action",
+        action.get("status") == "pass"
+        and (action.get("result") or {}).get("accepted") is True,
+        {
+            "status": action.get("status"),
+            "accepted": (action.get("result") or {}).get("accepted"),
+            "error": action.get("error"),
+        },
+    )
+    swipe = envelope(
+        client.call_tool(
+            "acos_swipe",
+            {"session_id": sid, "direction": "up"},
+            timeout=args.timeout,
+        )
+    )
+    check(
+        "acos_swipe",
+        swipe.get("status") == "pass"
+        and (swipe.get("result") or {}).get("accepted") is True,
+        {
+            "status": swipe.get("status"),
+            "accepted": (swipe.get("result") or {}).get("accepted"),
+            "error": swipe.get("error"),
+        },
+    )
+    logs = envelope(
+        client.call_tool(
+            "acos_logs",
+            {"session_id": sid, "all": True},
+            timeout=args.timeout,
+        )
+    )
+    check(
+        "acos_logs",
+        logs.get("status") == "pass" and isinstance(logs.get("result"), dict),
+        {"status": logs.get("status"), "error": logs.get("error")},
+    )
+    listed = envelope(
+        client.call_tool(
+            "acos_files",
+            {"session_id": sid, "op": "ls", "path": "files"},
+            timeout=args.timeout,
+        )
+    )
+    check(
+        "acos_files_ls",
+        listed.get("status") == "pass",
+        {"status": listed.get("status"), "error": listed.get("error")},
+    )
+    secret = "full-smoke-secret"
+    host_src = host_dir / "host-src.txt"
+    host_src.write_text(secret + "\n", encoding="utf-8")
+    host_dst = host_dir / "host-dst.txt"
+    pushed = envelope(
+        client.call_tool(
+            "acos_files",
+            {
+                "session_id": sid,
+                "op": "push",
+                "path": "files/full-smoke.txt",
+                "host_path": str(host_src),
+            },
+            timeout=args.timeout,
+        )
+    )
+    check(
+        "acos_files_push",
+        pushed.get("status") == "pass",
+        {"status": pushed.get("status"), "error": pushed.get("error")},
+    )
+    read = envelope(
+        client.call_tool(
+            "acos_files",
+            {"session_id": sid, "op": "read", "path": "files/full-smoke.txt"},
+            timeout=args.timeout,
+        )
+    )
+    check(
+        "acos_files_read",
+        read.get("status") == "pass",
+        {"status": read.get("status"), "error": read.get("error")},
+    )
+    pulled = envelope(
+        client.call_tool(
+            "acos_files",
+            {
+                "session_id": sid,
+                "op": "pull",
+                "path": "files/full-smoke.txt",
+                "host_path": str(host_dst),
+                "overwrite": True,
+            },
+            timeout=args.timeout,
+        )
+    )
+    check(
+        "acos_files_pull",
+        pulled.get("status") == "pass"
+        and host_dst.is_file()
+        and host_dst.read_text(encoding="utf-8") == secret + "\n",
+        {
+            "status": pulled.get("status"),
+            "exists": host_dst.is_file(),
+            "error": pulled.get("error"),
+        },
+    )
+    removed = envelope(
+        client.call_tool(
+            "acos_files",
+            {"session_id": sid, "op": "rm", "path": "files/full-smoke.txt"},
+            timeout=args.timeout,
+        )
+    )
+    check(
+        "acos_files_rm",
+        removed.get("status") == "pass",
+        {"status": removed.get("status"), "error": removed.get("error")},
+    )
+    services = envelope(
+        client.call_tool(
+            "acos_services",
+            {"base": {"session_id": sid}, "op": "list"},
+            timeout=args.timeout,
+        )
+    )
+    service_result = services.get("result") or {}
+    check(
+        "acos_services",
+        services.get("status") == "pass"
+        and isinstance(service_result.get("modules"), list)
+        and len(service_result.get("modules") or []) > 0,
+        {
+            "status": services.get("status"),
+            "modules": len(service_result.get("modules") or []),
+            "error": services.get("error"),
+        },
+    )
+    controlled = envelope(
+        client.call_tool(
+            "acos_service_ctl",
+            {
+                "base": {"session_id": sid},
+                "module": "ui",
+                "op": "set_theme",
+                "args": {"theme": "dark"},
+            },
+            timeout=args.timeout,
+        )
+    )
+    check(
+        "acos_service_ctl",
+        controlled.get("status") == "pass",
+        {"status": controlled.get("status"), "error": controlled.get("error")},
+    )
+    net = envelope(
+        client.call_tool(
+            "acos_net",
+            {"base": {"session_id": sid}, "action": "status"},
+            timeout=args.timeout,
+        )
+    )
+    net_error = net.get("error") or {}
+    net_details = net_error.get("details") or {}
+    if not isinstance(net_details, dict):
+        net_details = {}
+    net_reply = net_details.get("reply") or {}
+    if not isinstance(net_reply, dict):
+        net_reply = {}
+    net_message = net_error.get("message") or ""
+    net_reply_message = net_reply.get("message") or ""
+    net_text = (net_message + " " + net_reply_message).lower()
+    net_code = net_error.get("code")
+    net_reply_code = net_reply.get("code")
+    net_refused = (
+        net.get("status") != "pass"
+        and (
+            (
+                net_code == "INVALID_ARGUMENT"
+                and net_details.get("art_code") == "SERVICE_MODULE_REJECTED"
+                and net_reply_code == "SERVICE_MODULE_REJECTED"
+            )
+            or net_code == "SERVICE_MODULE_REJECTED"
+        )
+        and "service module network: module is off" in net_text
+        and '"status" was not applied' in net_text
+    )
+    check(
+        "acos_net",
+        net.get("status") == "pass" or net_refused,
+        {
+            "status": net.get("status"),
+            "error": net_error or None,
+        },
+    )
+    annotations = envelope(
+        client.call_tool(
+            "acos_annotations",
+            {"session_id": sid, "action": "list"},
+            timeout=args.timeout,
+        )
+    )
+    check(
+        "acos_annotations_list",
+        annotations.get("status") == "pass",
+        {"status": annotations.get("status"), "error": annotations.get("error")},
+    )
+    added = envelope(
+        client.call_tool(
+            "acos_annotations",
+            {
+                "session_id": sid,
+                "action": "add",
+                "comment": "mcp full smoke annotation",
+                "bounds": [0, 0, 100, 100],
+            },
+            timeout=args.timeout,
+        )
+    )
+    added_result = added.get("result") or {}
+    annotation = added_result.get("annotation")
+    if not isinstance(annotation, dict):
+        annotation = added_result
+    annotation_id = annotation.get("id")
+    check(
+        "acos_annotations_add",
+        added.get("status") == "pass" and isinstance(annotation_id, int),
+        {
+            "status": added.get("status"),
+            "annotation_id": annotation_id,
+            "error": added.get("error"),
+        },
+    )
+    resolved = envelope(
+        client.call_tool(
+            "acos_annotations",
+            {
+                "session_id": sid,
+                "action": "resolve",
+                "id": annotation_id,
+                "resolution_note": "mcp full smoke resolved",
+            },
+            timeout=args.timeout,
+        )
+    )
+    check(
+        "acos_annotations_resolve",
+        resolved.get("status") == "pass",
+        {"status": resolved.get("status"), "error": resolved.get("error")},
+    )
+    recording_idle = envelope(
+        client.call_tool(
+            "acos_record",
+            {"session_id": sid, "action": "status"},
+            timeout=args.timeout,
+        )
+    )
+    check(
+        "acos_record_status",
+        recording_idle.get("status") == "pass",
+        {
+            "status": recording_idle.get("status"),
+            "error": recording_idle.get("error"),
+        },
+    )
+    recording = envelope(
+        client.call_tool(
+            "acos_record",
+            {
+                "session_id": sid,
+                "action": "start",
+                "max_fps": 4,
+                "max_duration_ms": 2000,
+            },
+            timeout=args.timeout,
+        )
+    )
+    recording_result = recording.get("result") or {}
+    recording_id = recording_result.get("recording_id")
+    check(
+        "acos_record_start",
+        recording.get("status") == "pass" and bool(recording_id),
+        {
+            "status": recording.get("status"),
+            "recording_id": recording_id,
+            "error": recording.get("error"),
+        },
+    )
+    time.sleep(1.0)
+    stopped = envelope(
+        client.call_tool(
+            "acos_record",
+            {"session_id": sid, "action": "stop"},
+            timeout=args.timeout,
+        )
+    )
+    stopped_result = stopped.get("result") or {}
+    check(
+        "acos_record_stop",
+        stopped.get("status") == "pass"
+        and stopped_result.get("recording_id") == recording_id
+        and (stopped_result.get("frames") or 0) >= 1,
+        {
+            "status": stopped.get("status"),
+            "recording_id": stopped_result.get("recording_id"),
+            "frames": stopped_result.get("frames"),
+            "error": stopped.get("error"),
+        },
+    )
+    reset_task = envelope(
+        client.call_tool(
+            "acos_reset",
+            {"session_id": sid, "scope": "task"},
+            timeout=args.timeout,
+        )
+    )
+    reset_task_result = reset_task.get("result") or {}
+    check(
+        "acos_reset_task",
+        reset_task.get("status") == "pass"
+        and reset_task_result.get("state_reset") is True
+        and reset_task_result.get("data_cleared") is False,
+        {
+            "status": reset_task.get("status"),
+            "state_reset": reset_task_result.get("state_reset"),
+            "data_cleared": reset_task_result.get("data_cleared"),
+            "error": reset_task.get("error"),
+        },
+    )
+
+
+def full_text_actions(client: "Mcp", args, sid: str, host_src: Path, secret: str):
+    tapped = envelope(
+        client.call_tool(
+            "acos_tap", {"session_id": sid, "id": "input"}, timeout=args.timeout
+        )
+    )
+    check(
+        "full_text_tap",
+        tapped.get("status") == "pass"
+        and (tapped.get("result") or {}).get("accepted") is True,
+        {
+            "status": tapped.get("status"),
+            "accepted": (tapped.get("result") or {}).get("accepted"),
+            "error": tapped.get("error"),
+        },
+    )
+    typed = envelope(
+        client.call_tool(
+            "acos_text", {"session_id": sid, "text": "abc"}, timeout=args.timeout
+        )
+    )
+    check(
+        "full_text_type",
+        typed.get("status") == "pass"
+        and (typed.get("result") or {}).get("accepted") is True
+        and (typed.get("result") or {}).get("action") == "text",
+        {
+            "status": typed.get("status"),
+            "action": (typed.get("result") or {}).get("action"),
+            "error": typed.get("error"),
+        },
+    )
+    cleared = envelope(
+        client.call_tool(
+            "acos_text", {"session_id": sid, "clear": True}, timeout=args.timeout
+        )
+    )
+    check(
+        "full_text_clear",
+        cleared.get("status") == "pass"
+        and (cleared.get("result") or {}).get("accepted") is True,
+        {
+            "status": cleared.get("status"),
+            "accepted": (cleared.get("result") or {}).get("accepted"),
+            "error": cleared.get("error"),
+        },
+    )
+    secret_file = Path(host_src)
+    secret_file.write_text(secret + "\n", encoding="utf-8")
+    from_file = envelope(
+        client.call_tool(
+            "acos_text",
+            {"session_id": sid, "from_file": str(secret_file)},
+            timeout=args.timeout,
+        )
+    )
+    check(
+        "full_text_from_file",
+        from_file.get("status") == "pass"
+        and (from_file.get("result") or {}).get("accepted") is True
+        and secret not in json.dumps(from_file),
+        {
+            "status": from_file.get("status"),
+            "accepted": (from_file.get("result") or {}).get("accepted"),
+            "error": from_file.get("error"),
+        },
+    )
+    key = envelope(
+        client.call_tool(
+            "acos_key", {"session_id": sid, "code": "back"}, timeout=args.timeout
+        )
+    )
+    check(
+        "full_text_key",
+        key.get("status") == "pass"
+        and (key.get("result") or {}).get("handled") is True,
+        {
+            "status": key.get("status"),
+            "handled": (key.get("result") or {}).get("handled"),
+            "error": key.get("error"),
+        },
+    )
+    status = envelope(
+        client.call_tool(
+            "acos_status", {"session_id": sid}, timeout=args.timeout
+        )
+    )
+    check(
+        "full_text_status",
+        status.get("status") == "pass",
+        {"status": status.get("status"), "error": status.get("error")},
+    )
+    destroyed = envelope(
+        client.call_tool(
+            "acos_destroy", {"session_id": sid}, timeout=args.timeout
+        )
+    )
+    check(
+        "full_text_destroy",
+        destroyed.get("status") == "pass"
+        and (destroyed.get("result") or {}).get("destroyed") is True,
+        {
+            "status": destroyed.get("status"),
+            "result": destroyed.get("result"),
+        },
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--mcp-bin", required=True, help="the acos-mcp binary or wrapper")
@@ -475,7 +1078,7 @@ def main() -> int:
     ap.add_argument("--timeout", type=float, default=600.0, help="per tool call, seconds")
     ap.add_argument(
         "--mode",
-        choices=["counter", "gaten", "gaten-search", "gaten-shot"],
+        choices=["counter", "gaten", "gaten-search", "gaten-shot", "full"],
         default="counter",
         help="counter: 0 -> tap Increment -> 1 -> reset -> 0; gaten: launch, read the "
         "real RN tree, tap a bottom tab and require the tree to change; "
@@ -483,7 +1086,8 @@ def main() -> int:
         "`acos_text`, and require the query/results in the next tree; gaten-shot: "
         "launch and ask acos_observe_tree for {screenshot: true}, then check the PNG "
         "on disk (exists, < 1 MB, decodes, IHDR size, display_origin) and that the "
-        "reply carries a bounded inline preview",
+        "reply carries a bounded inline preview; full: exercise all 25 advertised "
+        "real-ART MCP tools including counter and text-input flows",
     )
     ap.add_argument(
         "--search-text",
@@ -507,6 +1111,14 @@ def main() -> int:
         help="optional engine argument for acos_verify. Omitted means the tool's "
         "default (real ART); pass rust-vm only for the frozen VM",
     )
+    ap.add_argument(
+        "--text-apk",
+        help="full mode: text-input APK (default: text-input.apk beside --apk)",
+    )
+    ap.add_argument(
+        "--dex",
+        help="full mode: path to classes.dex for acos_run_dex",
+    )
     args = ap.parse_args()
 
     mcp_bin = Path(args.mcp_bin).resolve()
@@ -515,6 +1127,24 @@ def main() -> int:
         if not path.exists():
             print(f"mcp_smoke: {label} {path} does not exist", file=sys.stderr)
             return 2
+    text_apk = None
+    dex_path = None
+    if args.mode == "full":
+        text_apk = (
+            Path(args.text_apk).resolve()
+            if args.text_apk
+            else apk.with_name("text-input.apk")
+        )
+        dex_path = (
+            Path(args.dex).resolve()
+            if args.dex
+            else Path(__file__).resolve().parents[2]
+            / "fixtures/build/dexprogs/01_hello/classes.dex"
+        )
+        for path, label in ((text_apk, "--text-apk"), (dex_path, "--dex")):
+            if not path.is_file():
+                print(f"mcp_smoke: {label} {path} does not exist", file=sys.stderr)
+                return 2
 
     env = dict(os.environ)
     emit(
@@ -532,6 +1162,8 @@ def main() -> int:
 
     client = Mcp(mcp_bin, env)
     sid = None
+    full_tmp = None
+    scratch_dir = None
     try:
         init = client.request(
             "initialize",
@@ -597,6 +1229,12 @@ def main() -> int:
             {"chars": len(full_guide)},
         )
 
+        if args.mode == "full":
+            full_tmp = Path(
+                tempfile.mkdtemp(prefix="acos-mcp-full-", dir=str(full_work_root()))
+            )
+            full_prelaunch(client, args, apk, dex_path)
+
         launched = envelope(
             client.call_tool("acos_launch", {"apk": str(apk)}, timeout=args.timeout)
         )
@@ -652,7 +1290,7 @@ def main() -> int:
         if args.mode == "gaten-shot":
             # Nothing to tap: the PNG + inline preview is the whole assertion.
             tap_text = None
-        elif args.mode == "counter":
+        elif args.mode in {"counter", "full"}:
             check(
                 "observe_tree initial",
                 tree0.get("status") == "pass"
@@ -916,7 +1554,7 @@ def main() -> int:
             # Tap by the label read off the tree, never by bounds: this is the
             # claim (an RN tab is reachable by the name an agent reads).
             tap_args = {"session_id": sid, "text": tap_text}
-        elif args.mode == "counter":
+        elif args.mode in {"counter", "full"}:
             tap_args = {"session_id": sid, "text": tap_text}
         tapped = (
             envelope(client.call_tool("acos_tap", tap_args, timeout=args.timeout))
@@ -973,7 +1611,7 @@ def main() -> int:
             )
         )
         texts1 = tree_texts(tree1)
-        if args.mode == "counter":
+        if args.mode in {"counter", "full"}:
             check(
                 "observe_tree after tap",
                 tree1.get("status") == "pass" and "1" in texts1 and "0" not in texts1,
@@ -1065,7 +1703,10 @@ def main() -> int:
                 {"before": texts0, "after": texts1},
             )
 
-        if args.mode == "counter":
+        if args.mode == "full":
+            full_primary_extras(client, args, sid, full_tmp)
+
+        if args.mode in {"counter", "full"}:
             reset = envelope(
                 client.call_tool(
                     "acos_reset",
@@ -1118,13 +1759,85 @@ def main() -> int:
         )
         sid = None
 
+        if args.mode == "full":
+            text_launched = envelope(
+                client.call_tool(
+                    "acos_launch", {"apk": str(text_apk)}, timeout=args.timeout
+                )
+            )
+            sid = text_launched.get("session_id") or (
+                text_launched.get("result") or {}
+            ).get("session_id")
+            check(
+                "full_text_launch",
+                text_launched.get("status") == "pass" and bool(sid),
+                {
+                    "status": text_launched.get("status"),
+                    "session_id": sid,
+                    "error": text_launched.get("error"),
+                },
+            )
+            full_text_actions(
+                client, args, sid, full_tmp / "text-secret.txt", "full-text-secret"
+            )
+            sid = None
+
+        if args.mode == "full" and not args.scenario:
+            scratch_dir = Path(
+                tempfile.mkdtemp(prefix="acos-mcp-scenario-", dir=str(full_work_root()))
+            )
+            generated = scratch_dir / "mcp-full-smoke.scenario.yaml"
+            generated.write_text(
+                "\n".join(
+                    [
+                        "version: 1",
+                        "name: mcp-full-smoke",
+                        "app: " + str(apk),
+                        "engine: native-preferred",
+                        "fallback: report-and-escalate",
+                        "api_level: 34",
+                        "isolation: process",
+                        "display:",
+                        "  mode: offscreen",
+                        "  width: 1080",
+                        "  height: 2400",
+                        "  density_dpi: 420",
+                        "expectation: pass",
+                        "budgets:",
+                        "  memory_mib: 512",
+                        "  wall_ms: 120000",
+                        "steps:",
+                        "  - launch:",
+                        "      clear_state: true",
+                        "  - wait_for:",
+                        "      selector: {id: count}",
+                        "      timeout_ms: 10000",
+                        "  - assert_text:",
+                        "      selector: {id: count}",
+                        "      text: {exact: \"0\"}",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            args.scenario = str(generated)
+
         if args.scenario:
             scenario = Path(args.scenario).resolve()
             artifacts = Path(args.artifacts or (Path.cwd() / "acos-artifacts")).resolve()
             if not scenario.is_file():
                 raise SmokeError(f"--scenario {scenario} is not a file")
             artifacts.mkdir(parents=True, exist_ok=True)
-            run_scenario = artifacts / (scenario.stem + ".scenario.yaml")
+            if args.mode == "full":
+                if scratch_dir is None:
+                    scratch_dir = Path(
+                        tempfile.mkdtemp(
+                            prefix="acos-mcp-scenario-", dir=str(full_work_root())
+                        )
+                    )
+                run_scenario = scratch_dir / (scenario.stem + ".scenario.yaml")
+            else:
+                run_scenario = artifacts / (scenario.stem + ".scenario.yaml")
             text = scenario.read_text()
             scenario_apk = (
                 Path(args.scenario_apk).resolve()
@@ -1193,6 +1906,27 @@ def main() -> int:
                 },
             )
 
+        if args.mode == "full":
+            check(
+                "full_mode_all_tools",
+                FULL_MODE_TOOLS <= names and names <= client.called,
+                {
+                    "advertised_count": len(names),
+                    "advertised": sorted(names),
+                    "not_called": sorted(names - client.called),
+                    "called_count": len(client.called),
+                },
+            )
+            emit(
+                {
+                    "full_mode": {
+                        "tools_advertised": len(names),
+                        "tools_called": sorted(client.called),
+                        "all_25_called": FULL_MODE_TOOLS <= client.called,
+                    }
+                }
+            )
+
         emit({"smoke": "ok"})
         return 0
     except SmokeError as e:
@@ -1201,10 +1935,12 @@ def main() -> int:
     finally:
         try:
             if sid:
-                # Best effort: never leave a guest behind on a failed run.
                 client.call_tool("acos_destroy", {"session_id": sid}, timeout=120)
-        except Exception as e:  # noqa: BLE001 - teardown must not mask the result
+        except Exception as e:
             print(f"mcp_smoke: destroy during teardown failed: {e}", file=sys.stderr)
+        for directory in (full_tmp, scratch_dir):
+            if directory is not None:
+                shutil.rmtree(directory, ignore_errors=True)
         client.close()
 
 

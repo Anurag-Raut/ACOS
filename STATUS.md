@@ -1,5 +1,7 @@
 # ACOS — Status
 
+**As of 2026-12-15, HEAD `d6ed4a02a`**
+
 ## Current direction (ART)
 
 Direction set 2026-11-11 in `docs/OWNER_DIRECTION_2026-11-11.md` (the owner's
