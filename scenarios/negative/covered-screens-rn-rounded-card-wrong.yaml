@@ -1,0 +1,41 @@
+version: 1
+name: negative-covered-screens-rn-rounded-card-wrong
+description: >-
+  The rounded RN card does not prove a rectangular opaque cover, so asserting
+  the corner target is not visible must fail as ASSERTION_FAILED.
+app: fixtures/build/apps/rn-debug.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+services:
+  - id: network
+    profile: real
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+needs_env: [pasta, metro]
+expectation_reason: >-
+  The Metro dev server runs on the host and reaches the guest through the
+  network:real relay; without pasta or node+Metro the arm cannot be honest.
+budgets: {memory_mib: 512, wall_ms: 600000}
+steps:
+  - dev_server:
+      op: start
+      project: fixtures/apps/rn-covered-card
+      port: 8081
+      timeout_ms: 180000
+  - launch:
+      activity: dev.acos.fixtures.rnhello/.MainActivity
+      clear_state: true
+      settle_timeout_ms: 120000
+  - wait_for:
+      selector: {text: {exact: "Corner RN target"}}
+      timeout_ms: 120000
+  - assert_not_visible:
+      selector: {text: {exact: "Corner RN target"}}
+  - dev_server: {op: stop}
