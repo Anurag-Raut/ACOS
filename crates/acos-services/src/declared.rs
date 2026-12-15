@@ -531,39 +531,95 @@ impl ServiceObject for UserService {
 // IUiModeManager
 // ---------------------------------------------------------------------------
 
-/// `UiModeManager` mode constants the framework reads back.
-pub const UI_MODE_TYPE_NORMAL: i32 = 1;
-/// `UiModeManager.MODE_NIGHT_NO` (night mode off).
+pub const MODE_NIGHT_AUTO: i32 = 0;
 pub const MODE_NIGHT_NO: i32 = 1;
+pub const MODE_NIGHT_YES: i32 = 2;
+pub const MODE_NIGHT_CUSTOM: i32 = 3;
+pub const MODE_NIGHT_CUSTOM_TYPE_UNKNOWN: i32 = -1;
+pub const MODE_ATTENTION_THEME_OVERLAY_OFF: i32 = 1000;
+pub const UI_MODE_TYPE_MASK: i32 = 0x0f;
+pub const UI_MODE_TYPE_NORMAL: i32 = 1;
+pub const UI_MODE_NIGHT_MASK: i32 = 0x30;
+pub const UI_MODE_NIGHT_UNDEFINED: i32 = 0x00;
+pub const UI_MODE_NIGHT_NO: i32 = 0x10;
+pub const UI_MODE_NIGHT_YES: i32 = 0x20;
 
-/// `IUiModeManager` state: the ACOS device is a normal (non-car/desk/tv)
-/// phone in day mode, matching the measured device config. There is no
-/// contrast controller, so `addCallback`/`removeCallback` are recorded and the
-/// mutators report a structured unsupported error rather than a fake success.
-#[derive(Debug, Default)]
+#[must_use]
+pub const fn ui_mode_for_night_mode(night_mode: i32) -> i32 {
+    UI_MODE_TYPE_NORMAL
+        | if night_mode == MODE_NIGHT_YES {
+            UI_MODE_NIGHT_YES
+        } else {
+            UI_MODE_NIGHT_NO
+        }
+}
+
+#[derive(Debug)]
 pub struct UiModeState {
-    /// Night-mode mutators that Android would have applied.
+    pub night_mode: i32,
+    pub custom_night_mode_type: i32,
     pub mutations: Vec<String>,
 }
 
 impl UiModeState {
-    /// New empty state.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            night_mode: MODE_NIGHT_NO,
+            custom_night_mode_type: MODE_NIGHT_CUSTOM_TYPE_UNKNOWN,
+            mutations: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn new_with_night_mode(night_mode: i32) -> Self {
+        Self {
+            night_mode,
+            custom_night_mode_type: MODE_NIGHT_CUSTOM_TYPE_UNKNOWN,
+            mutations: Vec::new(),
+        }
+    }
+
+    pub fn set_night_mode(&mut self, night_mode: i32) {
+        self.night_mode = night_mode;
+        self.custom_night_mode_type = MODE_NIGHT_CUSTOM_TYPE_UNKNOWN;
+    }
+
+    #[must_use]
+    pub const fn is_night_mode(&self) -> bool {
+        self.night_mode == MODE_NIGHT_YES
+    }
+
+    #[must_use]
+    pub const fn ui_mode(&self) -> i32 {
+        ui_mode_for_night_mode(self.night_mode)
     }
 }
 
-/// `IUiModeManager` handler.
 pub struct UiModeService {
     state: Arc<Mutex<UiModeState>>,
+    wms: Option<Arc<Mutex<crate::wms::WmsState>>>,
 }
 
 impl UiModeService {
-    /// Wrap shared state.
     #[must_use]
     pub fn new(state: Arc<Mutex<UiModeState>>) -> Self {
-        Self { state }
+        Self { state, wms: None }
+    }
+
+    #[must_use]
+    pub fn with_wms(mut self, wms: Arc<Mutex<crate::wms::WmsState>>) -> Self {
+        self.wms = Some(wms);
+        self
+    }
+
+    fn sync_wms(&self, ui_mode: i32) {
+        if let Some(wms) = &self.wms {
+            wms.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .wm
+                .set_ui_mode(ui_mode);
+        }
     }
 }
 
@@ -572,39 +628,95 @@ impl ServiceObject for UiModeService {
         &mut self,
         interface: &str,
         method: &MethodInfo,
-        _args: &[Value],
+        args: &[Value],
     ) -> Result<CallResult> {
         if interface != "android.app.IUiModeManager" {
             return Err(unsupported(interface, method));
         }
         let reply = match method.name.as_str() {
-            // The ACOS reference device is a normal handheld in day mode.
             "getCurrentModeType" => vec![Value::Int(UI_MODE_TYPE_NORMAL)],
-            "getNightMode" => vec![Value::Int(MODE_NIGHT_NO)],
-            // No active contrast controller: the neutral value is 0.0f.
+            "getNightMode" => {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                vec![Value::Int(state.night_mode)]
+            }
+            "setNightMode" | "setNightModeForUser" | "setNightModeForUserWithDisplay" => {
+                let mode = int_arg(args, 0);
+                match mode {
+                    MODE_NIGHT_NO | MODE_NIGHT_YES => {
+                        let ui_mode = {
+                            let mut state =
+                                self.state.lock().unwrap_or_else(|e| e.into_inner());
+                            state.set_night_mode(mode);
+                            state.mutations.push(method.name.clone());
+                            state.ui_mode()
+                        };
+                        self.sync_wms(ui_mode);
+                        vec![]
+                    }
+                    MODE_NIGHT_AUTO | MODE_NIGHT_CUSTOM => {
+                        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        state.mutations.push(method.name.clone());
+                        return Err(unsupported(interface, method));
+                    }
+                    other => {
+                        return Err(ServiceError::android(
+                            crate::exception::EX_ILLEGAL_ARGUMENT,
+                            format!("Unknown mode: {other}"),
+                        ));
+                    }
+                }
+            }
+            "setNightModeActivated" | "setNightModeActivatedForCustomMode" => {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let custom_type = if method.name == "setNightModeActivatedForCustomMode" {
+                    int_arg(args, 0)
+                } else {
+                    state.custom_night_mode_type
+                };
+                if custom_type != state.custom_night_mode_type
+                    || !matches!(state.night_mode, MODE_NIGHT_NO | MODE_NIGHT_YES)
+                {
+                    vec![Value::Bool(false)]
+                } else {
+                    let active = if method.name == "setNightModeActivatedForCustomMode" {
+                        args.get(1).and_then(Value::as_bool).unwrap_or(false)
+                    } else {
+                        args.first().and_then(Value::as_bool).unwrap_or(false)
+                    };
+                    if active && state.night_mode == MODE_NIGHT_NO {
+                        state.set_night_mode(MODE_NIGHT_YES);
+                    } else if !active && state.night_mode == MODE_NIGHT_YES {
+                        state.set_night_mode(MODE_NIGHT_NO);
+                    }
+                    let ui_mode = state.ui_mode();
+                    drop(state);
+                    self.sync_wms(ui_mode);
+                    vec![Value::Bool(true)]
+                }
+            }
+            "getNightModeCustomType" => {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                vec![Value::Int(state.custom_night_mode_type)]
+            }
+            "getAttentionModeThemeOverlay" => vec![Value::Int(MODE_ATTENTION_THEME_OVERLAY_OFF)],
             "getContrast" => vec![Value::Float(0.0)],
             "isNightModeLocked" | "isUiModeLocked" | "isUiModeLockedForUser" => {
                 vec![Value::Bool(false)]
             }
-            // The real `UiModeManager` constructor registers its contrast
-            // callback. ACOS has no contrast controller, so the callback is
-            // recorded and never invoked: a no-op success, not a fake value.
             "addCallback" | "removeCallback" => {
                 self.state
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .mutations
                     .push(method.name.clone());
                 vec![]
             }
-            // Mutators and the contrast-listener registration are not
-            // implemented: report them honestly instead of a no-op success.
-            "setNightMode"
+            "setNightModeCustomType"
+            | "setAttentionModeThemeOverlay"
             | "setApplicationNightMode"
-            | "setNightModeForUser"
-            | "setNightModeForUserWithDisplay"
             | "enableCarMode"
             | "disableCarMode"
+            | "disableCarModeByCallingPackage"
             | "setDesktopMode"
             | "setCarMode"
             | "addContrastChangeListener"
@@ -613,7 +725,7 @@ impl ServiceObject for UiModeService {
             | "setCustomNightModeEnd" => {
                 self.state
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .mutations
                     .push(method.name.clone());
                 return Err(unsupported(interface, method));

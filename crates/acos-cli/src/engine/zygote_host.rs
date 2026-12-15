@@ -259,6 +259,7 @@ impl ZygoteHost {
             ("ACOS_INPUT_ACK_MS".into(), "2500".into()),
             ("ACOS_ZYGOTE_PROBE".into(), "1".into()),
             ("ACOS_ART_BOOT_IMAGE".into(), boot_image),
+            ("ACOSLAUNCH_THEME".into(), key.theme.clone()),
         ];
         let mut keepers = self.lock();
         // ZPROD4 (design §6): a keeper that died is not "a keeper". It is removed
@@ -602,6 +603,7 @@ mod tests {
             density: 420,
             insets: "report".into(),
             animations: "on".into(),
+            theme: "light".into(),
             extra_apks: Vec::new(),
         }
     }

@@ -78,6 +78,7 @@ pub struct ZygoteKey {
     pub density: u32,
     pub insets: String,
     pub animations: String,
+    pub theme: String,
     /// MPROC1: the extra APKs the session installs, in the caller's order. A
     /// child forked for one package set must never serve a session that asks
     /// for another, so the list is part of the identity (and of the hash).
@@ -93,6 +94,7 @@ impl ZygoteKey {
             self.boot_image.as_str(),
             self.insets.as_str(),
             self.animations.as_str(),
+            self.theme.as_str(),
         ];
         parts.extend(self.extra_apks.iter().map(String::as_str));
         for part in parts {
@@ -124,6 +126,7 @@ impl ZygoteKey {
             "density": self.density,
             "insets": self.insets,
             "animations": self.animations,
+            "theme": self.theme,
             "extra_apks": self.extra_apks,
         })
     }
@@ -890,6 +893,7 @@ mod tests {
             density: 400,
             insets: "carve".into(),
             animations: "on".into(),
+            theme: "light".into(),
             extra_apks: Vec::new(),
         }
     }

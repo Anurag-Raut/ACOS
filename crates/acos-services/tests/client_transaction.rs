@@ -6,6 +6,8 @@
 //! returns a delivery for the process that owns the activity (and nothing for a
 //! launch whose process is not running).
 
+use std::sync::{Arc, Mutex};
+
 use acos_parcel::BinderId;
 use acos_services::ams::{IntentFacts, START_SUCCESS};
 use acos_services::atms::AtmsState;
@@ -319,6 +321,48 @@ fn a_launch_for_a_running_process_is_delivered_as_a_client_transaction() {
 }
 
 #[test]
+fn a_dark_ui_mode_state_reaches_the_launch_configuration() {
+    let mut atms = atms_with_process(3);
+    let state = Arc::new(Mutex::new(
+        acos_services::declared::UiModeState::new_with_night_mode(
+            acos_services::declared::MODE_NIGHT_YES,
+        ),
+    ));
+    atms.uimode = Some(Arc::clone(&state));
+    let mut facts = intent_with_extras();
+    facts.action = Some("android.intent.action.MAIN".into());
+    let code = atms
+        .ams
+        .start_activity(&facts, 0, 0, 0)
+        .expect("startActivity resolves the declared target");
+    assert_eq!(code, START_SUCCESS);
+    let token = atms.ams.pending_launches[0].token;
+    let (app, activity) = installed();
+    let delivery = atms
+        .launch_delivery(token, &app, &activity, BinderId(0xabc))
+        .expect("encode");
+    let LaunchDelivery::Ready(schedule) = delivery else {
+        panic!("expected a ready delivery, got {delivery:?}");
+    };
+    let tx = decoded(&schedule.parcel, ctx::CLIENT_TRANSACTION);
+    let callbacks = callbacks(&tx);
+    let Parcelable::Ordered { values, .. } = &callbacks[0] else {
+        panic!("not a LaunchActivityItem");
+    };
+    let Value::TypedObject(Parcelable::Ordered {
+        values: config, ..
+    }) = &values[3]
+    else {
+        panic!("mCurConfig is not a Configuration");
+    };
+    assert_eq!(
+        config[14],
+        Value::Int(acos_services::declared::UI_MODE_TYPE_NORMAL
+            | acos_services::declared::UI_MODE_NIGHT_YES)
+    );
+}
+
+#[test]
 fn a_launch_without_a_running_process_or_record_is_not_delivered() {
     let (app, activity) = installed();
     // Installed but no process attached for the package.
@@ -357,6 +401,12 @@ fn the_process_configuration_matches_the_bind_application_values() {
     };
     assert_eq!(values[0], Value::Float(1.0), "fontScale");
     assert_eq!(values[11], Value::Int(1), "orientation PORTRAIT");
+    assert_eq!(
+        values[14],
+        Value::Int(acos_services::declared::UI_MODE_TYPE_NORMAL
+            | acos_services::declared::UI_MODE_NIGHT_NO),
+        "uiMode is normal, notnight"
+    );
     assert_eq!(
         values[18],
         Value::Int(match acos_services::display::display_override() {

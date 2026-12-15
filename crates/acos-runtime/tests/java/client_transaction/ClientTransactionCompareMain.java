@@ -190,6 +190,7 @@ public final class ClientTransactionCompareMain {
         c.smallestScreenWidthDp = 411;
         c.fontScale = 1.0f;
         c.orientation = Configuration.ORIENTATION_PORTRAIT;
+        c.uiMode = Configuration.UI_MODE_TYPE_NORMAL | Configuration.UI_MODE_NIGHT_NO;
         // Exactly the setters `bind_app::build_config` performs on a fresh
         // `Configuration`; every other field keeps the framework's own
         // constructor default (which is what `bindApplication` delivers today).

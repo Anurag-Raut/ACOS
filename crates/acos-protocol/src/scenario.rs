@@ -1366,6 +1366,9 @@ pub struct Scenario {
     /// it is never for animation/transition testing. Launch-time only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animations: Option<String>,
+    /// Launch theme.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
     /// ADR-0029 item 4: the service modules this scenario attaches at launch,
     /// in order. Shape is the launch-request shape (`{id, profile, config}`);
     /// the profiles and ids are validated here so a typo is an invalid
@@ -2085,6 +2088,11 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
     if let Some(animations) = &scenario.animations {
         if !animations.eq_ignore_ascii_case("on") && !animations.eq_ignore_ascii_case("off") {
             v.push("$.animations", "animations must be `on` or `off`");
+        }
+    }
+    if let Some(theme) = &scenario.theme {
+        if !theme.eq_ignore_ascii_case("light") && !theme.eq_ignore_ascii_case("dark") {
+            v.push("$.theme", "theme must be `light` or `dark`");
         }
     }
     if let Some(insets) = &scenario.insets {

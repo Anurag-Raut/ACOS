@@ -1115,7 +1115,7 @@ A step is a **one-key map**. Valid keys:
 | `set_permission` | `permission`, `state: grant\|deny\|revoke\|reset` |
 | `set_locale` | `locale` (`en-US`, `pt_BR`) |
 | `set_density` | `density_dpi` (72..1000) |
-| `set_theme` | `theme: light\|dark\|system` |
+| `set_theme` | `theme: light\|dark` (ART; live uiMode change) or `system` (refused) |
 | `set_time` | `timestamp` (RFC 3339 UTC), optional `timezone` |
 | `call_activity_method` | optional — only debuggable/source-owned builds with an injected hook |
 
@@ -1979,6 +1979,8 @@ time and checks that the matching **capability** is switched on first:
 | `input` | `tap`, `type`, `key`, `back`, `rotate` | `input` |
 | `reset` | `reset` | `reset` |
 | `environment` | `set_network`, `set_permission`, `set_locale`, `set_density`, `set_theme`, `set_time` | `configure` |
+
+On the ART backend `environment` is enabled for `set_theme` (`light`/`dark`); the other `EnvironmentChange` steps still return `UNSUPPORTED_BACKEND`.
 
 A method that is not implemented returns `BackendError::Unsupported`; the
 executor turns that into `status: unsupported`, code `UNSUPPORTED_BACKEND`, with
