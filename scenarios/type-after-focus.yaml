@@ -1,0 +1,28 @@
+# Positive typing control: focus the field with a tap, then type.
+version: 1
+name: type-after-focus
+description: >-
+  Tap the hello-views EditText to focus it, type World, submit, and assert
+  the app received the typed text.
+app: fixtures/build/apps/hello-views.apk
+engine: art
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+expectation: pass
+steps:
+  - launch:
+      activity: dev.acos.fixtures.helloviews/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: input}
+      timeout_ms: 5000
+  - tap:
+      selector: {id: input}
+  - type:
+      text: World
+  - tap:
+      selector: {id: btn}
+  - assert_text:
+      selector: {id: result}
+      text: {exact: "Hello, World! clicks: 1"}
