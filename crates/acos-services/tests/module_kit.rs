@@ -177,6 +177,11 @@ fn the_multiwindow_module_passes_the_conformance_kit() {
 }
 
 #[test]
+fn the_sensors_module_passes_the_conformance_kit() {
+    run_in_quiet_process("sensors");
+}
+
+#[test]
 fn the_keystore_module_passes_the_conformance_kit() {
     run_in_quiet_process("security.keystore");
 }
