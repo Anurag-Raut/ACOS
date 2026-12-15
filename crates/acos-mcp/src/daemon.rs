@@ -220,6 +220,7 @@ pub struct DaemonClient {
     daemon: DaemonIdentity,
     /// The live session count the daemon reported in `hello`, when it said.
     sessions: Option<usize>,
+    socket: PathBuf,
 }
 
 impl std::fmt::Debug for DaemonClient {
@@ -249,6 +250,7 @@ impl DaemonClient {
                 pid: None,
             },
             sessions: None,
+            socket: path.to_path_buf(),
         };
         client.handshake()?;
         Ok(client)
@@ -257,6 +259,11 @@ impl DaemonClient {
     /// Connect to the default socket.
     pub fn connect_default() -> std::io::Result<Self> {
         Self::connect(&socket_path())
+    }
+
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        &self.socket
     }
 
     /// The daemon's identity as `hello` reported it.

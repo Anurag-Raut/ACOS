@@ -6670,6 +6670,13 @@ impl SessionBackend for ArtSession {
         )
     }
 
+    fn clear_text(&mut self) -> Result<(), BackendError> {
+        self.input_command(
+            serde_json::json!({"cmd":"clear_text"}),
+            "input.clear_text",
+        )
+    }
+
     fn rotate(&mut self, rotation: u8) -> Result<(), BackendError> {
         // ROT4: one display rotation. The host rotates the live WMS display
         // (so the next `relayout` reply carries the rotated frame and
@@ -6730,7 +6737,11 @@ impl SessionBackend for ArtSession {
         if code < 0 {
             return Err(BackendError::unsupported(
                 "input.key",
-                format!("unknown symbolic key {key:?}"),
+                format!(
+                    "unknown symbolic key {key:?}; accepted names: back, home, enter, tab, \
+                     delete, escape, menu, volume_up, volume_down, power, dpad_up, dpad_down, \
+                     dpad_left, dpad_right (or a numeric Android keycode)"
+                ),
             ));
         }
         self.input_command(serde_json::json!({"cmd":"key","code":code}), "input.key")
@@ -7363,6 +7374,10 @@ impl SessionBackend for DeferredArtSession {
 
     fn type_text(&mut self, text: &str) -> Result<(), BackendError> {
         self.ensure_started()?.type_text(text)
+    }
+
+    fn clear_text(&mut self) -> Result<(), BackendError> {
+        self.ensure_started()?.clear_text()
     }
 
     fn rotate(&mut self, rotation: u8) -> Result<(), BackendError> {

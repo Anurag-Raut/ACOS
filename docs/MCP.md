@@ -463,6 +463,14 @@ fling with their own physics instead of jumping.
   `settle_timeout_ms` like `acos_tap`; `acos_text` and `acos_key` accept the
   same pair. A swipe that changes nothing reports `state_changed: false`
   (compared from the frame/tree identity before and after the gesture).
+* `acos_text` also accepts `clear: true` (select the focused field's whole text
+  and delete it through the InputConnection before typing; `text` is optional
+  then) and `from_file` (UTF-8 under `ACOS_ALLOWED_ROOTS`). The from-file text
+  never appears in the reply, the logs or the artifacts: its target carries only
+  `masked: true` and `chars`, and no `changes` block is returned.
+* `acos_tap` accepts `index` (the Nth match of the other selector fields) and
+  `bounds` (`"[left,top][right,bottom]"`), the same two ways the CLI's
+  `acos session tap --index/--bounds` names one node among duplicates.
 
 ## 1d-ter. `long_press`
 

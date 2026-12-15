@@ -420,6 +420,8 @@ fn run_keep(
             return finish_daemon(&envelope, args.json);
         }
     };
+    let daemon_pid = client.daemon_identity().pid();
+    let daemon_socket = client.socket_path().to_path_buf();
     // The daemon's path check rejects `..`, so send a canonical absolute path.
     let apk = std::fs::canonicalize(&args.apk).unwrap_or_else(|_| args.apk.clone());
     let mut daemon_args = json!({
@@ -489,10 +491,20 @@ fn run_keep(
     if let Some(engine) = engine {
         daemon_args["engine"] = json!(engine.as_str());
     }
-    let envelope = match client.call("acos_launch", &daemon_args) {
+    let mut envelope = match client.call("acos_launch", &daemon_args) {
         Ok(envelope) => envelope,
         Err(e) => daemon_failure(request_id, format!("session daemon: {e}")),
     };
+    if let Some(result) = envelope.result_mut() {
+        if let Some(object) = result.as_object_mut() {
+            object.insert("kept".into(), json!(true));
+            object.insert("daemon_pid".into(), json!(daemon_pid));
+            object.insert(
+                "socket".into(),
+                json!(daemon_socket.display().to_string()),
+            );
+        }
+    }
     finish_daemon(&envelope, args.json)
 }
 

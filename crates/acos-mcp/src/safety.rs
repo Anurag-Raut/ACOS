@@ -21,7 +21,7 @@ pub const DEFAULT_MAX_ARG_CHARS: usize = 8 * 1024;
 /// writes `out/counter` means *its own* directory, and the server resolves it
 /// against wherever it was started. A relative path is therefore refused with
 /// the absolute path the server would have used, so the agent can decide.
-pub const PATH_ARG_FIELDS: &[&str] = &["apk", "scenario", "artifacts"];
+pub const PATH_ARG_FIELDS: &[&str] = &["apk", "scenario", "artifacts", "from_file"];
 
 /// The first relative path argument in `args`: `(field, raw, resolved)`.
 #[must_use]
@@ -128,6 +128,38 @@ pub fn validate_path(raw: &str, roots: &[PathBuf]) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
+pub const MAX_TEXT_FILE_BYTES: u64 = 256 * 1024;
+
+pub fn read_text_file(raw: &str, roots: &[PathBuf]) -> Result<String, String> {
+    let path = validate_path(raw, roots)?;
+    let meta = std::fs::metadata(&path)
+        .map_err(|e| format!("cannot stat text file `{}`: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "text file `{}` is not a regular file",
+            path.display()
+        ));
+    }
+    if meta.len() > MAX_TEXT_FILE_BYTES {
+        return Err(format!(
+            "text file `{}` is {} bytes; the limit is {MAX_TEXT_FILE_BYTES}",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let bytes = std::fs::read(&path)
+        .map_err(|e| format!("cannot read text file `{}`: {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_TEXT_FILE_BYTES {
+        return Err(format!(
+            "text file `{}` is {} bytes; the limit is {MAX_TEXT_FILE_BYTES}",
+            path.display(),
+            bytes.len()
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| format!("text file `{}` is not valid UTF-8", path.display()))
+}
+
 /// Canonicalize a path, falling back to canonicalizing its nearest existing
 /// ancestor and re-appending the missing tail. This lets not-yet-created output
 /// directories be validated without permitting escapes.
@@ -226,6 +258,25 @@ mod tests {
         // A not-yet-existing file under the root is accepted.
         let future = validate_path("does/not/exist/yet.json", std::slice::from_ref(&root)).unwrap();
         assert!(future.starts_with(&root));
+    }
+
+    #[test]
+    fn read_text_file_reads_only_inside_the_allowed_roots() {
+        let dir = std::env::temp_dir().join(format!("acos-secret-file-{}", std::process::id()));
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("secret.txt");
+        std::fs::write(&file, "hunter2\n").unwrap();
+        let roots = vec![std::fs::canonicalize(&root).unwrap()];
+        assert_eq!(
+            read_text_file(&file.display().to_string(), &roots).unwrap(),
+            "hunter2\n"
+        );
+        assert!(read_text_file("/etc/hostname", &roots).is_err());
+        assert!(read_text_file(&dir.join("missing.txt").display().to_string(), &roots).is_err());
+        std::fs::write(root.join("binary.txt"), [0xff, 0xfe]).unwrap();
+        assert!(read_text_file(&root.join("binary.txt").display().to_string(), &roots).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
