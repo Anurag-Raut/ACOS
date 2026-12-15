@@ -464,6 +464,44 @@ pub fn run(args: VerifyArgs) -> ExitCode {
     };
     std::env::set_var(acos_services::wms::INSETS_ENV, &insets_owned);
 
+    let scenario_theme = acos_protocol::scenario::Scenario::load(&scenario)
+        .ok()
+        .and_then(|scenario| scenario.theme);
+    let theme: &'static str = match scenario_theme.as_deref() {
+        None => "light",
+        Some(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "light" => "light",
+            "dark" => "dark",
+            other => {
+                let envelope = Envelope::failure(
+                    request_id.clone(),
+                    ProtocolBackend::AcosNative,
+                    Fidelity::StaticAnalysis,
+                    ProtocolError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("theme must be \"light\" or \"dark\" (got {other:?})"),
+                    ),
+                    Metrics::wall_ms(0),
+                );
+                return finish_run(&envelope, &args, &artifacts, Some(trust));
+            }
+        },
+    };
+    if engine == Engine::RustVm && theme == "dark" {
+        let envelope = Envelope::failure(
+            request_id.clone(),
+            ProtocolBackend::AcosNative,
+            Fidelity::StaticAnalysis,
+            ProtocolError::new(
+                ErrorCode::UnsupportedBackend,
+                "theme:dark is an ART-engine setting",
+            )
+            .with_hint("The Rust VM has no Android UI mode. Use `--engine art` for a real framework session."),
+            Metrics::wall_ms(0),
+        );
+        return finish_run(&envelope, &args, &artifacts, Some(trust));
+    }
+
     // ADR-0029 item 4: the scenario's `services:` block is applied at launch,
     // through the same validated spec path the launch request uses. A module
     // the engine cannot attach is a refusal here, before a guest exists.
@@ -581,6 +619,7 @@ pub fn run(args: VerifyArgs) -> ExitCode {
     let mut session_boot_ms: Option<u64> = None;
     let mut session_animations: Option<&'static str> = None;
     let mut session_insets: Option<&'static str> = None;
+    let mut session_theme: Option<&'static str> = None;
     // MPROC1: the extra packages this run installed (empty for a single-app
     // scenario), echoed in the verdict so the evidence names the package set.
     let mut session_extra_apks: Vec<PathBuf> = Vec::new();
@@ -758,6 +797,7 @@ pub fn run(args: VerifyArgs) -> ExitCode {
                         artifacts: artifacts.clone(),
                         animations: animations.to_string(),
                         insets: insets_owned.clone(),
+                        theme: theme.to_string(),
                         idle_kill_seconds,
                         zygote: Some(zygote),
                         session_id: None,
@@ -776,6 +816,7 @@ pub fn run(args: VerifyArgs) -> ExitCode {
                     &artifacts,
                     animations,
                     &insets_owned,
+                    theme,
                     idle_kill_seconds,
                     Some(zygote),
                     // NET4: one-shot runs are named by an id too (the engine
@@ -791,6 +832,7 @@ pub fn run(args: VerifyArgs) -> ExitCode {
                         session_boot_ms = Some(session.session_start_ms());
                         session_animations = Some(session.animations());
                         session_insets = Some(session.insets());
+                        session_theme = Some(session.theme());
                         session_extra_apks = session.extra_apks().to_vec();
                         session_boot_image = session.boot_image().cloned();
                         publish_verify_live(
@@ -843,6 +885,7 @@ pub fn run(args: VerifyArgs) -> ExitCode {
             g.session_boot_ms,
             g.session_animations,
             g.session_insets,
+            g.session_theme,
             g.session_extra_apks.clone(),
             g.session_boot_image.clone(),
             g.module_rows.clone(),
@@ -852,10 +895,11 @@ pub fn run(args: VerifyArgs) -> ExitCode {
         session_boot_ms = meta.1;
         session_animations = meta.2;
         session_insets = meta.3;
-        session_extra_apks = meta.4;
-        session_boot_image = meta.5;
-        if meta.6.is_some() {
-            live_module_rows = meta.6;
+        session_theme = meta.4;
+        session_extra_apks = meta.5;
+        session_boot_image = meta.6;
+        if meta.7.is_some() {
+            live_module_rows = meta.7;
         }
     }
     if trust == crate::trust::Trust::Trusted {
@@ -876,6 +920,7 @@ pub fn run(args: VerifyArgs) -> ExitCode {
         session_boot_ms,
         session_animations,
         session_insets,
+        session_theme,
         &session_extra_apks,
         session_boot_image,
         &session_modules,
@@ -998,6 +1043,7 @@ pub(crate) fn annotate(
     session_boot_ms: Option<u64>,
     session_animations: Option<&'static str>,
     session_insets: Option<&'static str>,
+    session_theme: Option<&'static str>,
     session_extra_apks: &[PathBuf],
     session_boot_image: Option<serde_json::Value>,
     session_modules: &[serde_json::Value],
@@ -1082,6 +1128,7 @@ pub(crate) fn annotate(
         "explicit": args.engine_explicit() || mode == Mode::Preview,
         "modules": session_modules,
         "animations": session_animations.unwrap_or("on"),
+        "theme": session_theme.unwrap_or("light"),
         "insets": session_insets
             .unwrap_or(acos_services::wms::DEFAULT_INSETS_MODE.as_str()),
         "extra_apks": session_extra_apks
@@ -1186,6 +1233,7 @@ pub(crate) fn annotate(
         );
         object.insert("evidence".to_string(), engine_block["evidence"].clone());
         object.insert("animations".to_string(), engine_block["animations"].clone());
+        object.insert("theme".to_string(), engine_block["theme"].clone());
         object.insert("insets".to_string(), engine_block["insets"].clone());
         object.insert("extra_apks".to_string(), engine_block["extra_apks"].clone());
         if let Some(summary) = &session_exit_summary {

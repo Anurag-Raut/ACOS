@@ -2803,6 +2803,13 @@
       },
       "type": "array"
     },
+    "theme": {
+      "description": "Launch theme.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "version": {
       "description": "Format version; must be [`SCENARIO_VERSION`].",
       "format": "uint32",

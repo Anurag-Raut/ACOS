@@ -250,6 +250,7 @@ pub fn run_template(root: &ArtRoot, plan_dir: &Path, shims: SessionShims) -> Res
                     .ok()
                     .and_then(|value| crate::launch::Animations::parse(&value).ok())
                     .unwrap_or_default(),
+                theme: std::env::var("ACOSLAUNCH_THEME").unwrap_or_else(|_| "light".to_string()),
 
                 services: Vec::new(),
 

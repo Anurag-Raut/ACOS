@@ -1537,6 +1537,13 @@ impl SessionBackend {
             Err(reason) => return unsafe_path(request_id, apk, &reason),
         };
         let id = session_id(args);
+        if args.get("theme").is_some() {
+            return unsupported(
+                request_id,
+                "theme",
+                "theme requires the real ART engine (the frozen in-process Rust VM has no Android UI mode)",
+            );
+        }
         // `acos launch --density/--display/--reference` rides along as a compact
         // spec; install it before the runtime worker boots so `DisplayMetrics`,
         // the WMS display and the layout all use the phone's configuration.

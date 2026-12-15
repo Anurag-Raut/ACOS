@@ -2036,6 +2036,167 @@ public final class LaunchMain {
         System.out.flush();
     }
 
+    static void finishTheme(String theme, int uiMode, boolean relaunch, String rung, int handled) {
+        Object activity = null;
+        try {
+            Object thread = sThread;
+            activity = thread == null ? null : resumedActivity(thread);
+            if (activity != null) {
+                Object window = activity.getClass().getMethod("getWindow").invoke(activity);
+                Object decor = window.getClass().getMethod("getDecorView").invoke(window);
+                if (decor instanceof View) {
+                    Object vr = null;
+                    try {
+                        vr = decor.getClass().getMethod("getViewRootImpl").invoke(decor);
+                    } catch (Throwable ignored) {
+                    }
+                    if (vr != null) {
+                        setFieldForce(vr.getClass(), vr, "mForceNextWindowRelayout", Boolean.TRUE);
+                    }
+                    ((View) decor).requestLayout();
+                }
+            }
+        } catch (Throwable t) {
+            System.out.println("ACOSLAUNCH MARK theme-relayout-failed " + unwrap(t));
+        }
+        sDirtyAtMs = 0;
+        sTreeDirty.set(true);
+        synchronized (sProbeWake) {
+            sProbeRequested = true;
+            sProbeWake.notifyAll();
+        }
+        System.out.println("ACOSLAUNCH MARK theme theme=" + theme
+                + " ui_mode=" + uiMode
+                + " relaunch=" + relaunch + " via=" + rung
+                + " handled=0x" + Integer.toHexString(handled)
+                + " activity=" + (activity == null ? "<none>" : activity.getClass().getName()));
+        System.out.flush();
+    }
+
+    static void applyTheme(String want) {
+        if (!"dark".equalsIgnoreCase(want) && !"light".equalsIgnoreCase(want)) {
+            System.out.println("ACOSLAUNCH MARK theme-bad-arg theme=" + want);
+            System.out.flush();
+            return;
+        }
+        final int target = "dark".equalsIgnoreCase(want)
+                ? (Configuration.UI_MODE_TYPE_NORMAL | Configuration.UI_MODE_NIGHT_YES)
+                : (Configuration.UI_MODE_TYPE_NORMAL | Configuration.UI_MODE_NIGHT_NO);
+        final int themeBits = android.content.pm.ActivityInfo.CONFIG_UI_MODE;
+        try {
+            Object thread = sThread;
+            if (thread == null) throw new IllegalStateException("no ActivityThread");
+            Configuration cfg = null;
+            try {
+                Object cc = get(thread, "mConfigurationController");
+                if (cc != null) {
+                    cfg = (Configuration) cc.getClass().getMethod("getConfiguration").invoke(cc);
+                }
+            } catch (Throwable ignored) {
+            }
+            sUiMode = target;
+            if (cfg == null) {
+                cfg = displayConfiguration();
+            } else {
+                cfg = new Configuration(cfg);
+                cfg.uiMode = target;
+                setFieldForce(Configuration.class, cfg, "seq", 0);
+            }
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            java.lang.reflect.Method hcc =
+                    at.getMethod("handleConfigurationChanged", Configuration.class, int.class);
+            hcc.invoke(thread, cfg, 0);
+            Object r = null;
+            Object activities = get(thread, "mActivities");
+            if (activities instanceof java.util.Map && sCurrentToken != null) {
+                r = ((java.util.Map<?, ?>) activities).get(sCurrentToken);
+            }
+            if (r == null) {
+                throw new IllegalStateException("no ActivityClientRecord for token");
+            }
+            Object ai = get(r, "activityInfo");
+            int handled = 0;
+            if (ai != null) {
+                try {
+                    java.lang.reflect.Method g = ai.getClass().getMethod("getRealConfigChanged");
+                    handled = (Integer) g.invoke(ai);
+                } catch (Throwable t) {
+                    System.out.println("ACOSLAUNCH MARK theme-getRealConfigChanged-failed "
+                            + unwrap(t));
+                }
+            }
+            boolean relaunch = (handled & themeBits) != themeBits;
+            String rung = relaunch ? "relaunch" : "config-change";
+            Object windowInfo = newWindowInfo();
+            if (relaunch) {
+                Class<?> merged = Class.forName("android.util.MergedConfiguration");
+                java.lang.reflect.Constructor<?> mergedCtor =
+                        merged.getConstructor(Configuration.class, Configuration.class);
+                mergedCtor.setAccessible(true);
+                Object mergedConfig = mergedCtor.newInstance(cfg, new Configuration());
+                Class<?> ctxCls =
+                        Class.forName("android.app.servertransaction.ClientTransaction");
+                Class<?> iatCls = Class.forName("android.app.IApplicationThread");
+                Class<?> relaunchCls =
+                        Class.forName("android.app.servertransaction.ActivityRelaunchItem");
+                Class<?> resumeCls =
+                        Class.forName("android.app.servertransaction.ResumeActivityItem");
+                Object tx = ctxCls.getMethod("obtain", iatCls, IBinder.class)
+                        .invoke(null, sClient, sCurrentToken);
+                int prevBits = rotationBitsStatic;
+                rotationBitsStatic = themeBits;
+                Object item;
+                try {
+                    item = obtainRelaunchItem(relaunchCls, sCurrentToken, mergedConfig,
+                            windowInfo);
+                } finally {
+                    rotationBitsStatic = prevBits;
+                }
+                Object resumeItem = obtainResume(resumeCls);
+                java.util.ArrayList<Object> callbacks = new java.util.ArrayList<Object>();
+                callbacks.add(item);
+                setPrivateField(ctxCls, tx, "mActivityCallbacks", callbacks);
+                setPrivateField(ctxCls, tx, "mLifecycleStateRequest", resumeItem);
+                setPrivateFieldIfPresent(ctxCls, tx, "mTransactionItems", callbacks);
+                scheduleLocal(tx);
+                rung = "ActivityRelaunchItem(ClientTransaction)";
+            } else {
+                java.lang.reflect.Method hac = findHandleActivityConfigChanged(at);
+                if (hac == null) {
+                    throw new IllegalStateException(
+                            "ActivityThread.handleActivityConfigurationChanged is absent from "
+                                    + "this image");
+                }
+                hac.setAccessible(true);
+                Configuration override = new Configuration();
+                override.setTo(new Configuration());
+                Object[] args = relaunchArgs(hac, r, override, windowInfo);
+                Class<?>[] params = hac.getParameterTypes();
+                for (int i = 0; i < params.length; i++) {
+                    if (params[i] == boolean.class) {
+                        args[i] = Boolean.TRUE;
+                    }
+                }
+                hac.invoke(thread, args);
+                rung = "handleActivityConfigurationChanged";
+            }
+            final boolean fRelaunch = relaunch;
+            final String fRung = rung;
+            final int fHandled = handled;
+            final String fTheme = "dark".equalsIgnoreCase(want) ? "dark" : "light";
+            new android.os.Handler(Looper.getMainLooper()).post(new Runnable() {
+                @Override
+                public void run() {
+                    finishTheme(fTheme, target, fRelaunch, fRung, fHandled);
+                }
+            });
+        } catch (Throwable t) {
+            System.out.println("ACOSLAUNCH MARK theme-failed theme=" + want + " " + unwrap(t));
+            t.printStackTrace(System.out);
+            System.out.flush();
+        }
+    }
+
     /** The image's window-info argument instance, or null when it has none. */
     static Object newWindowInfo() {
         for (String name : new String[]{"android.window.ActivityWindowInfo",
@@ -3045,6 +3206,14 @@ public final class LaunchMain {
                                 @Override
                                 public void run() {
                                     applyRotation(want);
+                                }
+                            });
+                        } else if (word.toUpperCase().startsWith("THEME")) {
+                            final String want = word.length() > 5 ? word.substring(5).trim() : "";
+                            main.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    applyTheme(want);
                                 }
                             });
                         } else if (word.toUpperCase().startsWith("WINDOW ")) {
@@ -6050,6 +6219,9 @@ public final class LaunchMain {
      */
     static String WM_INSETS = env("ACOSLAUNCH_WM_INSETS", "carve");
     static boolean REPORT_INSETS = "report".equalsIgnoreCase(WM_INSETS);
+    static int sUiMode = "dark".equalsIgnoreCase(env("ACOSLAUNCH_THEME", "light"))
+            ? (Configuration.UI_MODE_TYPE_NORMAL | Configuration.UI_MODE_NIGHT_YES)
+            : (Configuration.UI_MODE_TYPE_NORMAL | Configuration.UI_MODE_NIGHT_NO);
     /** Device pixels the app area occupies (`appWidth`/`appHeight`). */
     static int APP_W = PANEL_W;
     static int APP_H = REPORT_INSETS ? PANEL_H : PANEL_H - STATUS_INSET - NAV_INSET;
@@ -6086,6 +6258,7 @@ public final class LaunchMain {
         cfg.orientation = Configuration.ORIENTATION_PORTRAIT;
         cfg.fontScale = 1.0f;
         cfg.setLocales(android.os.LocaleList.forLanguageTags("en-US"));
+        cfg.uiMode = sUiMode;
         int layout = Configuration.SCREENLAYOUT_LAYOUTDIR_LTR
                 | Configuration.SCREENLAYOUT_SIZE_NORMAL
                 | Configuration.SCREENLAYOUT_LONG_YES;

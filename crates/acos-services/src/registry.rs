@@ -216,6 +216,7 @@ pub struct LiveHandles {
         std::sync::Arc<std::sync::Mutex<crate::capability_prompts::CapabilityPromptState>>,
     /// Host-backed File & Photo Picker registry (`content://com.acos.picker/...`).
     pub picker: std::sync::Arc<std::sync::Mutex<crate::picker_provider::PickerRegistry>>,
+    pub uimode: std::sync::Arc<std::sync::Mutex<crate::declared::UiModeState>>,
 }
 
 /// Install the standard ACOS service set on `host`.
@@ -360,7 +361,9 @@ pub fn install_with_handles_and_insets(
     // disagree), and it is published on the host so the `permissions` module
     // writes to the same table instead of a second one.
     let permissions = Arc::new(Mutex::new(crate::permissions::PermissionStore::new()));
+    let uimode = Arc::new(Mutex::new(crate::declared::UiModeState::new()));
     let mut atms_state = crate::atms::AtmsState::new();
+    atms_state.uimode = Some(Arc::clone(&uimode));
     atms_state.runtime_permissions = Some(Arc::clone(&permissions));
     atms_state.ams.runtime_permissions = Some(Arc::clone(&permissions));
     // MPROC5: ATMS publishes the foreground process tag here (`top_process`).
@@ -390,6 +393,7 @@ pub fn install_with_handles_and_insets(
         atms: Arc::clone(&atms),
         prompts: Arc::clone(&prompts),
         picker: Arc::clone(&picker),
+        uimode: Arc::clone(&uimode),
     };
     host.set_capability_prompts(Arc::clone(&prompts));
     host.set_picker_registry(Arc::clone(&picker));
@@ -489,7 +493,6 @@ pub fn install_with_handles_and_insets(
     let appops = Arc::new(Mutex::new(crate::declared::AppOpsState::new()));
     let permission = Arc::new(Mutex::new(crate::declared::PermissionState::new()));
     let users = Arc::new(Mutex::new(crate::declared::UserState::new()));
-    let uimode = Arc::new(Mutex::new(crate::declared::UiModeState::new()));
     let notification = Arc::new(Mutex::new(crate::declared::NotificationState::new()));
     let statusbar = Arc::new(Mutex::new(crate::declared::StatusBarState::new()));
     let connectivity = Arc::new(Mutex::new(crate::connectivity::ConnectivityState::new()));
@@ -798,8 +801,12 @@ pub fn install_with_handles_and_insets(
     host.register("user", "android.os.IUserManager", move |_w| {
         Box::new(crate::declared::UserService::new(Arc::clone(&users))) as Box<dyn ServiceObject>
     });
+    let uimode_wms = Arc::clone(&wms_state);
     host.register("uimode", "android.app.IUiModeManager", move |_w| {
-        Box::new(crate::declared::UiModeService::new(Arc::clone(&uimode))) as Box<dyn ServiceObject>
+        Box::new(
+            crate::declared::UiModeService::new(Arc::clone(&uimode))
+                .with_wms(Arc::clone(&uimode_wms)),
+        ) as Box<dyn ServiceObject>
     });
     // The runtime plays the system-UI role for toasts, so it needs the state.
     host.set_notification_state(Arc::clone(&notification));
