@@ -129,11 +129,32 @@ fn confined_parent(path: &Path) -> io::Result<(std::fs::File, std::ffi::CString)
     } else {
         parent
     };
-    let c_parent = CString::new(parent.as_os_str().as_bytes())
+    let root = match parent.parent() {
+        Some(root) if !root.as_os_str().is_empty() => root,
+        _ => Path::new("."),
+    };
+    let root_real = std::fs::canonicalize(root)?;
+    let parent_meta = std::fs::symlink_metadata(parent)?;
+    let open_parent = if parent_meta.file_type().is_symlink() {
+        let resolved = std::fs::canonicalize(parent)?;
+        if !resolved.starts_with(&root_real) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} is a symlink resolving outside the session root {}",
+                    parent.display(),
+                    root_real.display()
+                ),
+            ));
+        }
+        resolved
+    } else {
+        parent.to_path_buf()
+    };
+    let c_parent = CString::new(open_parent.as_os_str().as_bytes())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
     let c_leaf = CString::new(leaf.as_bytes())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
-    // SAFETY: open(2) on a NUL-terminated path; ownership moves into `dir`.
     let dir_fd = unsafe {
         libc::open(
             c_parent.as_ptr(),
@@ -143,16 +164,15 @@ fn confined_parent(path: &Path) -> io::Result<(std::fs::File, std::ffi::CString)
     if dir_fd < 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: `dir_fd` is a freshly opened descriptor this function owns.
     let dir = unsafe { std::fs::File::from_raw_fd(dir_fd) };
     let meta = dir.metadata()?;
     let uid = unsafe { libc::geteuid() };
-    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o022 != 0 {
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o002 != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
-                "{} is not a private directory owned by uid {uid}",
-                parent.display()
+                "{} is not a directory owned by uid {uid} and closed to other users",
+                open_parent.display()
             ),
         ));
     }
@@ -164,18 +184,16 @@ pub fn read_confined_file(path: &Path) -> io::Result<Vec<u8>> {
     use std::os::unix::io::{AsRawFd, FromRawFd};
 
     let (dir, c_leaf) = confined_parent(path)?;
-    // SAFETY: openat(2) relative to the directory descriptor held above.
     let fd = unsafe {
         libc::openat(
             dir.as_raw_fd(),
             c_leaf.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
         )
     };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: `fd` is a freshly opened descriptor this function owns.
     let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
     let meta = file.metadata()?;
     if !meta.is_file() {
@@ -200,19 +218,22 @@ pub fn write_confined_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::os::unix::io::{AsRawFd, FromRawFd};
 
     let (dir, c_leaf) = confined_parent(path)?;
-    // SAFETY: openat(2) relative to the directory descriptor held above.
     let fd = unsafe {
         libc::openat(
             dir.as_raw_fd(),
             c_leaf.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_WRONLY
+                | libc::O_CREAT
+                | libc::O_TRUNC
+                | libc::O_NOFOLLOW
+                | libc::O_CLOEXEC
+                | libc::O_NONBLOCK,
             0o600 as libc::c_uint,
         )
     };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: `fd` is a freshly opened descriptor this function owns.
     let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
     let meta = file.metadata()?;
     if !meta.is_file() {

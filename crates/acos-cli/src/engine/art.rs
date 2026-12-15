@@ -258,7 +258,10 @@ pub struct ArtSession {
     /// The first fatal log entry the guest's logd sink carried (a real crash
     /// signature), if any. Guest-asserted: an untrusted run never sees it.
     crash: Option<CrashRecord>,
-    pending_observation_crash: Option<CrashRecord>,
+    pending_observation_crash: Option<(u64, CrashRecord)>,
+    crash_reported_seq: u64,
+    observation_window_start_seq: u64,
+    process_packages: Vec<String>,
     /// The process group the session child leads (its pid).
     process_group: Option<i32>,
     /// SERVELEAK: the process group the **guest** leads, which `acos-art` puts in
@@ -748,6 +751,16 @@ fn read_apk_app_label(apk_path: &Path) -> Option<String> {
     } else {
         Some(trimmed.to_string())
     }
+}
+
+fn read_apk_package(apk_path: &Path) -> Option<String> {
+    if apk_path.as_os_str().is_empty() {
+        return None;
+    }
+    let apk = acos_apk::Apk::open(apk_path).ok()?;
+    let manifest = apk.manifest().ok()?;
+    let package = manifest.package.trim();
+    (!package.is_empty()).then(|| package.to_string())
 }
 
 /// One frame's PNG as an immutable on-disk artifact, not as retained bytes.
@@ -2016,9 +2029,34 @@ impl ArtSession {
         // must never classify this one (W55): a relaunch (`reset`, or a serve
         // relaunch after a death) reuses the directory, so the stale record is
         // removed before the new guest can die silently and inherit it.
-        let _ = std::fs::remove_file(crate::failure::session_exit_path(artifacts));
-        let _ = std::fs::remove_file(out.join("logd-final.jsonl"));
-        let _ = std::fs::remove_file(artifacts.join("logs").join("logcat.txt"));
+        for stale in [
+            crate::failure::session_exit_path(artifacts),
+            out.join("logd-final.jsonl"),
+            artifacts.join("logs").join("logcat.txt"),
+        ] {
+            match std::fs::remove_file(&stale) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(BackendError::Protocol {
+                        code: ErrorCode::ArtifactsInvalid,
+                        detail: format!(
+                            "cannot clear stale session artifact {}: {error}",
+                            stale.display()
+                        ),
+                        hint: Some(
+                            "The artifacts directory holds a previous guest's evidence that could                              not be cleared. Fix the path permissions or use a fresh artifacts                              directory; stale logs or exit records are never inherited silently."
+                                .to_string(),
+                        ),
+                        details: Some(serde_json::json!({
+                            "reason": "stale_cleanup_failed",
+                            "path": stale.display().to_string(),
+                            "os_error": error.raw_os_error(),
+                        })),
+                    });
+                }
+            }
+        }
         let timeout = Duration::from_secs(
             std::env::var("ACOS_ART_TIMEOUT_SECS")
                 .ok()
@@ -2386,6 +2424,17 @@ impl ArtSession {
         });
 
         let app_label = read_apk_app_label(apk);
+        let mut process_packages = Vec::new();
+        if let Some(package) = read_apk_package(apk) {
+            process_packages.push(package);
+        }
+        for extra in extra_apks {
+            if let Some(package) = read_apk_package(extra) {
+                if !process_packages.contains(&package) {
+                    process_packages.push(package);
+                }
+            }
+        }
         let mut session = ArtSession {
             child: Some(child),
             stdin,
@@ -2419,6 +2468,9 @@ impl ArtSession {
             live_logcat_mirror: None,
             crash: None,
             pending_observation_crash: None,
+            crash_reported_seq: 0,
+            observation_window_start_seq: 0,
+            process_packages,
             process_group: Some(_pid as i32),
             guest_group: None,
             launcher_pid: Some(_pid as i32),
@@ -2571,6 +2623,9 @@ impl ArtSession {
         }
         if let Some(package) = ready.get("package").and_then(|v| v.as_str()) {
             session.package = package.to_string();
+            if !package.is_empty() && !session.process_packages.iter().any(|p| p == package) {
+                session.process_packages.push(package.to_string());
+            }
         }
         if let Some(activity) = ready.get("activity").and_then(|v| v.as_str()) {
             session.activity = Some(activity.to_string());
@@ -6326,7 +6381,18 @@ impl SessionBackend for ArtSession {
     }
 
     fn observation_crash(&mut self) -> Option<CrashRecord> {
-        self.pending_observation_crash.take()
+        let previous_start = self.observation_window_start_seq;
+        let high = self
+            .logs_total_raw
+            .saturating_add(self.log_offset);
+        self.observation_window_start_seq = self.observation_window_start_seq.max(high);
+        if let Some((seq, record)) = self.pending_observation_crash.take() {
+            if seq > previous_start && seq > self.crash_reported_seq {
+                self.crash_reported_seq = seq;
+                return Some(record);
+            }
+        }
+        None
     }
 
     /// Read the guest's own logd snapshot and map it to protocol log records.
@@ -6347,11 +6413,18 @@ impl SessionBackend for ArtSession {
             .get("live_logcat_mirror")
             .and_then(serde_json::Value::as_str)
             .map(PathBuf::from);
-        if let Some((_, record)) = fatal_log(&reply, &self.package, since, self.log_offset) {
+        if let Some((seq, record)) = fatal_log(
+            &reply,
+            &self.process_packages,
+            since,
+            self.log_offset,
+        ) {
             if self.crash.is_none() {
                 self.crash = Some(record.clone());
             }
-            self.pending_observation_crash = Some(record);
+            if seq > self.crash_reported_seq && seq > self.observation_window_start_seq {
+                self.pending_observation_crash = Some((seq, record));
+            }
         }
         // `since` and the returned `seq` are both absolute (guest ordinal +
         // `log_offset`), so a cursor from before a reset stays meaningful.
@@ -6712,6 +6785,8 @@ impl SessionBackend for ArtSession {
         let start_ms = relaunch_started.elapsed().as_millis() as u64;
         fresh.seq_offset = offset;
         fresh.log_offset = log_offset;
+        fresh.crash_reported_seq = log_offset;
+        fresh.observation_window_start_seq = log_offset;
         fresh.zygote_previous_child_pid = zygote_previous_child_pid;
         fresh.relaunch_retry = retry_info;
         // Session-level cost accounting spans the relaunch.
@@ -7479,7 +7554,7 @@ fn parse_guest_crash_record(message: &str) -> Option<(CrashRecord, Option<String
 
 fn fatal_log(
     reply: &serde_json::Value,
-    package: &str,
+    packages: &[String],
     since: u64,
     log_offset: u64,
 ) -> Option<(u64, CrashRecord)> {
@@ -7494,35 +7569,34 @@ fn fatal_log(
         if seq <= since {
             continue;
         }
-        let prio = entry.get("prio").and_then(|v| v.as_i64()).unwrap_or(4);
         let tag = entry.get("tag").and_then(|v| v.as_str()).unwrap_or("");
         let message = entry.get("message").and_then(|v| v.as_str()).unwrap_or("");
-        let (record, process) = if tag == "AndroidRuntime" {
-            match parse_fatal_exception(message) {
-                Some(found) => found,
-                None => continue,
+        let (record, process) = match tag {
+            "AndroidRuntime" => {
+                let Some((record, Some(process))) = parse_fatal_exception(message) else {
+                    continue;
+                };
+                (record, Some(process))
             }
-        } else if let Some(found) = parse_guest_crash_record(message) {
-            found
-        } else if prio >= 7 || tag == "art_aborter" || tag == "abort_message" {
-            (
+            "System.out" | "System.err" => {
+                let Some(found) = parse_guest_crash_record(message) else {
+                    continue;
+                };
+                found
+            }
+            "art_aborter" | "abort_message" => (
                 CrashRecord {
-                    exception: if tag.is_empty() {
-                        "FATAL".to_string()
-                    } else {
-                        tag.to_string()
-                    },
+                    exception: tag.to_string(),
                     message: message.to_string(),
                     stack: Vec::new(),
                     fatal: true,
                 },
                 None,
-            )
-        } else {
-            continue;
+            ),
+            _ => continue,
         };
         if let Some(pkg) = process.as_deref() {
-            if !package.is_empty() && pkg != package {
+            if !packages.iter().any(|installed| installed == pkg) {
                 continue;
             }
         }
@@ -9217,14 +9291,14 @@ pub(crate) mod tests {
             {"prio": 6, "tag": "RippleDrawable", "message": "STYLE_PATTERNED not supported"},
             {"prio": 6, "tag": "OpenGLRenderer", "message": "Failed to initialize"}
         ]});
-        assert!(fatal_log(&benign, "dev.acos.app", 0, 0).is_none());
-        assert!(fatal_log(&serde_json::json!({"entries": []}), "dev.acos.app", 0, 0).is_none());
+        assert!(fatal_log(&benign, &["dev.acos.app".to_string()], 0, 0).is_none());
+        assert!(fatal_log(&serde_json::json!({"entries": []}), &["dev.acos.app".to_string()], 0, 0).is_none());
 
         let check = serde_json::json!({"total": 1, "entries": [
             {"prio": 4, "tag": "art", "message": "Check failed: not fatal text"}
         ]});
         assert!(
-            fatal_log(&check, "dev.acos.app", 0, 0).is_none(),
+            fatal_log(&check, &["dev.acos.app".to_string()], 0, 0).is_none(),
             "low-priority Check failed text must not be a crash"
         );
 
@@ -9232,34 +9306,65 @@ pub(crate) mod tests {
             {"prio": 3, "tag": "art", "message": "start"},
             {"prio": 7, "tag": "art_aborter", "message": "Check failed: x"}
         ]});
-        let (seq, crash) = fatal_log(&art, "dev.acos.app", 0, 0).expect("a prio-7 entry is fatal");
+        let (seq, crash) = fatal_log(&art, &["dev.acos.app".to_string()], 0, 0).expect("an ART abort entry is fatal");
         assert_eq!(seq, 2);
         assert_eq!(crash.exception, "art_aborter");
         assert!(crash.fatal);
+
+        let arbitrary_priority = serde_json::json!({"total": 1, "entries": [
+            {"prio": 7, "tag": "SomeAppTag", "message": "Check failed: not Art or AndroidRuntime"}
+        ]});
+        assert!(
+            fatal_log(&arbitrary_priority, &["dev.acos.app".to_string()], 0, 0).is_none(),
+            "arbitrary priority-7 entries must not be a crash"
+        );
+
+        let no_process = serde_json::json!({"total": 1, "entries": [
+            {"prio": 6, "tag": "AndroidRuntime",
+             "message": "FATAL EXCEPTION: main\njava.lang.IllegalStateException: boom"}
+        ]});
+        assert!(
+            fatal_log(&no_process, &["dev.acos.app".to_string()], 0, 0).is_none(),
+            "AndroidRuntime FATAL EXCEPTION without Process is not this app's crash"
+        );
 
         let jvm = serde_json::json!({"total": 1, "entries": [
             {"prio": 6, "tag": "AndroidRuntime",
              "message": "FATAL EXCEPTION: main\nProcess: dev.acos.app, PID: 7\njava.lang.IllegalStateException: boom\n\tat dev.acos.app.Main.run(Main.java:10)\n\tat android.os.Handler.handleCallback(Handler.java:958)"}
         ]});
-        let (seq, crash) = fatal_log(&jvm, "dev.acos.app", 0, 0).expect("FATAL EXCEPTION is a crash");
+        let (seq, crash) = fatal_log(&jvm, &["dev.acos.app".to_string()], 0, 0).expect("FATAL EXCEPTION is a crash");
         assert_eq!(seq, 1);
         assert_eq!(crash.exception, "java.lang.IllegalStateException");
         assert_eq!(crash.message, "boom");
         assert_eq!(crash.stack.len(), 2);
         assert_eq!(crash.stack[0], "dev.acos.app.Main.run(Main.java:10)");
         assert!(
-            fatal_log(&jvm, "other.pkg", 0, 0).is_none(),
+            fatal_log(&jvm, &["other.pkg".to_string()], 0, 0).is_none(),
             "another process's crash is not this process's crash"
         );
+        let secondary = serde_json::json!({"total": 1, "entries": [
+            {"prio": 6, "tag": "AndroidRuntime",
+             "message": "FATAL EXCEPTION: main\nProcess: dev.acos.secondary, PID: 8\njava.lang.IllegalStateException: secondary boom"}
+        ]});
         assert!(
-            fatal_log(&jvm, "dev.acos.app", 1, 0).is_none(),
+            fatal_log(
+                &secondary,
+                &["dev.acos.app".to_string(), "dev.acos.secondary".to_string()],
+                0,
+                0
+            )
+            .is_some(),
+            "the secondary process's package is a session process"
+        );
+        assert!(
+            fatal_log(&jvm, &["dev.acos.app".to_string()], 1, 0).is_none(),
             "an already consumed fatal entry is outside this observation window"
         );
         let guest = serde_json::json!({"total": 1, "entries": [
             {"prio": 6, "tag": "System.out",
              "message": "ACOSLAUNCH {\"outcome\":\"crash\",\"code\":\"LOOPER_THREW\",\"exception\":\"java.lang.RuntimeException\",\"message\":\"boom\",\"stack\":[\"a.B.c(B.java:1)\"]}"}
         ]});
-        let (_, crash) = fatal_log(&guest, "dev.acos.app", 0, 0).expect("LOOPER_THREW is a crash");
+        let (_, crash) = fatal_log(&guest, &["dev.acos.app".to_string()], 0, 0).expect("LOOPER_THREW is a crash");
         assert_eq!(crash.exception, "java.lang.RuntimeException");
         assert_eq!(crash.stack, vec!["a.B.c(B.java:1)".to_string()]);
     }
@@ -9545,6 +9650,24 @@ pub(crate) mod tests {
         );
         // Closing it is still clean (idempotent), so the daemon can drop it.
         let _ = session.close();
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_cleanup_failure_is_refused() {
+        let dir = scratch_dir("stale-cleanup-fails");
+        std::fs::create_dir_all(dir.join("art-frames/logd-final.jsonl")).unwrap();
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        let _art_bin_guard = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", "/bin/true");
+        let error = ArtSession::start(&apk, &dir)
+            .expect_err("a stale dump that cannot be cleared must refuse the session")
+            .to_protocol_error();
+        assert_eq!(error.code, ErrorCode::ArtifactsInvalid);
+        let details = error.details.expect("details");
+        assert_eq!(details["reason"], serde_json::json!("stale_cleanup_failed"));
         std::env::remove_var("ACOS_ART_BIN");
         let _ = std::fs::remove_dir_all(&dir);
     }
