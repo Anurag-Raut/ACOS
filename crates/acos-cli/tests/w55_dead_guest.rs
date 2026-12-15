@@ -270,12 +270,7 @@ fn a_dead_guest_never_serves_a_cached_frame() {
     assert_eq!(tap["result"], Value::Null, "no cached result on death");
 
     // Every verb now refuses: no stale tree, no stale status frame.
-    for tool in [
-        "acos_observe_tree",
-        "acos_status",
-        "acos_logs",
-        "acos_assert",
-    ] {
+    for tool in ["acos_observe_tree", "acos_status", "acos_assert"] {
         let args = if tool == "acos_assert" {
             json!({"base": b, "id": "count", "expect": first})
         } else {
@@ -318,6 +313,15 @@ fn a_dead_guest_never_serves_a_cached_frame() {
             "{tool}: {details:#?}"
         );
     }
+
+    let dead_logs = conn.call("acos_logs", json!({"base": b, "all": true}));
+    assert_eq!(dead_logs["ok"], json!(true), "{dead_logs:#?}");
+    assert_eq!(dead_logs["result"]["live"], json!(false));
+    assert_eq!(dead_logs["result"]["crash"], Value::Null);
+    let logs = dead_logs["result"]["logs"].as_array().cloned().unwrap_or_default();
+    assert_eq!(logs.len(), 1, "{dead_logs:#?}");
+    assert_eq!(logs[0]["tag"], json!("AcosTest"));
+    assert_eq!(logs[0]["message"], json!("onCreate"));
 
     // `session_list` reports the session as dead, with its exit facts, and no
     // live frame sequence (the cached one was discarded).

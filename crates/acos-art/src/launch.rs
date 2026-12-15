@@ -4514,6 +4514,50 @@ fn guest_crash_detail(guest_crash: Option<&str>) -> Option<serde_json::Value> {
     serde_json::from_str::<serde_json::Value>(json).ok()
 }
 
+fn guest_exit_reply(
+    cmd: &str,
+    error: String,
+    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    status: Option<&std::process::ExitStatus>,
+    extra: serde_json::Value,
+) -> serde_json::Value {
+    let crash = probe_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .guest_launch
+        .clone();
+    let detail = guest_crash_detail(crash.as_deref());
+    let raw_exit = status.and_then(|s| s.code());
+    let mut signal = status.and_then(|s| s.signal());
+    let mut exit = raw_exit;
+    if signal.is_none() {
+        if let Some(code) = raw_exit {
+            if (129..=192).contains(&code) {
+                signal = Some(code - 128);
+                exit = None;
+            }
+        }
+    }
+    let mut reply = serde_json::json!({
+        "ok": false,
+        "cmd": cmd,
+        "code": "GUEST_EXITED",
+        "error": error,
+        "guest_exit": exit,
+        "guest_signal": signal,
+        "guest_crash": crash,
+        "guest_crash_detail": detail,
+    });
+    if let (Some(map), serde_json::Value::Object(extra)) =
+        (reply.as_object_mut(), extra)
+    {
+        for (key, value) in extra {
+            map.insert(key, value);
+        }
+    }
+    reply
+}
+
 /// Last `limit` logd entries, as `prio/tag/message` strings (oldest first).
 fn logd_tail(logs: &[crate::LogEntry], limit: usize) -> Vec<String> {
     let start = logs.len().saturating_sub(limit);
@@ -9637,11 +9681,13 @@ fn interactive_serve(
     // sample, and C1 has stored at least one buffer. Ready means all three.
     loop {
         if let Some(status) = child.try_wait()? {
-            let reply = serde_json::json!({
-                "ok": false, "cmd": "ready", "code": "GUEST_EXITED",
-                "error": format!("the guest ended before its first live frame (status {status})"),
-                "capture_source": CAPTURE_SOURCE,
-            });
+            let reply = guest_exit_reply(
+                "ready",
+                format!("the guest ended before its first live frame (status {status})"),
+                probe_state,
+                Some(&status),
+                serde_json::json!({"capture_source": CAPTURE_SOURCE}),
+            );
             protocol_write(&reply);
             evidence.push(reply);
             write_session_evidence(out, &evidence);
@@ -9972,13 +10018,16 @@ fn interactive_serve(
                     }
                 }
                 let status = child.try_wait()?;
-                let reply = serde_json::json!({
-                    "ok": false, "cmd": "session", "code": "GUEST_EXITED",
-                    "error": match &status {
+                let reply = guest_exit_reply(
+                    "session",
+                    match &status {
                         Some(status) => format!("the guest ended while the session was idle (status {status})"),
                         None => "the guest ended while the session was idle".to_string(),
                     },
-                });
+                    probe_state,
+                    status.as_ref(),
+                    serde_json::json!({}),
+                );
                 protocol_write(&reply);
                 evidence.push(reply);
                 write_session_evidence(out, &evidence);
@@ -10137,10 +10186,13 @@ fn interactive_serve(
                             continue;
                         }
                         FastTreeEnd::GuestExited(status) => {
-                            let reply = serde_json::json!({
-                                "ok": false, "cmd": "tree", "code": "GUEST_EXITED",
-                                "error": format!("the guest ended while binding the tree (status {status})"),
-                            });
+                            let reply = guest_exit_reply(
+                                "tree",
+                                format!("the guest ended while binding the tree (status {status})"),
+                                probe_state,
+                                Some(&status),
+                                serde_json::json!({}),
+                            );
                             protocol_write(&reply);
                             evidence.push(reply);
                             write_session_evidence(out, &evidence);
@@ -10211,10 +10263,13 @@ fn interactive_serve(
                             }
                         },
                         SettleEnd::GuestExited(status) => {
-                            let reply = serde_json::json!({
-                                "ok": false, "cmd": "tree", "code": "GUEST_EXITED",
-                                "error": format!("the guest ended while binding the tree (status {status})"),
-                            });
+                            let reply = guest_exit_reply(
+                                "tree",
+                                format!("the guest ended while binding the tree (status {status})"),
+                                probe_state,
+                                Some(&status),
+                                serde_json::json!({}),
+                            );
                             protocol_write(&reply);
                             evidence.push(reply);
                             write_session_evidence(out, &evidence);
@@ -10974,10 +11029,13 @@ fn interactive_serve(
                         }
                     }
                     if let Ok(Some(status)) = child.try_wait() {
-                        let reply = serde_json::json!({
-                            "ok": false, "cmd": cmd, "code": "GUEST_EXITED",
-                            "error": format!("the guest exited before it published a rotated probe: {status}"),
-                        });
+                        let reply = guest_exit_reply(
+                            cmd,
+                            format!("the guest exited before it published a rotated probe: {status}"),
+                            probe_state,
+                            Some(&status),
+                            serde_json::json!({}),
+                        );
                         protocol_write(&reply);
                         evidence.push(reply);
                         replied = true;
@@ -11380,14 +11438,15 @@ fn interactive_serve(
                                         }
                                     }
                                     if let Ok(Some(status)) = child.try_wait() {
-                                        exited = Some(serde_json::json!({
-                                            "ok": false,
-                                            "cmd": "services",
-                                            "code": "GUEST_EXITED",
-                                            "error": format!(
+                                        exited = Some(guest_exit_reply(
+                                            "services",
+                                            format!(
                                                 "the guest exited before it published a probe after GuestCommand::Window: {status}"
                                             ),
-                                        }));
+                                            probe_state,
+                                            Some(&status),
+                                            serde_json::json!({}),
+                                        ));
                                         break;
                                     }
                                     std::thread::sleep(Duration::from_millis(10));
@@ -11923,13 +11982,17 @@ fn interactive_serve(
                             evidence.push(reply);
                             continue;
                         }
-                        let reply = serde_json::json!({
-                            "ok": false, "cmd": cmd, "code": "GUEST_EXITED",
-                            "error": format!(
+                        let reply = guest_exit_reply(
+                            cmd,
+                            format!(
                                 "the guest ended after the gesture without a settled frame (status {status})"
                             ),
-                            "gesture": {"seqs": injected.seqs, "token": format!("{:#x}", injected.token.0)},
-                        });
+                            probe_state,
+                            Some(&status),
+                            serde_json::json!({
+                                "gesture": {"seqs": injected.seqs, "token": format!("{:#x}", injected.token.0)},
+                            }),
+                        );
                         protocol_write(&reply);
                         evidence.push(reply);
                         write_session_evidence(out, &evidence);
