@@ -249,6 +249,7 @@ fn inspect(args: InspectArgs) -> ExitCode {
                 wall_ms: started.elapsed().as_millis(),
             };
             if args.json {
+                let result = bounded_inspect_result(result);
                 let envelope = Envelope {
                     request_id,
                     ok: true,
@@ -257,7 +258,7 @@ fn inspect(args: InspectArgs) -> ExitCode {
                     fidelity: FIDELITY,
                     capabilities_used: vec!["apk.inspect"],
                     error: None,
-                    result: Some(result.clone()),
+                    result: Some(result),
                     metrics,
                 };
                 print_json(&envelope);
@@ -775,6 +776,118 @@ pub(crate) fn print_json<T: Serialize>(envelope: &T) {
     }
 }
 
+fn cli_cache_root() -> PathBuf {
+    std::env::var_os("ACOS_ARTIFACTS_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|home| !home.is_empty())
+                .map(|home| PathBuf::from(home).join(".cache/acos"))
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join("acos"))
+}
+
+fn safe_reply_id(id: &str) -> String {
+    let safe: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe.is_empty() {
+        "cli".to_string()
+    } else {
+        safe
+    }
+}
+
+fn reply_artifacts_dir(value: &Value, session: &str) -> PathBuf {
+    let result = value.get("result");
+    if let Some(dir) = result
+        .and_then(|result| result.get("artifacts_dir"))
+        .and_then(Value::as_str)
+    {
+        return PathBuf::from(dir);
+    }
+    if let Some(tree_path) = result
+        .and_then(|result| result.get("tree_path"))
+        .and_then(Value::as_str)
+    {
+        let path = std::path::Path::new(tree_path);
+        if let Some(tree_dir) = path.parent() {
+            if tree_dir.file_name().and_then(|name| name.to_str()) == Some("tree") {
+                if let Some(artifacts) = tree_dir.parent() {
+                    return artifacts.to_path_buf();
+                }
+            }
+        }
+        if let Some(parent) = path.parent() {
+            return parent.to_path_buf();
+        }
+    }
+    cli_cache_root()
+        .join("sessions")
+        .join(safe_reply_id(session))
+}
+
+fn write_inspect_full_result(result: &Value) -> std::io::Result<PathBuf> {
+    let dir = cli_cache_root().join("inspect");
+    std::fs::create_dir_all(&dir)?;
+    let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+    let package = result
+        .get("package")
+        .and_then(Value::as_str)
+        .unwrap_or("apk");
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let path = dir.join(format!(
+        "{}-{}-{nanos}.json",
+        safe_reply_id(package),
+        std::process::id()
+    ));
+    std::fs::write(
+        &path,
+        serde_json::to_vec_pretty(result).map_err(std::io::Error::other)?,
+    )?;
+    Ok(path)
+}
+
+fn bounded_inspect_result(result: Value) -> Value {
+    let pretty_len = serde_json::to_string_pretty(&result)
+        .map(|text| text.len())
+        .unwrap_or(0);
+    if pretty_len <= acos_protocol::reply::MAX_REPLY_BYTES {
+        return result;
+    }
+    let mut summary = acos_protocol::reply::inspect_summary(&result)
+        .map(Value::Object)
+        .unwrap_or_else(|| json!({}));
+    if let Some(object) = summary.as_object_mut() {
+        object.insert("reply_capped".into(), json!(true));
+        object.insert(
+            "cap_bytes".into(),
+            json!(acos_protocol::reply::MAX_REPLY_BYTES),
+        );
+        object.insert(
+            "note".into(),
+            json!(
+                "the full inspect result exceeded the reply cap; the scalar summary is inline and the full JSON is at full_result_path"
+            ),
+        );
+    }
+    match write_inspect_full_result(&result) {
+        Ok(path) => summary["full_result_path"] = json!(path.display().to_string()),
+        Err(error) => summary["full_result_error"] = json!(error.to_string()),
+    }
+    summary
+}
+
 /// REL3C: the CLI's `--json` output uses exactly the MCP reply rule.
 ///
 /// A tree-bearing reply is compacted to the visible `text`/`content_desc` nodes
@@ -798,13 +911,8 @@ fn prepare_reply<T: Serialize>(envelope: &T) -> Value {
         .and_then(Value::as_str)
         .or_else(|| value.pointer("/result/session_id").and_then(Value::as_str))
         .unwrap_or("cli");
-    let safe: String = session
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-        .collect();
-    let root = std::env::var_os("ACOS_ARTIFACTS_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("out"));
+    let safe = safe_reply_id(session);
+    let artifacts_dir = reply_artifacts_dir(&value, session);
     let full = value
         .pointer("/result/full_tree")
         .and_then(Value::as_bool)
@@ -823,12 +931,8 @@ fn prepare_reply<T: Serialize>(envelope: &T) -> Value {
     let opts = acos_protocol::reply::TreeShapeOptions {
         cursor,
         full,
-        artifacts_dir: Some(root.join("sessions").join(if safe.is_empty() {
-            "cli".to_string()
-        } else {
-            safe
-        })),
-        session: Some(session.to_string()),
+        artifacts_dir: Some(artifacts_dir),
+        session: Some(safe),
         max_nodes,
         ..acos_protocol::reply::TreeShapeOptions::default()
     };
@@ -1013,6 +1117,30 @@ fn print_text(result: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reply_artifacts_dir_stays_in_the_session_directory_not_the_caller_cwd() {
+        let with_artifacts = json!({
+            "result": {
+                "artifacts_dir": "/run/user/1000/acos/art-sessions/sess-1",
+                "tree_path": "/run/user/1000/acos/art-sessions/sess-1/tree/4.json"
+            }
+        });
+        assert_eq!(
+            reply_artifacts_dir(&with_artifacts, "sess-1"),
+            PathBuf::from("/run/user/1000/acos/art-sessions/sess-1")
+        );
+        let tree_only = json!({
+            "result": {"tree_path": "/run/user/1000/acos/art-sessions/sess-2/tree/7.json"}
+        });
+        assert_eq!(
+            reply_artifacts_dir(&tree_only, "sess-2"),
+            PathBuf::from("/run/user/1000/acos/art-sessions/sess-2")
+        );
+        let fallback = reply_artifacts_dir(&json!({"result": {}}), "sess-3");
+        assert!(!fallback.starts_with(std::env::current_dir().unwrap().join("out")));
+        assert!(fallback.ends_with("sessions/sess-3"));
+    }
 
     #[test]
     fn prepare_reply_strips_internal_tree_markers() {

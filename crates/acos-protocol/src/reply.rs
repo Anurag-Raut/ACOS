@@ -1156,6 +1156,56 @@ fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
     index
 }
 
+/// The scalar summary an `inspect` result keeps when its detail lists are
+/// dropped by the reply cap.
+///
+/// Returns `None` for every other result shape. The keys are exactly the facts
+/// an agent needs before opening the full JSON: which APK, which package and
+/// version, how many activities and which launcher, the ABIs, the SDK range and
+/// the file size.
+#[must_use]
+pub fn inspect_summary(result: &Value) -> Option<Map<String, Value>> {
+    if result.get("apk_size_bytes").is_none() || result.get("components").is_none() {
+        return None;
+    }
+    let mut summary = Map::new();
+    for key in [
+        "apk_path",
+        "package",
+        "version_name",
+        "version_code",
+        "min_sdk",
+        "target_sdk",
+        "apk_size_bytes",
+        "launcher_activity",
+        "native_abis",
+    ] {
+        if let Some(value) = result.get(key) {
+            summary.insert(key.to_string(), value.clone());
+        }
+    }
+    if let Some(version) = result.get("version_name") {
+        summary.insert("version".to_string(), version.clone());
+    }
+    if let Some(components) = result.get("components").and_then(Value::as_object) {
+        let counts: Map<String, Value> = ["activities", "services", "receivers", "providers"]
+            .into_iter()
+            .map(|kind| {
+                let count = components
+                    .get(kind)
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                (kind.to_string(), json!(count))
+            })
+            .collect();
+        if let Some(activities) = counts.get("activities") {
+            summary.insert("activities_count".to_string(), activities.clone());
+        }
+        summary.insert("component_counts".to_string(), Value::Object(counts));
+    }
+    Some(summary)
+}
+
 /// The `result` object that replaces an oversized one: the artifact pointers
 /// plus a bounded *diagnosis* (outcome, failing step, provenance).
 ///
@@ -1164,19 +1214,15 @@ fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
 /// branches on, and they are bounded by construction: they are scalars and two
 /// small maps taken out of the verdict, never the tree, the step list or the
 /// log.
-fn capped_result_pointer(
-    result: &Value,
-    max_bytes: usize,
-    measure: fn(&Value) -> usize,
-) -> Value {
+fn capped_result_pointer(result: &Value, max_bytes: usize, measure: fn(&Value) -> usize) -> Value {
     let mut replacement = Map::new();
     replacement.insert("reply_capped".into(), Value::Bool(true));
     replacement.insert("cap_bytes".into(), json!(max_bytes));
     replacement.insert(
         "note".into(),
         Value::String(
-            "this result was larger than the reply cap; only the bulk (tree, steps, logs) \
-             was dropped and the full evidence is in the artifacts paths named here"
+            "this result was larger than the reply cap; the bulk (tree, steps, logs) was \
+             dropped, and the summary scalars plus artifact/capture paths are kept inline"
                 .to_string(),
         ),
     );
@@ -1186,12 +1232,31 @@ fn capped_result_pointer(
         "tree_path",
         "verdict_path",
         "artifacts_dir",
+        "log_path",
+        "session_exit_path",
+        "full_result_path",
+        "apk_path",
         "session_id",
         "frame_seq",
         "tree_node_count",
     ] {
         if let Some(value) = result.get(key) {
             replacement.insert(key.to_string(), value.clone());
+        }
+    }
+
+    if let Some(summary) = inspect_summary(result) {
+        for (key, value) in summary {
+            replacement.insert(key, value);
+        }
+    }
+
+    let verdict = result.get("verdict");
+    for key in ["captures", "evidence"] {
+        if let Some(value) = result.get(key).or_else(|| verdict.and_then(|v| v.get(key))) {
+            if measure(value) <= 2048 {
+                replacement.insert(key.to_string(), value.clone());
+            }
         }
     }
 
@@ -2179,9 +2244,7 @@ mod tests {
     /// produced this", not only "read the file".
     #[test]
     fn a_capped_verify_reply_keeps_the_outcome_failing_step_and_provenance() {
-        let step = |index: usize, kind: &str, status: &str| {
-            json!({"index": index, "step": kind, "status": status, "duration_ms": 1})
-        };
+        let step = |index: usize, kind: &str, status: &str| json!({"index": index, "step": kind, "status": status, "duration_ms": 1});
         let mut steps = vec![
             step(0, "launch", "pass"),
             step(1, "tap", "pass"),
@@ -2528,5 +2591,93 @@ mod tests {
             Some(&Value::Null)
         );
     }
-}
 
+    fn inspect_like_result() -> Value {
+        json!({
+            "apk_path": "/tmp/large.apk",
+            "package": "com.example.large",
+            "version_name": "1.2.3",
+            "version_code": 42,
+            "min_sdk": 24,
+            "target_sdk": 34,
+            "apk_size_bytes": 12345678,
+            "launcher_activity": "com.example.large/.Main",
+            "native_abis": ["x86_64"],
+            "components": {
+                "activities": [{"name": "A"}, {"name": "B"}],
+                "services": [{"name": "S"}],
+                "receivers": [],
+                "providers": [{"name": "P"}]
+            },
+            "dex_files": (0..400).map(|i| json!({"name": format!("classes{i}.dex"), "size": 1000})).collect::<Vec<_>>(),
+            "native_libs": [{"abi": "x86_64", "name": "libx.so", "size": 2}],
+            "permissions": [{"name": "android.permission.INTERNET", "max_sdk": null}],
+        })
+    }
+
+    #[test]
+    fn inspect_summary_keeps_the_scalars_an_agent_acts_on() {
+        let summary = inspect_summary(&inspect_like_result()).expect("inspect summary");
+        assert_eq!(summary["package"], json!("com.example.large"));
+        assert_eq!(summary["version"], json!("1.2.3"));
+        assert_eq!(summary["version_name"], json!("1.2.3"));
+        assert_eq!(summary["activities_count"], json!(2));
+        assert_eq!(summary["component_counts"]["services"], json!(1));
+        assert_eq!(
+            summary["launcher_activity"],
+            json!("com.example.large/.Main")
+        );
+        assert_eq!(summary["native_abis"], json!(["x86_64"]));
+        assert_eq!(summary["min_sdk"], json!(24));
+        assert_eq!(summary["target_sdk"], json!(34));
+        assert_eq!(summary["apk_size_bytes"], json!(12345678));
+        assert!(inspect_summary(&json!({"package": "x"})).is_none());
+    }
+
+    #[test]
+    fn a_capped_inspect_reply_keeps_its_summary_and_artifact_path_inline() {
+        let mut value = json!({"result": inspect_like_result()});
+        let before = serialized_len(&value);
+        assert!(before > 2 * 1024);
+        assert!(enforce_cap(&mut value, 2 * 1024) > 0);
+        let result = value["result"].as_object().expect("result");
+        assert_eq!(result["reply_capped"], json!(true));
+        assert_eq!(result["package"], json!("com.example.large"));
+        assert_eq!(result["version"], json!("1.2.3"));
+        assert_eq!(result["activities_count"], json!(2));
+        assert_eq!(
+            result["launcher_activity"],
+            json!("com.example.large/.Main")
+        );
+        assert_eq!(result["native_abis"], json!(["x86_64"]));
+        assert!(result.get("dex_files").is_none());
+    }
+
+    #[test]
+    fn a_capped_verify_reply_keeps_capture_and_evidence_paths_inline() {
+        let mut value = json!({"result": {
+            "artifacts_dir": "/tmp/out-c5",
+            "verdict_path": "/tmp/out-c5/verdict.json",
+            "verdict": {
+                "status": "pass",
+                "captures": {"shot0": "frames/2-shot0.png"},
+                "evidence": {
+                    "artifacts": "/tmp/out-c5",
+                    "verdict": "/tmp/out-c5/verdict.json",
+                    "engine_report": "/tmp/out-c5/engine.json"
+                },
+                "steps": (0..500).map(|i| json!({"index": i, "status": "pass", "message": "x".repeat(100)})).collect::<Vec<_>>()
+            }
+        }});
+        assert!(enforce_cap(&mut value, 4 * 1024) > 0);
+        let result = value["result"].as_object().expect("result");
+        assert_eq!(result["reply_capped"], json!(true));
+        assert_eq!(result["captures"]["shot0"], json!("frames/2-shot0.png"));
+        assert_eq!(
+            result["evidence"]["verdict"],
+            json!("/tmp/out-c5/verdict.json")
+        );
+        assert_eq!(result["artifacts_dir"], json!("/tmp/out-c5"));
+        assert_eq!(result["verdict_path"], json!("/tmp/out-c5/verdict.json"));
+    }
+}
