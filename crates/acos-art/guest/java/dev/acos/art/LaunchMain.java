@@ -1073,7 +1073,8 @@ public final class LaunchMain {
             if (v instanceof ViewGroup) {
                 ViewGroup g = (ViewGroup) v;
                 for (int i = 0; i < g.getChildCount(); i++) {
-                    walkViews(g.getChildAt(i), depth + 1, tree);
+                    View child = ViewChildren.childAt(g, i);
+                    if (child != null) walkViews(child, depth + 1, tree);
                 }
             }
         } catch (Throwable ignored) {
@@ -1503,7 +1504,10 @@ public final class LaunchMain {
             ViewGroup g = (ViewGroup) v;
             try {
                 int n = g.getChildCount();
-                for (int i = 0; i < n; i++) checkViewAnimations(g.getChildAt(i), s);
+                for (int i = 0; i < n; i++) {
+                    View child = ViewChildren.childAt(g, i);
+                    if (child != null) checkViewAnimations(child, s);
+                }
             } catch (Throwable ignored) {
             }
         }
@@ -4165,13 +4169,13 @@ public final class LaunchMain {
             ViewGroup g = (ViewGroup) v;
             int n = g.getChildCount();
             for (int i = 0; i < n; i++) {
+                View child = ViewChildren.childAt(g, i);
+                if (child == null) continue;
                 if (budget[0] <= 0) {
                     // There are children this sample cannot carry: say so.
                     truncated[0] = true;
                     break;
                 }
-                View child = g.getChildAt(i);
-                if (child == null || child.getParent() != g) continue;
                 StringBuilder one = new StringBuilder();
                 appendViewJson(child, one, budget, truncated, window, rootOrigin);
                 if (one.length() == 0) continue;

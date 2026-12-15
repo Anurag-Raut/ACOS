@@ -23,6 +23,13 @@ public class MainActivity extends Activity {
         FrameLayout root = (FrameLayout) findViewById(R.id.root);
         forwarding = new ForwardingGroup(this);
         root.addView(forwarding, new FrameLayout.LayoutParams(1, 1));
+        LinearLayout content = (LinearLayout) findViewById(R.id.content);
+        WrapperGroup wrapper = new WrapperGroup(this);
+        TextView wrapped = new TextView(this);
+        wrapped.setText("Wrapped label");
+        wrapper.addInner(wrapped);
+        content.addView(wrapper, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         ((Button) findViewById(R.id.show)).setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
