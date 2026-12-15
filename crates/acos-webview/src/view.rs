@@ -78,12 +78,16 @@ struct EngineSettings {
     loads_images: bool,
     block_network_image: bool,
     block_network_loads: bool,
+    dom_storage_enabled: bool,
+    dom_storage_script: Option<String>,
     text_zoom: i64,
     font_families: HashMap<String, String>,
     font_families_applied: bool,
     font_sizes: HashMap<String, i64>,
     text_zoom_script: Option<String>,
 }
+
+const DOM_STORAGE_DISABLE_SOURCE: &str = "(()=>{for(const k of ['localStorage','sessionStorage']){try{Object.defineProperty(window,k,{get:()=>null,enumerable:true,configurable:false});}catch(e){}}})();";
 
 impl Default for EngineSettings {
     fn default() -> Self {
@@ -92,6 +96,8 @@ impl Default for EngineSettings {
             loads_images: true,
             block_network_image: false,
             block_network_loads: false,
+            dom_storage_enabled: true,
+            dom_storage_script: None,
             text_zoom: 100,
             font_families: HashMap::new(),
             font_families_applied: false,
@@ -514,7 +520,7 @@ impl View {
             return vec![json!({"urlPattern": "*", "requestStage": "Request"})];
         }
         let mut patterns = vec![
-            json!({"urlPattern": "file:///*", "requestStage": "Request"}),
+            json!({"urlPattern": "file://*", "requestStage": "Request"}),
             json!({"urlPattern": "content://*", "requestStage": "Request"}),
         ];
         if self
@@ -827,7 +833,9 @@ impl View {
                     applied.push(key.clone());
                 }
                 "cacheMode" => {
-                    let mode = value.as_i64().unwrap_or(-1);
+                    let mode = value.as_i64().ok_or_else(|| {
+                        Error::proto(code::BAD_REQUEST, "cacheMode must be an integer")
+                    })?;
                     if mode == -1 || mode == 2 {
                         next.cache_mode = mode;
                         cache_changed = true;
@@ -880,6 +888,13 @@ impl View {
                     }
                     next.block_network_loads = on;
                     network_changed = true;
+                    applied.push(key.clone());
+                }
+                "domStorageEnabled" => {
+                    let on = value.as_bool().ok_or_else(|| {
+                        Error::proto(code::BAD_REQUEST, "domStorageEnabled must be a boolean")
+                    })?;
+                    next.dom_storage_enabled = on;
                     applied.push(key.clone());
                 }
                 "textZoom" => {
@@ -967,6 +982,9 @@ impl View {
                 self.browser.call_timeout,
             )?;
             next.font_families_applied = true;
+            let mut live = self.engine_settings.lock().expect("engine settings");
+            live.font_families = next.font_families.clone();
+            live.font_families_applied = true;
         }
         if sizes_changed {
             let sizes: serde_json::Map<String, Value> = next
@@ -979,6 +997,25 @@ impl View {
                 json!({"fontSizes": sizes}),
                 self.browser.call_timeout,
             )?;
+        }
+        if next.dom_storage_enabled != prev.dom_storage_enabled {
+            if next.dom_storage_enabled {
+                if let Some(id) = prev.dom_storage_script.as_deref() {
+                    self.call(
+                        "Page.removeScriptToEvaluateOnNewDocument",
+                        json!({"identifier": id}),
+                        self.browser.call_timeout,
+                    )?;
+                }
+                next.dom_storage_script = None;
+            } else {
+                let res = self.call(
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    json!({"runImmediately": true, "source": DOM_STORAGE_DISABLE_SOURCE}),
+                    self.browser.call_timeout,
+                )?;
+                next.dom_storage_script = res["identifier"].as_str().map(str::to_string);
+            }
         }
         if text_zoom_changed {
             next.text_zoom_script =

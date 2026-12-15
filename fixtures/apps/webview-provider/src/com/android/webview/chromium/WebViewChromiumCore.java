@@ -182,6 +182,8 @@ public final class WebViewChromiumCore {
     private volatile boolean mUseWideViewPort;
     private volatile boolean mLoadWithOverviewMode;
     private volatile boolean mBlockNetworkLoads;
+    private volatile boolean mDomStorageEnabled = true;
+    private volatile boolean mDomStorageSet;
     private volatile int mTextZoom = 100;
     private volatile String mStandardFontFamily;
     private volatile String mFixedFontFamily;
@@ -466,6 +468,9 @@ public final class WebViewChromiumCore {
         }
         if (mBlockNetworkLoads) {
             applySetting("blockNetworkLoads", Boolean.TRUE);
+        }
+        if (mDomStorageSet && !mDomStorageEnabled) {
+            applySetting("domStorageEnabled", Boolean.FALSE);
         }
         if (mTextZoom != 100) {
             applySetting("textZoom", Integer.valueOf(mTextZoom));
@@ -1026,6 +1031,18 @@ public final class WebViewChromiumCore {
         return mBlockNetworkLoads;
     }
 
+    void setDomStorageEnabled(boolean enabled) {
+        if (mCreated) {
+            applySetting("domStorageEnabled", Boolean.valueOf(enabled));
+        }
+        mDomStorageEnabled = enabled;
+        mDomStorageSet = true;
+    }
+
+    boolean domStorageEnabled() {
+        return mDomStorageEnabled;
+    }
+
     void setTextZoom(int zoom) {
         if (mCreated) {
             applySetting("textZoom", Integer.valueOf(zoom));
@@ -1124,7 +1141,7 @@ public final class WebViewChromiumCore {
     }
 
     int defaultFixedFontSize() {
-        return mDefaultFixedFontSize != null ? mDefaultFixedFontSize.intValue() : 16;
+        return mDefaultFixedFontSize != null ? mDefaultFixedFontSize.intValue() : 13;
     }
 
     String userAgent() {

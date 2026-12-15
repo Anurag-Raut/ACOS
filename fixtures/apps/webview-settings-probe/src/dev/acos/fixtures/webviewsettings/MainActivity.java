@@ -12,6 +12,7 @@ import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -68,12 +69,17 @@ public class MainActivity extends Activity {
             label.setText("reject armed");
             root.addView(label, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, 200));
+            Button trigger = new Button(this);
+            trigger.setId(R.id.reject);
+            trigger.setText("run rejected setter");
+            root.addView(trigger, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 120));
             WebView bad = new WebView(this);
             bad.setId(R.id.webview);
             root.addView(bad, new LinearLayout.LayoutParams(900, 560));
             setContentView(root);
-            bad.postDelayed(() -> bad.getSettings().setMixedContentMode(
-                    WebSettings.MIXED_CONTENT_ALWAYS_ALLOW), 1200);
+            trigger.setOnClickListener(v -> bad.getSettings().setMixedContentMode(
+                    WebSettings.MIXED_CONTENT_ALWAYS_ALLOW));
             return;
         }
         LinearLayout root = new LinearLayout(this);
@@ -90,12 +96,18 @@ public class MainActivity extends Activity {
             SettingsWebView wv = new SettingsWebView(this);
             wv.setId(R.id.webview);
             WebSettings s = wv.getSettings();
+            append("defaults: fixed=" + s.getDefaultFixedFontSize()
+                    + " encoding=" + s.getDefaultTextEncodingName()
+                    + " minFont=" + s.getMinimumFontSize()
+                    + " minLogical=" + s.getMinimumLogicalFontSize()
+                    + " layout=" + s.getLayoutAlgorithm()
+                    + " domStorage=" + s.getDomStorageEnabled());
             s.setJavaScriptEnabled(true);
             s.setAllowFileAccess(false);
             s.setAllowContentAccess(false);
             s.setAllowFileAccessFromFileURLs(false);
             s.setAllowUniversalAccessFromFileURLs(false);
-            s.setDomStorageEnabled(true);
+            s.setDomStorageEnabled(false);
             s.setSupportMultipleWindows(false);
             s.setJavaScriptCanOpenWindowsAutomatically(false);
             s.setGeolocationEnabled(false);
@@ -131,9 +143,34 @@ public class MainActivity extends Activity {
             s.setDatabasePath("/data/local/tmp/db");
             s.setGeolocationDatabasePath("/data/local/tmp/geo");
             s.setDefaultZoom(WebSettings.ZoomDensity.MEDIUM);
-            s.setNeedInitialFocus(false);
+            s.setNeedInitialFocus(true);
+            s.setLayoutAlgorithm(WebSettings.LayoutAlgorithm.NORMAL);
             s.setDisabledActionModeMenuItems(WebSettings.MENU_ITEM_SHARE);
             s.setOffscreenPreRaster(false);
+            try {
+                s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+                append("reject mixed FAILED");
+            } catch (UnsupportedOperationException e) {
+                append("reject mixed=" + e.getMessage());
+            }
+            try {
+                s.setLayoutAlgorithm(WebSettings.LayoutAlgorithm.SINGLE_COLUMN);
+                append("reject layout FAILED");
+            } catch (UnsupportedOperationException e) {
+                append("reject layout=" + e.getMessage());
+            }
+            try {
+                s.setNeedInitialFocus(false);
+                append("reject focus FAILED");
+            } catch (UnsupportedOperationException e) {
+                append("reject focus=" + e.getMessage());
+            }
+            try {
+                s.setOffscreenPreRaster(true);
+                append("reject preraster FAILED");
+            } catch (UnsupportedOperationException e) {
+                append("reject preraster=" + e.getMessage());
+            }
             append("settings applied");
             append("getters:"
                     + " allowFileAccess=" + s.getAllowFileAccess()
@@ -150,6 +187,7 @@ public class MainActivity extends Activity {
                     + " databaseEnabled=" + s.getDatabaseEnabled()
                     + " mediaPlaybackGesture=" + s.getMediaPlaybackRequiresUserGesture()
                     + " mixedContent=" + s.getMixedContentMode()
+                    + " layout=" + s.getLayoutAlgorithm()
                     + " textZoom=" + s.getTextZoom()
                     + " defaultFontSize=" + s.getDefaultFontSize()
                     + " defaultFixedFontSize=" + s.getDefaultFixedFontSize()
@@ -180,7 +218,8 @@ public class MainActivity extends Activity {
                     append("page finished");
                     view.evaluateJavascript(
                             "(function(){var h=document.getElementById('h');"
-                                    + "return getComputedStyle(h).fontSize+'|'+h.textContent;})()",
+                                    + "var s=(window.localStorage===null&&window.sessionStorage===null)?'null':'present';"
+                                    + "return getComputedStyle(h).fontSize+'|'+h.textContent+'|storage='+s;})()",
                             new ValueCallback<String>() {
                                 @Override
                                 public void onReceiveValue(String value) {
