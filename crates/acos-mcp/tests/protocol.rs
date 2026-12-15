@@ -379,6 +379,53 @@ fn wall_clock_budget_produces_timeout() {
 }
 
 #[test]
+fn zero_negative_and_non_integer_budgets_are_invalid_arguments() {
+    let script = repo_root().join("crates/acos-mcp/tests/fixtures/sleep.sh");
+    ensure_executable(&script);
+    let backend = backend_for(
+        &script,
+        vec![("ACOS_TEST_SLEEP_SECS".to_string(), "30".to_string())],
+    );
+    let mut client = McpClient::start(backend, test_config());
+    client.initialize("2025-03-26");
+
+    for (budget, field) in [
+        (json!({"wall_ms": 0}), "base.budget.wall_ms"),
+        (json!({"wall_ms": -1}), "base.budget.wall_ms"),
+        (json!({"wall_ms": 1.5}), "base.budget.wall_ms"),
+        (json!({"wall_ms": "100"}), "base.budget.wall_ms"),
+        (json!({"memory_mib": 0}), "base.budget.memory_mib"),
+        (json!({"cpu_ms": 0}), "base.budget.cpu_ms"),
+        (json!([]), "base.budget"),
+    ] {
+        let started = Instant::now();
+        let response = client.call_tool(
+            "acos_inspect",
+            json!({
+                "base": {"request_id": "t_bad_budget", "budget": budget},
+                "apk": fixture_path("Cargo.toml"),
+            }),
+        );
+        assert!(is_error(&response), "{budget}: {response}");
+        let envelope = envelope_of(&response);
+        assert_eq!(envelope["status"], "error", "{budget}: {envelope}");
+        assert_eq!(envelope["error"]["code"], "INVALID_ARGUMENT", "{budget}: {envelope}");
+        assert_eq!(envelope["error"]["details"]["field"], field, "{budget}: {envelope}");
+        assert!(
+            envelope["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(field),
+            "{budget}: {envelope}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{budget}: rejected before launching the backend"
+        );
+    }
+}
+
+#[test]
 fn concurrency_limit_serialises_calls() {
     let script = repo_root().join("crates/acos-mcp/tests/fixtures/lockcheck.sh");
     ensure_executable(&script);

@@ -367,6 +367,16 @@ impl<B: Backend> Server<B> {
                 &args,
             );
         }
+        if let Err((field, reason)) = parse_call_budget(&args) {
+            let envelope = invalid_budget_envelope(&args, &field, &reason);
+            return tool_result(
+                id,
+                &envelope,
+                &self.negotiated_version(),
+                &self.config,
+                &args,
+            );
+        }
 
         let permit = match self.gate.acquire(self.config.queue_timeout, token) {
             Ok(permit) => permit,
@@ -473,10 +483,7 @@ impl<B: Backend> Server<B> {
     }
 
     fn call_context(&self, token: &CancelToken, args: &Value) -> CallContext {
-        let budget = args
-            .pointer("/base/budget")
-            .and_then(|value| serde_json::from_value::<ResourceBudget>(value.clone()).ok())
-            .unwrap_or_default();
+        let budget = parse_call_budget(args).unwrap_or_default();
         let wall = budget
             .wall_ms
             .map(Duration::from_millis)
@@ -672,6 +679,43 @@ fn pass_with_result(request_id: &str, result: Value) -> Envelope {
         Metrics::wall_ms(0),
     )
     .with_value_result(result)
+}
+
+fn parse_call_budget(args: &Value) -> Result<ResourceBudget, (String, String)> {
+    let Some(value) = args.pointer("/base/budget") else {
+        return Ok(ResourceBudget::default());
+    };
+    ResourceBudget::from_json(value).map_err(|(field, reason)| {
+        let field = if field == "budget" {
+            "base.budget".to_string()
+        } else {
+            format!("base.budget.{field}")
+        };
+        (field, reason)
+    })
+}
+
+fn invalid_budget_envelope(args: &Value, field: &str, reason: &str) -> Envelope {
+    let request_id = args
+        .pointer("/base/request_id")
+        .and_then(Value::as_str)
+        .unwrap_or("req_invalid_argument");
+    Envelope::failure(
+        request_id,
+        ProtocolBackend::AcosNative,
+        Fidelity::StaticAnalysis,
+        ProtocolError::new(
+            ErrorCode::InvalidArgument,
+            format!("invalid argument `{field}`: {reason}"),
+        )
+        .with_hint(
+            "Budget values are positive integers: raise wall_ms/memory_mib/cpu_ms above 0, or \
+             omit the field to use the engine default. Zero is rejected because it would expire \
+             immediately instead of meaning 'no limit'.",
+        )
+        .with_details(json!({"field": field, "reason": reason})),
+        Metrics::wall_ms(0),
+    )
 }
 
 fn cancelled_envelope(tool: &str) -> Envelope {

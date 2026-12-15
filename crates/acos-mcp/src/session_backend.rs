@@ -1866,6 +1866,20 @@ impl SessionBackend {
                 input_envelope(request_id, &id, session.key(code), "key")
             }
             "back" => input_envelope(request_id, &id, session.key(4), "key"),
+            "type" | "text" => {
+                if action.get("selector").is_some() {
+                    return rn_error(
+                        request_id,
+                        Some(&id),
+                        "UNSUPPORTED_BACKEND",
+                        "`type` with a selector needs the ART engine (`--engine art`); the in-process Rust VM types into the focused field only",
+                    );
+                }
+                let Some(text) = action.get("text").and_then(Value::as_str) else {
+                    return invalid_argument(request_id, "action.text", "`type` needs a string `text`");
+                };
+                input_envelope(request_id, &id, session.text(text), "text")
+            }
             "swipe" => {
                 // REL3S: `until` is a settled-observation search, which only the
                 // ART session engine can prove; the frozen VM must not pretend.
