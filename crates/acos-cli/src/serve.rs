@@ -28,6 +28,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -80,6 +81,11 @@ pub struct ServeArgs {
     #[arg(long)]
     pub json: bool,
 
+    /// Start the daemon in its own session, log under the runtime directory,
+    /// print its pid and socket, and exit.
+    #[arg(long)]
+    pub detach: bool,
+
     /// This daemon was started by a client (`acos session …`, the MCP server's
     /// private daemon), not by an operator running `acos serve`.
     ///
@@ -101,6 +107,9 @@ pub struct ServeArgs {
 
 /// Run `acos serve`.
 pub fn run(args: ServeArgs) -> ExitCode {
+    if args.detach {
+        return detach(&args);
+    }
     // W50: the engine is explicit. An unknown value refuses to start instead of
     // guessing (and never falls back to the Rust VM).
     let default_engine = match parse_engine_flag(&args.engine) {
@@ -341,6 +350,135 @@ pub fn run(args: ServeArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn detach(args: &ServeArgs) -> ExitCode {
+    let socket = args.socket.clone().unwrap_or_else(daemon::socket_path);
+    if let Ok(client) = DaemonClient::connect(&socket) {
+        if client.mismatch().is_none() {
+            eprintln!(
+                "acos serve: a session daemon is already listening on {}",
+                socket.display()
+            );
+            return ExitCode::FAILURE;
+        }
+    }
+    let runtime = daemon::runtime_dir();
+    if let Err(e) = prepare_runtime_dir(&runtime) {
+        eprintln!("acos serve: {}: {e}", runtime.display());
+        return ExitCode::FAILURE;
+    }
+    let log_path = runtime.join("serve.log");
+    let log = match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        Ok(file) => file,
+        Err(e) => {
+            eprintln!("acos serve: {}: {e}", log_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let log_err = match log.try_clone() {
+        Ok(file) => file,
+        Err(e) => {
+            eprintln!("acos serve: {}: {e}", log_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let exe = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(e) => {
+            eprintln!("acos serve: resolve acos binary: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut command = std::process::Command::new(exe);
+    for arg in std::env::args_os().skip(1) {
+        if arg != "--detach" {
+            command.arg(arg);
+        }
+    }
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(log))
+        .stderr(std::process::Stdio::from(log_err));
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            eprintln!("acos serve: start detached daemon: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let daemon_pid = loop {
+        match DaemonClient::connect(&socket) {
+            Ok(client) if client.mismatch().is_none() => {
+                let answering = client.daemon_identity().pid();
+                if answering == Some(child.id()) {
+                    break answering.expect("checked above");
+                }
+                eprintln!(
+                    "acos serve: socket {} answered before the detached child could (daemon pid {:?}, child pid {})",
+                    socket.display(),
+                    answering,
+                    child.id()
+                );
+                let _ = child.kill();
+                let _ = child.wait();
+                return ExitCode::FAILURE;
+            }
+            _ => {}
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            eprintln!(
+                "acos serve: detached daemon exited before its socket was ready ({status}); log: {}",
+                log_path.display()
+            );
+            if let Ok(text) = std::fs::read_to_string(&log_path) {
+                for line in text.lines().rev().take(20).collect::<Vec<_>>().into_iter().rev() {
+                    eprintln!("{line}");
+                }
+            }
+            return ExitCode::FAILURE;
+        }
+        if std::time::Instant::now() >= deadline {
+            eprintln!(
+                "acos serve: detached daemon did not listen on {} within 20s; log: {}",
+                socket.display(),
+                log_path.display()
+            );
+            let _ = child.kill();
+            let _ = child.wait();
+            return ExitCode::FAILURE;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    let pid = daemon_pid;
+    if args.json {
+        println!(
+            "{}",
+            json!({
+                "pid": pid,
+                "socket": socket.display().to_string(),
+                "log": log_path.display().to_string(),
+            })
+        );
+    } else {
+        println!("serve: pid {pid}");
+        println!("  socket: {}", socket.display());
+        println!("  log: {}", log_path.display());
+    }
+    ExitCode::SUCCESS
+}
+
 /// Is `pid` still alive (a zombie counts as gone: it cannot use the daemon)?
 fn process_is_alive(pid: i32) -> bool {
     // SAFETY: signal 0 performs the existence/permission check only.
@@ -476,6 +614,11 @@ fn context_for(args: &Value) -> acos_mcp::CallContext {
             if let Ok(canonical) = path.canonicalize() {
                 allowed_roots.push(canonical);
             }
+        }
+    }
+    if let Some(artifacts) = std::env::var_os("ACOS_ARTIFACTS_DIR") {
+        if let Ok(canonical) = PathBuf::from(artifacts).canonicalize() {
+            allowed_roots.push(canonical);
         }
     }
     // The daemon is peer-credential checked, so trusting the APK's own directory
@@ -848,6 +991,14 @@ fn start_daemon(socket: &Path, auto_started: bool) -> Result<DaemonClient, Strin
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     command
         .spawn()
         .map_err(|e| format!("start session daemon: {e}"))?;

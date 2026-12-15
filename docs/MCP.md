@@ -480,6 +480,14 @@ fling with their own physics instead of jumping.
   `state_changed: false`: strict compares pixel md5 + full tree signature,
   content compares only the content signature (animated bounds/pixels are not a
   change), fast uses the guest's tree-change verdict.
+* `acos_text` also accepts `clear: true` (select the focused field's whole text
+  and delete it through the InputConnection before typing; `text` is optional
+  then) and `from_file` (UTF-8 under `ACOS_ALLOWED_ROOTS`). The from-file text
+  never appears in the reply, the logs or the artifacts: its target carries only
+  `masked: true` and `chars`, and no `changes` block is returned.
+* `acos_tap` accepts `index` (the Nth match of the other selector fields) and
+  `bounds` (`"[left,top][right,bottom]"`), the same two ways the CLI's
+  `acos session tap --index/--bounds` names one node among duplicates.
 
 ## 1d-ter. `long_press`
 
@@ -583,6 +591,7 @@ server.
 | `acos_services` | server | - | `native-runtime` | `op` |
 | `acos_service_ctl` | server | - | `native-runtime` | `module`, `op` |
 | `acos_annotations` | server | - | `native-runtime` | - |
+
 <!-- ACOS_TOOLS_END -->
 
 Regenerate the block with `cargo run -p acos-mcp --example gen-tools-docs`.
