@@ -29,7 +29,7 @@
 
 | Check | Result |
 |---|---|
-| `cargo test -p acos-cli --bin acos` | 355 passed |
+| `cargo test -p acos-cli --bin acos` | 361 passed |
 | `cargo test -p acos-cli --test crash_button` | 1 passed |
 | `cargo test -p acos-cli --test w55_dead_guest` | 5 passed |
 | `cargo test -p acos-cli --test w46_error_taxonomy` | 7 passed |
