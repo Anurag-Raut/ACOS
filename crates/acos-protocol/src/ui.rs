@@ -777,6 +777,13 @@ fn hit_path<'a>(node: &'a UiNode, x: i32, y: i32, out: &mut Vec<&'a UiNode>) -> 
     true
 }
 
+/// The visible focused node the tree names, when one exists.
+pub fn focused_input_node(tree: &UiTree) -> Option<&UiNode> {
+    tree.all_nodes()
+        .into_iter()
+        .find(|node| node.visible && node.focused)
+}
+
 /// One node as an input reply describes it: identity, its accessible name, its
 /// geometry and the input flags an agent has to reason about.
 ///
