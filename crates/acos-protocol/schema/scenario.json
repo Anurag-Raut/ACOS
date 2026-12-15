@@ -1,6 +1,24 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
+    "AppFile": {
+      "description": "One host file seeded into the app's private data directory at launch.",
+      "properties": {
+        "host_path": {
+          "description": "Host file to copy, under `ACOS_ALLOWED_ROOTS`.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Path relative to the app's data directory (`files/seed.txt`, ...).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "host_path",
+        "path"
+      ],
+      "type": "object"
+    },
     "BackStep": {
       "description": "The `back` payload (`- back: {}`).\n\nIt has no target: Back goes to the focused window. SE1's opt-in `expect_change` is the only field, so `- back: {}` keeps parsing.",
       "properties": {
@@ -749,6 +767,13 @@
             "string",
             "null"
           ]
+        },
+        "app_files": {
+          "description": "Host files seeded into the app's private data directory before the guest starts (`path` is relative to that directory; only `files`, `shared_prefs`, `databases`, `cache` and `no_backup` are addressable).",
+          "items": {
+            "$ref": "#/definitions/AppFile"
+          },
+          "type": "array"
         },
         "clear_state": {
           "default": false,

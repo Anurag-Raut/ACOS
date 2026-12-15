@@ -308,6 +308,18 @@ fn cached_sha256(path: &Path, size: u64, mtime_ns: u128, inode: u64) -> Option<S
     Some(sha)
 }
 
+/// SHA-256 of a byte slice, lowercase hex.
+#[must_use]
+pub fn sha256_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 /// SHA-256 of a file, lowercase hex.
 ///
 /// This is the **uncached** digest (used by tests and by callers that hold the
