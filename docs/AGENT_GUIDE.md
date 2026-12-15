@@ -5,7 +5,7 @@ unprivileged `bwrap` sandbox and reports what actually happened: a launch ladder
 a live UI tree, frames, logs, and an evidence-backed verdict. Agents are the
 only users. This file is the complete operating guide; the MCP tool
 `acos_help` returns a short skeleton of it, `acos_help {"topic": ...}` one
-section and `acos_help {"topic": "all"}` the whole thing.
+section and `acos_help {"topic": "all"}` writes `guide_path`.
 
 <!-- topic:overview -->
 
@@ -46,7 +46,7 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> ver
 
 ## Topics
 
-`acos_help {"topic": "<name>"}` returns one section; `"all"` returns everything.
+`acos_help {"topic": "<name>"}` returns one section; `"all"` names `guide_path`.
 
 * `overview` — this page: the three rules, the loop in ten lines, the topic list.
 * `mcp` — every MCP tool: arguments, an example call, what it returns.
@@ -151,8 +151,8 @@ what makes the pass mean something.
 **Launch arguments.** Paths must be **absolute**: the server's cwd is not your
 shell's, and a relative path is `INVALID_ARGUMENT` with
 `details.resolved_path`. Each launch rung carries `ms`, and `acos_launch` gives
-every fresh launch its own unique `artifacts_dir` plus the full `modules`
-catalog (step replies carry compact `modules_summary: {attached, total}`; call
+every fresh launch its own unique `artifacts_dir` plus attached `modules`
+list (step replies carry compact `modules_summary: {attached, total}`; call
 `acos_services` when you need the full catalog). Plain
 `acos_launch {"apk": "..."}` boots React Native APKs natively on ART (`"rn": true`
 is legacy-only and emits a non-fatal `RN_FLAG_UNNECESSARY_ON_ART` warning on
@@ -250,12 +250,14 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> fil
    `content_desc`/`id`/`bounds`, or pass `index`; nothing is tapped on a guess.
    A node that is not visible to the user is never tapped: `ELEMENT_OFFSCREEN`
    names its bounds. **The reply already says what changed** (FB3): `changes`
-   carries the settled tree diff of the action — `added`, `removed` and
-   `changed` nodes (each with `id`, `text`, `content_desc`, `class`, `bounds`; a
-   changed node also lists the `fields` that changed, old → new), plus the
-   current `activity` and the `focused` node. A normal step is one call, not
+   carries the settled tree diff as a bounded summary — true `counts`,
+   `screen_replaced` when most of the screen changed, and at most 20 entries per
+   list (each with `id`, `text`, `content_desc`, `class`, `bounds`; a changed
+   node also lists the `fields` that changed, old → new), plus the current
+   `activity` and the `focused` node. A normal step is one call, not
    tap-then-observe; call `acos_observe_tree` only when you need the whole tree
-   or bounds you have not seen (`diff: false` restores the old reply).
+   or bounds you have not seen (`diff: "full"` restores the complete diff,
+   `diff: false` omits it).
    `state_changed: false` with `accepted: true` means the event was delivered
    but the screen did not change — read the in-band `note` and `changes`.
 
@@ -1514,6 +1516,33 @@ Two session-specific hints worth memorising:
 <!-- topic:limits -->
 ## Limits and what is not supported (as of this build)
 
+## v0.8.0 migration: lean replies
+
+Default replies are smaller; the pre-v0.8.0 shape is one argument away.
+
+* `acos_launch` lists only the **attached** `modules` (compact `id`/`profile`)
+  plus `modules_off` and a pointer to `acos_services`. Pass `verbose: true` for
+  the full module catalog.
+* `acos_tap`/`acos_key`/`acos_text`/`acos_swipe` return `changes` as a bounded
+  summary: true `counts`, `screen_replaced: true` when most of the screen
+  changed, and at most 20 entries per list. `diff: "full"` (or `diff: true`)
+  returns the complete pre-v0.8.0 diff; `diff: false` turns it off.
+* Input and observation replies keep a compact `target`, `settle` and `timing`.
+  Pass `verbose: true` for the full hit-test and every settle/timing field.
+* `acos_inspect` keeps its scalar summary inline when the full result exceeds
+  the reply cap and writes the full JSON to `full_result_path`.
+* A capped reply keeps artifact and capture paths inline (`captures`,
+  `evidence`, `tree_path`, `verdict_path`, `artifacts_dir`).
+* `acos_help {}` is the short skeleton; every topic is bounded, and
+  `topic: "all"` returns `guide_path`.
+* `acos_observe {include_frame: false}` omits the frame block.
+* `metrics.wall_ms` is the real measured wall time for CLI launches and
+  observations (it was always `0` before).
+* CLI `--full` returns the complete inline tree when it fits the reply cap;
+  an oversized tree stays paged inline with the complete file at `tree_path`
+  in the session's artifacts directory (never `./out/sessions` under the
+  caller's cwd).
+
 * **API 34, x86_64.** The runtime is Google's ART from the API-34 ART APEX on
   an x86_64 host image. An APK whose native code has no `lib/x86_64/` entry is
   `UNSUPPORTED_ABI` on every route (that is a gate, not a silent fallback). On
@@ -1731,7 +1760,8 @@ Two session-specific hints worth memorising:
   `UNSUPPORTED_ANDROID_API` naming the module and the attach call, or Android's
   real missing path (`null`) where AOSP builds working behaviour out of it — see
   the generated table below. A module at `stub`/`scripted` is a documented
-  stand-in, never a real implementation: `acos_launch`, `acos_services` and
+  stand-in, never a real implementation: `acos_launch` lists the attached
+  modules only (`verbose: true` keeps the full catalog), `acos_services` and
   `verdict.json` carry the full `modules` rows with profile and fidelity, while
   per-step replies (`acos_tap`, `acos_observe_tree`, …) carry a compact
   `modules_summary` (`{attached, total}`). Only `hot` modules can be

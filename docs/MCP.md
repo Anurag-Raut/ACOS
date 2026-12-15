@@ -157,7 +157,7 @@ Server limits (all optional):
 | `ACOS_MCP_MAX_OUTPUT_BYTES` | `16777216` | maximum captured bytes per child stream |
 | `ACOS_MCP_MAX_IMAGE_BYTES` | `524288` | maximum bytes of the image inlined as MCP image content (a preview that would exceed it is downscaled further, then dropped to a link) |
 | `ACOS_MCP_PREVIEW_MAX_SIDE` | `1280` | long edge in pixels of an inlined image preview |
-| `ACOS_MCP_MAX_TEXT` | `4000` | maximum bytes for one string in a tool reply. A longer string (an error message carrying a 200-frame java tail and a 400-line native tail) is head/tail-capped with a marker naming its original size and the artifact path, and an identical repeat is replaced by a back-reference, so the full text appears once. The **whole reply** is also capped at 20 KiB (`acos_protocol::reply::MAX_REPLY_BYTES`, see §1c); a tree is compacted/paged, and the full evidence is named by a path. `0` disables both bounds (the raw CLI behaviour). The guide text (`acos_help`) is exempt |
+| `ACOS_MCP_MAX_TEXT` | `4000` | maximum bytes for one string in a tool reply. A longer string (an error message carrying a 200-frame java tail and a 400-line native tail) is head/tail-capped with a marker naming its original size and the artifact path, and an identical repeat is replaced by a back-reference, so the full text appears once. The **whole reply** is also capped at 20 KiB (`acos_protocol::reply::MAX_REPLY_BYTES`, see §1c); a tree is compacted/paged, and the full evidence is named by a path. `0` disables both bounds (the raw CLI behaviour). `acos_help` bounds each guide topic itself (12 KiB) and writes the complete guide to `guide_path` |
 | `ACOS_MCP_SESSION_TTL_MS` | `600000` | idle session TTL in **milliseconds**; the FB5 fallback when `ACOS_SESSION_IDLE_TTL_S` is unset |
 | `ACOS_SESSION_IDLE_TTL_S` | `600` | FB5: idle TTL in **seconds** for the sessions this MCP server launched (any later call renews it). `0` disables. `acos_launch {idle_ttl_s}` overrides it per session |
 | `ACOS_MCP_SHUTDOWN_GRACE_MS` | `2000` | how long in-flight calls may finish after stdin closes |
@@ -304,8 +304,10 @@ never happened, so it is refused instead.
 ## 1c. `changes`: what an action did
 
 `acos_tap`, `acos_text`, `acos_key` and `acos_swipe` return `result.changes`
-**by default** (`diff: false` omits it): the settled UI-tree diff of the action,
-so the ordinary step is one call instead of tap-then-observe.
+**as a bounded summary by default** (`diff: false` omits it): true `counts`,
+`screen_replaced`, and at most 20 entries per list, so the ordinary step is one
+call instead of tap-then-observe. `diff: "full"` (or `diff: true`) returns the
+pre-v0.8.0 complete diff.
 
 ```json
 "changes": {
@@ -350,14 +352,20 @@ Rules (they are part of the contract, not implementation detail):
   `focused`, `clickable`, `scrollable`, `checked`, `selected`. Each changed one
   is reported as `{"old": …, "new": …}`; a `changed` entry always has at
   least one field.
-* **Bounded.** Each of `added`/`removed`/`changed` stops at **40 entries**.
+* **Bounded.** The default summary keeps the first **20 entries** per list.
   `counts` always carries the true totals and `truncated: true` says a list was
-  cut, so a whole-screen navigation still fits the MCP reply bound (REL3b) and
-  a capped list can never be read as "that was everything".
+  cut. When most of the screen changed (`screen_replaced: true`) the lists are
+  omitted and the counts are the answer, so a whole-screen navigation stays
+  small.
+* **`diff: "full"`** (or `diff: true`) returns the complete pre-v0.8.0 diff:
+  each of `added`/`removed`/`changed` stops at **40 entries**, with the same
+  true `counts` and `truncated`. `diff: "summary"` asks for the default
+  explicitly.
 * **`diff: false`** returns the reply with **no `changes` key**, byte for byte
-  otherwise. A non-boolean `diff` is `INVALID_ARGUMENT`. The same reply is what a
-  CLI `acos tap`/`acos key`/`acos text` prints through the session daemon
-  (`acos serve`), since both share one engine.
+  otherwise. A non-boolean/non-`"full"`/non-`"summary"` `diff` is
+  `INVALID_ARGUMENT`. The same reply is what a CLI `acos tap`/`acos key`/
+  `acos text` prints through the session daemon (`acos serve`), since both share
+  one engine.
 
 ## 1d. `handled` and `target`: did the app consume it, and what was there
 
@@ -405,7 +413,10 @@ separates the two:
   `handled_evidence` always travels with it: `source` (`guest` for an ack,
   `host_window_removed` for the host's removal fact, `none` when nothing was
   delivered), `published`, `acked` and the `unhandled` sequence numbers.
-* **`target` says what was there.** `node` is the node the selector resolved to
+* **`target` says what was there, compactly.** By default each node in
+  `target` is a compact reference (`id`, `resource_id`, `class`, `text`,
+  `content_desc`, `bounds`, `clickable`, `window`); `verbose: true` returns the
+  complete node objects. `node` is the node the selector resolved to
   (for a coordinate tap there is none); `hit` is the tree-geometry hit-test at
   the injected point from the same tree — the deepest visible node whose rect
   contains it (`node`), whether it is itself `clickable`, the nearest clickable
@@ -721,9 +732,11 @@ ever starts, pass `acos_launch {"app_files": [{"path": "...", "host_path":
 
 `acos_launch {"services": [{"id": "feedback.vibrator", "profile": "stub"}]}`
 attaches modules before the guest boots (`core` is always attached first at
-`real`). The launch reply carries the full `modules[]` catalog — `id`,
-`profile`, `attach` (`hot`/`at-launch`), `state` and `fidelity` — and that is
-what was **actually attached**, not what was requested. Subsequent step replies
+`real`). The launch reply lists only the **attached** `modules` (compact `id` and
+`profile`) plus `modules_off`, `modules_total` and a pointer to
+`acos_services`; `verbose: true` returns the full catalog — `id`, `profile`,
+`attach` (`hot`/`at-launch`), `state` and `fidelity` — for what was
+**actually attached**, not what was requested. Subsequent step replies
 (`acos_observe_tree`, `acos_tap`, `acos_text`, `acos_key`, `acos_swipe`,
 `acos_logs`, `acos_status`, `acos_reset`, `acos_service_ctl`, `acos_net`) omit
 the ~20 KB catalog and emit compact `modules_summary: {"attached": [{"id": ...,
@@ -917,17 +930,15 @@ generated from the request type, and annotations:
 ```
 
 `acos_capabilities` re-probes the backend (`{"refresh": true}`) and reports the
-supported/unsupported set, the resolved binary and version. `acos_help` returns
-the **agent guide** — [`docs/AGENT_GUIDE.md`](AGENT_GUIDE.md), embedded into the
-binary at build time (`include_str!`), so the installed server carries it with no
-files to find. It covers the loop (doctor → inspect → launch →
-observe/observe_tree → tap/text/key/swipe → verify → reset → destroy), every CLI
-command with a runnable example, how to write a scenario YAML (step types,
-selectors, settle modes, `expect_change`, assertion kinds), every error code and
-its next action, and the limits (one support row per route for native Views,
-React Native and Flutter; rotate unsupported, x86_64 native libs, API 34, memory
-admission). `{"topic": "workflow"|"mcp"|"cli"|"scenarios"|"errors"|"limits"}`
-returns just that section.
+supported/unsupported set, the resolved binary and version. `acos_help {}`
+returns the **short skeleton** of [`docs/AGENT_GUIDE.md`](AGENT_GUIDE.md) (the
+three status rules, the loop in ten lines, and the topic list with one-line
+descriptions), embedded into the binary at build time (`include_str!`).
+`{"topic": "workflow"|"mcp"|"cli"|"scenarios"|"errors"|"limits"}` returns one
+**bounded** section; a section over 12 KiB is cut at a line boundary and names
+`guide_path` for the complete text. `{"topic": "all"}` writes the complete guide
+to `guide_path` instead of inlining it. The MCP resource `acos://guide` still
+returns the full markdown text.
 
 `{"topic": "mcp"}` is special: it is **generated from the tool descriptors on
 every reply**, not a section of the markdown guide. It lists every tool

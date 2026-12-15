@@ -851,6 +851,9 @@ impl ServeEngine {
             }
         };
         let verb_started = std::time::Instant::now();
+        if let Err(error) = verbose_requested(args) {
+            return art_error(request_id, Some(id), trust, &error);
+        }
         // P9: launch consumes P1/P3b's settle vocabulary. `strict` is the
         // default and unchanged; `fast` binds the first traversal's probe sample
         // instead of waiting out the 150 ms quiet window. The reply says which
@@ -1806,6 +1809,14 @@ impl ServeEngine {
         // a verb whose *own* preconditions need the tree (tap by selector) is
         // still allowed: navigation only, never a pass.
         let started = std::time::Instant::now();
+        let verbose = match verbose_requested(args) {
+            Ok(value) => value,
+            Err(error) => return art_error(request_id, Some(id), trust, &error),
+        };
+        let include_frame = match include_frame_requested(args) {
+            Ok(value) => value,
+            Err(error) => return art_error(request_id, Some(id), trust, &error),
+        };
         let p3_t_call = m5_now_us();
         // P12b: one per-request settle deadline for whichever verb runs next;
         // the guest still answers a timeout with the latest tree/frame identity.
@@ -1925,6 +1936,14 @@ impl ServeEngine {
                 }
                 label_frame(&mut result, &session);
                 label_timing(&mut result, &session, tool, started);
+                if tool == "acos_observe" && !include_frame {
+                    if let Some(object) = result.as_object_mut() {
+                        object.remove("frame");
+                        object.remove("last_frame_seq");
+                        object.remove("frame_seq");
+                    }
+                }
+                lean_art_result(&mut result, tool, verbose);
                 // VIEW1a: keep the registry's `activity` in step with the
                 // session's own state (a no-op when it has not changed).
                 self.refresh_live_activity(id, held, &session);
@@ -1954,7 +1973,7 @@ impl ServeEngine {
                     request_id,
                     ProtocolBackend::AcosNative,
                     Fidelity::ArtReference,
-                    Metrics::wall_ms(0),
+                    Metrics::wall_ms(started.elapsed().as_millis() as u64),
                 )
                 .with_session_id(id.to_string())
                 .with_value_result(result);
@@ -2984,6 +3003,9 @@ fn launch_reply(
         }
     }
     label_timing(&mut result, session, "acos_launch", started);
+    if args.get("full").and_then(Value::as_bool).unwrap_or(false) {
+        result["full_tree"] = json!(true);
+    }
     // FB2: a window whose content never mounted is **not** a launch pass. The
     // placeholder label above was the evidence `acos_launch` used to publish as
     // `pass` / `first_frame` (feedback: launch `pass`, `first_frame`, 9 nodes,
@@ -3049,17 +3071,18 @@ fn launch_reply(
             ProtocolBackend::AcosNative,
             Fidelity::ArtReference,
             error,
-            Metrics::wall_ms(0),
+            Metrics::wall_ms(started.elapsed().as_millis() as u64),
         )
         .with_session_id(id.to_string())
         .with_value_result(result)
         .with_capabilities(["apk.inspect", "lifecycle", "ui.frame", "ui.tree"]);
     }
+    lean_launch_result(&mut result, verbose_requested(args).unwrap_or(false));
     Envelope::pass(
         request_id,
         ProtocolBackend::AcosNative,
         Fidelity::ArtReference,
-        Metrics::wall_ms(0),
+        Metrics::wall_ms(started.elapsed().as_millis() as u64),
     )
     .with_session_id(id.to_string())
     .with_value_result(result)
@@ -3761,6 +3784,14 @@ fn observe_tree(
         "tree_next_cursor": shaped.next_cursor,
         "settle": session.last_tree_settle().cloned(),
     });
+    if args.get("full").and_then(Value::as_bool).unwrap_or(false)
+        || args
+            .get("full_tree")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    {
+        result["full_tree"] = json!(true);
+    }
     // FB2: the screenshot is of *this* bound frame, and its `display_origin`
     // says how a PNG pixel maps to a tree bound.
     attach_screenshot(
@@ -3878,6 +3909,14 @@ fn observe(
             }
         }
         result["settle"] = session.last_tree_settle().cloned().unwrap_or(Value::Null);
+        if args.get("full").and_then(Value::as_bool).unwrap_or(false)
+            || args
+                .get("full_tree")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        {
+            result["full_tree"] = json!(true);
+        }
         // FB2: `screenshot` used to be silently ignored on the tree path (the
         // agent got a tree, no file, no error). It is honoured here on the same
         // bound frame.
@@ -3943,7 +3982,8 @@ fn observe(
 fn tap(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError> {
     let settle = requested_settle_or(args, session.default_verb_settle())?;
     // FB3: the reply describes what the action changed (default on).
-    session.set_diff_requested(diff_requested(args)?);
+    let diff = diff_mode(args)?;
+    session.set_diff_requested(diff.requests_diff());
     // SE1: reject an unverifiable pass before the input is injected.
     reject_expect_change_without_pixel_evidence(args)?;
     reject_expect_change_for_settle(args, settle)?;
@@ -3964,7 +4004,7 @@ fn tap(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError> {
         // the same geometry `tap_point` came from; no extra traversal.
         let target =
             acos_protocol::ui::tap_target_json(Some(&describe), Some(&target), Some(&tree), x, y);
-        input_result(session, "tap", target)
+        input_result(session, "tap", target, diff)
     } else {
         let (Some(x), Some(y)) = (
             args.get("x").and_then(Value::as_i64),
@@ -3984,7 +4024,7 @@ fn tap(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError> {
         session.tap(x as i32, y as i32)?;
         let target =
             acos_protocol::ui::tap_target_json(None, None, tree.as_ref(), x as i32, y as i32);
-        input_result(session, "tap", target)
+        input_result(session, "tap", target, diff)
     };
     check_expect_change(args, session, &result)?;
     Ok(result)
@@ -3992,7 +4032,8 @@ fn tap(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError> {
 
 fn long_press(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError> {
     let settle = requested_settle_or(args, session.default_verb_settle())?;
-    session.set_diff_requested(diff_requested(args)?);
+    let diff = diff_mode(args)?;
+    session.set_diff_requested(diff.requests_diff());
     reject_expect_change_without_pixel_evidence(args)?;
     reject_expect_change_for_settle(args, settle)?;
     let duration_ms = match args.get("duration_ms") {
@@ -4059,7 +4100,7 @@ fn long_press(session: &mut ArtSession, args: &Value) -> Result<Value, BackendEr
         let (x, y) = target.tap_point();
         session.long_press(x, y, duration_ms)?;
         let target = acos_protocol::ui::tap_target_json(Some(&describe), Some(&target), Some(&tree), x, y);
-        input_result(session, "long_press", target)
+        input_result(session, "long_press", target, diff)
     } else {
         let (Some(x), Some(y)) = (
             args.get("x").and_then(Value::as_i64),
@@ -4075,7 +4116,7 @@ fn long_press(session: &mut ArtSession, args: &Value) -> Result<Value, BackendEr
         session.begin_input();
         session.long_press(x as i32, y as i32, duration_ms)?;
         let target = acos_protocol::ui::tap_target_json(None, None, tree.as_ref(), x as i32, y as i32);
-        input_result(session, "long_press", target)
+        input_result(session, "long_press", target, diff)
     };
     check_expect_change(args, session, &result)?;
     Ok(result)
@@ -4094,7 +4135,8 @@ fn long_press(session: &mut ArtSession, args: &Value) -> Result<Value, BackendEr
 /// naming the attempts and the last tree's texts.
 fn swipe(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError> {
     let settle = requested_settle_or(args, session.default_verb_settle())?;
-    session.set_diff_requested(diff_requested(args)?);
+    let diff = diff_mode(args)?;
+    session.set_diff_requested(diff.requests_diff());
     reject_expect_change_without_pixel_evidence(args)?;
     reject_expect_change_for_settle(args, settle)?;
     let (from, to, duration_ms) = swipe_points(session, args)?;
@@ -4121,7 +4163,7 @@ fn swipe(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError> 
         session.set_settle_mode(settle);
         session.begin_input();
         let report = session.scroll_until(&selector, from, to, duration_ms, fling, max_attempts)?;
-        let mut result = input_result(session, "swipe", Value::Null);
+        let mut result = input_result(session, "swipe", Value::Null, diff);
         result["until"] = json!({
             "selector": describe,
             "found": true,
@@ -4134,7 +4176,7 @@ fn swipe(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError> 
         session.set_settle_mode(settle);
         session.begin_input();
         session.swipe(from, to, duration_ms, fling)?;
-        input_result(session, "swipe", Value::Null)
+        input_result(session, "swipe", Value::Null, diff)
     };
     check_expect_change(args, session, &result)?;
     Ok(result)
@@ -4483,7 +4525,8 @@ fn type_text(
     allowed_roots: &[PathBuf],
 ) -> Result<Value, BackendError> {
     let settle = requested_settle_or(args, session.default_verb_settle())?;
-    session.set_diff_requested(diff_requested(args)?);
+    let diff = diff_mode(args)?;
+    session.set_diff_requested(diff.requests_diff());
     reject_expect_change_for_settle(args, settle)?;
     let clear = clear_requested(args)?;
     let secret = secret_file_input(args);
@@ -4591,7 +4634,7 @@ fn type_text(
     } else {
         input_target(text.as_deref().unwrap_or(""), &decision)
     };
-    let mut result = input_result(session, "text", target);
+    let mut result = input_result(session, "text", target, diff);
     if secret {
         if let Some(object) = result.as_object_mut() {
             object.remove("changes");
@@ -4616,7 +4659,8 @@ fn type_text(
 
 fn key(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError> {
     let settle = requested_settle_or(args, session.default_verb_settle())?;
-    session.set_diff_requested(diff_requested(args)?);
+    let diff = diff_mode(args)?;
+    session.set_diff_requested(diff.requests_diff());
     reject_expect_change_for_settle(args, settle)?;
     let code = args.get("code").cloned().unwrap_or(Value::Null);
     let value = if let Some(name) = code.as_str() {
@@ -4644,7 +4688,7 @@ fn key(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError> {
              (enter, back, tab, ...)",
         ));
     };
-    let result = input_result(session, "key", value);
+    let result = input_result(session, "key", value, diff);
     check_expect_change(args, session, &result)?;
     Ok(result)
 }
@@ -4697,9 +4741,13 @@ fn action(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError>
                 Some(other) => {
                     return Err(BackendError::Protocol {
                         code: ErrorCode::InvalidArgument,
-                        detail: format!("invalid argument `action.clear`: must be a boolean (got {other})"),
+                        detail: format!(
+                            "invalid argument `action.clear`: must be a boolean (got {other})"
+                        ),
                         hint: None,
-                        details: Some(json!({"field": "action.clear", "reason": "must be a boolean"})),
+                        details: Some(
+                            json!({"field": "action.clear", "reason": "must be a boolean"}),
+                        ),
                     });
                 }
             }
@@ -5037,11 +5085,7 @@ impl PendingRn {
 
     /// Symbolicate (or recall) the error and put the block into `reply["rn"]`,
     /// within [`RN_LOGS_BUDGET`].
-    fn finish(
-        self,
-        memo: &Mutex<acos_verify::symbolicate::SymbolicationMemo>,
-        reply: &mut Value,
-    ) {
+    fn finish(self, memo: &Mutex<acos_verify::symbolicate::SymbolicationMemo>, reply: &mut Value) {
         self.finish_within(RN_LOGS_BUDGET, memo, reply);
     }
 
@@ -6324,10 +6368,7 @@ fn attach_observation(
         object.insert("tree_truncated".into(), json!(shaped.truncated));
         object.insert("tree_complete".into(), json!(shaped.complete));
         object.insert("tree_truncated_by".into(), json!(shaped.truncated_by));
-        object.insert(
-            "tree_guest_truncated".into(),
-            json!(shaped.guest_truncated),
-        );
+        object.insert("tree_guest_truncated".into(), json!(shaped.guest_truncated));
         object.insert(
             "tree_max_nodes_truncated".into(),
             json!(shaped.max_nodes_truncated),
@@ -6418,11 +6459,13 @@ fn requested_settle_or(args: &Value, default: &'static str) -> Result<&'static s
 /// and frame identity and `settled:false`, so the agent can use what is on
 /// screen; assertions and `verify` never count that as a pass.
 fn settle_timeout_arg(args: &Value) -> Result<Option<u64>, BackendError> {
-    let invalid = |reason: String| BackendError::Protocol {
+    let invalid = |reason: String| {
+        BackendError::Protocol {
         code: ErrorCode::InvalidArgument,
         detail: format!("invalid argument `settle_timeout_ms`: {reason}"),
         hint: Some("settle_timeout_ms is a positive integer in milliseconds (1..=600000); omit it for the engine default.".to_string()),
         details: Some(json!({"field": "settle_timeout_ms", "reason": reason})),
+    }
     };
     match args.get("settle_timeout_ms") {
         None | Some(Value::Null) => Ok(None),
@@ -6435,26 +6478,306 @@ fn settle_timeout_arg(args: &Value) -> Result<Option<u64>, BackendError> {
                 Value::Number(number.clone())
             ))),
         },
-        Some(other) => Err(invalid(format!(
-            "must be a positive integer (got {other})"
-        ))),
+        Some(other) => Err(invalid(format!("must be a positive integer (got {other})"))),
     }
 }
 
-/// FB3: parse the per-action `diff` flag. Default **on**; a non-bool is an
-/// argument error, never silently ignored.
-fn diff_requested(args: &Value) -> Result<bool, BackendError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffMode {
+    None,
+    Summary,
+    Full,
+}
+
+impl DiffMode {
+    fn requests_diff(self) -> bool {
+        self != DiffMode::None
+    }
+}
+
+/// Parse `diff`: absent = bounded summary, `false` = off, `true` = full (the
+/// pre-v0.8.0 shape), `"full"` = full and `"summary"` = the bounded summary.
+fn diff_mode(args: &Value) -> Result<DiffMode, BackendError> {
     match args.get("diff") {
-        None => Ok(true),
-        Some(Value::Bool(value)) => Ok(*value),
+        None => Ok(DiffMode::Summary),
+        Some(Value::Bool(false)) => Ok(DiffMode::None),
+        Some(Value::Bool(true)) => Ok(DiffMode::Full),
+        Some(Value::String(value)) if value.eq_ignore_ascii_case("full") => Ok(DiffMode::Full),
+        Some(Value::String(value)) if value.eq_ignore_ascii_case("summary") => {
+            Ok(DiffMode::Summary)
+        }
         Some(other) => Err(BackendError::Failed {
             code: ErrorCode::InvalidArgument,
-            detail: format!("`diff` must be a boolean (got {other})"),
+            detail: format!("`diff` must be a boolean or \"full\"/\"summary\" (got {other})"),
         }),
     }
 }
 
-fn input_result(session: &mut ArtSession, kind: &str, target: Value) -> Value {
+/// Parse the v0.8.0 lean-reply opt-in. A non-bool is an argument error: a typo
+/// must never silently leave the compact reply in place.
+fn verbose_requested(args: &Value) -> Result<bool, BackendError> {
+    match args.get("verbose") {
+        None => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(other) => Err(BackendError::Failed {
+            code: ErrorCode::InvalidArgument,
+            detail: format!("`verbose` must be a boolean (got {other})"),
+        }),
+    }
+}
+
+fn include_frame_requested(args: &Value) -> Result<bool, BackendError> {
+    match args.get("include_frame") {
+        None => Ok(true),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(other) => Err(BackendError::Failed {
+            code: ErrorCode::InvalidArgument,
+            detail: format!("`include_frame` must be a boolean (got {other})"),
+        }),
+    }
+}
+
+fn compact_settle(settle: &Value) -> Value {
+    let mut compact = serde_json::Map::new();
+    for key in [
+        "mode",
+        "settled",
+        "bound",
+        "reason",
+        "state_changed",
+        "pixels_changed",
+        "task_finished",
+        "animating",
+        "waited_ms",
+    ] {
+        if let Some(value) = settle.get(key) {
+            compact.insert(key.to_string(), value.clone());
+        }
+    }
+    Value::Object(compact)
+}
+
+fn compact_timing(timing: &Value) -> Value {
+    match timing.get("total_ms") {
+        Some(total) => json!({"total_ms": total}),
+        None => timing.clone(),
+    }
+}
+
+fn compact_node_ref(node: &Value) -> Value {
+    let mut compact = serde_json::Map::new();
+    for key in [
+        "id",
+        "resource_id",
+        "class",
+        "text",
+        "content_desc",
+        "bounds",
+        "clickable",
+        "window",
+    ] {
+        if let Some(value) = node.get(key) {
+            compact.insert(key.to_string(), value.clone());
+        }
+    }
+    Value::Object(compact)
+}
+
+fn compact_target(target: &Value) -> Value {
+    let Some(object) = target.as_object() else {
+        return target.clone();
+    };
+    if !object.contains_key("point") && !object.contains_key("hit") {
+        let mut compact = object.clone();
+        if let Some(node) = object.get("node").filter(|value| value.is_object()) {
+            compact.insert("node".to_string(), compact_node_ref(node));
+        }
+        return Value::Object(compact);
+    }
+    let mut compact = serde_json::Map::new();
+    for key in ["selector", "point"] {
+        if let Some(value) = object.get(key) {
+            compact.insert(key.to_string(), value.clone());
+        }
+    }
+    if let Some(node) = object.get("node").filter(|value| value.is_object()) {
+        compact.insert("node".to_string(), compact_node_ref(node));
+    }
+    if let Some(hit) = object.get("hit").and_then(Value::as_object) {
+        let mut compact_hit = serde_json::Map::new();
+        for key in ["method", "clickable", "note"] {
+            if let Some(value) = hit.get(key) {
+                compact_hit.insert(key.to_string(), value.clone());
+            }
+        }
+        for key in ["node", "consumer", "suggest"] {
+            match hit.get(key) {
+                Some(value) if value.is_object() => {
+                    compact_hit.insert(key.to_string(), compact_node_ref(value));
+                }
+                Some(value) => {
+                    compact_hit.insert(key.to_string(), value.clone());
+                }
+                None => {}
+            }
+        }
+        compact.insert("hit".to_string(), Value::Object(compact_hit));
+    }
+    Value::Object(compact)
+}
+
+fn compact_first_frame(report: &Value) -> Value {
+    let mut compact = serde_json::Map::new();
+    for key in [
+        "traversals",
+        "settled",
+        "bound",
+        "placeholder",
+        "placeholder_suspect",
+        "frame_seq",
+    ] {
+        if let Some(value) = report.get(key) {
+            compact.insert(key.to_string(), value.clone());
+        }
+    }
+    Value::Object(compact)
+}
+
+fn compact_provenance(provenance: &Value) -> Value {
+    let mut compact = serde_json::Map::new();
+    if let Some(apk) = provenance.get("apk").and_then(Value::as_object) {
+        let mut compact_apk = serde_json::Map::new();
+        for key in ["path", "sha256_12", "size_bytes"] {
+            if let Some(value) = apk.get(key) {
+                compact_apk.insert(key.to_string(), value.clone());
+            }
+        }
+        compact.insert("apk".to_string(), Value::Object(compact_apk));
+    }
+    for key in ["engine", "fidelity"] {
+        if let Some(value) = provenance.get(key) {
+            compact.insert(key.to_string(), value.clone());
+        }
+    }
+    Value::Object(compact)
+}
+
+fn is_attached_module(row: &Value) -> bool {
+    let state = row.get("state").and_then(Value::as_str);
+    let attached_flag = row.get("attached").and_then(Value::as_bool);
+    let profile = row.get("profile").and_then(Value::as_str).unwrap_or("off");
+    state == Some("attached")
+        || attached_flag == Some(true)
+        || (state.is_none() && attached_flag.is_none() && profile != "off" && !profile.is_empty())
+}
+
+/// The launch reply's attached-module list: compact rows plus the count of
+/// modules this session did not attach.
+fn attached_modules(modules: &[Value]) -> (Vec<Value>, usize) {
+    let attached: Vec<Value> = modules
+        .iter()
+        .filter(|row| is_attached_module(row))
+        .map(|row| {
+            json!({
+                "id": row.get("id").and_then(Value::as_str).unwrap_or(""),
+                "profile": row.get("profile").and_then(Value::as_str).unwrap_or(""),
+            })
+        })
+        .collect();
+    let off = modules.len().saturating_sub(attached.len());
+    (attached, off)
+}
+
+fn launch_reply_can_compact(result: &Value) -> bool {
+    result
+        .pointer("/settle/settled")
+        .and_then(Value::as_bool)
+        != Some(false)
+        && result
+            .pointer("/first_frame/placeholder")
+            .and_then(Value::as_bool)
+            != Some(true)
+}
+
+fn lean_launch_result(result: &mut Value, verbose: bool) {
+    if verbose || !launch_reply_can_compact(result) {
+        return;
+    }
+    let Some(object) = result.as_object_mut() else {
+        return;
+    };
+    let modules = object.remove("modules").unwrap_or(Value::Null);
+    let rows = modules.as_array().cloned().unwrap_or_default();
+    let (attached, off) = attached_modules(&rows);
+    object.insert("modules".into(), Value::Array(attached));
+    object.insert("modules_off".into(), json!(off));
+    object.insert("modules_total".into(), json!(rows.len()));
+    object.insert("modules_note".into(), json!("full catalog: acos_services"));
+    if let Some(settle) = object
+        .get("settle")
+        .cloned()
+        .filter(|value| value.is_object())
+    {
+        object.insert("settle".into(), compact_settle(&settle));
+    }
+    if let Some(timing) = object
+        .get("timing")
+        .cloned()
+        .filter(|value| value.is_object())
+    {
+        object.insert("timing".into(), compact_timing(&timing));
+    }
+    if let Some(first_frame) = object.get("first_frame").cloned() {
+        object.insert("first_frame".into(), compact_first_frame(&first_frame));
+    }
+    if let Some(provenance) = object.get("provenance").cloned() {
+        object.insert("provenance".into(), compact_provenance(&provenance));
+    }
+    object.remove("boot_image");
+    object.remove("evidence");
+}
+
+fn lean_art_result(result: &mut Value, tool: &str, verbose: bool) {
+    if verbose
+        || result
+            .pointer("/settle/settled")
+            .and_then(Value::as_bool)
+            == Some(false)
+    {
+        return;
+    }
+    let Some(object) = result.as_object_mut() else {
+        return;
+    };
+    if let Some(settle) = object
+        .get("settle")
+        .cloned()
+        .filter(|value| value.is_object())
+    {
+        object.insert("settle".into(), compact_settle(&settle));
+    }
+    if let Some(timing) = object
+        .get("timing")
+        .cloned()
+        .filter(|value| value.is_object())
+    {
+        object.insert("timing".into(), compact_timing(&timing));
+    }
+    if matches!(
+        tool,
+        "acos_tap" | "acos_text" | "acos_key" | "acos_swipe" | "acos_action" | "long_press"
+    ) {
+        if let Some(target) = object
+            .get("target")
+            .cloned()
+            .filter(|value| value.is_object())
+        {
+            object.insert("target".into(), compact_target(&target));
+        }
+    }
+}
+
+fn input_result(session: &mut ArtSession, kind: &str, target: Value, diff: DiffMode) -> Value {
     // REL3E: the resolved target and its hit-test are the action's own evidence,
     // so they travel with the delivery the verifier reads (a scenario step's JSON
     // carries the same block the MCP reply does).
@@ -6501,8 +6824,12 @@ fn input_result(session: &mut ArtSession, kind: &str, target: Value) -> Value {
     // FB3: what the action changed, from the two trees the session already
     // holds (the pre-action tree and the tree this action's settle bound). Only
     // present when asked for: `diff:false` is the pre-FB3 reply, byte for byte.
-    if session.diff_requested() {
-        result["changes"] = serde_json::to_value(session.tree_changes()).unwrap_or(Value::Null);
+    match diff {
+        DiffMode::None => {}
+        DiffMode::Summary => result["changes"] = session.tree_changes_summary(),
+        DiffMode::Full => {
+            result["changes"] = serde_json::to_value(session.tree_changes()).unwrap_or(Value::Null)
+        }
     }
     let prompts = session.last_capability_prompts();
     if !prompts.is_empty() {
@@ -6749,12 +7076,8 @@ fn shaped_tree(artifacts: &Path, tree: &UiTree, max_nodes: usize, args: &Value) 
         session: None,
         max_nodes: Some(max_nodes),
     };
-    let shaped = reply::shape_tree_with_disk(
-        &full_value,
-        &full_value,
-        Some(tree.frame.frame_seq),
-        &opts,
-    );
+    let shaped =
+        reply::shape_tree_with_disk(&full_value, &full_value, Some(tree.frame.frame_seq), &opts);
     ShapedTreeReply {
         view: shaped.view,
         max_nodes,
@@ -7892,18 +8215,142 @@ mod tests {
         assert_eq!(evidence["acked"], json!(0));
     }
 
-    /// FB3: `diff` defaults on and a non-boolean is a typed argument error.
     #[test]
-    fn fb3_diff_defaults_on_and_rejects_non_booleans() {
-        assert!(diff_requested(&json!({})).unwrap());
-        assert!(diff_requested(&json!({"diff": true})).unwrap());
-        assert!(!diff_requested(&json!({"diff": false})).unwrap());
-        let err = diff_requested(&json!({"diff": "no"})).unwrap_err();
+    fn diff_defaults_to_the_bounded_summary_and_rejects_unknown_modes() {
+        assert_eq!(diff_mode(&json!({})).unwrap(), DiffMode::Summary);
+        assert_eq!(diff_mode(&json!({"diff": true})).unwrap(), DiffMode::Full);
+        assert_eq!(diff_mode(&json!({"diff": "full"})).unwrap(), DiffMode::Full);
+        assert_eq!(
+            diff_mode(&json!({"diff": "summary"})).unwrap(),
+            DiffMode::Summary
+        );
+        assert_eq!(diff_mode(&json!({"diff": false})).unwrap(), DiffMode::None);
+        let err = diff_mode(&json!({"diff": "no"})).unwrap_err();
         assert_eq!(err.code(), ErrorCode::InvalidArgument);
         assert!(
             err.to_string().contains("`diff` must be a boolean"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn verbose_and_include_frame_reject_non_booleans() {
+        assert!(!verbose_requested(&json!({})).unwrap());
+        assert!(verbose_requested(&json!({"verbose": true})).unwrap());
+        assert!(verbose_requested(&json!({"verbose": "yes"})).is_err());
+        assert!(include_frame_requested(&json!({})).unwrap());
+        assert!(!include_frame_requested(&json!({"include_frame": false})).unwrap());
+        assert!(include_frame_requested(&json!({"include_frame": "no"})).is_err());
+    }
+
+    #[test]
+    fn lean_launch_lists_attached_modules_only_and_drops_verbose_blocks() {
+        let modules = vec![
+            json!({"id": "core", "profile": "real", "state": "attached", "fidelity": "real",
+                   "reason": "x".repeat(400)}),
+            json!({"id": "network", "profile": "real", "state": "attached"}),
+            json!({"id": "hw.camera", "profile": "off", "state": "off"}),
+        ];
+        let (attached, off) = attached_modules(&modules);
+        assert_eq!(attached.len(), 2);
+        assert_eq!(off, 1);
+        assert_eq!(attached[0], json!({"id": "core", "profile": "real"}));
+
+        let mut result = json!({
+            "modules": modules,
+            "settle": {"mode": "strict", "settled": true, "bound": "strict-event",
+                       "ack_ms": 2, "first_change_ms": 120, "meaning": "x".repeat(300)},
+            "timing": {"total_ms": 12, "note": "x".repeat(100), "input": {"ack_ms": 2}},
+            "first_frame": {"traversals": 1, "waited_ms": 4, "settled": true,
+                            "bound": "strict-event", "nodes": 4, "placeholder": false,
+                            "placeholder_suspect": false, "frame_seq": 1,
+                            "frame_number": 1, "frames_advanced": false,
+                            "pixels_changed": true, "window_ms": 4},
+            "provenance": {"apk": {"path": "/x.apk", "sha256": "ab".repeat(32),
+                                   "sha256_12": "abababababab", "size_bytes": 10},
+                           "engine": "art", "fidelity": "art-reference", "warnings": []},
+            "boot_image": {"boot_image": "x".repeat(200)},
+        });
+        lean_launch_result(&mut result, false);
+        assert_eq!(result["modules"].as_array().unwrap().len(), 2);
+        assert_eq!(result["modules_off"], json!(1));
+        assert_eq!(result["modules_total"], json!(3));
+        assert!(result.get("boot_image").is_none());
+        assert!(result["settle"].get("meaning").is_none());
+        assert!(result["timing"].get("input").is_none());
+        assert!(result["first_frame"].get("window_ms").is_none());
+        assert_eq!(
+            result["provenance"]["apk"]["sha256_12"],
+            json!("abababababab")
+        );
+        assert!(result["provenance"]["apk"].get("sha256").is_none());
+
+        let mut verbose_result = json!({"modules": modules, "boot_image": {"x": 1}});
+        lean_launch_result(&mut verbose_result, true);
+        assert_eq!(verbose_result["modules"].as_array().unwrap().len(), 3);
+        assert!(verbose_result.get("boot_image").is_some());
+    }
+
+    #[test]
+    fn lean_art_result_compacts_target_settle_and_timing() {
+        let mut result = json!({
+            "target": {
+                "selector": {"id": "inc"},
+                "node": {"id": "n1", "resource_id": "inc", "class": "Button", "text": "Increment",
+                         "content_desc": "", "bounds": "[0,0][10,10]", "clickable": true,
+                         "enabled": true, "focused": false, "password": false,
+                         "scrollable": false, "visible_bounds": "[0,0][10,10]", "window": "main"},
+                "point": {"x": 5, "y": 5},
+                "hit": {"method": "tree-geometry",
+                        "node": {"id": "n1", "resource_id": "inc", "class": "Button",
+                                 "text": "Increment", "content_desc": "", "bounds": "[0,0][10,10]",
+                                 "clickable": true, "enabled": true, "focused": false,
+                                 "password": false, "scrollable": false,
+                                 "visible_bounds": "[0,0][10,10]", "window": "main"},
+                        "clickable": true, "consumer": null, "suggest": null}
+            },
+            "settle": {"mode": "strict", "settled": true, "bound": "strict-event",
+                       "ack_ms": 2, "first_change_ms": 120, "meaning": "x".repeat(300)},
+            "timing": {"total_ms": 12, "note": "x", "input": {"ack_ms": 2}},
+        });
+        lean_art_result(&mut result, "acos_tap", false);
+        assert_eq!(result["target"]["node"]["resource_id"], json!("inc"));
+        assert!(result["target"]["node"].get("visible_bounds").is_none());
+        assert_eq!(result["target"]["hit"]["clickable"], json!(true));
+        assert!(result["settle"].get("meaning").is_none());
+        assert_eq!(result["settle"]["reason"], Value::Null);
+        assert!(result["timing"].get("input").is_none());
+        assert_eq!(result["timing"], json!({"total_ms": 12}));
+
+        let mut verbose_result = json!({
+            "target": {"node": {"id": "n1", "visible_bounds": "x"}},
+            "settle": {"mode": "strict", "meaning": "kept"},
+            "timing": {"total_ms": 1, "input": {"ack_ms": 2}},
+        });
+        lean_art_result(&mut verbose_result, "acos_tap", true);
+        assert_eq!(
+            verbose_result["target"]["node"]["visible_bounds"],
+            json!("x")
+        );
+        assert_eq!(verbose_result["settle"]["meaning"], json!("kept"));
+        assert_eq!(verbose_result["timing"]["input"]["ack_ms"], json!(2));
+    }
+
+    #[test]
+    fn lean_text_target_keeps_the_echo_and_compacts_only_the_node() {
+        let mut result = json!({
+            "target": {
+                "text": "Ada",
+                "text_masked": false,
+                "node": {"id": "n1", "text": "Ada", "visible_bounds": "[0,0][10,10]",
+                         "password": false, "scrollable": false},
+            },
+        });
+        lean_art_result(&mut result, "acos_text", false);
+        assert_eq!(result["target"]["text"], json!("Ada"));
+        assert_eq!(result["target"]["text_masked"], json!(false));
+        assert_eq!(result["target"]["node"]["text"], json!("Ada"));
+        assert!(result["target"]["node"].get("visible_bounds").is_none());
     }
 
     #[test]
@@ -7946,6 +8393,364 @@ mod tests {
         assert!(hint.contains("input landed"), "{hint}");
         assert!(hint.contains("settle: \"content\""), "{hint}");
         assert!(hint.contains("acos_observe_tree"), "{hint}");
+    }
+
+    fn budget_tree() -> Value {
+        let nodes: Vec<Value> = (0..4)
+            .map(|i| {
+                json!({
+                    "id": format!("n{i}_dev.acos.fixtures.counter:id/id{i}"),
+                    "resource_id": format!("dev.acos.fixtures.counter:id/id{i}"),
+                    "class": "android.widget.Button",
+                    "text": format!("Control {i}"),
+                    "content_desc": "",
+                    "bounds": format!("[42,{}][1022,{}]", 300 + i * 120, 420 + i * 120),
+                    "clickable": true,
+                    "visible": true,
+                    "window": "main",
+                    "package": "dev.acos.fixtures.counter",
+                    "enabled": true,
+                    "focused": false,
+                    "password": false,
+                    "scrollable": false,
+                    "checked": false,
+                    "selected": false,
+                })
+            })
+            .collect();
+        json!({
+            "compact": true,
+            "complete": true,
+            "truncated": false,
+            "truncated_by": null,
+            "guest_truncated": false,
+            "max_nodes_truncated": false,
+            "max_nodes": 2000,
+            "node_count": 4,
+            "returned": 4,
+            "cursor": 0,
+            "next_cursor": null,
+            "windows": [],
+            "nodes": nodes,
+            "note": "compact view: visible text/content_desc nodes in reading order; full tree: /run/user/1000/acos/art-sessions/s_budget-0123456789abcdef/tree/1.json"
+        })
+    }
+
+    fn budget_settle() -> Value {
+        json!({
+            "mode": "strict",
+            "settled": true,
+            "bound": "strict-event",
+            "ack_ms": 5,
+            "first_change_ms": 120,
+            "frame_ms": 606,
+            "pixels_changed": true,
+            "state_changed": true,
+            "meaning": "mode=strict frames are event-settled; ack_ms is publish -> the gesture's own FINISHED, first_change_ms is publish -> the probe sample that differs from the pre-action tree, frame_ms is publish -> the bound C1 store",
+            "strict_rule": "event",
+        })
+    }
+
+    fn budget_timing() -> Value {
+        json!({
+            "total_ms": 806,
+            "note": "total_ms is the whole serve verb; the other fields are measured around the acos-art round trip and the host-side absorb",
+            "input": {
+                "absorb_ms": 0,
+                "ack_ms": 5,
+                "bound": "strict-event",
+                "first_change_ms": 120,
+                "frame_ms": 606,
+                "frame_seq_after": 4,
+                "frame_seq_before": 2,
+                "guest_command_ms": 805,
+                "host_recovery_ms": 0,
+                "how": "guest_command_ms is the whole tap/key/type_text round trip (guest delivery + its settle window + C1 capture); input_ack_ms is the guest's own delivery ack; absorb_ms is host PNG read + tree parse; settle_estimate_ms is the remainder",
+                "input_ack_ms": 5,
+                "mode": "strict",
+                "recovery_polls": 0,
+                "settle_estimate_ms": 800,
+                "settled": true,
+            }
+        })
+    }
+
+    fn budget_launch_result() -> Value {
+        let modules: Vec<Value> = (0..32)
+            .map(|i| {
+                json!({
+                    "id": if i == 0 { "core".to_string() } else { format!("module.{i}") },
+                    "profile": if i == 0 { "real" } else { "off" },
+                    "attach": "hot",
+                    "state": if i == 0 { "attached" } else { "off" },
+                    "fidelity": if i == 0 { "real" } else { "off" },
+                    "reason": "x".repeat(300),
+                    "details": {"services": 24, "note": "y".repeat(200)},
+                })
+            })
+            .collect();
+        let mut result = json!({
+            "session_id": "s_budget",
+            "session_token": "0123456789abcdef",
+            "launched": true,
+            "relaunch": false,
+            "reused_live_session": false,
+            "restarted_finished_task": false,
+            "data_preserved": false,
+            "replaced_guest": null,
+            "activity": "dev.acos.fixtures.counter/.MainActivity",
+            "apk": "/home/Qui/Projects/acos/fixtures/build/apps/counter.apk",
+            "artifacts_dir": "/run/user/1000/acos/art-sessions/s_budget-0123456789abcdef",
+            "stage_reached": "first_frame",
+            "isolation": "fresh-guest-process",
+            "tree": budget_tree(),
+        });
+        result["tree_shaped"] = json!(true);
+        result["tree_max_nodes"] = json!(2000);
+        result["tree_node_count"] = json!(4);
+        result["tree_truncated"] = json!(false);
+        result["tree_complete"] = json!(true);
+        result["tree_truncated_by"] = Value::Null;
+        result["tree_guest_truncated"] = json!(false);
+        result["tree_max_nodes_truncated"] = json!(false);
+        result["tree_path"] = json!("/run/user/1000/acos/art-sessions/s_budget-0123456789abcdef/tree/1.json");
+        result["tree_next_cursor"] = Value::Null;
+        result["events"] = json!([]);
+        result["boot_ms"] = json!(3);
+        result["ms_basis"] = json!("observed_at_ready");
+        result["stages"] = json!([
+            {"stage": "process", "ok": true, "status": "ok", "ms": 3},
+            {"stage": "activity_resumed", "ok": true, "status": "ok", "ms": 3},
+            {"stage": "first_frame", "ok": true, "status": "ok", "ms": 3}
+        ]);
+        result["provenance"] = json!({
+            "apk": {"path": "/home/Qui/Projects/acos/fixtures/build/apps/counter.apk",
+                    "sha256": "ab".repeat(32), "sha256_12": "abababababab", "size_bytes": 12756},
+            "engine": "art",
+            "fidelity": "art-reference",
+            "warnings": [],
+            "rule": "x".repeat(120),
+        });
+        result["animations"] = json!("on");
+        result["theme"] = json!("light");
+        result["insets"] = json!("carve");
+        result["modules"] = json!(modules);
+        result["extra_apks"] = json!([]);
+        result["boot_image"] = json!({"boot_image": "z".repeat(120), "cache": "hit"});
+        result["frame"] = json!({"frame_seq": 1, "md5": "", "captured_at": "2026-01-01T00:00:00Z",
+                                 "buffer_generation": 1, "frame_number": 1, "pixels": false,
+                                 "identity": "C1 buffer metadata (no pixel copy)"});
+        result["last_frame_seq"] = json!(1);
+        result["settle"] = budget_settle();
+        result["first_frame"] = json!({"traversals": 1, "waited_ms": 4, "event_waits": 0,
+                                       "settled": true, "bound": "strict-event", "nodes": 4,
+                                       "placeholder": false, "placeholder_suspect": false,
+                                       "budget_ms": 3000, "frame_seq": 1, "frame_number": 1,
+                                       "frames": 1, "frames_advanced": false,
+                                       "pixels_compared": false, "pixels_changed": false,
+                                       "window_ms": 3000, "window_spent": false});
+        result["timing"] = json!({"total_ms": 350, "note": "total_ms is the whole serve verb; the other fields are measured around the acos-art round trip and the host-side absorb"});
+        result["engine"] = json!("art");
+        result["engine_frozen"] = json!(false);
+        result["trust"] = json!("trusted");
+        result["evidence_label"] = json!("host-pixel");
+        result["evidence"] = json!({"frame": "host-observed", "tree": "guest-asserted",
+                                    "logs": "guest-asserted", "input_acks": "guest-asserted",
+                                    "state_change": "host-observed"});
+        result
+    }
+
+    fn budget_tap_result() -> Value {
+        let mut button = UiNode::new(
+            "n4_dev.acos.fixtures.counter:id/inc",
+            "android.widget.Button",
+            Bounds::new(42, 368, 273, 494),
+        )
+        .with_resource_id("dev.acos.fixtures.counter:id/inc")
+        .with_text("Increment");
+        button.clickable = true;
+        button.window = "main".into();
+        let target = acos_protocol::ui::tap_target_json(
+            Some(&json!({"id": "inc"})),
+            Some(&button),
+            None,
+            157,
+            431,
+        );
+        let changes = acos_protocol::TreeChanges::none(Default::default(), "Main").summary(0, 0);
+        json!({
+            "action": "tap",
+            "accepted": true,
+            "state_changed": true,
+            "handled": true,
+            "handled_evidence": {"source": "guest", "published": 2, "acked": 2, "unhandled": []},
+            "acks": [{"seq": 1, "handled": true, "latency_us": 5}],
+            "target": target,
+            "settle": budget_settle(),
+            "input_evidence": "`handled` is the app window's own finishInputEvent(handled) answer (guest-asserted, one ack per InputMessage); state_changed is the host's own strict pixel+tree comparison in strict mode, the content-signature comparison in content mode (icons/geometry animation excluded), and the guest's tree-change verdict in fast mode (a fast frame may be mid-animation)",
+            "changes": changes,
+            "timing": budget_timing(),
+            "session_id": "s_budget",
+            "animations": "on",
+            "theme": "light",
+            "insets": "carve",
+            "engine": "art",
+            "engine_frozen": false,
+            "trust": "trusted",
+            "evidence_label": "host-pixel",
+            "evidence": {"frame": "host-observed", "tree": "guest-asserted",
+                         "logs": "guest-asserted", "input_acks": "guest-asserted",
+                         "state_change": "host-observed"},
+            "modules_summary": {"attached": [{"id": "core", "profile": "real"}], "total": 32},
+            "extra_apks": [],
+            "frame": {"frame_seq": 4, "md5": "", "captured_at": "2026-01-01T00:00:00Z",
+                      "buffer_generation": 4, "frame_number": 4, "pixels": false,
+                      "identity": "C1 buffer metadata (no pixel copy)"},
+            "last_frame_seq": 4,
+        })
+    }
+
+    fn budget_observe_result() -> Value {
+        json!({
+            "package": "dev.acos.fixtures.counter",
+            "activity": "dev.acos.fixtures.counter/.MainActivity",
+            "display": {"w": 1080, "h": 2400},
+            "stage_reached": "first_frame",
+            "windows": 1,
+            "truncated": false,
+            "tree_complete": true,
+            "tree_truncated_by": null,
+            "tree_guest_truncated": false,
+            "tree_max_nodes_truncated": false,
+            "max_nodes": 2000,
+            "node_count": 4,
+            "tree": budget_tree(),
+            "tree_shaped": true,
+            "tree_path": "/run/user/1000/acos/art-sessions/s_budget-0123456789abcdef/tree/1.json",
+            "tree_next_cursor": null,
+            "settle": budget_settle(),
+            "timing": {"total_ms": 180, "note": "x".repeat(120), "read": {"traverse_ms": 40}},
+            "session_id": "s_budget",
+            "animations": "on",
+            "theme": "light",
+            "insets": "carve",
+            "engine": "art",
+            "engine_frozen": false,
+            "trust": "trusted",
+            "evidence_label": "guest-asserted",
+            "evidence": {"frame": "host-observed", "tree": "guest-asserted",
+                         "logs": "guest-asserted", "input_acks": "guest-asserted",
+                         "state_change": "host-observed"},
+            "modules_summary": {"attached": [{"id": "core", "profile": "real"}], "total": 32},
+            "extra_apks": [],
+            "frame": {"frame_seq": 1, "md5": "", "captured_at": "2026-01-01T00:00:00Z",
+                      "buffer_generation": 1, "frame_number": 1, "pixels": false,
+                      "identity": "C1 buffer metadata (no pixel copy)"},
+            "last_frame_seq": 1,
+        })
+    }
+
+    fn envelope_bytes(result: Value) -> usize {
+        let envelope = Envelope::pass(
+            "req_budget",
+            ProtocolBackend::AcosNative,
+            Fidelity::ArtReference,
+            Metrics::wall_ms(1),
+        )
+        .with_session_id("s_budget".to_string())
+        .with_value_result(result);
+        serde_json::to_string(&envelope).unwrap().len()
+    }
+
+    #[test]
+    fn default_launch_observe_and_tap_envelopes_fit_the_byte_budgets() {
+        let mut launch = budget_launch_result();
+        lean_launch_result(&mut launch, false);
+        let launch_bytes = envelope_bytes(launch);
+        assert!(
+            launch_bytes < 4096,
+            "default counter-shaped launch envelope is {launch_bytes} bytes"
+        );
+
+        let mut observe = budget_observe_result();
+        lean_art_result(&mut observe, "acos_observe_tree", false);
+        let observe_bytes = envelope_bytes(observe);
+        assert!(
+            observe_bytes < 8192,
+            "default counter-shaped observe_tree envelope is {observe_bytes} bytes"
+        );
+
+        let mut tap = budget_tap_result();
+        lean_art_result(&mut tap, "acos_tap", false);
+        let tap_bytes = envelope_bytes(tap);
+        assert!(
+            tap_bytes < 6144,
+            "default counter-shaped tap envelope is {tap_bytes} bytes"
+        );
+    }
+
+    #[test]
+    fn unsettled_observe_keeps_the_full_settle_diagnostics() {
+        let mut result = budget_observe_result();
+        result["settle"] = json!({
+            "mode": "strict",
+            "settled": false,
+            "bound": "timeout",
+            "reason": "newer-store",
+            "pending": {"views": 2, "messages": 1},
+            "stall_pending_ms": 442,
+            "stale_samples": [{"seq": 1, "age_ms": 900}],
+            "anim_callbacks": 3,
+            "meaning": "strict settle could not prove a quiet window",
+            "waited_ms": 3000,
+        });
+        lean_art_result(&mut result, "acos_observe_tree", false);
+        assert_eq!(result["settle"]["settled"], json!(false));
+        assert_eq!(result["settle"]["reason"], json!("newer-store"));
+        assert!(result["settle"]["meaning"].is_string());
+        assert!(result["settle"]["pending"].is_object());
+        assert_eq!(result["settle"]["stall_pending_ms"], json!(442));
+        assert!(result["settle"]["stale_samples"].is_array());
+        assert_eq!(result["settle"]["anim_callbacks"], json!(3));
+        assert!(result["settle"]["waited_ms"].is_number());
+    }
+
+    #[test]
+    fn unsettled_and_placeholder_launches_keep_full_failure_diagnostics() {
+        let mut unsettled = budget_launch_result();
+        unsettled["settle"] = json!({
+            "mode": "strict",
+            "settled": false,
+            "bound": "timeout",
+            "reason": "newer-store",
+            "meaning": "strict settle could not prove a quiet window",
+            "pending": {"views": 2},
+            "stall_pending_ms": 442,
+            "stale_samples": [{"seq": 1}],
+            "anim_callbacks": 3,
+        });
+        unsettled["first_frame"]["settled"] = json!(false);
+        lean_launch_result(&mut unsettled, false);
+        assert_eq!(unsettled["modules"].as_array().unwrap().len(), 32);
+        assert!(unsettled.get("modules_off").is_none());
+        assert!(unsettled.get("boot_image").is_some());
+        assert!(unsettled.get("evidence").is_some());
+        assert!(unsettled["settle"]["meaning"].is_string());
+        assert!(unsettled["settle"]["pending"].is_object());
+        assert_eq!(unsettled["settle"]["stall_pending_ms"], json!(442));
+        assert!(unsettled["settle"]["stale_samples"].is_array());
+        assert_eq!(unsettled["settle"]["anim_callbacks"], json!(3));
+        assert_eq!(unsettled["first_frame"]["window_ms"], json!(3000));
+
+        let mut placeholder = budget_launch_result();
+        placeholder["first_frame"]["placeholder"] = json!(true);
+        placeholder["settle"]["settled"] = json!(true);
+        lean_launch_result(&mut placeholder, false);
+        assert_eq!(placeholder["modules"].as_array().unwrap().len(), 32);
+        assert!(placeholder.get("modules_off").is_none());
+        assert!(placeholder.get("boot_image").is_some());
+        assert!(placeholder["first_frame"]["placeholder"].is_boolean());
+        assert!(placeholder["settle"]["meaning"].is_string());
     }
 
     #[test]
@@ -8936,12 +9741,8 @@ mod tests {
         )
         .with_session_id("s_legacy".to_string())
         .with_value_result(json!({"session_id": "s_legacy", "tree": raw}));
-        let shaped = shape_legacy_tree_reply(
-            envelope.clone(),
-            "s_legacy",
-            &json!({"max_nodes": 1}),
-            &dir,
-        );
+        let shaped =
+            shape_legacy_tree_reply(envelope.clone(), "s_legacy", &json!({"max_nodes": 1}), &dir);
         let result = shaped.result().expect("result");
         assert_eq!(result["max_nodes"], json!(1));
         assert_eq!(result["tree_max_nodes"], json!(1));
@@ -10213,7 +11014,11 @@ mod tests {
 
     /// One `/symbolicate` answer, sent only once the returned sender fires; the
     /// receiver fires when the request has arrived.
-    fn gated_metro() -> (u16, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    fn gated_metro() -> (
+        u16,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -10243,12 +11048,14 @@ mod tests {
         use std::sync::{Arc, Mutex};
         use std::time::{Duration, Instant};
 
-        let record = |port| acos_verify::backend::LogRecord {
+        let record = |port| {
+            acos_verify::backend::LogRecord {
             seq: 1,
             timestamp_ms: 1,
             level: LogLevel::Error,
             tag: "ReactNativeJS".to_string(),
             message: format!("TypeError: x\n    at onPress (http://localhost:{port}/index.bundle?platform=android:1:120)"),
+        }
         };
         let wait = Duration::from_secs(5);
         let poll = |memo: Arc<Mutex<acos_verify::symbolicate::SymbolicationMemo>>, port, budget| {
@@ -10266,7 +11073,9 @@ mod tests {
 
         // held before the poll: no request, an honest reason, back on time
         let (port, asked, _release) = gated_metro();
-        let memo = Arc::new(Mutex::new(acos_verify::symbolicate::SymbolicationMemo::default()));
+        let memo = Arc::new(Mutex::new(
+            acos_verify::symbolicate::SymbolicationMemo::default(),
+        ));
         let held = memo.lock().unwrap();
         let started = Instant::now();
         let reply = poll(Arc::clone(&memo), port, Duration::from_millis(100))
@@ -10310,24 +11119,31 @@ mod tests {
         let fast_port = fast_listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
             for mut stream in fast_listener.incoming().flatten() {
-                let body =
-                    json!({"stack": [{"file": "App.js", "lineNumber": 26, "column": 4}]}).to_string();
+                let body = json!({"stack": [{"file": "App.js", "lineNumber": 26, "column": 4}]})
+                    .to_string();
                 let _ = stream.write_all(
-                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len())
-                        .as_bytes(),
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
                 );
             }
         });
 
-        let record = |seq, p| acos_verify::backend::LogRecord {
+        let record = |seq, p| {
+            acos_verify::backend::LogRecord {
             seq,
             timestamp_ms: seq,
             level: LogLevel::Error,
             tag: "ReactNativeJS".to_string(),
             message: format!("TypeError: x\n    at onPress (http://localhost:{p}/index.bundle?platform=android:1:120)"),
+        }
         };
 
-        let memo = Arc::new(Mutex::new(acos_verify::symbolicate::SymbolicationMemo::default()));
+        let memo = Arc::new(Mutex::new(
+            acos_verify::symbolicate::SymbolicationMemo::default(),
+        ));
         let mut warm_reply = json!({});
         PendingRn::from_records(&[record(1, fast_port)], Some(fast_port), &[])
             .unwrap()
@@ -10543,5 +11359,4 @@ done\n",
         std::fs::create_dir_all(&cache).unwrap();
         std::fs::canonicalize(&cache).unwrap_or(cache)
     }
-
 }
