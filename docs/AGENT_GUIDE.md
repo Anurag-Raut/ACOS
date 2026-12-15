@@ -172,7 +172,9 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> ver
    when `max_nodes` caps the inline result); an out-of-range `cursor` reports
    `cursor_out_of_range: true` with `returned: 0` and still keeps `tree_path`.
    Before the app has a window the reply is `unsupported` with
-   `details.reason = "not_ready"` — never an empty tree.
+   `details.reason = "not_ready"` — never an empty tree. Each window's nodes
+   carry its `window` label; a dialog or React Native `Modal` appears only
+   under its own dialog window, never also duplicated under `main`.
 5. **Act.** `acos_tap {"text": "Increment"}` (preferred),
    `acos_tap {"content_desc": "Search Japanese dictionary"}`,
    `acos_tap {"id": "inc"}`, `acos_tap {"x":.., "y":..}`,

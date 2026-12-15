@@ -1046,7 +1046,10 @@ public final class AppMain {
         }
         if (v instanceof ViewGroup) {
             ViewGroup g = (ViewGroup) v;
-            for (int i = 0; i < g.getChildCount(); i++) n += downgradeRipples(g.getChildAt(i));
+            for (int i = 0; i < g.getChildCount(); i++) {
+                View child = ViewChildren.childAt(g, i);
+                if (child != null) n += downgradeRipples(child);
+            }
         }
         return n;
     }
@@ -1308,12 +1311,12 @@ public final class AppMain {
             boolean first = true;
             int n = g.getChildCount();
             for (int i = 0; i < n; i++) {
+                View child = ViewChildren.childAt(g, i);
+                if (child == null) continue;
                 if (budget[0] <= 0) {
                     truncated[0] = true;
                     break;
                 }
-                View child = g.getChildAt(i);
-                if (child == null) continue;
                 StringBuilder one = new StringBuilder();
                 dumpNode(child, one, budget, truncated, window);
                 if (one.length() == 0) continue;
