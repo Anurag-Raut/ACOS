@@ -1185,6 +1185,8 @@ pub enum SessionCommand {
     Text(SessionTextArgs),
     /// Read the guest log buffer.
     Logs(SessionCmdArgs),
+    /// Seed, read or remove files in the app's private data directory.
+    Files(SessionFilesArgs),
     /// MPROC1: run a session service control op (`--module`, `--op`, `--args`).
     ///
     /// `--module intents` is the capture and deep-link target: `--op open_url`
@@ -1217,6 +1219,7 @@ pub fn session(command: SessionCommand) -> ExitCode {
         SessionCommand::Key(args) => session_key(args),
         SessionCommand::Text(args) => session_text(args),
         SessionCommand::Logs(args) => session_logs(args),
+        SessionCommand::Files(args) => session_files(args),
         SessionCommand::Ctl(args) => session_ctl(args),
         SessionCommand::OpenUrl(args) => session_open_url(args),
         SessionCommand::PickFile(args) => session_pick_file(args),
@@ -1618,6 +1621,186 @@ fn session_logs(args: SessionCmdArgs) -> ExitCode {
         min_priority: args.min_priority.clone(),
         json: args.json,
     })
+}
+
+/// Arguments for `acos session files`.
+#[derive(Debug, clap::Args)]
+pub struct SessionFilesArgs {
+    /// Session id label (default `s_cli`).
+    #[arg(long, default_value = "s_cli", global = true)]
+    pub session: String,
+    /// Emit the standard ACOS JSON envelope instead of a summary.
+    #[arg(long, global = true)]
+    pub json: bool,
+    #[command(subcommand)]
+    pub command: SessionFilesCommand,
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub enum SessionFilesCommand {
+    /// Copy a host file into the app's private data directory.
+    Push {
+        /// Data-relative path (`shared_prefs/app_prefs.xml`, `files/a.bin`).
+        path: String,
+        /// Host file under ACOS_ALLOWED_ROOTS.
+        #[arg(long = "host-path")]
+        host_path: PathBuf,
+        /// Replace an existing destination file.
+        #[arg(long)]
+        overwrite: bool,
+        /// Restart the task (keep app data) after a successful push.
+        #[arg(long = "restart-task")]
+        restart_task: bool,
+    },
+    /// Copy a file out of the app's private data directory.
+    Pull {
+        /// Data-relative path.
+        path: String,
+        /// Host destination under ACOS_ALLOWED_ROOTS.
+        #[arg(long = "host-path")]
+        host_path: PathBuf,
+        /// Replace an existing host file.
+        #[arg(long)]
+        overwrite: bool,
+    },
+    /// List one directory inside the app's private data directory.
+    Ls {
+        /// Data-relative directory path.
+        path: String,
+    },
+    /// Remove one file or empty directory inside the app's private data directory.
+    Rm {
+        /// Data-relative path.
+        path: String,
+    },
+}
+
+fn resolve_cli_host_path(path: &std::path::Path) -> String {
+    if path.is_absolute() {
+        return path.display().to_string();
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let resolved = std::path::absolute(path).unwrap_or_else(|_| cwd.join(path));
+    resolved.display().to_string()
+}
+
+fn session_files_daemon_args(args: &SessionFilesArgs) -> Value {
+    let mut daemon_args = json!({"base": daemon_base(&args.session)});
+    match &args.command {
+        SessionFilesCommand::Push {
+            path,
+            host_path,
+            overwrite,
+            restart_task,
+        } => {
+            daemon_args["op"] = json!("push");
+            daemon_args["path"] = json!(path);
+            daemon_args["host_path"] = json!(resolve_cli_host_path(host_path));
+            daemon_args["overwrite"] = json!(overwrite);
+            daemon_args["restart_task"] = json!(restart_task);
+        }
+        SessionFilesCommand::Pull {
+            path,
+            host_path,
+            overwrite,
+        } => {
+            daemon_args["op"] = json!("pull");
+            daemon_args["path"] = json!(path);
+            daemon_args["host_path"] = json!(resolve_cli_host_path(host_path));
+            daemon_args["overwrite"] = json!(overwrite);
+        }
+        SessionFilesCommand::Ls { path } => {
+            daemon_args["op"] = json!("ls");
+            daemon_args["path"] = json!(path);
+        }
+        SessionFilesCommand::Rm { path } => {
+            daemon_args["op"] = json!("rm");
+            daemon_args["path"] = json!(path);
+        }
+    }
+    daemon_args
+}
+
+fn session_files(args: SessionFilesArgs) -> ExitCode {
+    let daemon_args = session_files_daemon_args(&args);
+    if let Some(code) =
+        call_ensure_daemon_with("acos_files", &daemon_args, args.json, Some(session_files_text))
+    {
+        return code;
+    }
+    let envelope = fail(
+        &new_request_id(),
+        ErrorCode::UnsupportedBackend,
+        "`acos session files` requires the session daemon; unset ACOS_NO_DAEMON to enable it",
+        json!({"tool": "acos_files"}),
+    );
+    emit(&envelope, args.json)
+}
+
+fn session_files_text(envelope: &Envelope) -> String {
+    let Some(result) = envelope.result() else {
+        return String::new();
+    };
+    let op = result.get("op").and_then(Value::as_str).unwrap_or("files");
+    let path = result
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match op {
+        "ls" => {
+            let entries = result
+                .get("entries")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let mut out = format!("{} entr{} in {path}\n", entries.len(), if entries.len() == 1 { "y" } else { "ies" });
+            for entry in entries {
+                out.push_str(&format!(
+                    "  {} {} {} {}\n",
+                    entry.get("kind").and_then(Value::as_str).unwrap_or("-"),
+                    entry.get("mode").and_then(Value::as_str).unwrap_or("-"),
+                    entry.get("bytes").and_then(Value::as_u64).unwrap_or(0),
+                    entry.get("name").and_then(Value::as_str).unwrap_or("-"),
+                ));
+            }
+            out
+        }
+        "rm" => format!(
+            "removed {path} ({})\n",
+            result.get("kind").and_then(Value::as_str).unwrap_or("entry")
+        ),
+        "read" => {
+            let mut out = format!(
+                "{path}: {} bytes sha256={}\n",
+                result.get("bytes").and_then(Value::as_u64).unwrap_or(0),
+                result.get("sha256").and_then(Value::as_str).unwrap_or("-")
+            );
+            if let Some(content) = result.get("content").and_then(Value::as_str) {
+                out.push_str(content);
+                if !content.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            out
+        }
+        _ => {
+            let mut out = format!(
+                "{op} {path}: {} bytes sha256={}\n",
+                result.get("bytes").and_then(Value::as_u64).unwrap_or(0),
+                result.get("sha256").and_then(Value::as_str).unwrap_or("-")
+            );
+            if let Some(host) = result.get("host_path").and_then(Value::as_str) {
+                out.push_str(&format!("  host: {host}\n"));
+            }
+            if result.get("restarted").and_then(Value::as_bool) == Some(true) {
+                out.push_str("  restarted task; app data preserved\n");
+            }
+            if let Some(warning) = result.get("live_cache_warning").and_then(Value::as_str) {
+                out.push_str(&format!("  warning: {warning}\n"));
+            }
+            out
+        }
+    }
 }
 
 /// Arguments for `acos session ctl` (MPROC1).
@@ -2206,6 +2389,35 @@ mod tests {
         assert_eq!(build_session_swipe_args(&from_without_to).unwrap_err().0, "to");
         let to_without_from = make((None, None), (Some(10), Some(20)), Some(200), false);
         assert_eq!(build_session_swipe_args(&to_without_from).unwrap_err().0, "from");
+    }
+
+    #[test]
+    fn session_files_resolves_relative_host_path_against_cli_cwd() {
+        let cwd = std::env::current_dir().unwrap();
+        for command in [
+            SessionFilesCommand::Push {
+                path: "files/a.bin".to_string(),
+                host_path: PathBuf::from("out/files.xml"),
+                overwrite: false,
+                restart_task: false,
+            },
+            SessionFilesCommand::Pull {
+                path: "files/a.bin".to_string(),
+                host_path: PathBuf::from("out/files.xml"),
+                overwrite: false,
+            },
+        ] {
+            let payload = session_files_daemon_args(&SessionFilesArgs {
+                session: "s_cli".to_string(),
+                json: false,
+                command,
+            });
+            assert_eq!(payload["host_path"], json!(cwd.join("out/files.xml").display().to_string()));
+        }
+        assert_eq!(
+            resolve_cli_host_path(std::path::Path::new("/abs/files.xml")),
+            "/abs/files.xml"
+        );
     }
 
     #[test]
