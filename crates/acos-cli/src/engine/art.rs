@@ -6015,6 +6015,20 @@ impl ArtSession {
             _ => acos_protocol::TreeChanges::none(frames, activity),
         }
     }
+
+    #[must_use]
+    pub fn tree_changes_summary(&self) -> serde_json::Value {
+        let changes = self.tree_changes();
+        let before = self
+            .diff_baseline
+            .as_ref()
+            .map_or(0, |baseline| baseline.tree.all_nodes().len());
+        let after = self
+            .cached
+            .as_ref()
+            .map_or(0, |frame| frame.tree.all_nodes().len());
+        changes.summary(before, after)
+    }
 }
 
 /// REL3A: refuse a capture whose bound frame was only content-settled.

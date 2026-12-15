@@ -41,6 +41,9 @@ use crate::ui::{Bounds, UiNode, UiTree};
 /// Maximum entries returned per `added`/`removed`/`changed` list.
 pub const MAX_DIFF_NODES: usize = 40;
 
+/// Maximum entries per list in the default (summary) action reply.
+pub const MAX_DIFF_SUMMARY_NODES: usize = 20;
+
 /// One node, as an action reply reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeRef {
@@ -234,6 +237,110 @@ impl TreeChanges {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.counts.added == 0 && self.counts.removed == 0 && self.counts.changed == 0
+    }
+
+    /// True when most of the screen the action started from changed.
+    ///
+    /// `before_nodes` / `after_nodes` are the total node counts of the two
+    /// trees. A whole-screen navigation (the old screen's nodes removed or
+    /// changed, the new screen's nodes added or changed) reports `true`; a
+    /// single label update among many nodes stays `false`.
+    #[must_use]
+    pub fn screen_replaced(&self, before_nodes: usize, after_nodes: usize) -> bool {
+        let screen = before_nodes.max(after_nodes);
+        screen > 0
+            && (self.counts.added + self.counts.removed + self.counts.changed) * 2 >= screen
+    }
+
+    /// The default action reply's bounded diff: counts, a `screen_replaced`
+    /// flag, and at most [`MAX_DIFF_SUMMARY_NODES`] entries per list.
+    ///
+    /// A whole-screen transition drops the lists (the counts are the answer);
+    /// a partial change keeps the first page so a small update still names the
+    /// nodes it touched. `diff: "full"` is the escape hatch for every entry.
+    #[must_use]
+    pub fn summary(&self, before_nodes: usize, after_nodes: usize) -> Value {
+        let screen_replaced = self.screen_replaced(before_nodes, after_nodes);
+        let mut object = serde_json::Map::new();
+        object.insert("baseline".into(), Value::String(self.baseline.clone()));
+        object.insert(
+            "frames".into(),
+            serde_json::to_value(self.frames).unwrap_or(Value::Null),
+        );
+        object.insert("activity".into(), Value::String(self.activity.clone()));
+        object.insert(
+            "counts".into(),
+            serde_json::to_value(self.counts).unwrap_or(Value::Null),
+        );
+        object.insert("screen_replaced".into(), Value::Bool(screen_replaced));
+        object.insert(
+            "screen_nodes".into(),
+            serde_json::json!({"before": before_nodes, "after": after_nodes}),
+        );
+        if screen_replaced {
+            object.insert(
+                "note".into(),
+                Value::String(
+                    "most of the screen changed; pass diff:\"full\" for the node lists".to_string(),
+                ),
+            );
+            return Value::Object(object);
+        }
+        object.insert(
+            "added".into(),
+            Value::Array(
+                self.added
+                    .iter()
+                    .take(MAX_DIFF_SUMMARY_NODES)
+                    .cloned()
+                    .map(|node| serde_json::to_value(node).unwrap_or(Value::Null))
+                    .collect(),
+            ),
+        );
+        object.insert(
+            "removed".into(),
+            Value::Array(
+                self.removed
+                    .iter()
+                    .take(MAX_DIFF_SUMMARY_NODES)
+                    .cloned()
+                    .map(|node| serde_json::to_value(node).unwrap_or(Value::Null))
+                    .collect(),
+            ),
+        );
+        object.insert(
+            "changed".into(),
+            Value::Array(
+                self.changed
+                    .iter()
+                    .take(MAX_DIFF_SUMMARY_NODES)
+                    .cloned()
+                    .map(|node| serde_json::to_value(node).unwrap_or(Value::Null))
+                    .collect(),
+            ),
+        );
+        object.insert(
+            "truncated".into(),
+            Value::Bool(
+                self.counts.added > MAX_DIFF_SUMMARY_NODES
+                    || self.counts.removed > MAX_DIFF_SUMMARY_NODES
+                    || self.counts.changed > MAX_DIFF_SUMMARY_NODES,
+            ),
+        );
+        if let Some(focused) = &self.focused {
+            object.insert(
+                "focused".into(),
+                serde_json::to_value(focused).unwrap_or(Value::Null),
+            );
+        }
+        object.insert(
+            "note".into(),
+            Value::String(
+                "summary: counts plus at most 20 changes per list; pass diff:\"full\" for the complete diff"
+                    .to_string(),
+            ),
+        );
+        Value::Object(object)
     }
 }
 
@@ -646,5 +753,89 @@ mod tests {
         assert_eq!(removed.counts.removed, MAX_DIFF_NODES + 3);
         assert_eq!(removed.removed.len(), MAX_DIFF_NODES);
         assert!(removed.truncated);
+    }
+
+    #[test]
+    fn summary_keeps_counts_and_the_first_page_for_a_small_change() {
+        let before = counter_tree("0", false);
+        let after = counter_tree("1", false);
+        let before_nodes = before.all_nodes().len();
+        let after_nodes = after.all_nodes().len();
+        let changes = TreeChanges::diff(Some(&before), &after, DiffFrames::default(), "Main");
+        let summary = changes.summary(before_nodes, after_nodes);
+        assert_eq!(summary["screen_replaced"], false);
+        assert_eq!(summary["counts"]["changed"], 1);
+        assert_eq!(summary["changed"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            summary["changed"][0]["fields"]["text"]["new"],
+            Value::String("1".into())
+        );
+        assert!(summary["note"].as_str().unwrap().contains("diff:\"full\""));
+    }
+
+    #[test]
+    fn summary_marks_a_whole_screen_change_and_drops_the_lists() {
+        let before_nodes: Vec<UiNode> = (0..12)
+            .map(|i| {
+                node(
+                    &format!("old{i}"),
+                    "android.widget.TextView",
+                    &format!("app:id/old{i}"),
+                    "old",
+                )
+            })
+            .collect();
+        let after_nodes: Vec<UiNode> = (0..12)
+            .map(|i| {
+                node(
+                    &format!("new{i}"),
+                    "android.widget.TextView",
+                    &format!("app:id/new{i}"),
+                    "new",
+                )
+            })
+            .collect();
+        let before = tree(before_nodes);
+        let after = tree(after_nodes);
+        let changes = TreeChanges::diff(Some(&before), &after, DiffFrames::default(), "");
+        let summary = changes.summary(before.all_nodes().len(), after.all_nodes().len());
+        assert_eq!(summary["screen_replaced"], true);
+        assert_eq!(summary["counts"]["added"], 12);
+        assert_eq!(summary["counts"]["removed"], 12);
+        assert!(summary.get("added").is_none());
+        assert!(summary.get("changed").is_none());
+        assert!(summary["note"]
+            .as_str()
+            .unwrap()
+            .contains("most of the screen changed"));
+    }
+
+    #[test]
+    fn summary_honours_the_twenty_entry_page_and_the_full_form_is_unchanged() {
+        let before: Vec<UiNode> = (0..(MAX_DIFF_SUMMARY_NODES + 8))
+            .map(|i| node(&format!("n{i}"), "android.widget.TextView", "", "old"))
+            .collect();
+        let after: Vec<UiNode> = (0..(MAX_DIFF_SUMMARY_NODES + 8))
+            .map(|i| node(&format!("n{i}"), "android.widget.TextView", "", "new"))
+            .collect();
+        let before_tree = tree(before);
+        let after_tree = tree(after);
+        let changes = TreeChanges::diff(Some(&before_tree), &after_tree, DiffFrames::default(), "");
+        let summary = changes.summary(before_tree.all_nodes().len(), after_tree.all_nodes().len());
+        assert_eq!(summary["screen_replaced"], true);
+        let partial = TreeChanges::diff(
+            Some(&counter_tree("0", false)),
+            &counter_tree("1", false),
+            DiffFrames::default(),
+            "",
+        );
+        let partial_summary = partial.summary(8, 8);
+        assert_eq!(partial_summary["screen_replaced"], false);
+        let full = serde_json::to_value(&changes).unwrap();
+        assert_eq!(
+            full["changed"].as_array().unwrap().len(),
+            MAX_DIFF_SUMMARY_NODES + 8
+        );
+        assert_eq!(full["counts"]["changed"], MAX_DIFF_SUMMARY_NODES + 8);
     }
 }

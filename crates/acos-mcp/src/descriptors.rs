@@ -280,6 +280,16 @@ fn settle_timeout_property() -> Value {
     })
 }
 
+fn verbose_property() -> Value {
+    json!({
+        "type": "boolean",
+        "description": "v0.8.0: return the pre-lean verbose blocks. Launch replies keep the \
+                        full module catalog (`modules`), input replies keep the full hit-test \
+                        `target`, and observation/action replies keep every settle/timing \
+                        field. Default false."
+    })
+}
+
 /// The `session_id` property every session-addressed tool publishes.
 fn session_id_property() -> Value {
     json!({
@@ -380,6 +390,13 @@ fn protocol_tool_schema(tool_name: &str, mut schema: Value) -> Value {
     let settle = SETTLE_PROTOCOL_TOOLS.contains(&tool_name);
     if paging || settle {
         schema = with_reply_arguments(schema, paging, settle);
+    }
+    if tool_name == "acos_observe" {
+        if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+            properties
+                .entry("verbose".to_string())
+                .or_insert_with(verbose_property);
+        }
     }
     schema
 }
@@ -540,7 +557,8 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              the honest launch stage ladder (apk_parsed -> process_booted -> bind_application -> \
              application_on_create -> client_transaction -> activity_on_create -> on_resume -> \
              first_frame), `session_id`, `artifacts_dir`, `reached_stage`, `classes_loaded`, and \
-             the full `modules` catalog (`id`, `profile`, `state`, `fidelity`). `ok:true` is \
+             the attached `modules` only (compact `id`/`profile`, plus `modules_off` and a \
+             pointer to `acos_services`; pass `verbose:true` for the full catalog). `ok:true` is \
              only returned when every rung ran; otherwise the first blocked rung carries the \
              structured blocker with a code and `details`. Re-launching the same session id on \
              a live guest is idempotent: it returns the existing tree with \
@@ -552,6 +570,7 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              framework native the engine does not implement yet, naming `details.api`).",
             with_base(json!({
                 "apk": {"type": "string", "description": "Path to the .apk, under ACOS_ALLOWED_ROOTS."},
+                "verbose": verbose_property(),
                 "full": {
                     "type": "boolean",
                     "description": "Include the full tree inline instead of the compact screen (default false). \
@@ -759,6 +778,7 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              never an empty tree. Common errors: UNSUPPORTED_BACKEND (not_ready), TIMEOUT.",
             with_base(json!({
                 "max_nodes": {"type": "integer", "minimum": 1, "description": "Cap the visible compact text/content_desc nodes returned (after filtering, before paging); default 2000. `tree_path` on disk still contains the full untruncated tree; omissions set `tree.complete:false` and `tree.truncated_by:\"max_nodes\"`."},
+                "verbose": verbose_property(),
                 "full": {
                     "type": "boolean",
                     "description": "Include the full tree inline instead of the compact screen (default false). \
@@ -810,28 +830,27 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              `AMBIGUOUS_SELECTOR` with every candidate (`id`, `text`, `content_desc`, `bounds`) \
              — narrow it or pass `index`; nothing is tapped silently. Requires \
              `acos_observe_tree` first for selector taps. Returns action/accepted/input_ack_seq \
-             plus `changes`, the settled tree diff of the tap (`added`/`removed`/`changed` \
-             nodes, current activity, focused node) so the next step usually needs no \
-             `acos_observe_tree`; `diff:false` turns it off. \
+             plus `changes`, the settled tree diff of the tap as a bounded summary (`counts`, \
+             `screen_replaced`, at most 20 entries per list) so the next step usually needs no \
+             `acos_observe_tree`; `diff:\"full\"` (or `true`) returns the complete diff, \
+             `diff:false` turns it off. \
              Common errors: AMBIGUOUS_SELECTOR (several matches), ELEMENT_NOT_FOUND with \
              `details.kind=NoSuchNode`/`NoUiTree` (observe first), ELEMENT_OFFSCREEN (only an \
              invisible node matches), TIMEOUT. A React Native session has no View tree and no \
              pixel frame, so point taps are unsupported there.",
             with_base(json!({
                 "diff": {
-                    "type": "boolean",
-                    "description": "FB3: include `changes`, the settled UI-tree diff of this action \
-                                    (added/removed/changed nodes with `id`/`text`/`content_desc`/ \
-                                    `class`/`bounds`; a changed node also lists which `fields` \
-                                    changed, old -> new; plus the current activity and the focused \
-                                    node). Computed from trees the session already holds, so it \
-                                    costs no extra traversal and no extra guest round trip. \
-                                    Default `true`; `false` returns the pre-FB3 reply byte for \
-                                    byte. Each list is capped at 40 entries with \
-                                    `truncated:true` and the true `counts`; \
-                                    `changes.baseline:\"none\"` means the session held no \
+                    "type": ["boolean", "string"],
+                    "description": "v0.8.0: `changes` is a bounded summary by default: `counts`, \
+                                    `screen_replaced` (true when most of the screen changed) and \
+                                    at most 20 entries per list. `false` turns it off; `true` or \
+                                    \"full\" returns the pre-v0.8.0 complete diff (40 entries per \
+                                    list, `truncated` with the true counts); \"summary\" is the \
+                                    default explicitly. Computed from trees the session already \
+                                    holds. `changes.baseline:\"none\"` means the session held no \
                                     pre-action tree (no diff is invented)."
                 },
+                "verbose": verbose_property(),
                 "x": {"type": "integer", "description": "X coordinate for a point tap (requires `y`)."},
                 "y": {"type": "integer", "description": "Y coordinate for a point tap (requires `x`)."},
                 "text": {"type": "string", "description": "Node label to tap: the platform's accessible name (text, else content description) among visible nodes."},
@@ -868,23 +887,21 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
         "acos_key" => (
             "Press a key in the held session. `code` is an Android key code (4=BACK, 66=ENTER, \
              3=HOME) or a name (`back`, `home`, `enter`, `menu`, `tab`, `escape`, `delete`). \
-             Returns `changes` (the settled tree diff of the key) by default. \
+             Returns `changes` as a bounded summary by default; `diff:\"full\"` returns the complete diff. \
              Common errors: ELEMENT_NOT_FOUND with `details.kind=NoFocusedWindow` (launch/observe first).",
             with_base(json!({
                 "diff": {
-                    "type": "boolean",
-                    "description": "FB3: include `changes`, the settled UI-tree diff of this action \
-                                    (added/removed/changed nodes with `id`/`text`/`content_desc`/ \
-                                    `class`/`bounds`; a changed node also lists which `fields` \
-                                    changed, old -> new; plus the current activity and the focused \
-                                    node). Computed from trees the session already holds, so it \
-                                    costs no extra traversal and no extra guest round trip. \
-                                    Default `true`; `false` returns the pre-FB3 reply byte for \
-                                    byte. Each list is capped at 40 entries with \
-                                    `truncated:true` and the true `counts`; \
-                                    `changes.baseline:\"none\"` means the session held no \
+                    "type": ["boolean", "string"],
+                    "description": "v0.8.0: `changes` is a bounded summary by default: `counts`, \
+                                    `screen_replaced` (true when most of the screen changed) and \
+                                    at most 20 entries per list. `false` turns it off; `true` or \
+                                    \"full\" returns the pre-v0.8.0 complete diff (40 entries per \
+                                    list, `truncated` with the true counts); \"summary\" is the \
+                                    default explicitly. Computed from trees the session already \
+                                    holds. `changes.baseline:\"none\"` means the session held no \
                                     pre-action tree (no diff is invented)."
                 },
+                "verbose": verbose_property(),
                 "code": {"type": ["integer", "string"], "description": "Numeric key code or name."},
                 "settle_timeout_ms": settle_timeout_property(),
                 "expect_change": {
@@ -921,19 +938,17 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              diff of the typing) by default; `diff:false` turns it off.",
             with_base(json!({
                 "diff": {
-                    "type": "boolean",
-                    "description": "FB3: include `changes`, the settled UI-tree diff of this action \
-                                    (added/removed/changed nodes with `id`/`text`/`content_desc`/ \
-                                    `class`/`bounds`; a changed node also lists which `fields` \
-                                    changed, old -> new; plus the current activity and the focused \
-                                    node). Computed from trees the session already holds, so it \
-                                    costs no extra traversal and no extra guest round trip. \
-                                    Default `true`; `false` returns the pre-FB3 reply byte for \
-                                    byte. Each list is capped at 40 entries with \
-                                    `truncated:true` and the true `counts`; \
-                                    `changes.baseline:\"none\"` means the session held no \
+                    "type": ["boolean", "string"],
+                    "description": "v0.8.0: `changes` is a bounded summary by default: `counts`, \
+                                    `screen_replaced` (true when most of the screen changed) and \
+                                    at most 20 entries per list. `false` turns it off; `true` or \
+                                    \"full\" returns the pre-v0.8.0 complete diff (40 entries per \
+                                    list, `truncated` with the true counts); \"summary\" is the \
+                                    default explicitly. Computed from trees the session already \
+                                    holds. `changes.baseline:\"none\"` means the session held no \
                                     pre-action tree (no diff is invented)."
                 },
+                "verbose": verbose_property(),
                 "text": {"type": "string", "description": "Text to type into the focused field."},
                 "settle_timeout_ms": settle_timeout_property(),
                 "mask": {"type": "boolean", "description": "Withhold the typed text from the reply (`target.text_masked`, `target.chars`). Use it for a secret whose field the tree does not report as focused. Without it, a focused non-password field is echoed and any other target is masked."},
@@ -959,7 +974,8 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              timestamps, UP) through the same input channel a tap uses, so a ListView/RecyclerView/ \
              RN FlatList flings with its own physics; `duration_ms` defaults to 400 (120 when \
              `fling: true`). `handled` is the window's own `finishInputEvent` bit per event \
-             (REL3E), and `changes` is the settled tree diff (FB3).\n\n`until` (a selector object, \
+             (REL3E), and `changes` is the settled tree diff as a bounded summary (FB3); \
+             `diff:\"full\"` returns the complete diff.\n\n`until` (a selector object, \
              e.g. `{\"text\": \"Row 80\"}`) turns the call into a bounded `scroll_until` search: it \
              swipes, takes a fresh **settled** traversal and repeats up to `max_attempts` (default \
              6, 10 with `fling`). `until.found` is only ever reported from such a traversal; a miss \
@@ -989,6 +1005,7 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                     "description": "Direction-based gesture length in pixels (default 60% of the \
                                     display along the direction's axis)."
                 },
+                "verbose": verbose_property(),
                 "fling": {
                     "type": "boolean",
                     "description": "A fast gesture (short duration, high velocity) instead of a slow \
@@ -1006,17 +1023,14 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                                     `fling`)."
                 },
                 "diff": {
-                    "type": "boolean",
-                    "description": "FB3: include `changes`, the settled UI-tree diff of this action \
-                                    (added/removed/changed nodes with `id`/`text`/`content_desc`/ \
-                                    `class`/`bounds`; a changed node also lists which `fields` \
-                                    changed, old -> new; plus the current activity and the focused \
-                                    node). Computed from trees the session already holds, so it \
-                                    costs no extra traversal and no extra guest round trip. \
-                                    Default `true`; `false` returns the pre-FB3 reply byte for \
-                                    byte. Each list is capped at 40 entries with \
-                                    `truncated:true` and the true `counts`; \
-                                    `changes.baseline:\"none\"` means the session held no \
+                    "type": ["boolean", "string"],
+                    "description": "v0.8.0: `changes` is a bounded summary by default: `counts`, \
+                                    `screen_replaced` (true when most of the screen changed) and \
+                                    at most 20 entries per list. `false` turns it off; `true` or \
+                                    \"full\" returns the pre-v0.8.0 complete diff (40 entries per \
+                                    list, `truncated` with the true counts); \"summary\" is the \
+                                    default explicitly. Computed from trees the session already \
+                                    holds. `changes.baseline:\"none\"` means the session held no \
                                     pre-action tree (no diff is invented)."
                 },
                 "from": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}, "required": ["x", "y"]},
@@ -1314,8 +1328,9 @@ pub fn help_tool() -> ToolInfo {
             "tool descriptors), `workflow` (the loop plus the screenshot/type/content_desc/prove-a-flow ",
             "recipes), `cli` (every command with a runnable example), `scenarios` (writing a verify YAML), ",
             "`errors` (code -> action), `limits` (one support row per route for native Views, React ",
-            "Native and Flutter; API 34, x86_64, rotation, memory admission). `topic: \"all\"` returns the ",
-            "complete guide; an unknown topic returns the skeleton again."
+            "Native and Flutter; API 34, x86_64, rotation, memory admission). Each topic is bounded; ",
+            "a long one names `guide_path` for the complete text. `topic: \"all\"` writes the complete ",
+            "guide to `guide_path` instead of inlining it; an unknown topic returns the skeleton again."
         )
         .to_string(),
         input_schema: json!({
@@ -1338,8 +1353,8 @@ pub fn help_tool() -> ToolInfo {
 /// Instructions returned by `initialize` (and embedded in `acos_help`).
 pub const INSTRUCTIONS: &str = concat!(
     "ACOS exposes an agent-oriented Android verification API. ",
-    "Start with acos_help (the full agent guide: loop, CLI examples, scenario YAML, error playbook, limits) ",
-    "and acos_capabilities for what is implemented. ",
+    "Start with acos_help (a short skeleton; ask for one topic: loop, CLI examples, scenario YAML, ",
+    "errors, limits) and acos_capabilities for what is implemented. ",
     "The core loop is inspect -> verify -> read the verdict -> fix -> rerun. ",
     "`unsupported` means the engine cannot do it: never rewrite the app to hide it, never call it a pass. ",
     "`fail` means the app ran and a check did not hold: read the assertion diff. ",

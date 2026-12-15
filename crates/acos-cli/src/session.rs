@@ -244,6 +244,7 @@ pub fn observe(args: ObserveArgs) -> ExitCode {
         );
         return emit(&envelope, args.json);
     }
+    let started = std::time::Instant::now();
     if args.apk.is_none() {
         let tool = if args.tree || args.text {
             "acos_observe_tree"
@@ -329,7 +330,7 @@ pub fn observe(args: ObserveArgs) -> ExitCode {
                     &request_id,
                     ProtocolBackend::AcosNative,
                     Fidelity::NativeRuntime,
-                    Metrics::wall_ms(0),
+                    Metrics::wall_ms(started.elapsed().as_millis() as u64),
                 )
                 .with_session_id(args.session.clone())
                 .with_value_result(result)
@@ -367,7 +368,7 @@ pub fn observe(args: ObserveArgs) -> ExitCode {
                 &request_id,
                 ProtocolBackend::AcosNative,
                 Fidelity::NativeRuntime,
-                Metrics::wall_ms(0),
+                Metrics::wall_ms(started.elapsed().as_millis() as u64),
             )
             .with_session_id(args.session.clone())
             .with_value_result(result)
