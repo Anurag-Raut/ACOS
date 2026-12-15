@@ -262,7 +262,7 @@ pub fn tool_infos(caps: &Capabilities) -> Vec<ToolInfo> {
 /// documented call (`tools/release/mcp_smoke.py`'s
 /// `acos_destroy {"session_id": sid}`) is not rejected by our own schema.
 pub const SESSION_ADDRESSED_PROTOCOL_TOOLS: &[&str] =
-    &["acos_observe", "acos_reset", "acos_destroy", "acos_run"];
+    &["acos_observe", "acos_reset", "acos_destroy", "acos_run", "acos_action"];
 
 /// The `settle_timeout_ms` property the session verbs publish.
 ///
@@ -1073,7 +1073,17 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                                     for a screen that animates forever in pixels (tree content proven \
                                     stable >=300 ms; never pixel evidence)."
                 },
-                "settle_timeout_ms": settle_timeout_property()
+                "settle_timeout_ms": settle_timeout_property(),
+                "expect_change": {
+                    "type": "boolean",
+                    "description": "SE1: opt-in verification of the action's effect. After the \
+                                    strict settle, fail the action (ASSERTION_FAILED, \
+                                    `details.reason=\"expect_change\"`, `pixels_changed:false`, \
+                                    before/after frame refs) when the settled frame's pixels are \
+                                    identical to the pre-action frame. `settle:fast` with \
+                                    `expect_change:true` is rejected, and a reply with no measured \
+                                    `pixels_changed` is UNSUPPORTED_ASSERTION, never a pass."
+                }
             })),
         ),
         "acos_logs" => (

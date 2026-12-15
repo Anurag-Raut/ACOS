@@ -459,14 +459,16 @@ fling with their own physics instead of jumping.
   moved nothing — the list ended, `details.end_of_list: true`,
   `details.unchanged_gestures: 2` — with `details.attempts`,
   `details.max_attempts`, `details.last_frame_seq` and
-  `details.last_tree_texts`. `until` refuses `settle: fast`/`content` because
-  neither can prove a settled observation.
+  `details.last_tree_texts`. `until` refuses `settle: fast` (navigation-only);
+  `strict` (default) and `content` both settle and prove the found observation.
 * `fling`/`direction`/`distance`/`until`/`max_attempts` on the frozen Rust VM are
   refused (`until` explicitly: only ART has settled-observation proof).
-* `acos_swipe` accepts `settle` (`strict` default, `content`, `fast`) and
-  `settle_timeout_ms` like `acos_tap`; `acos_text` and `acos_key` accept the
-  same pair. A swipe that changes nothing reports `state_changed: false`
-  (compared from the frame/tree identity before and after the gesture).
+* `acos_swipe` accepts `settle` (`strict` default, `content`, `fast`),
+  `settle_timeout_ms` and `expect_change` like `acos_tap`; `acos_text` and
+  `acos_key` accept the same settle pair. A swipe that changes nothing reports
+  `state_changed: false`: strict compares pixel md5 + full tree signature,
+  content compares only the content signature (animated bounds/pixels are not a
+  change), fast uses the guest's tree-change verdict.
 * `acos_text` also accepts `clear: true` (select the focused field's whole text
   and delete it through the InputConnection before typing; `text` is optional
   then) and `from_file` (UTF-8 under `ACOS_ALLOWED_ROOTS`). The from-file text
@@ -485,7 +487,9 @@ the same point. `OnLongClickListener`s and `GestureDetector.onLongPress` fire
 while the pointer is still down. The reply carries the same `accepted`,
 `state_changed`, `handled`, `acked`/`acks`, `target` and `changes` evidence as
 other inputs; scenario `long_press` steps and CLI `acos session long-press`
-reach the same path.
+reach the same path. Top-level `settle`, `settle_timeout_ms`, `diff`,
+`expect_change` and `session_id` are accepted on `acos_action` like the
+one-purpose input tools.
 
 ## 1e. Watching and interacting with a session (live view)
 
@@ -553,7 +557,7 @@ server.
 | `acos_run` | protocol | `run` | `native-runtime` | `apk` |
 | `acos_observe` | protocol | `observe` | `native-runtime` | - |
 | `acos_capture` | protocol | `capture` | `native-runtime` | `base` |
-| `acos_action` | protocol | `action` | `native-runtime` | `action`, `base` |
+| `acos_action` | protocol | `action` | `native-runtime` | `action` |
 | `acos_assert` | protocol | `assert` | `native-runtime` | `assertion`, `base` |
 | `acos_events` | protocol | `events` | `native-runtime` | `base` |
 | `acos_reset` | protocol | `reset` | `native-runtime` | `scope` |

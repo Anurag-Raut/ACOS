@@ -1761,7 +1761,10 @@ impl ServeEngine {
                 // the tree and the frame identity so an agent can still see the
                 // screen), but the frame it produced is not a settled one and no
                 // assertion may be built on `status: pass`.
-                if matches!(tool, "acos_tap" | "acos_text" | "acos_key" | "acos_action") {
+                if matches!(
+                    tool,
+                    "acos_tap" | "acos_text" | "acos_key" | "acos_swipe" | "acos_action"
+                ) {
                     if let Some(settle) = session.input_settle_timeout() {
                         return settle_timeout_envelope(request_id, id, trust, &settle, result);
                     }
@@ -3821,7 +3824,8 @@ fn long_press(session: &mut ArtSession, args: &Value) -> Result<Value, BackendEr
     let duration_ms = match args.get("duration_ms") {
         None | Some(Value::Null) => 600,
         Some(Value::Number(number)) => match number.as_u64() {
-            Some(0) | None => {
+            Some(ms) if (1..=30_000).contains(&ms) => ms,
+            Some(_) | None => {
                 return Err(BackendError::Protocol {
                     code: ErrorCode::InvalidArgument,
                     detail: "invalid argument `duration_ms`: must be an integer in 1..=30000"
@@ -3830,7 +3834,6 @@ fn long_press(session: &mut ArtSession, args: &Value) -> Result<Value, BackendEr
                     details: Some(json!({"field": "duration_ms", "reason": "must be in 1..=30000"})),
                 })
             }
-            Some(ms) => ms.clamp(1, 30_000),
         },
         Some(other) => {
             return Err(BackendError::Protocol {
@@ -3841,6 +3844,22 @@ fn long_press(session: &mut ArtSession, args: &Value) -> Result<Value, BackendEr
             })
         }
     };
+    let has_selector = args.get("selector").is_some_and(|value| !value.is_null())
+        || ["id", "content_desc", "text"].iter().any(|key| {
+            args.get(*key)
+                .and_then(Value::as_str)
+                .is_some()
+        });
+    let has_point = args.get("x").is_some_and(|value| !value.is_null())
+        || args.get("y").is_some_and(|value| !value.is_null());
+    if has_selector && has_point {
+        return Err(BackendError::Protocol {
+            code: ErrorCode::InvalidArgument,
+            detail: "long_press accepts `selector` or `x`/`y`, not both".to_string(),
+            hint: Some("Pass a selector or explicit x and y, never both.".to_string()),
+            details: Some(json!({"field": "selector", "reason": "selector and x/y are mutually exclusive"})),
+        });
+    }
     let nested_selector = match args.get("selector") {
         Some(value) if !value.is_null() => Some(
             serde_json::from_value::<Selector>(value.clone()).map_err(|error| BackendError::Protocol {
@@ -3906,44 +3925,44 @@ fn swipe(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError> 
     reject_expect_change_for_settle(args, settle)?;
     let (from, to, duration_ms) = swipe_points(session, args)?;
     let fling = fling_requested(args);
-    let Some(until) = args.get("until").filter(|value| !value.is_null()) else {
+    let result = if let Some(until) = args.get("until").filter(|value| !value.is_null()) {
+        if settle == "fast" {
+            return Err(BackendError::Failed {
+                code: ErrorCode::InvalidArgument,
+                detail: format!(
+                    "`until` needs a settled observation (`strict` or `content`) so a found node \
+                     is backed by a settled observation; `settle: {settle}` cannot prove that"
+                ),
+            });
+        }
+        let (selector, describe) = selector_of(until)?.ok_or_else(|| BackendError::Failed {
+            code: ErrorCode::InvalidArgument,
+            detail: "`until` needs a selector (`id`, `content_desc` or `text`)".to_string(),
+        })?;
+        let max_attempts = args
+            .get("max_attempts")
+            .and_then(Value::as_u64)
+            .unwrap_or(if fling { 10 } else { 6 })
+            .clamp(1, 50) as usize;
+        session.set_settle_mode(settle);
+        session.begin_input();
+        let report = session.scroll_until(&selector, from, to, duration_ms, fling, max_attempts)?;
+        let mut result = input_result(session, "swipe", Value::Null);
+        result["until"] = json!({
+            "selector": describe,
+            "found": true,
+            "attempts": report.attempts,
+            "frame_seq": report.frame_seq,
+            "settle": settle,
+        });
+        result
+    } else {
         session.set_settle_mode(settle);
         session.begin_input();
         session.swipe(from, to, duration_ms, fling)?;
-        return Ok(input_result(session, "swipe", Value::Null));
+        input_result(session, "swipe", Value::Null)
     };
-    // A repeated search needs every observation to be settled (`strict` or
-    // `content`), and the selector's visibility is checked on the fresh tree
-    // each attempt took. `fast` is navigation-only and cannot prove settled state.
-    if settle == "fast" {
-        return Err(BackendError::Failed {
-            code: ErrorCode::InvalidArgument,
-            detail: format!(
-                "`until` needs a settled observation (`strict` or `content`) so a found node \
-                 is backed by a settled observation; `settle: {settle}` cannot prove that"
-            ),
-        });
-    }
-    let (selector, describe) = selector_of(until)?.ok_or_else(|| BackendError::Failed {
-        code: ErrorCode::InvalidArgument,
-        detail: "`until` needs a selector (`id`, `content_desc` or `text`)".to_string(),
-    })?;
-    let max_attempts = args
-        .get("max_attempts")
-        .and_then(Value::as_u64)
-        .unwrap_or(if fling { 10 } else { 6 })
-        .clamp(1, 50) as usize;
-    session.set_settle_mode(settle);
-    session.begin_input();
-    let report = session.scroll_until(&selector, from, to, duration_ms, fling, max_attempts)?;
-    let mut result = input_result(session, "swipe", Value::Null);
-    result["until"] = json!({
-        "selector": describe,
-        "found": true,
-        "attempts": report.attempts,
-        "frame_seq": report.frame_seq,
-        "settle": settle,
-    });
+    check_expect_change(args, session, &result)?;
     Ok(result)
 }
 
@@ -6019,7 +6038,7 @@ fn input_reply(
         "acks": acks,
         "target": target,
         "settle": settle,
-        "input_evidence": "`handled` is the app window's own finishInputEvent(handled) answer (guest-asserted, one ack per InputMessage); state_changed is the host's own pixel+tree comparison in strict mode; in fast mode it is the guest's tree-change verdict and a fast frame may be mid-animation",
+        "input_evidence": "`handled` is the app window's own finishInputEvent(handled) answer (guest-asserted, one ack per InputMessage); state_changed is the host's own strict pixel+tree comparison in strict mode, the content-signature comparison in content mode (icons/geometry animation excluded), and the guest's tree-change verdict in fast mode (a fast frame may be mid-animation)",
     })
 }
 
@@ -7150,8 +7169,9 @@ mod tests {
             "\"handled_evidence\":{\"acked\":0,\"published\":0,\"source\":\"none\"},",
             "\"input_evidence\":\"`handled` is the app window's own ",
             "finishInputEvent(handled) answer (guest-asserted, one ack per InputMessage); ",
-            "state_changed is the host's own pixel+tree comparison in strict mode; in fast ",
-            "mode it is the guest's tree-change verdict and a fast frame may be mid-animation\",",
+            "state_changed is the host's own strict pixel+tree comparison in strict mode, the ",
+            "content-signature comparison in content mode (icons/geometry animation excluded), ",
+            "and the guest's tree-change verdict in fast mode (a fast frame may be mid-animation)\",",
             "\"settle\":{\"mode\":\"strict\",\"settled\":true},\"state_changed\":true,",
             "\"target\":{\"id\":\"inc\"}}"
         );
@@ -8516,6 +8536,162 @@ mod tests {
             acos_runtime::session::SessionOptions::default(),
         ));
         ServeEngine::new(legacy, Engine::Art, 4, artifacts_root)
+    }
+
+    fn serve_held_art_from_script(
+        dir: &Path,
+        script: &Path,
+    ) -> (ServeEngine, Arc<HeldArtSession>) {
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        std::env::set_var("ACOS_ART_BIN", script);
+        let mut engine = test_serve_engine(dir.join("art-sessions"));
+        engine.live = crate::live_registry::LiveRegistry::at(dir.join("live"));
+        let session = ArtSession::start(&apk, dir).expect("fake session starts");
+        let held = Arc::new(HeldArtSession {
+            apk,
+            artifacts: dir.to_path_buf(),
+            trust: Trust::Trusted,
+            label: Mutex::new(String::new()),
+            device_name: Mutex::new(None),
+            started_ms: Mutex::new(0),
+            launch_token: Mutex::new(String::new()),
+            guest_token: Mutex::new(new_launch_token()),
+            published_guest_token: Mutex::new(PublishedGuestToken::default()),
+            default_settle: Mutex::new("strict"),
+            session: Mutex::new(session),
+            rn_symbols: Mutex::default(),
+            annotations: Mutex::new(crate::engine::annotations::AnnotationStore::new()),
+        });
+        engine.publish_live("s_serve", &held, &held.session.lock().unwrap());
+        (engine, held)
+    }
+
+    fn serve_write_swipe_script(dir: &Path, swipe_reply: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let png = dir.join("tiny.png");
+        std::fs::write(&png, crate::engine::fake::TINY_PNG).unwrap();
+        let script = dir.join("fake-acos-art-swipe-serve.sh");
+        let reply = swipe_reply.replace("__PNG__", &png.display().to_string());
+        let body = format!(
+            "#!/bin/sh\n\
+             echo '{{\"ok\":true,\"cmd\":\"ready\",\"package\":\"dev.test\",\"activity\":\"dev.test/.Main\",\"width\":1080,\"height\":2400,\"density\":420}}'\n\
+             while IFS= read -r line; do\n\
+               case \"$line\" in\n\
+                 *'\"cmd\":\"swipe\"'*)\n\
+                   printf '%s\\n' '{reply}'\n\
+                   ;;\n\
+                 *'\"cmd\":\"tree\"'*)\n\
+                   echo '{{\"ok\":true,\"cmd\":\"tree\",\"frame_seq\":1,\"probe_seq\":1,\"md5\":\"m1\",\"png\":\"{}\",\"settle\":{{\"mode\":\"strict\",\"settled\":true,\"bound\":\"strict-event\"}},\"tree\":{{\"nodes\":[{{\"class\":\"android.widget.TextView\",\"text\":\"Counter\",\"bounds\":\"[0,0][100,100]\",\"visible\":true,\"window\":\"main\"}}]}}}}'\n\
+                   ;;\n\
+                 *'\"cmd\":\"close\"'*)\n\
+                   echo '{{\"ok\":true,\"cmd\":\"close\"}}'\n\
+                   exit 0\n\
+                   ;;\n\
+                 *)\n\
+                   echo '{{\"ok\":false,\"code\":\"UNSUPPORTED_ANDROID_API\",\"error\":\"unsupported\"}}'\n\
+                   ;;\n\
+               esac\n\
+             done\n",
+            png.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        script
+    }
+
+    #[test]
+    fn swipe_strict_settle_timeout_is_not_a_pass() {
+        use crate::engine::art::tests::art_bin_env_lock;
+        let dir = fb2_scratch("serve-swipe-timeout");
+        let script = serve_write_swipe_script(
+            &dir,
+            r#"{"ok":true,"cmd":"swipe","frame_seq":1,"probe_seq":1,"md5":"m1","png":"__PNG__","tree":{"nodes":[{"class":"android.widget.TextView","text":"Counter","bounds":"[0,0][100,100]","visible":true,"window":"main"}]},"gesture":{"seqs":[1,2],"acks":[{"seq":1,"handled":true,"latency_us":10},{"seq":2,"handled":true,"latency_us":10}]},"settle":{"mode":"strict","settled":false,"bound":"timeout","reason":"newer-store","first_change_ms":442,"pixels_changed":true}}"#,
+        );
+        let _guard = art_bin_env_lock();
+        let (engine, held) = serve_held_art_from_script(&dir, &script);
+        let reply = engine.call_art(
+            "r",
+            "s_serve",
+            &held,
+            "acos_swipe",
+            &json!({"from":{"x":1,"y":1},"to":{"x":2,"y":2},"settle":"strict","settle_timeout_ms":100}),
+            &[],
+        );
+        assert!(!reply.ok(), "{reply:?}");
+        let error = reply.error().expect("error envelope");
+        assert_eq!(error.code, ErrorCode::Timeout, "{error:?}");
+        assert_eq!(error.details.as_ref().unwrap()["reason"], "settle_timeout");
+        let _ = held.session.lock().unwrap().close();
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swipe_expect_change_fails_when_the_frame_did_not_change() {
+        use crate::engine::art::tests::art_bin_env_lock;
+        let dir = fb2_scratch("serve-swipe-expect-change");
+        let script = serve_write_swipe_script(
+            &dir,
+            r#"{"ok":true,"cmd":"swipe","frame_seq":1,"probe_seq":1,"md5":"m1","png":"__PNG__","tree":{"nodes":[{"class":"android.widget.TextView","text":"Counter","bounds":"[0,0][100,100]","visible":true,"window":"main"}]},"gesture":{"seqs":[1,2],"acks":[{"seq":1,"handled":true,"latency_us":10},{"seq":2,"handled":true,"latency_us":10}]},"settle":{"mode":"strict","settled":true,"bound":"strict-event","pixels_changed":false}}"#,
+        );
+        let _guard = art_bin_env_lock();
+        let (engine, held) = serve_held_art_from_script(&dir, &script);
+        let reply = engine.call_art(
+            "r",
+            "s_serve",
+            &held,
+            "acos_swipe",
+            &json!({"from":{"x":1,"y":1},"to":{"x":2,"y":2},"expect_change":true}),
+            &[],
+        );
+        assert!(!reply.ok(), "{reply:?}");
+        let error = reply.error().expect("error envelope");
+        assert_eq!(error.code, ErrorCode::AssertionFailed, "{error:?}");
+        assert_eq!(error.details.as_ref().unwrap()["reason"], "expect_change");
+        let _ = held.session.lock().unwrap().close();
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_press_rejects_out_of_range_duration_and_selector_with_point() {
+        use crate::engine::art::tests::{art_bin_env_lock, fake_art_binary};
+        let dir = fb2_scratch("serve-long-press-validation");
+        let script = fake_art_binary(&dir);
+        let _guard = art_bin_env_lock();
+        let (engine, held) = serve_held_art_from_script(&dir, &script);
+        let too_long = engine.call_art(
+            "r",
+            "s_serve",
+            &held,
+            "acos_action",
+            &json!({"action":{"kind":"long_press","x":1,"y":2,"duration_ms":30001}}),
+            &[],
+        );
+        assert_eq!(
+            too_long.error().map(|error| error.code),
+            Some(ErrorCode::InvalidArgument),
+            "{too_long:?}"
+        );
+        let both = engine.call_art(
+            "r",
+            "s_serve",
+            &held,
+            "acos_action",
+            &json!({"action":{"kind":"long_press","selector":{"id":"inc"},"x":1,"y":2}}),
+            &[],
+        );
+        assert_eq!(
+            both.error().map(|error| error.code),
+            Some(ErrorCode::InvalidArgument),
+            "{both:?}"
+        );
+        let _ = held.session.lock().unwrap().close();
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
