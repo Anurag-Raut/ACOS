@@ -264,6 +264,7 @@ fn context(allowed_root: &std::path::Path) -> CallContext {
     CallContext {
         cancel: acos_mcp::CancelToken::new(),
         deadline: std::time::Instant::now() + Duration::from_secs(60),
+        wall_budget_ms: 60_000,
         budget: acos_protocol::ResourceBudget::default(),
         allowed_roots: vec![allowed_root.to_path_buf()],
         artifacts_dir: allowed_root.to_path_buf(),

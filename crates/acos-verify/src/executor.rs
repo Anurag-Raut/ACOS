@@ -3047,6 +3047,24 @@ fn input_step(
             if let Some(failure) = observation_binding_error(backend.id(), &observation) {
                 return failure;
             }
+            if matches!(action, InputAction::Type { .. }) {
+                let focused = acos_protocol::ui::focused_input_node(&observation.tree);
+                if let Some(delivery) = observation.input.as_ref() {
+                    if crate::backend::unhandled_without_focus(delivery, focused) {
+                        let error = crate::backend::unhandled_without_focus_error(
+                            action.kind(),
+                            delivery,
+                            focused,
+                        );
+                        let mut failed =
+                            StepExec::backend_error(&error, backend.id(), action.kind());
+                        failed.delivery = observation.input.clone();
+                        failed.settle = observation.settle.clone();
+                        failed.observation = Some(observation);
+                        return failed;
+                    }
+                }
+            }
             // The action must complete a new frame; assertions about its effect
             // bind to it instead of an older traversal.
             if let Some(previous_seq) = last_frame_seq {
@@ -5393,8 +5411,8 @@ mod region_tests {
     use super::*;
     use crate::backend::InputDelivery;
     use acos_protocol::assertion::RegionAssertion;
-    use acos_protocol::ui::UiTree;
-    use acos_protocol::FrameMeta;
+    use acos_protocol::ui::{UiNode, UiTree};
+    use acos_protocol::{Backend as ProtocolBackend, FrameMeta};
 
     fn png(width: u32, height: u32, pixels: &[[u8; 4]]) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -5527,6 +5545,89 @@ mod region_tests {
             !evaluated.result.passed,
             "a different reference must not match"
         );
+    }
+
+    struct TypeInputBackend {
+        observation: SessionObservation,
+    }
+
+    impl Backend for TypeInputBackend {
+        fn id(&self) -> &'static str {
+            "type-test"
+        }
+        fn protocol_backend(&self) -> ProtocolBackend {
+            ProtocolBackend::AcosNative
+        }
+        fn fidelity(&self) -> Fidelity {
+            Fidelity::NativeRuntime
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                input: true,
+                ui_tree: true,
+                ..Capabilities::default()
+            }
+        }
+        fn manifest(
+            &mut self,
+            _apk: &Path,
+        ) -> Result<crate::backend::ManifestInfo, BackendError> {
+            Err(BackendError::unsupported("manifest", "not needed"))
+        }
+        fn input(&mut self, _action: &InputAction) -> Result<SessionObservation, BackendError> {
+            Ok(self.observation.clone())
+        }
+    }
+
+    #[test]
+    fn type_input_fails_input_not_handled_when_every_ack_is_unhandled() {
+        let mut observation = observation(&[[0, 0, 0, 255]], 1, 1);
+        let mut button = UiNode::new(
+            "button",
+            "android.widget.Button",
+            acos_protocol::ui::Bounds::new(0, 0, 100, 40),
+        );
+        button.visible = true;
+        button.focused = true;
+        observation.tree.nodes = vec![button];
+        observation.input = Some(InputDelivery {
+            delivered: true,
+            visual_change: false,
+            handled: Some(false),
+            published: 2,
+            acks: vec![
+                crate::backend::InputAck {
+                    seq: 1,
+                    handled: false,
+                    latency_us: Some(10),
+                },
+                crate::backend::InputAck {
+                    seq: 2,
+                    handled: false,
+                    latency_us: Some(10),
+                },
+            ],
+            no_focused_editor: true,
+            window_removed: false,
+            target: None,
+            settle: None,
+        });
+        let mut backend = TypeInputBackend { observation };
+        let action = InputAction::Type {
+            selector: None,
+            text: "abc".to_string(),
+            clear: false,
+        };
+        let caps = backend.capabilities();
+        let exec = input_step(&mut backend, &action, caps, None, None, None);
+        assert_eq!(exec.status, Status::Fail);
+        let error = exec.error.expect("structured error");
+        assert_eq!(error.code, ErrorCode::InputNotHandled);
+        let details = error.details.expect("details");
+        assert_eq!(details["reason"], serde_json::json!("no_focused_field"));
+        assert_eq!(details["no_focused_editor"], serde_json::json!(true));
+        assert_eq!(details["focused_node"]["id"], serde_json::json!("button"));
+        assert!(exec.observation.is_some(), "the action frame stays as evidence");
     }
 
     #[test]
@@ -5726,6 +5827,7 @@ mod region_tests {
                     latency_us: Some(950),
                 },
             ],
+            no_focused_editor: false,
             window_removed: false,
             target: Some(serde_json::json!({
                 "selector": {"id": "title"},
@@ -5847,6 +5949,7 @@ mod region_tests {
             handled: None,
             published: 2,
             acks: Vec::new(),
+            no_focused_editor: false,
             window_removed: true,
             target: None,
             settle: None,
@@ -5877,6 +5980,7 @@ mod region_tests {
             handled: None,
             published: 2,
             acks: Vec::new(),
+            no_focused_editor: false,
             window_removed: false,
             target: None,
             settle: None,
@@ -5909,6 +6013,7 @@ mod region_tests {
                     latency_us: Some(950),
                 },
             ],
+            no_focused_editor: false,
             window_removed: false,
             target: Some(serde_json::json!({
                 "selector": {"id": "title"},
@@ -6156,6 +6261,7 @@ mod region_tests {
             visual_change: true,
             handled: Some(true),
             published: 1,
+            no_focused_editor: false,
             window_removed: true,
             target: None,
             acks: vec![crate::backend::InputAck {
@@ -6219,6 +6325,7 @@ mod region_tests {
             handled: None,
             published: 0,
             acks: Vec::new(),
+            no_focused_editor: false,
             window_removed: false,
             target: None,
             settle: None,
@@ -6248,6 +6355,7 @@ mod region_tests {
             handled: Some(true),
             published: 2,
             acks: Vec::new(),
+            no_focused_editor: false,
             window_removed: false,
             target: None,
             settle: None,
@@ -6792,6 +6900,7 @@ mod content_settle_tests {
             handled: None,
             published: 0,
             acks: Vec::new(),
+            no_focused_editor: false,
             window_removed: false,
             target: None,
             settle: Some(content_record_for(6)),
