@@ -2182,7 +2182,10 @@ thing that makes `observe` a pass:
   written PNG path and byte count. The pixels come from the frame the guest
   actually produced; the CLI does not paint a placeholder.
 * `--tree`/`--text` walk the live framework `View` hierarchy of the session VM
-  (`WindowManagerGlobal` → `ViewRootImpl`/`mViews` → `ViewGroup.getChildAt`) and
+  (`WindowManagerGlobal` → `ViewRootImpl`/`mViews` → `ViewGroup.getChildAt`,
+  skipping a `getChildAt` result whose parent chain does not include that view
+  group, such as a React Native `ReactModalHostView` forwarding its dialog
+  content from another window) and
   return `result.tree` with `nodes` (`id`, `class`, `resource_id`, `text`,
   `content_desc`, `bounds`, `visible_bounds`, `visible`, `enabled`, `focused`,
   `clickable`, `scrollable`, `checked`, `package`, `children`), `result.windows`
