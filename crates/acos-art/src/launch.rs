@@ -13680,6 +13680,7 @@ fn build_launch_guest(root: &ArtRoot) -> Result<PathBuf> {
         // the way the zygote installs the real one before app code).
         src_dir.join("dev/acos/art/SoftwareKeyStore.java"),
         src_dir.join("dev/acos/art/RenderNat.java"),
+        src_dir.join("dev/acos/art/ViewChildren.java"),
         // The driver's JNI surface (`startBinderLooper`), shared with SessionMain
         // and with the P2f acceptance dex (`dev.acos.e3g.Nat`); one copy under
         // guest/java so this command never compiles another crate's test dex.
@@ -17145,6 +17146,7 @@ mod service_control_hot_attach_tests {
             .arg(src_dir.join("dev/acos/art/LaunchMain.java"))
             .arg(src_dir.join("dev/acos/art/SoftwareKeyStore.java"))
             .arg(src_dir.join("dev/acos/art/RenderNat.java"))
+            .arg(src_dir.join("dev/acos/art/ViewChildren.java"))
             .arg(src_dir.join("dev/acos/art/Nat.java"))
             .arg(&driver)
             .output()

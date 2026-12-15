@@ -1355,7 +1355,7 @@ pub struct GuestDex {
 /// `LaunchMain` referencing a not-yet-present `dev.acos.e3g` did in P3c).
 pub fn render_guest_sources() -> Vec<PathBuf> {
     let dir = guest_source_dir().join("dev/acos/art");
-    ["AppMain.java", "RenderNat.java"]
+    ["AppMain.java", "RenderNat.java", "ViewChildren.java"]
         .iter()
         .map(|f| dir.join(f))
         .filter(|p| p.is_file())
