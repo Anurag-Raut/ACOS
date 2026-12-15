@@ -702,6 +702,8 @@ fn at_least_thirty_negative_validation_cases_are_rejected() {
                 name: " ".to_string(),
                 format: CaptureFormat::Png,
                 fresh: true,
+                settle: None,
+                settle_timeout_ms: None,
             }),
             ..Step::default()
         }),

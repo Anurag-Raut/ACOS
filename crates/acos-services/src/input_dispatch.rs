@@ -103,6 +103,12 @@ enum Injection {
     Key { code: i32 },
 }
 
+struct PendingLongPress {
+    down_dispatch: crate::input_channel::Dispatch,
+    down_time: i64,
+    event: crate::input_channel::MotionEvent,
+}
+
 /// The live producer state for every window on this host.
 #[derive(Debug, Default)]
 pub struct InputDispatch {
@@ -285,6 +291,154 @@ impl InputDispatch {
         duration: Duration,
     ) -> Result<Gesture> {
         self.publish_swipe(token, from, to, duration)
+    }
+
+    /// Publish a real long press on `token`'s channel: `DOWN` at `(x, y)`,
+    /// hold for `duration`, then `UP` at the same point with matching
+    /// timestamps.
+    pub fn inject_long_press(
+        &mut self,
+        token: BinderId,
+        x: f32,
+        y: f32,
+        duration: Duration,
+    ) -> Result<Gesture> {
+        let pending = self.begin_long_press(token, x, y)?;
+        if !duration.is_zero() {
+            thread::sleep(duration);
+        }
+        match self.finish_long_press(token, pending, duration)? {
+            Some(gesture) => Ok(gesture),
+            None => Err(ChannelError::Io(format!(
+                "inject_long_press: input channel for token {:#x} vanished during the hold",
+                token.0
+            ))),
+        }
+    }
+
+    fn begin_long_press(
+        &mut self,
+        token: BinderId,
+        x: f32,
+        y: f32,
+    ) -> Result<PendingLongPress> {
+        let Some(publisher) = self.registry.publisher_mut(token) else {
+            let message = format!("inject_long_press: no input channel for token {:#x}", token.0);
+            self.events.push(InputEvent::Error {
+                token,
+                message: message.clone(),
+            });
+            return Err(ChannelError::Io(message));
+        };
+        let now = monotonic_nanos();
+        let down_event_id = publisher.allocate_event_id();
+        let mut down = crate::input_channel::MotionEvent::touch(
+            down_event_id,
+            crate::input_channel::ACTION_DOWN,
+            now,
+            now,
+            0.0,
+            0.0,
+        );
+        down.transform.tx = x;
+        down.transform.ty = y;
+        down.raw_transform.tx = x + self.raw_origin.0;
+        down.raw_transform.ty = y + self.raw_origin.1;
+        let down_dispatch = match publisher.publish_motion(&down) {
+            Ok(d) => d,
+            Err(e) => {
+                self.events.push(InputEvent::Error {
+                    token,
+                    message: format!("inject_long_press: {e}"),
+                });
+                return Err(e);
+            }
+        };
+        self.events.push(InputEvent::Published {
+            token,
+            seq: down_dispatch.seq,
+            kind: "motion",
+            detail: format!("MotionDown x={x} y={y}"),
+        });
+        Ok(PendingLongPress {
+            down_dispatch,
+            down_time: now,
+            event: down,
+        })
+    }
+
+    fn finish_long_press(
+        &mut self,
+        token: BinderId,
+        pending: PendingLongPress,
+        duration: Duration,
+    ) -> Result<Option<Gesture>> {
+        let Some(publisher) = self.registry.publisher_mut(token) else {
+            self.events.push(InputEvent::Error {
+                token,
+                message: format!(
+                    "inject_long_press: channel for token {:#x} vanished before ACTION_UP",
+                    token.0
+                ),
+            });
+            return Ok(None);
+        };
+        let now = monotonic_nanos();
+        let hold_nanos = i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX / 2);
+        let mut up = pending.event;
+        up.event_id = publisher.allocate_event_id();
+        up.action = crate::input_channel::ACTION_UP;
+        up.event_time = now.max(pending.down_time.saturating_add(hold_nanos));
+        let up_dispatch = match publisher.publish_motion(&up) {
+            Ok(d) => d,
+            Err(e) => {
+                self.events.push(InputEvent::Error {
+                    token,
+                    message: format!("inject_long_press: {e}"),
+                });
+                return Err(e);
+            }
+        };
+        self.events.push(InputEvent::Published {
+            token,
+            seq: up_dispatch.seq,
+            kind: "motion",
+            detail: format!(
+                "MotionUp x={} y={}",
+                up.transform.tx, up.transform.ty
+            ),
+        });
+        Ok(Some(crate::input_channel::Gesture {
+            dispatches: vec![pending.down_dispatch, up_dispatch],
+        }))
+    }
+
+    fn begin_long_press_on_live(
+        &mut self,
+        x: f32,
+        y: f32,
+    ) -> Result<(BinderId, PendingLongPress)> {
+        let mut last: Option<ChannelError> = None;
+        loop {
+            let Some(token) = self.newest_token() else {
+                return Err(last.unwrap_or(ChannelError::Malformed(
+                    "no live window input channel yet",
+                )));
+            };
+            match self.begin_long_press(token, x, y) {
+                Ok(pending) => return Ok((token, pending)),
+                Err(ChannelError::PeerClosed) => {
+                    let message = format!(
+                        "input channel {:#x} peer is closed; forgetting it",
+                        token.0
+                    );
+                    self.events.push(InputEvent::Error { token, message });
+                    self.remove(token);
+                    last = Some(ChannelError::PeerClosed);
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     fn publish_swipe(
@@ -1189,6 +1343,65 @@ impl InputHost {
         let (token, gesture) = lock(&self.state).publish_on_live(|dispatch, token| {
             dispatch.inject_swipe(token, from, to, duration)
         })?;
+        self.collect(&token, &gesture, ack_wait)
+    }
+
+    /// Publish one long press at display point `(x, y)` and collect the
+    /// guest's `FINISHED` replies for a bounded window.
+    pub fn long_press(
+        &self,
+        x: f32,
+        y: f32,
+        duration: Duration,
+        ack_wait: Duration,
+    ) -> Result<InjectedGesture> {
+        if self.stack.is_some() {
+            let Some(target) = self.touch_target(x, y) else {
+                return Err(no_touch_target(x, y));
+            };
+            let pending = {
+                let mut dispatch = lock(&self.state);
+                dispatch.raw_origin = (target.origin.0 as f32, target.origin.1 as f32);
+                let pending = dispatch.begin_long_press(target.token, target.x, target.y);
+                dispatch.raw_origin = (0.0, 0.0);
+                pending?
+            };
+            let down_seq = pending.down_dispatch.seq;
+            if !duration.is_zero() {
+                thread::sleep(duration);
+            }
+            let gesture = {
+                let mut dispatch = lock(&self.state);
+                dispatch.finish_long_press(target.token, pending, duration)?
+            };
+            let Some(gesture) = gesture else {
+                return Ok(InjectedGesture {
+                    token: target.token,
+                    seqs: vec![down_seq],
+                    acks: Vec::new(),
+                });
+            };
+            return self.collect(&target.token, &gesture, ack_wait);
+        }
+        let (token, pending) = {
+            let mut dispatch = lock(&self.state);
+            dispatch.begin_long_press_on_live(x, y)?
+        };
+        let down_seq = pending.down_dispatch.seq;
+        if !duration.is_zero() {
+            thread::sleep(duration);
+        }
+        let gesture = {
+            let mut dispatch = lock(&self.state);
+            dispatch.finish_long_press(token, pending, duration)?
+        };
+        let Some(gesture) = gesture else {
+            return Ok(InjectedGesture {
+                token,
+                seqs: vec![down_seq],
+                acks: Vec::new(),
+            });
+        };
         self.collect(&token, &gesture, ack_wait)
     }
 
@@ -2496,6 +2709,152 @@ mod swipe_stream_tests {
             gesture.acks.iter().any(|ack| !ack.handled) && gesture.acks.iter().any(|ack| ack.handled),
             "the mixed handled/unhandled acks are reported per event, not folded away"
         );
+    }
+
+    #[test]
+    fn publish_long_press_holds_the_pointer_then_lifts_at_the_same_point() {
+        let mut dispatch = InputDispatch::new();
+        dispatch
+            .register_window(TOKEN, "Surface(name=acos-fixture/touch-probe)/@0x32")
+            .expect("register");
+        let fd = dispatch.duplicate_client_fd(TOKEN).expect("client fd");
+        let mut guest = LoopbackConsumer::new(fd);
+        guest.recv().expect("recv").expect("registration message");
+        let started = Instant::now();
+        let gesture = dispatch
+            .inject_long_press(TOKEN, 540.0, 1325.0, Duration::from_millis(60))
+            .expect("long press");
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(50), "held for {elapsed:?}");
+        assert_eq!(gesture.dispatches.len(), 2);
+        assert_eq!(gesture.dispatches[0].kind, DispatchKind::MotionDown);
+        assert_eq!(gesture.dispatches[1].kind, DispatchKind::MotionUp);
+        let down_time = gesture.dispatches[0].down_time;
+        assert_eq!(gesture.dispatches[1].down_time, down_time);
+        assert!(
+            gesture.dispatches[1].event_time >= down_time + 60_000_000,
+            "event_time must cover the hold: {}",
+            gesture.dispatches[1].event_time - down_time
+        );
+        assert!(
+            gesture.dispatches[1].event_time > down_time + 60_000_000,
+            "event_time must be stamped from the monotonic clock after the sleep, not down+hold"
+        );
+        let mut events = Vec::new();
+        while let Some(message) = guest.recv().expect("recv") {
+            if let InputMessage::Motion { event, .. } = message {
+                events.push(event);
+            }
+        }
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].action, crate::input_channel::ACTION_DOWN);
+        assert_eq!(events[1].action, crate::input_channel::ACTION_UP);
+        for event in &events {
+            assert_eq!(event.transform.tx, 540.0);
+            assert_eq!(event.transform.ty, 1325.0);
+        }
+    }
+
+    #[test]
+    fn long_press_releases_the_dispatch_lock_during_the_hold() {
+        let mut dispatch = InputDispatch::new();
+        dispatch
+            .register_window(TOKEN, "Surface(name=acos-fixture/touch-probe)/@0x33")
+            .expect("register");
+        let fd = dispatch.duplicate_client_fd(TOKEN).expect("client fd");
+        let mut guest = LoopbackConsumer::new(fd);
+        guest.recv().expect("recv").expect("registration message");
+        let state = Arc::new(Mutex::new(dispatch));
+        let host = InputHost {
+            state: Arc::clone(&state),
+            relayout_tx: None,
+            stack: None,
+        };
+        let presser = {
+            let host = host.clone();
+            thread::spawn(move || {
+                host.long_press(10.0, 20.0, Duration::from_millis(600), Duration::from_millis(5))
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_down = false;
+        while Instant::now() < deadline && !saw_down {
+            while let Some(message) = guest.recv().expect("recv") {
+                if let InputMessage::Motion { event, .. } = message {
+                    if event.action == crate::input_channel::ACTION_DOWN {
+                        saw_down = true;
+                    }
+                }
+            }
+            if !saw_down {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(saw_down, "the DOWN event must be published before the hold");
+        let started = Instant::now();
+        {
+            let mut state_guard = state.lock().expect("state lock");
+            state_guard
+                .register_window(
+                    BinderId(0x9999),
+                    "Surface(name=acos-fixture/dialog)/@0x34",
+                )
+                .expect("a dialog window can register while the pointer is held");
+        }
+        let waited = started.elapsed();
+        assert!(
+            waited < Duration::from_millis(250),
+            "InputHost::long_press held the dispatch lock for {waited:?} during the hold"
+        );
+        let gesture = presser.join().expect("presser thread");
+        assert!(gesture.is_ok(), "{gesture:?}");
+    }
+
+    #[test]
+    fn long_press_returns_when_the_channel_vanishes_during_the_hold() {
+        let mut dispatch = InputDispatch::new();
+        dispatch
+            .register_window(TOKEN, "Surface(name=acos-fixture/touch-probe)/@0x35")
+            .expect("register");
+        let fd = dispatch.duplicate_client_fd(TOKEN).expect("client fd");
+        let mut guest = LoopbackConsumer::new(fd);
+        guest.recv().expect("recv").expect("registration message");
+        let state = Arc::new(Mutex::new(dispatch));
+        let host = InputHost {
+            state: Arc::clone(&state),
+            relayout_tx: None,
+            stack: None,
+        };
+        let presser = {
+            let host = host.clone();
+            thread::spawn(move || {
+                host.long_press(10.0, 20.0, Duration::from_millis(200), Duration::from_millis(5))
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_down = false;
+        while Instant::now() < deadline && !saw_down {
+            while let Some(message) = guest.recv().expect("recv") {
+                if let InputMessage::Motion { event, .. } = message {
+                    if event.action == crate::input_channel::ACTION_DOWN {
+                        saw_down = true;
+                    }
+                }
+            }
+            if !saw_down {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(saw_down, "the DOWN event must be published");
+        let started = Instant::now();
+        state.lock().expect("state lock").remove(TOKEN);
+        let waited = started.elapsed();
+        assert!(
+            waited < Duration::from_millis(100),
+            "removing the channel blocked for {waited:?} on the long-press hold"
+        );
+        let gesture = presser.join().expect("presser thread").expect("clean return");
+        assert_eq!(gesture.seqs.len(), 1, "no UP can be published to a vanished channel");
     }
 
     #[test]
