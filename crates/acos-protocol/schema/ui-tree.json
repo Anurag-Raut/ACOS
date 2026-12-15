@@ -147,6 +147,10 @@
           "description": "Tree-local node id, stable for one tree snapshot.",
           "type": "string"
         },
+        "occluded": {
+          "description": "Whether a later-drawn opaque sibling subtree fully covers this node.",
+          "type": "boolean"
+        },
         "package": {
           "default": "",
           "description": "Owning package (empty when unknown).",

@@ -2134,15 +2134,25 @@ public final class LaunchMain {
             if (currentRecord == null) {
                 throw new IllegalStateException("no ActivityClientRecord for token");
             }
-            java.util.ArrayList<Object> tokens = new java.util.ArrayList<Object>();
-            java.util.ArrayList<Object> records = new java.util.ArrayList<Object>();
+            java.util.ArrayList<Object[]> pairs = new java.util.ArrayList<Object[]>();
             for (java.util.Map.Entry<?, ?> entry : map.entrySet()) {
                 Object rec = entry.getValue();
                 Object act = get(rec, "activity");
                 if (act == null) continue;
                 if (Boolean.TRUE.equals(get(act, "mFinished"))) continue;
-                tokens.add(entry.getKey());
-                records.add(rec);
+                pairs.add(new Object[]{entry.getKey(), rec});
+            }
+            java.util.Collections.sort(pairs, new java.util.Comparator<Object[]>() {
+                @Override
+                public int compare(Object[] a, Object[] b) {
+                    return Integer.compare(activityLaunchRank(a[0]), activityLaunchRank(b[0]));
+                }
+            });
+            java.util.ArrayList<Object> tokens = new java.util.ArrayList<Object>();
+            java.util.ArrayList<Object> records = new java.util.ArrayList<Object>();
+            for (Object[] pair : pairs) {
+                tokens.add(pair[0]);
+                records.add(pair[1]);
             }
             Object windowInfo = newWindowInfo();
             java.lang.reflect.Method hac = findHandleActivityConfigChanged(at);
@@ -2952,6 +2962,7 @@ public final class LaunchMain {
         try {
             if (sThread == null) throw new IllegalStateException("no ActivityThread");
             final IBinder token = new android.os.Binder();
+            recordActivityToken(token);
             ApplicationInfo appInfo = buildAppInfo();
             Object activityInfo = buildActivityInfoNamed(appInfo, cls);
             Configuration[] cfg = currentAndOverrideConfig(null);
@@ -3773,9 +3784,9 @@ public final class LaunchMain {
             StringBuilder one = new StringBuilder(4096);
             try {
                 int[] origin = rootOrigin(root);
-                java.util.IdentityHashMap<View, Boolean> occluded = new java.util.IdentityHashMap<>();
+                ViewSet occluded = new ViewSet();
                 markOcclusionTree(root, origin, new java.util.ArrayList<int[]>(),
-                        true, occluded, new java.util.IdentityHashMap<View, java.util.List<int[]>>());
+                        true, occluded, new CoverCache());
                 appendViewJson(root, one, budget, truncated, label, origin, occluded);
             } catch (Throwable t) {
                 // A probe must never disturb the app; skip one bad window, but
@@ -3795,9 +3806,9 @@ public final class LaunchMain {
             StringBuilder one = new StringBuilder(4096);
             try {
                 int[] origin = rootOrigin((View) decor);
-                java.util.IdentityHashMap<View, Boolean> occluded = new java.util.IdentityHashMap<>();
+                ViewSet occluded = new ViewSet();
                 markOcclusionTree((View) decor, origin, new java.util.ArrayList<int[]>(),
-                        true, occluded, new java.util.IdentityHashMap<View, java.util.List<int[]>>());
+                        true, occluded, new CoverCache());
                 appendViewJson((View) decor, one, budget, truncated, "main", origin, occluded);
             } catch (Throwable t) {
                 probeError("decor-fallback", seq, "main", t);
@@ -4216,6 +4227,49 @@ public final class LaunchMain {
         }
     }
 
+    static final class ViewSet {
+        private View[] items = new View[16];
+        private int size;
+
+        void add(View view) {
+            if (contains(view)) return;
+            if (size == items.length) items = java.util.Arrays.copyOf(items, size * 2);
+            items[size++] = view;
+        }
+
+        boolean contains(View view) {
+            for (int i = 0; i < size; i++) {
+                if (items[i] == view) return true;
+            }
+            return false;
+        }
+    }
+
+    static final class CoverCache {
+        private View[] keys = new View[16];
+        private java.util.List<int[]>[] values =
+                (java.util.List<int[]>[]) new java.util.List[16];
+        private int size;
+
+        java.util.List<int[]> get(View view) {
+            for (int i = 0; i < size; i++) {
+                if (keys[i] == view) return values[i];
+            }
+            return null;
+        }
+
+        void put(View view, java.util.List<int[]> value) {
+            if (size == keys.length) {
+                int next = size * 2;
+                keys = java.util.Arrays.copyOf(keys, next);
+                values = java.util.Arrays.copyOf(values, next);
+            }
+            keys[size] = view;
+            values[size] = value;
+            size++;
+        }
+    }
+
     static java.lang.reflect.Method declaredMethod(Class<?> cls, String name, Class<?>... params) {
         for (Class<?> k = cls; k != null; k = k.getSuperclass()) {
             try {
@@ -4392,7 +4446,7 @@ public final class LaunchMain {
     }
 
     static java.util.List<int[]> opaqueCoversInSubtree(View v, int[] rootOrigin,
-            java.util.IdentityHashMap<View, java.util.List<int[]>> cache) {
+            CoverCache cache) {
         java.util.List<int[]> cached = cache.get(v);
         if (cached != null) return cached;
         java.util.List<int[]> out = new java.util.ArrayList<>();
@@ -4420,14 +4474,13 @@ public final class LaunchMain {
     }
 
     static void markOcclusionTree(View v, int[] rootOrigin, java.util.List<int[]> inherited,
-            boolean ancestorsAlphaOne, java.util.IdentityHashMap<View, Boolean> occluded,
-            java.util.IdentityHashMap<View, java.util.List<int[]>> cache) {
+            boolean ancestorsAlphaOne, ViewSet occluded, CoverCache cache) {
         if (!inherited.isEmpty() && visibleToUser(v)) {
             int[] rect = visibleRectOnScreen(v, rootOrigin);
             if (rect != null) {
                 for (int[] cover : inherited) {
                     if (rectContains(cover, rect)) {
-                        occluded.put(v, Boolean.TRUE);
+                        occluded.add(v);
                         break;
                     }
                 }
@@ -4478,7 +4531,7 @@ public final class LaunchMain {
     }
 
     static void appendViewJson(View v, StringBuilder out, int[] budget, boolean[] truncated,
-            String window, int[] rootOrigin, java.util.IdentityHashMap<View, Boolean> occluded) {
+            String window, int[] rootOrigin, ViewSet occluded) {
         if (budget[0]-- <= 0) {
             truncated[0] = true;
             return;
@@ -4642,7 +4695,7 @@ public final class LaunchMain {
         // it. The rect is the framework's clipped global rect in display space.
         int[] visibleRect = visibleRectOnScreen(v, rootOrigin);
         boolean visible = visibleRect != null && visibleToUser(v);
-        boolean isOccluded = Boolean.TRUE.equals(occluded.get(v));
+        boolean isOccluded = occluded != null && occluded.contains(v);
         out.append("{\"class\":\"").append(jesc(cls)).append('"')
                 .append(",\"id\":\"").append(jesc(idName)).append('"')
                 .append(",\"text\":\"").append(jesc(text)).append('"')
@@ -4912,6 +4965,22 @@ public final class LaunchMain {
     static Object sThread;
     /** W38: token of the activity on top of the guest stack (a real Binder). */
     static IBinder sCurrentToken;
+    static final java.util.ArrayList<IBinder> sActivityLaunchOrder = new java.util.ArrayList<>();
+
+    static void recordActivityToken(IBinder token) {
+        if (token == null) return;
+        for (int i = 0; i < sActivityLaunchOrder.size(); i++) {
+            if (sActivityLaunchOrder.get(i) == token) return;
+        }
+        sActivityLaunchOrder.add(token);
+    }
+
+    static int activityLaunchRank(Object token) {
+        for (int i = 0; i < sActivityLaunchOrder.size(); i++) {
+            if (sActivityLaunchOrder.get(i) == token) return i;
+        }
+        return Integer.MAX_VALUE;
+    }
     /** The host keeps this many captures per session (`intents.rs`). */
     static final int MAX_CAPTURES = 32;
     /**
@@ -5525,6 +5594,7 @@ public final class LaunchMain {
             Object hostToken = get(launched, "mToken");
             if (hostToken instanceof IBinder) {
                 sCurrentToken = (IBinder) hostToken;
+                recordActivityToken((IBinder) hostToken);
                 // ROT6: the Activity is the top of the task and the last one, so
                 // when it finishes (`Activity.finish()`) the **server** owns the
                 // rest of the lifecycle: this watcher delivers the three items
@@ -5555,6 +5625,7 @@ public final class LaunchMain {
                 Object tx = buildLaunchTransaction(sClient, token, app, sActivity);
                 scheduleLocal(tx);
                 sCurrentToken = token;
+                recordActivityToken(token);
                 // ROT6: the Activity was launched, so it is the top of the task and the
                 // last one: when the app finishes it (`Activity.finish()`), the *server*
                 // side owns the rest of the lifecycle. Start the watcher that delivers
@@ -7292,6 +7363,7 @@ public final class LaunchMain {
         Object tx = buildLaunchTransactionForIntent(sClient, token, null, intent, activityInfo, cfg);
         scheduleLocal(tx);
         sCurrentToken = token;
+        recordActivityToken(token);
         if (previous != null) {
             startStopWatcher(token, previous);
             startFinishWatcher(token, previous);
