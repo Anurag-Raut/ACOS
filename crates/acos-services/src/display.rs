@@ -72,15 +72,76 @@ impl DisplayOverride {
     /// Parse [`Self::spec`].
     #[must_use]
     pub fn parse(spec: &str) -> Option<Self> {
-        let (size, density) = spec.split_once('@')?;
-        let (w, h) = size.split_once('x')?;
-        let parts: Vec<&str> = density.split('/').collect();
-        let density_dpi = parts.first()?.parse().ok()?;
-        let status_bar_top = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-        let nav_bar_bottom = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
-        Some(Self {
-            width: w.parse().ok()?,
-            height: h.parse().ok()?,
+        Self::parse_result(spec).ok()
+    }
+
+    pub fn parse_result(spec: &str) -> std::result::Result<Self, String> {
+        let spec = spec.trim();
+        if spec.is_empty() {
+            return Err("display spec is empty; expected WIDTHxHEIGHT[@DPI[/STATUS[/NAV]]]".into());
+        }
+        let (size, density) = match spec.split_once('@') {
+            Some((size, density)) => (size, Some(density)),
+            None => (spec, None),
+        };
+        let (w, h) = size.split_once('x').ok_or_else(|| {
+            format!("invalid display {spec:?}: expected WIDTHxHEIGHT[@DPI[/STATUS[/NAV]]]")
+        })?;
+        let parse_dim = |name: &str, raw: &str| -> std::result::Result<i32, String> {
+            let value: i32 = raw
+                .parse()
+                .map_err(|_| format!("invalid display {spec:?}: {name} {raw:?} is not an integer"))?;
+            if !(1..=8192).contains(&value) {
+                return Err(format!("invalid display {spec:?}: {name} must be 1..=8192, got {value}"));
+            }
+            Ok(value)
+        };
+        let width = parse_dim("width", w)?;
+        let height = parse_dim("height", h)?;
+        let (density_dpi, status_bar_top, nav_bar_bottom) = match density {
+            None => (420, 0, 0),
+            Some(density) => {
+                let parts: Vec<&str> = density.split('/').collect();
+                if parts.is_empty() || parts.len() > 3 {
+                    return Err(format!(
+                        "invalid display {spec:?}: expected DPI[/STATUS[/NAV]]"
+                    ));
+                }
+                let dpi: i32 = parts[0].parse().map_err(|_| {
+                    format!("invalid display {spec:?}: density {:?} is not an integer", parts[0])
+                })?;
+                if !(72..=1000).contains(&dpi) {
+                    return Err(format!(
+                        "invalid display {spec:?}: density must be 72..=1000, got {dpi}"
+                    ));
+                }
+                let parse_inset = |name: &str, raw: Option<&&str>| -> std::result::Result<i32, String> {
+                    let Some(raw) = raw else {
+                        return Ok(0);
+                    };
+                    let value: i32 = raw.parse().map_err(|_| {
+                        format!("invalid display {spec:?}: {name} {raw:?} is not an integer")
+                    })?;
+                    if value < 0 {
+                        return Err(format!(
+                            "invalid display {spec:?}: {name} must be >= 0, got {value}"
+                        ));
+                    }
+                    Ok(value)
+                };
+                let status = parse_inset("status inset", parts.get(1))?;
+                let nav = parse_inset("nav inset", parts.get(2))?;
+                if i64::from(status) + i64::from(nav) >= i64::from(height) {
+                    return Err(format!(
+                        "invalid display {spec:?}: status and nav insets must total less than height {height}"
+                    ));
+                }
+                (dpi, status, nav)
+            }
+        };
+        Ok(Self {
+            width,
+            height,
             density_dpi,
             status_bar_top,
             nav_bar_bottom,
@@ -788,5 +849,73 @@ impl ServiceObject for DisplayService {
 
     fn drain_events(&mut self) -> Vec<acos_protocol::Event> {
         Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod display_override_parse_tests {
+    use super::DisplayOverride;
+
+    #[test]
+    fn parse_accepts_plain_and_density_specs() {
+        let plain = DisplayOverride::parse("1125x2436").unwrap();
+        assert_eq!(
+            plain,
+            DisplayOverride {
+                width: 1125,
+                height: 2436,
+                density_dpi: 420,
+                status_bar_top: 0,
+                nav_bar_bottom: 0,
+            }
+        );
+        let density = DisplayOverride::parse("1125x2436@420").unwrap();
+        assert_eq!(density, plain);
+        let full = DisplayOverride::parse_result("1125x2436@420/100/20").unwrap();
+        assert_eq!(
+            full,
+            DisplayOverride {
+                width: 1125,
+                height: 2436,
+                density_dpi: 420,
+                status_bar_top: 100,
+                nav_bar_bottom: 20,
+            }
+        );
+        assert_eq!(DisplayOverride::parse(&full.spec()), Some(full));
+        assert_eq!(plain.spec(), "1125x2436@420/0/0");
+    }
+
+    #[test]
+    fn parse_rejects_invalid_specs() {
+        for bad in [
+            "",
+            "1125",
+            "1125x",
+            "x2436",
+            "0x2436",
+            "1125x0",
+            "9000x100",
+            "1125x9000",
+            "1125x2436@",
+            "1125x2436@abc",
+            "1125x2436@420/",
+            "1125x2436@420/1/2/3",
+            "1125x2436@71",
+            "1125x2436@1001",
+            "1125x2436@420/-1",
+            "1125x2436@420/2000/1000",
+            "1125x2436@420@400",
+            "abcxdef",
+        ] {
+            assert!(
+                DisplayOverride::parse(bad).is_none(),
+                "{bad:?} must not parse"
+            );
+            assert!(
+                DisplayOverride::parse_result(bad).is_err(),
+                "{bad:?} must produce an error"
+            );
+        }
     }
 }

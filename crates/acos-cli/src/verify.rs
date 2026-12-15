@@ -860,6 +860,7 @@ pub fn run(args: VerifyArgs) -> ExitCode {
                         animations: animations.to_string(),
                         insets: insets_owned.clone(),
                         theme: theme.to_string(),
+                        display_override: None,
                         idle_kill_seconds,
                         zygote: Some(zygote),
                         session_id: None,
@@ -880,6 +881,7 @@ pub fn run(args: VerifyArgs) -> ExitCode {
                     animations,
                     &insets_owned,
                     theme,
+                    None,
                     idle_kill_seconds,
                     Some(zygote),
                     // NET4: one-shot runs are named by an id too (the engine

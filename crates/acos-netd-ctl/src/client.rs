@@ -425,6 +425,38 @@ impl Client {
             fds: Some(u32::try_from(fds.len()).unwrap_or(0)),
             owner_pid,
             cgroup,
+            join: None,
+        };
+        let mut r = self.request_with_fds(&req, fds)?;
+        let ms = r.attach_ms.unwrap_or(0.0);
+        match r.session.take() {
+            Some(s) => Ok((s, ms)),
+            None => Err(no_payload(&r)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_join_stdio(
+        &mut self,
+        session: &str,
+        join: &str,
+        argv: Vec<String>,
+        fds: &[std::os::unix::io::RawFd],
+        owner_pid: Option<u32>,
+        cgroup: Option<String>,
+    ) -> Result<(SessionInfo, f64), ProtoError> {
+        let req = Request::Spawn {
+            session: session.to_string(),
+            argv,
+            index: None,
+            stdout: None,
+            stderr: None,
+            ready_timeout_s: None,
+            die_with_relay: None,
+            fds: Some(u32::try_from(fds.len()).unwrap_or(0)),
+            owner_pid,
+            cgroup,
+            join: Some(join.to_string()),
         };
         let mut r = self.request_with_fds(&req, fds)?;
         let ms = r.attach_ms.unwrap_or(0.0);
@@ -517,6 +549,7 @@ impl Client {
             fds: None,
             owner_pid: None,
             cgroup: None,
+            join: None,
         })?;
         let ms = r.attach_ms.unwrap_or(0.0);
         match r.session.take() {

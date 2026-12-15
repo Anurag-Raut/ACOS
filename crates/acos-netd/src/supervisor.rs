@@ -49,6 +49,7 @@ pub use acos_netd_ctl::NETD_SOCK;
 struct Session {
     net: SessionNet,
     name: String,
+    joined_to: Option<String>,
     pid: Option<i32>,
     child: Option<Child>,
     offline: bool,
@@ -515,6 +516,7 @@ impl Relay {
             fds: fd_count,
             owner_pid,
             cgroup,
+            join,
         } = req
         else {
             unreachable!("spawn() is called with Request::Spawn");
@@ -536,11 +538,6 @@ impl Relay {
                 message: "empty argv".into(),
             });
         }
-        let net = self.alloc(session, *index)?;
-        let ready = self.state_dir.join(format!("ready-{}.txt", net.idx));
-        let _ = std::fs::remove_file(&ready);
-        let shim = plan::session_shim(&net, &ready.to_string_lossy());
-        let t0 = Instant::now();
         // Stdio: the caller's own descriptors when they were passed (identical
         // capture), else per-session log files.
         let stdio = |i: usize, default: &str, path: Option<&str>| -> Result<Stdio, ProtoError> {
@@ -570,6 +567,106 @@ impl Relay {
         };
         let stdout_f = stdio(1, "session-out.log", stdout.as_deref())?;
         let stderr_f = stdio(2, "session-err.log", stderr.as_deref())?;
+        if let Some(target) = join {
+            let (net, target_pid) = {
+                let Some(target_session) = self.sessions.get(target) else {
+                    return Err(ProtoError {
+                        code: ErrorCode::NoSuchSession,
+                        message: format!("no session {target}"),
+                    });
+                };
+                if let Some(joined) = target_session.joined_to.as_deref() {
+                    return Err(ProtoError {
+                        code: ErrorCode::Invalid,
+                        message: format!("session {target} is joined to {joined}"),
+                    });
+                }
+                let target_pid = target_session.pid.filter(|p| pid_alive(*p)).ok_or_else(|| {
+                    ProtoError {
+                        code: ErrorCode::Invalid,
+                        message: format!("session {target} has no live guest to join"),
+                    }
+                })?;
+                (target_session.net.clone(), target_pid)
+            };
+            if self.sessions.contains_key(session) {
+                return Err(ProtoError {
+                    code: ErrorCode::Invalid,
+                    message: format!("session {session} is already attached"),
+                });
+            }
+            let ns = std::fs::File::open(format!("/proc/{target_pid}/ns/net")).map_err(|e| {
+                ProtoError {
+                    code: ErrorCode::Io,
+                    message: format!("cannot open /proc/{target_pid}/ns/net for {target}: {e}"),
+                }
+            })?;
+            use std::os::unix::io::AsRawFd;
+            let ns_fd = ns.as_raw_fd();
+            let t0 = Instant::now();
+            let mut cmd = Command::new(&argv[0]);
+            cmd.args(&argv[1..]);
+            cmd.stdin(stdin_f).stdout(stdout_f).stderr(stderr_f);
+            unsafe {
+                use std::os::unix::process::CommandExt;
+                cmd.pre_exec(move || {
+                    if libc::setns(ns_fd, libc::CLONE_NEWNET) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let mut child = cmd.spawn().map_err(|e| ProtoError {
+                code: ErrorCode::Io,
+                message: format!("cannot start joined session: {e}"),
+            })?;
+            let pid = i32::try_from(child.id()).unwrap_or(-1);
+            if let Some(path) = cgroup {
+                if let Err(e) = move_to_cgroup(u32::try_from(pid).unwrap_or(0), path) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ProtoError {
+                        code: ErrorCode::Io,
+                        message: format!("cannot place the guest in cgroup {path}: {e}"),
+                    });
+                }
+                self.log(&format!(
+                    "session {session} guest pid={pid} cgroup={path} joined={target}"
+                ));
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let session_state = Session {
+                net: net.clone(),
+                name: session.clone(),
+                joined_to: Some(target.clone()),
+                pid: Some(pid),
+                child: Some(child),
+                offline: false,
+                delay_ms: 0,
+                loss_pct: 0,
+                host_ports: BTreeSet::new(),
+                rules: Vec::new(),
+                owner_pid: owner_pid.map(|p| i32::try_from(p).unwrap_or(-1)),
+                exit: None,
+                signal: None,
+                cgroup: cgroup.clone(),
+                forwards: Vec::new(),
+            };
+            let info = session_state.info();
+            self.sessions.insert(session.clone(), session_state);
+            self.attach_ms_last = Some(ms);
+            self.log(&format!(
+                "session {session} joined {target} idx={} addr={} pid={pid} attach_ms={ms:.1}",
+                net.idx,
+                net.cidr()
+            ));
+            return Ok((info, ms));
+        }
+        let net = self.alloc(session, *index)?;
+        let ready = self.state_dir.join(format!("ready-{}.txt", net.idx));
+        let _ = std::fs::remove_file(&ready);
+        let shim = plan::session_shim(&net, &ready.to_string_lossy());
+        let t0 = Instant::now();
         // `unshare -n` in *this* user namespace: the netns is owned by the same
         // user namespace as the relay netns, which is what lets the fabric move
         // the session's veth end into it.
@@ -612,6 +709,7 @@ impl Relay {
         let mut session_state = Session {
             net: net.clone(),
             name: session.clone(),
+            joined_to: None,
             pid: Some(pid),
             child: Some(child),
             offline: false,
@@ -698,6 +796,7 @@ impl Relay {
         let s = Session {
             net,
             name: session.to_string(),
+            joined_to: None,
             pid: Some(i32::try_from(netns_pid).unwrap_or(-1)),
             child: None,
             offline: false,
@@ -734,12 +833,39 @@ impl Relay {
     /// Remove the session's veth (which removes its peer in the session netns)
     /// and every rule the relay installed for it.
     pub fn detach(&mut self, session: &str) -> Result<SessionInfo, ProtoError> {
+        let Some(joined_to) = self.sessions.get(session).map(|s| s.joined_to.clone()) else {
+            return Err(ProtoError {
+                code: ErrorCode::NoSuchSession,
+                message: format!("no session {session}"),
+            });
+        };
+        if joined_to.is_none() {
+            let children: Vec<String> = self
+                .sessions
+                .values()
+                .filter(|s| s.joined_to.as_deref() == Some(session))
+                .map(|s| s.name.clone())
+                .collect();
+            for child in children {
+                let _ = self.detach(&child);
+            }
+        }
         let Some(mut s) = self.sessions.remove(session) else {
             return Err(ProtoError {
                 code: ErrorCode::NoSuchSession,
                 message: format!("no session {session}"),
             });
         };
+        if s.joined_to.is_some() {
+            if let Some(mut child) = s.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+                s.pid = None;
+            }
+            let info = s.info();
+            self.log(&format!("session {} detached", s.name));
+            return Ok(info);
+        }
         let mut cmds: Vec<String> = Vec::new();
         if s.offline {
             cmds.push(plan::offline_rule(&s.net, false));
@@ -829,6 +955,12 @@ impl Relay {
                 code: ErrorCode::NoSuchSession,
                 message: format!("no session {name}"),
             })?;
+            if let Some(target) = s.joined_to.as_deref() {
+                return Err(ProtoError {
+                    code: ErrorCode::Invalid,
+                    message: format!("session {name} is joined to {target}"),
+                });
+            }
             (s.net.clone(), s.pid)
         };
         if offline {
@@ -862,7 +994,16 @@ impl Relay {
         loss_pct: u32,
     ) -> Result<SessionInfo, ProtoError> {
         self.require_up()?;
-        let net = self.session_mut(name)?.net.clone();
+        let net = {
+            let s = self.session_mut(name)?;
+            if let Some(target) = s.joined_to.as_deref() {
+                return Err(ProtoError {
+                    code: ErrorCode::Invalid,
+                    message: format!("session {name} is joined to {target}"),
+                });
+            }
+            s.net.clone()
+        };
         if ms == 0 && loss_pct == 0 {
             self.fabric_run(&plan::netem_clear_rule(&net))?;
         } else {
@@ -903,15 +1044,26 @@ impl Relay {
         }
         let targets: Vec<String> = match session {
             Some(name) => {
-                if !self.sessions.contains_key(name) {
+                let Some(s) = self.sessions.get(name) else {
                     return Err(ProtoError {
                         code: ErrorCode::NoSuchSession,
                         message: format!("no session {name}"),
                     });
+                };
+                if let Some(target) = s.joined_to.as_deref() {
+                    return Err(ProtoError {
+                        code: ErrorCode::Invalid,
+                        message: format!("session {name} is joined to {target}"),
+                    });
                 }
                 vec![name.to_string()]
             }
-            None => self.sessions.keys().cloned().collect(),
+            None => self
+                .sessions
+                .values()
+                .filter(|s| s.joined_to.is_none())
+                .map(|s| s.name.clone())
+                .collect(),
         };
         for t in &targets {
             let net = self.session_mut(t)?.net.clone();

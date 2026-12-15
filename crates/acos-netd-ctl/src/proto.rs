@@ -91,6 +91,8 @@ pub enum Request {
         /// it is not automatic). Absent = the caller has no scope to lend.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cgroup: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        join: Option<String>,
     },
     /// One session's state, without the relay-wide probes `Status` runs (this is
     /// what a waiting launcher polls).
