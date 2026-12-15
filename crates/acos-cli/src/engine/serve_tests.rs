@@ -1,4 +1,5 @@
     use super::{
+    display_override_arg,
         idle_kill_seconds_arg, keep_log_record, launch_intent_arg, log_level_rank,
         parse_extra_argument,
     };
@@ -3811,7 +3812,39 @@ done\n",
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn repo_root_for_test() -> std::path::PathBuf {
+    #[test]
+    fn launch_display_argument_validation() {
+        assert_eq!(display_override_arg(&json!({})).unwrap(), None);
+        assert_eq!(display_override_arg(&json!({"display": null})).unwrap(), None);
+        let parsed = display_override_arg(&json!({"display": "1125x2436"}))
+            .unwrap()
+            .expect("plain display");
+        assert_eq!(
+            (parsed.width, parsed.height, parsed.density_dpi),
+            (1125, 2436, 420)
+        );
+        let parsed = display_override_arg(&json!({"display": "1125x2436@420"}))
+            .unwrap()
+            .expect("density display");
+        assert_eq!(parsed.width, 1125);
+        assert_eq!(parsed.height, 2436);
+        for bad in [
+            json!({"display": ""}),
+            json!({"display": "not-a-size"}),
+            json!({"display": "0x2436"}),
+            json!({"display": 1125}),
+            json!({"display": ["1125x2436"]}),
+        ] {
+            let error = display_override_arg(&bad).expect_err("invalid display");
+            assert_eq!(error.code(), ErrorCode::InvalidArgument, "{bad}");
+            let protocol = error.to_protocol_error();
+            let details = protocol.details.expect("details");
+            assert_eq!(details["field"], json!("display"), "{bad}");
+        }
+    }
+
+
+fn repo_root_for_test() -> std::path::PathBuf {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let cache = dir.join(".cache");
         std::fs::create_dir_all(&cache).unwrap();

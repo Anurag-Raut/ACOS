@@ -2586,7 +2586,7 @@
             ArtSession::start(&apk, &dir.join("zg")).expect("zygote-shaped session starts");
         zg.zygote = Some(ZygoteBinding {
             host: Arc::new(ZygoteHost::disabled()),
-            key: zygote_key_of(&apk, "report", "on", &[], "light"),
+            key: zygote_key_of(&apk, "report", "on", &[], "light", None),
             facts: ZygoteFacts {
                 tag: 0,
                 child_pid: 0,

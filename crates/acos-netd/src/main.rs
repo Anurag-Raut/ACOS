@@ -93,6 +93,7 @@ fn run(args: &[String]) -> Result<i32, ProtoError> {
         // the interaction protocol are byte-identical to spawning the guest
         // directly. It exits with the guest's own status.
         "run" => {
+            let token_file = flag_value(rest, "--token-file");
             let (name, argv) = name_and_argv(rest)?;
             // Fail closed: an attached session on a down relay reports the
             // network unavailable instead of restarting the relay.
@@ -102,7 +103,14 @@ fn run(args: &[String]) -> Result<i32, ProtoError> {
             // the scope `guarded.sh` created, so `--mem` bounds the guest on the
             // relay arm exactly as it does on the direct path.
             let cgroup = acos_netd::client::own_cgroup();
-            let (s, ms) = c.spawn_stdio(&name, argv, &fds, Some(std::process::id()), cgroup)?;
+            let (s, ms, token) =
+                c.spawn_stdio_with_token(&name, argv, &fds, Some(std::process::id()), cgroup)?;
+            if let Some(path) = token_file {
+                if let Err(e) = write_token_file(std::path::Path::new(&path), &token) {
+                    let _ = c.detach(&name);
+                    return Err(e);
+                }
+            }
             eprintln!(
                 "acos-netd: session {name} attached idx={} addr={} gw={} pid={:?} attach_ms={ms:.1}",
                 s.index, s.address, s.gateway, s.pid
@@ -116,6 +124,42 @@ fn run(args: &[String]) -> Result<i32, ProtoError> {
             let code = wait_exit(&name, &mut c);
             // The proxy owns the session's end: veth, rules, guest. Best effort:
             // the supervisor detaches a session whose owner died anyway.
+            if let Err(e) = c.detach(&name) {
+                eprintln!("acos-netd: detach {name}: {}", e.message);
+            }
+            Ok(code)
+        }
+        "join" => {
+            let token_path = flag_value(rest, "--token-file").ok_or_else(|| invalid("--token-file"))?;
+            let token = std::fs::read_to_string(&token_path)
+                .map_err(|e| ProtoError {
+                    code: ErrorCode::Io,
+                    message: format!("cannot read token file {token_path}: {e}"),
+                })?
+                .trim()
+                .to_string();
+            if token.is_empty() {
+                return Err(invalid("--token-file"));
+            }
+            let (target, argv) = name_and_argv(rest)?;
+            let name = format!("{target}#{}", std::process::id());
+            let mut c = Client::attach_client()?;
+            let fds = stdio_fds();
+            let cgroup = acos_netd::client::own_cgroup();
+            let (s, ms) = c.spawn_join_stdio(
+                &name,
+                &target,
+                &token,
+                argv,
+                &fds,
+                Some(std::process::id()),
+                cgroup,
+            )?;
+            eprintln!(
+                "acos-netd: session {name} joined {target} idx={} addr={} gw={} pid={:?} attach_ms={ms:.1}",
+                s.index, s.address, s.gateway, s.pid
+            );
+            let code = wait_exit(&name, &mut c);
             if let Err(e) = c.detach(&name) {
                 eprintln!("acos-netd: detach {name}: {}", e.message);
             }
@@ -242,11 +286,73 @@ fn run(args: &[String]) -> Result<i32, ProtoError> {
             let mut c = Client::connect()?;
             c.shutdown().map(|()| 0)
         }
+        "joined-exec" => joined_exec(rest),
         other => {
             usage();
             Err(invalid(&format!("unknown command {other}")))
         }
     }
+}
+
+fn joined_exec(args: &[String]) -> Result<i32, ProtoError> {
+    let netns_fd: i32 = flag_value(args, "--netns-fd")
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| invalid("--netns-fd"))?;
+    let sync_fd: i32 = flag_value(args, "--sync-fd")
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| invalid("--sync-fd"))?;
+    let sep = args
+        .iter()
+        .position(|a| a == "--")
+        .ok_or_else(|| invalid("expected `-- CMD...`"))?;
+    let argv = &args[sep + 1..];
+    if argv.is_empty() {
+        return Err(invalid("missing command"));
+    }
+    acos_netd::supervisor::await_join_barrier(sync_fd).map_err(|message| ProtoError {
+        code: ErrorCode::Io,
+        message,
+    })?;
+    let rc = unsafe { libc::setns(netns_fd, libc::CLONE_NEWNET) };
+    let err = std::io::Error::last_os_error();
+    unsafe {
+        libc::close(sync_fd);
+        libc::close(netns_fd);
+    }
+    if rc != 0 {
+        return Err(io(err));
+    }
+    use std::os::unix::process::CommandExt;
+    let err = std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .exec();
+    Err(io(err))
+}
+
+fn write_token_file(path: &std::path::Path, token: &str) -> Result<(), ProtoError> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(io)?;
+    }
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(io)?;
+    if let Err(e) = file.write_all(token.as_bytes()).and_then(|()| file.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io(e));
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io(e));
+    }
+    Ok(())
 }
 
 /// This process's stdin/stdout/stderr, when they are real descriptors. The
@@ -328,7 +434,7 @@ fn invalid(msg: &str) -> ProtoError {
 
 fn usage() {
     eprintln!(
-        "usage: acos-netd <up|status|identity|spawn|run|detach|offline|online|delay|clear|hostport|pasta|kill-pasta|shutdown|serve|fabric|forward> [args]"
+        "usage: acos-netd <up|status|identity|spawn|run|join|detach|offline|online|delay|clear|hostport|pasta|kill-pasta|shutdown|serve|fabric|forward> [args]"
     );
 }
 

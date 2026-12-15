@@ -266,6 +266,27 @@ impl ZygoteHost {
                 session_data_root.display().to_string(),
             ),
             ("ACOSLAUNCH_THEME".into(), key.theme.clone()),
+            ("ACOS_ART_WIDTH".into(), key.width.to_string()),
+            ("ACOS_ART_PANEL_HEIGHT".into(), key.height.to_string()),
+            ("ACOS_ART_DENSITY".into(), key.density.to_string()),
+            ("ACOS_ART_STATUS_INSET".into(), key.status_inset.to_string()),
+            ("ACOS_ART_NAV_INSET".into(), key.nav_inset.to_string()),
+            (
+                "ACOS_DISPLAY_OVERRIDE".into(),
+                format!(
+                    "{}x{}@{}/{}/{}",
+                    key.width,
+                    key.height,
+                    key.density,
+                    key.status_inset,
+                    key.nav_inset
+                ),
+            ),
+            ("ACOSLAUNCH_WIDTH".into(), key.width.to_string()),
+            ("ACOSLAUNCH_PANEL_HEIGHT".into(), key.height.to_string()),
+            ("ACOSLAUNCH_DENSITY".into(), key.density.to_string()),
+            ("ACOSLAUNCH_STATUS_INSET".into(), key.status_inset.to_string()),
+            ("ACOSLAUNCH_NAV_INSET".into(), key.nav_inset.to_string()),
         ];
         let mut keepers = self.lock();
         // ZPROD4 (design §6): a keeper that died is not "a keeper". It is removed
@@ -607,6 +628,8 @@ mod tests {
             width: 1080,
             height: 2400,
             density: 420,
+            status_inset: 128,
+            nav_inset: 63,
             insets: "report".into(),
             animations: "on".into(),
             theme: "light".into(),

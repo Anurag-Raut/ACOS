@@ -26,13 +26,14 @@ pub enum ErrorCode {
     RelayCommand,
     /// The supervisor is gone (socket closed, never started).
     SupervisorGone,
+    Unauthorized,
     /// I/O or JSON failure.
     Io,
 }
 
 /// One request.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "kebab-case")]
+#[serde(tag = "op", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Request {
     /// The supervisor's own identity (binary path + content build id). Cheap:
     /// no relay probes. A client uses it to notice a supervisor left over from
@@ -89,6 +90,26 @@ pub enum Request {
         /// attached, so the run's `memory.max`/`pids.max` bound the guest on the
         /// relay arm too (the supervisor is not inside the scope, so inheriting
         /// it is not automatic). Absent = the caller has no scope to lend.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cgroup: Option<String>,
+    },
+    Join {
+        session: String,
+        target: String,
+        join_token: String,
+        argv: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stdout: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stderr: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ready_timeout_s: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        die_with_relay: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fds: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_pid: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cgroup: Option<String>,
     },
@@ -170,6 +191,8 @@ pub struct SessionInfo {
     /// guest died from a signal).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joined_target: Option<String>,
 }
 
 /// Who the supervisor is: its binary path and a content build id.
@@ -230,6 +253,10 @@ pub struct Reply {
     pub attach_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identity: Option<SupervisorInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub join_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub joined_target: Option<String>,
 }
 
 /// The failure payload.
@@ -249,6 +276,8 @@ impl Reply {
             session: None,
             attach_ms: None,
             identity: None,
+            join_token: None,
+            joined_target: None,
         }
     }
 
@@ -264,6 +293,8 @@ impl Reply {
             session: None,
             attach_ms: None,
             identity: None,
+            join_token: None,
+            joined_target: None,
         }
     }
 
@@ -290,4 +321,63 @@ pub fn decode_request(line: &str) -> Result<Request, ProtoError> {
         code: ErrorCode::Invalid,
         message: format!("request: {e}"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_serializes_distinctly_from_spawn_and_rejects_legacy_join_field() {
+        let spawn = Request::Spawn {
+            session: "primary".into(),
+            argv: vec!["bwrap".into()],
+            index: None,
+            stdout: None,
+            stderr: None,
+            ready_timeout_s: None,
+            die_with_relay: None,
+            fds: None,
+            owner_pid: None,
+            cgroup: None,
+        };
+        let join = Request::Join {
+            session: "child".into(),
+            target: "primary".into(),
+            join_token: "secret".into(),
+            argv: vec!["bwrap".into()],
+            stdout: None,
+            stderr: None,
+            ready_timeout_s: None,
+            die_with_relay: None,
+            fds: None,
+            owner_pid: None,
+            cgroup: None,
+        };
+        let spawn_json = serde_json::to_value(&spawn).expect("spawn json");
+        let join_json = serde_json::to_value(&join).expect("join json");
+        assert_eq!(spawn_json["op"], "spawn");
+        assert_eq!(join_json["op"], "join");
+        assert_eq!(join_json["target"], "primary");
+        assert_eq!(join_json["join_token"], "secret");
+        assert!(spawn_json.get("join").is_none());
+        assert!(spawn_json.get("join_token").is_none());
+        let legacy = r#"{"op":"spawn","session":"primary","argv":["true"],"join":"primary"}"#;
+        assert!(decode_request(legacy).is_err());
+        let decoded = decode_request(&encode(&join)).expect("join round trip");
+        assert!(matches!(
+            decoded,
+            Request::Join { session, target, join_token, .. }
+                if session == "child" && target == "primary" && join_token == "secret"
+        ));
+    }
+
+    #[test]
+    fn error_code_unauthorized_is_stable() {
+        let json = serde_json::to_value(ErrorCode::Unauthorized).expect("json");
+        assert_eq!(json, serde_json::json!("unauthorized"));
+        let reply = Reply::fail(ErrorCode::Unauthorized, "bad token");
+        let json = serde_json::to_value(&reply).expect("reply json");
+        assert_eq!(json["error"]["code"], "unauthorized");
+    }
 }

@@ -1,0 +1,58 @@
+version: 1
+name: negative-perm-dialog-network-real-wrong
+description: >-
+  Negative control for the real permission dialog under network:real: denying
+  the request and then asserting the allow result must fail with
+  ASSERTION_FAILED.
+app: fixtures/build/apps/perm-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+services:
+  - id: system.permissions
+    profile: real
+  - id: network
+    profile: real
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+needs_env: [pasta]
+expectation_reason: >-
+  Needs the pinned host pasta binary for the real session network namespace.
+budgets:
+  memory_mib: 1024
+  wall_ms: 240000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.permprobe/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: state}
+      timeout_ms: 20000
+
+  - tap:
+      selector: {id: request}
+
+  - wait_for:
+      selector: {id: deny_button}
+      timeout_ms: 30000
+
+  - tap:
+      selector: {id: deny_button}
+
+  - wait_for:
+      selector: {id: state}
+      timeout_ms: 30000
+
+  - assert_text:
+      selector: {id: result}
+      text: {exact: "result request=7 n=2 m=2 CAMERA=0 LOCATION=0"}
