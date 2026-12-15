@@ -634,7 +634,10 @@ public final class SessionMain {
             }
             if (v instanceof android.view.ViewGroup) {
                 android.view.ViewGroup g = (android.view.ViewGroup) v;
-                for (int i = 0; i < g.getChildCount(); i++) stack.add(g.getChildAt(i));
+                for (int i = 0; i < g.getChildCount(); i++) {
+                    View child = ViewChildren.childAt(g, i);
+                    if (child != null) stack.add(child);
+                }
             }
         }
         return n;
