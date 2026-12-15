@@ -401,6 +401,7 @@ build_apk modal-forward
 # consumes: `finishInputEvent(handled) = false`) and a clickable button that
 # changes state (handled = true). See fixtures/apps/tap-targets/res/layout/main.xml.
 build_apk tap-targets
+build_apk covered-screens
 
 # touch-probe is the TOUCHDISP fixture: a non-clickable custom View whose
 # OnTouchListener returns false and posts a setText 100 ms later, a

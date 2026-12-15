@@ -337,6 +337,7 @@ pub fn observe(args: ObserveArgs) -> ExitCode {
                         artifacts_dir: None,
                         session: None,
                         max_nodes: Some(args.max_nodes.unwrap_or(2000).max(1)),
+                        include_occluded: false,
                     };
                     let shaped = acos_protocol::reply::shape_tree(&full_tree, None, &opts);
                     let page_nodes = shaped
