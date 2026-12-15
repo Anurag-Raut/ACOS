@@ -117,6 +117,7 @@ pub struct LaunchOpts {
     pub insets: String,
     /// P12: per-session framework animation scales.
     pub animations: Animations,
+    pub theme: String,
     /// ADR-0029 item 4: the `services:` specs this session attaches
     /// (`[{id, profile, config}]`). Empty means `core` only (today's service
     /// table plus tombstones).
@@ -157,6 +158,7 @@ impl Default for LaunchOpts {
             nav_inset: 63,
             insets: acos_services::wms::DEFAULT_INSETS_MODE.as_str().to_string(),
             animations: Animations::On,
+            theme: "light".to_string(),
             services: Vec::new(),
             extra_apks: Vec::new(),
             intent: acos_protocol::LaunchIntent::default(),
@@ -717,6 +719,7 @@ struct SecondaryShared {
     screen_layout: u32,
     /// `ACOS_ANIMATIONS` (P12).
     animations: &'static str,
+    theme: &'static str,
     /// Run this guest's live probe (interactive sessions only).
     live_probe: bool,
     /// Primary + extra session APKs (`(staged_host_path, guest_path)`) so any
@@ -843,6 +846,7 @@ impl SecondaryShared {
             &spec.config_changes.to_string(),
         );
         sb.env("ACOS_ANIMATIONS", self.animations);
+        sb.env("ACOSLAUNCH_THEME", self.theme);
         if !app_meta.is_empty() {
             sb.env("ACOSLAUNCH_APP_META", app_meta);
         }
@@ -1704,6 +1708,21 @@ pub(crate) fn launch_session(
 ) -> Result<LaunchResult> {
     // Z4 (research seam, off by default): `ACOS_ZYGOTE_SESSION=<dir>` makes this
     // launcher a *foreign-guest* session of a shared zygote. Unset => production.
+    let theme: &'static str = match opts.theme.trim().to_ascii_lowercase().as_str() {
+        "light" => "light",
+        "dark" => "dark",
+        other => {
+            return Err(Error::Layout(format!(
+                "theme must be \"light\" or \"dark\" (got {other:?})"
+            )))
+        }
+    };
+    let night_mode = if theme == "dark" {
+        acos_services::declared::MODE_NIGHT_YES
+    } else {
+        acos_services::declared::MODE_NIGHT_NO
+    };
+    let ui_mode = acos_services::declared::ui_mode_for_night_mode(night_mode);
     let session_dir: Option<PathBuf> = std::env::var_os("ACOS_ZYGOTE_SESSION").map(PathBuf::from);
     // ZPROD3b: the demand-probe channel of a zygote child. The keeper's stdin
     // is `/dev/null` (`PersistentZygote::start`), so a `PROBE` wake written to
@@ -2333,6 +2352,15 @@ pub(crate) fn launch_session(
         (host, handles, registry, primary_uid, has_home)
     };
     let (peer_host, live, peer_registry, primary_uid, session_has_home) = live_handles;
+    live.wms
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .wm
+        .set_ui_mode(ui_mode);
+    live.uimode
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .set_night_mode(night_mode);
     let service_control = Arc::new(ServiceControl::default());
     // A live module request wakes the peer's idle wait (see `ServiceControl`).
     service_control.set_wake(peer_wakeup.write);
@@ -2806,6 +2834,7 @@ pub(crate) fn launch_session(
         ],
         screen_layout: acos_services::wms::REFERENCE_SCREEN_LAYOUT.max(0) as u32,
         animations: opts.animations.as_str(),
+        theme,
         live_probe: interactive,
         session_apks: std::iter::once((apk.clone(), guest_apk.clone()))
             .chain(extras.iter().map(|e| (e.staged.clone(), e.guest_path.clone())))
@@ -3231,6 +3260,7 @@ pub(crate) fn launch_session(
     // device; ACOS's WMS runs no transition animations, so there is nothing to
     // scale beyond the app-side animator scale.
     sb.env("ACOS_ANIMATIONS", opts.animations.as_str());
+    sb.env("ACOSLAUNCH_THEME", theme);
     // K5 / ADR-0029 `security.keystore`: `real` enables the software
     // AndroidKeyStore JCA provider (`ACOS_ART_KEYSTORE=on`); explicit `off`
     // suppresses any inherited host env; omitting the module preserves legacy
@@ -3477,6 +3507,8 @@ pub(crate) fn launch_session(
             // ADR-0029 item 4: the attached set and the live-op channel.
             &session_module_rows,
             session_has_home,
+            theme,
+            webview_real,
             &service_control,
             // MPROC4 step 3b: the session's secondary processes.
             &mut secondary_pool,
@@ -9726,6 +9758,8 @@ fn interactive_serve(
     // channel to the peer thread for live attach/detach.
     modules: &[serde_json::Value],
     has_home: bool,
+    theme: &'static str,
+    webview_attached: bool,
     control: &ServiceControl,
     // MPROC4 step 3b: the session's secondary processes, and the spawn requests
     // the peer thread hands over.
@@ -9737,6 +9771,7 @@ fn interactive_serve(
 ) -> std::io::Result<SessionEnd> {
     let mut evidence: Vec<serde_json::Value> = Vec::new();
     let mut captures = 0u64;
+    let mut current_theme: &'static str = theme;
     // P3b: the guest's stdin is the probe-request channel (`PROBE`), so a fast
     // tree can wake the probe thread instead of waiting for its 50 ms tick.
     // Interactive sessions are spawned with a piped stdin; non-interactive ones
@@ -9949,6 +9984,7 @@ fn interactive_serve(
         // reference default) — not a constant, or a phone-matched run reports
         // the emulator's 420 while running at 400.
         "density": density_dpi,
+        "theme": current_theme,
         "capture_source": CAPTURE_SOURCE,
         "buffer_generation": latest_generation(live),
         "probe_seq": probe.seq,
@@ -10820,6 +10856,10 @@ fn interactive_serve(
                     .get("device_id")
                     .and_then(|v| v.as_i64())
                     .unwrap_or(1) as i32;
+                if let Some(reply) = recents_key_reply("panel_key", code) {
+                    protocol_write(&reply);
+                    continue;
+                }
                 if code == 3 {
                     if event_type == "up" {
                         protocol_write(&serde_json::json!({"ok": true, "cmd": "panel_key", "code": code}));
@@ -11006,6 +11046,155 @@ fn interactive_serve(
                             "ok": false, "cmd": "panel_text", "code": code,
                             "error": format!("panel_text InputConnection.commitText did not confirm delivery: {reason}"),
                         }));
+                    }
+                }
+            }
+            "theme" | "set_theme" => {
+                let requested = request
+                    .get("theme")
+                    .and_then(|v| v.as_str())
+                    .map(|t| t.trim().to_ascii_lowercase());
+                let next_theme: &'static str = match requested.as_deref() {
+                    Some("dark") => "dark",
+                    Some("light") => "light",
+                    _ => {
+                        let reply = serde_json::json!({
+                            "ok": false, "cmd": cmd, "code": "BAD_REQUEST",
+                            "error": "theme needs `dark` or `light`",
+                        });
+                        protocol_write(&reply);
+                        evidence.push(reply);
+                        continue;
+                    }
+                };
+                let foreground = live.top_process.load(std::sync::atomic::Ordering::Relaxed);
+                if foreground != 0 {
+                    let reply = serde_json::json!({
+                        "ok": false,
+                        "cmd": cmd,
+                        "code": "UNSUPPORTED_ANDROID_API",
+                        "error": format!(
+                            "theme targets foreground secondary process {foreground}; \
+                             theme is not delivered to secondary processes"
+                        ),
+                    });
+                    protocol_write(&reply);
+                    evidence.push(reply);
+                    continue;
+                }
+                let Some(writer) = guest_stdin.as_mut() else {
+                    let reply = serde_json::json!({
+                        "ok": false,
+                        "cmd": cmd,
+                        "code": "NO_GUEST_CONTROL",
+                        "error": "the guest has no stdin control pipe for theme",
+                    });
+                    protocol_write(&reply);
+                    evidence.push(reply);
+                    continue;
+                };
+                let night_mode = if next_theme == "dark" {
+                    acos_services::declared::MODE_NIGHT_YES
+                } else {
+                    acos_services::declared::MODE_NIGHT_NO
+                };
+                let ui_mode = acos_services::declared::ui_mode_for_night_mode(night_mode);
+                let previous_ui_mode = live
+                    .wms
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .wm
+                    .ui_mode;
+                let (previous_night_mode, previous_custom_night_mode_type) = {
+                    let state = live
+                        .uimode
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    (state.night_mode, state.custom_night_mode_type)
+                };
+                live.wms
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .wm
+                    .set_ui_mode(ui_mode);
+                live.uimode
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .set_night_mode(night_mode);
+                let before = latest_probe(probe_state).map(|p| p.seq).unwrap_or(0);
+                {
+                    use std::io::Write;
+                    let _ = writeln!(writer, "THEME {next_theme}");
+                    let _ = writer.flush();
+                }
+                let deadline = Instant::now() + frame_wait;
+                let mut fresh = None;
+                let mut replied = false;
+                while Instant::now() < deadline {
+                    if let Some(sample) = latest_probe(probe_state) {
+                        if sample.seq > before {
+                            fresh = Some(sample);
+                            break;
+                        }
+                    }
+                    if let Ok(Some(status)) = child.try_wait() {
+                        let reply = serde_json::json!({
+                            "ok": false, "cmd": cmd, "code": "GUEST_EXITED",
+                            "error": format!(
+                                "the guest exited before it published a themed probe: {status}"
+                            ),
+                        });
+                        protocol_write(&reply);
+                        evidence.push(reply);
+                        replied = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                match fresh {
+                    Some(sample) => {
+                        current_theme = next_theme;
+                        secondary.shared.theme = next_theme;
+                        let mut reply = serde_json::json!({
+                            "ok": true, "cmd": cmd,
+                            "theme": next_theme,
+                            "ui_mode": ui_mode,
+                            "probe_seq": sample.seq,
+                            "frame_seq": latest_generation(live),
+                            "tree": sample.tree,
+                        });
+                        if webview_attached {
+                            reply["webview_css_color_scheme"] = serde_json::json!("unchanged");
+                            reply["fidelity_note"] = serde_json::json!(
+                                "WebView CSS prefers-color-scheme is not changed by ACOS theme control: the host-shared Chromium broker has no theme channel; pages using prefers-color-scheme keep the broker default. Android framework resources (-night) and uiMode are changed."
+                            );
+                        }
+                        protocol_write(&reply);
+                        evidence.push(reply);
+                    }
+                    None => {
+                        live.wms
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .wm
+                            .set_ui_mode(previous_ui_mode);
+                        {
+                            let mut state = live
+                                .uimode
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            state.night_mode = previous_night_mode;
+                            state.custom_night_mode_type = previous_custom_night_mode_type;
+                        }
+                        if !replied {
+                            let reply = serde_json::json!({
+                                "ok": false, "cmd": cmd, "code": "NO_FRESH_TREE",
+                                "error": "the guest published no probe sample after the theme change",
+                                "rolled_back": true,
+                            });
+                            protocol_write(&reply);
+                            evidence.push(reply);
+                        }
                     }
                 }
             }
@@ -11787,6 +11976,13 @@ fn interactive_serve(
                 // 8.7-9.2 ms per tap (`diagnosis/tap-split-*.txt`), the entire
                 // v0.3.0 M8 regression. See `unhandled_entry_fnv` below for where
                 // the value is taken now and why moving it changes nothing.
+                if cmd == "key" {
+                    if let Some(reply) = key_code.and_then(|code| recents_key_reply(cmd, code)) {
+                        protocol_write(&reply);
+                        evidence.push(reply);
+                        continue;
+                    }
+                }
                 let is_home_key = cmd == "key" && key_code == Some(3);
                 let mut no_focused_editor = false;
                 let injected = if is_home_key {
@@ -18556,6 +18752,37 @@ mod picker_routing_tests {
             .expect("register trailing-space file");
         assert_eq!(entry.host_path, std::fs::canonicalize(&trailing).unwrap());
         assert_eq!(std::fs::read(&entry.host_path).unwrap(), b"untrimmed");
+    }
+}
+
+fn unsupported_recents_reply(cmd: &str) -> serde_json::Value {
+    serde_json::json!({
+        "ok": false,
+        "cmd": cmd,
+        "code": "UNSUPPORTED_ANDROID_API",
+        "error": "recents not implemented",
+    })
+}
+
+fn recents_key_reply(cmd: &str, key_code: i32) -> Option<serde_json::Value> {
+    (key_code == 187).then(|| unsupported_recents_reply(cmd))
+}
+
+#[cfg(test)]
+mod recents_key_tests {
+    use super::*;
+
+    #[test]
+    fn recents_key_returns_a_structured_unsupported_reply() {
+        for cmd in ["key", "panel_key"] {
+            let reply = recents_key_reply(cmd, 187).expect("187 is recents");
+            assert_eq!(reply["ok"], serde_json::json!(false));
+            assert_eq!(reply["cmd"], serde_json::json!(cmd));
+            assert_eq!(reply["code"], serde_json::json!("UNSUPPORTED_ANDROID_API"));
+            assert_eq!(reply["error"], serde_json::json!("recents not implemented"));
+        }
+        assert!(recents_key_reply("key", 3).is_none());
+        assert!(recents_key_reply("panel_key", 4).is_none());
     }
 }
 
