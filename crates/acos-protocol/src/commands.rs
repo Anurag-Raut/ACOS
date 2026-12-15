@@ -16,6 +16,7 @@ use crate::error::ErrorCode;
 use crate::events::Event;
 use crate::frame::FrameMeta;
 use crate::identity::{DisplaySpec, IsolationLevel, ResourceBudget};
+use crate::scenario::StepSettle;
 use crate::ui::{Selector, UiTree};
 use crate::verdict::{ResourceReport, Verdict};
 
@@ -922,9 +923,20 @@ impl Action {
                     );
                 }
             }
-            Action::LongPress { selector, x, y, .. } => {
+            Action::LongPress {
+                selector,
+                x,
+                y,
+                duration_ms,
+            } => {
                 if selector.is_none() && (x.is_none() || y.is_none()) {
                     errors.push("long_press needs `selector` or both `x` and `y`".to_string());
+                }
+                if selector.is_some() && (x.is_some() || y.is_some()) {
+                    errors.push("long_press accepts `selector` or `x`/`y`, not both".to_string());
+                }
+                if *duration_ms == 0 || *duration_ms > 30_000 {
+                    errors.push("long_press.duration_ms must be in 1..=30000".to_string());
                 }
                 if let Some(sel) = selector {
                     errors.extend(
@@ -982,6 +994,18 @@ pub struct ActionRequest {
     pub base: RequestBase,
     /// The action.
     pub action: Action,
+    /// Settle rule for the action's frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle: Option<StepSettle>,
+    /// Bound for the action's settle wait in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle_timeout_ms: Option<u64>,
+    /// Include the settled tree diff (`changes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<bool>,
+    /// Fail when the settled frame did not change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_change: Option<bool>,
 }
 
 /// `action` result.
