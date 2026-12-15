@@ -365,6 +365,7 @@ fn tool_returns(tool: &ToolInfo) -> &'static str {
             "`handled` (per-event `finishInputEvent` bit of a real DOWN/MOVE/UP stream), \n`accepted`, `state_changed`, `target`, the injected gesture seqs/acks, `modules_summary`, and `until` \n(`found`/`attempts`/`frame_seq`) when the call searched for a selector"
         }
         "acos_logs" => "`logs[]` (priority, tag, message, line, repeat_count), `total`/`count`, `filter`, `stage_reached`, `crash`, `modules_summary`",
+        "acos_files" => "`op`, `path`, `guest_path`, `bytes` and `sha256` for push/pull/read; `entries[]` (`name`, `kind`, `bytes`, `mode`) for ls; `removed`/`kind`/`bytes` for rm; a push to live SharedPreferences/databases carries `live_cache_warning`, and `restart_task:true` reports `restarted`/`restart_scope`",
         "acos_status" => "`launched`, `reason`, `stage_reached`, `published_frames`, `package`/`activity`, `modules_summary`",
         "acos_services" => "`attached[]` (`id`, `profile`) and full `modules[]` (`id`, `profile`, `attach`, `state`, `fidelity`, `reason`); attach/detach answer with the set they produced",
         "acos_service_ctl" => "`id`, `op`, `value` (the module's own answer) and `modules_summary` after the control (call `acos_services` for full module rows); a detached module is a structured refusal; `module: ui, op: set_theme` changes the live theme (`theme`, `ui_mode`, fidelity note when WebView is attached)",

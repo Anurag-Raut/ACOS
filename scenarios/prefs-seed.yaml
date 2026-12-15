@@ -1,0 +1,42 @@
+version: 1
+name: prefs-seed
+description: >-
+  Seed gaten_lookup_tally into SharedPreferences at launch (launch.app_files),
+  before the guest boots, then assert the app read it. Proves app-data seeding
+  for a pre-filled preference that would otherwise need adb run-as.
+app: fixtures/build/apps/prefs-seed.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - launch
+  - ui.text
+  - storage
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.prefsseed/.MainActivity
+      clear_state: true
+      app_files:
+        - path: shared_prefs/gaten_lookup_tally.xml
+          host_path: ../fixtures/app-files/gaten_lookup_tally.xml
+  - wait_for:
+      selector: {id: tally}
+      timeout_ms: 10000
+  - assert_text:
+      selector: {id: tally}
+      text: {exact: "Tally: 7"}
+  - assert_log:
+      tag: AcosPrefs
+      patterns:
+        - '^tally=7$'
+  - assert_no_crash: {}

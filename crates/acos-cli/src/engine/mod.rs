@@ -30,6 +30,7 @@ use acos_verify::{
 };
 
 pub mod annotations;
+pub mod app_files;
 pub mod art;
 #[cfg(test)]
 pub mod fake;
