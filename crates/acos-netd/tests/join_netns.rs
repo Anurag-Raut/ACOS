@@ -32,6 +32,33 @@ fn run() -> Result<(), String> {
             )
             .map_err(|e| format!("spawn primary: {e:?}"))?;
         let primary_pid = primary.pid.ok_or("primary has no pid")? as u32;
+        let (other, _, other_token) = client
+            .spawn_stdio_with_token(
+                "other",
+                vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+                &[],
+                None,
+                None,
+            )
+            .map_err(|e| format!("spawn other: {e:?}"))?;
+        let other_pid = other.pid.ok_or("other has no pid")? as u32;
+        let cross = client
+            .spawn_join_stdio(
+                "primary#cross",
+                "primary",
+                &other_token,
+                vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+                &[],
+                None,
+                None,
+            )
+            .expect_err("another session's valid token must fail");
+        if cross.code != ErrorCode::Unauthorized {
+            return Err(format!(
+                "cross-session token returned {:?}, expected Unauthorized",
+                cross.code
+            ));
+        }
         let wrong = client
             .spawn_join_stdio(
                 "primary#wrong",
@@ -63,9 +90,13 @@ fn run() -> Result<(), String> {
         }
         let primary_net =
             netns_inode(primary_pid).ok_or("cannot read primary netns inode")?;
+        let other_net = netns_inode(other_pid).ok_or("cannot read other netns inode")?;
         let self_net = netns_inode(std::process::id()).ok_or("cannot read self netns inode")?;
         if primary_net == self_net {
             return Err("primary did not get its own network namespace".into());
+        }
+        if primary_net == other_net {
+            return Err("other session reused primary network namespace".into());
         }
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -83,6 +114,7 @@ fn run() -> Result<(), String> {
         Ok(())
     })();
     let _ = client.detach("primary#child");
+    let _ = client.detach("other");
     let _ = client.detach("primary");
     let _ = client.shutdown();
     let _ = std::fs::remove_dir_all(&state);

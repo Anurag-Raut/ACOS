@@ -130,7 +130,17 @@ fn run(args: &[String]) -> Result<i32, ProtoError> {
             Ok(code)
         }
         "join" => {
-            let token = flag_value(rest, "--token").ok_or_else(|| invalid("--token"))?;
+            let token_path = flag_value(rest, "--token-file").ok_or_else(|| invalid("--token-file"))?;
+            let token = std::fs::read_to_string(&token_path)
+                .map_err(|e| ProtoError {
+                    code: ErrorCode::Io,
+                    message: format!("cannot read token file {token_path}: {e}"),
+                })?
+                .trim()
+                .to_string();
+            if token.is_empty() {
+                return Err(invalid("--token-file"));
+            }
             let (target, argv) = name_and_argv(rest)?;
             let name = format!("{target}#{}", std::process::id());
             let mut c = Client::attach_client()?;

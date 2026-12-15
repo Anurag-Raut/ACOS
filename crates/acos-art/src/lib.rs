@@ -1559,7 +1559,6 @@ pub struct Sandbox<'a> {
     /// session after it, so the live session API addresses the same session.
     net_session: Option<String>,
     net_join: Option<String>,
-    net_join_token: Option<String>,
     net_join_token_file: Option<PathBuf>,
 }
 
@@ -1628,7 +1627,6 @@ impl<'a> Sandbox<'a> {
             staging: false,
             net_session: None,
             net_join: None,
-            net_join_token: None,
             net_join_token_file: None,
         }
     }
@@ -1642,11 +1640,6 @@ impl<'a> Sandbox<'a> {
 
     pub fn net_join_session(&mut self, target: Option<&str>) -> &mut Self {
         self.net_join = target.map(str::to_string);
-        self
-    }
-
-    pub fn net_join_token(&mut self, token: Option<&str>) -> &mut Self {
-        self.net_join_token = token.map(str::to_string);
         self
     }
 
@@ -2140,16 +2133,12 @@ impl<'a> Sandbox<'a> {
                     if self.active_run_root().is_some() {
                         if let Some(target) = self.net_join.as_deref() {
                             spike_net::netd_bin_resolved().map_err(Error::Layout)?;
-                            let Some(token) = self
-                                .net_join_token
-                                .as_deref()
-                                .filter(|token| !token.is_empty())
-                            else {
+                            let Some(token_file) = self.net_join_token_file.as_deref() else {
                                 return Err(Error::Layout(
-                                    "the relay join arm needs the primary join token".into(),
+                                    "the relay join arm needs the primary join token file".into(),
                                 ));
                             };
-                            return Ok(spike_net::relay_join_wrap(&a, target, token));
+                            return Ok(spike_net::relay_join_wrap(&a, target, token_file));
                         }
                         // NET4: a relay session is *named by the session id* and
                         // nothing else. A session without one could not be

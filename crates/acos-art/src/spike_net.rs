@@ -333,13 +333,13 @@ pub fn relay_wrap(
 pub fn relay_join_wrap(
     bwrap_argv: &[std::ffi::OsString],
     target: &str,
-    token: &str,
+    token_file: &Path,
 ) -> Command {
     let mut c = Command::new(netd_bin());
     c.arg("join");
     c.arg(target);
-    c.arg("--token");
-    c.arg(token);
+    c.arg("--token-file");
+    c.arg(token_file);
     c.arg("--");
     c.arg("bwrap");
     c.args(bwrap_argv);
