@@ -2,8 +2,8 @@
 
 Branch: `v080/cli-parity` (based on `origin/release/0.8.0`, with
 `origin/v080/settle-input` merged for `session swipe`/settle work and
-`origin/release/0.8.0` merged again after it gained webview-settings and
-settle-input).
+`origin/release/0.8.0` merged again after it gained webview-settings,
+settle-input and app-files).
 No PR opened. One report for the whole task.
 
 ## Summary
@@ -65,7 +65,7 @@ No PR opened. One report for the whole task.
 
 | Test | Result |
 |---|---|
-| `cargo test -p acos-cli --bin acos` (379 tests) | pass |
+| `cargo test -p acos-cli --bin acos` (392 tests) | pass |
 | `cargo test -p acos-cli --test cli_parity` (13 tests + 1 ignored real-ART secret test) | pass |
 | `cargo test -p acos-cli --test v060_input_settle` (11 passed, 3 ignored live) | pass |
 | `cargo test -p acos-mcp --lib` (107 tests) | pass |
