@@ -1593,6 +1593,24 @@ mod tests {
     }
 
     #[test]
+    fn occluded_hidden_description_reports_raw_occluded_count() {
+        let observe = session_tools()
+            .into_iter()
+            .find(|t| t.tool_name == "acos_observe_tree")
+            .expect("acos_observe_tree descriptor");
+        assert!(
+            observe.description.contains("raw occluded node count"),
+            "{}",
+            observe.description
+        );
+        assert!(observe.description.contains("including when `include_occluded:true`"));
+        let property = observe.input_schema["properties"]["include_occluded"]["description"]
+            .as_str()
+            .expect("include_occluded description");
+        assert!(property.contains("raw occluded node count"), "{property}");
+    }
+
+    #[test]
     fn availability_reflects_capabilities() {
         let mut caps = Capabilities::unprobed();
         caps.supported.insert(CommandName::Inspect);
