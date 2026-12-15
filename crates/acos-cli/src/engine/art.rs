@@ -49,6 +49,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use acos_protocol::commands::ResetScope;
 use acos_protocol::ui::{UiNode, UiTree};
 use acos_protocol::{ErrorCode, FrameMeta, LogLevel, Selector};
 use acos_verify::backend::{CrashRecord, InputAck, InputDelivery, LogRecord};
@@ -199,6 +200,7 @@ pub struct ArtSession {
     apk: PathBuf,
     /// Where captured frames are mirrored (a `reset` relaunch reuses it).
     artifacts: PathBuf,
+    app_data: PathBuf,
     package: String,
     app_label: Option<String>,
     activity: Option<String>,
@@ -1930,6 +1932,7 @@ impl ArtSession {
             services,
             intent,
             rn_debug_http_host,
+            false,
         )
     }
 
@@ -1945,6 +1948,7 @@ impl ArtSession {
         services: &[serde_json::Value],
         intent: &acos_protocol::LaunchIntent,
         rn_debug_http_host: Option<&str>,
+        preserve_app_data: bool,
     ) -> Result<ArtSession, BackendError> {
         // NET4: every session has an id. `acos serve` supplies its own (the id
         // a client addresses); a one-shot run gets one from this process, which
@@ -2122,6 +2126,7 @@ impl ArtSession {
         // fallback to the exec path while the flag is on.
         let mut zygote_prepared: Option<(Arc<ZygoteHost>, acos_art::zygote_prod::ZygoteKey, u32)> =
             None;
+        let mut app_data = artifacts.join(".app-data");
         if let Some(start) = zygote.as_ref() {
             if start.host.enabled() {
                 let tag = start
@@ -2129,6 +2134,7 @@ impl ArtSession {
                     .prepare(&start.key, &binary, apk, start.reuse_tag)
                     .map_err(|error| zygote_dead(&error.to_string()))?;
                 let session_dir = start.host.session_dir(&start.key, tag);
+                app_data = session_dir.join("app-data");
                 command
                     .env("ACOS_ZYGOTE_SESSION", &session_dir)
                     // Z4: the forked child publishes the read-only tree probe.
@@ -2136,6 +2142,14 @@ impl ArtSession {
                 zygote_prepared = Some((Arc::clone(&start.host), start.key.clone(), tag));
             }
         }
+        if !preserve_app_data {
+            let _ = std::fs::remove_dir_all(&app_data);
+        }
+        std::fs::create_dir_all(&app_data).map_err(|error| BackendError::Error {
+            code: acos_protocol::ErrorCode::RenderIo,
+            detail: format!("cannot create app-data {}: {error}", app_data.display()),
+        })?;
+        command.env(acos_art::launch::ENV_APP_DATA_DIR, &app_data);
         // Display geometry. The defaults are the API-34 emulator profile the
         // existing baselines were captured on; `ACOS_ART_*` lets a caller match
         // a *reference device* exactly (1080x2400 @ 400 dpi with a 108 px status
@@ -2385,6 +2399,7 @@ impl ArtSession {
             timeout,
             apk: apk.to_path_buf(),
             artifacts: artifacts.to_path_buf(),
+            app_data,
             package: String::new(),
             app_label,
             activity: None,
@@ -5893,6 +5908,14 @@ impl ArtSession {
         self.reset_pixels = pixels;
         self.reset_settle_timeout_ms = timeout_ms;
     }
+
+    pub fn app_data_dir(&self) -> &Path {
+        &self.app_data
+    }
+
+    pub fn task_finished(&self) -> bool {
+        self.cached.as_ref().is_some_and(|frame| frame.gone) || self.input_finished_the_task()
+    }
 }
 
 impl ArtSession {
@@ -6548,13 +6571,14 @@ impl SessionBackend for ArtSession {
         self.input_command(serde_json::json!({"cmd":"key","code":code}), "input.key")
     }
 
-    fn reset(&mut self) -> Result<(), BackendError> {
+    fn reset(&mut self, scope: ResetScope) -> Result<(), BackendError> {
         // Honest reset on this channel: stop the guest and launch the same APK
         // in a fresh `acos-art` process. `acos-art` gives every launch its own
         // run directory (dalvik-cache, tmp, and an **empty** app-data), so this
         // is a fresh process, a fresh Activity and cleared app state — not the
         // app's own Reset control. The engine keeps its own frame sequence, so
         // the frame after the reset is provably newer than the one before it.
+        let clear_data = matches!(scope, ResetScope::App | ResetScope::Data | ResetScope::All);
         let offset = self.seen_seq;
         // Flush once so the absolute log ordinal of the old guest is exact
         // before its sink dies with the process.
@@ -6611,6 +6635,9 @@ impl SessionBackend for ArtSession {
                 return Err(host.verb_error(key, *tag, epoch, &error));
             }
         }
+        if clear_data {
+            let _ = std::fs::remove_dir_all(&self.app_data);
+        }
         let relaunch_started = Instant::now();
         // S3b: a relaunch can fail because the *host* could not complete a
         // transport/host resource step (the binder reply was malformed, or the
@@ -6642,6 +6669,7 @@ impl SessionBackend for ArtSession {
                 &self.services,
                 &self.intent,
                 self.rn_debug_http_host.as_deref(),
+                true,
             ) {
                 Ok(session) => {
                     fresh = Some(session);
@@ -7148,8 +7176,8 @@ impl SessionBackend for DeferredArtSession {
         self.ensure_started()?.key(key)
     }
 
-    fn reset(&mut self) -> Result<(), BackendError> {
-        self.ensure_started()?.reset()
+    fn reset(&mut self, scope: ResetScope) -> Result<(), BackendError> {
+        self.ensure_started()?.reset(scope)
     }
 
     fn close(&mut self) -> Result<(), BackendError> {
@@ -8672,7 +8700,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(&requests);
 
         session.set_reset_bind("strict", true, None);
-        session.reset().expect("strict reset");
+        session.reset(ResetScope::Task).expect("strict reset");
         let strict = std::fs::read_to_string(&requests).unwrap();
         assert!(
             strict.contains("\"settle\":\"strict\""),
@@ -8685,7 +8713,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(&requests);
 
         session.set_reset_bind("fast", false, None);
-        session.reset().expect("fast reset");
+        session.reset(ResetScope::Task).expect("fast reset");
         let fast = std::fs::read_to_string(&requests).unwrap();
         assert!(
             fast.contains("\"settle\":\"fast\"") && fast.contains("\"pixels\":false"),
@@ -8719,7 +8747,7 @@ pub(crate) mod tests {
         assert_eq!(logs[0].tag, "AcosTest");
 
         // Reset: a new guest process, whose own frame/log sequences restart.
-        session.reset().expect("reset relaunches");
+        session.reset(ResetScope::Task).expect("reset relaunches");
         let after = session
             .last_frame()
             .expect("reset leaves a bound live frame");
@@ -8742,6 +8770,37 @@ pub(crate) mod tests {
         assert_eq!(new_logs[0].seq, 2);
         assert!(session.logs_since(2).unwrap().is_empty());
 
+        session.close().expect("clean close");
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_scope_task_preserves_app_data_and_clearing_scopes_remove_it() {
+        let dir = scratch_dir("reset-scope");
+        let script = fake_art_binary(&dir);
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        let stale = dir.join(".app-data/dev.test/files/state.txt");
+        std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        std::fs::write(&stale, b"stale").unwrap();
+        let _art_bin_guard = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let mut session = ArtSession::start(&apk, &dir).expect("fake session starts");
+        assert!(!stale.exists(), "a fresh session starts with empty app data");
+        let app_data = session.app_data_dir().to_path_buf();
+        let state = app_data.join("dev.test/files/state.txt");
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        std::fs::write(&state, b"kept").unwrap();
+        session.reset(ResetScope::Task).expect("task reset");
+        assert_eq!(session.app_data_dir(), app_data);
+        assert_eq!(std::fs::read(&state).unwrap(), b"kept");
+        for scope in [ResetScope::App, ResetScope::Data, ResetScope::All] {
+            std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+            std::fs::write(&state, b"clear").unwrap();
+            session.reset(scope).expect("clearing reset");
+            assert!(!state.exists(), "{scope:?} must clear app data");
+        }
         session.close().expect("clean close");
         std::env::remove_var("ACOS_ART_BIN");
         let _ = std::fs::remove_dir_all(&dir);
@@ -9323,7 +9382,9 @@ pub(crate) mod tests {
         );
         let before = session.frame().expect("first frame");
         assert!(before.frame_seq() >= 1);
-        let error = session.reset().expect_err("the replacement guest dies");
+        let error = session
+            .reset(ResetScope::Task)
+            .expect_err("the replacement guest dies");
         assert_ne!(error.code(), ErrorCode::Internal, "{error}");
         assert!(
             session.liveness().is_some(),
@@ -9855,7 +9916,7 @@ pub(crate) mod tests {
         let png = dir.join("tiny.png");
         let replacement = [super::super::fake::TINY_PNG, b"-replacement"].concat();
         std::fs::write(&png, &replacement).unwrap();
-        session.reset().expect("reset relaunches");
+        session.reset(ResetScope::Task).expect("reset relaunches");
         let after = session
             .bound_frame()
             .expect("the new artifact loads")
@@ -10127,7 +10188,7 @@ pub(crate) mod tests {
         let before = session.frame().expect("first frame").frame_seq();
 
         session
-            .reset()
+            .reset(ResetScope::Task)
             .expect("the host-transport relaunch failure is retried and succeeds");
         // Three spawns: the original guest, the injected failure, the retry.
         assert_eq!(
@@ -10199,7 +10260,7 @@ pub(crate) mod tests {
 
         let mut session = ArtSession::start(&apk, &dir).expect("fake session starts");
         let error = session
-            .reset()
+            .reset(ResetScope::Task)
             .expect_err("an app wall must fail the reset");
         assert!(
             error.to_string().contains("LIVE_FRAME_UNAVAILABLE"),
@@ -10732,7 +10793,7 @@ pub(crate) mod tests {
         let mut session = start_fake_first_frame(&dir, "never");
         std::env::set_var("ACOS_ART_FIRST_FRAME_MS", "60");
         let error = session
-            .reset()
+            .reset(ResetScope::Task)
             .expect_err("a relaunch that never mounts is not a pass");
         std::env::remove_var("ACOS_ART_FIRST_FRAME_MS");
         match &error {
