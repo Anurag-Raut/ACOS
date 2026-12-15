@@ -1272,6 +1272,8 @@ pub enum SessionCommand {
     OpenUrl(SessionOpenUrlArgs),
     /// Fulfill (with a host file) or cancel a captured file/photo picker intent.
     PickFile(SessionPickFileArgs),
+    /// Start, stop or inspect a screen recording.
+    Record(SessionRecordArgs),
     #[command(about = "Reset session state; default scope `task` restarts the guest and keeps app data.")]
     Reset(SessionCmdArgs),
     /// Destroy the session (idempotent).
@@ -1298,6 +1300,7 @@ pub fn session(command: SessionCommand) -> ExitCode {
         SessionCommand::Ctl(args) => session_ctl(args),
         SessionCommand::OpenUrl(args) => session_open_url(args),
         SessionCommand::PickFile(args) => session_pick_file(args),
+        SessionCommand::Record(args) => session_record(args),
         SessionCommand::Reset(args) => session_reset(args),
         SessionCommand::Destroy(args) => session_destroy(args),
         SessionCommand::Close(args) => session_destroy(args),
@@ -2277,6 +2280,165 @@ fn session_pick_file(args: SessionPickFileArgs) -> ExitCode {
         json!({"tool": "acos_service_ctl"}),
     );
     emit(&envelope, args.json)
+}
+
+#[derive(Debug, clap::Args)]
+pub struct SessionRecordArgs {
+    #[command(subcommand)]
+    pub action: SessionRecordAction,
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub enum SessionRecordAction {
+    Start(SessionRecordStartArgs),
+    Stop(SessionRecordTargetArgs),
+    Status(SessionRecordTargetArgs),
+}
+
+#[derive(Debug, clap::Args)]
+pub struct SessionRecordTargetArgs {
+    #[arg(long, default_value = "s_cli")]
+    pub session: String,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct SessionRecordStartArgs {
+    #[arg(long, default_value = "s_cli")]
+    pub session: String,
+    #[arg(long)]
+    pub max_fps: Option<u32>,
+    #[arg(long)]
+    pub scale: Option<f32>,
+    #[arg(long, value_name = "frames|apng|mp4")]
+    pub format: Option<String>,
+    #[arg(long = "max-duration-ms")]
+    pub max_duration_ms: Option<u64>,
+    #[arg(long = "max-frames")]
+    pub max_frames: Option<u64>,
+    #[arg(long = "max-bytes")]
+    pub max_bytes: Option<u64>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+fn session_record_text(envelope: &Envelope) -> String {
+    let Some(result) = envelope.result() else {
+        return String::new();
+    };
+    let mut out = String::new();
+    if let Some(id) = result.get("recording_id").and_then(Value::as_str) {
+        out.push_str(&format!("recording {id}\n"));
+    }
+    if result.get("active").and_then(Value::as_bool) == Some(false)
+        && result.get("recording_id").is_none()
+        && result.get("manifest_path").is_none()
+    {
+        out.push_str("no active recording\n");
+        return out;
+    }
+    let number = |key: &str| result.get(key).and_then(Value::as_u64);
+    if let Some(frames) = number("frames") {
+        let dropped = number("dropped").unwrap_or(0);
+        let duration = number("duration_ms").unwrap_or(0);
+        let fps = result.get("fps").and_then(Value::as_f64).unwrap_or(0.0);
+        let vfr = result
+            .get("variable_frame_rate")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let reason = result
+            .get("stop_reason")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        out.push_str(&format!(
+            "frames={frames} dropped={dropped} duration_ms={duration} fps={fps:.3} variable_frame_rate={vfr}"
+        ));
+        if !reason.is_empty() {
+            out.push_str(&format!(" stop_reason={reason}"));
+        }
+        out.push('\n');
+    }
+    if let Some(paths) = result.get("paths").and_then(Value::as_object) {
+        for key in ["dir", "manifest", "apng", "mp4"] {
+            if let Some(value) = paths.get(key).and_then(Value::as_str) {
+                out.push_str(&format!("{key}: {value}\n"));
+            }
+        }
+    }
+    out
+}
+
+fn session_record(args: SessionRecordArgs) -> ExitCode {
+    match args.action {
+        SessionRecordAction::Start(start) => {
+            let mut daemon_args = json!({
+                "base": daemon_base(&start.session),
+                "action": "start",
+            });
+            if let Some(value) = start.max_fps {
+                daemon_args["max_fps"] = json!(value);
+            }
+            if let Some(value) = start.scale {
+                daemon_args["scale"] = json!(value);
+            }
+            if let Some(value) = &start.format {
+                daemon_args["format"] = json!(value);
+            }
+            if let Some(value) = start.max_duration_ms {
+                daemon_args["max_duration_ms"] = json!(value);
+            }
+            if let Some(value) = start.max_frames {
+                daemon_args["max_frames"] = json!(value);
+            }
+            if let Some(value) = start.max_bytes {
+                daemon_args["max_bytes"] = json!(value);
+            }
+            if let Some(code) = call_ensure_daemon_with(
+                "acos_record",
+                &daemon_args,
+                start.json,
+                Some(session_record_text),
+            ) {
+                return code;
+            }
+        }
+        SessionRecordAction::Stop(target) => {
+            let daemon_args = json!({
+                "base": daemon_base(&target.session),
+                "action": "stop",
+            });
+            if let Some(code) = call_ensure_daemon_with(
+                "acos_record",
+                &daemon_args,
+                target.json,
+                Some(session_record_text),
+            ) {
+                return code;
+            }
+        }
+        SessionRecordAction::Status(target) => {
+            let daemon_args = json!({
+                "base": daemon_base(&target.session),
+                "action": "status",
+            });
+            if let Some(code) = call_ensure_daemon_with(
+                "acos_record",
+                &daemon_args,
+                target.json,
+                Some(session_record_text),
+            ) {
+                return code;
+            }
+        }
+    }
+    let envelope = fail(
+        &new_request_id(),
+        ErrorCode::UnsupportedBackend,
+        "`acos session record` requires the session daemon; unset ACOS_NO_DAEMON to enable it",
+        json!({"tool": "acos_record"}),
+    );
+    emit(&envelope, false)
 }
 
 fn session_reset(args: SessionCmdArgs) -> ExitCode {

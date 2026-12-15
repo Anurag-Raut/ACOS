@@ -36,6 +36,7 @@ pub mod art;
 pub mod fake;
 /// Host memory admission before an ART guest is spawned.
 pub mod host_mem;
+pub mod record;
 pub mod rust_vm;
 pub mod serve;
 pub mod zygote_host;
@@ -367,6 +368,22 @@ pub trait SessionBackend {
             "services",
             format!(
                 "the {} engine has no service-module command",
+                match self.engine() {
+                    Engine::Art => "ART",
+                    Engine::RustVm => "Rust VM",
+                }
+            ),
+        ))
+    }
+
+    fn screen_record(
+        &mut self,
+        _request: serde_json::Value,
+    ) -> Result<serde_json::Value, BackendError> {
+        Err(BackendError::unsupported(
+            "recording",
+            format!(
+                "the {} engine has no screen recording command",
                 match self.engine() {
                     Engine::Art => "ART",
                     Engine::RustVm => "Rust VM",
@@ -1653,6 +1670,16 @@ impl Backend for EngineBackend {
         match self {
             EngineBackend::Native(backend) => backend.configure(change),
             EngineBackend::Session { session, .. } => session.configure(change),
+        }
+    }
+
+    fn screen_record(&mut self, request: serde_json::Value) -> Result<serde_json::Value, BackendError> {
+        match self {
+            EngineBackend::Native(_) => Err(BackendError::unsupported(
+                "recording",
+                "the Rust VM backend cannot record the screen",
+            )),
+            EngineBackend::Session { session, .. } => session.screen_record(request),
         }
     }
 

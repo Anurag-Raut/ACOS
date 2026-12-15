@@ -1388,6 +1388,14 @@ pub trait Backend {
         ))
     }
 
+    /// Screen recording start/stop/status.
+    fn screen_record(&mut self, _request: serde_json::Value) -> Result<serde_json::Value, BackendError> {
+        Err(BackendError::unsupported(
+            "recording",
+            "this backend cannot record the screen",
+        ))
+    }
+
     /// One service-module operation (ADR-0029 item 4): attach/detach a module or
     /// drive its scripted state. The default is a structured
     /// `unsupported` — never a no-op that a scenario could read as a pass.

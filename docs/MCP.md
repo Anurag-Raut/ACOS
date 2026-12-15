@@ -549,7 +549,6 @@ the `docs_tool_table_matches_descriptors` test fails if the docs drift from the
 server.
 
 <!-- ACOS_TOOLS_BEGIN -->
-
 | tool | kind | command | fidelity | required args |
 |---|---|---|---|---|
 | `acos_inspect` | protocol | `inspect` | `static-analysis` | `apk`, `base` |
@@ -581,7 +580,7 @@ server.
 | `acos_services` | server | - | `native-runtime` | `op` |
 | `acos_service_ctl` | server | - | `native-runtime` | `module`, `op` |
 | `acos_annotations` | server | - | `native-runtime` | - |
-
+| `acos_record` | server | - | `native-runtime` | - |
 <!-- ACOS_TOOLS_END -->
 
 Regenerate the block with `cargo run -p acos-mcp --example gen-tools-docs`.
@@ -658,7 +657,8 @@ idempotent (`reused_live_session:true`, `relaunch:false`) unless `replace:true`
 restarts the task (`relaunch:true`); `acos_status` reports `launched:false` +
 `reason:"task_finished"` once the last activity is gone;
 `acos_observe_tree`/`acos_tap`/`acos_key`/`acos_text`/`acos_swipe`/`acos_logs`/`acos_status`
-drive it; and `acos_doctor` runs the `acos doctor --json` host preflight (Android
+drive it; `acos_record` records the live screen (`action: start|stop|status`,
+`format: frames|apng|mp4`, `max_fps`, `scale`, resource limits; see below); and `acos_doctor` runs the `acos doctor --json` host preflight (Android
 SDK/build-tools, `android.jar`, JDK, workspace helper, debug keystore,
 boot-classpath cache, host memory) and returns each failing check's `fix`.
 
@@ -668,6 +668,31 @@ the defaults that were applied. The guest buffer is untouched —
 `logs/logcat.txt` in a verify run is still the full log — and `"log_path"` in a
 live session reply names that complete file. `{"all": true}` (or
 `min_priority: "V"`) returns every record, subject to the 20 KiB reply cap.
+
+### Screen recording (`acos_record`)
+
+`acos_record {"action": "start", "format": "frames"|"apng"|"mp4", "max_fps": 10,
+"scale": 0.5}` starts recording the live screen off the session's off-path
+live-view stream and returns a `recording_id`; `{"action": "stop"}` finalises
+and returns `frames`, `dropped`, `duration_ms`, actual `fps`,
+`variable_frame_rate: true`, `stop_reason`, and `paths` (`dir`, `frames_dir`,
+`manifest`, plus `apng`/`mp4` when requested); `{"action": "status"}` reports
+the active or last recording. Every recording writes timestamped PNG frames and
+`manifest.json` under `<session artifacts>/recordings/`; `format: apng` adds a
+pure-Rust APNG (one frame size required — a size change is a structured error
+while the PNG frames and manifest are kept), and `format: mp4` adds a
+variable-frame-rate H.264 MP4 through `ffmpeg` on `PATH` (absent ffmpeg is
+`UNSUPPORTED_BACKEND` naming `ffmpeg`; frames and APNG still work). Only one
+recording may run per session; a second `start` is `INVALID_ARGUMENT`.
+`start` waits for the initial captured frame (bounded 5 s; failure is an honest
+timeout) and `stop` drains pending frames before finalising. `dropped` counts
+observed C1 `frame_seq` gaps between recorded frames; drops after the last
+received frame are not observable from the stream. In a scenario, a
+`record: stop` fails on zero frames and supports `expect: {min_frames: N,
+min_duration_ms: M}` alongside the JSON subset. The optional
+limits `max_duration_ms`, `max_frames` and `max_bytes` stop automatically with
+their reason in `stop_reason`; their defaults are also hard maxima (120000 ms,
+3600 frames, 268435456 bytes) and values above them are `INVALID_ARGUMENT`.
 
 ### App-data seeding: `acos_files`
 
