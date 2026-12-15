@@ -739,10 +739,32 @@ fn validate_call_arguments(tool: &str, args: &Value) -> Result<(), (String, Stri
     if tool == "acos_action" {
         if let Some(action) = args.get("action") {
             let kind = action.get("kind").and_then(Value::as_str).unwrap_or("tap");
-            if matches!(kind, "type" | "text")
-                && action.get("text").and_then(Value::as_str) == Some("")
-            {
-                return Err(("action.text".to_string(), "must not be empty".to_string()));
+            if matches!(kind, "type" | "text") {
+                let clear = action.get("clear").and_then(Value::as_bool).unwrap_or(false);
+                let from_file_arg = action.get("from_file").filter(|value| !value.is_null());
+                let from_file = from_file_arg.and_then(Value::as_str);
+                if from_file_arg.is_some() && from_file.is_none() {
+                    return Err((
+                        "action.from_file".to_string(),
+                        "must be a string".to_string(),
+                    ));
+                }
+                if from_file == Some("") {
+                    return Err((
+                        "action.from_file".to_string(),
+                        "must not be empty".to_string(),
+                    ));
+                }
+                let text = action.get("text").and_then(Value::as_str);
+                if text.is_none() && from_file.is_none() && !clear {
+                    return Err((
+                        "action.text".to_string(),
+                        "type needs non-empty `text`, `from_file`, or `clear: true`".to_string(),
+                    ));
+                }
+                if text == Some("") && from_file.is_none() && !clear {
+                    return Err(("action.text".to_string(), "must not be empty".to_string()));
+                }
             }
         }
     }
@@ -795,7 +817,7 @@ fn invalid_call_argument_envelope(args: &Value, field: &str, reason: &str) -> En
         .with_hint(if field == "text" || field == "action.text" {
             "Pass the characters to type as a non-empty string. To delete characters, use acos_key \
              delete; to replace a field's contents, use a scenario `type: {clear: true}` step."
-        } else if field == "from_file" {
+        } else if field == "from_file" || field == "action.from_file" {
             "Pass `from_file` as a non-empty file path string under ACOS_ALLOWED_ROOTS, or omit it; \
              `from_file` cannot be combined with `text` or `clear`."
         } else {
@@ -1408,6 +1430,35 @@ mod tests {
             let hint = value["error"]["hint"].as_str().unwrap_or_default();
             assert!(hint.contains("from_file"), "{hint}");
             assert!(!hint.contains("Budget and timeout"), "{hint}");
+        }
+    }
+
+    #[test]
+    fn action_type_validation_accepts_clear_only_and_from_file_only() {
+        for args in [
+            json!({"action": {"kind": "type", "clear": true}}),
+            json!({"action": {"kind": "type", "text": "", "clear": true}}),
+            json!({"action": {"kind": "type", "from_file": "/allowed/secret.txt"}}),
+            json!({"action": {"kind": "type", "text": "", "from_file": "/allowed/secret.txt"}}),
+        ] {
+            assert!(
+                validate_call_arguments("acos_action", &args).is_ok(),
+                "{args}"
+            );
+        }
+        for args in [
+            json!({"action": {"kind": "type"}}),
+            json!({"action": {"kind": "type", "text": ""}}),
+            json!({"action": {"kind": "type", "from_file": ""}}),
+            json!({"action": {"kind": "type", "from_file": null}}),
+            json!({"action": {"kind": "type", "from_file": 5}}),
+        ] {
+            let (field, _) =
+                validate_call_arguments("acos_action", &args).expect_err("invalid action type");
+            assert!(
+                field == "action.text" || field == "action.from_file",
+                "{args} -> {field}"
+            );
         }
     }
 

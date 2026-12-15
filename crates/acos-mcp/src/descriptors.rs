@@ -1413,7 +1413,8 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                 "max_bytes": {
                     "type": "integer", "minimum": 1, "maximum": 268435456,
                     "description": "Automatic stop after this many bytes of frame PNGs (default 268435456, hard maximum 268435456)."
-                }
+                },
+                "verbose": verbose_property()
             })),
         ),
         "acos_doctor" => (

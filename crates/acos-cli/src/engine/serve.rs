@@ -4531,6 +4531,11 @@ fn clear_requested(args: &Value) -> Result<bool, BackendError> {
 
 fn secret_file_input(args: &Value) -> bool {
     args.get("from_file").is_some_and(|value| !value.is_null())
+        || args
+            .get("action")
+            .and_then(Value::as_object)
+            .and_then(|action| action.get("from_file"))
+            .is_some_and(|value| !value.is_null())
 }
 
 fn type_text(
@@ -11364,6 +11369,20 @@ done\n",
             settle_timeout_arg(&json!({"settle_timeout_ms": 200})).unwrap(),
             Some(200)
         );
+    }
+
+    #[test]
+    fn nested_action_from_file_is_treated_as_secret_file_input() {
+        assert!(secret_file_input(&json!({"from_file": "/allowed/a.txt"})));
+        assert!(secret_file_input(
+            &json!({"action": {"kind": "type", "from_file": "/allowed/a.txt"}})
+        ));
+        assert!(!secret_file_input(&json!({"from_file": null})));
+        assert!(!secret_file_input(
+            &json!({"action": {"kind": "type", "from_file": null}})
+        ));
+        assert!(!secret_file_input(&json!({"action": {"kind": "type", "clear": true}})));
+        assert!(!secret_file_input(&json!({"action": {"kind": "tap"}})));
     }
 
     #[test]
