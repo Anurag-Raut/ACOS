@@ -1,0 +1,23 @@
+version: 1
+name: negative-tap-duplicate-bounds-wrong
+description: >-
+  The same duplicated label with the label TextView's own bounds is not
+  clickable; claiming the press is handled fails with INPUT_NOT_HANDLED.
+app: fixtures/build/apps/tap-targets.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+expectation: fail
+expect_error: {code: INPUT_NOT_HANDLED, reason: expect_handled}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.taptargets/.MainActivity
+  - wait_for:
+      selector: {text: {exact: Floating button}}
+      timeout_ms: 10000
+  - tap:
+      selector: {text: {exact: Floating button}, bounds: [42, 342, 669, 405]}
+      expect_handled: true

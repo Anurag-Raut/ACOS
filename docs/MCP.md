@@ -157,7 +157,7 @@ Server limits (all optional):
 | `ACOS_MCP_MAX_OUTPUT_BYTES` | `16777216` | maximum captured bytes per child stream |
 | `ACOS_MCP_MAX_IMAGE_BYTES` | `524288` | maximum bytes of the image inlined as MCP image content (a preview that would exceed it is downscaled further, then dropped to a link) |
 | `ACOS_MCP_PREVIEW_MAX_SIDE` | `1280` | long edge in pixels of an inlined image preview |
-| `ACOS_MCP_MAX_TEXT` | `4000` | maximum bytes for one string in a tool reply. A longer string (an error message carrying a 200-frame java tail and a 400-line native tail) is head/tail-capped with a marker naming its original size and the artifact path, and an identical repeat is replaced by a back-reference, so the full text appears once. The **whole reply** is also capped at 20 KiB (`acos_protocol::reply::MAX_REPLY_BYTES`, see §1c); a tree is compacted/paged, and the full evidence is named by a path. `0` disables both bounds (the raw CLI behaviour). The guide text (`acos_help`) is exempt |
+| `ACOS_MCP_MAX_TEXT` | `4000` | maximum bytes for one string in a tool reply. A longer string (an error message carrying a 200-frame java tail and a 400-line native tail) is head/tail-capped with a marker naming its original size and the artifact path, and an identical repeat is replaced by a back-reference, so the full text appears once. The **whole reply** is also capped at 20 KiB (`acos_protocol::reply::MAX_REPLY_BYTES`, see §1c); a tree is compacted/paged, and the full evidence is named by a path. `0` disables both bounds (the raw CLI behaviour). `acos_help` bounds each guide topic itself (12 KiB) and writes the complete guide to `guide_path` |
 | `ACOS_MCP_SESSION_TTL_MS` | `600000` | idle session TTL in **milliseconds**; the FB5 fallback when `ACOS_SESSION_IDLE_TTL_S` is unset |
 | `ACOS_SESSION_IDLE_TTL_S` | `600` | FB5: idle TTL in **seconds** for the sessions this MCP server launched (any later call renews it). `0` disables. `acos_launch {idle_ttl_s}` overrides it per session |
 | `ACOS_MCP_SHUTDOWN_GRACE_MS` | `2000` | how long in-flight calls may finish after stdin closes |
@@ -174,7 +174,7 @@ Server limits (all optional):
 
 **Real ART, by default.** The MCP session tools (`acos_launch`, `acos_observe`,
 `acos_observe_tree`, `acos_tap`, `acos_text`, `acos_key`, `acos_logs`,
-`acos_status`, `acos_reset`, `acos_destroy`, and the network module's
+`acos_files`, `acos_status`, `acos_reset`, `acos_destroy`, and the network module's
 `acos_net` — same name and arguments as the session API's verb) do not run on the
 frozen in-process
 Rust VM any more. On the first session tool call the server lazily spawns **its
@@ -304,8 +304,10 @@ never happened, so it is refused instead.
 ## 1c. `changes`: what an action did
 
 `acos_tap`, `acos_text`, `acos_key` and `acos_swipe` return `result.changes`
-**by default** (`diff: false` omits it): the settled UI-tree diff of the action,
-so the ordinary step is one call instead of tap-then-observe.
+**as a bounded summary by default** (`diff: false` omits it): true `counts`,
+`screen_replaced`, and at most 20 entries per list, so the ordinary step is one
+call instead of tap-then-observe. `diff: "full"` (or `diff: true`) returns the
+pre-v0.8.0 complete diff.
 
 ```json
 "changes": {
@@ -350,14 +352,20 @@ Rules (they are part of the contract, not implementation detail):
   `focused`, `clickable`, `scrollable`, `checked`, `selected`. Each changed one
   is reported as `{"old": …, "new": …}`; a `changed` entry always has at
   least one field.
-* **Bounded.** Each of `added`/`removed`/`changed` stops at **40 entries**.
+* **Bounded.** The default summary keeps the first **20 entries** per list.
   `counts` always carries the true totals and `truncated: true` says a list was
-  cut, so a whole-screen navigation still fits the MCP reply bound (REL3b) and
-  a capped list can never be read as "that was everything".
+  cut. When most of the screen changed (`screen_replaced: true`) the lists are
+  omitted and the counts are the answer, so a whole-screen navigation stays
+  small.
+* **`diff: "full"`** (or `diff: true`) returns the complete pre-v0.8.0 diff:
+  each of `added`/`removed`/`changed` stops at **40 entries**, with the same
+  true `counts` and `truncated`. `diff: "summary"` asks for the default
+  explicitly.
 * **`diff: false`** returns the reply with **no `changes` key**, byte for byte
-  otherwise. A non-boolean `diff` is `INVALID_ARGUMENT`. The same reply is what a
-  CLI `acos tap`/`acos key`/`acos text` prints through the session daemon
-  (`acos serve`), since both share one engine.
+  otherwise. A non-boolean/non-`"full"`/non-`"summary"` `diff` is
+  `INVALID_ARGUMENT`. The same reply is what a CLI `acos tap`/`acos key`/
+  `acos text` prints through the session daemon (`acos serve`), since both share
+  one engine.
 
 ## 1d. `handled` and `target`: did the app consume it, and what was there
 
@@ -405,7 +413,10 @@ separates the two:
   `handled_evidence` always travels with it: `source` (`guest` for an ack,
   `host_window_removed` for the host's removal fact, `none` when nothing was
   delivered), `published`, `acked` and the `unhandled` sequence numbers.
-* **`target` says what was there.** `node` is the node the selector resolved to
+* **`target` says what was there, compactly.** By default each node in
+  `target` is a compact reference (`id`, `resource_id`, `class`, `text`,
+  `content_desc`, `bounds`, `clickable`, `window`); `verbose: true` returns the
+  complete node objects. `node` is the node the selector resolved to
   (for a coordinate tap there is none); `hit` is the tree-geometry hit-test at
   the injected point from the same tree — the deepest visible node whose rect
   contains it (`node`), whether it is itself `clickable`, the nearest clickable
@@ -469,6 +480,14 @@ fling with their own physics instead of jumping.
   `state_changed: false`: strict compares pixel md5 + full tree signature,
   content compares only the content signature (animated bounds/pixels are not a
   change), fast uses the guest's tree-change verdict.
+* `acos_text` also accepts `clear: true` (select the focused field's whole text
+  and delete it through the InputConnection before typing; `text` is optional
+  then) and `from_file` (UTF-8 under `ACOS_ALLOWED_ROOTS`). The from-file text
+  never appears in the reply, the logs or the artifacts: its target carries only
+  `masked: true` and `chars`, and no `changes` block is returned.
+* `acos_tap` accepts `index` (the Nth match of the other selector fields) and
+  `bounds` (`"[left,top][right,bottom]"`), the same two ways the CLI's
+  `acos session tap --index/--bounds` names one node among duplicates.
 
 ## 1d-ter. `long_press`
 
@@ -541,7 +560,6 @@ the `docs_tool_table_matches_descriptors` test fails if the docs drift from the
 server.
 
 <!-- ACOS_TOOLS_BEGIN -->
-
 | tool | kind | command | fidelity | required args |
 |---|---|---|---|---|
 | `acos_inspect` | protocol | `inspect` | `static-analysis` | `apk`, `base` |
@@ -567,12 +585,13 @@ server.
 | `acos_text` | server | - | `native-runtime` | - |
 | `acos_swipe` | server | - | `native-runtime` | - |
 | `acos_logs` | server | - | `native-runtime` | - |
+| `acos_files` | server | - | `native-runtime` | `op`, `path` |
 | `acos_status` | server | - | `native-runtime` | - |
 | `acos_doctor` | server | - | `n/a` | - |
 | `acos_services` | server | - | `native-runtime` | `op` |
 | `acos_service_ctl` | server | - | `native-runtime` | `module`, `op` |
 | `acos_annotations` | server | - | `native-runtime` | - |
-
+| `acos_record` | server | - | `native-runtime` | - |
 <!-- ACOS_TOOLS_END -->
 
 Regenerate the block with `cargo run -p acos-mcp --example gen-tools-docs`.
@@ -649,7 +668,8 @@ idempotent (`reused_live_session:true`, `relaunch:false`) unless `replace:true`
 restarts the task (`relaunch:true`); `acos_status` reports `launched:false` +
 `reason:"task_finished"` once the last activity is gone;
 `acos_observe_tree`/`acos_tap`/`acos_key`/`acos_text`/`acos_swipe`/`acos_logs`/`acos_status`
-drive it; and `acos_doctor` runs the `acos doctor --json` host preflight (Android
+drive it; `acos_record` records the live screen (`action: start|stop|status`,
+`format: frames|apng|mp4`, `max_fps`, `scale`, resource limits; see below); and `acos_doctor` runs the `acos doctor --json` host preflight (Android
 SDK/build-tools, `android.jar`, JDK, workspace helper, debug keystore,
 boot-classpath cache, host memory) and returns each failing check's `fix`.
 
@@ -660,13 +680,63 @@ the defaults that were applied. The guest buffer is untouched —
 live session reply names that complete file. `{"all": true}` (or
 `min_priority: "V"`) returns every record, subject to the 20 KiB reply cap.
 
+### Screen recording (`acos_record`)
+
+`acos_record {"action": "start", "format": "frames"|"apng"|"mp4", "max_fps": 10,
+"scale": 0.5}` starts recording the live screen off the session's off-path
+live-view stream and returns a `recording_id`; `{"action": "stop"}` finalises
+and returns `frames`, `dropped`, `duration_ms`, actual `fps`,
+`variable_frame_rate: true`, `stop_reason`, and `paths` (`dir`, `frames_dir`,
+`manifest`, plus `apng`/`mp4` when requested); `{"action": "status"}` reports
+the active or last recording. Every recording writes timestamped PNG frames and
+`manifest.json` under `<session artifacts>/recordings/`; `format: apng` adds a
+pure-Rust APNG (one frame size required — a size change is a structured error
+while the PNG frames and manifest are kept), and `format: mp4` adds a
+variable-frame-rate H.264 MP4 through `ffmpeg` on `PATH` (absent ffmpeg is
+`UNSUPPORTED_BACKEND` naming `ffmpeg`; frames and APNG still work). Only one
+recording may run per session; a second `start` is `INVALID_ARGUMENT`.
+`start` waits for the initial captured frame (bounded 5 s; failure is an honest
+timeout) and `stop` drains pending frames before finalising. `dropped` counts
+observed C1 `frame_seq` gaps between recorded frames; drops after the last
+received frame are not observable from the stream. In a scenario, a
+`record: stop` fails on zero frames and supports `expect: {min_frames: N,
+min_duration_ms: M}` alongside the JSON subset. The optional
+limits `max_duration_ms`, `max_frames` and `max_bytes` stop automatically with
+their reason in `stop_reason`; their defaults are also hard maxima (120000 ms,
+3600 frames, 268435456 bytes) and values above them are `INVALID_ARGUMENT`.
+
+### App-data seeding: `acos_files`
+
+`acos_files` is the emulator-free replacement for `adb run-as`: it reads and
+writes the held app's private data directory (`/data/data/<package>` in the
+sandbox). `op` is `push`, `pull`, `ls`, `rm` or `read`; `path` is relative to
+that directory and must start with `files/`, `shared_prefs/`, `databases/`,
+`cache/` or `no_backup/`. `..`, absolute paths and symlinks anywhere along the
+path are refused (`UNSAFE_PATH`), and `host_path` is confined to
+`ACOS_ALLOWED_ROOTS`. Replies report `bytes` and `sha256` (push/pull/read) —
+never file contents for push/pull. `read` may inline UTF-8 text only when the
+file is at most 16 KiB; otherwise it returns `content_omitted: "too_large"` (or
+`"not_utf8"`).
+
+A push to `shared_prefs/` or `databases/` while the app is running returns
+`live_cache_warning`: the live `SharedPreferencesImpl` / SQLite connection and
+WAL will not observe the new bytes. Repeat with `restart_task: true` (push, then
+restart the task through the reset `task` path: fresh guest, app data
+preserved) or call `acos_reset {"scope": "task"}`. To seed before the guest
+ever starts, pass `acos_launch {"app_files": [{"path": "...", "host_path":
+"/abs/..."}]}`; a live session refuses `app_files` unless `replace: true`
+(seed, then restart the task). Scenarios use the same shape as
+`launch.app_files`. CLI: `acos session files push|pull|ls|rm`.
+
 ### Service modules (ADR-0029)
 
 `acos_launch {"services": [{"id": "feedback.vibrator", "profile": "stub"}]}`
 attaches modules before the guest boots (`core` is always attached first at
-`real`). The launch reply carries the full `modules[]` catalog — `id`,
-`profile`, `attach` (`hot`/`at-launch`), `state` and `fidelity` — and that is
-what was **actually attached**, not what was requested. Subsequent step replies
+`real`). The launch reply lists only the **attached** `modules` (compact `id` and
+`profile`) plus `modules_off`, `modules_total` and a pointer to
+`acos_services`; `verbose: true` returns the full catalog — `id`, `profile`,
+`attach` (`hot`/`at-launch`), `state` and `fidelity` — for what was
+**actually attached**, not what was requested. Subsequent step replies
 (`acos_observe_tree`, `acos_tap`, `acos_text`, `acos_key`, `acos_swipe`,
 `acos_logs`, `acos_status`, `acos_reset`, `acos_service_ctl`, `acos_net`) omit
 the ~20 KB catalog and emit compact `modules_summary: {"attached": [{"id": ...,
@@ -860,17 +930,15 @@ generated from the request type, and annotations:
 ```
 
 `acos_capabilities` re-probes the backend (`{"refresh": true}`) and reports the
-supported/unsupported set, the resolved binary and version. `acos_help` returns
-the **agent guide** — [`docs/AGENT_GUIDE.md`](AGENT_GUIDE.md), embedded into the
-binary at build time (`include_str!`), so the installed server carries it with no
-files to find. It covers the loop (doctor → inspect → launch →
-observe/observe_tree → tap/text/key/swipe → verify → reset → destroy), every CLI
-command with a runnable example, how to write a scenario YAML (step types,
-selectors, settle modes, `expect_change`, assertion kinds), every error code and
-its next action, and the limits (one support row per route for native Views,
-React Native and Flutter; rotate unsupported, x86_64 native libs, API 34, memory
-admission). `{"topic": "workflow"|"mcp"|"cli"|"scenarios"|"errors"|"limits"}`
-returns just that section.
+supported/unsupported set, the resolved binary and version. `acos_help {}`
+returns the **short skeleton** of [`docs/AGENT_GUIDE.md`](AGENT_GUIDE.md) (the
+three status rules, the loop in ten lines, and the topic list with one-line
+descriptions), embedded into the binary at build time (`include_str!`).
+`{"topic": "workflow"|"mcp"|"cli"|"scenarios"|"errors"|"limits"}` returns one
+**bounded** section; a section over 12 KiB is cut at a line boundary and names
+`guide_path` for the complete text. `{"topic": "all"}` writes the complete guide
+to `guide_path` instead of inlining it. The MCP resource `acos://guide` still
+returns the full markdown text.
 
 `{"topic": "mcp"}` is special: it is **generated from the tool descriptors on
 every reply**, not a section of the markdown guide. It lists every tool

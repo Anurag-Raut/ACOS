@@ -249,6 +249,7 @@ pub fn observe(args: ObserveArgs) -> ExitCode {
         );
         return emit(&envelope, args.json);
     }
+    let started = std::time::Instant::now();
     if args.apk.is_none() {
         let tool = if args.tree || args.text {
             "acos_observe_tree"
@@ -275,6 +276,25 @@ pub fn observe(args: ObserveArgs) -> ExitCode {
         }
         if let Some(code) = call_running_daemon(tool, &daemon_args, args.json) {
             return code;
+        }
+        if serve::daemon_enabled() {
+            let socket = acos_mcp::daemon::socket_path();
+            let envelope = fail(
+                &new_request_id(),
+                ErrorCode::SessionNotFound,
+                format!(
+                    "no session daemon is running on {}; `acos observe --session {}` needs a live \
+                     session",
+                    socket.display(),
+                    args.session
+                ),
+                json!({
+                    "reason": "daemon_not_running",
+                    "session_id": args.session,
+                    "socket": socket.display().to_string(),
+                }),
+            );
+            return emit(&envelope, args.json);
         }
     }
     let request_id = new_request_id();
@@ -335,7 +355,7 @@ pub fn observe(args: ObserveArgs) -> ExitCode {
                     &request_id,
                     ProtocolBackend::AcosNative,
                     Fidelity::NativeRuntime,
-                    Metrics::wall_ms(0),
+                    Metrics::wall_ms(started.elapsed().as_millis() as u64),
                 )
                 .with_session_id(args.session.clone())
                 .with_value_result(result)
@@ -373,7 +393,7 @@ pub fn observe(args: ObserveArgs) -> ExitCode {
                 &request_id,
                 ProtocolBackend::AcosNative,
                 Fidelity::NativeRuntime,
-                Metrics::wall_ms(0),
+                Metrics::wall_ms(started.elapsed().as_millis() as u64),
             )
             .with_session_id(args.session.clone())
             .with_value_result(result)
@@ -527,7 +547,9 @@ pub struct KeyArgs {
     #[arg(long, default_value = "s_cli")]
     pub session: String,
 
-    /// Key code (`4` = BACK, `66` = ENTER) or a name (`back`, `home`, `enter`).
+    /// Key code (`4` = BACK, `66` = ENTER) or a name (`back`, `home`, `enter`,
+    /// `tab`, `delete`, `escape`, `menu`, `volume_up`, `volume_down`, `power`,
+    /// `dpad_up`, `dpad_down`, `dpad_left`, `dpad_right`).
     pub code: String,
 
     /// Launch this APK first, then send the key.
@@ -564,7 +586,9 @@ pub fn key(args: KeyArgs) -> ExitCode {
             &request_id,
             ErrorCode::InvalidArgument,
             format!(
-                "unknown key {:?}; use a key code or back/home/enter/tab/escape",
+                "unknown key {:?}; accepted names: back, home, enter, tab, delete, escape, \
+                 menu, volume_up, volume_down, power, dpad_up, dpad_down, dpad_left, \
+                 dpad_right (or a numeric Android keycode)",
                 args.code
             ),
             json!({"field": "code", "value": args.code}),
@@ -590,6 +614,10 @@ fn parse_key(value: &str) -> Option<i32> {
         "volume_up" => Some(24),
         "volume_down" => Some(25),
         "power" => Some(26),
+        "dpad_up" => Some(19),
+        "dpad_down" => Some(20),
+        "dpad_left" => Some(21),
+        "dpad_right" => Some(22),
         _ => None,
     }
 }
@@ -1027,6 +1055,12 @@ pub struct SessionTapArgs {
     /// Tap the React Native node with this `testID`.
     #[arg(long = "testID")]
     pub test_id: Option<String>,
+    /// Pick the Nth match of the other selector fields, document order.
+    #[arg(long)]
+    pub index: Option<u32>,
+    /// Tap the node with exactly these screen bounds (`[left,top][right,bottom]`).
+    #[arg(long, value_name = "BOUNDS")]
+    pub bounds: Option<String>,
     /// Settle rule for this input (`strict`, `fast` or `content`).
     #[arg(long, value_name = "MODE")]
     pub settle: Option<String>,
@@ -1112,13 +1146,44 @@ pub struct SessionSwipeArgs {
     pub json: bool,
 }
 
+/// Arguments for `acos session net`.
+#[derive(Debug, clap::Args)]
+pub struct SessionNetArgs {
+    /// Session id label (default `s_cli`).
+    #[arg(long, default_value = "s_cli")]
+    pub session: String,
+    /// `status`, `offline`, `online`, `delay` or `hostport`.
+    #[arg(default_value = "status", value_name = "ACTION")]
+    pub action: String,
+    /// Delay: one-way latency in milliseconds.
+    #[arg(long)]
+    pub ms: Option<u32>,
+    /// Delay: jitter in milliseconds.
+    #[arg(long = "jitter-ms")]
+    pub jitter_ms: Option<u32>,
+    /// Delay: packet loss percentage.
+    #[arg(long = "loss-pct")]
+    pub loss_pct: Option<u32>,
+    /// Host-port: the host port to open for this session.
+    #[arg(long)]
+    pub port: Option<u16>,
+    /// Host-port: open (`true`, default) or revoke (`false`).
+    #[arg(long)]
+    pub on: Option<bool>,
+    /// Emit the standard ACOS JSON envelope instead of a text summary.
+    #[arg(long)]
+    pub json: bool,
+}
+
 /// Arguments for `acos session key`.
 #[derive(Debug, clap::Args)]
 pub struct SessionKeyArgs {
     /// Session id label (default `s_cli`).
     #[arg(long, default_value = "s_cli")]
     pub session: String,
-    /// Key code (`4` = BACK, `66` = ENTER) or a name (`back`, `home`, `enter`).
+    /// Key code (`4` = BACK, `66` = ENTER) or a name (`back`, `home`, `enter`,
+    /// `tab`, `delete`, `escape`, `menu`, `volume_up`, `volume_down`, `power`,
+    /// `dpad_up`, `dpad_down`, `dpad_left`, `dpad_right`).
     pub code: String,
     /// Settle rule for this input (`strict`, `fast` or `content`).
     #[arg(long, value_name = "MODE")]
@@ -1142,6 +1207,12 @@ pub struct SessionTextArgs {
     /// Text to type into the focused editor (flag form, matching `acos tap --text`).
     #[arg(long = "text", value_name = "TEXT")]
     pub text_flag: Option<String>,
+    /// Clear the focused field (select all, then delete) before typing.
+    #[arg(long)]
+    pub clear: bool,
+    /// Read the text from this file under ACOS_ALLOWED_ROOTS; never echoed.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["text", "text_flag", "clear"])]
+    pub from_file: Option<PathBuf>,
     /// Settle rule for this input (`strict`, `fast` or `content`).
     #[arg(long, value_name = "MODE")]
     pub settle: Option<String>,
@@ -1179,12 +1250,18 @@ pub enum SessionCommand {
     LongPress(SessionLongPressArgs),
     /// Swipe between two points or in a direction.
     Swipe(SessionSwipeArgs),
+    /// Scroll the session (same gesture and flags as `swipe`).
+    Scroll(SessionSwipeArgs),
     /// Press a key code.
     Key(SessionKeyArgs),
+    /// Control the session's network (`offline`, `online`, `status`, `delay`, `hostport`).
+    Net(SessionNetArgs),
     /// Type text into the focused editor (real InputConnection.commitText path).
     Text(SessionTextArgs),
     /// Read the guest log buffer.
     Logs(SessionCmdArgs),
+    /// Seed, read or remove files in the app's private data directory.
+    Files(SessionFilesArgs),
     /// MPROC1: run a session service control op (`--module`, `--op`, `--args`).
     ///
     /// `--module intents` is the capture and deep-link target: `--op open_url`
@@ -1197,6 +1274,8 @@ pub enum SessionCommand {
     OpenUrl(SessionOpenUrlArgs),
     /// Fulfill (with a host file) or cancel a captured file/photo picker intent.
     PickFile(SessionPickFileArgs),
+    /// Start, stop or inspect a screen recording.
+    Record(SessionRecordArgs),
     #[command(about = "Reset session state; default scope `task` restarts the guest and keeps app data.")]
     Reset(SessionCmdArgs),
     /// Destroy the session (idempotent).
@@ -1214,12 +1293,16 @@ pub fn session(command: SessionCommand) -> ExitCode {
         SessionCommand::Tap(args) => session_tap(args),
         SessionCommand::LongPress(args) => session_long_press(args),
         SessionCommand::Swipe(args) => session_swipe(args),
+        SessionCommand::Scroll(args) => session_swipe(args),
         SessionCommand::Key(args) => session_key(args),
+        SessionCommand::Net(args) => session_net(args),
         SessionCommand::Text(args) => session_text(args),
         SessionCommand::Logs(args) => session_logs(args),
+        SessionCommand::Files(args) => session_files(args),
         SessionCommand::Ctl(args) => session_ctl(args),
         SessionCommand::OpenUrl(args) => session_open_url(args),
         SessionCommand::PickFile(args) => session_pick_file(args),
+        SessionCommand::Record(args) => session_record(args),
         SessionCommand::Reset(args) => session_reset(args),
         SessionCommand::Destroy(args) => session_destroy(args),
         SessionCommand::Close(args) => session_destroy(args),
@@ -1364,6 +1447,8 @@ fn session_tap(args: SessionTapArgs) -> ExitCode {
         "id": args.id,
         "content_desc": args.content_desc,
         "testID": args.test_id,
+        "index": args.index,
+        "bounds": args.bounds,
         "settle_timeout_ms": args.settle_timeout_ms,
     });
     if let Some(mode) = &args.settle {
@@ -1380,6 +1465,15 @@ fn session_tap(args: SessionTapArgs) -> ExitCode {
     }
     if let Some(code) = call_ensure_daemon("acos_tap", &daemon_args, args.json) {
         return code;
+    }
+    if args.index.is_some() || args.bounds.is_some() {
+        let envelope = fail(
+            &new_request_id(),
+            ErrorCode::UnsupportedBackend,
+            "`--index`/`--bounds` need the session daemon: the standalone tree has no selector candidates",
+            json!({"engine": "daemon"}),
+        );
+        return emit(&envelope, args.json);
     }
     tap(TapArgs {
         session: args.session,
@@ -1518,9 +1612,13 @@ fn session_swipe(args: SessionSwipeArgs) -> ExitCode {
 }
 
 fn session_key(args: SessionKeyArgs) -> ExitCode {
+    let code_value = match args.code.trim().parse::<i64>() {
+        Ok(numeric) => json!(numeric),
+        Err(_) => json!(args.code),
+    };
     let mut daemon_args = json!({
         "base": daemon_base(&args.session),
-        "code": args.code,
+        "code": code_value,
         "settle_timeout_ms": args.settle_timeout_ms,
     });
     if let Some(mode) = &args.settle {
@@ -1547,33 +1645,120 @@ fn session_key(args: SessionKeyArgs) -> ExitCode {
     })
 }
 
-fn session_text(args: SessionTextArgs) -> ExitCode {
-    let text = match args.resolve_text() {
-        Ok(text) => text,
-        Err(reason) => {
-            let envelope = fail(
-                &new_request_id(),
-                ErrorCode::InvalidArgument,
-                reason,
-                json!({"field": "text"}),
-            );
-            return emit(&envelope, args.json);
+fn cli_allowed_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(std::fs::canonicalize(&cwd).unwrap_or(cwd));
+    }
+    if let Some(extra) = std::env::var_os("ACOS_ALLOWED_ROOTS") {
+        for path in std::env::split_paths(&extra) {
+            if let Ok(canonical) = path.canonicalize() {
+                roots.push(canonical);
+            }
         }
-    };
-    if text.is_empty() {
+    }
+    roots
+}
+
+fn session_net(args: SessionNetArgs) -> ExitCode {
+    if !matches!(
+        args.action.as_str(),
+        "status" | "offline" | "online" | "delay" | "hostport"
+    ) {
         let envelope = fail(
             &new_request_id(),
             ErrorCode::InvalidArgument,
-            "`text` must not be empty",
-            json!({"field": "text", "reason": "must not be empty"}),
+            format!(
+                "unknown net action {:?}; use status, offline, online, delay or hostport",
+                args.action
+            ),
+            json!({"field": "action", "value": args.action}),
         );
         return emit(&envelope, args.json);
     }
     let mut daemon_args = json!({
         "base": daemon_base(&args.session),
-        "text": text.clone(),
+        "action": args.action,
+    });
+    if let Some(ms) = args.ms {
+        daemon_args["ms"] = json!(ms);
+    }
+    if let Some(jitter_ms) = args.jitter_ms {
+        daemon_args["jitter_ms"] = json!(jitter_ms);
+    }
+    if let Some(loss_pct) = args.loss_pct {
+        daemon_args["loss_pct"] = json!(loss_pct);
+    }
+    if let Some(port) = args.port {
+        daemon_args["port"] = json!(port);
+    }
+    if let Some(on) = args.on {
+        daemon_args["on"] = json!(on);
+    }
+    if let Some(code) =
+        call_ensure_daemon(acos_netd::net_ctl::NET_CTL_TOOL, &daemon_args, args.json)
+    {
+        return code;
+    }
+    let envelope = fail(
+        &new_request_id(),
+        ErrorCode::UnsupportedBackend,
+        "`acos session net` requires the session daemon; unset ACOS_NO_DAEMON to enable it",
+        json!({"tool": acos_netd::net_ctl::NET_CTL_TOOL}),
+    );
+    emit(&envelope, args.json)
+}
+
+fn session_text(args: SessionTextArgs) -> ExitCode {
+    let text = if args.from_file.is_none() {
+        match args.resolve_text() {
+            Ok(text) if text.is_empty() && !args.clear => {
+                let envelope = fail(
+                    &new_request_id(),
+                    ErrorCode::InvalidArgument,
+                    "`text` must not be empty",
+                    json!({"field": "text", "reason": "must not be empty"}),
+                );
+                return emit(&envelope, args.json);
+            }
+            Ok(text) => Some(text),
+            Err(_) if args.clear => None,
+            Err(reason) => {
+                let envelope = fail(
+                    &new_request_id(),
+                    ErrorCode::InvalidArgument,
+                    reason,
+                    json!({"field": "text"}),
+                );
+                return emit(&envelope, args.json);
+            }
+        }
+    } else {
+        None
+    };
+    let from_file = args.from_file.as_ref().map(|path| {
+        if path.is_relative() {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.clone())
+        } else {
+            path.clone()
+        }
+    });
+    let mut daemon_args = json!({
+        "base": daemon_base(&args.session),
         "settle_timeout_ms": args.settle_timeout_ms,
     });
+    if let Some(text) = &text {
+        daemon_args["text"] = json!(text);
+    }
+    if args.clear {
+        daemon_args["clear"] = json!(true);
+    }
+    if let Some(path) = &from_file {
+        daemon_args["from_file"] = json!(path.display().to_string());
+        daemon_args["mask"] = json!(true);
+    }
     if let Some(mode) = &args.settle {
         if !matches!(mode.as_str(), "strict" | "content" | "fast") {
             let envelope = fail(
@@ -1590,6 +1775,45 @@ fn session_text(args: SessionTextArgs) -> ExitCode {
         return code;
     }
     let request_id = new_request_id();
+    if args.clear {
+        let envelope = fail(
+            &request_id,
+            ErrorCode::UnsupportedBackend,
+            "`--clear` needs the session daemon: the standalone text path has no InputConnection",
+            json!({"field": "clear", "engine": "daemon"}),
+        );
+        return emit(&envelope, args.json);
+    }
+    let text = if let Some(path) = &from_file {
+        match acos_mcp::safety::read_text_file(&path.display().to_string(), &cli_allowed_roots()) {
+            Ok(text) => text,
+            Err(reason) => {
+                let code = if reason.contains("outside the allowed roots") {
+                    ErrorCode::UnsafePath
+                } else {
+                    ErrorCode::InvalidArgument
+                };
+                let envelope = fail(
+                    &request_id,
+                    code,
+                    format!("--from-file: {reason}"),
+                    json!({"field": "from_file"}),
+                );
+                return emit(&envelope, args.json);
+            }
+        }
+    } else {
+        text.unwrap_or_default()
+    };
+    if text.is_empty() {
+        let envelope = fail(
+            &request_id,
+            ErrorCode::InvalidArgument,
+            "`text` must not be empty",
+            json!({"field": "text", "reason": "must not be empty"}),
+        );
+        return emit(&envelope, args.json);
+    }
     let session = start_session(120);
     let result = session.text(text);
     finish_input(&session, &request_id, &args.session, args.json, result)
@@ -1618,6 +1842,186 @@ fn session_logs(args: SessionCmdArgs) -> ExitCode {
         min_priority: args.min_priority.clone(),
         json: args.json,
     })
+}
+
+/// Arguments for `acos session files`.
+#[derive(Debug, clap::Args)]
+pub struct SessionFilesArgs {
+    /// Session id label (default `s_cli`).
+    #[arg(long, default_value = "s_cli", global = true)]
+    pub session: String,
+    /// Emit the standard ACOS JSON envelope instead of a summary.
+    #[arg(long, global = true)]
+    pub json: bool,
+    #[command(subcommand)]
+    pub command: SessionFilesCommand,
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub enum SessionFilesCommand {
+    /// Copy a host file into the app's private data directory.
+    Push {
+        /// Data-relative path (`shared_prefs/app_prefs.xml`, `files/a.bin`).
+        path: String,
+        /// Host file under ACOS_ALLOWED_ROOTS.
+        #[arg(long = "host-path")]
+        host_path: PathBuf,
+        /// Replace an existing destination file.
+        #[arg(long)]
+        overwrite: bool,
+        /// Restart the task (keep app data) after a successful push.
+        #[arg(long = "restart-task")]
+        restart_task: bool,
+    },
+    /// Copy a file out of the app's private data directory.
+    Pull {
+        /// Data-relative path.
+        path: String,
+        /// Host destination under ACOS_ALLOWED_ROOTS.
+        #[arg(long = "host-path")]
+        host_path: PathBuf,
+        /// Replace an existing host file.
+        #[arg(long)]
+        overwrite: bool,
+    },
+    /// List one directory inside the app's private data directory.
+    Ls {
+        /// Data-relative directory path.
+        path: String,
+    },
+    /// Remove one file or empty directory inside the app's private data directory.
+    Rm {
+        /// Data-relative path.
+        path: String,
+    },
+}
+
+fn resolve_cli_host_path(path: &std::path::Path) -> String {
+    if path.is_absolute() {
+        return path.display().to_string();
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let resolved = std::path::absolute(path).unwrap_or_else(|_| cwd.join(path));
+    resolved.display().to_string()
+}
+
+fn session_files_daemon_args(args: &SessionFilesArgs) -> Value {
+    let mut daemon_args = json!({"base": daemon_base(&args.session)});
+    match &args.command {
+        SessionFilesCommand::Push {
+            path,
+            host_path,
+            overwrite,
+            restart_task,
+        } => {
+            daemon_args["op"] = json!("push");
+            daemon_args["path"] = json!(path);
+            daemon_args["host_path"] = json!(resolve_cli_host_path(host_path));
+            daemon_args["overwrite"] = json!(overwrite);
+            daemon_args["restart_task"] = json!(restart_task);
+        }
+        SessionFilesCommand::Pull {
+            path,
+            host_path,
+            overwrite,
+        } => {
+            daemon_args["op"] = json!("pull");
+            daemon_args["path"] = json!(path);
+            daemon_args["host_path"] = json!(resolve_cli_host_path(host_path));
+            daemon_args["overwrite"] = json!(overwrite);
+        }
+        SessionFilesCommand::Ls { path } => {
+            daemon_args["op"] = json!("ls");
+            daemon_args["path"] = json!(path);
+        }
+        SessionFilesCommand::Rm { path } => {
+            daemon_args["op"] = json!("rm");
+            daemon_args["path"] = json!(path);
+        }
+    }
+    daemon_args
+}
+
+fn session_files(args: SessionFilesArgs) -> ExitCode {
+    let daemon_args = session_files_daemon_args(&args);
+    if let Some(code) =
+        call_ensure_daemon_with("acos_files", &daemon_args, args.json, Some(session_files_text))
+    {
+        return code;
+    }
+    let envelope = fail(
+        &new_request_id(),
+        ErrorCode::UnsupportedBackend,
+        "`acos session files` requires the session daemon; unset ACOS_NO_DAEMON to enable it",
+        json!({"tool": "acos_files"}),
+    );
+    emit(&envelope, args.json)
+}
+
+fn session_files_text(envelope: &Envelope) -> String {
+    let Some(result) = envelope.result() else {
+        return String::new();
+    };
+    let op = result.get("op").and_then(Value::as_str).unwrap_or("files");
+    let path = result
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match op {
+        "ls" => {
+            let entries = result
+                .get("entries")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let mut out = format!("{} entr{} in {path}\n", entries.len(), if entries.len() == 1 { "y" } else { "ies" });
+            for entry in entries {
+                out.push_str(&format!(
+                    "  {} {} {} {}\n",
+                    entry.get("kind").and_then(Value::as_str).unwrap_or("-"),
+                    entry.get("mode").and_then(Value::as_str).unwrap_or("-"),
+                    entry.get("bytes").and_then(Value::as_u64).unwrap_or(0),
+                    entry.get("name").and_then(Value::as_str).unwrap_or("-"),
+                ));
+            }
+            out
+        }
+        "rm" => format!(
+            "removed {path} ({})\n",
+            result.get("kind").and_then(Value::as_str).unwrap_or("entry")
+        ),
+        "read" => {
+            let mut out = format!(
+                "{path}: {} bytes sha256={}\n",
+                result.get("bytes").and_then(Value::as_u64).unwrap_or(0),
+                result.get("sha256").and_then(Value::as_str).unwrap_or("-")
+            );
+            if let Some(content) = result.get("content").and_then(Value::as_str) {
+                out.push_str(content);
+                if !content.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            out
+        }
+        _ => {
+            let mut out = format!(
+                "{op} {path}: {} bytes sha256={}\n",
+                result.get("bytes").and_then(Value::as_u64).unwrap_or(0),
+                result.get("sha256").and_then(Value::as_str).unwrap_or("-")
+            );
+            if let Some(host) = result.get("host_path").and_then(Value::as_str) {
+                out.push_str(&format!("  host: {host}\n"));
+            }
+            if result.get("restarted").and_then(Value::as_bool) == Some(true) {
+                out.push_str("  restarted task; app data preserved\n");
+            }
+            if let Some(warning) = result.get("live_cache_warning").and_then(Value::as_str) {
+                out.push_str(&format!("  warning: {warning}\n"));
+            }
+            out
+        }
+    }
 }
 
 /// Arguments for `acos session ctl` (MPROC1).
@@ -1878,6 +2282,165 @@ fn session_pick_file(args: SessionPickFileArgs) -> ExitCode {
         json!({"tool": "acos_service_ctl"}),
     );
     emit(&envelope, args.json)
+}
+
+#[derive(Debug, clap::Args)]
+pub struct SessionRecordArgs {
+    #[command(subcommand)]
+    pub action: SessionRecordAction,
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub enum SessionRecordAction {
+    Start(SessionRecordStartArgs),
+    Stop(SessionRecordTargetArgs),
+    Status(SessionRecordTargetArgs),
+}
+
+#[derive(Debug, clap::Args)]
+pub struct SessionRecordTargetArgs {
+    #[arg(long, default_value = "s_cli")]
+    pub session: String,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct SessionRecordStartArgs {
+    #[arg(long, default_value = "s_cli")]
+    pub session: String,
+    #[arg(long)]
+    pub max_fps: Option<u32>,
+    #[arg(long)]
+    pub scale: Option<f32>,
+    #[arg(long, value_name = "frames|apng|mp4")]
+    pub format: Option<String>,
+    #[arg(long = "max-duration-ms")]
+    pub max_duration_ms: Option<u64>,
+    #[arg(long = "max-frames")]
+    pub max_frames: Option<u64>,
+    #[arg(long = "max-bytes")]
+    pub max_bytes: Option<u64>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+fn session_record_text(envelope: &Envelope) -> String {
+    let Some(result) = envelope.result() else {
+        return String::new();
+    };
+    let mut out = String::new();
+    if let Some(id) = result.get("recording_id").and_then(Value::as_str) {
+        out.push_str(&format!("recording {id}\n"));
+    }
+    if result.get("active").and_then(Value::as_bool) == Some(false)
+        && result.get("recording_id").is_none()
+        && result.get("manifest_path").is_none()
+    {
+        out.push_str("no active recording\n");
+        return out;
+    }
+    let number = |key: &str| result.get(key).and_then(Value::as_u64);
+    if let Some(frames) = number("frames") {
+        let dropped = number("dropped").unwrap_or(0);
+        let duration = number("duration_ms").unwrap_or(0);
+        let fps = result.get("fps").and_then(Value::as_f64).unwrap_or(0.0);
+        let vfr = result
+            .get("variable_frame_rate")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let reason = result
+            .get("stop_reason")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        out.push_str(&format!(
+            "frames={frames} dropped={dropped} duration_ms={duration} fps={fps:.3} variable_frame_rate={vfr}"
+        ));
+        if !reason.is_empty() {
+            out.push_str(&format!(" stop_reason={reason}"));
+        }
+        out.push('\n');
+    }
+    if let Some(paths) = result.get("paths").and_then(Value::as_object) {
+        for key in ["dir", "manifest", "apng", "mp4"] {
+            if let Some(value) = paths.get(key).and_then(Value::as_str) {
+                out.push_str(&format!("{key}: {value}\n"));
+            }
+        }
+    }
+    out
+}
+
+fn session_record(args: SessionRecordArgs) -> ExitCode {
+    match args.action {
+        SessionRecordAction::Start(start) => {
+            let mut daemon_args = json!({
+                "base": daemon_base(&start.session),
+                "action": "start",
+            });
+            if let Some(value) = start.max_fps {
+                daemon_args["max_fps"] = json!(value);
+            }
+            if let Some(value) = start.scale {
+                daemon_args["scale"] = json!(value);
+            }
+            if let Some(value) = &start.format {
+                daemon_args["format"] = json!(value);
+            }
+            if let Some(value) = start.max_duration_ms {
+                daemon_args["max_duration_ms"] = json!(value);
+            }
+            if let Some(value) = start.max_frames {
+                daemon_args["max_frames"] = json!(value);
+            }
+            if let Some(value) = start.max_bytes {
+                daemon_args["max_bytes"] = json!(value);
+            }
+            if let Some(code) = call_ensure_daemon_with(
+                "acos_record",
+                &daemon_args,
+                start.json,
+                Some(session_record_text),
+            ) {
+                return code;
+            }
+        }
+        SessionRecordAction::Stop(target) => {
+            let daemon_args = json!({
+                "base": daemon_base(&target.session),
+                "action": "stop",
+            });
+            if let Some(code) = call_ensure_daemon_with(
+                "acos_record",
+                &daemon_args,
+                target.json,
+                Some(session_record_text),
+            ) {
+                return code;
+            }
+        }
+        SessionRecordAction::Status(target) => {
+            let daemon_args = json!({
+                "base": daemon_base(&target.session),
+                "action": "status",
+            });
+            if let Some(code) = call_ensure_daemon_with(
+                "acos_record",
+                &daemon_args,
+                target.json,
+                Some(session_record_text),
+            ) {
+                return code;
+            }
+        }
+    }
+    let envelope = fail(
+        &new_request_id(),
+        ErrorCode::UnsupportedBackend,
+        "`acos session record` requires the session daemon; unset ACOS_NO_DAEMON to enable it",
+        json!({"tool": "acos_record"}),
+    );
+    emit(&envelope, false)
 }
 
 fn session_reset(args: SessionCmdArgs) -> ExitCode {
@@ -2206,6 +2769,35 @@ mod tests {
         assert_eq!(build_session_swipe_args(&from_without_to).unwrap_err().0, "to");
         let to_without_from = make((None, None), (Some(10), Some(20)), Some(200), false);
         assert_eq!(build_session_swipe_args(&to_without_from).unwrap_err().0, "from");
+    }
+
+    #[test]
+    fn session_files_resolves_relative_host_path_against_cli_cwd() {
+        let cwd = std::env::current_dir().unwrap();
+        for command in [
+            SessionFilesCommand::Push {
+                path: "files/a.bin".to_string(),
+                host_path: PathBuf::from("out/files.xml"),
+                overwrite: false,
+                restart_task: false,
+            },
+            SessionFilesCommand::Pull {
+                path: "files/a.bin".to_string(),
+                host_path: PathBuf::from("out/files.xml"),
+                overwrite: false,
+            },
+        ] {
+            let payload = session_files_daemon_args(&SessionFilesArgs {
+                session: "s_cli".to_string(),
+                json: false,
+                command,
+            });
+            assert_eq!(payload["host_path"], json!(cwd.join("out/files.xml").display().to_string()));
+        }
+        assert_eq!(
+            resolve_cli_host_path(std::path::Path::new("/abs/files.xml")),
+            "/abs/files.xml"
+        );
     }
 
     #[test]

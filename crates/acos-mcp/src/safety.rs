@@ -21,23 +21,40 @@ pub const DEFAULT_MAX_ARG_CHARS: usize = 8 * 1024;
 /// writes `out/counter` means *its own* directory, and the server resolves it
 /// against wherever it was started. A relative path is therefore refused with
 /// the absolute path the server would have used, so the agent can decide.
-pub const PATH_ARG_FIELDS: &[&str] = &["apk", "scenario", "artifacts"];
+pub const PATH_ARG_FIELDS: &[&str] = &["apk", "scenario", "artifacts", "host_path", "from_file"];
 
 /// The first relative path argument in `args`: `(field, raw, resolved)`.
 #[must_use]
 pub fn relative_path_arg(args: &Value) -> Option<(String, String, PathBuf)> {
     for field in PATH_ARG_FIELDS {
-        let Some(raw) = args.get(*field).and_then(Value::as_str) else {
-            continue;
-        };
-        if raw.trim().is_empty() || Path::new(raw).is_absolute() {
-            continue;
+        if let Some(found) = relative_path_field(args.get(*field), field) {
+            return Some(found);
         }
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let resolved = cwd.join(raw);
-        return Some(((*field).to_string(), raw.to_string(), resolved));
+    }
+    if let Some(items) = args.get("app_files").and_then(Value::as_array) {
+        for (index, item) in items.iter().enumerate() {
+            if let Some(found) = relative_path_field(
+                item.get("host_path"),
+                &format!("app_files[{index}].host_path"),
+            ) {
+                return Some(found);
+            }
+        }
     }
     None
+}
+
+fn relative_path_field(
+    value: Option<&Value>,
+    label: &str,
+) -> Option<(String, String, PathBuf)> {
+    let raw = value.and_then(Value::as_str)?;
+    if raw.trim().is_empty() || Path::new(raw).is_absolute() {
+        return None;
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let resolved = cwd.join(raw);
+    Some((label.to_string(), raw.to_string(), resolved))
 }
 
 /// `INVALID_ARGUMENT` for a relative path argument, with the resolved absolute
@@ -142,6 +159,43 @@ pub fn validate_path(raw: &str, roots: &[PathBuf]) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
+pub const MAX_TEXT_FILE_BYTES: u64 = 256 * 1024;
+
+pub fn read_text_file(raw: &str, roots: &[PathBuf]) -> Result<String, String> {
+    use std::io::Read;
+
+    let path = validate_path(raw, roots)?;
+    let file = std::fs::File::open(&path)
+        .map_err(|e| format!("cannot open text file `{}`: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot stat text file `{}`: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "text file `{}` is not a regular file",
+            path.display()
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_TEXT_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read text file `{}`: {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_TEXT_FILE_BYTES {
+        return Err(format!(
+            "text file `{}` is larger than the {MAX_TEXT_FILE_BYTES}-byte limit",
+            path.display()
+        ));
+    }
+    if bytes.ends_with(b"\n") {
+        bytes.pop();
+        if bytes.ends_with(b"\r") {
+            bytes.pop();
+        }
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| format!("text file `{}` is not valid UTF-8", path.display()))
+}
+
 /// Canonicalize a path, falling back to canonicalizing its nearest existing
 /// ancestor and re-appending the missing tail. This lets not-yet-created output
 /// directories be validated without permitting escapes.
@@ -240,6 +294,37 @@ mod tests {
         // A not-yet-existing file under the root is accepted.
         let future = validate_path("does/not/exist/yet.json", std::slice::from_ref(&root)).unwrap();
         assert!(future.starts_with(&root));
+    }
+
+    #[test]
+    fn read_text_file_reads_only_inside_the_allowed_roots() {
+        let dir = std::env::temp_dir().join(format!("acos-secret-file-{}", std::process::id()));
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("secret.txt");
+        std::fs::write(&file, "hunter2\n").unwrap();
+        let roots = vec![std::fs::canonicalize(&root).unwrap()];
+        assert_eq!(
+            read_text_file(&file.display().to_string(), &roots).unwrap(),
+            "hunter2"
+        );
+        let crlf = root.join("crlf.txt");
+        std::fs::write(&crlf, "hunter2\r\n").unwrap();
+        assert_eq!(
+            read_text_file(&crlf.display().to_string(), &roots).unwrap(),
+            "hunter2"
+        );
+        let two = root.join("two-newlines.txt");
+        std::fs::write(&two, "hunter2\n\n").unwrap();
+        assert_eq!(
+            read_text_file(&two.display().to_string(), &roots).unwrap(),
+            "hunter2\n"
+        );
+        assert!(read_text_file("/etc/hostname", &roots).is_err());
+        assert!(read_text_file(&dir.join("missing.txt").display().to_string(), &roots).is_err());
+        std::fs::write(root.join("binary.txt"), [0xff, 0xfe]).unwrap();
+        assert!(read_text_file(&root.join("binary.txt").display().to_string(), &roots).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

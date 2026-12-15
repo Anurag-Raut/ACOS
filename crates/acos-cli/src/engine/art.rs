@@ -231,6 +231,7 @@ pub struct ArtSession {
     /// VIEW1a: the live-view stream socket the ready line reported
     /// (`docs/LIVE_VIEW.md`); `None` when the launcher could not bind one.
     stream_socket: Option<PathBuf>,
+    recorder: crate::engine::record::SessionRecorder,
     /// Whether this session has an installed `CATEGORY_HOME` activity.
     has_home: Option<bool>,
     /// The newest *bound* frame seen (tree and, when the reply carried one,
@@ -1845,6 +1846,7 @@ impl ArtSession {
             None,
             &[],
             &acos_protocol::LaunchIntent::default(),
+            &[],
         )
     }
 
@@ -1902,6 +1904,7 @@ impl ArtSession {
             session_id,
             services,
             &acos_protocol::LaunchIntent::default(),
+            &[],
         )
     }
 
@@ -1924,6 +1927,7 @@ impl ArtSession {
         session_id: Option<&str>,
         services: &[serde_json::Value],
         intent: &acos_protocol::LaunchIntent,
+        app_files: &[acos_protocol::AppFile],
     ) -> Result<ArtSession, BackendError> {
         Self::start_with_apks_session_and_rn(
             apk,
@@ -1938,6 +1942,7 @@ impl ArtSession {
             services,
             intent,
             None,
+            app_files,
         )
     }
 
@@ -1957,6 +1962,7 @@ impl ArtSession {
         services: &[serde_json::Value],
         intent: &acos_protocol::LaunchIntent,
         rn_debug_http_host: Option<&str>,
+        app_files: &[acos_protocol::AppFile],
     ) -> Result<ArtSession, BackendError> {
         let start = zygote.map(|host| ZygoteStart {
             key: zygote_key_of(apk, insets, animations, extra_apks, theme),
@@ -1977,6 +1983,7 @@ impl ArtSession {
             intent,
             rn_debug_http_host,
             None,
+            app_files,
         )
     }
 
@@ -1994,6 +2001,7 @@ impl ArtSession {
         intent: &acos_protocol::LaunchIntent,
         rn_debug_http_host: Option<&str>,
         reuse_data: Option<&Path>,
+        app_files: &[acos_protocol::AppFile],
     ) -> Result<ArtSession, BackendError> {
         // NET4: every session has an id. `acos serve` supplies its own (the id
         // a client addresses); a one-shot run gets one from this process, which
@@ -2262,6 +2270,29 @@ impl ArtSession {
             (data.path().to_path_buf(), Some(data))
         };
         command.env(acos_art::launch::ENV_APP_DATA_DIR, &app_data);
+        if !app_files.is_empty() {
+            let package = read_apk_package(apk).ok_or_else(|| BackendError::Protocol {
+                code: ErrorCode::InvalidArgument,
+                detail: "app_files: cannot read the APK's package name".to_string(),
+                hint: None,
+                details: Some(serde_json::json!({"field": "app_files"})),
+            })?;
+            acos_art::session_data::create_dir_nofollow(&app_data, &package)
+                .map_err(|error| session_data_error(error, "create app package data", None))?;
+            crate::engine::app_files::seed(&app_data, &package, app_files).map_err(|error| {
+                BackendError::Protocol {
+                    code: ErrorCode::InvalidArgument,
+                    detail: format!("app_files: {error}"),
+                    hint: Some(
+                        "app_files.path is relative to the app's data directory (files, \
+                         shared_prefs, databases, cache, no_backup); app_files.host_path must be \
+                         an existing file under ACOS_ALLOWED_ROOTS."
+                            .to_string(),
+                    ),
+                    details: Some(serde_json::json!({"field": "app_files"})),
+                }
+            })?;
+        }
         // Display geometry. The defaults are the API-34 emulator profile the
         // existing baselines were captured on; `ACOS_ART_*` lets a caller match
         // a *reference device* exactly (1080x2400 @ 400 dpi with a 108 px status
@@ -2538,6 +2569,7 @@ impl ArtSession {
             module_rows: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             boot_image: None,
             stream_socket: None,
+            recorder: Default::default(),
             has_home: None,
             cached: None,
             last_pixel: None,
@@ -2969,6 +3001,14 @@ impl ArtSession {
     #[must_use]
     pub fn stream_socket(&self) -> Option<&Path> {
         self.stream_socket.as_deref()
+    }
+
+    pub fn record_action(&mut self, args: &serde_json::Value) -> Result<serde_json::Value, BackendError> {
+        let stream = self.stream_socket.clone();
+        let artifacts = self.artifacts.clone();
+        let session_id = self.session_id.clone();
+        self.recorder
+            .action(args, stream.as_deref(), &artifacts, &session_id)
     }
 
     /// Whether this session has an installed `CATEGORY_HOME` activity.
@@ -4883,6 +4923,7 @@ impl ArtSession {
     /// Stop the guest and prove its whole process group is gone. Shared by
     /// `close` and `reset` (the latter relaunches in a fresh process).
     fn shutdown(&mut self) -> Result<(), BackendError> {
+        self.recorder.stop_on_close();
         let started = Instant::now();
         if let Some(stdin) = self.stdin.as_mut() {
             let _ = writeln!(stdin, "{}", serde_json::json!({"cmd":"close"}));
@@ -6183,6 +6224,13 @@ impl ArtSession {
         self.diff_requested = requested;
     }
 
+    pub fn type_text_masked(&mut self, text: &str) -> Result<(), BackendError> {
+        self.input_command(
+            serde_json::json!({"cmd":"type_text","text":text,"masked":true}),
+            "input.type_text",
+        )
+    }
+
     /// FB3: whether the current action's reply carries `changes`.
     pub fn diff_requested(&self) -> bool {
         self.diff_requested
@@ -6229,6 +6277,20 @@ impl ArtSession {
             // baseline" rather than a diff against nothing.
             _ => acos_protocol::TreeChanges::none(frames, activity),
         }
+    }
+
+    #[must_use]
+    pub fn tree_changes_summary(&self) -> serde_json::Value {
+        let changes = self.tree_changes();
+        let before = self
+            .diff_baseline
+            .as_ref()
+            .map_or(0, |baseline| acos_protocol::diff::visible_leaf_count(&baseline.tree));
+        let after = self
+            .cached
+            .as_ref()
+            .map_or(0, |frame| acos_protocol::diff::visible_leaf_count(&frame.tree));
+        changes.summary(before, after)
     }
 }
 
@@ -6294,6 +6356,10 @@ impl SessionBackend for ArtSession {
         request: serde_json::Value,
     ) -> Result<serde_json::Value, BackendError> {
         ArtSession::service_op(self, request)
+    }
+
+    fn screen_record(&mut self, request: serde_json::Value) -> Result<serde_json::Value, BackendError> {
+        ArtSession::record_action(self, &request)
     }
 
     /// The live module rows, so a verdict cites the session's final module
@@ -6823,6 +6889,13 @@ impl SessionBackend for ArtSession {
         )
     }
 
+    fn clear_text(&mut self) -> Result<(), BackendError> {
+        self.input_command(
+            serde_json::json!({"cmd":"clear_text"}),
+            "input.clear_text",
+        )
+    }
+
     fn rotate(&mut self, rotation: u8) -> Result<(), BackendError> {
         // ROT4: one display rotation. The host rotates the live WMS display
         // (so the next `relayout` reply carries the rotated frame and
@@ -6883,7 +6956,11 @@ impl SessionBackend for ArtSession {
         if code < 0 {
             return Err(BackendError::unsupported(
                 "input.key",
-                format!("unknown symbolic key {key:?}"),
+                format!(
+                    "unknown symbolic key {key:?}; accepted names: back, home, enter, tab, \
+                     delete, escape, menu, volume_up, volume_down, power, dpad_up, dpad_down, \
+                     dpad_left, dpad_right (or a numeric Android keycode)"
+                ),
             ));
         }
         self.input_command(serde_json::json!({"cmd":"key","code":code}), "input.key")
@@ -7012,6 +7089,7 @@ impl SessionBackend for ArtSession {
                 &self.intent,
                 self.rn_debug_http_host.as_deref(),
                 Some(&data_path),
+                &[],
             ) {
                 Ok(session) => {
                     fresh = Some(session);
@@ -7179,6 +7257,7 @@ pub struct DeferredArtStart {
     pub session_id: Option<String>,
     pub services: Vec<serde_json::Value>,
     pub intent: acos_protocol::LaunchIntent,
+    pub app_files: Vec<acos_protocol::AppFile>,
     pub on_started: Option<Box<dyn FnOnce(&ArtSession) + Send>>,
     /// METRO5: `dev_server: {op: start, debug_http_host: true}` before launch.
     pub rn_debug_http_host: Option<String>,
@@ -7257,6 +7336,7 @@ impl DeferredArtSession {
                 &cfg.services,
                 &cfg.intent,
                 cfg.rn_debug_http_host.as_deref(),
+                &cfg.app_files,
             )?;
             if let Ok(mut meta) = self.meta.lock() {
                 meta.session_id = Some(session.session_id().to_string());
@@ -7538,6 +7618,10 @@ impl SessionBackend for DeferredArtSession {
         self.ensure_started()?.type_text(text)
     }
 
+    fn clear_text(&mut self) -> Result<(), BackendError> {
+        self.ensure_started()?.clear_text()
+    }
+
     fn rotate(&mut self, rotation: u8) -> Result<(), BackendError> {
         self.ensure_started()?.rotate(rotation)
     }
@@ -7548,6 +7632,10 @@ impl SessionBackend for DeferredArtSession {
 
     fn reset(&mut self, scope: ResetScope) -> Result<(), BackendError> {
         self.ensure_started()?.reset(scope)
+    }
+
+    fn screen_record(&mut self, request: serde_json::Value) -> Result<serde_json::Value, BackendError> {
+        self.ensure_started()?.screen_record(request)
     }
 
     fn close(&mut self) -> Result<(), BackendError> {

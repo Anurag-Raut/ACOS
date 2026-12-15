@@ -87,6 +87,29 @@ impl Capabilities {
                 })
             })
             .collect();
+        let ffmpeg = ffmpeg_binary();
+        let mut formats = vec![json!("frames"), json!("apng")];
+        if ffmpeg.is_some() {
+            formats.push(json!("mp4"));
+        }
+        let recording = json!({
+            "available": true,
+            "tool": "acos_record",
+            "actions": ["start", "stop", "status"],
+            "formats": formats,
+            "all_formats": ["frames", "apng", "mp4"],
+            "variable_frame_rate": true,
+            "mp4": {
+                "available": ffmpeg.is_some(),
+                "backend": "ffmpeg",
+                "path": ffmpeg.as_ref().map(|p| p.display().to_string()),
+                "reason": if ffmpeg.is_some() {
+                    Value::Null
+                } else {
+                    json!("ffmpeg is not on PATH; format mp4 is refused with UNSUPPORTED_BACKEND naming ffmpeg")
+                },
+            },
+        });
         json!({
             "binary": self.binary.as_ref().map(|p| p.display().to_string()),
             "version": self.version,
@@ -101,6 +124,8 @@ impl Capabilities {
             // the reason (not installed / `ACOS_GUEST_GLES=off` / override).
             // One implementation: the launcher's own selection rule.
             "gles": gles_json(),
+            "recording": recording,
+            "capture": recording,
         })
     }
 }
@@ -110,6 +135,33 @@ impl Capabilities {
 /// One implementation: the provider contract the launcher itself binds
 /// (`acos-gles-provider`), asked with this server's own resolved guest sysroot.
 /// The MCP server does not link the ART launcher for this.
+fn ffmpeg_binary() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join("ffmpeg");
+        let Ok(metadata) = std::fs::metadata(&candidate) else {
+            continue;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 {
+                return Some(candidate);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if metadata.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 fn gles_json() -> Value {
     let sysroot = crate::paths::sysroot();
     let (provider, detail) = acos_gles_provider::capability_for(sysroot.as_deref());
