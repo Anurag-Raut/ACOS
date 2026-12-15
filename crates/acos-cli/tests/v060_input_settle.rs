@@ -198,6 +198,8 @@ for line in sys.stdin:
                 "pixels_changed": True,
             }
         print(json.dumps(reply), flush=True)
+    elif cmd == "clear_text":
+        print(json.dumps(frame("clear_text", settle=settle, include_tree=True)), flush=True)
     elif cmd == "type_text":
         if os.path.exists(os.path.join(out, "fail_input_unavailable")):
             print(json.dumps({
@@ -739,6 +741,29 @@ fn coordinate_tap_without_inline_tree_refreshes_cached_tree() {
 }
 
 #[test]
+fn bounds_only_tap_resolves_and_taps_the_node_centre() {
+    let daemon = Daemon::start_fake("bounds-only");
+    let mut conn = daemon.connect(120);
+    let b = base("s_bounds");
+    let launch = conn.call("acos_launch", json!({"base": b, "apk": daemon.fake_apk()}));
+    assert_eq!(launch["ok"], json!(true), "{launch:#?}");
+    let before = daemon.guest_requests().len();
+    let tap = conn.call(
+        "acos_tap",
+        json!({"base": b, "bounds": "[400,400][600,560]"}),
+    );
+    assert_eq!(tap["ok"], json!(true), "{tap:#?}");
+    let after = daemon.guest_requests();
+    let request = after[before..]
+        .iter()
+        .find(|request| request["cmd"] == "tap")
+        .expect("a tap reached the guest");
+    assert_eq!(request["x"], json!(500), "{request}");
+    assert_eq!(request["y"], json!(480), "{request}");
+    let _ = conn.call("acos_destroy", json!({"base": b}));
+}
+
+#[test]
 fn unicode_text_dispatches_to_guest_and_surfaces_input_unavailable() {
     let daemon = Daemon::start_fake("unicode-text");
     let mut conn = daemon.connect(120);
@@ -899,6 +924,91 @@ fn unhandled_text_without_focus_is_input_not_handled() {
         assert_eq!(daemon.guest_requests().len(), before);
     }
 
+    let _ = conn.call("acos_destroy", json!({"base": b}));
+}
+
+#[test]
+fn text_clear_and_from_file_reach_the_guest_and_keep_the_secret_out_of_the_reply() {
+    let daemon = Daemon::start_fake("clear-secret");
+    let mut conn = daemon.connect(120);
+    let b = base("s_clear_secret");
+    let launch = conn.call("acos_launch", json!({"base": b, "apk": daemon.fake_apk()}));
+    assert_eq!(launch["ok"], json!(true), "{launch:#?}");
+
+    let clear = conn.call("acos_text", json!({"base": b, "clear": true}));
+    assert_eq!(clear["ok"], json!(true), "{clear:#?}");
+    let requests = daemon.guest_requests();
+    assert!(
+        requests.iter().any(|request| request["cmd"] == "clear_text"),
+        "clear must reach the guest: {requests:#?}"
+    );
+
+    let secret = "correct-horse-battery-staple-9f3";
+    let secret_dir = std::env::current_dir().unwrap().join(".cache");
+    std::fs::create_dir_all(&secret_dir).unwrap();
+    let secret_path = secret_dir.join(format!("v060-secret-{}.txt", std::process::id()));
+    std::fs::write(&secret_path, secret).unwrap();
+    let reply = conn.call(
+        "acos_text",
+        json!({"base": b, "from_file": secret_path.display().to_string()}),
+    );
+    assert_eq!(reply["ok"], json!(true), "{reply:#?}");
+    assert_eq!(reply["result"]["target"]["masked"], json!(true), "{reply:#?}");
+    assert_eq!(
+        reply["result"]["target"]["chars"],
+        json!(secret.chars().count()),
+        "{reply:#?}"
+    );
+    assert!(
+        reply["result"].get("changes").is_none(),
+        "a secret must not return a tree diff: {reply:#?}"
+    );
+    assert!(
+        !reply.to_string().contains(secret),
+        "the reply must not echo the secret: {reply:#?}"
+    );
+
+    let artifacts = launch["result"]["artifacts_dir"]
+        .as_str()
+        .expect("launch artifacts dir");
+    fn scan(dir: &Path, secret: &str, hits: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                scan(&path, secret, hits);
+            } else if let Ok(bytes) = std::fs::read(&path) {
+                if bytes
+                    .windows(secret.len())
+                    .any(|window| window == secret.as_bytes())
+                {
+                    hits.push(path);
+                }
+            }
+        }
+    }
+    let mut hits = Vec::new();
+    scan(Path::new(artifacts), secret, &mut hits);
+    assert!(
+        hits.is_empty(),
+        "the secret leaked into session artifacts: {hits:?}"
+    );
+    let log_path = Path::new(artifacts).join("logs/logcat.txt");
+    if log_path.exists() {
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(!log.contains(secret), "the secret leaked into the log: {log}");
+    }
+
+    let outside = conn.call(
+        "acos_text",
+        json!({"base": b, "from_file": "/etc/hostname"}),
+    );
+    assert_eq!(outside["ok"], json!(false), "{outside:#?}");
+    assert_eq!(outside["error"]["code"], json!("UNSAFE_PATH"), "{outside:#?}");
+
+    let _ = std::fs::remove_file(&secret_path);
     let _ = conn.call("acos_destroy", json!({"base": b}));
 }
 

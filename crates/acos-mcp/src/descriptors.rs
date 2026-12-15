@@ -877,6 +877,7 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                 "content_desc": {"type": "string", "description": "Node `content_desc` to tap (exact). Prefer it for React Native `accessibilityLabel`s; takes precedence over `text`."},
                 "id": {"type": "string", "description": "Node `resource_id` (or bare local name) to tap; takes precedence over content_desc/text and x/y."},
                 "index": {"type": "integer", "minimum": 0, "description": "Pick the Nth match of the other fields, document order. Use it only when the same label is legitimately repeated."},
+                "bounds": {"type": "string", "description": "Exact screen bounds in the uiautomator form `[left,top][right,bottom]` (pixels). Use it to name one of several nodes that share a label."},
                 "testID": {"type": "string", "description": "React Native testID to tap (resolves to the nearest clickable ancestor); used when `id` and `text` are absent."},
                 "settle": {
                     "type": "string", "enum": ["fast", "strict", "content"],
@@ -906,13 +907,14 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
         ),
         "acos_key" => (
             "Press a key in the held session. `code` is an Android key code (4=BACK, 66=ENTER, \
-             3=HOME) or a name (`back`, `home`, `enter`, `menu`, `tab`, `escape`, `delete`). \
-             HOME needs the guest launcher attached at launch (`services: [{\"id\":\"system.launcher\",\
-             \"profile\":\"real\"}]`); without it HOME returns UNSUPPORTED_ANDROID_API / \
-             HOME_UNAVAILABLE. APP_SWITCH (187, recents) returns UNSUPPORTED_ANDROID_API \
-             (`recents not implemented`). Returns `changes` (the settled tree diff of the key) \
-             by default. Common errors: ELEMENT_NOT_FOUND with `details.kind=NoFocusedWindow` \
-             (launch/observe first).",
+             3=HOME) or a name (`back`, `home`, `enter`, `menu`, `tab`, `escape`, `delete`, \
+             `volume_up`, `volume_down`, `power`, `dpad_up`, `dpad_down`, `dpad_left`, \
+             `dpad_right`). HOME needs the guest launcher attached at launch (`services: \
+             [{\"id\":\"system.launcher\",\"profile\":\"real\"}]`); without it HOME returns \
+             UNSUPPORTED_ANDROID_API / HOME_UNAVAILABLE. APP_SWITCH (187, recents) returns \
+             UNSUPPORTED_ANDROID_API (`recents not implemented`). Returns `changes` (the settled \
+             tree diff of the key) by default. Common errors: ELEMENT_NOT_FOUND with \
+             `details.kind=NoFocusedWindow` (launch/observe first).",
             with_base(json!({
                 "diff": {
                     "type": "boolean",
@@ -967,8 +969,13 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              null` and a hint to tap the field first instead of passing with nothing typed. Common \
              errors: INPUT_NOT_HANDLED (no focused field), UNSUPPORTED_BACKEND when a character \
              cannot be represented on the key-event fallback, TIMEOUT when the screen never settles. \
-             Composing text and IME actions are not modelled. Returns `changes` (the settled tree \
-             diff of the typing) by default; `diff:false` turns it off.",
+             Composing text and IME actions are not modelled. `clear: true` selects the focused \
+             field's whole text and deletes it through the InputConnection before typing \
+             (`text` is optional then, so clear-only is allowed). `from_file` reads the text from \
+             a file under `ACOS_ALLOWED_ROOTS`; its contents are never echoed in the reply, the \
+             logs or the artifacts, and the reply reports only `chars` and `masked: true`. \
+             Returns `changes` (the settled tree diff of the typing) by default; `diff:false` \
+             turns it off.",
             with_base(json!({
                 "diff": {
                     "type": "boolean",
@@ -994,6 +1001,8 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                 },
                 "settle_timeout_ms": settle_timeout_property(),
                 "mask": {"type": "boolean", "description": "Withhold the typed text from the reply (`target.text_masked`, `target.chars`). Use it for a secret whose field the tree does not report as focused. Without it, a focused non-password field is echoed and any other target is masked."},
+                "clear": {"type": "boolean", "description": "Select the focused field's whole text and delete it through the InputConnection before typing. `text` may be omitted (clear only) or given (replace). Needs an editable focused field; otherwise the call fails instead of claiming a clear."},
+                "from_file": {"type": "string", "description": "Read the text from this file under ACOS_ALLOWED_ROOTS instead of `text`; one trailing newline (`\\n` or `\\r\\n`) is stripped. The secret never appears in the reply, logs or artifacts: only `chars` and `masked: true` are reported. Mutually exclusive with `text` and `clear`."},
                 "expect_change": {
                     "type": "boolean",
                     "description": "SE1: opt-in verification of the action's effect. After the \
