@@ -166,6 +166,26 @@ versionName `1.0`, minSdk `26`, targetSdk `34`, one launcher activity
 `.MainActivity`, permission `android.permission.INTERNET`, label
 `Form Validation`.
 
+## prefs-seed
+
+`dev.acos.fixtures.prefsseed` — one `TextView` (`id/tally`) that reads the
+`gaten_lookup_tally` `SharedPreferences` (`key: tally`) at create time.
+
+Expected observable behaviour:
+
+1. `id/tally` shows **`Tally: <value>`** when the preference exists, and
+   **`Tally: none`** when it is absent.
+2. Tag **`AcosPrefs`** logs `tally=<value>` (or `tally=none`).
+3. `scenarios/prefs-seed.yaml` seeds
+   `shared_prefs/gaten_lookup_tally.xml` from
+   `fixtures/app-files/gaten_lookup_tally.xml` through `launch.app_files`, so
+   the app's first read sees `Tally: 7`; `acos_files` pushes/pulls the same
+   file on a live session.
+
+Manifest facts: package `dev.acos.fixtures.prefsseed`, versionCode `1`,
+versionName `1.0`, minSdk `26`, targetSdk `34`, one launcher activity
+`.MainActivity`, label `Prefs Seed`.
+
 ## Device verification status
 
 `tools/build/build-apps.sh` runs `apksigner verify` and `aapt2 dump badging`

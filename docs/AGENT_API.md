@@ -252,6 +252,13 @@ it.
 | `data` | clear app data/caches | `data_cleared:true` |
 | `all` | everything the session owns | destroy/recreate semantics |
 
+The CLI `acos session reset` defaults to `task`; the raw daemon `acos_reset`
+keeps the 0.7 compatibility default `all` only when `scope` is omitted. An
+explicit `scope: null` or any non-enum value is `INVALID_ARGUMENT` before token
+rotation or teardown. v0.8.0 migration: clean-state automation must pass
+`--scope all` (or `scope: "all"`). Legacy Flutter/RN sessions accept only `all`;
+the CLI default returns an error naming `--scope all`.
+
 `destroy` is idempotent: destroying an absent session returns
 `destroyed:false, already_absent:true` (or `SESSION_NOT_FOUND` if the engine
 cannot distinguish). After destroy, the session id is invalid everywhere.
@@ -418,7 +425,9 @@ Common errors: `SESSION_NOT_FOUND`, `NO_DISPLAY`, `NO_TEXT`, `NO_FRESH_FRAME`,
 
 ### 8.5 `capture`
 
-Capture a fresh frame.
+Capture a fresh frame. The scenario `capture` step accepts `settle: strict|content`
+and `settle_timeout_ms`; `content` explicitly takes a content-stable observation
+whose pixels may still be animating.
 
 ```json
 {"base": {"request_id": "req_5", "session_id": "s_views", "frame_seq": 4}, "format": "png", "fresh": true, "after_seq": 4, "after_cause": "req_4", "output": "frames/5.png"}
@@ -433,7 +442,8 @@ Common errors: `NO_FRESH_FRAME` (retry/wait), `NO_DISPLAY`, `SESSION_NOT_FOUND`.
 ### 8.6 `action`
 
 One input action: `tap`, `long_press`, `swipe`, `type`, `key`, `back`, `rotate`,
-`wait`.
+`wait`. `long_press` holds the pointer at the selector or `x`/`y` for
+`duration_ms` (default 600) before lifting.
 
 ```json
 {"base": {"request_id": "req_6", "session_id": "s_views"}, "action": {"kind": "tap", "selector": {"id": "btn"}}}
@@ -446,7 +456,7 @@ One input action: `tap`, `long_press`, `swipe`, `type`, `key`, `back`, `rotate`,
 Other action shapes:
 
 ```json
-{"kind": "type", "selector": {"id": "input"}, "text": "World", "clear": false}
+{"kind": "type", "text": "World"}
 {"kind": "key", "key": "enter"}
 {"kind": "swipe", "from": {"x": 540, "y": 1800}, "to": {"x": 540, "y": 600}, "duration_ms": 300}
 {"kind": "rotate", "orientation": "landscape"}
@@ -536,7 +546,7 @@ Every input reply carries a `settle` object (also copied into
 | `ack_ms` | publish → this gesture's own `FINISHED` acknowledgment. Focus/touch-mode acks queued at window attach are drained and discarded, never counted |
 | `first_change_ms` | publish → the first tree-probe sample that differs from the pre-action baseline (`null` when no change was seen / no baseline) |
 | `frame_ms` | publish → the C1 store the reply's frame is bound to (`null` when none) |
-| `state_changed` | in `fast` mode, the guest's tree-change verdict (`false` after a fallback); `null` in `strict`, where the host's pixel+tree comparison in `state_changed` on the input result is authoritative |
+| `state_changed` | in `fast` mode, the guest's tree-change verdict (`false` after a fallback); `null` in `strict` and `content`, where the host's comparison in `state_changed` on the input result is authoritative (strict: pixel md5 **and** full tree signature changed; content: content signature changed, ignoring animated bounds and pixels) |
 | `bound` | `state-commit` / `quiet-fallback` (fast), `strict-event` (the only strict rule since P12), or `timeout` |
 
 An input verb can also return the tree in the same round trip:
@@ -569,10 +579,14 @@ traversal is issued. `observe.png:true` is rejected on an input verb: use
 Every step and reply states the rule it used: `settle: {mode, settled,
 waited_ms, reason}`. Acknowledgement is not success: a fast reply with `ack_ms`
 is still only a delivered input; the state change is whatever
-`settle.state_changed` (fast) or the host pixel+tree comparison (strict)
-actually measured. A settle that timed out is never a pass: the scenario step is
+`settle.state_changed` (fast) or the host comparison (strict: pixels + full
+tree; content: content signature only, so animated bounds/pixels are not a
+change, and a missing pre-action baseline never claims a change) actually
+measured. A settle that timed out is never a pass: the scenario step is
 `status: timeout` (error class `infra_timeout`) and a live-channel input reply is
-`status: timeout` with `details.reason: "settle_timeout"`.
+`status: timeout` with `details.reason: "settle_timeout"`, plus
+`details.handled`, `details.state_changed`, `details.first_change_ms` and
+`details.acks` (also under `details.delivery`).
 
 ### 8.6.2 Tree-only observations and `settle` on the tree verb (P3b)
 
@@ -714,8 +728,9 @@ independent ways out, cheapest first:
 3. **`strict` + `settle_timeout_ms`** when you want the strongest observation
    but a bounded wait. `settle_timeout_ms` is accepted by `acos_launch`,
    `acos_reset`, `acos_observe_tree`, `acos_observe`, `acos_tap`, `acos_text`,
-   `acos_key` and `acos_action` (and `split` equivalents), by scenario steps
-   (`tap`/`type`/`key`/`launch`/`reset`), and by the CLI as
+   `acos_key`, `acos_swipe` and `acos_action` (and `split` equivalents), by
+   scenario steps (`tap`/`long_press`/`swipe`/`type`/`key`/`capture`/`launch`/`reset`),
+   and by the CLI as
    `--settle-timeout-ms`. Default: the engine's long-standing deadline, so
    existing callers are unchanged. On expiry the reply is still a real
    observation: `ok:true`, the latest `tree`, the latest frame identity,
@@ -788,7 +803,7 @@ Where it is accepted:
 |---|---|
 | scenario `tap` / `type` / `key` | yes — the action is delivered, then its tree content is proven stable |
 | scenario `launch` | yes — the first tree is bound by the content rule, and its frame is **not** pixel evidence |
-| serve/MCP `acos_observe`, `acos_observe_tree`, `acos_launch`, `acos_reset` | yes (tree-only; `pixels:true` with `content` is refused like `fast`) |
+| serve/MCP `acos_observe`, `acos_observe_tree`, `acos_launch` | yes (tree-only; `pixels:true` with `content` is refused like `fast`); `acos_reset` takes only `strict` or `fast` |
 | serve/MCP `acos_tap`, `acos_text`, `acos_key`, `acos_action` | yes |
 | `acos_assert` | no argument needed: an assertion after a content step evaluates the **content-settled bound tree** (no strict re-traversal, which would only time out) |
 | scenario `assert_screenshot` / `assert_region` (pixel/frame claims) | **never** — a pixel assertion bound only by content settle fails closed, see below |
@@ -981,8 +996,9 @@ Pass `next_seq` as `since_seq` on the next call. Common errors:
 `acos_launch` — see §8.6.3. The reply also carries the relaunched app's `tree`
 and the `settle` object.
 
-Common errors: `SESSION_NOT_FOUND`, `ISOLATION_UNSATISFIED` (asked to clear data
-on a shared task).
+Common errors: `SESSION_NOT_FOUND`, `INVALID_ARGUMENT` (unknown/unsupported or
+explicit `null` scope), `ISOLATION_UNSATISFIED` (asked to clear data on a shared
+task).
 
 ### 8.10 `profile`
 
@@ -1095,9 +1111,10 @@ A step is a **one-key map**. Valid keys:
 
 | step key | payload |
 |---|---|
-| `launch` | `activity` / `intent_action` / `data` / `extras` / `clear_state` |
+| `launch` | `activity` / `intent_action` / `data` / `extras` / `clear_state` / `app_files[]` (`path` data-relative, `host_path` under the allowed roots) |
 | `wait_for` | `selector`, `timeout_ms`, `require_visible` |
 | `tap` | `selector` or `x`+`y`, optional `timeout_ms`, `settle`, `settle_timeout_ms`, `expect_change` |
+| `long_press` | `selector` or `x`+`y`, `duration_ms` (default 600), `settle`, `settle_timeout_ms`, `expect_change` |
 | `type` | optional `selector`, `text`, `clear`, `settle`, `settle_timeout_ms`, `expect_change` |
 | `key` | `key` (`back`, `home`, `enter`, `tab`, `delete`, `escape`, `volume_up`, `volume_down`, `power`, `menu`, `dpad_*`), `settle`, `settle_timeout_ms`, `expect_change` |
 | `back` | `{}` or `{expect_change: true}` |
@@ -1109,13 +1126,13 @@ A step is a **one-key map**. Valid keys:
 | `assert_no_crash` | optional `since_seq` |
 | `assert_screenshot` | `baseline`, `tolerance` (0..1), `region_masks` (display pixels) |
 | `assert_region` | `x`, `y`, `w`, `h` (**display pixels**), plus `equals_png` / `hash` / `min_distinct_colors` / `max_distinct_colors` |
-| `capture` | `name`, `format: png\|raw`, `fresh` |
+| `capture` | `name`, `format: png\|raw`, `fresh`, `settle`, `settle_timeout_ms` |
 | `reset` | `scope: task\|app\|data\|all` |
 | `set_network` | `offline`, `rules[]` (`method`,`url`,`status`,`headers`,`body`,`delay_ms`,`times`) |
 | `set_permission` | `permission`, `state: grant\|deny\|revoke\|reset` |
 | `set_locale` | `locale` (`en-US`, `pt_BR`) |
 | `set_density` | `density_dpi` (72..1000) |
-| `set_theme` | `theme: light\|dark\|system` |
+| `set_theme` | `theme: light\|dark` (ART; live uiMode change across non-finishing activities) or `system` (refused) |
 | `set_time` | `timestamp` (RFC 3339 UTC), optional `timezone` |
 | `call_activity_method` | optional — only debuggable/source-owned builds with an injected hook |
 
@@ -1140,6 +1157,19 @@ selector:
 Matching is case-sensitive. Regexes are unanchored Rust `Regex::is_match`
 (anchor explicitly with `^`/`$`). Document order is pre-order depth-first. An
 empty selector is invalid. `bounds` are `[left, top, right, bottom]` pixels.
+
+### 9.1.1 Occlusion and visibility assertions (v0.8.0)
+
+`assert_not_visible` and `assert_state {visible: false}` are checks about
+invisibility, but a visible match always wins: they check all user-visible,
+non-occluded nodes matching the selector first and fail if any match is visible,
+even when an earlier match is occluded. Only when no visible match exists do they
+pass on an invisible or occluded node. When a passing result is about an
+occluded node its `actual` includes `"occluded": true` and the message says the
+node is occluded, never that it is absent. Every other selector step
+(`assert_visible`, `assert_text`, `wait_for`, `tap`) matches user-visible,
+non-occluded nodes only; a selector matching only an occluded node fails with
+`ELEMENT_OFFSCREEN`.
 
 ### 9.2 Validation
 
@@ -1691,7 +1721,7 @@ succeed. It never means the result is a pass.
 | `RESOURCE_LIMIT` | `yes` | A declared budget (memory/CPU/wall) was exhausted. Raise it explicitly or reduce the workload; report the measured value. |
 | `INVALID_SCENARIO` | `no` | Read every error path in the validation result and fix the YAML. Do not edit the runtime to accept an invalid scenario. |
 | `INVALID_ARGUMENT` | `no` | Fix the named request argument. Read error.details for the field and accepted values. |
-| `UNSAFE_PATH` | `no` | Use a path inside the workspace/artifacts directory. Absolute paths, `..` and symlink escapes are rejected. |
+| `UNSAFE_PATH` | `no` | Use a path inside one of the allowed roots named in `error.details.allowed_roots`. Absolute paths outside them, `..` and symlink escapes are rejected. |
 | `ARTIFACTS_INVALID` | `no` | The artifacts directory contradicts its verdict. Re-run verify; never accept a pass without frame/tree/step evidence. |
 | `RENDER_BAD_HANDLE` | `no` | Do not reuse released render handles; re-observe and retry. |
 | `RENDER_FONT_NOT_FOUND` | `no` | Install/point at a font that supports the required script; rerun rendering. |
@@ -1980,6 +2010,8 @@ time and checks that the matching **capability** is switched on first:
 | `reset` | `reset` | `reset` |
 | `environment` | `set_network`, `set_permission`, `set_locale`, `set_density`, `set_theme`, `set_time` | `configure` |
 
+On the ART backend `environment` is enabled for `set_theme` (`light`/`dark`); the other `EnvironmentChange` steps still return `UNSUPPORTED_BACKEND`. Live theme changes update every non-finishing activity in the process: `android:configChanges="uiMode"` activities receive `onConfigurationChanged`, others are relaunched with state restored. `UiModeManager.setNightMode()` through Binder updates manager and WMS state but does not push a configuration change to already-running activities; drive live delivery through `service_ctl: {module: ui, op: set_theme}` / `acos_service_ctl` or `set_theme`. When `webview` is attached and dark is requested, the verdict carries `webview_css_color_scheme: "unchanged"` and a `fidelity_note` because Chromium `prefers-color-scheme` is not changed.
+
 A method that is not implemented returns `BackendError::Unsupported`; the
 executor turns that into `status: unsupported`, code `UNSUPPORTED_BACKEND`, with
 the exact capability in `error.details.capability` and the backend/step in
@@ -2182,9 +2214,12 @@ thing that makes `observe` a pass:
   written PNG path and byte count. The pixels come from the frame the guest
   actually produced; the CLI does not paint a placeholder.
 * `--tree`/`--text` walk the live framework `View` hierarchy of the session VM
-  (`WindowManagerGlobal` → `ViewRootImpl`/`mViews` → `ViewGroup.getChildAt`) and
+  (`WindowManagerGlobal` → `ViewRootImpl`/`mViews` → `ViewGroup.getChildAt`,
+  skipping a `getChildAt` result whose parent chain does not include that view
+  group, such as a React Native `ReactModalHostView` forwarding its dialog
+  content from another window) and
   return `result.tree` with `nodes` (`id`, `class`, `resource_id`, `text`,
-  `content_desc`, `bounds`, `visible_bounds`, `visible`, `enabled`, `focused`,
+  `content_desc`, `bounds`, `visible_bounds`, `visible`, `occluded`, `enabled`, `focused`,
   `clickable`, `scrollable`, `checked`, `package`, `children`), `result.windows`
   and `result.truncated`; `--text` adds the flat `result.text` rendering. No
   screenshot is required or taken. `bounds` are the framework's own
@@ -2201,6 +2236,14 @@ thing that makes `observe` a pass:
   diagnostics); a selector that matches only an invisible node fails with
   `ELEMENT_OFFSCREEN` naming its bounds, and a tap lands on the centre of the
   node's `visible_bounds`, never outside it.
+  A node fully covered by a later-drawn opaque sibling subtree carries
+  `occluded: true` and is excluded from the compact tree, selectors and
+  content-settle hashing; `tree.occluded_hidden` reports the raw occluded node
+  count (including when `include_occluded: true` returns those nodes flagged in
+  the compact tree). Occlusion is conservative: only provably rectangular-opaque
+  drawables (exact `ColorDrawable`, rectangular opaque `GradientDrawable`,
+  rectangular `LayerDrawable`/RN composite with a provably opaque full-bounds
+  layer), alpha-1 animation-free ancestors and full-bounds containment count.
   Before the app adds a root window this is `status: unsupported`,
   `error.code: UNSUPPORTED_BACKEND`, `error.details.reason: "not_ready"`
   (`no_view_hierarchy_api` when the boot classpath lacks the root list), so an
@@ -2241,11 +2284,36 @@ lifecycle order is visible). An empty buffer is a valid `pass` with
 ### 18.5 `acos session status|reset|close [--json]`
 
 * `status` → `pass`, `result.{launched,package,apk,stage_reached,published_frames,live}`.
-* `reset` → `pass`, recreates the task state (`state_reset: true`). The
-  in-process guest VFS and log sink are process-global, so `data_cleared` is
-  honestly `false` until the per-session VFS lands.
+* `reset` → `pass`, recreates the task state (`state_reset: true`).
+  `acos session reset` defaults to `--scope task` (app data preserved,
+  `data_cleared:false`); pass `--scope app|data|all` for clean state (v0.8.0
+  migration: existing clean-state automation must use `--scope all`).
+  `--keep-data` is an alias for `--scope task`. The in-process guest VFS and
+  log sink are process-global, so `data_cleared` is honestly `false` until the
+  per-session VFS lands.
 * `close` → `pass`, idempotent (`destroyed: true`, `already_absent: false`).
   The CLI's session is process-local; closing it ends the command.
+
+### 18.5b `acos session record start|stop|status` and MCP `acos_record`
+
+`acos session record start [--max-fps N] [--scale F] [--format frames|apng|mp4]
+[--max-duration-ms N] [--max-frames N] [--max-bytes N]`, `stop` and `status`
+drive a live session's recorder through the daemon; the MCP tool `acos_record`
+takes the same `action` and optional fields. One recording per session; output
+is timestamped PNG frames plus `manifest.json` under the session artifacts,
+with optional pure-Rust APNG and ffmpeg-backed variable-frame-rate MP4 (absent
+ffmpeg is a structured `UNSUPPORTED_BACKEND` naming ffmpeg). Replies report
+`frames`, `dropped`, `duration_ms`, actual `fps`, `variable_frame_rate: true`
+and `stop_reason`, plus paths. Resource limits `max_duration_ms` (default and
+hard cap 120000), `max_frames` (default and hard cap 3600) and `max_bytes`
+(default and hard cap 256 MiB) stop a recording automatically; larger values
+are `INVALID_ARGUMENT`. `dropped` counts observed C1 `frame_seq` gaps between
+recorded frames (drops after the last received frame are not observable from
+the stream). `start` waits for the initial frame; `stop` drains pending frames.
+A scenario `record: stop` fails on zero frames and supports
+`expect: {min_frames: N, min_duration_ms: M}` lower bounds with the JSON subset.
+APNG requires one frame size; a size change returns a structured error while the
+PNG frames and manifest are kept.
 
 ### 18.6 MCP tools (in-process sessions)
 
@@ -2263,9 +2331,11 @@ tools hold their state across `tools/call` requests:
 | `acos_key` | — | `{code}` |
 | `acos_swipe` | — | `{from,to,duration_ms}` |
 | `acos_logs` | — | guest log buffer |
+| `acos_files` | — | `push`/`pull`/`ls`/`rm`/`read` inside the app's private data directory |
 | `acos_status` | — | launched/stage/frames |
 | `acos_reset` | `reset` | recreate task state |
 | `acos_destroy` | `destroy` | drop the session |
+| `acos_record` | — | screen recording start/stop/status (off the live-view stream) |
 
 Sessions are created lazily: an `observe`/`status`/`logs`/`action` on an unknown
 `base.session_id` creates a fresh un-launched session (so `observe` returns

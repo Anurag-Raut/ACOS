@@ -105,6 +105,15 @@ fn locate_including_invisible<'a>(
     locate(observation, &probe)
 }
 
+fn locate_user_visible<'a>(
+    observation: &'a SessionObservation,
+    selector: &acos_protocol::Selector,
+) -> Option<(usize, &'a UiNode)> {
+    let mut probe = selector.clone();
+    probe.include_invisible = false;
+    locate(observation, &probe)
+}
+
 /// The failure for a selector that matched only nodes the user cannot see.
 ///
 /// This is the class of false pass GR2 W4 measured: the pager's warm-mounted
@@ -328,7 +337,7 @@ pub fn eval_visible(
         );
     };
     let matched = vec![node.id.clone()];
-    if !node.visible {
+    if !node.visible || node.occluded {
         return Evaluated::fail(
             "visible",
             matched,
@@ -385,24 +394,10 @@ pub fn eval_not_visible(
     assertion: &VisibilityAssertion,
     observation: &SessionObservation,
 ) -> Evaluated {
-    // `not_visible` is a check *about* invisibility, so it must be able to see
-    // the invisible node it is asserting about (otherwise every off-screen node
-    // would trivially "pass" as "absent", which is the same lie in reverse).
-    let Some((index, node)) = locate_including_invisible(observation, &assertion.selector) else {
-        // Absent is the expected state.
-        return Evaluated::pass(
-            "not_visible",
-            Vec::new(),
-            Some("node absent".to_string()),
-            json!({"selector": assertion.selector, "visible": false}),
-            json!({"present": false, "visible": Value::Null}),
-        );
-    };
-    let matched = vec![node.id.clone()];
-    if node.visible {
+    if let Some((index, node)) = locate_user_visible(observation, &assertion.selector) {
         return Evaluated::fail(
             "not_visible",
-            matched,
+            vec![node.id.clone()],
             AssertionDiff {
                 expected: json!(false),
                 actual: json!(true),
@@ -415,23 +410,48 @@ pub fn eval_not_visible(
             },
         );
     }
-    Evaluated::pass(
-        "not_visible",
-        matched,
-        Some(format!(
+    let Some((index, node)) = locate_including_invisible(observation, &assertion.selector) else {
+        return Evaluated::pass(
+            "not_visible",
+            Vec::new(),
+            Some("node absent".to_string()),
+            json!({"selector": assertion.selector, "visible": false}),
+            json!({"present": false, "visible": Value::Null}),
+        );
+    };
+    let matched = vec![node.id.clone()];
+    let user_visible = node.visible && !node.occluded;
+    let detail = if node.occluded {
+        format!(
+            "node is present in the tree but occluded (covered by a later-drawn opaque sibling; bounds {}, visible_bounds {})",
+            node.bounds,
+            node.visible_bounds
+                .map_or_else(|| "<none>".to_string(), |b| b.to_string())
+        )
+    } else {
+        format!(
             "node is present in the tree but not visible to the user (bounds {}, visible_bounds {})",
             node.bounds,
             node.visible_bounds
                 .map_or_else(|| "<none>".to_string(), |b| b.to_string())
-        )),
+        )
+    };
+    let mut actual = json!({
+        "node": node.id,
+        "present": true,
+        "visible": user_visible,
+        "bounds": node.bounds,
+        "visible_bounds": node.visible_bounds,
+    });
+    if node.occluded {
+        actual["occluded"] = json!(true);
+    }
+    Evaluated::pass(
+        "not_visible",
+        matched,
+        Some(detail),
         json!({"selector": assertion.selector, "visible": false, "bounds": assertion.bounds}),
-        json!({
-            "node": node.id,
-            "present": true,
-            "visible": node.visible,
-            "bounds": node.bounds,
-            "visible_bounds": node.visible_bounds,
-        }),
+        actual,
     )
 }
 
@@ -545,10 +565,9 @@ pub fn eval_windows(
 
 /// Evaluate a `state` assertion (all specified flags must match).
 pub fn eval_state(assertion: &StateAssertion, observation: &SessionObservation) -> Evaluated {
-    // A state check about an explicitly invisible node (`visible: false`) must
-    // be able to reach it; every other state check matches visible nodes only.
     let located = if assertion.visible == Some(false) {
-        locate_including_invisible(observation, &assertion.selector)
+        locate_user_visible(observation, &assertion.selector)
+            .or_else(|| locate_including_invisible(observation, &assertion.selector))
     } else {
         locate(observation, &assertion.selector)
     };
@@ -566,8 +585,9 @@ pub fn eval_state(assertion: &StateAssertion, observation: &SessionObservation) 
         );
     };
     let matched = vec![node.id.clone()];
+    let user_visible = node.visible && !node.occluded;
     let checks: [(&str, Option<bool>, bool); 7] = [
-        ("visible", assertion.visible, node.visible),
+        ("visible", assertion.visible, user_visible),
         ("enabled", assertion.enabled, node.enabled),
         ("focused", assertion.focused, node.focused),
         ("clickable", assertion.clickable, node.clickable),
@@ -595,10 +615,33 @@ pub fn eval_state(assertion: &StateAssertion, observation: &SessionObservation) 
             }
         }
     }
+    let detail = if node.occluded {
+        Some(format!(
+            "node is present in the tree but occluded (covered by a later-drawn opaque sibling; bounds {}, visible_bounds {})",
+            node.bounds,
+            node.visible_bounds
+                .map_or_else(|| "<none>".to_string(), |b| b.to_string())
+        ))
+    } else {
+        None
+    };
+    let mut actual = json!({
+        "node": node.id,
+        "visible": user_visible,
+        "enabled": node.enabled,
+        "focused": node.focused,
+        "clickable": node.clickable,
+        "scrollable": node.scrollable,
+        "checked": node.checked,
+        "selected": node.selected,
+    });
+    if node.occluded {
+        actual["occluded"] = json!(true);
+    }
     Evaluated::pass(
         "state",
         matched,
-        None,
+        detail,
         json!({
             "selector": assertion.selector,
             "visible": assertion.visible,
@@ -609,16 +652,7 @@ pub fn eval_state(assertion: &StateAssertion, observation: &SessionObservation) 
             "checked": assertion.checked,
             "selected": assertion.selected,
         }),
-        json!({
-            "node": node.id,
-            "visible": node.visible,
-            "enabled": node.enabled,
-            "focused": node.focused,
-            "clickable": node.clickable,
-            "scrollable": node.scrollable,
-            "checked": node.checked,
-            "selected": node.selected,
-        }),
+        actual,
     )
 }
 
@@ -778,6 +812,10 @@ mod tests {
     use acos_protocol::events::LogLevel;
     use acos_protocol::ui::{Bounds, Selector, TextMatch, UiNode, UiTree};
     use acos_protocol::FrameMeta;
+
+    fn frame() -> FrameMeta {
+        FrameMeta::new(1, "2026-11-10T13:51:14.000Z", "req:launch:0", 1080, 2400, 420, "abc", true)
+    }
 
     fn observation() -> SessionObservation {
         let result = UiNode::new(
@@ -1133,6 +1171,134 @@ mod tests {
             .tree
             .find_one(&Selector::by_text("Hidden"))
             .is_none());
+    }
+
+    fn stacked_close_observation() -> SessionObservation {
+        let mut covered = UiNode::new("n1", "android.widget.TextView", Bounds::new(0, 0, 100, 40))
+            .with_text("Close");
+        covered.visible = true;
+        covered.occluded = true;
+        let visible = UiNode::new("n2", "android.widget.TextView", Bounds::new(0, 100, 100, 140))
+            .with_text("Close");
+        let tree = UiTree::new(
+            frame(),
+            "pkg",
+            vec![covered, visible],
+        );
+        SessionObservation {
+            session_id: "s_test".to_string(),
+            package: "pkg".to_string(),
+            frame: frame(),
+            tree,
+            screenshot_png: None,
+            crashed: None,
+            input: None,
+            settle: None,
+        }
+    }
+
+    #[test]
+    fn assert_not_visible_fails_when_a_visible_match_sits_above_an_occluded_one() {
+        let evaluated = eval_not_visible(
+            &VisibilityAssertion {
+                selector: Selector::by_text("Close"),
+                bounds: None,
+                timeout_ms: None,
+                settle: None,
+            },
+            &stacked_close_observation(),
+        );
+        assert!(!evaluated.result.passed);
+        assert_eq!(
+            evaluated.error.as_ref().unwrap().code(),
+            ErrorCode::AssertionFailed
+        );
+        assert_eq!(evaluated.result.matched_node_ids, vec!["n2".to_string()]);
+    }
+
+    #[test]
+    fn assert_state_visible_false_fails_when_a_visible_match_sits_above_an_occluded_one() {
+        let evaluated = eval_state(
+            &StateAssertion {
+                selector: Selector::by_text("Close"),
+                visible: Some(false),
+                enabled: None,
+                focused: None,
+                clickable: None,
+                scrollable: None,
+                checked: None,
+                selected: None,
+                timeout_ms: None,
+                settle: None,
+            },
+            &stacked_close_observation(),
+        );
+        assert!(!evaluated.result.passed);
+        assert_eq!(
+            evaluated.error.as_ref().unwrap().code(),
+            ErrorCode::AssertionFailed
+        );
+        assert_eq!(evaluated.result.matched_node_ids, vec!["n2".to_string()]);
+    }
+
+    #[test]
+    fn passing_not_visible_and_state_on_an_occluded_node_report_occluded() {
+        let mut covered = UiNode::new("n1", "android.widget.TextView", Bounds::new(0, 0, 100, 40))
+            .with_text("Close");
+        covered.visible = true;
+        covered.occluded = true;
+        let tree = UiTree::new(frame(), "pkg", vec![covered]);
+        let observation = SessionObservation {
+            session_id: "s_test".to_string(),
+            package: "pkg".to_string(),
+            frame: frame(),
+            tree,
+            screenshot_png: None,
+            crashed: None,
+            input: None,
+            settle: None,
+        };
+        let not_visible = eval_not_visible(
+            &VisibilityAssertion {
+                selector: Selector::by_text("Close"),
+                bounds: None,
+                timeout_ms: None,
+                settle: None,
+            },
+            &observation,
+        );
+        assert!(not_visible.result.passed);
+        assert_eq!(not_visible.result.actual.as_ref().unwrap()["occluded"], true);
+        assert!(not_visible
+            .result
+            .message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("occluded"));
+
+        let state = eval_state(
+            &StateAssertion {
+                selector: Selector::by_text("Close"),
+                visible: Some(false),
+                enabled: None,
+                focused: None,
+                clickable: None,
+                scrollable: None,
+                checked: None,
+                selected: None,
+                timeout_ms: None,
+                settle: None,
+            },
+            &observation,
+        );
+        assert!(state.result.passed);
+        assert_eq!(state.result.actual.as_ref().unwrap()["occluded"], true);
+        assert!(state
+            .result
+            .message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("occluded"));
     }
 
     #[test]

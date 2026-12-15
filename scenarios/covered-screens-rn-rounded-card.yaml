@@ -1,0 +1,44 @@
+version: 1
+name: covered-screens-rn-rounded-card
+description: >-
+  A rounded opaque React Native View covering a corner text node must not be
+  accepted as a rectangular opaque cover; the RN target behind the transparent
+  corner stays visible.
+app: fixtures/build/apps/rn-debug.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+services:
+  - id: network
+    profile: real
+expectation: pass
+needs_env: [pasta, metro]
+expectation_reason: >-
+  The Metro dev server runs on the host and reaches the guest through the
+  network:real relay; without pasta or node+Metro the arm cannot be honest.
+budgets: {memory_mib: 512, wall_ms: 600000}
+steps:
+  - dev_server:
+      op: start
+      project: fixtures/apps/rn-covered-card
+      port: 8081
+      timeout_ms: 180000
+  - launch:
+      activity: dev.acos.fixtures.rnhello/.MainActivity
+      clear_state: true
+      settle_timeout_ms: 120000
+  - wait_for:
+      selector: {text: {exact: "Corner RN target"}}
+      timeout_ms: 120000
+  - assert_visible:
+      selector: {text: {exact: "Corner RN target"}}
+  - assert_visible:
+      selector: {text: {exact: "Rounded RN card"}}
+  - dev_server: {op: stop}
+  - assert_no_crash: {}

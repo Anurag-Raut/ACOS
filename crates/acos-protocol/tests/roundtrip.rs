@@ -632,6 +632,11 @@ fn command_requests_and_responses_round_trip() {
                 to: Point { x: 3, y: 4 },
                 duration_ms: 300,
             },
+            settle: None,
+            settle_timeout_ms: None,
+            diff: None,
+            expect_change: None,
+            verbose: None,
         }),
         CommandRequest::Assert(AssertRequest {
             base: base(),
@@ -648,6 +653,7 @@ fn command_requests_and_responses_round_trip() {
         CommandRequest::Reset(ResetRequest {
             base: base(),
             scope: ResetScope::App,
+            verbose: None,
         }),
         CommandRequest::Profile(ProfileRequest {
             base: base(),
@@ -702,7 +708,8 @@ fn command_requests_and_responses_round_trip() {
         },
         Action::Type {
             selector: Some(Selector::by_id("input")),
-            text: "World".to_string(),
+            text: Some("World".to_string()),
+            from_file: None,
             clear: true,
         },
         Action::Key {
@@ -908,6 +915,7 @@ fn scenario_all_steps_round_trip_json_and_yaml() {
         settle: None,
         idle_kill_seconds: None,
         settle_timeout_ms: None,
+        app_files: Vec::new(),
     }));
     steps.push(Step {
         wait_for: Some(WaitForStep {
@@ -1035,6 +1043,8 @@ fn scenario_all_steps_round_trip_json_and_yaml() {
             name: "shot".to_string(),
             format: CaptureFormat::Png,
             fresh: true,
+            settle: None,
+            settle_timeout_ms: None,
         }),
         ..Step::default()
     });
@@ -1116,6 +1126,7 @@ fn scenario_all_steps_round_trip_json_and_yaml() {
         steps,
         output: OutputOptions::default(),
         animations: None,
+        theme: None,
         insets: None,
 
         services: Vec::new(),

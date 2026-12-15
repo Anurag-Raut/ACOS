@@ -1,0 +1,33 @@
+version: 1
+name: negative-capture-settle-content-static-pixel
+description: >-
+  Even on a static screen a capture explicitly settled by content is not pixel
+  evidence: a following assert_region fails closed with content_settle_pixel.
+app: fixtures/build/apps/counter.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+expectation: fail
+expect_error: {code: ASSERTION_FAILED, reason: content_settle_pixel}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.counter/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: count}
+      timeout_ms: 5000
+  - capture:
+      name: static-content-capture
+      format: png
+      fresh: true
+      settle: content
+      settle_timeout_ms: 15000
+  - assert_region:
+      x: 0
+      y: 0
+      w: 100
+      h: 100
+      min_distinct_colors: 1

@@ -1,0 +1,22 @@
+version: 1
+name: negative-covered-screens-stacked-close
+description: >-
+  Two stacked screens both contain Close; the visible one must make
+  assert_not_visible Close fail even though the older one is occluded.
+app: fixtures/build/apps/covered-screens.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 512, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.coveredscreens/.MainActivity
+      clear_state: true
+      extras:
+        mode: stacked
+  - assert_not_visible:
+      selector: {text: {exact: "Close"}}

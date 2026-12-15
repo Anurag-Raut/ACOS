@@ -5,7 +5,7 @@ unprivileged `bwrap` sandbox and reports what actually happened: a launch ladder
 a live UI tree, frames, logs, and an evidence-backed verdict. Agents are the
 only users. This file is the complete operating guide; the MCP tool
 `acos_help` returns a short skeleton of it, `acos_help {"topic": ...}` one
-section and `acos_help {"topic": "all"}` the whole thing.
+section and `acos_help {"topic": "all"}` writes `guide_path`.
 
 <!-- topic:overview -->
 
@@ -41,12 +41,12 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> ver
 7. `acos_verify {"apk","scenario"}` — the verdict and its artifacts are the
    product; `"engine": "art"` for anything with `animations: off`.
 8. Read `verdict.json` + `steps/NN-*.json` on a non-pass; never guess.
-9. `acos_reset {"scope": "app"}` — fresh guest, empty app data.
+9. `acos_reset {"scope": "task"}` keeps app data; `"app"` clears it.
 10. `acos_destroy` — idempotent; sessions also die with the server.
 
 ## Topics
 
-`acos_help {"topic": "<name>"}` returns one section; `"all"` returns everything.
+`acos_help {"topic": "<name>"}` returns one section; `"all"` names `guide_path`.
 
 * `overview` — this page: the three rules, the loop in ten lines, the topic list.
 * `mcp` — every MCP tool: arguments, an example call, what it returns.
@@ -76,13 +76,63 @@ frame carries no pixels. Alternatives: (a) a
 scenario (`frames/<seq>.png`), or (b) on the CLI against a live daemon session,
 `acos observe --screenshot out/shot.png --json`.
 
+**Record the screen.** Use `acos_record` on a live session: `{"action":"start"}`
+(or `{"action":"start","format":"apng"|"mp4","max_fps":10,"scale":0.5}`) returns
+a `recording_id`; run the interaction; `{"action":"stop"}` finalises and returns
+`paths` (`dir`, `frames_dir`, `manifest`, plus `apng`/`mp4` when requested) and
+`{frames, dropped, duration_ms, fps, variable_frame_rate: true, stop_reason}`.
+The recording consumes the off-path live-view stream, so it never perturbs
+`frame_seq`, settle or the idle cost of an unrecorded session. Every recording
+writes timestamped PNG frames and `manifest.json` (ordered `frame_seq`,
+`monotonic_ms`, `wall_ms`, `width`, `height`) under
+`<session artifacts>/recordings/`; `format: apng` adds a pure-Rust APNG, and
+`format: mp4` adds a variable-frame-rate H.264 MP4 through `ffmpeg` when it is
+on `PATH` (absent ffmpeg is `UNSUPPORTED_BACKEND` naming ffmpeg; frames and APNG
+still work). Only one recording runs per session (a second `start` is
+`INVALID_ARGUMENT`); `max_duration_ms`, `max_frames` and `max_bytes` stop
+automatically and report `stop_reason`, with hard caps of 120000 ms, 3600
+frames and 256 MiB (larger values are `INVALID_ARGUMENT`). APNG requires one
+frame size; a size change (for example a `FLAG_SECURE` placeholder or rotation)
+is an honest structured error while the PNG frames and manifest are kept (use
+`frames` or `mp4` for such recordings). `dropped` counts observed C1 `frame_seq`
+gaps between recorded frames; drops after the last received frame are not
+observable from the stream. A scenario `record: stop` reports its `frames` and
+`duration_ms` in the step evidence, fails on zero frames, and supports
+`expect: {min_frames: N, min_duration_ms: M}` alongside a JSON subset (so the
+scenario can prove the recording covered the interaction). Frames are never
+duplicated or padded to fake an fps. CLI:
+`acos session record start|stop|status [--session ID] [--format frames|apng|mp4]
+[--max-fps 10] [--scale 0.5] --json`; scenario steps:
+`record: {action: start, ...}` and `record: {action: stop}`.
+
+**Background the app and return.** Attach the guest launcher at launch with
+`services: [{"id": "system.launcher", "profile": "real"}]` (CLI
+`--service system.launcher:real`). Sending HOME (`acos_key {"code": "home"}` /
+`key: {key: home}`) pauses and stops the app (`onPause`, `onStop`) and brings the
+launcher to the foreground; returning by launching the app from the launcher
+(for example tapping its row) or relaunching the task restarts and resumes the
+same task (`onRestart`, `onResume`). Without `system.launcher:real`, HOME returns
+`UNSUPPORTED_ANDROID_API` with `HOME_UNAVAILABLE`; APP_SWITCH/recents (187) is
+`UNSUPPORTED_ANDROID_API` (`recents not implemented`).
+
+**Screenshot paths.** `screenshot: true` writes under the session's artifacts
+and inlines a preview. `screenshot: "<path>"` writes the PNG to that path (inside
+the session's artifacts, an allowed workspace root, or the OS temp directory)
+and returns only the path metadata (`screenshot.path`, `bytes`, `md5`,
+`frame_seq`, geometry) with no inline image; one level of surrounding literal
+quotes is stripped (and unbalanced quotes are refused).
+
 **Type into a field.** Observe the tree, tap the field (`acos_tap {"id": ...}`
 or `{"text": ...}`), type with `acos_text {"text": "Ada"}`, then observe again to
 read the value. Text goes to the *focused* editor through the real
-`InputConnection`; `ELEMENT_NOT_FOUND` with `details.kind = NoFocusedEditor`
-means the tap did not land on an editable field. If `acos_text` answers
-`UNSUPPORTED_BACKEND` on a live session, the same interaction as a scenario
-`type:` step runs through `acos_verify` and does work.
+`InputConnection`. When the tree names no focused field and every delivered key
+event was acknowledged `finishInputEvent(handled) = false`, `acos_text` (and a
+scenario `type:` step) fails `INPUT_NOT_HANDLED` with `details.acks`, the focused
+node (null) and a hint to tap the field first - never a `status: pass` with
+nothing typed. `ELEMENT_NOT_FOUND` with `details.kind = NoFocusedEditor` on the
+frozen Rust VM means the tap did not land on an editable field. If `acos_text`
+answers `UNSUPPORTED_BACKEND` on a live session, the same interaction as a
+scenario `type:` step runs through `acos_verify` and does work.
 
 **Find a control by `content_desc`.** `acos_observe_tree` returns `text` **and**
 `content_desc` per node; icon buttons usually carry their name only in
@@ -101,8 +151,8 @@ what makes the pass mean something.
 **Launch arguments.** Paths must be **absolute**: the server's cwd is not your
 shell's, and a relative path is `INVALID_ARGUMENT` with
 `details.resolved_path`. Each launch rung carries `ms`, and `acos_launch` gives
-every fresh launch its own unique `artifacts_dir` plus the full `modules`
-catalog (step replies carry compact `modules_summary: {attached, total}`; call
+every fresh launch its own unique `artifacts_dir` plus attached `modules`
+list (step replies carry compact `modules_summary: {attached, total}`; call
 `acos_services` when you need the full catalog). Plain
 `acos_launch {"apk": "..."}` boots React Native APKs natively on ART (`"rn": true`
 is legacy-only and emits a non-fatal `RN_FLAG_UNNECESSARY_ON_ART` warning on
@@ -120,7 +170,7 @@ A step settles on the screen its action produced; a change the app makes **later
 ## The loop
 
 ```
-doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> verify -> reset -> destroy
+doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> files -> verify -> reset -> destroy
 ```
 
 1. **Preflight the host.** `acos doctor --json` (CLI) or `acos_doctor` (MCP).
@@ -164,17 +214,35 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> ver
 4. **Observe before acting.** `acos_observe_tree` returns nodes with
    `resource_id`, `text`, `content_desc`, `class`, `bounds`,
    `clickable/enabled/focused/scrollable`. Use those bounds and ids for the
-   next step. The full untruncated tree is always written to `tree_path` (even
-   when `max_nodes` caps the inline result); an out-of-range `cursor` reports
-   `cursor_out_of_range: true` with `returned: 0` and still keeps `tree_path`.
-   Before the app has a window the reply is `unsupported` with
-   `details.reason = "not_ready"` — never an empty tree.
+   next step. `max_nodes` caps the visible compact nodes after filtering (so
+   `max_nodes: 1` returns the first visible node, never zero because of
+   structural wrappers); `tree.complete` is `false` and `tree.truncated_by` is
+   `"max_nodes"` when the cap omitted visible nodes, or `"guest"` when the guest
+   probe itself truncated. An incomplete (or truncated-to-zero) compact tree
+   never proves a node is absent; a complete empty compact tree is a valid
+   canvas/icon-only screen. Nodes fully covered by a later-drawn opaque sibling
+   subtree are omitted from the compact tree and selectors, and counted in
+   `tree.occluded_hidden` (the raw occluded node count, including when
+   `include_occluded: true`); `include_occluded: true` returns them flagged
+   `occluded: true`. Each window's nodes carry its `window` label; a
+   dialog or React Native `Modal` appears only under its own dialog window,
+   never also duplicated under `main`. The full untruncated tree is always
+   written to `tree_path` (even when `max_nodes` caps the inline result); an
+   out-of-range `cursor` reports `cursor_out_of_range: true` with `returned: 0`
+   and still keeps `tree_path`. Before the app has a window the reply is
+   `unsupported` with `details.reason = "not_ready"` — never an empty tree.
 5. **Act.** `acos_tap {"text": "Increment"}` (preferred),
    `acos_tap {"content_desc": "Search Japanese dictionary"}`,
    `acos_tap {"id": "inc"}`, `acos_tap {"x":.., "y":..}`,
    `acos_key {"code": "back"}`, `acos_text {"text": "hello"}` (types into the
    focused editor — the same guest `type_text` command a scenario `type` step
-   sends), `acos_swipe {"from":{"x":x1,"y":y1}, "to":{"x":x2,"y":y2}}`. `text` names a node the
+   sends), `acos_swipe {"from":{"x":x1,"y":y1}, "to":{"x":x2,"y":y2}}`,
+   `acos_action {"action":{"kind":"long_press","x":..,"y":..,"duration_ms":..}}`
+   (or a `selector`; the pointer is held for `duration_ms`, default 600 ms).
+   `acos_text`, `acos_swipe`, `acos_key` and `acos_tap` all accept `settle`
+   (`strict`|`content`|`fast`) and `settle_timeout_ms`; the scenario `capture`
+   and shortcut steps take the same rule, and the CLI exposes `--settle` on
+   `acos session tap|text|swipe|key|long-press`. `text` names a node the
    way the platform does — its text, else its content description — so a React
    Native pressable (`accessibilityLabel`, e.g. a bottom tab) is reachable by the
    label you read on screen. `content_desc` and `id` are the *explicit* fields:
@@ -186,12 +254,14 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> ver
    `content_desc`/`id`/`bounds`, or pass `index`; nothing is tapped on a guess.
    A node that is not visible to the user is never tapped: `ELEMENT_OFFSCREEN`
    names its bounds. **The reply already says what changed** (FB3): `changes`
-   carries the settled tree diff of the action — `added`, `removed` and
-   `changed` nodes (each with `id`, `text`, `content_desc`, `class`, `bounds`; a
-   changed node also lists the `fields` that changed, old → new), plus the
-   current `activity` and the `focused` node. A normal step is one call, not
+   carries the settled tree diff as a bounded summary — true `counts`,
+   `screen_replaced` when most of the screen changed, and at most 20 entries per
+   list (each with `id`, `text`, `content_desc`, `class`, `bounds`; a changed
+   node also lists the `fields` that changed, old → new), plus the current
+   `activity` and the `focused` node. A normal step is one call, not
    tap-then-observe; call `acos_observe_tree` only when you need the whole tree
-   or bounds you have not seen (`diff: false` restores the old reply).
+   or bounds you have not seen (`diff: "full"` restores the complete diff,
+   `diff: false` omits it).
    `state_changed: false` with `accepted: true` means the event was delivered
    but the screen did not change — read the in-band `note` and `changes`.
 
@@ -239,7 +309,12 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> ver
    `handled` works per event: a scrolling gesture reports
    `handled_evidence.published` equal to `acked` (a 300 ms swipe is ~20 events,
    not 2) and `unhandled` lists any event the window dropped — e.g. a gesture
-   that lands on a non-scrollable view.
+   that lands on a non-scrollable view. `state_changed` compares the frame/tree
+   before and after: `strict` requires changed pixels **and** a changed full
+   tree signature; `content` compares only the content signature (animated
+   bounds/pixels are ignored); `fast` reports the guest's tree-change verdict.
+   A missing pre-action baseline never claims a change, so a swipe that changes
+   nothing reports `state_changed: false`.
 
    **The same two steps in a scenario (REL3S).** A scenario scrolls with the
    same gesture and the same search:
@@ -252,7 +327,10 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> ver
 
    `swipe` takes `from`/`to` points or `direction` (+ `distance`), `duration_ms`,
    `fling`, the per-step `settle`/`settle_timeout_ms` rules and SE1's
-   `expect_change`. `scroll_until` takes the same geometry plus the `selector`
+   `expect_change`. `long_press` takes `selector` or `x`+`y`, `duration_ms`
+   (default 600), the same `settle`/`settle_timeout_ms` rules and
+   `expect_change`/`expect_handled`; the pointer stays down for `duration_ms`
+   before lifting. `scroll_until` takes the same geometry plus the `selector`
    to find and `max_attempts` (1..50); it always runs strict. Both report REL3E's
    `input` block (`handled`, `handled_evidence`, `target`), and `scroll_until`
    also reports `input.until {selector, found, end_of_list, attempts, frame_seq}`;
@@ -313,7 +391,15 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> ver
    names the app), which keeps SoLoader/framework noise out of the reply. The
    full buffer stays in `logs/logcat.txt` (a live reply names `log_path`),
    `"all": true` or `min_priority: "V"` returns all of it, and `tag` narrows
-   further.
+   further. If the guest died (including an app crash), `acos_logs` still
+   succeeds with `live: false`: it serves the persisted `logs/logcat.txt` and
+   the `session-exit.json` crash record in `crash` (`exception`, `message`,
+   `stack`, `root_cause`); `acos_status` also reports `live: false`. Missing,
+   unreadable or invalid persisted log evidence is a structured
+   `ARTIFACTS_INVALID` diagnostic (`details.reason` is `logcat_missing`,
+   `logcat_unreadable` or `logcat_invalid`), never an empty-success buffer.
+   `reset` clears the previous guest's persisted log dump and logcat so the
+   replacement guest cannot inherit stale log lines.
 7. **Prove the flow.** `acos_verify {"apk": ..., "scenario": ...}` (or
    `acos verify <scenario.yaml> --artifacts out/<name>`) runs a YAML scenario and
    writes `verdict.json`, per-step JSON and the frames. The tool runs **real
@@ -351,6 +437,13 @@ search flow no longer has to become a scenario. In four calls:
   (`Z4.g`), not `android.widget.EditText`; `acos_text` does not care what the
   class is called — it sends the guest's `type_text` command and judges the
   settled result, exactly like `type:` in YAML.
+* **No focus means no pass.** When the tree names no focused field and every
+  delivered key event was acknowledged `finishInputEvent(handled) = false`, the
+  call fails `INPUT_NOT_HANDLED` (`details.reason: "no_focused_field"`,
+  `details.acks`, `details.focused_node`, and a hint to tap the field first; a
+  focused non-editable view is reported with `details.no_focused_editor: true`).
+  An empty `text` is `INVALID_ARGUMENT`. Partially handled key events (or a
+  complete handled set) keep their measured result.
 * **The tree proves it.** After `acos_text {"text": "kayou"}` on Gaten, the next
   tree carries `kayou` in the field and the result list (`19 results`, `歌謡`,
   `かよう`, ...). Assert on those texts (or in a scenario with
@@ -362,9 +455,69 @@ search flow no longer has to become a scenario. In four calls:
   `target.text_masked: true`, `target.chars` (the honest count), `target.text:
   "*"` and a `reason`: a focused password field, `mask: true`, or an
   **unknown target** (the tree names no focused field; nothing is guessed, and no
-  other field is ever reported in its place). Masking only hides the echo: the
-  tree still shows what the app displays, so prove typing with the next
-  `acos_observe_tree`, not with the reply.
+  other field is ever reported in its place). If no focused field exists and
+  every key ack is unhandled, the call is an `INPUT_NOT_HANDLED` error instead
+  of a pass (see the recipe above). Masking only hides the echo: the tree still
+  shows what the app displays, so prove typing with the next `acos_observe_tree`,
+  not with the reply.
+* **Replace a field with `clear: true`; keep a secret in a file.**
+  `acos_text {"clear": true}` selects the focused field's whole text and deletes
+  it through the InputConnection before any `text` (so `text` is optional); a
+  non-editable target fails `INPUT_NOT_HANDLED` instead of pretending it
+  cleared. `acos_text {"from_file": "/abs/secret.txt"}` reads UTF-8 from a file
+  under `ACOS_ALLOWED_ROOTS`. Its contents are never echoed in the reply, the
+  logs or the artifacts: the reply's target carries only `masked: true`,
+  `chars`, and no tree diff, and an oversized or non-file path is
+  `INVALID_ARGUMENT`/`UNSAFE_PATH`. One trailing newline is stripped (`\n` or
+  `\r\n`), so a file written by `echo secret > file` types the line without the
+  newline. `acos_action` with `kind: "type"` accepts the same `clear` and
+  `from_file` arguments.
+
+### Recipe: seed app data (SharedPreferences, databases, files)
+
+An app that only shows state built over time (a tally, a saved list, a database
+row) is testable without an emulator `adb run-as`. `acos_files` is confined to
+the app's private data directory: `path` must start with `files/`,
+`shared_prefs/`, `databases/`, `cache/` or `no_backup/`, and `..`, absolute
+paths and symlinks are refused. `host_path` is an absolute path under
+`ACOS_ALLOWED_ROOTS`.
+
+Seed **before the guest starts** with a scenario `launch.app_files`, so the
+app's own first read sees the bytes:
+
+```yaml
+- launch:
+    activity: dev.acos.fixtures.prefsseed/.MainActivity
+    app_files:
+      - path: shared_prefs/gaten_lookup_tally.xml
+        host_path: fixtures/app-files/gaten_lookup_tally.xml
+- assert_text: {selector: {id: tally}, text: {exact: "Tally: 7"}}
+```
+
+The same seed at launch through MCP:
+
+```
+acos_launch {"apk": "/abs/prefs-seed.apk", "app_files": [{"path": "shared_prefs/gaten_lookup_tally.xml", "host_path": "/abs/gaten_lookup_tally.xml"}]}
+```
+
+On a **live** app, push and restart the task in one call; app data is kept, so
+the new guest reads the new value:
+
+```
+acos_files {"op": "push", "path": "shared_prefs/gaten_lookup_tally.xml", "host_path": "/abs/prefs.xml", "overwrite": true, "restart_task": true}
+```
+
+A push to `shared_prefs/` or `databases/` without `restart_task` returns
+`live_cache_warning`: the running app's in-memory `SharedPreferencesImpl` or
+SQLite connection/WAL will not observe the new bytes. Restart the task
+(`acos_reset {"scope": "task"}`, app data preserved) or repeat with
+`restart_task: true`.
+
+`pull` writes a host file and reports the `sha256` of the bytes written, so a
+round trip is checkable; `ls` lists one data directory; `rm` removes one file or
+empty directory; `read` returns `bytes` + `sha256` with UTF-8 text inline only
+when it is at most 16 KiB (`content_omitted` says `too_large` or `not_utf8`
+otherwise).
 
 <!-- /topic:workflow -->
 
@@ -391,16 +544,36 @@ acos tap 100 400 --json
 acos key back --json
 acos swipe 540 1800 540 600 --duration-ms 300 --json
 acos scroll 540 1800 600 --json                   # x, from-y, to-y
+acos session tap --id inc --settle content --json
+acos session tap --text Continue --index 1 --json      # pick one of several visible matches
+acos session tap --bounds "[0,60][100,120]" --json     # exact screen bounds
+acos session text --text Ada --settle content --json
+acos session text --clear --json                       # clear the focused field
+acos session text --text "Ada" --clear --json          # replace the focused field
+acos session text --from-file secret.txt --json        # never echoed; reports chars + masked
+acos session swipe --direction up --distance 900 --settle content --json
+acos session scroll --direction up --distance 900 --settle content --json
+acos session long-press --id longclick --duration-ms 700 --json
+acos session key back --settle content --json          # names or numeric codes (67 = DEL)
+acos session net offline --session s_cli --json
+acos session net status --session s_cli --json
 acos type --text "Ada" --json                     # focused editor only
 acos logs --tag AcosCounter --min-priority I --json
 acos session list --json
 acos session status --json
+acos session record start --session s_cli --format apng --json
+acos session record stop --session s_cli --json
+acos session files push shared_prefs/gaten_lookup_tally.xml --host-path fixtures/app-files/gaten_lookup_tally.xml --restart-task --json
+acos session files pull shared_prefs/gaten_lookup_tally.xml --host-path /abs/out/gaten.xml --json
+acos session files ls shared_prefs --json
+acos session files rm files/seed.bin --json
 acos session reset --json
 acos session destroy --json
 acos verify scenarios/counter.yaml --artifacts out/counter --json
 acos verify scenarios/counter.yaml --artifacts out/counter --overwrite --json  # replace a prior run's evidence
 acos verify scenarios/form-validation.yaml --engine art --json
 acos serve                                       # unix-socket session daemon; stop it when done
+acos serve --detach --json                       # new session, log in the runtime dir, prints pid + socket
 acos view                                        # local interactive browser hub (127.0.0.1 + token)
 acos view --once --json                          # list live view-registry sessions and exit
 acos frame-diff reference.png candidate.png --json
@@ -415,6 +588,14 @@ Notes that save a run:
   exists and otherwise fall back to a one-shot in-process session; `--apk`
   always launches a fresh one. `acos session …` always talks to the daemon
   (auto-starting it). `ACOS_NO_DAEMON=1` disables the daemon.
+* **A daemon must survive a harness that kills the command's process group.**
+  `acos serve --detach` starts it in its own session, redirects its output to
+  `<runtime-dir>/serve.log`, prints `pid` and `socket` (`--json` for an object)
+  and exits. `acos launch --keep` starts its daemon the same way and its reply
+  carries `kept: true`, `daemon_pid` and `socket`. With no daemon running,
+  `acos observe --session …` answers `SESSION_NOT_FOUND` with
+  `details.reason: "daemon_not_running"` and the socket path instead of a
+  standalone `not_ready` tree.
 * `acos launch --engine art` uses real ART. Without `--engine art` the **CLI's**
   default route is the frozen Rust VM, which verifies far less. The **MCP**
   session tools are not like that: they run real ART by default (see Limits).
@@ -429,6 +610,9 @@ Notes that save a run:
   `acos_services` (MCP).
 * `reset` and `destroy` are daemon verbs: `acos session reset|destroy`, or the
   MCP tools `acos_reset` / `acos_destroy`. There is no top-level `acos reset`.
+  `acos session reset` defaults to `--scope task` (fresh guest process, app data
+  preserved); pass `--scope app|data|all` to clear app data (`--keep-data` is an
+  explicit alias for `--scope task`).
 * `acos run-dex <path> --main Main` executes a DEX `main` on the Rust
   interpreter: console-tier checks only, not UI evidence.
 * `acos guide [topic]` prints the agent guide from the same source as the MCP
@@ -464,7 +648,7 @@ api_level: 34
 isolation: process              # shared-task | process | sandbox | core | vm
 display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
 capabilities: [lifecycle, ui.text, input]
-budgets: {memory_mib: 512, wall_ms: 60000}
+budgets: {memory_mib: 512, wall_ms: 60000}  # every budget field must be > 0
 expectation: pass               # pass | fail | non_pass
 steps:
   - launch: {activity: dev.acos.fixtures.counter/.MainActivity, clear_state: true}
@@ -490,9 +674,10 @@ A step is a **one-key map**. Valid keys:
 
 | step key | payload |
 |---|---|
-| `launch` | `activity` / `intent_action` / `data` / `extras` / `clear_state`, `settle`, `settle_timeout_ms` |
+| `launch` | `activity` / `intent_action` / `data` / `extras` / `clear_state`, `settle`, `settle_timeout_ms`, `app_files[]` (`path` data-relative, `host_path` under the allowed roots; seeded before the guest starts) |
 | `wait_for` | `selector`, `timeout_ms`, `require_visible`, `settle`, `settle_timeout_ms` |
 | `tap` | `selector` or `x`+`y`, optional `timeout_ms`, `settle`, `settle_timeout_ms`, `expect_change` (`true` = must change, `false` = transient effect / no change claimed, unset = the auto tree rule), `expect_handled` |
+| `long_press` | `selector` or `x`+`y`, `duration_ms` (default 600), `settle`, `settle_timeout_ms`, `expect_change`, `expect_handled` |
 | `type` | optional `selector`, `text`, `clear`, `settle`, `settle_timeout_ms`, `expect_change`, `expect_handled` |
 | `key` | `key` (`back`, `home`, `enter`, `tab`, `delete`, `escape`, `menu`, `dpad_*`), `settle`, `settle_timeout_ms`, `expect_change`, `expect_handled` |
 | `back` | `{}`, `{expect_change: true}` or `{expect_handled: false}` |
@@ -504,11 +689,13 @@ A step is a **one-key map**. Valid keys:
 | `assert_no_crash` | optional `since_seq` |
 | `assert_screenshot` | `baseline`, `tolerance` (0..1), `region_masks` (display pixels) |
 | `assert_region` | `x`, `y`, `w`, `h` (**display pixels**) plus `equals_png` / `hash` / `min_distinct_colors` / `max_distinct_colors` |
-| `capture` | `name`, `format: png\|raw`, `fresh` |
-| `reset` | `scope: task\|app\|data\|all` |
+| `capture` | `name`, `format: png\|raw`, `fresh`, `settle` (`strict` default or `content`), `settle_timeout_ms` |
+| `record` | `action: start\|stop\|status`; `start` also takes `max_fps` (1..=30), `scale` (0.05..=1.0), `format: frames\|apng\|mp4`, `max_duration_ms`, `max_frames`, `max_bytes`; optional `expect` JSON subset, plus `expect.min_frames` / `expect.min_duration_ms` lower bounds on `stop`. `stop` fails on 0 frames |
+| `reset` | `scope: task\|app\|data\|all` — `task` restarts the guest and keeps app data; `app`/`data`/`all` clear it |
 | `set_network` | `offline`, `rules[]` (`method`,`url`,`status`,`headers`,`body`,`delay_ms`,`times`) — unsupported on ART (`environment: false`; use `service_ctl` `network`) |
 | `set_permission` | `permission`, `state: grant\|deny\|revoke\|reset` — unsupported on ART (`environment: false`; use `service_ctl` `system.permissions`) |
-| `set_locale` / `set_density` / `set_theme` / `set_time` | `locale` / `density_dpi` / `theme` / `timestamp` — unsupported on ART (`UNSUPPORTED_BACKEND`, `capability: environment`) |
+| `set_theme` | `theme: light\|dark` — sets Android night mode (`Configuration.uiMode`) live through the same `ActivityThread` configuration-change path as `rotate`: an Activity that declares `android:configChanges="uiMode"` gets `onConfigurationChanged`; one that does not is recreated with state restored. All non-finishing activities in the process are updated. Refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. `theme: system` is `UNSUPPORTED_BACKEND` (no system night setting). To launch already dark, set the scenario's top-level `theme: dark` (or `acos_launch {theme}` / `acos launch --theme dark`). |
+| `set_locale` / `set_density` / `set_time` | `locale` / `density_dpi` / `timestamp` — unsupported on ART (`UNSUPPORTED_BACKEND`, `capability: environment`) |
 | `service_ctl` | `module`, `op` (`attach`/`detach`/a module control op), optional `profile`+`config` (attach), `args` (control arguments), `expect` (a JSON subset the reply must contain — this is what makes the op an assertion) |
 | `dev_server` | `op` (`start`\|`edit`\|`wait_serves`\|`fast_refresh`\|`reload`\|`dev_menu`\|`stop`) — drives a run-owned host Metro server for a React Native dev loop (`needs_env: [pasta, metro]`); `start` copies `project`, opens the relay host-loopback opt-in (`expose_to_guest`, default `true`), optionally writes the app's `debug_http_host = localhost:<port>` before the guest boots (`debug_http_host: true`, must precede `launch`), and waits for `/status`; `edit` edits only the copy; `fast_refresh` (default) waits for Metro to serve the edit for `/hot` delivery; `reload` sends best-effort `POST /reload`; `dev_menu` opens the RN dev menu without a shake (Metro `/message` broadcast `devMenu`; fails when no React Native app is connected, or when the peer probe could not tell); `stop` terminates Metro and deletes the copy (also enforced automatically on every exit path, failure, or timeout) |
 | `assert_js_error` | the React Native JS error (redbox / LogBox / `ExceptionsManager`) in scope: `name` (exact), `message` (substring), `file` (frame file suffix) + `line`, `symbolicated`; or `none: true` (no error, e.g. after a fix + reload — usually with `since_previous_step: true`, or `since_last_js_assert: true` when the fix spans several steps); or `bundle_unreachable: true`. Optional `timeout_ms` (counted from the start of the step, its first log fetch included) waits until the whole assertion holds, source frame included; no read starts after it, and evidence completed later never passes the step (without it, one read). An unreachable bundle fails a JS-error assertion as `BUNDLE_UNREACHABLE` (blocked), never as a JS fail. When the screen and a log line fetched after it was read disagree on whether the bundle failure or the JS error came last, every form fails with `order unknown` (`ASSERTION_FAILED`); with `timeout_ms` the step reads again first. A blank/placeholder (non-meaningful) frame is no screen evidence: `none: true` never passes on it (`NO_FRESH_FRAME`; with `timeout_ms` the step reads again first), while log evidence is judged as usual |
@@ -861,14 +1048,16 @@ spinner, an indefinite `ProgressBar`, a splash that never stops drawing.
     tree instead of spending its whole timeout on a rule that can never win, and
     the step's `settle` record says `mode: content` with `fallback_from: strict`,
     `pixels_evidence: false`.
-  * `tap`/`type`/`key`/`back`/`swipe`/`launch`/`reset` are **strict** (an action's frame
+  * `tap`/`long_press`/`type`/`key`/`back`/`swipe`/`launch`/`reset` are **strict** (an action's frame
     is evidence; an endless animation there is a real `TIMEOUT`). Pass
     `settle: content` on the action when you only need the tree to be stable.
     `scroll_until` takes no `settle` option: every attempt is one real gesture
     followed by its own fresh settled traversal.
-  * `capture`, `assert_screenshot` and `assert_region` are **pixels**: they take
-    their own fresh capture and need pixel settle. They never accept content
-    stability as evidence.
+  * `capture` is **strict pixels** by default; `capture {settle: content}`
+    explicitly takes a content-stable observation and records `mode: content`
+    (the pixels may still be animating). `settle: fast` is rejected on a
+    capture. `assert_screenshot` and `assert_region` always take their own
+    strict pixel capture and never accept content stability as evidence.
 
 Never weakened: an assertion still requires its condition on a *settled*
 observation, of the mode it reports.
@@ -888,17 +1077,18 @@ observation, of the mode it reports.
   ready flag the app sets) instead of the start button or the spinner, and only
   then assert. Two observations reduce this window; they cannot eliminate it.
 * **The rule never leaks.** A content observation is scoped to the step that
-  asked for it. `capture`, `assert_screenshot` and `assert_region` always take
-  their own strict pixel capture; a capture whose frame is somehow bound by a
-  content record is refused with `details.reason: "content_settle_pixel"` rather
-  than reported as pixel evidence.
+  asked for it. A `capture` without an explicit `settle` always takes its own
+  strict pixel capture; a frame bound by a content record (including an explicit
+  `capture {settle: content}`) is refused as evidence for
+  `assert_screenshot`/`assert_region` with `details.reason:
+  "content_settle_pixel"` rather than reported as pixel evidence.
 
 * **Content settle backs UI/text/state claims only.** The content signature does
 not hash geometry (a view translated by an animation changes its `bounds` every
 frame), so a `bounds` claim — an assertion's own `bounds` **or**
 `selector.bounds` — on a content-settled frame fails closed with
 `details.reason: "content_settle_geometry"`, and a pixel claim
-(`assert_region`/`assert_screenshot`/`capture`) fails with
+(`assert_region`/`assert_screenshot`) on a content-bound frame fails with
 `"content_settle_pixel"`. Assert the text/state instead, or settle strictly.
 * **A `tap` step always runs its own state-change check**
   (`expect_change: "auto"`). The step JSON's `input` block says
@@ -964,6 +1154,13 @@ frame), so a `bounds` claim — an assertion's own `bounds` **or**
   * `expect_handled: false` - the annotation "this press is a no-op on purpose":
     it silences `INPUT_UNHANDLED` and changes nothing else (a handled event is
     still fine).
+  * `type` with no focused field is stricter still: when the tree names no
+    focused node and the ack list is complete, non-empty and every ack is
+    unhandled, the step fails `INPUT_NOT_HANDLED` (`details.reason:
+    "no_focused_field"` with the acks, `focused_node` and a hint to tap the
+    field first, and `details.no_focused_editor` when the focused view has no
+    editable connection) even without `expect_handled`. Partially handled input
+    keeps its measured result.
 * A step that provokes no draw at all *and was handled* (or whose acks are
   unknown) cannot settle and ends as `TIMEOUT`
   (`reason: "no-draw-after-action"`). A content settle whose signature keeps
@@ -972,8 +1169,11 @@ frame), so a `bounds` claim — an assertion's own `bounds` **or**
 * **A settle that timed out is never a pass.** In a scenario the step is
   `status: timeout` with `error.code: TIMEOUT` (error class `infra_timeout`);
   on the live channel (`acos_tap` & co.) the reply is `status: timeout` with
-  `details.reason: "settle_timeout"`, `details.settle` and the delivered facts in
-  `details.delivery`. `settle_timeout_ms` moves the deadline; it never turns a
+  `details.reason: "settle_timeout"`, `details.settle`, the delivered facts in
+  `details.delivery` and the same evidence at the top level of `details`
+  (`handled`, `state_changed`, `first_change_ms`, `acks`). The hint says the
+  input landed and suggests re-observing (`acos_observe_tree`) or
+  `settle: "content"`. `settle_timeout_ms` moves the deadline; it never turns a
   still-changing screen into a pass.
 * `animations: off` is *not* the answer for an app that animates in its own code
   (RN `Animated`, a custom `ValueAnimator`, a spinner). It only zeroes Android's
@@ -984,6 +1184,16 @@ frame), so a `bounds` claim — an assertion's own `bounds` **or**
 fresh settled observations until the condition holds or the deadline passes;
 without it they evaluate the frame the previous step bound (one observation, no
 extra traversal). A scenario that cannot prove its claim must fail.
+
+**Occlusion contract (v0.8.0).** A node covered by a later-drawn opaque sibling
+subtree is marked `occluded: true` and is not user-visible for selectors or
+assertions. `assert_not_visible` and `assert_state {visible: false}` first check
+whether any user-visible, non-occluded match exists: if one does, the assertion
+fails even when an occluded match appears earlier in the tree. Only when no
+visible match exists do they pass on an occluded node; that passing actual
+includes `occluded: true` and its message says the node is occluded.
+`assert_visible`/`assert_text`/`tap` on a selector that matches only an occluded
+node fail with `ELEMENT_OFFSCREEN`.
 
 `settle` on an assertion therefore takes effect **only together with
 `timeout_ms`**: without a timeout there is no second observation to make, so the
@@ -1022,11 +1232,13 @@ and frame assertions decode it, so nothing about them changed) in roughly
 reply says which. Read the file for exact pixels:
 `acos observe --screenshot out/counter.png`.
 
-**In an MCP reply the image is a bounded preview.** `acos_observe` (and any tool
-that returns a screenshot) inlines at most 1280 px on the long side and 512 KiB
-(`ACOS_MCP_PREVIEW_MAX_SIDE`, `ACOS_MCP_MAX_IMAGE_BYTES`); a 1080x2400 capture
-arrives as a 576x1280 PNG plus the path of the lossless file. Use the file when
-you need to compare pixels, and the inline preview for "is it the right screen".
+**In an MCP reply `screenshot: true` inlines a bounded preview.** `acos_observe`
+(and any tool that returns a screenshot) inlines at most 1280 px on the long
+side and 512 KiB (`ACOS_MCP_PREVIEW_MAX_SIDE`, `ACOS_MCP_MAX_IMAGE_BYTES`); a
+1080x2400 capture arrives as a 576x1280 PNG plus the path of the lossless file.
+Use the file when you need to compare pixels, and the inline preview for "is it
+the right screen". A path-valued screenshot (`screenshot: "<path>"`) writes the
+file and returns no inline image; it reports the path metadata only.
 
 **Ask the observe verb for the frame you just read.**
 `acos_observe_tree {"screenshot": true}` (or `screenshot: "<path>"`) writes a PNG
@@ -1290,10 +1502,10 @@ Rules and lifecycle guarantees:
 | `PLACEHOLDER_CONTENT` | the window exists but the app's own content never mounted (a bare skeleton tree **and** no frame movement: `frame.placeholder: true`, unchanged `frame_number`/`frame_seq`, identical pixels, after the whole `ACOS_ART_FIRST_FRAME_MS` budget) | read `error.details.log_hint` (one quoted log line) and `error.details` (`nodes`, `traversals`, `waited_ms`, `budget_ms`, `frames_advanced`, `pixels_changed`); then run `acos_inspect` and look at `native_lib_check.warnings` (`NATIVE_LIB_MISSING`) — a missing `lib/<abi>/*.so` is a common **hint**, not a proven cause. A longer timeout cannot help (the budget was already spent). Not a pass, and not an app verdict until the library or the JS bundle is fixed |
 | `JS_ERROR` | the React Native app threw (redbox / LogBox) | read `details.js_error` (name, message, frames, component_stack); frames are source positions when `symbolicated` is true, otherwise `symbolication_reason` says why. Fix the JS, reload, then `assert_js_error: {none: true, since_previous_step: true}` |
 | `BUNDLE_UNREACHABLE` | the debug app never got its JS bundle (Metro down, port not opted in, app pointed at `10.0.2.2`) — no app code ran | not a JS bug: start Metro, open its port (`acos_net {action: "hostport", port: 8081}`, the `adb reverse` equivalent), point the app at `localhost:PORT` (`debug_http_host`). `details.bundle_unreachable` has `url` and the low-level `error` |
-| `APP_CRASHED`, `APP_NOT_RESPONDING`, `JAVA_EXCEPTION` | the app crashed or hung | read `details.root_cause` (deepest `caused by:`) and `acos_logs`; fix the app |
+| `APP_CRASHED`, `APP_NOT_RESPONDING`, `JAVA_EXCEPTION` | the app crashed or hung | read `error.message` (exception class, message and top stack lines inline), `details.crash` (`exception`, `message`, `stack`, `root_cause`) and `acos_logs` (`live: false` with the persisted logcat and `crash` after death); fix the app. A crash during `wait_for` fails fast as `APP_CRASHED`, never as a timeout |
 | `APK_*`, `AXML_MALFORMED`, `ARSC_MALFORMED`, `DEX_*`, `ELF_MALFORMED`, `NATIVE_*` | the build artifact is broken | rebuild/re-sign/repackage, then `acos inspect` again. Not an app verdict |
 | `UNSUPPORTED_ABI` | the APK ships native code but no `lib/x86_64/` | rebuild with the x86_64 ABI, or run the pure-Java path |
-| `SESSION_NOT_FOUND`, `SESSION_BUSY`, `STALE_REF` | session misuse — or the session **expired**: `details.reason=idle_ttl_expired` means the server destroyed it after `details.idle_ttl_s` seconds of idleness | create/relaunch the session (`acos_launch`), serialise mutations on one session, re-observe before using a node; pass a longer `idle_ttl_s` if you intend to park it |
+| `SESSION_NOT_FOUND`, `SESSION_BUSY`, `STALE_REF` | session misuse — or the session **expired**: `details.reason=idle_ttl_expired` means the server destroyed it after `details.idle_ttl_s` seconds of idleness. On the CLI, `details.reason=daemon_not_running` means no `acos serve` is listening at `details.socket` | create/relaunch the session (`acos_launch`, or `acos serve --detach` once and then `acos launch --keep`), serialise mutations on one session, re-observe before using a node; pass a longer `idle_ttl_s` if you intend to park it |
 | `TIMEOUT`, `NO_FRESH_FRAME`, `RESOURCE_LIMIT`, `RAM_GUARD`, `RAM_ABORT` | a deadline or budget was hit | raise the explicit budget, wait for the next frame, reduce concurrency. A timeout is never a pass |
 | `NO_FRESH_FRAME` with `error.class: assertion`, `error.retryable: false` and `error.details.task_finished: true` | the input just delivered removed the app's last window (`input.handled_evidence.source: host_window_removed`); nothing is drawn after that, so the frame-bound read (a `settle: content` input, for example `key: back`) has no frame to bind | do not retry: the app closed itself. Use a `back: {}` step (it binds on the empty window forest, `window-gone`) for the input that finishes the task, or assert that the app finished. The step still fails; only the class, the retry flag and the hint differ from the plain `NO_FRESH_FRAME` row above |
 | `HOST_MEMORY_LOW` | **no** session was started: `MemAvailable` minus this session's budget would leave the host under 10% of `MemTotal` | free memory (destroy a session, clear scratch) and call again. Nothing is queued; `error.details` carries `mem_available_mib`, `mem_total_mib`, `requested_mib`, `min_free_mib` |
@@ -1318,6 +1530,34 @@ Two session-specific hints worth memorising:
 
 <!-- topic:limits -->
 ## Limits and what is not supported (as of this build)
+
+## v0.8.0 migration: lean replies
+
+Default replies are smaller; the pre-v0.8.0 shape is one argument away.
+
+* `acos_launch` lists only the **attached** `modules` (compact `id`/`profile`)
+  plus `modules_off` and a pointer to `acos_services`. Pass `verbose: true` for
+  the full module catalog.
+* `acos_tap`/`acos_key`/`acos_text`/`acos_swipe`/`acos_action` return `changes`
+  as a bounded summary: true `counts`, `screen_replaced: true` when most of the
+  screen changed, and at most 20 entries per list. `diff: "full"` (or `diff: true`)
+  returns the complete pre-v0.8.0 diff; `diff: false` turns it off. `acos_action`
+  and `acos_reset` also accept `verbose: true`.
+* Input and observation replies keep a compact `target`, `settle` and `timing`.
+  Pass `verbose: true` for the full hit-test and every settle/timing field.
+* `acos_inspect` keeps its scalar summary inline when the full result exceeds
+  the reply cap and writes the full JSON to `full_result_path`.
+* A capped reply keeps artifact and capture paths inline (`captures`,
+  `evidence`, `tree_path`, `verdict_path`, `artifacts_dir`).
+* `acos_help {}` is the short skeleton; every topic is bounded, and
+  `topic: "all"` returns `guide_path`.
+* `acos_observe {include_frame: false}` omits the frame block.
+* `metrics.wall_ms` is the real measured wall time for CLI launches and
+  observations (it was always `0` before).
+* CLI `--full` returns the complete inline tree when it fits the reply cap;
+  an oversized tree stays paged inline with the complete file at `tree_path`
+  in the session's artifacts directory (never `./out/sessions` under the
+  caller's cwd).
 
 * **API 34, x86_64.** The runtime is Google's ART from the API-34 ART APEX on
   an x86_64 host image. An APK whose native code has no `lib/x86_64/` entry is
@@ -1358,6 +1598,23 @@ Two session-specific hints worth memorising:
   libhwui asks for a context, and its file digests are cached per host next to
   the provider (`<sysroot>/gles/<tag>/.verified`), re-hashed only when a file's
   size/mtime/inode moves.
+* **Screen recording is off the live-view stream.** `acos_record {action: start|stop|status}` /
+  `acos session record start|stop|status` records timestamped PNG frames plus
+  `manifest.json` under `<session artifacts>/recordings/`, with optional
+  pure-Rust APNG and `ffmpeg`-backed variable-frame-rate MP4 (MP4 is refused
+  with `UNSUPPORTED_BACKEND` naming `ffmpeg` when `ffmpeg` is not on `PATH`).
+  `frames`, `dropped`, `duration_ms`, actual `fps` and
+  `variable_frame_rate: true` are always reported; frames are never duplicated.
+  One recording per session; bounded by `max_duration_ms` (default and maximum
+  120000), `max_frames` (default and maximum 3600) and `max_bytes` (default and
+  maximum 256 MiB). `start` waits for the initial captured frame (bounded 5 s)
+  and `stop` drains pending frames before finalising; a scenario `record: stop`
+  fails on 0 frames and asserts `expect.min_frames` / `expect.min_duration_ms`
+  when supplied. APNG refuses mixed frame sizes with an honest structured error
+  and keeps the PNG frames and manifest. `dropped` counts observed C1
+  `frame_seq` gaps between recorded frames; drops after the last received frame
+  are not observable from the stream. No recording attached means no live-view
+  subscriber and zero added work on the frame path.
 * **Live view (`acos view`) is interactive for normal sessions, watch-only for verify runs, and zero-cost when unused (ADR-0027 + ADR-0033).** A live
   session publishes a registry entry (`$XDG_RUNTIME_DIR/acos/live/`, using
   `device_name` when supplied to `acos_launch` / `acos launch --device-name`)
@@ -1414,14 +1671,15 @@ Two session-specific hints worth memorising:
   foreground (`Stdio::null()` has no stdin `ROTATE` pipe) or while a
   `multiwindow` split or freeform task is active (call `multiwindow` `exit`
   first). (`rust-vm` does not support `rotate` and returns `UNSUPPORTED_BACKEND`.)
-* **Environment steps (`set_locale`, `set_density`, `set_theme`, `set_time`) are unsupported on ART.**
-  `caps.environment` is `false` on ART, so `set_locale`, `set_density`,
-  `set_theme`, `set_time`, and the `EnvironmentChange`-based `set_network` /
-  `set_permission` scenario steps return `UNSUPPORTED_BACKEND`
+* **Dark theme on ART.** `acos_launch {theme:"light"|"dark"}` / `acos launch --theme dark` / a scenario's top-level `theme: dark` set `Configuration.uiMode` before the first frame, so `-night` resources and day/night themes are dark from the first frame. Change it live with `acos_service_ctl {module:"ui", op:"set_theme", args:{"theme":"dark"|"light"}}` (CLI: `acos session ctl --module ui --op set_theme --args '{"theme":"dark"}'`) or scenario `set_theme` / `service_ctl: {module: ui, op: set_theme}`. `UiModeManager.getNightMode()`/`setNightMode()` answer the same state (`MODE_NIGHT_NO=1`, `MODE_NIGHT_YES=2`; auto/custom schedules are unsupported; an invalid mode raises `IllegalArgumentException`); the Binder `setNightMode()` updates manager and WMS state but does not push a live configuration change to already-running activities, so use the `ui` control op or `set_theme` for live delivery. Activities declaring `android:configChanges="uiMode"` get `onConfigurationChanged`; others are relaunched with saved state via `ActivityRelaunchItem`, as AOSP does, and all non-finishing activities in the process are updated. Live theme is refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. `theme: system` is `UNSUPPORTED_BACKEND`.
+* **WebView CSS color-scheme is not changed by ACOS theme control.** If the `webview` module is attached, the host-shared Chromium broker has no theme channel: `prefers-color-scheme` keeps the broker default. Theme replies and `acos verify` verdicts for a dark request carry `webview_css_color_scheme: "unchanged"` and an explicit `fidelity_note`; Android framework resources (`-night`) and `uiMode` are changed, WebView CSS is not.
+* **Other environment steps (`set_locale`, `set_density`, `set_time`) are unsupported on ART.**
+  `set_locale`, `set_density`, `set_time`, and the `EnvironmentChange`-based
+  `set_network` / `set_permission` scenario steps return `UNSUPPORTED_BACKEND`
   (`capability: environment`). Drive network and permissions on ART through
   `service_ctl` / `acos_service_ctl` / `acos_net` (`network`,
-  `system.permissions`); locale, density, theme, and guest clock overrides are
-  not implemented on ART.
+  `system.permissions`); locale, density, and guest clock overrides are not
+  implemented on ART.
 * **App types, one row per route.** Same APK, same engine, same verdict rules:
 
   | app type | MCP session tools (`acos_launch` -> `acos_verify`) | CLI `acos launch/observe/verify --engine art` | notes |
@@ -1431,9 +1689,44 @@ Two session-specific hints worth memorising:
   | Flutter | deferred | deferred | Recognised structurally; no driver coverage, so any result is a structural observation, never a Flutter framework verdict. |
 
 * **`reset` is host-side**: it stops the guest and starts the same APK again in
-  a fresh process with an empty app-data directory. That is the honest meaning
-  of "back to the initial UI" on this channel; the app's own Reset button is
-  never tapped for you.
+  a fresh process. `scope: task` preserves app data (`data_cleared:false`);
+  `scope: app`, `data` and `all` clear it (`data_cleared:true`). The scenario
+  `reset` step honours the same scopes, and an unsupported or explicit `null`
+  scope is `INVALID_ARGUMENT` before anything is deleted. The app's own Reset
+  button is never tapped for you.
+* **App data is addressable without an emulator (`acos_files`).** `push`,
+  `pull`, `ls`, `rm` and `read` are confined to the app's private data directory
+  (`files/`, `shared_prefs/`, `databases/`, `cache/`, `no_backup/`) and reject
+  `..`, absolute paths and symlinks. A push to prefs/databases of a running app
+  warns that the live in-memory cache will not see it; `restart_task: true` (or
+  `acos_reset {"scope": "task"}`) restarts the guest with app data preserved.
+  A scenario seeds before boot with `launch.app_files[]`.
+* **v0.8.0 reset-scope migration**: `task` is now the CLI default and preserves
+  app data. Existing clean-state automation that relied on bare `acos session
+  reset` wiping data must pass `--scope all` (or `--scope app`). For 0.7
+  compatibility the raw daemon `acos_reset` still treats an *omitted* scope as
+  `all`, while an explicit `scope:null` is rejected; MCP `acos_reset` requires
+  an explicit scope. Legacy Flutter/RN sessions accept only `scope all`, and the
+  CLI default returns an error naming `--scope all` for them.
+* **v0.8.0 contract changes (session addressing, recents, screenshot paths):**
+  omitting `session_id` on a session-targeted MCP tool resolves to the only live
+  session; with two or more live sessions it returns `SESSION_NOT_FOUND` with
+  `details.reason=ambiguous_session` and the live ids in
+  `details.live_session_ids` (zero live sessions returns `SESSION_NOT_FOUND`
+  with `details.reason=no_live_session`). Key 187 / `APP_SWITCH` (recents)
+  returns `UNSUPPORTED_ANDROID_API` (`recents not implemented`) instead of a
+  no-op pass. A path-valued screenshot (`screenshot: "<path>"`) writes the PNG
+  without inlining an image preview in the MCP reply; only `screenshot: true`
+  inlines a preview.
+* **Launching a live session id is idempotent**: `acos_launch` with the same APK
+  returns the existing tree with `reused_live_session:true` and
+  `relaunch:false`. Pass `replace:true` to restart the task through the reset
+  `task` path (app data preserved); the reply says `relaunch:true`,
+  `data_preserved:true`. A launch after the task has finished (`launched:false`,
+  `reason:"task_finished"`) restarts the task with app data preserved and
+  reports `restarted_finished_task:true`.
+* **`acos_status` after the last activity finishes** reports `launched:false`
+  with `reason:"task_finished"` instead of claiming a live task with no window.
 * **`type` needs focus.** Type goes to the focused editor through the real
   `InputConnection` (`text_path: "input-connection"`); if the focused view is
   not an editor it falls back to `KeyEvent`s (`text_path: "key-events"`,
@@ -1455,8 +1748,9 @@ Two session-specific hints worth memorising:
 * **Signing.** ACOS never installs APKs on a device; it reads them. A debug
   keystore is only needed to *build* fixtures (`tools/build/build-dogfood-apps.sh`
   generates one) and `acos doctor` reports it.
-* **Paths.** Every path argument (`apk`, `scenario`, `artifacts`, `path`) must
-  resolve under one of the roots in `ACOS_ALLOWED_ROOTS` (`:`-separated). The
+* **Paths.** Every path argument (`apk`, `scenario`, `artifacts`, `path`,
+  `from_file`) must resolve under one of the roots in `ACOS_ALLOWED_ROOTS`
+  (`:`-separated). The
   registered server defaults it to your home directory, plus the artifacts
   directory. The path is canonicalised, so a **symlink that resolves outside the
   roots is rejected** even when the link itself is inside one, and `..` is
@@ -1482,7 +1776,8 @@ Two session-specific hints worth memorising:
   `UNSUPPORTED_ANDROID_API` naming the module and the attach call, or Android's
   real missing path (`null`) where AOSP builds working behaviour out of it — see
   the generated table below. A module at `stub`/`scripted` is a documented
-  stand-in, never a real implementation: `acos_launch`, `acos_services` and
+  stand-in, never a real implementation: `acos_launch` lists the attached
+  modules only (`verbose: true` keeps the full catalog), `acos_services` and
   `verdict.json` carry the full `modules` rows with profile and fidelity, while
   per-step replies (`acos_tap`, `acos_observe_tree`, …) carry a compact
   `modules_summary` (`{attached, total}`). Only `hot` modules can be
@@ -1519,6 +1814,66 @@ Two session-specific hints worth memorising:
   to explain a failure ("the screen shows an error because the app wanted GMS"), not to
   work around it: never rewrite the app to hide it and never read it as a pass. A
   session whose app never probes carries no `gms_probed` field and pays nothing.
+
+* **WebView settings (`webview: real`) follow an explicit support matrix, never a silent no-op.**
+  The provider stores every getter's value. Values ACOS cannot honour throw a structured
+  `UnsupportedOperationException` naming the setter and value (the app crashes with that
+  message; the verdict's `error.details.session_exit.guest_crash` carries it).
+  Values applied to the engine (`view.settings`; pre-create values are replayed after
+  `view.create`):
+
+  | setter | applied values | engine action |
+  |---|---|---|
+  | `setJavaScriptEnabled`, `setUserAgentString` | any | `view.create` / `Emulation.setScriptExecutionDisabled`, `view.setUserAgent` |
+  | `setCacheMode` | integer `LOAD_DEFAULT` (-1), `LOAD_NO_CACHE` (2) | `Network.setCacheDisabled` (false / true); non-integer/null is `BAD_REQUEST` |
+  | `setLoadsImagesAutomatically`, `setBlockNetworkImage` | any | `Network.setBlockedURLs` image patterns |
+  | `setBlockNetworkLoads` | any | `Network.setBlockedURLs` `http(s)://*` + `Fetch` fail `BlockedByClient` for main-frame `http(s)` |
+  | `setUseWideViewPort`, `setLoadWithOverviewMode` | any | `Emulation.setDeviceMetricsOverride` (`mobile`) / `Emulation.setPageScaleFactor` |
+  | `setTextZoom` | positive percent | `text-size-adjust` style injected per document + `Emulation.setDeviceMetricsOverride` `textLayoutMode: mobile` |
+  | `setStandardFontFamily`, `setFixedFontFamily`, `setSansSerifFontFamily`, `setSerifFontFamily`, `setCursiveFontFamily`, `setFantasyFontFamily` | any string, once per WebView | `Page.setFontFamilies` (CDP permits one call per target; a later different value is rejected, the same value is accepted) |
+  | `setDefaultFontSize`, `setDefaultFixedFontSize` | clamped 1..72 | `Page.setFontSizes` |
+  | `setDomStorageEnabled` | any bool | per-view `Page.addScriptToEvaluateOnNewDocument` (`runImmediately: true`) overriding `localStorage`/`sessionStorage` getters to `null`; re-enabling removes the script (takes effect on the next navigation) |
+
+  Stored-only because the engine already behaves that way (accepted value; the opposite
+  value throws): `setAllowFileAccess(false)` (all non-asset `file://`, including
+  `file://localhost/...`, is denied in provider intercept; only `file:///android_asset/` is
+  served), `setAllowContentAccess(false)`, `setAllowFileAccessFromFileURLs(false)`,
+  `setAllowUniversalAccessFromFileURLs(false)`, `setSupportMultipleWindows(false)`,
+  `setJavaScriptCanOpenWindowsAutomatically(false)`, `setGeolocationEnabled(false)`,
+  `setSafeBrowsingEnabled(false)`, `setDisplayZoomControls(false)`, `setSupportZoom(false)`,
+  `setBuiltInZoomControls(false)`, `setDatabaseEnabled(false)`,
+  `setMediaPlaybackRequiresUserGesture(true)`, `setMixedContentMode(MIXED_CONTENT_COMPATIBILITY_MODE)`,
+  `setLayoutAlgorithm(NORMAL)`, `setNeedInitialFocus(true)`, `setOffscreenPreRaster(false)`.
+  `setDisabledActionModeMenuItems` accepts and stores any value (there is no action-mode menu
+  to disable). The API-34 deprecated/no-op setters accept and store any value:
+  `setSavePassword`, `setSaveFormData`, `setLightTouchEnabled`, `setEnableSmoothTransition`,
+  `setRenderPriority`, `setPluginState`, `setDatabasePath`, `setGeolocationDatabasePath`,
+  `setDefaultZoom`.
+
+  Rejected values (structured `UnsupportedOperationException` naming the setter and value):
+  the opposite polarity of the stored-only setters above (`setAllowFileAccess(true)`,
+  `setAllowContentAccess(true)`, `setAllowFileAccessFromFileURLs(true)`,
+  `setAllowUniversalAccessFromFileURLs(true)`, `setSupportMultipleWindows(true)`,
+  `setGeolocationEnabled(true)`, `setSafeBrowsingEnabled(true)`,
+  `setDisplayZoomControls(true)`, `setSupportZoom(true)`, `setBuiltInZoomControls(true)`,
+  `setDatabaseEnabled(true)`, `setMediaPlaybackRequiresUserGesture(false)`,
+  `setMixedContentMode(MIXED_CONTENT_ALWAYS_ALLOW|NEVER_ALLOW|other)`,
+  `setLayoutAlgorithm` other than `NORMAL`, `setNeedInitialFocus(false)`,
+  `setOffscreenPreRaster(true)`); `setCacheMode` other than -1 or 2;
+  `setTextZoom(<= 0)`; `setMinimumFontSize`, `setMinimumLogicalFontSize`,
+  `setDefaultTextEncodingName` (always); and a second, different font-family change after
+  `Page.setFontFamilies` was applied to that WebView.
+
+  Engine-default getters: `getDefaultTextEncodingName() == "windows-1252"`,
+  `getMinimumFontSize() == 0`, `getMinimumLogicalFontSize() == 0`,
+  `getLayoutAlgorithm() == NORMAL`, `getDefaultFixedFontSize() == 13`. The provider's
+  `getDomStorageEnabled()` defaults to `true` (the engine has DOM storage enabled; AOSP's
+  `WebSettings` API default is `false`), and `setDomStorageEnabled(false)` replays after
+  `view.create` when set before create. DOM-storage caveats: disabling takes effect
+  immediately and on every new document/iframe via the injected getters; `delete window.localStorage`
+  cannot restore it; another same-origin WebView with DOM storage enabled is unaffected, but
+  cross-window `storage` events from it are not suppressed; re-enabling takes effect only on
+  the next navigation.
 
 * **Started services run like AOSP's `ActiveServices`; a few things are reported, not modelled.**
   `Context.startService` / `startForegroundService` to a service of any installed package

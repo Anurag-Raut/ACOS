@@ -1,0 +1,40 @@
+version: 1
+name: text-clear
+description: >-
+  Clear the focused EditText through the InputConnection (select all, then
+  delete) before typing the replacement, so the saved value is the replacement
+  and not the original plus the replacement.
+app: fixtures/build/apps/text-input.apk
+engine: art
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+animations: off
+expectation: pass
+steps:
+  - launch:
+      activity: dev.acos.fixtures.textinput/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: input}
+      timeout_ms: 10000
+  - tap:
+      selector: {id: input}
+  - type:
+      selector: {id: input}
+      text: old
+  - type:
+      selector: {id: input}
+      text: new
+      clear: true
+  - assert_text:
+      selector: {id: input}
+      text: {exact: new}
+  - tap:
+      selector: {id: save}
+  - assert_text:
+      selector: {id: saved}
+      text: {exact: "Saved: new"}

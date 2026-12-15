@@ -10,7 +10,7 @@
 //! capability probe (never hard-coded) and folds in the summary lines of
 //! `COMPATIBILITY.md` when that file is readable.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use acos_protocol::Fidelity;
 use serde_json::{json, Value};
@@ -166,10 +166,12 @@ pub fn mcp_topic(infos: &[ToolInfo]) -> String {
     out.push_str("## MCP tools (this build, generated from the live tool list)\n\n");
     out.push_str(
         "Each row is a tool `tools/list` advertises right now: the arguments it takes, one call \
-         you can paste, and what comes back. `session_id` defaults to this server's own session \
-         (`mcp-<pid>`), so a single-agent loop never has to pass one. Tools that are NOT in this \
-         table are not implemented by this build and are not advertised; a call to one still \
-         returns a structured `unsupported` rather than a fake pass.\n\n",
+         you can paste, and what comes back. `session_id` may be omitted when exactly one live \
+         session exists; it resolves to that session. With zero or two or more live sessions, \
+         session tools return `SESSION_NOT_FOUND` (`details.reason=ambiguous_session` when more \
+         than one is live) listing the live session ids. Tools that are NOT in this table are not \
+         implemented by this build and are not advertised; a call to one still returns a \
+         structured `unsupported` rather than a fake pass.\n\n",
     );
     out.push_str("| tool | required | optional | example | returns |\n");
     out.push_str("|---|---|---|---|---|\n");
@@ -244,8 +246,8 @@ fn schema_properties(schema: &Value) -> Vec<String> {
 }
 
 /// `base` is the identity envelope every tool carries (`request_id` /
-/// `session_id`); a cheat sheet says `session_id` defaults to this server's own
-/// session, so repeating `base` in every row would be noise.
+/// `session_id`); a cheat sheet says `session_id` resolves to the only live
+/// session when omitted, so repeating `base` in every row would be noise.
 fn required_args(schema: &Value) -> Vec<String> {
     schema
         .get("required")
@@ -350,7 +352,7 @@ fn tool_returns(tool: &ToolInfo) -> &'static str {
             "the launch ladder (`stages[]`), `reached_stage`, `package`/`activity`, \n`session_id`, `artifacts_dir`, `settle`, full `modules[]` and the frame identity; a non-ok rung carries the blocker"
         }
         "acos_observe_tree" => {
-            "`nodes[]` (id, class, resource_id, text, content_desc, bounds, visible/\nenabled/focused/clickable/scrollable), `windows`, `truncated`, `max_nodes`, `tree_path`, `modules_summary`"
+            "`nodes[]` (id, class, resource_id, text, content_desc, bounds, visible/\nenabled/focused/clickable/scrollable), `windows`, `truncated`, `tree.complete`, `tree.truncated_by`, `max_nodes`, `tree_path`, `modules_summary`"
         }
         "acos_tap" => {
             "`handled` (the app window's own `finishInputEvent` answer), `accepted`, \n`state_changed`, `target` (resolved node + the hit-test at the injected point, \nwith the clickable node to tap instead), `acks`, `modules_summary` and `pixels_changed` when measured"
@@ -363,10 +365,12 @@ fn tool_returns(tool: &ToolInfo) -> &'static str {
             "`handled` (per-event `finishInputEvent` bit of a real DOWN/MOVE/UP stream), \n`accepted`, `state_changed`, `target`, the injected gesture seqs/acks, `modules_summary`, and `until` \n(`found`/`attempts`/`frame_seq`) when the call searched for a selector"
         }
         "acos_logs" => "`logs[]` (priority, tag, message, line, repeat_count), `total`/`count`, `filter`, `stage_reached`, `crash`, `modules_summary`",
-        "acos_status" => "`launched`, `stage_reached`, `published_frames`, `package`/`activity`, `capabilities`, `modules_summary`",
+        "acos_files" => "`op`, `path`, `guest_path`, `bytes` and `sha256` for push/pull/read; `entries[]` (`name`, `kind`, `bytes`, `mode`) for ls; `removed`/`kind`/`bytes` for rm; a push to live SharedPreferences/databases carries `live_cache_warning`, and `restart_task:true` reports `restarted`/`restart_scope`",
+        "acos_status" => "`launched`, `reason`, `stage_reached`, `published_frames`, `package`/`activity`, `modules_summary`",
         "acos_services" => "`attached[]` (`id`, `profile`) and full `modules[]` (`id`, `profile`, `attach`, `state`, `fidelity`, `reason`); attach/detach answer with the set they produced",
-        "acos_service_ctl" => "`id`, `op`, `value` (the module's own answer) and `modules_summary` after the control (call `acos_services` for full module rows); a detached module is a structured refusal",
+        "acos_service_ctl" => "`id`, `op`, `value` (the module's own answer) and `modules_summary` after the control (call `acos_services` for full module rows); a detached module is a structured refusal; `module: ui, op: set_theme` changes the live theme (`theme`, `ui_mode`, fidelity note when WebView is attached)",
         "acos_annotations" => "`annotations[]` (or single `annotation` on `add`/`resolve`, `deleted_id` on `delete`, `cleared` on `clear`; an `add` repeating a `request_id` has `deduplicated`, plus `removed` and `id` instead of `annotation` once that item is gone) with `id`, `kind`, `status`, `comment`, `bounds`, `nodes`, `activity`, `package`, `display`, `screenshot_path`, `request_id`, and `open_count`/`resolved_count`/`total_count`",
+        "acos_record" => "`recording_id`, `frames`, `dropped`, `duration_ms`, `fps` (actual), `variable_frame_rate: true`, `stop_reason`, `paths` (`dir`, `frames_dir`, `manifest`, `apng`, `mp4`) and `manifest_path`/`apng_path`/`mp4_path`; `start` returns the active recording id and stream info, `stop` finalises, `status` reports the active or last recording",
         "acos_capabilities" => "the implemented command list, the resolved `acos` binary/version, the server limits and — with `session_id` — that session's attached modules",
         "acos_net" => "`action`, the relay state (`up`, `pasta_version`, `host_ports`) and this \n                       session's own row (`networked`, `offline`, `delay_ms`, `loss_pct`); \n                       `hostport` also returns the relay's `host_ports` list",        "acos_doctor" => "`checks[]` with pass/fail and a concrete `fix` per failing check",
         "acos_help" => "`guide` (the requested section), `guide_topics`, `fidelity_rules`, `supported`/`unsupported`",
@@ -375,7 +379,7 @@ fn tool_returns(tool: &ToolInfo) -> &'static str {
         "acos_run" => "`session_id`, package, effective isolation/display/fidelity and optionally the first frame (reference engine)",
         "acos_action" => "`accepted`, `state_changed`, the input-ack event seq and optionally a fresh frame",
         "acos_verify" => "`verdict` (pass/fail/unsupported per step), reached fidelity, `repro`, artifact paths and the wall time",
-        "acos_reset" => "the relaunched session's ladder and a fresh frame identity (app data is empty)",
+        "acos_reset" => "`scope: task` preserves app data; `app`/`data`/`all` clear it",
         "acos_destroy" => "`destroyed` and the session id; idempotent",
         "acos_run_dex" => "`exit_code`, `stdout`, `stderr` and any uncaught exception",
         // Not advertised in this build (hidden), so never rendered; a new tool
@@ -412,22 +416,189 @@ fn section(topic: &str) -> Option<String> {
     }
 }
 
-/// Build the structured help payload.
+/// Maximum bytes of guide text one `acos_help {"topic": ...}` reply inlines.
+pub const MAX_HELP_TOPIC_BYTES: usize = 12 * 1024;
+
+fn help_dir(root: Option<&Path>) -> Option<PathBuf> {
+    root.map(|root| root.join("help"))
+}
+
+fn write_help_file(root: Option<&Path>, name: &str, text: &str) -> std::io::Result<PathBuf> {
+    let dir = help_dir(root).unwrap_or_else(|| std::env::temp_dir().join("acos-help"));
+    std::fs::create_dir_all(&dir)?;
+    let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+    let path = dir.join(format!(
+        "{}-{}.md",
+        safe_help_name(name),
+        std::process::id()
+    ));
+    std::fs::write(&path, text)?;
+    Ok(path)
+}
+
+fn safe_help_name(name: &str) -> String {
+    let safe: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe.is_empty() {
+        "guide".to_string()
+    } else {
+        safe
+    }
+}
+
+fn bounded_topic_text(text: &str, path: Option<&Path>) -> String {
+    if text.len() <= MAX_HELP_TOPIC_BYTES {
+        return text.to_string();
+    }
+    let path = path
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "<not written>".to_string());
+    let marker = format!(
+        "\n\n… [ACOS: this guide topic is {} bytes; showing the first {{}} bytes. Full text: {path}] …\n",
+        text.len()
+    );
+    let budget = MAX_HELP_TOPIC_BYTES
+        .saturating_sub(marker.len() + 32)
+        .max(1024);
+    let mut cut = budget.min(text.len());
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    if let Some(newline) = text[..cut].rfind('\n') {
+        if newline > budget / 2 {
+            cut = newline;
+        }
+    }
+    format!("{}{}", &text[..cut], marker.replace("{}", &cut.to_string()))
+}
+
+fn guide_fields(
+    topic: Option<&str>,
+    infos: &[ToolInfo],
+    root: Option<&Path>,
+) -> serde_json::Map<String, Value> {
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        "guide_topic".into(),
+        match topic {
+            Some(topic) if is_topic(topic) => json!(topic),
+            _ => Value::Null,
+        },
+    );
+    fields.insert(
+        "guide_unknown_topic".into(),
+        json!(topic.is_some_and(|topic| !is_topic(topic))),
+    );
+    fields.insert("guide_topics".into(), json!(topic_list()));
+    fields.insert("guide_all_topic".into(), json!(ALL_TOPIC));
+    fields.insert("guide_source".into(), json!("docs/AGENT_GUIDE.md"));
+    match topic {
+        None => {
+            fields.insert("guide".into(), json!(skeleton()));
+        }
+        Some(ALL_TOPIC) => {
+            let text = full_guide();
+            let bytes = text.len();
+            match write_help_file(root, ALL_TOPIC, &text) {
+                Ok(path) => fields.insert("guide_path".into(), json!(path.display().to_string())),
+                Err(error) => fields.insert("guide_write_error".into(), json!(error.to_string())),
+            };
+            fields.insert("guide_bytes".into(), json!(bytes));
+            fields.insert("guide_truncated".into(), json!(false));
+            fields.insert(
+                "guide_note".into(),
+                json!("the complete guide was written to guide_path instead of being inlined"),
+            );
+        }
+        Some(topic) if is_topic(topic) => {
+            let text = guide_with(Some(topic), infos);
+            let bytes = text.len();
+            let truncated = bytes > MAX_HELP_TOPIC_BYTES;
+            let path = if truncated {
+                match write_help_file(root, topic, &text) {
+                    Ok(path) => Some(path),
+                    Err(error) => {
+                        fields.insert("guide_write_error".into(), json!(error.to_string()));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            fields.insert(
+                "guide".into(),
+                json!(bounded_topic_text(&text, path.as_deref())),
+            );
+            fields.insert("guide_bytes".into(), json!(bytes));
+            fields.insert("guide_truncated".into(), json!(truncated));
+            if let Some(path) = path {
+                fields.insert("guide_path".into(), json!(path.display().to_string()));
+            }
+        }
+        Some(_) => {
+            fields.insert("guide".into(), json!(skeleton()));
+        }
+    }
+    fields
+}
+
+/// The short structured help payload: the skeleton, the topic list and the
+/// pointers, never the playbook or the complete guide.
 pub fn build_help(
     caps: &Capabilities,
     info: &BackendInfo,
     compatibility_root: Option<&Path>,
 ) -> Value {
-    build_help_topic(caps, info, compatibility_root, None)
+    let value = build_help_topic_in(caps, info, compatibility_root, None, None);
+    rich_help(value, caps, compatibility_root)
 }
 
-/// `build_help` for one guide topic (`None` = the whole guide).
+/// `build_help` for one guide topic (`None` = the short skeleton).
 pub fn build_help_topic(
     caps: &Capabilities,
     info: &BackendInfo,
     compatibility_root: Option<&Path>,
     topic: Option<&str>,
 ) -> Value {
+    build_help_topic_in(caps, info, compatibility_root, None, topic)
+}
+
+/// [`build_help_topic`] with the directory large guide topics are written to.
+pub fn build_help_topic_in(
+    caps: &Capabilities,
+    info: &BackendInfo,
+    _compatibility_root: Option<&Path>,
+    help_root: Option<&Path>,
+    topic: Option<&str>,
+) -> Value {
+    let infos = tool_infos(caps);
+    let mut value = json!({
+        "loop": "inspect -> verify -> read verdict.json -> fix -> rerun",
+        "backend": {
+            "binary": info.binary.as_ref().map(|p| p.display().to_string()),
+            "version": info.version,
+            "probed": caps.probed,
+            "probe_error": caps.probe_error,
+        },
+        "note": "ask for one topic by name; topic \"all\" writes the complete guide to guide_path",
+    });
+    if let Some(object) = value.as_object_mut() {
+        for (key, field) in guide_fields(topic, &infos, help_root) {
+            object.insert(key, field);
+        }
+    }
+    value
+}
+
+fn rich_help(mut value: Value, caps: &Capabilities, compatibility_root: Option<&Path>) -> Value {
     let infos = tool_infos(caps);
     let supported: Vec<&str> = infos
         .iter()
@@ -446,7 +617,6 @@ pub fn build_help_topic(
             })
         })
         .collect();
-
     let error_playbook = json!([
         {
             "category": "engine cannot do it (status=unsupported)",
@@ -510,55 +680,49 @@ pub fn build_help_topic(
         });
 
     let markdown = render_markdown(&supported, &unsupported);
-
-    json!({
-        "loop": "inspect -> verify -> read verdict.json -> fix -> rerun",
-        "workflow": [
-            "1. acos_inspect the APK (static only; never executes) to learn package, launcher, SDK, DEX/native inventory.",
-            "2. acos_capability_report (once implemented) or acos_capabilities to check the engine can do what the task needs.",
-            "3. acos_verify an APK + scenario into an artifacts directory; the verdict and step evidence are the product.",
-            "4. Read verdict.json and steps/NN-*.json on a non-pass; never guess.",
-            "5. Fix the app or the scenario, then rerun into a fresh directory. Reuse the same scenario so the comparison is meaningful.",
-            "6. A pass is valid only when its evidence exists; `unsupported` is never a pass."
-        ],
-        "error_playbook": error_playbook,
-        "fidelity_rules": [
-            {"level": "static-analysis", "proves": "host APK/DEX parsing only; no runtime behaviour"},
-            {"level": "jvm-reference", "proves": "host OpenJDK pure-Java semantics only; never Android/ART/framework/JNI/rendering"},
-            {"level": "native-runtime", "proves": "ACOS executed it; not ART-validated unless validated_against says so"},
-            {"level": "art-reference", "proves": "real ART on a reference image; authoritative for the stated API/ABI"},
-            {"level": "physical-device", "proves": "a real device/OEM target"},
-            {"level": "simulated", "proves": "the mock path only; not an Android success"},
-            {"level": "n/a", "proves": "nothing about app behaviour: this is a meta reply (help/capabilities/doctor) about ACOS itself"}
-        ],
-        "supported": supported,
-        "unsupported": unsupported,
-        "backend": {
-            "binary": info.binary.as_ref().map(|p| p.display().to_string()),
-            "version": info.version,
-            "probed": caps.probed,
-            "probe_error": caps.probe_error,
-        },
-        "available_command_fidelity": infos.iter()
-            .filter(|t| t.available)
-            .filter_map(|t| t.command.map(|c| (t.tool_name.as_str(), command_fidelity(c).as_str())))
-            .map(|(tool, fidelity)| json!({"tool": tool, "fidelity": fidelity}))
-            .collect::<Vec<_>>(),
-        "default_command_fidelity": fidelity.as_str(),
-        "compatibility": compatibility,
-        "markdown": markdown,
-        // The agent guide (embedded from `docs/AGENT_GUIDE.md`): the full text,
-        // the requested topic when one was asked for, and the topic list.
-        "guide": guide_with(topic, &infos),
-        "guide_topic": match topic {
-            Some(topic) if is_topic(topic) => Some(topic),
-            _ => None,
-        },
-        "guide_unknown_topic": topic.is_some_and(|t| !is_topic(t)),
-        "guide_topics": topic_list(),
-        "guide_all_topic": ALL_TOPIC,
-        "guide_source": "docs/AGENT_GUIDE.md",
-    })
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "workflow".into(),
+            json!([
+                "1. acos_inspect the APK (static only; never executes) to learn package, launcher, SDK, DEX/native inventory.",
+                "2. acos_capability_report (once implemented) or acos_capabilities to check the engine can do what the task needs.",
+                "3. acos_verify an APK + scenario into an artifacts directory; the verdict and step evidence are the product.",
+                "4. Read verdict.json and steps/NN-*.json on a non-pass; never guess.",
+                "5. Fix the app or the scenario, then rerun into a fresh directory. Reuse the same scenario so the comparison is meaningful.",
+                "6. A pass is valid only when its evidence exists; `unsupported` is never a pass."
+            ]),
+        );
+        object.insert("error_playbook".into(), error_playbook);
+        object.insert(
+            "fidelity_rules".into(),
+            json!([
+                {"level": "static-analysis", "proves": "host APK/DEX parsing only; no runtime behaviour"},
+                {"level": "jvm-reference", "proves": "host OpenJDK pure-Java semantics only; never Android/ART/framework/JNI/rendering"},
+                {"level": "native-runtime", "proves": "ACOS executed it; not ART-validated unless validated_against says so"},
+                {"level": "art-reference", "proves": "real ART on a reference image; authoritative for the stated API/ABI"},
+                {"level": "physical-device", "proves": "a real device/OEM target"},
+                {"level": "simulated", "proves": "the mock path only; not an Android success"},
+                {"level": "n/a", "proves": "nothing about app behaviour: this is a meta reply (help/capabilities/doctor) about ACOS itself"}
+            ]),
+        );
+        object.insert("supported".into(), json!(supported));
+        object.insert("unsupported".into(), json!(unsupported));
+        object.insert(
+            "available_command_fidelity".into(),
+            json!(infos
+                .iter()
+                .filter(|t| t.available)
+                .filter_map(|t| t
+                    .command
+                    .map(|c| (t.tool_name.as_str(), command_fidelity(c).as_str())))
+                .map(|(tool, fidelity)| json!({"tool": tool, "fidelity": fidelity}))
+                .collect::<Vec<_>>()),
+        );
+        object.insert("default_command_fidelity".into(), json!(fidelity.as_str()));
+        object.insert("compatibility".into(), compatibility.unwrap_or(Value::Null));
+        object.insert("markdown".into(), json!(markdown));
+    }
+    value
 }
 
 fn render_markdown(supported: &[&str], unsupported: &[Value]) -> String {
@@ -624,6 +788,46 @@ mod tests {
             .any(|v| v == "acos_inspect"));
         assert!(help["markdown"].as_str().unwrap().contains("acos_inspect"));
         assert!(help["loop"].as_str().unwrap().contains("inspect"));
+    }
+
+    #[test]
+    fn the_default_help_is_short_and_every_topic_is_bounded() {
+        let caps = Capabilities::unprobed();
+        let info = BackendInfo {
+            binary: None,
+            version: None,
+        };
+        let default = build_help_topic_in(&caps, &info, None, None, None);
+        let default_text = serde_json::to_string(&default).unwrap();
+        assert!(
+            default_text.len() < 4096,
+            "default help payload is {} bytes",
+            default_text.len()
+        );
+        assert!(default.get("error_playbook").is_none());
+        assert!(default.get("markdown").is_none());
+        assert!(default["guide"].as_str().is_some());
+
+        let dir = std::env::temp_dir().join(format!("acos-help-bounds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for topic in topic_list() {
+            let value = build_help_topic_in(&caps, &info, None, Some(&dir), Some(topic));
+            let text = value["guide"].as_str().unwrap_or_default();
+            assert!(
+                text.len() <= MAX_HELP_TOPIC_BYTES + 512,
+                "topic {topic} is {} bytes",
+                text.len()
+            );
+            if value["guide_truncated"] == json!(true) {
+                let path = value["guide_path"].as_str().expect("guide_path");
+                assert!(std::path::Path::new(path).is_file());
+            }
+        }
+        let all = build_help_topic_in(&caps, &info, None, Some(&dir), Some(ALL_TOPIC));
+        assert!(all.get("guide").is_none());
+        let path = all["guide_path"].as_str().expect("guide_path");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), full_guide());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

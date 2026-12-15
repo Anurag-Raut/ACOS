@@ -1,0 +1,22 @@
+version: 1
+name: negative-covered-screens-overlays-wrong
+description: >-
+  A translucent overlay and a partial sheet must not hide the base text, so
+  asserting the base text not visible must fail with ASSERTION_FAILED.
+app: fixtures/build/apps/covered-screens.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 512, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.coveredscreens/.MainActivity
+      clear_state: true
+      extras:
+        mode: overlays
+  - assert_not_visible:
+      selector: {text: {exact: "Covered target"}}

@@ -1,0 +1,47 @@
+version: 1
+name: negative-capture-settle-content-pixel
+description: >-
+  A capture settled by content still never backs a pixel assertion: the following
+  assert_region fails closed with content_settle_pixel.
+app: fixtures/build/apps/settle-lab.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+animations: on
+expectation: fail
+expect_error: {code: ASSERTION_FAILED, reason: content_settle_pixel}
+budgets:
+  memory_mib: 512
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.settletab/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: progress_start}
+      timeout_ms: 20000
+  - tap:
+      selector: {id: progress_start}
+      settle: content
+      settle_timeout_ms: 15000
+  - wait_for:
+      selector: {id: progress_stop}
+      timeout_ms: 15000
+  - capture:
+      name: content-capture
+      format: png
+      fresh: true
+      settle: content
+      settle_timeout_ms: 15000
+  - assert_region:
+      x: 0
+      y: 0
+      w: 200
+      h: 200
+      min_distinct_colors: 1

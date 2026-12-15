@@ -6,6 +6,7 @@
     <string name="touched">touched</string>
     <string name="touched_delayed">touched-delayed</string>
     <string name="long_pressed">long-pressed</string>
+    <string name="long_clicked">long-clicked</string>
     <string name="flung">flung</string>
     <string name="inc">Increment</string>
     <string name="initial">0</string>

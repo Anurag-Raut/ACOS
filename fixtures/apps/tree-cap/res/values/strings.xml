@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ACOS Tree Cap</string>
+    <string name="first">First visible</string>
+    <string name="second">Second visible</string>
+    <string name="third">Third visible</string>
+</resources>

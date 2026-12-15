@@ -218,5 +218,6 @@ pub(crate) fn build_config(vm: &mut Vm) -> Result<Handle, BindAppError> {
     vm.set_field(config, "fontScale", JavaValue::Float(1.0))?;
     // `Configuration.ORIENTATION_PORTRAIT`.
     vm.set_field(config, "orientation", JavaValue::Int(1))?;
+    vm.set_field(config, "uiMode", JavaValue::Int(0x11))?;
     Ok(config)
 }

@@ -1,0 +1,46 @@
+version: 1
+name: gaten-covered-screens
+description: >-
+  After skipping Anki setup on Gaten, the previous onboarding steps and the
+  warm-mounted Home screen stay in the raw tree but are flagged occluded and
+  excluded from visible selectors; only the Connect WaniKani step remains.
+app: /home/Qui/Projects/acos/.cache/gaten/gaten-dev-f52df4f-x86_64-debug.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 400}
+animations: off
+expectation: pass
+budgets: {memory_mib: 4096, wall_ms: 240000}
+steps:
+  - launch:
+      activity: com.gaten.app.MainActivity
+      clear_state: true
+      settle: content
+      settle_timeout_ms: 20000
+  - tap:
+      selector: {content_desc: {exact: "Set up Gaten"}}
+      settle: content
+      settle_timeout_ms: 20000
+  - tap:
+      selector: {content_desc: {exact: "Skip lookup mode setup"}}
+      settle: content
+      settle_timeout_ms: 20000
+  - tap:
+      selector: {content_desc: {exact: "Skip Anki setup"}}
+      settle: content
+      settle_timeout_ms: 20000
+  - wait_for:
+      selector: {text: {contains: "Connect WaniKani"}}
+      timeout_ms: 30000
+      settle: content
+      settle_timeout_ms: 20000
+  - assert_visible:
+      selector: {content_desc: {exact: "Skip WaniKani setup and finish"}}
+  - assert_not_visible:
+      selector: {text: {contains: "Daily streak"}}
+  - assert_not_visible:
+      selector: {content_desc: {exact: "Skip Anki setup"}}
+  - assert_not_visible:
+      selector: {content_desc: {exact: "Skip lookup mode setup"}}
