@@ -241,15 +241,15 @@ impl TreeChanges {
 
     /// True when most of the screen the action started from changed.
     ///
-    /// `before_nodes` / `after_nodes` are the total node counts of the two
-    /// trees. A whole-screen navigation (the old screen's nodes removed or
-    /// changed, the new screen's nodes added or changed) reports `true`; a
-    /// single label update among many nodes stays `false`.
+    /// `before_nodes` / `after_nodes` are the visible leaf counts of the two
+    /// trees. A replacement is counted once (`removed.max(added)`, not
+    /// `removed + added`), plus matched nodes whose state changed; two thirds
+    /// of the larger visible leaf count marks a whole-screen transition.
     #[must_use]
     pub fn screen_replaced(&self, before_nodes: usize, after_nodes: usize) -> bool {
         let screen = before_nodes.max(after_nodes);
-        screen > 0
-            && (self.counts.added + self.counts.removed + self.counts.changed) * 2 >= screen
+        let changed = self.counts.removed.max(self.counts.added) + self.counts.changed;
+        screen > 0 && changed * 3 >= screen * 2
     }
 
     /// The default action reply's bounded diff: counts, a `screen_replaced`
@@ -277,6 +277,12 @@ impl TreeChanges {
             "screen_nodes".into(),
             serde_json::json!({"before": before_nodes, "after": after_nodes}),
         );
+        if let Some(focused) = &self.focused {
+            object.insert(
+                "focused".into(),
+                serde_json::to_value(focused).unwrap_or(Value::Null),
+            );
+        }
         if screen_replaced {
             object.insert(
                 "note".into(),
@@ -327,12 +333,6 @@ impl TreeChanges {
                     || self.counts.changed > MAX_DIFF_SUMMARY_NODES,
             ),
         );
-        if let Some(focused) = &self.focused {
-            object.insert(
-                "focused".into(),
-                serde_json::to_value(focused).unwrap_or(Value::Null),
-            );
-        }
         object.insert(
             "note".into(),
             Value::String(
@@ -341,6 +341,30 @@ impl TreeChanges {
             ),
         );
         Value::Object(object)
+    }
+}
+
+/// Count visible leaf nodes (nodes with no children) in a tree.
+#[must_use]
+pub fn visible_leaf_count(tree: &UiTree) -> usize {
+    fn walk(nodes: &[UiNode], visible_ancestors: bool) -> usize {
+        nodes
+            .iter()
+            .map(|node| {
+                let visible = visible_ancestors && node.visible;
+                if node.children.is_empty() {
+                    usize::from(visible)
+                } else {
+                    walk(&node.children, visible)
+                }
+            })
+            .sum()
+    }
+    let count = walk(&tree.nodes, true);
+    if count == 0 {
+        tree.all_nodes().len()
+    } else {
+        count
     }
 }
 
@@ -759,8 +783,8 @@ mod tests {
     fn summary_keeps_counts_and_the_first_page_for_a_small_change() {
         let before = counter_tree("0", false);
         let after = counter_tree("1", false);
-        let before_nodes = before.all_nodes().len();
-        let after_nodes = after.all_nodes().len();
+        let before_nodes = visible_leaf_count(&before);
+        let after_nodes = visible_leaf_count(&after);
         let changes = TreeChanges::diff(Some(&before), &after, DiffFrames::default(), "Main");
         let summary = changes.summary(before_nodes, after_nodes);
         assert_eq!(summary["screen_replaced"], false);
@@ -798,7 +822,10 @@ mod tests {
         let before = tree(before_nodes);
         let after = tree(after_nodes);
         let changes = TreeChanges::diff(Some(&before), &after, DiffFrames::default(), "");
-        let summary = changes.summary(before.all_nodes().len(), after.all_nodes().len());
+        let summary = changes.summary(
+            visible_leaf_count(&before),
+            visible_leaf_count(&after),
+        );
         assert_eq!(summary["screen_replaced"], true);
         assert_eq!(summary["counts"]["added"], 12);
         assert_eq!(summary["counts"]["removed"], 12);
@@ -821,7 +848,10 @@ mod tests {
         let before_tree = tree(before);
         let after_tree = tree(after);
         let changes = TreeChanges::diff(Some(&before_tree), &after_tree, DiffFrames::default(), "");
-        let summary = changes.summary(before_tree.all_nodes().len(), after_tree.all_nodes().len());
+        let summary = changes.summary(
+            visible_leaf_count(&before_tree),
+            visible_leaf_count(&after_tree),
+        );
         assert_eq!(summary["screen_replaced"], true);
         let partial = TreeChanges::diff(
             Some(&counter_tree("0", false)),
@@ -837,5 +867,99 @@ mod tests {
             MAX_DIFF_SUMMARY_NODES + 8
         );
         assert_eq!(full["counts"]["changed"], MAX_DIFF_SUMMARY_NODES + 8);
+    }
+
+    #[test]
+    fn a_quarter_screen_replacement_keeps_the_delta_lists() {
+        let before_nodes: Vec<UiNode> = (0..100)
+            .map(|i| {
+                node(
+                    &format!("old{i}"),
+                    "android.widget.TextView",
+                    &format!("app:id/old{i}"),
+                    "old",
+                )
+            })
+            .collect();
+        let mut after_nodes: Vec<UiNode> = (0..75)
+            .map(|i| {
+                node(
+                    &format!("old{i}"),
+                    "android.widget.TextView",
+                    &format!("app:id/old{i}"),
+                    "old",
+                )
+            })
+            .collect();
+        after_nodes.extend((0..25).map(|i| {
+            node(
+                &format!("new{i}"),
+                "android.widget.TextView",
+                &format!("app:id/new{i}"),
+                "new",
+            )
+        }));
+        let before = tree(before_nodes);
+        let after = tree(after_nodes);
+        let changes = TreeChanges::diff(Some(&before), &after, DiffFrames::default(), "");
+        let summary = changes.summary(
+            visible_leaf_count(&before),
+            visible_leaf_count(&after),
+        );
+        assert_eq!(changes.counts.removed, 25);
+        assert_eq!(changes.counts.added, 25);
+        assert_eq!(summary["screen_replaced"], false);
+        assert!(!summary["removed"].as_array().unwrap().is_empty());
+        assert!(!summary["added"].as_array().unwrap().is_empty());
+        assert_eq!(summary["removed"].as_array().unwrap().len(), 20);
+        assert_eq!(summary["added"].as_array().unwrap().len(), 20);
+    }
+
+    #[test]
+    fn a_full_leaf_swap_inside_deep_containers_is_screen_replaced_with_focus() {
+        let make = |prefix: &str, focused_index: Option<usize>| {
+            let wrappers: Vec<UiNode> = (0..100)
+                .map(|i| {
+                    let mut leaf = node(
+                        &format!("{prefix}{i}"),
+                        "android.widget.TextView",
+                        &format!("app:id/{prefix}{i}"),
+                        "text",
+                    );
+                    if focused_index == Some(i) {
+                        leaf.focused = true;
+                    }
+                    node(
+                        &format!("wrap-{i}"),
+                        "android.widget.FrameLayout",
+                        &format!("app:id/wrap-{i}"),
+                        "",
+                    )
+                    .with_children(vec![leaf])
+                })
+                .collect();
+            tree(vec![node(
+                "root",
+                "android.widget.FrameLayout",
+                "app:id/root",
+                "",
+            )
+            .with_children(wrappers)])
+        };
+        let before = make("old", None);
+        let after = make("new", Some(7));
+        assert_eq!(visible_leaf_count(&before), 100);
+        assert_eq!(visible_leaf_count(&after), 100);
+        assert!(before.all_nodes().len() > 150);
+        let changes = TreeChanges::diff(Some(&before), &after, DiffFrames::default(), "");
+        let summary = changes.summary(
+            visible_leaf_count(&before),
+            visible_leaf_count(&after),
+        );
+        assert_eq!(changes.counts.removed, 100);
+        assert_eq!(changes.counts.added, 100);
+        assert_eq!(summary["screen_replaced"], true);
+        assert!(summary.get("added").is_none());
+        assert_eq!(summary["focused"]["id"], Value::String("new7".into()));
     }
 }

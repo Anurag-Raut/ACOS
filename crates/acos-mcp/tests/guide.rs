@@ -188,7 +188,6 @@ fn help_tool_serves_the_guide_and_its_topics() {
         "no topic was asked for"
     );
 
-    // `topic: "all"` writes the complete guide to a file instead of inlining it.
     let all = client.call_tool("acos_help", json!({"topic": "all"}));
     let envelope = common::envelope_of(&all);
     assert_eq!(
