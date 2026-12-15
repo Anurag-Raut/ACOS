@@ -1,0 +1,75 @@
+version: 1
+name: webview-settings
+description: >-
+  Launch webview-settings-probe with the `webview` module real, apply the
+  hardening WebSettings set (file/content access off, DOM storage on, block
+  network loads/images, text zoom 120, font sizes/families, deprecated no-ops,
+  and the stored-by-polarity switches), and verify the getters, the applied
+  page font size, and the rendered page text.
+app: fixtures/build/apps/webview-settings-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - screenshot
+expectation: pass
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewsettings/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "settings applied"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "getters: allowFileAccess=false allowContentAccess=false allowFileAccessFromFileURLs=false allowUniversalAccessFromFileURLs=false domStorage=true"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "multipleWindows=false jsCanOpenWindows=false safeBrowsing=false displayZoomControls=false supportZoom=false builtInZoomControls=false databaseEnabled=false"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "mediaPlaybackGesture=true mixedContent=2 textZoom=120 defaultFontSize=24 defaultFixedFontSize=14 standardFontFamily=DejaVu Sans fixedFontFamily=DejaVu Sans Mono serifFontFamily=DejaVu Serif"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "cacheMode=2 loadsImages=false blockNetworkImage=true blockNetworkLoads=true useWideViewPort=true loadWithOverviewMode=false userAgent=AcosSettingsProbe/1.0"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "savePassword=false saveFormData=false lightTouch=false smoothTransition=false pluginState=OFF databasePath=/data/local/tmp/db defaultZoom=MEDIUM disabledActionModeMenuItems=1 offscreenPreRaster=false defaultTextEncodingName=UTF-8"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "page finished"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "19.2px|acos settings page"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {text: {exact: "acos settings page"}}
+      text: {contains: "acos settings page"}
+      timeout_ms: 12000
+  - capture:
+      name: webview-settings-page

@@ -1,0 +1,203 @@
+package dev.acos.fixtures.webviewsettings;
+
+import android.app.Activity;
+import android.content.Context;
+import android.os.Bundle;
+import android.util.Base64;
+import android.util.Log;
+import android.view.Gravity;
+import android.view.ViewGroup;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+public class MainActivity extends Activity {
+    private static final String TAG = "WVSettings";
+
+    private static final class SettingsWebView extends WebView {
+        private String pendingUrl;
+        private boolean loaded;
+
+        SettingsWebView(Context context) {
+            super(context);
+        }
+
+        void loadWhenSized(String url) {
+            pendingUrl = url;
+            if (!loaded && getWidth() > 0 && getHeight() > 0) {
+                loaded = true;
+                post(() -> loadUrl(pendingUrl));
+            }
+        }
+
+        @Override
+        protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            super.onSizeChanged(w, h, oldw, oldh);
+            if (!loaded && pendingUrl != null && w > 0 && h > 0) {
+                loaded = true;
+                post(() -> loadUrl(pendingUrl));
+            }
+        }
+    }
+
+    private TextView status;
+    private final StringBuilder log = new StringBuilder();
+
+    private void append(String line) {
+        Log.i(TAG, line);
+        runOnUiThread(() -> {
+            log.append(line).append('\n');
+            if (status != null) {
+                status.setText(log.toString());
+            }
+        });
+    }
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        if (getIntent() != null && getIntent().getBooleanExtra("reject", false)) {
+            LinearLayout root = new LinearLayout(this);
+            root.setOrientation(LinearLayout.VERTICAL);
+            TextView label = new TextView(this);
+            label.setId(R.id.status);
+            label.setText("reject armed");
+            root.addView(label, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 200));
+            WebView bad = new WebView(this);
+            bad.setId(R.id.webview);
+            root.addView(bad, new LinearLayout.LayoutParams(900, 560));
+            setContentView(root);
+            bad.postDelayed(() -> bad.getSettings().setMixedContentMode(
+                    WebSettings.MIXED_CONTENT_ALWAYS_ALLOW), 1200);
+            return;
+        }
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        status = new TextView(this);
+        status.setId(R.id.status);
+        status.setTextSize(11f);
+        status.setGravity(Gravity.START);
+        root.addView(status, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 520));
+        setContentView(root);
+
+        try {
+            SettingsWebView wv = new SettingsWebView(this);
+            wv.setId(R.id.webview);
+            WebSettings s = wv.getSettings();
+            s.setJavaScriptEnabled(true);
+            s.setAllowFileAccess(false);
+            s.setAllowContentAccess(false);
+            s.setAllowFileAccessFromFileURLs(false);
+            s.setAllowUniversalAccessFromFileURLs(false);
+            s.setDomStorageEnabled(true);
+            s.setSupportMultipleWindows(false);
+            s.setJavaScriptCanOpenWindowsAutomatically(false);
+            s.setGeolocationEnabled(false);
+            s.setSafeBrowsingEnabled(false);
+            s.setDisplayZoomControls(false);
+            s.setSupportZoom(false);
+            s.setBuiltInZoomControls(false);
+            s.setDatabaseEnabled(false);
+            s.setMediaPlaybackRequiresUserGesture(true);
+            s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+            s.setBlockNetworkLoads(true);
+            s.setTextZoom(120);
+            s.setDefaultFontSize(24);
+            s.setDefaultFixedFontSize(14);
+            s.setStandardFontFamily("DejaVu Sans");
+            s.setFixedFontFamily("DejaVu Sans Mono");
+            s.setSansSerifFontFamily("DejaVu Sans");
+            s.setSerifFontFamily("DejaVu Serif");
+            s.setCursiveFontFamily("DejaVu Sans");
+            s.setFantasyFontFamily("DejaVu Sans");
+            s.setUserAgentString("AcosSettingsProbe/1.0");
+            s.setCacheMode(WebSettings.LOAD_NO_CACHE);
+            s.setLoadsImagesAutomatically(false);
+            s.setBlockNetworkImage(true);
+            s.setUseWideViewPort(true);
+            s.setLoadWithOverviewMode(false);
+            s.setSavePassword(false);
+            s.setSaveFormData(false);
+            s.setLightTouchEnabled(false);
+            s.setEnableSmoothTransition(false);
+            s.setRenderPriority(WebSettings.RenderPriority.NORMAL);
+            s.setPluginState(WebSettings.PluginState.OFF);
+            s.setDatabasePath("/data/local/tmp/db");
+            s.setGeolocationDatabasePath("/data/local/tmp/geo");
+            s.setDefaultZoom(WebSettings.ZoomDensity.MEDIUM);
+            s.setNeedInitialFocus(false);
+            s.setDisabledActionModeMenuItems(WebSettings.MENU_ITEM_SHARE);
+            s.setOffscreenPreRaster(false);
+            append("settings applied");
+            append("getters:"
+                    + " allowFileAccess=" + s.getAllowFileAccess()
+                    + " allowContentAccess=" + s.getAllowContentAccess()
+                    + " allowFileAccessFromFileURLs=" + s.getAllowFileAccessFromFileURLs()
+                    + " allowUniversalAccessFromFileURLs=" + s.getAllowUniversalAccessFromFileURLs()
+                    + " domStorage=" + s.getDomStorageEnabled()
+                    + " multipleWindows=" + s.supportMultipleWindows()
+                    + " jsCanOpenWindows=" + s.getJavaScriptCanOpenWindowsAutomatically()
+                    + " safeBrowsing=" + s.getSafeBrowsingEnabled()
+                    + " displayZoomControls=" + s.getDisplayZoomControls()
+                    + " supportZoom=" + s.supportZoom()
+                    + " builtInZoomControls=" + s.getBuiltInZoomControls()
+                    + " databaseEnabled=" + s.getDatabaseEnabled()
+                    + " mediaPlaybackGesture=" + s.getMediaPlaybackRequiresUserGesture()
+                    + " mixedContent=" + s.getMixedContentMode()
+                    + " textZoom=" + s.getTextZoom()
+                    + " defaultFontSize=" + s.getDefaultFontSize()
+                    + " defaultFixedFontSize=" + s.getDefaultFixedFontSize()
+                    + " standardFontFamily=" + s.getStandardFontFamily()
+                    + " fixedFontFamily=" + s.getFixedFontFamily()
+                    + " serifFontFamily=" + s.getSerifFontFamily()
+                    + " cacheMode=" + s.getCacheMode()
+                    + " loadsImages=" + s.getLoadsImagesAutomatically()
+                    + " blockNetworkImage=" + s.getBlockNetworkImage()
+                    + " blockNetworkLoads=" + s.getBlockNetworkLoads()
+                    + " useWideViewPort=" + s.getUseWideViewPort()
+                    + " loadWithOverviewMode=" + s.getLoadWithOverviewMode()
+                    + " userAgent=" + s.getUserAgentString()
+                    + " savePassword=" + s.getSavePassword()
+                    + " saveFormData=" + s.getSaveFormData()
+                    + " lightTouch=" + s.getLightTouchEnabled()
+                    + " smoothTransition=" + s.enableSmoothTransition()
+                    + " pluginState=" + s.getPluginState()
+                    + " databasePath=" + s.getDatabasePath()
+                    + " defaultZoom=" + s.getDefaultZoom()
+                    + " disabledActionModeMenuItems=" + s.getDisabledActionModeMenuItems()
+                    + " offscreenPreRaster=" + s.getOffscreenPreRaster()
+                    + " defaultTextEncodingName=" + s.getDefaultTextEncodingName());
+            wv.setWebChromeClient(new WebChromeClient());
+            wv.setWebViewClient(new WebViewClient() {
+                @Override
+                public void onPageFinished(WebView view, String url) {
+                    append("page finished");
+                    view.evaluateJavascript(
+                            "(function(){var h=document.getElementById('h');"
+                                    + "return getComputedStyle(h).fontSize+'|'+h.textContent;})()",
+                            new ValueCallback<String>() {
+                                @Override
+                                public void onReceiveValue(String value) {
+                                    append("page font=" + value);
+                                }
+                            });
+                }
+            });
+            root.addView(wv, new LinearLayout.LayoutParams(900, 560));
+            String html = "<!doctype html><html><head><meta charset='utf-8'>"
+                    + "<title>acos settings page</title></head>"
+                    + "<body style='margin:0'><h1 id='h' style='font-size:16px;margin:8px'>"
+                    + "acos settings page</h1></body></html>";
+            String b64 = Base64.encodeToString(html.getBytes("UTF-8"), Base64.NO_WRAP);
+            wv.loadWhenSized("data:text/html;base64," + b64);
+        } catch (Throwable t) {
+            append("settings FAILED: " + t);
+        }
+    }
+}
