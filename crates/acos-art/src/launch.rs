@@ -10929,7 +10929,8 @@ fn interactive_serve(
                         "cmd": cmd,
                         "code": "UNSUPPORTED_ANDROID_API",
                         "error": format!(
-                            "theme targets foreground secondary process {foreground};                              theme is not delivered to secondary processes"
+                            "theme targets foreground secondary process {foreground}; \
+                             theme is not delivered to secondary processes"
                         ),
                     });
                     protocol_write(&reply);
@@ -10953,6 +10954,19 @@ fn interactive_serve(
                     acos_services::declared::MODE_NIGHT_NO
                 };
                 let ui_mode = acos_services::declared::ui_mode_for_night_mode(night_mode);
+                let previous_ui_mode = live
+                    .wms
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .wm
+                    .ui_mode;
+                let (previous_night_mode, previous_custom_night_mode_type) = {
+                    let state = live
+                        .uimode
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    (state.night_mode, state.custom_night_mode_type)
+                };
                 live.wms
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -10995,6 +11009,7 @@ fn interactive_serve(
                 match fresh {
                     Some(sample) => {
                         current_theme = next_theme;
+                        secondary.shared.theme = next_theme;
                         let mut reply = serde_json::json!({
                             "ok": true, "cmd": cmd,
                             "theme": next_theme,
@@ -11013,10 +11028,24 @@ fn interactive_serve(
                         evidence.push(reply);
                     }
                     None => {
+                        live.wms
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .wm
+                            .set_ui_mode(previous_ui_mode);
+                        {
+                            let mut state = live
+                                .uimode
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            state.night_mode = previous_night_mode;
+                            state.custom_night_mode_type = previous_custom_night_mode_type;
+                        }
                         if !replied {
                             let reply = serde_json::json!({
                                 "ok": false, "cmd": cmd, "code": "NO_FRESH_TREE",
                                 "error": "the guest published no probe sample after the theme change",
+                                "rolled_back": true,
                             });
                             protocol_write(&reply);
                             evidence.push(reply);
