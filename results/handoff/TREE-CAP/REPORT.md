@@ -11,7 +11,20 @@ Branch: `v080/tree-cap`. Fixes v0.8.0 PR1 ("Tree cap"): A1, A3, A4 from
 | A3 transition-time trees looked truncated at low caps | fixed | Same root cause; `max_nodes` no longer burns the budget on structural wrappers. |
 | A4 `max_nodes:1` returned 0 nodes with pass | fixed | `max_nodes:1` returns the first visible compact node. |
 | Completeness / absence honesty | fixed | Reply carries `tree.complete`, `tree.truncated_by` (`"max_nodes"`/`"guest"`/`null`), `tree.guest_truncated`, `tree.max_nodes_truncated` (and result-level `tree_complete`/`tree_truncated_by`). Guest truncation is kept separate from the cap; the full `tree_path` artifact stays complete with the guest's own `truncated` flag. Empty complete compact trees remain valid for canvas/icon-only screens. |
-| Other consumers | audited | ART `observe`, `launch`, `reset`, input `observe`, CLI `observe`/`session observe` (added `--max-nodes`), MCP shaping (`shape_reply_tree`), RN/Flutter/native tree routes now use the same compact-then-cap rule. `UiTree` selectors/assertions keep operating on the full probe tree; `truncated` remains the guest-probe flag there. |
+| Other consumers | audited | ART `observe`, `launch`, `reset`, input `observe`, CLI `observe`/`session observe` (added `--max-nodes`), MCP shaping (`shape_reply_tree`), RN/Flutter/native tree routes now use the same compact-then-cap rule with default 2000. `UiTree` selectors/assertions keep operating on the full probe tree; `truncated` remains the guest-probe flag there. |
+
+## Review fixes (Astra round)
+
+| # | Finding | Fix |
+|---|---|---|
+| 1 | Stale schemas for `ObserveRequest.max_nodes` | Regenerated `crates/acos-protocol/schema/observe-request.json` and `commands.json` with `UPDATE_SCHEMA=1 cargo test -p acos-protocol --test schemas`; `schemas_are_up_to_date` passes. |
+| 2 | Byte cap left `result.tree_next_cursor`/`tree_returned` stale after `shrink_tree_page` | `shrink_tree_page` now updates both tree-level and result-level `returned`/`next_cursor`. Test `byte_cap_keeps_result_tree_cursor_in_sync_across_every_page` follows the result-level cursor across all 200 rows with no gaps or repeats. |
+| 3 | Oversized `full:true` replies truncated the raw tree while keeping `complete:true` with no cursor | `enforce_cap` converts a non-compact full tree into a real compact page before shrinking, with honest `complete`/`truncated_by` values and a `next_cursor`; the `tree_path` artifact stays complete. Test `oversized_full_tree_becomes_compact_page_with_cursor_and_complete_artifact` covers conversion, artifact completeness and paging the full tree through cursors. |
+| 4 | CLI daemon routes outside ART ignored `--max-nodes` and did not echo it | Legacy daemon replies for `acos_observe_tree`/`acos_observe` are shaped once at the daemon boundary (`shape_legacy_tree_reply`) with max_nodes default 2000, cursor/full args, and echoed `max_nodes`/`tree_max_nodes`; MCP `shape_reply_tree` and CLI `prepare_reply` also default to 2000. Test `legacy_daemon_tree_reply_shapes_and_echoes_max_nodes` covers small cap, default 2000, full artifact and negative absence. |
+| 5 | `acos_observe {tree:true,text:true,max_nodes:1}` text was uncapped | Text now renders from the same capped compact page via `compact_page_text`, with `text_node_count`/`text_next_cursor` matching the tree page. Unit test `compact_page_text_renders_the_capped_page_only` and integration coverage in `tree_cap.rs`. |
+| 6 | Full clone of raw tree on the compact fast path | `render_compact_view` copies only compact metadata keys (`windows`, `text_available`, `node_budget`, `window_count`, `max_nodes`, `package`, `frame`) instead of cloning the whole `nodes` tree. Latency measured below. |
+| 7 | YAML twins did not catch the max_nodes bug | `scenarios/tree-cap.yaml` and `scenarios/negative/tree-cap-wrong.yaml` now state they are fixture sanity checks; `crates/acos-cli/tests/tree_cap.rs` is the named regression gate. |
+| 8 | Five internal `///` doc comments on non-schema structs | Removed; structs use `#[allow(missing_docs)]` where needed for `deny(missing_docs)`. |
 
 ## Gaten Settings MCP repro (built `acos-mcp`, real ART)
 
@@ -28,30 +41,65 @@ first node `id:n25_`, `content_desc:"Settings"`, bounds `[58,188][1022,304]`;
 omitted `max_nodes` -> 31 nodes, complete. The `tree_path` artifact held the
 complete 327-node nested tree (`truncated:false`).
 
+## Observe-tree latency before/after (clone fast-path fix)
+
+Debug build (`cargo build -p acos-cli -p acos-art -p acos-mcp`), held `acos serve`
+daemon over its Unix socket, `acos_observe_tree {settle:"fast", max_nodes:2000}`,
+2 warm-up calls then 30 timed calls per tree; p50/p95 in ms include the guest
+probe round trip. The ~2000-node case used a temporary 1913-node fixture
+(1900 non-text views + 3 visible text nodes) removed after measurement.
+
+| Tree | Raw nodes | Compact nodes | Before p50 / p95 | After p50 / p95 | Change p50 |
+|---|---:|---:|---:|---:|---:|
+| Gaten Settings | 327 | 31 | 80.27 / 82.41 | 78.30 / 79.07 | -2.4% |
+| ~2000-node fixture | 1913 | 3 | 181.74 / 378.20 | 170.55 / 174.45 | -6.2% |
+
+No regression observed; the debug-build end-to-end values are dominated by the
+guest traversal (the 0.51 ms fast-tree figure in `results/metrics/README.md` is a
+release benchmark), so treat these as same-profile before/after evidence only.
+
 ## Tests and evidence
 
 | Test | Result |
 |---|---|
-| `cargo test -p acos-protocol --lib reply::tests` | pass (16) |
-| `cargo test -p acos-cli --bin acos engine::serve::tests` | pass (57) |
+| `cargo test -p acos-protocol` | pass (full crate: 111 lib + integration suites incl. schemas) |
+| `cargo test -p acos-cli --bin acos` | pass (347) |
+| `cargo test -p acos-verify --lib` | pass (224) |
 | `cargo test -p acos-mcp --lib` | pass (102) |
-| `cargo test -p acos-mcp --test docs --test guide --test documentation_args` | pass |
+| `cargo test -p acos-mcp --test docs --test guide --test documentation_args --test compact_reply` | pass |
+| Full `cargo test -p acos-mcp` | lib + args/art_default/bounded/compact_reply/docs/documentation_args/e2e/fb5 pass; `flutter_session` blocked by missing `.cache/flutter-1` prereq in this worktree (environmental) |
 | `cargo test -p acos-services --test modules_doc` | pass |
-| `cargo test -p acos-mcp --test compact_reply` | pass |
-| `scenarios/tree-cap.yaml` (new fixture `tree-cap`: 120 non-text views before 3 visible text nodes) | pass |
-| `scenarios/negative/tree-cap-wrong.yaml` (`expectation: fail`, `expect_error: ASSERTION_FAILED`) | fail as expected |
-| `cargo test -p acos-cli --test tree_cap -- --ignored` (live ART max_nodes 1/2/full, artifact complete, negative: capped reply omits second node with `complete:false`/`truncated_by:"max_nodes"`) | pass |
-| Regression `counter` | pass |
-| Regression `form-validation` | pass |
-| Regression `a11y-probe` | pass |
-| Regression `multiwindow-split` | pass |
-| Regression `mproc3-two-process` | pass |
+| `scenarios/tree-cap.yaml` (fixture sanity check, 120 non-text views before 3 visible text nodes) | pass |
+| `scenarios/negative/tree-cap-wrong.yaml` (fixture sanity negative, `ASSERTION_FAILED`) | fail as expected |
 | `tools/verify/check-layout.sh` | ok |
+| Regression `counter` / `form-validation` / `a11y-probe` / `multiwindow-split` / `mproc3-two-process` | all pass |
+
+### Regression gate for the max_nodes fix
+
+The YAML twins are fixture sanity checks only; they run `acos verify` in-process
+and would pass on the old buggy code. The regression gate is:
+
+```sh
+source tools/dev/agent-env.sh
+export CARGO_TARGET_DIR=$PWD/.cache/target
+env -u TMPDIR tools/art-runtime/run-exclusive.sh --task TREE-CAP-TEST -- \
+  tools/guard/guarded.sh --mem 12G --time 900 -- \
+  cargo test -p acos-cli --test tree_cap -- --ignored --test-threads=1
+```
+
+It boots real ART with `fixtures/build/apps/tree-cap.apk` and asserts
+`max_nodes:1` returns exactly `First visible` with `tree_complete:false` /
+`tree_truncated_by:"max_nodes"` and a complete full-tree artifact, `max_nodes:2`
+returns the second visible node, `max_nodes=full_count` is complete, and
+`acos_observe {tree:true,text:true,max_nodes:1}` renders only the capped page.
 
 ## Files changed
 
 - `crates/acos-protocol/src/reply.rs`
+- `crates/acos-protocol/src/lib.rs`
 - `crates/acos-protocol/src/commands.rs`
+- `crates/acos-protocol/schema/observe-request.json`
+- `crates/acos-protocol/schema/commands.json`
 - `crates/acos-cli/src/engine/serve.rs`
 - `crates/acos-cli/src/session.rs`
 - `crates/acos-cli/src/main.rs`

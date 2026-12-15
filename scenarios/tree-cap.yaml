@@ -1,8 +1,12 @@
+# Fixture sanity check: verifies tree-cap.apk builds and renders its visible
+# text nodes. This YAML does not exercise max_nodes (verify runs in-process);
+# the regression gate for max_nodes is the ignored integration test
+# crates/acos-cli/tests/tree_cap.rs.
 version: 1
 name: tree-cap
 description: >-
-  Tree observation on a fixture with many non-text views before the visible
-  text nodes; max_nodes caps visible compact nodes after filtering.
+  Fixture sanity check for tree-cap.apk: many non-text views before visible
+  text nodes; verifies the fixture builds and renders its text nodes.
 app: fixtures/build/apps/tree-cap.apk
 engine: art
 fallback: forbid

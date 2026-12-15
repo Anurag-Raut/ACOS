@@ -2014,8 +2014,75 @@ impl ServeEngine {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(id);
         }
-        relabel_legacy(envelope, label, trust, frozen)
+        let envelope = relabel_legacy(envelope, label, trust, frozen);
+        if matches!(tool, "acos_observe_tree" | "acos_observe") {
+            shape_legacy_tree_reply(envelope, id, args, &self.artifacts_root)
+        } else {
+            envelope
+        }
     }
+}
+
+fn shape_legacy_tree_reply(
+    envelope: Envelope,
+    id: &str,
+    args: &Value,
+    artifacts_root: &Path,
+) -> Envelope {
+    if !envelope.ok() {
+        return envelope;
+    }
+    let Ok(mut value) = serde_json::to_value(&envelope) else {
+        return envelope;
+    };
+    if value.pointer("/result/tree").is_none() {
+        return envelope;
+    }
+    let session = value
+        .get("session_id")
+        .and_then(Value::as_str)
+        .or_else(|| value.pointer("/result/session_id").and_then(Value::as_str))
+        .unwrap_or(id);
+    let safe: String = session
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let dir = artifacts_root
+        .join("legacy-sessions")
+        .join(if safe.is_empty() { "session" } else { &safe });
+    let full = args.get("full").and_then(Value::as_bool).unwrap_or(false)
+        || args
+            .get("full_tree")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || args
+            .get("tree")
+            .and_then(Value::as_str)
+            .is_some_and(|mode| mode.eq_ignore_ascii_case("full"));
+    let cursor = args.get("cursor").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let max_nodes = args
+        .get("max_nodes")
+        .and_then(Value::as_u64)
+        .map(|max| max.max(1) as usize)
+        .unwrap_or(2000);
+    let opts = TreeShapeOptions {
+        cursor,
+        page_size: reply::DEFAULT_PAGE_SIZE,
+        full,
+        artifacts_dir: Some(dir),
+        session: Some(session.to_string()),
+        max_nodes: Some(max_nodes),
+    };
+    if !reply::shape_result_tree(&mut value, None, &opts) {
+        return envelope;
+    }
+    serde_json::from_value(value).unwrap_or(envelope)
 }
 
 /// The trust rules serve applies to an untrusted session, mirroring
@@ -3347,6 +3414,35 @@ fn observe(
                 .and_then(Value::as_u64)
                 .unwrap_or(2000) as usize;
             let shaped = shaped_tree(artifacts, &tree, max_nodes, args);
+            let text_reply = if want_text {
+                if shaped
+                    .view
+                    .get("compact")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                {
+                    let page_nodes = shaped
+                        .view
+                        .get("nodes")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    Some((
+                        reply::compact_page_text(page_nodes),
+                        shaped.node_count,
+                        shaped.next_cursor,
+                    ))
+                } else {
+                    let full_tree = tree_json_full(&tree);
+                    let cursor =
+                        args.get("cursor").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let (text, total, text_next) =
+                        reply::compact_text(&full_tree, cursor, reply::DEFAULT_PAGE_SIZE);
+                    Some((text, total, text_next))
+                }
+            } else {
+                None
+            };
             result["tree"] = shaped.view;
             result["truncated"] = json!(shaped.truncated);
             result["tree_complete"] = json!(shaped.complete);
@@ -3357,11 +3453,7 @@ fn observe(
             result["tree_max_nodes"] = json!(shaped.max_nodes);
             result["tree_path"] = json!(shaped.tree_path);
             result["tree_next_cursor"] = json!(shaped.next_cursor);
-            if want_text {
-                let full_tree = tree_json_full(&tree);
-                let cursor = args.get("cursor").and_then(Value::as_u64).unwrap_or(0) as usize;
-                let (text, total, text_next) =
-                    reply::compact_text(&full_tree, cursor, reply::DEFAULT_PAGE_SIZE);
+            if let Some((text, total, text_next)) = text_reply {
                 result["text"] = json!(text);
                 result["text_node_count"] = json!(total);
                 result["text_next_cursor"] = json!(text_next);
@@ -7384,6 +7476,80 @@ mod tests {
         assert_eq!(guest.truncated_by, Some("guest"));
         assert!(guest.guest_truncated);
         assert!(!guest.max_nodes_truncated);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_daemon_tree_reply_shapes_and_echoes_max_nodes() {
+        let dir = fb2_scratch("legacy-max-nodes");
+        let mut raw_nodes = Vec::new();
+        for i in 0..10 {
+            raw_nodes.push(json!({
+                "id": format!("w{i}"),
+                "class": "android.view.View",
+                "resource_id": "",
+                "text": "",
+                "content_desc": "",
+                "bounds": "[0,0][1,1]",
+                "visible": true,
+                "clickable": false,
+                "children": []
+            }));
+        }
+        for (id, text, top) in [("a", "First visible", 0), ("b", "Second visible", 10)] {
+            raw_nodes.push(json!({
+                "id": id,
+                "class": "android.widget.TextView",
+                "resource_id": format!("app:id/{id}"),
+                "text": text,
+                "content_desc": "",
+                "bounds": format!("[0,{top}][100,{}]", top + 10),
+                "visible": true,
+                "clickable": false,
+                "children": []
+            }));
+        }
+        let raw = json!({"nodes": raw_nodes, "truncated": false, "windows": []});
+        let envelope = Envelope::pass(
+            "req_legacy_tree",
+            ProtocolBackend::AcosNative,
+            Fidelity::NativeRuntime,
+            Metrics::wall_ms(0),
+        )
+        .with_session_id("s_legacy".to_string())
+        .with_value_result(json!({"session_id": "s_legacy", "tree": raw}));
+        let shaped = shape_legacy_tree_reply(
+            envelope.clone(),
+            "s_legacy",
+            &json!({"max_nodes": 1}),
+            &dir,
+        );
+        let result = shaped.result().expect("result");
+        assert_eq!(result["max_nodes"], json!(1));
+        assert_eq!(result["tree_max_nodes"], json!(1));
+        assert_eq!(result["tree_node_count"], json!(1));
+        assert_eq!(result["tree_returned"], json!(1));
+        assert_eq!(result["tree_complete"], json!(false));
+        assert_eq!(result["tree_truncated_by"], json!("max_nodes"));
+        assert_eq!(result["tree"]["complete"], json!(false));
+        assert_eq!(result["tree"]["truncated_by"], json!("max_nodes"));
+        assert_eq!(result["tree"]["nodes"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            result["tree"]["nodes"][0]["text"],
+            json!("First visible")
+        );
+        let path = result["tree_path"].as_str().expect("tree_path");
+        let on_disk: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(on_disk["nodes"].as_array().unwrap().len(), 12);
+
+        let default = shape_legacy_tree_reply(envelope, "s_legacy", &json!({}), &dir);
+        let result = default.result().expect("result");
+        assert_eq!(result["max_nodes"], json!(2000));
+        assert_eq!(result["tree_max_nodes"], json!(2000));
+        assert_eq!(result["tree_node_count"], json!(2));
+        assert_eq!(result["tree_complete"], json!(true));
+        assert_eq!(result["tree_truncated_by"], Value::Null);
+        assert_eq!(result["tree"]["nodes"].as_array().unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

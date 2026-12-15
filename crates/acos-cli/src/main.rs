@@ -813,10 +813,13 @@ fn prepare_reply<T: Serialize>(envelope: &T) -> Value {
         .pointer("/result/cursor")
         .and_then(Value::as_u64)
         .unwrap_or(0) as usize;
-    let max_nodes = value
-        .pointer("/result/max_nodes")
-        .and_then(Value::as_u64)
-        .map(|max| max.max(1) as usize);
+    let max_nodes = Some(
+        value
+            .pointer("/result/max_nodes")
+            .and_then(Value::as_u64)
+            .map(|max| max.max(1) as usize)
+            .unwrap_or(2000),
+    );
     let opts = acos_protocol::reply::TreeShapeOptions {
         cursor,
         full,
