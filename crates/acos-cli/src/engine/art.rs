@@ -2688,16 +2688,24 @@ impl ArtSession {
     ) -> Result<serde_json::Value, BackendError> {
         // METRO5: `service_ctl: {module: react_native, ...}` is the session's
         // own dev-loop control, not a service module.
-        if request.get("op").and_then(serde_json::Value::as_str) == Some("ctl")
-            && request.get("id").and_then(serde_json::Value::as_str) == Some(REACT_NATIVE_CTL)
-        {
-            let op = request
-                .get("ctl_op")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let args = request.get("args").cloned().unwrap_or(serde_json::Value::Null);
-            return self.react_native_ctl(&op, &args);
+        if request.get("op").and_then(serde_json::Value::as_str) == Some("ctl") {
+            let id = request.get("id").and_then(serde_json::Value::as_str);
+            if id == Some(REACT_NATIVE_CTL) || id == Some("ui") {
+                let op = request
+                    .get("ctl_op")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let args = request
+                    .get("args")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                return if id == Some(REACT_NATIVE_CTL) {
+                    self.react_native_ctl(&op, &args)
+                } else {
+                    self.ui_ctl(&op, &args)
+                };
+            }
         }
         let mut request = request;
         request["cmd"] = serde_json::json!("services");
@@ -2988,27 +2996,7 @@ impl ArtSession {
             return self.react_native_ctl(op, &args);
         }
         if module == "ui" {
-            if op != "set_theme" {
-                return Err(BackendError::Failed {
-                    code: acos_protocol::ErrorCode::InvalidArgument,
-                    detail: format!("ui control op {op:?} does not exist (ops: set_theme)"),
-                });
-            }
-            let theme = args
-                .get("theme")
-                .and_then(|value| value.as_str())
-                .ok_or_else(|| BackendError::Failed {
-                    code: acos_protocol::ErrorCode::InvalidArgument,
-                    detail: "ui.set_theme needs `args: {\"theme\": \"dark\"|\"light\"}`"
-                        .to_string(),
-                })?;
-            let mut reply = self.set_theme(theme)?;
-            if let Some(object) = reply.as_object_mut() {
-                object.insert("module".into(), serde_json::json!("ui"));
-                object.insert("op".into(), serde_json::json!("set_theme"));
-                object.remove("tree");
-            }
-            return Ok(reply);
+            return self.ui_ctl(op, &args);
         }
         let request = serde_json::json!({
             "cmd": "ctl",
@@ -3111,6 +3099,33 @@ impl ArtSession {
             row.get("id").and_then(|v| v.as_str()) == Some("webview")
                 && row.get("state").and_then(|v| v.as_str()) == Some("attached")
         })
+    }
+
+    fn ui_ctl(
+        &mut self,
+        op: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, BackendError> {
+        if op != "set_theme" {
+            return Err(BackendError::Failed {
+                code: acos_protocol::ErrorCode::InvalidArgument,
+                detail: format!("ui control op {op:?} does not exist (ops: set_theme)"),
+            });
+        }
+        let theme = args
+            .get("theme")
+            .and_then(|value| value.as_str())
+            .ok_or_else(|| BackendError::Failed {
+                code: acos_protocol::ErrorCode::InvalidArgument,
+                detail: "ui.set_theme needs `args: {\"theme\": \"dark\"|\"light\"}`".to_string(),
+            })?;
+        let mut reply = self.set_theme(theme)?;
+        if let Some(object) = reply.as_object_mut() {
+            object.insert("module".into(), serde_json::json!("ui"));
+            object.insert("op".into(), serde_json::json!("set_theme"));
+            object.remove("tree");
+        }
+        Ok(reply)
     }
 
     pub fn set_theme(&mut self, theme: &str) -> Result<serde_json::Value, BackendError> {
@@ -6686,10 +6701,21 @@ impl SessionBackend for ArtSession {
             )
         });
         let zygote_previous_child_pid = self.zygote.as_ref().map(|b| b.facts.child_pid);
-        let zygote_start = self.zygote.as_ref().map(|binding| ZygoteStart {
-            host: Arc::clone(&binding.host),
-            key: binding.key.clone(),
-            reuse_tag: Some(binding.facts.tag),
+        let zygote_start = self.zygote.as_ref().map(|binding| {
+            let theme_changed = binding.key.theme != self.theme;
+            let mut key = binding.key.clone();
+            if theme_changed {
+                key.theme = self.theme.to_string();
+            }
+            ZygoteStart {
+                host: Arc::clone(&binding.host),
+                key,
+                reuse_tag: if theme_changed {
+                    None
+                } else {
+                    Some(binding.facts.tag)
+                },
+            }
         });
         // Same teardown rule as `close`: the old guest's whole process group
         // must be gone before the replacement starts (one ART guest at a time).

@@ -2755,6 +2755,7 @@ mod engine_tests {
             &[],
             None,
             &[],
+            false,
             None,
         );
         let verdict = envelope.result().unwrap().get("verdict").unwrap();
@@ -3121,6 +3122,7 @@ mod engine_tests {
             &[],
             None,
             &[],
+            false,
             None,
         );
         assert!(!envelope.status().is_pass());

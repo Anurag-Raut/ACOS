@@ -464,9 +464,10 @@ pub fn run(args: VerifyArgs) -> ExitCode {
     };
     std::env::set_var(acos_services::wms::INSETS_ENV, &insets_owned);
 
-    let scenario_theme = acos_protocol::scenario::Scenario::load(&scenario)
-        .ok()
-        .and_then(|scenario| scenario.theme);
+    let scenario_doc = acos_protocol::scenario::Scenario::load(&scenario).ok();
+    let scenario_theme = scenario_doc
+        .as_ref()
+        .and_then(|scenario| scenario.theme.clone());
     let theme: &'static str = match scenario_theme.as_deref() {
         None => "light",
         Some(value) => match value.trim().to_ascii_lowercase().as_str() {
@@ -487,20 +488,43 @@ pub fn run(args: VerifyArgs) -> ExitCode {
             }
         },
     };
-    if engine == Engine::RustVm && theme == "dark" {
+    if engine == Engine::RustVm && scenario_theme.is_some() {
         let envelope = Envelope::failure(
             request_id.clone(),
             ProtocolBackend::AcosNative,
             Fidelity::StaticAnalysis,
             ProtocolError::new(
                 ErrorCode::UnsupportedBackend,
-                "theme:dark is an ART-engine setting",
+                format!("theme:{theme} is an ART-engine setting"),
             )
             .with_hint("The Rust VM has no Android UI mode. Use `--engine art` for a real framework session."),
             Metrics::wall_ms(0),
         );
         return finish_run(&envelope, &args, &artifacts, Some(trust));
     }
+    let dark_theme_requested = scenario_doc.as_ref().is_some_and(|scenario| {
+        scenario
+            .theme
+            .as_deref()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("dark"))
+            || scenario.steps.iter().any(|step| {
+                matches!(
+                    step.set_theme,
+                    Some(acos_protocol::scenario::ThemeSetup {
+                        theme: acos_protocol::scenario::Theme::Dark
+                    })
+                ) || step.service_ctl.as_ref().is_some_and(|ctl| {
+                    ctl.module == "ui"
+                        && ctl.op == "set_theme"
+                        && ctl
+                            .args
+                            .as_ref()
+                            .and_then(|args| args.get("theme"))
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|value| value.trim().eq_ignore_ascii_case("dark"))
+                })
+            })
+    });
 
     // ADR-0029 item 4: the scenario's `services:` block is applied at launch,
     // through the same validated spec path the launch request uses. A module
@@ -924,6 +948,7 @@ pub fn run(args: VerifyArgs) -> ExitCode {
         &session_extra_apks,
         session_boot_image,
         &session_modules,
+        dark_theme_requested,
         session_id.clone(),
     );
     finish_run(&envelope, &args, &artifacts, Some(trust))
@@ -1047,6 +1072,7 @@ pub(crate) fn annotate(
     session_extra_apks: &[PathBuf],
     session_boot_image: Option<serde_json::Value>,
     session_modules: &[serde_json::Value],
+    dark_requested: bool,
     session_id: Option<String>,
 ) {
     let engine = engine.unwrap_or(Engine::RustVm);
@@ -1236,6 +1262,22 @@ pub(crate) fn annotate(
         object.insert("theme".to_string(), engine_block["theme"].clone());
         object.insert("insets".to_string(), engine_block["insets"].clone());
         object.insert("extra_apks".to_string(), engine_block["extra_apks"].clone());
+        let webview_attached = session_modules.iter().any(|module| {
+            module.get("id").and_then(|v| v.as_str()) == Some("webview")
+                && module.get("state").and_then(|v| v.as_str()) == Some("attached")
+        });
+        if webview_attached && (dark_requested || session_theme == Some("dark")) {
+            object.insert(
+                "webview_css_color_scheme".to_string(),
+                serde_json::json!("unchanged"),
+            );
+            object.insert(
+                "fidelity_note".to_string(),
+                serde_json::json!(
+                    "WebView CSS prefers-color-scheme is not changed by ACOS theme control: the host-shared Chromium broker has no theme channel; pages using prefers-color-scheme keep the broker default. Android framework resources (-night) and uiMode are changed."
+                ),
+            );
+        }
         if let Some(summary) = &session_exit_summary {
             object.insert("session_exit".to_string(), summary.clone());
         }

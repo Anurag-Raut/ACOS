@@ -2769,8 +2769,9 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                 // but the step that *does* the attaching is never one.
                 // `react_native` `reload` / `dev_menu` are the ART session's
                 // own dev-loop controls (METRO5), not an attachable module.
-                let session_control = ctl.module == "react_native"
-                    && matches!(ctl.op.as_str(), "reload" | "dev_menu");
+                let session_control = (ctl.module == "react_native"
+                    && matches!(ctl.op.as_str(), "reload" | "dev_menu"))
+                    || (ctl.module == "ui" && ctl.op == "set_theme");
                 if ctl.op != "attach" && !ctl.module.trim().is_empty() && !session_control {
                     let attached_at_launch = scenario
                         .services
