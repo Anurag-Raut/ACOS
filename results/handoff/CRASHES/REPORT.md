@@ -4,49 +4,50 @@
 
 | Item | Result |
 |---|---|
-| B5 crash classification | `APP_CRASHED` (class `app_crash`, status `crash`) from `guest_crash_detail` (`LOOPER_THREW`/`ART_CRASH`/`GUEST_ERROR`), `native_crash`, and crash `guest_signal`; clean/unexplained exits remain `GUEST_EXITED`; SIGSYS remains `SECCOMP_UNAVAILABLE` |
-| Crash detail inline | `error.message` includes exception class, message and top stack lines; `error.details.crash` carries `exception`/`message`/`stack`/`root_cause`/`causes`; `details.session_exit` is always present for the exit hint |
-| Dead-guest `acos_logs` | Serves persisted `logs/logcat.txt` (+ `logd-final.jsonl` merge) with `live:false`, `crash` record from `session-exit.json`, and the same filters/fields as live logs; `acos_status` still returns `live:false` |
-| Scenario `wait_for` | Fails fast as `APP_CRASHED` with the exception/stack (no 15 s `TIMEOUT`), both from structured acos-art `GUEST_EXITED` replies (carrying crash facts) and observation crash records |
-| Fixture + scenarios | New `crash-button` fixture (delayed main-looper throw on tap), `scenarios/crash-button.yaml`, and `scenarios/negative/crash-button-never-passes.yaml` pinned to `expect_error: {code: APP_CRASHED}` |
-| Existing crash scenarios | `w15-broken-crash`, `w15-broken-missing-symbol`, `w25/w26/w28-gaten-debug-launch` now pin `APP_CRASHED` (they are true app crashes / uncaught exceptions) |
-| Docs | `docs/ERROR_CODES.md`, `docs/AGENT_GUIDE.md`, MCP `acos_logs` description updated |
+| B5 crash classification | `APP_CRASHED` (class `app_crash`, status `crash`) from authoritative crash facts (`guest_crash_detail`, `native_crash`, crash `guest_signal` incl. SIGTRAP); clean/unexplained exits stay `GUEST_EXITED`; SIGSYS stays `SECCOMP_UNAVAILABLE` |
+| Crash detail inline | `error.message` uses the mapped code and includes exception class, message and top stack lines; raw art code stays in `details.art_code`; `error.details.crash` carries `exception`/`message`/`stack`/`root_cause`/`causes` |
+| Interactive terminal replies | Per-process `ACOSLAUNCH` records; primary exit uses only tag 0; secondary exits report their own crash record; terminal reply waits (bounded 500 ms) for the primary stdout reader to drain before classifying |
+| Dead-guest `acos_logs` | Serves persisted `logs/logcat.txt` (+ final dump merge) with `live:false`, `crash` and shared live/dead filters; missing/unreadable/invalid logcat returns structured `ARTIFACTS_INVALID` diagnostic; confined no-follow opens; reset clears stale persisted log dump/logcat while keeping `log_offset` |
+| Scenario `wait_for` | Fails fast as `APP_CRASHED` with structured crash details only for authoritative fatal evidence for the relevant process and within the observation window; healthy apps logging ordinary `Check failed` text do not fail |
+| Fixture + scenarios | `crash-button` fixture; `scenarios/crash-button.yaml` waits for an intentionally absent target; distinct negative twin `scenarios/negative/crash-button-wrong-text.yaml` (`ASSERTION_FAILED`); focused test `crates/acos-cli/tests/crash_button.rs` asserts wait_for step 3, `IllegalStateException: ACOS_TEST_CRASH_BOOM`, structured stack and bounded duration |
+| Existing crash scenarios | `w15-broken-crash`, `w15-broken-missing-symbol`, `w25/w26/w28-gaten-debug-launch` pin `APP_CRASHED` (only `expect_error` changed; comments untouched) |
+| Split-focus exit | Split-focus handoff death routes through the same terminal reply and preserves `split_focus_pending` |
+| Docs | `docs/ERROR_CODES.md`, `docs/AGENT_GUIDE.md`, MCP `acos_logs` description |
 
-## Root cause
+## Review fixes folded in
 
-`acos-art` reported interactive guest death as raw `GUEST_EXITED` and wrote `session-exit.json` after sending that reply. `acos-cli` mapped `GUEST_EXIT_AFTER_RESUME`/`GUEST_KILLED_BY_SIGNAL` directly to `GuestExited` and never inspected `guest_crash_detail`/`native_crash`/`guest_signal`; `guest_exit_envelope` hardcoded `GUEST_EXITED`; and `acos_logs` hit the dead-guest early return before reading persisted logs.
-
-## Fix
-
-- `crates/acos-art/src/launch.rs`: every interactive `GUEST_EXITED` reply carries `guest_exit`, `guest_signal`, `guest_crash`, `guest_crash_detail`.
-- `crates/acos-cli/src/failure.rs`: crash/signal facts are classified before the raw code; `art_error_with_reply` uses reply facts when `session-exit.json` is not yet on disk; helpers build inline summary + structured `crash` record; hints/panic hook expose `details.session_exit`.
-- `crates/acos-cli/src/engine/art.rs`: lost-session message includes the crash summary and `details.crash`.
-- `crates/acos-cli/src/engine/serve.rs`: dead-guest envelope message matches the classified code (`APP_CRASHED:` vs `GUEST_EXITED:`), `dead_logs` serves persisted logcat + crash record; `acos_status` path unchanged.
-- `crates/acos-verify/src/executor.rs`: `wait_for` fails fast on a crashed observation.
-- `crates/acos-protocol/src/error.rs`: `APP_CRASHED`/`GUEST_EXITED`/`HOST_PANIC` hints match fields that exist.
-- Fixture/build: `fixtures/apps/crash-button` wired into `tools/build/build-apps.sh`.
+- Bounded sync with the stdout reader before terminal replies; `split_exit_status` reused.
+- Per-process launch outcomes (`tag 0` primary; secondary reap reports its own `guest_crash`/`guest_crash_detail`).
+- `fatal_log` parses `AndroidRuntime FATAL EXCEPTION` (process-filtered), `LOOPER_THREW`/`ART_CRASH`/`GUEST_ERROR` records, and ART fatal entries only; no low-priority `Check failed` text match. Observation crash is one-shot and only consumes new entries since the log cursor; structured crash details accompany the error.
+- Reply fallback builds `session_exit` facts only from terminal replies with real process evidence; unknown outcome stays null; non-terminal replies get `session_exit: null`.
+- Reset/start clears `logd-final.jsonl` and `logs/logcat.txt` so replacement guests cannot merge stale logs.
+- No-follow confined reads/writes for logcat, final dump and session-exit; parent directory must be private and owned by this uid.
+- SIGTRAP added to crash signals; SIGSYS remains `SECCOMP_UNAVAILABLE`.
+- Scenario/twin/timing fixes above.
 
 ## Test table
 
 | Check | Result |
 |---|---|
-| `cargo test -p acos-cli --bin acos` (349 tests incl. 4 new classification tests) | PASS |
-| `cargo test -p acos-cli --test w55_dead_guest` (incl. dead `acos_logs` live:false) | 5/5 PASS |
-| `cargo test -p acos-cli --test w46_error_taxonomy` | 7/7 PASS |
-| `cargo test -p acos-verify --lib` | 224/224 PASS |
-| `cargo test -p acos-art --lib` | 271/271 PASS (1 ignored) |
-| `cargo test -p acos-protocol` | PASS |
-| `cargo test -p acos-mcp --test docs --test guide --test documentation_args` | PASS |
-| `cargo test -p acos-services --test modules_doc` | PASS |
+| `cargo test -p acos-cli --bin acos` | 350 passed |
+| `cargo test -p acos-cli --test crash_button` (real ART, focused regression) | 1 passed |
+| `cargo test -p acos-cli --test w55_dead_guest` | 5 passed |
+| `cargo test -p acos-cli --test w46_error_taxonomy` | 7 passed |
+| `cargo test -p acos-art --lib` | 272 passed, 1 ignored |
+| `cargo test -p acos-verify --lib` | 224 passed |
+| `cargo test -p acos-protocol` | passed |
+| `cargo test -p acos-mcp --test docs --test guide --test documentation_args` | passed |
+| `cargo test -p acos-services --test modules_doc` | passed |
 | `tools/verify/check-layout.sh` | ok |
-| `scenarios/crash-button.yaml` | crash / `APP_CRASHED` (`app_crash`), step 3 389 ms; negative control matched |
-| `scenarios/negative/crash-button-never-passes.yaml` | crash / `APP_CRASHED`, negative control matched |
-| `scenarios/counter.yaml` | pass, 24 steps |
-| `scenarios/form-validation.yaml` | pass, 28 steps |
-| `scenarios/multi-activity.yaml` | pass, 22 steps |
+| `scenarios/crash-button.yaml` | crash / `APP_CRASHED` at wait_for, fast |
+| `scenarios/negative/crash-button-wrong-text.yaml` | `ASSERTION_FAILED`, expectation matched |
 | `scenarios/w15-broken-crash.yaml` | crash / `APP_CRASHED`, expectation matched |
 | `scenarios/w15-broken-missing-symbol.yaml` | crash / `APP_CRASHED`, expectation matched |
 | `scenarios/w25-gaten-launch.yaml` | crash / `APP_CRASHED`, expectation matched |
 | `scenarios/w26-gaten-debug-launch.yaml` | crash / `APP_CRASHED`, expectation matched |
 | `scenarios/w28-gaten-debug-launch.yaml` | crash / `APP_CRASHED`, expectation matched |
-| MCP stdio check (`acos-mcp`): launch → observe → tap Crash → observe after 2 s → `acos_logs` → `acos_status` | PASS: observe 4 ms `APP_CRASHED` `IllegalStateException: ACOS_TEST_CRASH_BOOM`; logs 4 ms `ok:true live:false crash.exception=IllegalStateException count=9`; status `live:false` |
+| `scenarios/counter.yaml` | pass, 24 steps |
+| `scenarios/form-validation.yaml` | pass, 28 steps |
+| `scenarios/multi-activity.yaml` | pass, 22 steps |
+| `scenarios/mproc3-two-process.yaml` | pass, 17 steps |
+| MCP stdio check (launch → observe → tap Crash → observe → `acos_logs` → `acos_status`) | PASS: `APP_CRASHED` with exception; logs `live:false` + `crash` + filtered lines; status `live:false` |

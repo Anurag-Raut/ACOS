@@ -112,6 +112,118 @@ pub fn session_exit_path(artifacts: &Path) -> PathBuf {
     artifacts.join("art-frames").join(SESSION_EXIT_FILE)
 }
 
+fn confined_parent(path: &Path) -> io::Result<(std::fs::File, std::ffi::CString)> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::FromRawFd;
+
+    let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} names no file", path.display()),
+        ));
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let c_parent = CString::new(parent.as_os_str().as_bytes())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    let c_leaf = CString::new(leaf.as_bytes())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    // SAFETY: open(2) on a NUL-terminated path; ownership moves into `dir`.
+    let dir_fd = unsafe {
+        libc::open(
+            c_parent.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if dir_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `dir_fd` is a freshly opened descriptor this function owns.
+    let dir = unsafe { std::fs::File::from_raw_fd(dir_fd) };
+    let meta = dir.metadata()?;
+    let uid = unsafe { libc::geteuid() };
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is not a private directory owned by uid {uid}",
+                parent.display()
+            ),
+        ));
+    }
+    Ok((dir, c_leaf))
+}
+
+pub fn read_confined_file(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    let (dir, c_leaf) = confined_parent(path)?;
+    // SAFETY: openat(2) relative to the directory descriptor held above.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c_leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a freshly opened descriptor this function owns.
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+pub fn read_confined_string(path: &Path) -> io::Result<String> {
+    let bytes = read_confined_file(path)?;
+    String::from_utf8(bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))
+}
+
+pub fn write_confined_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    let (dir, c_leaf) = confined_parent(path)?;
+    // SAFETY: openat(2) relative to the directory descriptor held above.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c_leaf.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a freshly opened descriptor this function owns.
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    file.write_all(bytes)
+}
+
 /// Name of the Google Play services probe record the session controller writes
 /// next to `session-exit.json` when the app probed GMS (S3).
 pub const GMS_PROBED_FILE: &str = "gms-probed.json";
@@ -127,7 +239,7 @@ pub fn read_gms_probed(artifacts: &Path) -> Option<Value> {
 /// Read `<artifacts>/art-frames/session-exit.json`, if the session wrote one.
 pub fn read_session_exit(artifacts: &Path) -> Option<Value> {
     let path = session_exit_path(artifacts);
-    let text = std::fs::read_to_string(&path).ok()?;
+    let text = read_confined_string(&path).ok()?;
     match serde_json::from_str::<Value>(&text) {
         Ok(value) => Some(value),
         Err(_) => Some(json!({
@@ -281,6 +393,7 @@ pub fn prelaunch_exit_facts(
 fn signal_name(signal: i64) -> &'static str {
     match signal {
         4 => "SIGILL",
+        5 => "SIGTRAP",
         6 => "SIGABRT",
         7 => "SIGBUS",
         8 => "SIGFPE",
@@ -294,7 +407,7 @@ fn signal_name(signal: i64) -> &'static str {
 fn crash_signal_code(signal: i64) -> Option<ErrorCode> {
     match signal {
         31 => Some(ErrorCode::SeccompUnavailable),
-        11 | 6 | 4 | 8 | 7 => Some(ErrorCode::AppCrashed),
+        11 | 6 | 5 | 4 | 8 | 7 => Some(ErrorCode::AppCrashed),
         _ => None,
     }
 }
@@ -574,8 +687,34 @@ pub fn art_error_with_reply(
     let known = is_known_art_code(code);
     let base_mapped = map_art_code(code);
     let reply_doc = reply.and_then(|reply| {
+        let has_evidence = reply
+            .get("guest_exit")
+            .is_some_and(|value| !value.is_null())
+            || reply
+                .get("guest_signal")
+                .is_some_and(|value| !value.is_null())
+            || reply
+                .get("guest_crash_detail")
+                .is_some_and(Value::is_object)
+            || reply.get("native_crash").is_some_and(Value::is_object)
+            || nonempty_str(reply, "guest_crash").is_some();
+        if !has_evidence {
+            return None;
+        }
         let mut doc = serde_json::Map::new();
-        doc.insert("outcome".to_string(), json!("crash"));
+        let outcome = reply
+            .get("outcome")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                reply
+                    .get("guest_crash_detail")
+                    .and_then(|detail| detail.get("outcome"))
+                    .and_then(Value::as_str)
+            });
+        doc.insert(
+            "outcome".to_string(),
+            outcome.map(|s| json!(s)).unwrap_or(Value::Null),
+        );
         for key in [
             "code",
             "guest_exit",
@@ -588,7 +727,7 @@ pub fn art_error_with_reply(
                 doc.insert(key.to_string(), value.clone());
             }
         }
-        (doc.len() > 1).then_some(Value::Object(doc))
+        Some(Value::Object(doc))
     });
     let session_exit_doc = read_session_exit(artifacts).or(reply_doc);
     let session_exit_facts_value = session_exit_doc
@@ -608,9 +747,9 @@ pub fn art_error_with_reply(
     let mut text = if matches!(code, "NO_LIVE_FRAME" | "POST_RESUME_NOT_READY") {
         // Keep the engine's established marker so an agent still sees that no
         // live frame existed, while the code is the honest NO_FRESH_FRAME.
-        format!("LIVE_FRAME_UNAVAILABLE: acos-art: {code}: {message}")
+        format!("LIVE_FRAME_UNAVAILABLE: acos-art: {}: {message}", mapped.as_str())
     } else {
-        format!("acos-art: {code}: {message}")
+        format!("acos-art: {}: {message}", mapped.as_str())
     };
     if mapped == ErrorCode::AppCrashed {
         if let Some(summary) = session_exit_facts_value.as_ref().and_then(crash_summary) {
@@ -1173,6 +1312,17 @@ mod tests {
 
         std::fs::write(
             frames.join(SESSION_EXIT_FILE),
+            r#"{"outcome":"crash","code":"GUEST_KILLED_BY_SIGNAL","guest_exit":null,"guest_signal":5}"#,
+        )
+        .unwrap();
+        let (code, facts) = classify_session_exit(&dir).expect("a SIGTRAP record");
+        assert_eq!(code, ErrorCode::AppCrashed);
+        assert!(crash_summary(&facts)
+            .unwrap_or_default()
+            .contains("SIGTRAP"));
+
+        std::fs::write(
+            frames.join(SESSION_EXIT_FILE),
             r#"{"outcome":"crash","code":"GUEST_EXIT_AFTER_RESUME","guest_exit":1,"guest_crash_detail":{"outcome":"crash","code":"ART_CRASH","exception":"art_aborter","message":"art_aborter: Check failed: foo","stack":["art::Runtime::Abort"]}}"#,
         )
         .unwrap();
@@ -1191,5 +1341,47 @@ mod tests {
         let details = error.details.as_ref().expect("details");
         assert!(details.get("session_exit").is_some());
         assert!(details["session_exit"].is_null());
+    }
+
+    #[test]
+    fn non_terminal_replies_do_not_fabricate_session_exit_facts() {
+        let dir = std::env::temp_dir().join(format!("acos-reply-facts-{}", std::process::id()));
+        let bad = json!({"ok": false, "code": "BAD_REQUEST", "error": "bad"});
+        let error = art_error_with_reply("BAD_REQUEST", "bad", &dir, Some(&bad));
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        let details = error.details.as_ref().expect("details");
+        assert!(details["session_exit"].is_null(), "{details}");
+        assert!(details.get("crash").is_none(), "{details}");
+
+        let clean = json!({"ok": true, "code": "GUEST_EXITED"});
+        let error = art_error_with_reply("GUEST_EXITED", "gone", &dir, Some(&clean));
+        let details = error.details.as_ref().expect("details");
+        assert!(details["session_exit"].is_null(), "{details}");
+
+        let terminal = json!({"ok": false, "code": "GUEST_EXITED", "guest_exit": 1});
+        let error = art_error_with_reply("GUEST_EXITED", "gone", &dir, Some(&terminal));
+        let details = error.details.as_ref().expect("details");
+        assert_eq!(details["session_exit"]["guest_exit"], json!(1));
+        assert!(details["session_exit"]["outcome"].is_null(), "{details}");
+        assert!(error.message.starts_with("acos-art: GUEST_EXITED:"), "{}", error.message);
+
+        let crash_reply = json!({
+            "ok": false,
+            "code": "GUEST_EXITED",
+            "guest_exit": 1,
+            "guest_crash_detail": {
+                "outcome": "crash",
+                "code": "LOOPER_THREW",
+                "exception": "java.lang.IllegalStateException",
+                "message": "boom",
+                "stack": ["a.B.c(B.java:1)"]
+            }
+        });
+        let error = art_error_with_reply("GUEST_EXITED", "gone", &dir, Some(&crash_reply));
+        assert_eq!(error.code, ErrorCode::AppCrashed);
+        assert!(error.message.starts_with("acos-art: APP_CRASHED:"), "{}", error.message);
+        let details = error.details.as_ref().expect("details");
+        assert_eq!(details["art_code"], json!("GUEST_EXITED"));
+        assert!(error.message.contains("boom"), "{}", error.message);
     }
 }

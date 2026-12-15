@@ -318,7 +318,12 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> ver
    further. If the guest died (including an app crash), `acos_logs` still
    succeeds with `live: false`: it serves the persisted `logs/logcat.txt` and
    the `session-exit.json` crash record in `crash` (`exception`, `message`,
-   `stack`, `root_cause`); `acos_status` also reports `live: false`.
+   `stack`, `root_cause`); `acos_status` also reports `live: false`. Missing,
+   unreadable or invalid persisted log evidence is a structured
+   `ARTIFACTS_INVALID` diagnostic (`details.reason` is `logcat_missing`,
+   `logcat_unreadable` or `logcat_invalid`), never an empty-success buffer.
+   `reset` clears the previous guest's persisted log dump and logcat so the
+   replacement guest cannot inherit stale log lines.
 7. **Prove the flow.** `acos_verify {"apk": ..., "scenario": ...}` (or
    `acos verify <scenario.yaml> --artifacts out/<name>`) runs a YAML scenario and
    writes `verdict.json`, per-step JSON and the frames. The tool runs **real

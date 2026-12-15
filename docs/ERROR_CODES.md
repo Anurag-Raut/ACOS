@@ -140,7 +140,7 @@ Consequences ACOS reproduces deliberately:
 | `INVALID_ARGUMENT` | A request argument is invalid. | acos-cli / MCP | 1 |
 | `UNSAFE_PATH` | An artifact path was rejected (escape, absolute path, symlink, ...). | acos-cli / acos-protocol | 1 |
 | `ZIP_SLIP` | A native-library entry name attempts to escape its target directory. | acos-apk | 1 |
-| `ARTIFACTS_INVALID` | The artifacts directory is incomplete or contradicts its verdict. | acos-verify | 1 |
+| `ARTIFACTS_INVALID` | The artifacts directory is incomplete or contradicts its verdict. A dead-guest `acos_logs` whose persisted `logs/logcat.txt` is missing, unreadable or invalid returns this structured diagnostic (`details.reason`: `logcat_missing` / `logcat_unreadable` / `logcat_invalid`) instead of claiming an empty log buffer. | acos-verify / acos-cli | 1 |
 | `RENDER_BAD_HANDLE` | A render handle is invalid or already released. | acos-render | 1 |
 | `RENDER_FONT_NOT_FOUND` | A required font could not be found. | acos-render | 1 |
 | `RENDER_INVALID_ARGUMENT` | A renderer argument is invalid. | acos-render | 1 |
