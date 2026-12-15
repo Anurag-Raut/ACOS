@@ -76,6 +76,23 @@ frame carries no pixels. Alternatives: (a) a
 scenario (`frames/<seq>.png`), or (b) on the CLI against a live daemon session,
 `acos observe --screenshot out/shot.png --json`.
 
+**Background the app and return.** Attach the guest launcher at launch with
+`services: [{"id": "system.launcher", "profile": "real"}]` (CLI
+`--service system.launcher:real`). Sending HOME (`acos_key {"code": "home"}` /
+`key: {key: home}`) pauses and stops the app (`onPause`, `onStop`) and brings the
+launcher to the foreground; returning by launching the app from the launcher
+(for example tapping its row) or relaunching the task restarts and resumes the
+same task (`onRestart`, `onResume`). Without `system.launcher:real`, HOME returns
+`UNSUPPORTED_ANDROID_API` with `HOME_UNAVAILABLE`; APP_SWITCH/recents (187) is
+`UNSUPPORTED_ANDROID_API` (`recents not implemented`).
+
+**Screenshot paths.** `screenshot: true` writes under the session's artifacts
+and inlines a preview. `screenshot: "<path>"` writes the PNG to that path (inside
+the session's artifacts, an allowed workspace root, or the OS temp directory)
+and returns only the path metadata (`screenshot.path`, `bytes`, `md5`,
+`frame_seq`, geometry) with no inline image; one level of surrounding literal
+quotes is stripped (and unbalanced quotes are refused).
+
 **Type into a field.** Observe the tree, tap the field (`acos_tap {"id": ...}`
 or `{"text": ...}`), type with `acos_text {"text": "Ada"}`, then observe again to
 read the value. Text goes to the *focused* editor through the real
@@ -1062,11 +1079,13 @@ and frame assertions decode it, so nothing about them changed) in roughly
 reply says which. Read the file for exact pixels:
 `acos observe --screenshot out/counter.png`.
 
-**In an MCP reply the image is a bounded preview.** `acos_observe` (and any tool
-that returns a screenshot) inlines at most 1280 px on the long side and 512 KiB
-(`ACOS_MCP_PREVIEW_MAX_SIDE`, `ACOS_MCP_MAX_IMAGE_BYTES`); a 1080x2400 capture
-arrives as a 576x1280 PNG plus the path of the lossless file. Use the file when
-you need to compare pixels, and the inline preview for "is it the right screen".
+**In an MCP reply `screenshot: true` inlines a bounded preview.** `acos_observe`
+(and any tool that returns a screenshot) inlines at most 1280 px on the long
+side and 512 KiB (`ACOS_MCP_PREVIEW_MAX_SIDE`, `ACOS_MCP_MAX_IMAGE_BYTES`); a
+1080x2400 capture arrives as a 576x1280 PNG plus the path of the lossless file.
+Use the file when you need to compare pixels, and the inline preview for "is it
+the right screen". A path-valued screenshot (`screenshot: "<path>"`) writes the
+file and returns no inline image; it reports the path metadata only.
 
 **Ask the observe verb for the frame you just read.**
 `acos_observe_tree {"screenshot": true}` (or `screenshot: "<path>"`) writes a PNG
@@ -1484,6 +1503,16 @@ Two session-specific hints worth memorising:
   `all`, while an explicit `scope:null` is rejected; MCP `acos_reset` requires
   an explicit scope. Legacy Flutter/RN sessions accept only `scope all`, and the
   CLI default returns an error naming `--scope all` for them.
+* **v0.8.0 contract changes (session addressing, recents, screenshot paths):**
+  omitting `session_id` on a session-targeted MCP tool resolves to the only live
+  session; with two or more live sessions it returns `SESSION_NOT_FOUND` with
+  `details.reason=ambiguous_session` and the live ids in
+  `details.live_session_ids` (zero live sessions returns `SESSION_NOT_FOUND`
+  with `details.reason=no_live_session`). Key 187 / `APP_SWITCH` (recents)
+  returns `UNSUPPORTED_ANDROID_API` (`recents not implemented`) instead of a
+  no-op pass. A path-valued screenshot (`screenshot: "<path>"`) writes the PNG
+  without inlining an image preview in the MCP reply; only `screenshot: true`
+  inlines a preview.
 * **Launching a live session id is idempotent**: `acos_launch` with the same APK
   returns the existing tree with `reused_live_session:true` and
   `relaunch:false`. Pass `replace:true` to restart the task through the reset

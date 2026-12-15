@@ -166,10 +166,12 @@ pub fn mcp_topic(infos: &[ToolInfo]) -> String {
     out.push_str("## MCP tools (this build, generated from the live tool list)\n\n");
     out.push_str(
         "Each row is a tool `tools/list` advertises right now: the arguments it takes, one call \
-         you can paste, and what comes back. `session_id` defaults to this server's own session \
-         (`mcp-<pid>`), so a single-agent loop never has to pass one. Tools that are NOT in this \
-         table are not implemented by this build and are not advertised; a call to one still \
-         returns a structured `unsupported` rather than a fake pass.\n\n",
+         you can paste, and what comes back. `session_id` may be omitted when exactly one live \
+         session exists; it resolves to that session. With zero or two or more live sessions, \
+         session tools return `SESSION_NOT_FOUND` (`details.reason=ambiguous_session` when more \
+         than one is live) listing the live session ids. Tools that are NOT in this table are not \
+         implemented by this build and are not advertised; a call to one still returns a \
+         structured `unsupported` rather than a fake pass.\n\n",
     );
     out.push_str("| tool | required | optional | example | returns |\n");
     out.push_str("|---|---|---|---|---|\n");
@@ -244,8 +246,8 @@ fn schema_properties(schema: &Value) -> Vec<String> {
 }
 
 /// `base` is the identity envelope every tool carries (`request_id` /
-/// `session_id`); a cheat sheet says `session_id` defaults to this server's own
-/// session, so repeating `base` in every row would be noise.
+/// `session_id`); a cheat sheet says `session_id` resolves to the only live
+/// session when omitted, so repeating `base` in every row would be noise.
 fn required_args(schema: &Value) -> Vec<String> {
     schema
         .get("required")

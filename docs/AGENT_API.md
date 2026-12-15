@@ -1699,7 +1699,7 @@ succeed. It never means the result is a pass.
 | `RESOURCE_LIMIT` | `yes` | A declared budget (memory/CPU/wall) was exhausted. Raise it explicitly or reduce the workload; report the measured value. |
 | `INVALID_SCENARIO` | `no` | Read every error path in the validation result and fix the YAML. Do not edit the runtime to accept an invalid scenario. |
 | `INVALID_ARGUMENT` | `no` | Fix the named request argument. Read error.details for the field and accepted values. |
-| `UNSAFE_PATH` | `no` | Use a path inside the workspace/artifacts directory. Absolute paths, `..` and symlink escapes are rejected. |
+| `UNSAFE_PATH` | `no` | Use a path inside one of the allowed roots named in `error.details.allowed_roots`. Absolute paths outside them, `..` and symlink escapes are rejected. |
 | `ARTIFACTS_INVALID` | `no` | The artifacts directory contradicts its verdict. Re-run verify; never accept a pass without frame/tree/step evidence. |
 | `RENDER_BAD_HANDLE` | `no` | Do not reuse released render handles; re-observe and retry. |
 | `RENDER_FONT_NOT_FOUND` | `no` | Install/point at a font that supports the required script; rerun rendering. |
