@@ -2665,7 +2665,25 @@ impl SessionBackend {
             && self.daemon.is_none()
             && explicit_session_id(args).is_some()
         {
+            let mut private_not_found = None;
+            if self.private_acos.is_some() {
+                let mut normalized = args.clone();
+                if let Some(object) = normalized.as_object_mut() {
+                    object.insert("base".to_string(), session_base(args));
+                }
+                if let Some(envelope) =
+                    self.forward_to_daemon_opts(name, &normalized, Restart::OnFailure)
+                {
+                    if !is_session_not_found(&envelope) {
+                        return Some(envelope);
+                    }
+                    private_not_found = Some(envelope);
+                }
+            }
             if let Some(envelope) = self.shared_daemon_net_call(name, args) {
+                return Some(envelope);
+            }
+            if let Some(envelope) = private_not_found {
                 return Some(envelope);
             }
         }
@@ -3829,6 +3847,10 @@ fn daemon_error(request_id: &str, args: &Value, message: &str) -> Envelope {
 
 /// Whether `envelope` is a [`daemon_error`] (a socket/EOF/connect failure),
 /// not an answer from the daemon.
+fn is_session_not_found(envelope: &Envelope) -> bool {
+    envelope.error().map(|error| error.code) == Some(ErrorCode::SessionNotFound)
+}
+
 fn is_daemon_unreachable(envelope: &Envelope) -> bool {
     envelope
         .error()

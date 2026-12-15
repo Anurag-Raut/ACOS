@@ -741,6 +741,29 @@ fn coordinate_tap_without_inline_tree_refreshes_cached_tree() {
 }
 
 #[test]
+fn bounds_only_tap_resolves_and_taps_the_node_centre() {
+    let daemon = Daemon::start_fake("bounds-only");
+    let mut conn = daemon.connect(120);
+    let b = base("s_bounds");
+    let launch = conn.call("acos_launch", json!({"base": b, "apk": daemon.fake_apk()}));
+    assert_eq!(launch["ok"], json!(true), "{launch:#?}");
+    let before = daemon.guest_requests().len();
+    let tap = conn.call(
+        "acos_tap",
+        json!({"base": b, "bounds": "[400,400][600,560]"}),
+    );
+    assert_eq!(tap["ok"], json!(true), "{tap:#?}");
+    let after = daemon.guest_requests();
+    let request = after[before..]
+        .iter()
+        .find(|request| request["cmd"] == "tap")
+        .expect("a tap reached the guest");
+    assert_eq!(request["x"], json!(500), "{request}");
+    assert_eq!(request["y"], json!(480), "{request}");
+    let _ = conn.call("acos_destroy", json!({"base": b}));
+}
+
+#[test]
 fn unicode_text_dispatches_to_guest_and_surfaces_input_unavailable() {
     let daemon = Daemon::start_fake("unicode-text");
     let mut conn = daemon.connect(120);

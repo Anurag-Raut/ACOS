@@ -66,11 +66,13 @@ No PR opened. One report for the whole task.
 | Test | Result |
 |---|---|
 | `cargo test -p acos-cli --bin acos` (379 tests) | pass |
-| `cargo test -p acos-cli --test cli_parity` (11 tests) | pass |
-| `cargo test -p acos-cli --test v060_input_settle` (10 passed, 3 ignored live) | pass |
-| `cargo test -p acos-mcp --lib` (106 tests) | pass |
+| `cargo test -p acos-cli --test cli_parity` (13 tests + 1 ignored real-ART secret test) | pass |
+| `cargo test -p acos-cli --test v060_input_settle` (11 passed, 3 ignored live) | pass |
+| `cargo test -p acos-mcp --lib` (107 tests) | pass |
 | `cargo test -p acos-mcp --test art_default` (8 tests) | pass |
 | `cargo test -p acos-mcp --test docs --test guide --test documentation_args` | pass |
+| `cargo test -p acos-protocol --lib` (121 tests) | pass |
+| `cargo test -p acos-art --lib` (281 passed, 1 ignored) | pass |
 | `scenarios/tap-duplicate-bounds.yaml` (live ART) | pass |
 | `scenarios/negative/tap-duplicate-bounds-wrong.yaml` | fail as expected (`INPUT_NOT_HANDLED`) |
 | `scenarios/text-clear.yaml` (live ART) | pass |
@@ -86,3 +88,17 @@ No PR opened. One report for the whole task.
   forwarding tests cover `--index`).
 - `acos_action {type, clear}` remains rejected on purpose, as requested.
 - No PR opened; branch pushed for the release lead to merge.
+
+
+## Review fix round (Neon findings)
+
+| Finding | Fix | Test |
+|---|---|---|
+| 1 secret leak into real-ART artifacts | `type_text` carries `masked:true`; `live-session.json` evidence redacts focused/password field text once any masked input was seen | ignored real-ART `from_file_secret_never_lands_in_real_art_session_artifacts` types into plain + password EditText, runs logs, destroys session, scans every artifact file (including `live-session.json` and `logcat.txt`) for both secrets |
+| 2 false pass on clear | `clearTextOnMainThread` verifies the field is empty via `getTextBeforeCursor`/`getTextAfterCursor`; host requires `ok && empty` | `scenarios/negative/text-clear-selectall-false.yaml` uses a fixture InputConnection whose `selectAll` returns false |
+| 3 bounds-only tap ignored | `selector_of` builds a bounds selector without text/id/content_desc; `index` validated | serve unit test, CLI `session tap --bounds` test, MCP `acos_tap {bounds}` test, fake-ART `bounds_only_tap_resolves_and_taps_the_node_centre` |
+| 4 net private-first order | private daemon tried first; shared daemon only on `SESSION_NOT_FOUND` | MCP `acos_net_prefers_the_private_daemon_before_the_shared_one` + existing shared fallback test |
+| 5 serve --detach pid ownership | waits until the answering daemon pid equals `child.id()` before printing | detach integration test verifies banner pid equals the process owning the socket |
+| 6 relative --from-file | relative path joined to CLI caller cwd before forwarding | `session_text_from_file_resolves_a_relative_path_against_the_callers_cwd` |
+| 7 read_text_file TOCTOU/newline | reads through `File::open(..).take(MAX+1)` and strips one trailing `\r?\n`; documented in guide/descriptor | safety unit tests for LF, CRLF, double newline, oversize/outside |
+| 8 Bounds/index parsing | `Bounds::from_str` requires exactly two integers per bracket; negative/non-integer `index` rejected | protocol bounds parse tests; serve selector tests |

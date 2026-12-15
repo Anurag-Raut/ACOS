@@ -145,8 +145,13 @@ pub fn validate_path(raw: &str, roots: &[PathBuf]) -> Result<PathBuf, String> {
 pub const MAX_TEXT_FILE_BYTES: u64 = 256 * 1024;
 
 pub fn read_text_file(raw: &str, roots: &[PathBuf]) -> Result<String, String> {
+    use std::io::Read;
+
     let path = validate_path(raw, roots)?;
-    let meta = std::fs::metadata(&path)
+    let file = std::fs::File::open(&path)
+        .map_err(|e| format!("cannot open text file `{}`: {e}", path.display()))?;
+    let meta = file
+        .metadata()
         .map_err(|e| format!("cannot stat text file `{}`: {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!(
@@ -154,21 +159,21 @@ pub fn read_text_file(raw: &str, roots: &[PathBuf]) -> Result<String, String> {
             path.display()
         ));
     }
-    if meta.len() > MAX_TEXT_FILE_BYTES {
-        return Err(format!(
-            "text file `{}` is {} bytes; the limit is {MAX_TEXT_FILE_BYTES}",
-            path.display(),
-            meta.len()
-        ));
-    }
-    let bytes = std::fs::read(&path)
+    let mut bytes = Vec::new();
+    file.take(MAX_TEXT_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
         .map_err(|e| format!("cannot read text file `{}`: {e}", path.display()))?;
     if bytes.len() as u64 > MAX_TEXT_FILE_BYTES {
         return Err(format!(
-            "text file `{}` is {} bytes; the limit is {MAX_TEXT_FILE_BYTES}",
-            path.display(),
-            bytes.len()
+            "text file `{}` is larger than the {MAX_TEXT_FILE_BYTES}-byte limit",
+            path.display()
         ));
+    }
+    if bytes.ends_with(b"\n") {
+        bytes.pop();
+        if bytes.ends_with(b"\r") {
+            bytes.pop();
+        }
     }
     String::from_utf8(bytes)
         .map_err(|_| format!("text file `{}` is not valid UTF-8", path.display()))
@@ -284,6 +289,18 @@ mod tests {
         let roots = vec![std::fs::canonicalize(&root).unwrap()];
         assert_eq!(
             read_text_file(&file.display().to_string(), &roots).unwrap(),
+            "hunter2"
+        );
+        let crlf = root.join("crlf.txt");
+        std::fs::write(&crlf, "hunter2\r\n").unwrap();
+        assert_eq!(
+            read_text_file(&crlf.display().to_string(), &roots).unwrap(),
+            "hunter2"
+        );
+        let two = root.join("two-newlines.txt");
+        std::fs::write(&two, "hunter2\n\n").unwrap();
+        assert_eq!(
+            read_text_file(&two.display().to_string(), &roots).unwrap(),
             "hunter2\n"
         );
         assert!(read_text_file("/etc/hostname", &roots).is_err());

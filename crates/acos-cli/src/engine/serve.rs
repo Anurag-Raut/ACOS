@@ -4038,10 +4038,28 @@ fn args_selector(args: &Value) -> Result<Option<(Selector, Value)>, BackendError
 /// with the JSON that describes it. Shared by an input's own selector and a
 /// `until` search target, so both resolve the same way.
 fn selector_of(args: &Value) -> Result<Option<(Selector, Value)>, BackendError> {
-    let index = args
-        .get("index")
-        .and_then(Value::as_u64)
-        .map(|i| i as usize);
+    let index = match args.get("index") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(number)) => match number.as_u64() {
+            Some(value) => Some(value as usize),
+            None => {
+                return Err(BackendError::Failed {
+                    code: ErrorCode::InvalidArgument,
+                    detail: format!(
+                        "`index` must be a non-negative integer (got {number})"
+                    ),
+                })
+            }
+        },
+        Some(other) => {
+            return Err(BackendError::Failed {
+                code: ErrorCode::InvalidArgument,
+                detail: format!(
+                    "`index` must be a non-negative integer (got {other})"
+                ),
+            })
+        }
+    };
     let bounds = match args.get("bounds") {
         None | Some(Value::Null) => None,
         Some(Value::String(text)) => Some(text.parse::<acos_protocol::ui::Bounds>().map_err(
@@ -4066,11 +4084,12 @@ fn selector_of(args: &Value) -> Result<Option<(Selector, Value)>, BackendError> 
             content_desc: Some(acos_protocol::ui::TextMatch::exact(desc)),
             ..Selector::default()
         }
-    } else {
-        let Some(text) = args.get("text").and_then(Value::as_str) else {
-            return Ok(None);
-        };
+    } else if let Some(text) = args.get("text").and_then(Value::as_str) {
         Selector::by_text(text)
+    } else if bounds.is_some() {
+        Selector::default()
+    } else {
+        return Ok(None);
     };
     selector.index = index;
     selector.bounds = bounds;
@@ -4373,14 +4392,19 @@ fn type_text(
         }
     };
     let tree = session.ensure_bound_tree()?;
-    let decision = echo_decision(&tree, mask_requested(args)? || secret);
+    let forced_mask = mask_requested(args)? || secret;
+    let decision = echo_decision(&tree, forced_mask);
     session.set_settle_mode(settle);
     session.begin_input();
     if clear {
         session.clear_text()?;
     }
     if let Some(text) = text.as_deref() {
-        session.type_text(text)?;
+        if forced_mask {
+            session.type_text_masked(text)?;
+        } else {
+            session.type_text(text)?;
+        }
     }
     let target = if secret {
         let chars = text.as_deref().map_or(0, |text| text.chars().count());
@@ -6973,8 +6997,26 @@ mod tests {
             json!({"text": "Continue", "bounds": "[0,60][100,120]"})
         );
 
+        let (selector, describe) = args_selector(&json!({"bounds": "[0,60][100,120]"}))
+            .unwrap()
+            .expect("bounds alone is a selector");
+        assert_eq!(
+            selector.bounds,
+            Some(acos_protocol::ui::Bounds::new(0, 60, 100, 120))
+        );
+        assert_eq!(describe, json!({"bounds": "[0,60][100,120]"}));
+
+        let (selector, _) = args_selector(&json!({
+            "bounds": "[0,60][100,120]", "index": 1
+        }))
+        .unwrap()
+        .expect("bounds and index alone are a selector");
+        assert_eq!(selector.index, Some(1));
+
         assert!(args_selector(&json!({"x": 10, "y": 20})).unwrap().is_none());
         assert!(args_selector(&json!({"bounds": "not-bounds"})).is_err());
+        assert!(args_selector(&json!({"bounds": "[1,2,3][4,5]", "index": -1})).is_err());
+        assert!(args_selector(&json!({"bounds": "[1,2][3,4]", "index": "one"})).is_err());
     }
 
     /// FB1: two visible nodes with the same label are refused with both

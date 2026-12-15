@@ -433,7 +433,9 @@ search flow no longer has to become a scenario. In four calls:
   under `ACOS_ALLOWED_ROOTS`. Its contents are never echoed in the reply, the
   logs or the artifacts: the reply's target carries only `masked: true`,
   `chars`, and no tree diff, and an oversized or non-file path is
-  `INVALID_ARGUMENT`/`UNSAFE_PATH`.
+  `INVALID_ARGUMENT`/`UNSAFE_PATH`. One trailing newline is stripped (`\n` or
+  `\r\n`), so a file written by `echo secret > file` types the line without the
+  newline.
 
 <!-- /topic:workflow -->
 

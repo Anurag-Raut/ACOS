@@ -4194,6 +4194,8 @@ struct ClearTextOutcome {
     handled: bool,
     no_focused_editor: bool,
     clear_attempted: bool,
+    selected: bool,
+    empty: bool,
     focus_class: Option<String>,
     error: Option<String>,
 }
@@ -6846,8 +6848,34 @@ fn kill_guest(child: &mut std::process::Child, cgroup: &mut crate::cgroup::RunCg
     let _ = child.wait();
 }
 
+fn redact_masked_fields(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            let is_node = map.contains_key("bounds") || map.contains_key("class");
+            let sensitive = map.get("focused").and_then(|value| value.as_bool()) == Some(true)
+                || map.get("password").and_then(|value| value.as_bool()) == Some(true);
+            if is_node && sensitive {
+                for key in ["text", "content_desc", "hint"] {
+                    if map.contains_key(key) {
+                        map.insert(key.to_string(), serde_json::json!("[masked]"));
+                    }
+                }
+            }
+            for child in map.values_mut() {
+                redact_masked_fields(child);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                redact_masked_fields(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn write_session_evidence(out: &Path, evidence: &[serde_json::Value]) {
-    let doc = serde_json::json!({
+    let mut doc = serde_json::json!({
         "capture_source": CAPTURE_SOURCE,
         "capture_label": "screenshots are ACOS C1 buffer captures (compositor-client stored buffers), not device captures",
         "protocol": "acos-art launch --interactive (ACOSLAUNCH_INTERACTIVE=1)",
@@ -6855,6 +6883,17 @@ fn write_session_evidence(out: &Path, evidence: &[serde_json::Value]) {
         "heap": crate::props::effective_heap_json(),
         "steps": evidence,
     });
+    let masked = doc
+        .get("steps")
+        .and_then(|steps| steps.as_array())
+        .is_some_and(|steps| {
+            steps.iter().any(|step| {
+                step.get("input_masked").and_then(|value| value.as_bool()) == Some(true)
+            })
+        });
+    if masked {
+        redact_masked_fields(&mut doc);
+    }
     let _ = fs::create_dir_all(out);
     let _ = fs::write(
         out.join("live-session.json"),
@@ -8844,6 +8883,14 @@ fn parse_clear_text_line(trimmed: &str) -> Option<(u64, ClearTextOutcome)> {
             .get("clear_attempted")
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
+        selected: value
+            .get("selected")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        empty: value
+            .get("empty")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
         focus_class: value
             .get("focus_class")
             .and_then(|v| v.as_str())
@@ -9130,7 +9177,7 @@ fn try_guest_clear_text(
             let mut state = probe_state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(outcome) = state.clear_text_results.remove(&seq) {
                 let latency_us = started.elapsed().as_micros() as u64;
-                if outcome.ok {
+                if outcome.ok && outcome.empty {
                     return GuestClearResult::Cleared {
                         seq,
                         handled: outcome.handled,
@@ -9147,9 +9194,12 @@ fn try_guest_clear_text(
                 }
                 return GuestClearResult::Rejected {
                     focus_class: outcome.focus_class,
-                    error: outcome
-                        .error
-                        .unwrap_or_else(|| "InputConnection clear returned false".to_string()),
+                    error: outcome.error.unwrap_or_else(|| {
+                        format!(
+                            "InputConnection clear did not empty the field (selected={}, empty={})",
+                            outcome.selected, outcome.empty
+                        )
+                    }),
                 };
             }
         }
@@ -11959,6 +12009,18 @@ fn interactive_serve(
                     .get("text")
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
+                let input_masked = cmd == "type_text"
+                    && request
+                        .get("masked")
+                        .and_then(|value| value.as_bool())
+                        .unwrap_or(false);
+                if input_masked {
+                    evidence.push(serde_json::json!({
+                        "cmd": "masked-input",
+                        "input_masked": true,
+                        "ok": true,
+                    }));
+                }
                 // REL3S: a swipe is a real interpolated MotionEvent stream, so
                 // it names two points and a duration (never a direction the
                 // guest would have to invent physics for).
@@ -12250,9 +12312,16 @@ fn interactive_serve(
                                 continue;
                             }
                             GuestClearResult::Rejected { error, .. } => {
-                                Err(acos_services::input_channel::ChannelError::Io(format!(
-                                    "InputConnection clear was rejected: {error}"
-                                )))
+                                let reply = serde_json::json!({
+                                    "ok": false,
+                                    "cmd": cmd,
+                                    "code": "INPUT_NOT_HANDLED",
+                                    "error": format!("clear: {error}"),
+                                    "no_focused_editor": false,
+                                });
+                                protocol_write(&reply);
+                                evidence.push(reply);
+                                continue;
                             }
                             GuestClearResult::Unavailable { reason } => {
                                 Err(acos_services::input_channel::ChannelError::Io(format!(
@@ -16815,6 +16884,43 @@ mod panel_touch_tests {
         assert_eq!(base64_encode(b"abc"), "YWJj");
         assert_eq!(base64_encode("腹立つ".as_bytes()), "6IW556uL44Gk");
         assert_eq!(base64_encode("café 🎉".as_bytes()), "Y2Fmw6kg8J+OiQ==");
+    }
+
+    #[test]
+    fn masked_evidence_redacts_focused_and_password_field_text() {
+        let mut doc = serde_json::json!({
+            "steps": [
+                {"cmd": "masked-input", "input_masked": true, "ok": true},
+                {"cmd": "type_text", "tree": {"nodes": [
+                    {"class": "android.widget.EditText", "bounds": "[0,0][100,100]",
+                     "text": "PLAIN-SECRET", "hint": "", "content_desc": "",
+                     "focused": true, "password": false},
+                    {"class": "android.widget.EditText", "bounds": "[0,100][100,200]",
+                     "text": "PASSWORD-SECRET", "hint": "", "content_desc": "",
+                     "focused": false, "password": true},
+                    {"class": "android.widget.TextView", "bounds": "[0,200][100,300]",
+                     "text": "visible", "focused": false, "password": false}
+                ]}}
+            ]
+        });
+        redact_masked_fields(&mut doc);
+        let text = serde_json::to_string(&doc).unwrap();
+        assert!(!text.contains("PLAIN-SECRET"), "{text}");
+        assert!(!text.contains("PASSWORD-SECRET"), "{text}");
+        assert!(text.contains("[masked]"), "{text}");
+        assert!(text.contains("visible"), "{text}");
+    }
+
+    #[test]
+    fn parse_clear_text_line_reads_selected_and_empty() {
+        let line = r#"ACOSCLEARTEXT {"seq":3,"ok":false,"handled":false,"no_focused_editor":false,"selected":false,"empty":false,"error":"clear did not empty the field"}"#;
+        let (seq, outcome) = parse_clear_text_line(line).expect("clear line");
+        assert_eq!(seq, 3);
+        assert!(!outcome.ok);
+        assert!(!outcome.handled);
+        assert!(!outcome.selected);
+        assert!(!outcome.empty);
+        assert_eq!(outcome.error.as_deref(), Some("clear did not empty the field"));
     }
 
     #[test]
