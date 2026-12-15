@@ -680,6 +680,15 @@ tree-bearing reply is **not** a dump of the hierarchy:
   out-of-range `cursor` keeps the caller's `cursor`, sets
   `cursor_out_of_range: true` and `returned: 0` (`next_cursor` absent), and still
   preserves `tree_path`;
+* `max_nodes` caps the **visible compact nodes after filtering** (so
+  `max_nodes: 1` returns the first visible text/content_desc node, not zero
+  because of structural wrappers), then the result is paged with `cursor`. The
+  reply carries `tree.complete` (`true` only when neither `max_nodes` nor the
+  guest probe omitted nodes) and `tree.truncated_by` (`"max_nodes"`, `"guest"`,
+  or `null`), with the same facts at `result.tree_complete` /
+  `result.tree_truncated_by` and the legacy `truncated` / `tree_truncated`
+  booleans. An incomplete or truncated-to-zero compact tree never proves a node
+  is absent; a complete empty compact tree is a valid canvas/icon-only screen;
 * the **full untruncated tree** is always written to the session's
   `tree/<frame_seq>.json` (even when `max_nodes` caps the inline reply), and the
   reply names the absolute `tree_path` (each fresh `acos_launch` gets its own

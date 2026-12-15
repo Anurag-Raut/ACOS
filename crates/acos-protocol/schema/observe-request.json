@@ -223,7 +223,7 @@
       "type": "boolean"
     },
     "max_nodes": {
-      "description": "Maximum nodes to return (truncation is reported).",
+      "description": "Maximum visible compact nodes to return (truncation is reported separately from guest truncation).",
       "format": "uint",
       "minimum": 0.0,
       "type": [
