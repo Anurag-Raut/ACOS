@@ -39,7 +39,7 @@ expectation: non_pass
 expectation_reason: >-
   The APK cannot start on this image (GUEST_EXITED before the first frame); the
   scenario proves the structured refusal, never a pass.
-expect_error: {code: GUEST_EXITED}
+expect_error: {code: APP_CRASHED}
 budgets:
   memory_mib: 2048
   wall_ms: 300000

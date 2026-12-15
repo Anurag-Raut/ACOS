@@ -28,8 +28,8 @@ Branch: `v080/settle-input` (based on `origin/release/0.8.0`).
 | `cargo test -p acos-services --lib` | 441 passed |
 | `cargo test -p acos-services --test modules_doc` | 2 passed |
 | `cargo test -p acos-verify --lib` | 226 passed |
-| `cargo test -p acos-cli --bin acos` | 349 passed |
-| `cargo test -p acos-art --lib` | 271 passed, 1 ignored |
+| `cargo test -p acos-cli --bin acos` | 363 passed |
+| `cargo test -p acos-art --lib` | 278 passed, 1 ignored |
 | `cargo test -p acos-mcp --test docs --test guide --test documentation_args` | 19 passed |
 | `cargo test -p acos-mcp` (with `ACOS_ALLOW_ART_SKIP=1`; Flutter prereq absent in this worktree) | all runnable passed |
 | `tools/verify/check-layout.sh` | ok |

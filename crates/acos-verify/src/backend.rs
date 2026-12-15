@@ -1136,8 +1136,15 @@ impl BackendError {
             } => ProtocolError::new(ErrorCode::AppCrashed, format!("{exception}: {message}"))
                 .with_details(serde_json::json!({
                     "exception": exception,
+                    "message": message,
                     "stack": stack,
                     "fatal": fatal,
+                    "crash": {
+                        "exception": exception,
+                        "message": message,
+                        "stack": stack,
+                        "fatal": fatal,
+                    },
                 })),
             BackendError::Timeout { detail } => ProtocolError::new(ErrorCode::Timeout, detail),
             BackendError::Failed { code, detail } => ProtocolError::new(*code, detail.clone()),

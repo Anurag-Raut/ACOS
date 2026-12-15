@@ -41,7 +41,7 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> ver
 7. `acos_verify {"apk","scenario"}` — the verdict and its artifacts are the
    product; `"engine": "art"` for anything with `animations: off`.
 8. Read `verdict.json` + `steps/NN-*.json` on a non-pass; never guess.
-9. `acos_reset {"scope": "app"}` — fresh guest, empty app data.
+9. `acos_reset {"scope": "task"}` keeps app data; `"app"` clears it.
 10. `acos_destroy` — idempotent; sessions also die with the server.
 
 ## Topics
@@ -330,7 +330,15 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> ver
    names the app), which keeps SoLoader/framework noise out of the reply. The
    full buffer stays in `logs/logcat.txt` (a live reply names `log_path`),
    `"all": true` or `min_priority: "V"` returns all of it, and `tag` narrows
-   further.
+   further. If the guest died (including an app crash), `acos_logs` still
+   succeeds with `live: false`: it serves the persisted `logs/logcat.txt` and
+   the `session-exit.json` crash record in `crash` (`exception`, `message`,
+   `stack`, `root_cause`); `acos_status` also reports `live: false`. Missing,
+   unreadable or invalid persisted log evidence is a structured
+   `ARTIFACTS_INVALID` diagnostic (`details.reason` is `logcat_missing`,
+   `logcat_unreadable` or `logcat_invalid`), never an empty-success buffer.
+   `reset` clears the previous guest's persisted log dump and logcat so the
+   replacement guest cannot inherit stale log lines.
 7. **Prove the flow.** `acos_verify {"apk": ..., "scenario": ...}` (or
    `acos verify <scenario.yaml> --artifacts out/<name>`) runs a YAML scenario and
    writes `verdict.json`, per-step JSON and the frames. The tool runs **real
@@ -460,6 +468,9 @@ Notes that save a run:
   `acos_services` (MCP).
 * `reset` and `destroy` are daemon verbs: `acos session reset|destroy`, or the
   MCP tools `acos_reset` / `acos_destroy`. There is no top-level `acos reset`.
+  `acos session reset` defaults to `--scope task` (fresh guest process, app data
+  preserved); pass `--scope app|data|all` to clear app data (`--keep-data` is an
+  explicit alias for `--scope task`).
 * `acos run-dex <path> --main Main` executes a DEX `main` on the Rust
   interpreter: console-tier checks only, not UI evidence.
 * `acos guide [topic]` prints the agent guide from the same source as the MCP
@@ -537,7 +548,7 @@ A step is a **one-key map**. Valid keys:
 | `assert_screenshot` | `baseline`, `tolerance` (0..1), `region_masks` (display pixels) |
 | `assert_region` | `x`, `y`, `w`, `h` (**display pixels**) plus `equals_png` / `hash` / `min_distinct_colors` / `max_distinct_colors` |
 | `capture` | `name`, `format: png\|raw`, `fresh`, `settle` (`strict` default or `content`), `settle_timeout_ms` |
-| `reset` | `scope: task\|app\|data\|all` |
+| `reset` | `scope: task\|app\|data\|all` — `task` restarts the guest and keeps app data; `app`/`data`/`all` clear it |
 | `set_network` | `offline`, `rules[]` (`method`,`url`,`status`,`headers`,`body`,`delay_ms`,`times`) — unsupported on ART (`environment: false`; use `service_ctl` `network`) |
 | `set_permission` | `permission`, `state: grant\|deny\|revoke\|reset` — unsupported on ART (`environment: false`; use `service_ctl` `system.permissions`) |
 | `set_locale` / `set_density` / `set_theme` / `set_time` | `locale` / `density_dpi` / `theme` / `timestamp` — unsupported on ART (`UNSUPPORTED_BACKEND`, `capability: environment`) |
@@ -1335,7 +1346,7 @@ Rules and lifecycle guarantees:
 | `PLACEHOLDER_CONTENT` | the window exists but the app's own content never mounted (a bare skeleton tree **and** no frame movement: `frame.placeholder: true`, unchanged `frame_number`/`frame_seq`, identical pixels, after the whole `ACOS_ART_FIRST_FRAME_MS` budget) | read `error.details.log_hint` (one quoted log line) and `error.details` (`nodes`, `traversals`, `waited_ms`, `budget_ms`, `frames_advanced`, `pixels_changed`); then run `acos_inspect` and look at `native_lib_check.warnings` (`NATIVE_LIB_MISSING`) — a missing `lib/<abi>/*.so` is a common **hint**, not a proven cause. A longer timeout cannot help (the budget was already spent). Not a pass, and not an app verdict until the library or the JS bundle is fixed |
 | `JS_ERROR` | the React Native app threw (redbox / LogBox) | read `details.js_error` (name, message, frames, component_stack); frames are source positions when `symbolicated` is true, otherwise `symbolication_reason` says why. Fix the JS, reload, then `assert_js_error: {none: true, since_previous_step: true}` |
 | `BUNDLE_UNREACHABLE` | the debug app never got its JS bundle (Metro down, port not opted in, app pointed at `10.0.2.2`) — no app code ran | not a JS bug: start Metro, open its port (`acos_net {action: "hostport", port: 8081}`, the `adb reverse` equivalent), point the app at `localhost:PORT` (`debug_http_host`). `details.bundle_unreachable` has `url` and the low-level `error` |
-| `APP_CRASHED`, `APP_NOT_RESPONDING`, `JAVA_EXCEPTION` | the app crashed or hung | read `details.root_cause` (deepest `caused by:`) and `acos_logs`; fix the app |
+| `APP_CRASHED`, `APP_NOT_RESPONDING`, `JAVA_EXCEPTION` | the app crashed or hung | read `error.message` (exception class, message and top stack lines inline), `details.crash` (`exception`, `message`, `stack`, `root_cause`) and `acos_logs` (`live: false` with the persisted logcat and `crash` after death); fix the app. A crash during `wait_for` fails fast as `APP_CRASHED`, never as a timeout |
 | `APK_*`, `AXML_MALFORMED`, `ARSC_MALFORMED`, `DEX_*`, `ELF_MALFORMED`, `NATIVE_*` | the build artifact is broken | rebuild/re-sign/repackage, then `acos inspect` again. Not an app verdict |
 | `UNSUPPORTED_ABI` | the APK ships native code but no `lib/x86_64/` | rebuild with the x86_64 ABI, or run the pure-Java path |
 | `SESSION_NOT_FOUND`, `SESSION_BUSY`, `STALE_REF` | session misuse — or the session **expired**: `details.reason=idle_ttl_expired` means the server destroyed it after `details.idle_ttl_s` seconds of idleness | create/relaunch the session (`acos_launch`), serialise mutations on one session, re-observe before using a node; pass a longer `idle_ttl_s` if you intend to park it |
@@ -1476,9 +1487,27 @@ Two session-specific hints worth memorising:
   | Flutter | deferred | deferred | Recognised structurally; no driver coverage, so any result is a structural observation, never a Flutter framework verdict. |
 
 * **`reset` is host-side**: it stops the guest and starts the same APK again in
-  a fresh process with an empty app-data directory. That is the honest meaning
-  of "back to the initial UI" on this channel; the app's own Reset button is
-  never tapped for you.
+  a fresh process. `scope: task` preserves app data (`data_cleared:false`);
+  `scope: app`, `data` and `all` clear it (`data_cleared:true`). The scenario
+  `reset` step honours the same scopes, and an unsupported or explicit `null`
+  scope is `INVALID_ARGUMENT` before anything is deleted. The app's own Reset
+  button is never tapped for you.
+* **v0.8.0 reset-scope migration**: `task` is now the CLI default and preserves
+  app data. Existing clean-state automation that relied on bare `acos session
+  reset` wiping data must pass `--scope all` (or `--scope app`). For 0.7
+  compatibility the raw daemon `acos_reset` still treats an *omitted* scope as
+  `all`, while an explicit `scope:null` is rejected; MCP `acos_reset` requires
+  an explicit scope. Legacy Flutter/RN sessions accept only `scope all`, and the
+  CLI default returns an error naming `--scope all` for them.
+* **Launching a live session id is idempotent**: `acos_launch` with the same APK
+  returns the existing tree with `reused_live_session:true` and
+  `relaunch:false`. Pass `replace:true` to restart the task through the reset
+  `task` path (app data preserved); the reply says `relaunch:true`,
+  `data_preserved:true`. A launch after the task has finished (`launched:false`,
+  `reason:"task_finished"`) restarts the task with app data preserved and
+  reports `restarted_finished_task:true`.
+* **`acos_status` after the last activity finishes** reports `launched:false`
+  with `reason:"task_finished"` instead of claiming a live task with no window.
 * **`type` needs focus.** Type goes to the focused editor through the real
   `InputConnection` (`text_path: "input-connection"`); if the focused view is
   not an editor it falls back to `KeyEvent`s (`text_path: "key-events"`,

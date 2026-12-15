@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::RawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -370,6 +371,8 @@ pub const ENV_ART_GC_DELAY_MS: &str = "ACOS_ART_GC_DELAY_MS";
 /// child reads (see `host_zygote.rs`). The direct path uses the repeatable
 /// `--extra-apk` flags instead; both name the same list.
 pub const ENV_EXTRA_APKS: &str = "ACOSLAUNCH_EXTRA_APKS";
+pub const ENV_APP_DATA_DIR: &str = "ACOS_ART_APP_DATA_DIR";
+pub const ENV_ZYGOTE_SESSION_DATA_DIR: &str = "ACOS_ZYGOTE_SESSION_DATA_DIR";
 
 fn valid_heap_size(text: &str) -> bool {
     let t = text.trim();
@@ -619,6 +622,7 @@ impl SpawnKind {
 struct SecondarySpec {
     /// Process tag (`ACOS_PROCESS_TAG`); `0` is the primary process.
     tag: u32,
+    instance: u64,
     /// Package this process runs.
     package: String,
     /// Host path of the staged APK (this run's private copy).
@@ -669,6 +673,7 @@ struct SecondaryGuest {
     child: std::process::Child,
     cgroup: crate::cgroup::RunCgroup,
     pid: i32,
+    stdout_eof: Arc<std::sync::atomic::AtomicBool>,
     /// Guest stderr tail (a dead process's reason is evidence).
     stderr: Arc<std::sync::Mutex<TailBuffer>>,
     /// `bwrap` argv, so the reply can state exactly how the process was started.
@@ -723,6 +728,7 @@ struct SecondaryShared {
     keystore_env: Option<String>,
     media_shim: Option<PathBuf>,
     media_session_props: Option<PathBuf>,
+    app_data: PathBuf,
 }
 
 impl SecondaryShared {
@@ -760,6 +766,7 @@ impl SecondaryShared {
             sb.with_image(Some(image.clone()));
         }
         sb.run_root(&spec.run_root);
+        sb.app_data(&self.app_data);
         // UID: this process carries **its package's** uid (AOSP allocates one
         // per installed package), not the session's. A spawn whose package has
         // no allocated uid is refused instead of running as another app's uid.
@@ -913,8 +920,9 @@ fn resolve_keystore_env(
 /// Start one secondary guest (MPROC4 step 3b).
 ///
 /// The process is scoped like the primary (`cgroup` scope, its own process
-/// group, `PDEATHSIG`), its own `out`/`app-data`/`dalvik-cache` live in its own
-/// run root, and its stdout/stderr are drained so nothing can block it.
+/// group, `PDEATHSIG`), its own `out`/`dalvik-cache` live in its own run root,
+/// its app-data is the session's, and its stdout/stderr are drained so nothing
+/// can block it.
 fn spawn_secondary(
     shared: &SecondaryShared,
     spec: &SecondarySpec,
@@ -924,17 +932,10 @@ fn spawn_secondary(
     compositor: Arc<std::sync::Mutex<acos_services::surface_client::SurfaceState>>,
     stderr_sink: Arc<std::sync::Mutex<TailBuffer>>,
 ) -> Result<SecondaryGuest> {
-    for sub in [
-        "out",
-        "out/launch",
-        "app-data",
-        "dalvik-cache",
-        "misc",
-        "tmp",
-    ] {
+    for sub in ["out", "out/launch", "dalvik-cache", "misc", "tmp"] {
         fs::create_dir_all(spec.run_root.join(sub))?;
     }
-    fs::create_dir_all(spec.run_root.join("app-data").join(&spec.package))?;
+    crate::session_data::create_dir_nofollow(&shared.app_data, &spec.package)?;
     // A respawn reuses the tag's tree: a result left for the dead instance must
     // never reach the new one.
     remove_stale_results(&secondary_staging(&spec.run_root))?;
@@ -979,6 +980,7 @@ fn spawn_secondary(
         },
     )?;
     let pid = child.id() as i32;
+    let stdout_eof = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // Both streams are drained for the process's whole life: a guest that
     // prints must never block on a full pipe, and its probe lines
     // (`ACOSPROBE`) feed the same tree the session serves.
@@ -990,8 +992,11 @@ fn spawn_secondary(
         let comp = compositor;
         let log = spec.out_dir.join("stdout.log");
         let tag = spec.tag;
+        let instance = spec.instance;
+        let eof = Arc::clone(&stdout_eof);
         std::thread::spawn(move || {
-            let _ = drain_tee_lines(out, cap, &log, probe, Some(comp), tag);
+            let _ = drain_tee_lines(out, cap, &log, probe, Some(comp), tag, instance);
+            eof.store(true, std::sync::atomic::Ordering::Release);
         });
     }
     if let Some(err) = child.stderr.take() {
@@ -1013,6 +1018,7 @@ fn spawn_secondary(
         child,
         cgroup,
         pid,
+        stdout_eof,
         stderr: stderr_sink,
         argv: vec![argv],
     })
@@ -1058,6 +1064,7 @@ struct SecondaryPool {
     out_dir: PathBuf,
     /// Next secondary process tag to allocate on hot-attach.
     next_tag: u32,
+    next_instance: u64,
 }
 
 fn build_secondary_spec(
@@ -1077,6 +1084,7 @@ fn build_secondary_spec(
     let _ = fs::create_dir_all(&out_dir);
     SecondarySpec {
         tag,
+        instance: 0,
         package: extra.package.clone(),
         staged: extra.staged.clone(),
         guest_apk: extra.guest_path.clone(),
@@ -1156,6 +1164,7 @@ impl SecondaryPool {
             run_root,
             out_dir,
             next_tag,
+            next_instance: 0,
         }
     }
 
@@ -1395,6 +1404,8 @@ impl SecondaryPool {
                 (app_meta, providers)
             })
             .unwrap_or_default();
+        self.next_instance = self.next_instance.saturating_add(1);
+        spec.instance = self.next_instance;
         // MPROC7: a new process instance restarts its guest probe counter. Clear
         // the dead instance's sample and give the new one a base above the
         // session's current maximum, so `strict` settle still sees a *fresh*
@@ -1411,6 +1422,8 @@ impl SecondaryPool {
             state.seq_offsets.insert(spec.tag, highest);
             state.by_process.remove(&spec.tag);
             state.last_raw_seq.remove(&spec.tag);
+            state.guest_launch.remove(&spec.tag);
+            state.process_instances.insert(spec.tag, spec.instance);
         }
         self.intents
             .lock()
@@ -1545,19 +1558,41 @@ impl SecondaryPool {
 
     /// Reap a process that ended by itself and record why (a secondary guest
     /// that crashed must be visible, never mistaken for a running one).
-    fn reap(&mut self) -> Vec<serde_json::Value> {
+    fn reap(&mut self, probe_state: &Arc<std::sync::Mutex<ProbeState>>) -> Vec<serde_json::Value> {
         let mut exited = Vec::new();
         let mut gone = Vec::new();
         for (tag, guest) in &mut self.guests {
             match guest.child.try_wait() {
                 Ok(Some(status)) => {
                     let stderr = guest.stderr.lock().map(|b| b.to_text()).unwrap_or_default();
+                    let deadline = Instant::now() + Duration::from_millis(500);
+                    let guest_crash = loop {
+                        let state = probe_state.lock().unwrap_or_else(|e| e.into_inner());
+                        let record = state
+                            .guest_launch
+                            .get(tag)
+                            .filter(|record| record.instance == guest.spec.instance)
+                            .map(|record| record.line.clone());
+                        if record.is_some()
+                            || guest
+                                .stdout_eof
+                                .load(std::sync::atomic::Ordering::Acquire)
+                            || Instant::now() >= deadline
+                        {
+                            break record;
+                        }
+                        drop(state);
+                        std::thread::sleep(Duration::from_millis(2));
+                    };
+                    let guest_crash_detail = guest_crash_detail(guest_crash.as_deref());
                     let record = serde_json::json!({
                         "tag": tag,
                         "package": guest.spec.package,
                         "pid": guest.pid,
                         "status": status.to_string(),
                         "stderr_tail": tail(&stderr, 800),
+                        "guest_crash": guest_crash,
+                        "guest_crash_detail": guest_crash_detail,
                     });
                     eprintln!(
                         "acos-art: launch: secondary process tag={tag} ({}) exited: {status}",
@@ -1690,6 +1725,18 @@ pub(crate) fn launch_session(
     let run = match &session_dir {
         Some(d) => root.run_dir_at(&d.join("run"), "launch")?,
         None => root.new_run_dir("launch")?,
+    };
+    let app_data = match std::env::var_os(ENV_APP_DATA_DIR).map(PathBuf::from) {
+        Some(path) if !path.as_os_str().is_empty() => {
+            crate::session_data::validate_owned_private_root(&path)?;
+            path
+        }
+        _ => {
+            let path = run.dir("app-data");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+            crate::session_data::validate_owned_private_root(&path)?;
+            path
+        }
     };
     let staging = run.dir("out").join("launch");
     let out = opts.out.clone().unwrap_or_else(|| staging.clone());
@@ -2004,22 +2051,20 @@ pub(crate) fn launch_session(
     ] {
         let _ = fs::remove_file(staging.join(stale));
     }
-    fs::create_dir_all(run.dir("app-data").join(&package))?;
+    let package_dir = crate::session_data::create_dir_nofollow(&app_data, &package)?;
     // METRO5: `ACOS_RN_DEBUG_HTTP_HOST=localhost:<port>` points a debug React
     // Native app at its dev server through RN's own `debug_http_host`
     // preference, before the guest's `Application.onCreate` reads it. Unset is
     // the default and costs nothing.
     // Set, it is an explicit request: a refused value or failed write fails
     // the launch instead of booting an app that dials the wrong host.
-    if let Some(line) =
-        crate::rn_prefs::apply_from_env(&run.dir("app-data").join(&package), &package)?
-    {
+    if let Some(line) = crate::rn_prefs::apply_from_env(&package_dir, &package)? {
         eprintln!("acos-art: launch: {line}");
     }
     // MPROC1: every extra package gets the same private data root the launched
     // package gets, so its own `dataDir` exists before it runs.
     for extra in &extras {
-        fs::create_dir_all(run.dir("app-data").join(&extra.package))?;
+        crate::session_data::create_dir_nofollow(&app_data, &extra.package)?;
     }
     fs::create_dir_all(&out)?;
     let out_dir = open_out_dir_nofollow(&out)?;
@@ -2768,6 +2813,7 @@ pub(crate) fn launch_session(
         keystore_env: keystore_env.clone(),
         media_shim: media_shim.clone(),
         media_session_props: media_session_props.clone(),
+        app_data: app_data.clone(),
     };
     let mut secondary_pool = SecondaryPool::new(
         secondary_specs,
@@ -2791,6 +2837,7 @@ pub(crate) fn launch_session(
         sb.with_image(Some(image.dir.clone()));
     }
     sb.run_root(run.path());
+    sb.app_data(&app_data);
     // UID: this guest runs as the launched package's uid (AOSP: one uid per
     // installed package, shared by that package's processes). The secondary
     // processes below carry *their* package's uid the same way, so two processes
@@ -2865,6 +2912,9 @@ pub(crate) fn launch_session(
     // the zygote so its children can bind each session's run root and sockets.
     if let Some(plan) = std::env::var_os("ACOS_ZYGOTE_PLAN_DIR") {
         sb.rw_bind(PathBuf::from(plan), "/sessions");
+        if let Some(data) = std::env::var_os(ENV_ZYGOTE_SESSION_DATA_DIR) {
+            sb.rw_bind(PathBuf::from(data), "/session-data");
+        }
         // Z4: the zygote reads the per-session contracts from `/sessions`.
         sb.env("ACOS_ZYGOTE_SESSIONS", "/sessions");
         if let Ok(n) = std::env::var("ACOS_ZYGOTE_N") {
@@ -3345,6 +3395,10 @@ pub(crate) fn launch_session(
     let otx2 = otx.clone();
     let probe_for_out = Arc::clone(&probe_state);
     let compositor_for_probe = Arc::clone(&live.compositor);
+    let stdout_eof = {
+        let state = probe_state.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&state.stdout_eof)
+    };
     let out_thread = std::thread::spawn(move || {
         let buf = if interactive {
             match out_tee {
@@ -3354,6 +3408,7 @@ pub(crate) fn launch_session(
                     &path,
                     probe_for_out,
                     Some(compositor_for_probe),
+                    0,
                     0,
                 ),
                 None => {
@@ -3368,6 +3423,7 @@ pub(crate) fn launch_session(
                 None => crate::capture::drain_to_tail(out_pipe, cap),
             }
         };
+        stdout_eof.store(true, std::sync::atomic::Ordering::Release);
         let _ = otx2.send((0, buf));
     });
     let err_pipe = child.stderr.take().expect("piped stderr");
@@ -3833,7 +3889,9 @@ pub(crate) fn launch_session(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .guest_launch
-        .clone();
+        .get(&0)
+        .filter(|record| record.instance == 0)
+        .map(|record| record.line.clone());
     if let Some(crash) = &guest_crash {
         result.notes.push(format!("guest: {crash}"));
     }
@@ -4247,6 +4305,12 @@ fn wait_for_change(wake: &ProbeWake, seen: &mut u64) {
     wake.wait(seen, Duration::from_millis(WAKE_LIVENESS_MS));
 }
 
+#[derive(Clone)]
+struct GuestLaunchRecord {
+    instance: u64,
+    line: String,
+}
+
 #[derive(Default)]
 struct ProbeState {
     latest: Option<ProbeSample>,
@@ -4289,9 +4353,11 @@ struct ProbeState {
     /// and its ordinal, plus lines dropped for exceeding the line cap.
     probe_error: Option<serde_json::Value>,
     probe_errors: u64,
-    /// W43: the last `ACOSLAUNCH {…}` line the guest printed (its own structured
+    /// W43: the last `ACOSLAUNCH {…}` line per process tag (its own structured
     /// outcome/crash), kept so a guest death is classified instead of opaque.
-    guest_launch: Option<String>,
+    guest_launch: std::collections::BTreeMap<u32, GuestLaunchRecord>,
+    process_instances: std::collections::BTreeMap<u32, u64>,
+    stdout_eof: Arc<std::sync::atomic::AtomicBool>,
     oversized_lines: u64,
     /// Probe lines that were not valid JSON; counted, never silent (W36 found
     /// the two-root separator bug this way).
@@ -4512,6 +4578,52 @@ fn last_stage() -> Option<String> {
 fn guest_crash_detail(guest_crash: Option<&str>) -> Option<serde_json::Value> {
     let json = guest_crash?.strip_prefix("ACOSLAUNCH ")?;
     serde_json::from_str::<serde_json::Value>(json).ok()
+}
+
+fn guest_exit_reply(
+    cmd: &str,
+    error: String,
+    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    status: Option<std::process::ExitStatus>,
+    extra: serde_json::Value,
+) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let crash = loop {
+        let state = probe_state.lock().unwrap_or_else(|e| e.into_inner());
+        let crash = state
+            .guest_launch
+            .get(&0)
+            .filter(|record| record.instance == 0)
+            .map(|record| record.line.clone());
+        if crash.is_some()
+            || state.stdout_eof.load(std::sync::atomic::Ordering::Acquire)
+            || Instant::now() >= deadline
+        {
+            break crash;
+        }
+        drop(state);
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    let detail = guest_crash_detail(crash.as_deref());
+    let (exit, signal) = split_exit_status(status);
+    let mut reply = serde_json::json!({
+        "ok": false,
+        "cmd": cmd,
+        "code": "GUEST_EXITED",
+        "error": error,
+        "guest_exit": exit,
+        "guest_signal": signal,
+        "guest_crash": crash,
+        "guest_crash_detail": detail,
+    });
+    if let (Some(map), serde_json::Value::Object(extra)) =
+        (reply.as_object_mut(), extra)
+    {
+        for (key, value) in extra {
+            map.insert(key, value);
+        }
+    }
+    reply
 }
 
 /// Last `limit` logd entries, as `prio/tag/message` strings (oldest first).
@@ -5149,7 +5261,7 @@ fn drain_stdout_lines<R: std::io::Read>(
     compositor: Option<Arc<std::sync::Mutex<acos_services::surface_client::SurfaceState>>>,
     tag: u32,
 ) -> TailBuffer {
-    drain_tee_lines(reader, cap, &PathBuf::new(), state, compositor, tag)
+    drain_tee_lines(reader, cap, &PathBuf::new(), state, compositor, tag, 0)
 }
 
 /// Read one `\n`-terminated line, bounding the bytes held in memory.
@@ -5199,6 +5311,7 @@ fn drain_tee_lines<R: std::io::Read>(
     state: Arc<std::sync::Mutex<ProbeState>>,
     compositor: Option<Arc<std::sync::Mutex<acos_services::surface_client::SurfaceState>>>,
     tag: u32,
+    instance: u64,
 ) -> TailBuffer {
     use std::io::Write;
     let mut tee_file = if tee.as_os_str().is_empty() {
@@ -5498,7 +5611,19 @@ fn drain_tee_lines<R: std::io::Read>(
             }
         } else if trimmed.starts_with("ACOSLAUNCH {") {
             let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
-            state.guest_launch = Some(trimmed.chars().take(32 * 1024).collect());
+            let current = state
+                .process_instances
+                .get(&tag)
+                .is_none_or(|active| *active == instance);
+            if current {
+                state.guest_launch.insert(
+                    tag,
+                    GuestLaunchRecord {
+                        instance,
+                        line: trimmed.chars().take(32 * 1024).collect(),
+                    },
+                );
+            }
         } else if let Some(json) = trimmed.strip_prefix(UNSUPPORTED_PREFIX) {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(json) {
                 let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -6204,7 +6329,7 @@ fn session_ctl(
                 "error": format!("processes control op {op:?} does not exist (ops: list)"),
             });
         }
-        for record in secondary.reap() {
+        for record in secondary.reap(probe_state) {
             secondary.records.push(record);
         }
         let mut body = secondary.to_json();
@@ -6309,7 +6434,7 @@ fn session_ctl(
     if matches!(op, "result" | "pick_file") {
         // Forget exited processes first. The activity manager is locked before
         // the capture table (a `startActivity` captures under it), never after.
-        let exited = secondary.reap();
+        let exited = secondary.reap(probe_state);
         secondary.records.extend(exited);
     }
     let mut state = live.intents.lock().unwrap_or_else(|e| e.into_inner());
@@ -9423,9 +9548,14 @@ fn split_focus_handoff(
             }
         }
         if let Ok(Some(status)) = child.try_wait() {
-            return Err(failure(
-                "GUEST_EXITED",
+            return Err(guest_exit_reply(
+                cmd,
                 format!("the guest exited before it acknowledged the split-focus handoff: {status}"),
+                probe_state,
+                Some(status),
+                serde_json::json!({
+                    "split_focus_pending": {"lost": lost, "gained": gained},
+                }),
             ));
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -9637,11 +9767,13 @@ fn interactive_serve(
     // sample, and C1 has stored at least one buffer. Ready means all three.
     loop {
         if let Some(status) = child.try_wait()? {
-            let reply = serde_json::json!({
-                "ok": false, "cmd": "ready", "code": "GUEST_EXITED",
-                "error": format!("the guest ended before its first live frame (status {status})"),
-                "capture_source": CAPTURE_SOURCE,
-            });
+            let reply = guest_exit_reply(
+                "ready",
+                format!("the guest ended before its first live frame (status {status})"),
+                probe_state,
+                Some(status),
+                serde_json::json!({"capture_source": CAPTURE_SOURCE}),
+            );
             protocol_write(&reply);
             evidence.push(reply);
             write_session_evidence(out, &evidence);
@@ -9924,7 +10056,7 @@ fn interactive_serve(
         let deadline_left = session_deadline.saturating_duration_since(Instant::now());
         // A secondary guest that ended by itself is evidence, not a running
         // process: reap it before the next event is served.
-        for record in secondary.reap() {
+        for record in secondary.reap(probe_state) {
             evidence.push(record);
         }
         // MPROC5c: the idle kill runs before every wait, and the wait itself is
@@ -9972,13 +10104,16 @@ fn interactive_serve(
                     }
                 }
                 let status = child.try_wait()?;
-                let reply = serde_json::json!({
-                    "ok": false, "cmd": "session", "code": "GUEST_EXITED",
-                    "error": match &status {
+                let reply = guest_exit_reply(
+                    "session",
+                    match &status {
                         Some(status) => format!("the guest ended while the session was idle (status {status})"),
                         None => "the guest ended while the session was idle".to_string(),
                     },
-                });
+                    probe_state,
+                    status,
+                    serde_json::json!({}),
+                );
                 protocol_write(&reply);
                 evidence.push(reply);
                 write_session_evidence(out, &evidence);
@@ -10137,10 +10272,13 @@ fn interactive_serve(
                             continue;
                         }
                         FastTreeEnd::GuestExited(status) => {
-                            let reply = serde_json::json!({
-                                "ok": false, "cmd": "tree", "code": "GUEST_EXITED",
-                                "error": format!("the guest ended while binding the tree (status {status})"),
-                            });
+                            let reply = guest_exit_reply(
+                                "tree",
+                                format!("the guest ended while binding the tree (status {status})"),
+                                probe_state,
+                                Some(status),
+                                serde_json::json!({}),
+                            );
                             protocol_write(&reply);
                             evidence.push(reply);
                             write_session_evidence(out, &evidence);
@@ -10211,10 +10349,13 @@ fn interactive_serve(
                             }
                         },
                         SettleEnd::GuestExited(status) => {
-                            let reply = serde_json::json!({
-                                "ok": false, "cmd": "tree", "code": "GUEST_EXITED",
-                                "error": format!("the guest ended while binding the tree (status {status})"),
-                            });
+                            let reply = guest_exit_reply(
+                                "tree",
+                                format!("the guest ended while binding the tree (status {status})"),
+                                probe_state,
+                                Some(status),
+                                serde_json::json!({}),
+                            );
                             protocol_write(&reply);
                             evidence.push(reply);
                             write_session_evidence(out, &evidence);
@@ -10974,10 +11115,13 @@ fn interactive_serve(
                         }
                     }
                     if let Ok(Some(status)) = child.try_wait() {
-                        let reply = serde_json::json!({
-                            "ok": false, "cmd": cmd, "code": "GUEST_EXITED",
-                            "error": format!("the guest exited before it published a rotated probe: {status}"),
-                        });
+                        let reply = guest_exit_reply(
+                            cmd,
+                            format!("the guest exited before it published a rotated probe: {status}"),
+                            probe_state,
+                            Some(status),
+                            serde_json::json!({}),
+                        );
                         protocol_write(&reply);
                         evidence.push(reply);
                         replied = true;
@@ -11380,14 +11524,15 @@ fn interactive_serve(
                                         }
                                     }
                                     if let Ok(Some(status)) = child.try_wait() {
-                                        exited = Some(serde_json::json!({
-                                            "ok": false,
-                                            "cmd": "services",
-                                            "code": "GUEST_EXITED",
-                                            "error": format!(
+                                        exited = Some(guest_exit_reply(
+                                            "services",
+                                            format!(
                                                 "the guest exited before it published a probe after GuestCommand::Window: {status}"
                                             ),
-                                        }));
+                                            probe_state,
+                                            Some(status),
+                                            serde_json::json!({}),
+                                        ));
                                         break;
                                     }
                                     std::thread::sleep(Duration::from_millis(10));
@@ -11974,13 +12119,17 @@ fn interactive_serve(
                             evidence.push(reply);
                             continue;
                         }
-                        let reply = serde_json::json!({
-                            "ok": false, "cmd": cmd, "code": "GUEST_EXITED",
-                            "error": format!(
+                        let reply = guest_exit_reply(
+                            cmd,
+                            format!(
                                 "the guest ended after the gesture without a settled frame (status {status})"
                             ),
-                            "gesture": {"seqs": injected.seqs, "token": format!("{:#x}", injected.token.0)},
-                        });
+                            probe_state,
+                            Some(status),
+                            serde_json::json!({
+                                "gesture": {"seqs": injected.seqs, "token": format!("{:#x}", injected.token.0)},
+                            }),
+                        );
                         protocol_write(&reply);
                         evidence.push(reply);
                         write_session_evidence(out, &evidence);
@@ -13949,6 +14098,8 @@ mod probe_line_tests {
                 probe_error: self.probe_error.clone(),
                 probe_errors: self.probe_errors,
                 guest_launch: self.guest_launch.clone(),
+                process_instances: self.process_instances.clone(),
+                stdout_eof: Arc::clone(&self.stdout_eof),
                 oversized_lines: self.oversized_lines,
                 bad_probe_lines: self.bad_probe_lines,
                 trace: None,
@@ -13965,6 +14116,106 @@ mod probe_line_tests {
                 prompts: self.prompts.clone(),
             }
         }
+    }
+
+    #[test]
+    fn guest_launch_records_are_scoped_per_process_tag() {
+        let state = Arc::new(std::sync::Mutex::new(ProbeState::default()));
+        let primary = "ACOSLAUNCH {\"outcome\":\"ok\",\"code\":null}\n";
+        let secondary =
+            "ACOSLAUNCH {\"outcome\":\"crash\",\"code\":\"LOOPER_THREW\",\"message\":\"secondary\"}\n";
+        drain_stdout_lines(
+            std::io::Cursor::new(primary.as_bytes().to_vec()),
+            4096,
+            Arc::clone(&state),
+            None,
+            0,
+        );
+        drain_stdout_lines(
+            std::io::Cursor::new(secondary.as_bytes().to_vec()),
+            4096,
+            Arc::clone(&state),
+            None,
+            1,
+        );
+        let state = state.lock().unwrap();
+        assert!(
+            state
+                .guest_launch
+                .get(&0)
+                .unwrap()
+                .line
+                .contains("\"outcome\":\"ok\""),
+            "{:?}",
+            state.guest_launch.get(&0).map(|record| &record.line)
+        );
+        assert!(
+            state
+                .guest_launch
+                .get(&1)
+                .unwrap()
+                .line
+                .contains("LOOPER_THREW"),
+            "{:?}",
+            state.guest_launch.get(&1).map(|record| &record.line)
+        );
+    }
+
+    #[test]
+    fn old_instance_reader_records_are_ignored() {
+        let state = Arc::new(std::sync::Mutex::new(ProbeState::default()));
+        state.lock().unwrap().process_instances.insert(1, 2);
+        let line = "ACOSLAUNCH {\"outcome\":\"crash\",\"code\":\"LOOPER_THREW\",\"message\":\"boom\"}\n";
+        drain_tee_lines(
+            std::io::Cursor::new(line.as_bytes().to_vec()),
+            4096,
+            &PathBuf::new(),
+            Arc::clone(&state),
+            None,
+            1,
+            1,
+        );
+        assert!(state.lock().unwrap().guest_launch.get(&1).is_none());
+        drain_tee_lines(
+            std::io::Cursor::new(line.as_bytes().to_vec()),
+            4096,
+            &PathBuf::new(),
+            Arc::clone(&state),
+            None,
+            1,
+            2,
+        );
+        let state = state.lock().unwrap();
+        assert_eq!(state.guest_launch.get(&1).unwrap().instance, 2);
+    }
+
+    #[test]
+    fn primary_exit_reply_ignores_a_secondary_process_crash() {
+        let state = Arc::new(std::sync::Mutex::new(ProbeState::default()));
+        {
+            let mut state = state.lock().unwrap();
+            state.process_instances.insert(1, 7);
+            state.guest_launch.insert(
+                1,
+                GuestLaunchRecord {
+                    instance: 7,
+                    line: "ACOSLAUNCH {\"outcome\":\"crash\",\"code\":\"LOOPER_THREW\",\"message\":\"secondary\"}".to_string(),
+                },
+            );
+            state
+                .stdout_eof
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        let reply = guest_exit_reply(
+            "session",
+            "the guest ended".to_string(),
+            &state,
+            None,
+            serde_json::json!({}),
+        );
+        assert_eq!(reply["code"], serde_json::json!("GUEST_EXITED"));
+        assert!(reply["guest_crash"].is_null(), "{reply}");
+        assert!(reply["guest_crash_detail"].is_null(), "{reply}");
     }
 
     /// MERGEFIX (mproc3): the served tree is the **foreground** process's
@@ -17353,6 +17604,8 @@ public final class UnknownHostTraceDriver {
         }
         let record = parse_lines(&stdout)
             .guest_launch
+            .get(&0)
+            .map(|record| record.line.clone())
             .expect("structured crash record");
         let detail = guest_crash_detail(Some(&record)).expect("crash record parses");
         assert_eq!(detail["code"], "GUEST_ERROR");
