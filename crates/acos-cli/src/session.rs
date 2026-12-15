@@ -1094,9 +1094,9 @@ pub struct SessionSwipeArgs {
     /// Direction-based gesture length in pixels.
     #[arg(long)]
     pub distance: Option<u32>,
-    /// Gesture duration in milliseconds (default 400).
-    #[arg(long, default_value_t = 400)]
-    pub duration_ms: u64,
+    /// Gesture duration in milliseconds (default 400; 120 with `--fling`).
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=30000))]
+    pub duration_ms: Option<u64>,
     /// A quick gesture (short duration, high velocity).
     #[arg(long)]
     pub fling: bool,
@@ -1435,12 +1435,31 @@ fn session_long_press(args: SessionLongPressArgs) -> ExitCode {
     emit(&envelope, args.json)
 }
 
-fn session_swipe(args: SessionSwipeArgs) -> ExitCode {
-    let mut daemon_args = json!({
-        "base": daemon_base(&args.session),
-        "duration_ms": args.duration_ms,
-        "fling": args.fling,
-    });
+fn build_session_swipe_args(args: &SessionSwipeArgs) -> Result<Value, (&'static str, String)> {
+    let from_any = args.from_x.is_some() || args.from_y.is_some();
+    let to_any = args.to_x.is_some() || args.to_y.is_some();
+    if from_any && (args.from_x.is_none() || args.from_y.is_none()) {
+        return Err((
+            "from",
+            "`session swipe` needs both `--from-x` and `--from-y`".to_string(),
+        ));
+    }
+    if to_any && (args.to_x.is_none() || args.to_y.is_none()) {
+        return Err((
+            "to",
+            "`session swipe` needs both `--to-x` and `--to-y`".to_string(),
+        ));
+    }
+    if from_any != to_any {
+        return Err((
+            if from_any { "to" } else { "from" },
+            "`session swipe` needs both `from` and `to` points".to_string(),
+        ));
+    }
+    let mut daemon_args = json!({"fling": args.fling});
+    if let Some(duration_ms) = args.duration_ms {
+        daemon_args["duration_ms"] = json!(duration_ms);
+    }
     if let (Some(x), Some(y)) = (args.from_x, args.from_y) {
         daemon_args["from"] = json!({"x": x, "y": y});
     }
@@ -1453,6 +1472,23 @@ fn session_swipe(args: SessionSwipeArgs) -> ExitCode {
     if let Some(distance) = args.distance {
         daemon_args["distance"] = json!(distance);
     }
+    Ok(daemon_args)
+}
+
+fn session_swipe(args: SessionSwipeArgs) -> ExitCode {
+    let mut daemon_args = match build_session_swipe_args(&args) {
+        Ok(value) => value,
+        Err((field, reason)) => {
+            let envelope = fail(
+                &new_request_id(),
+                ErrorCode::InvalidArgument,
+                reason,
+                json!({"field": field}),
+            );
+            return emit(&envelope, args.json);
+        }
+    };
+    daemon_args["base"] = daemon_base(&args.session);
     if let Some(mode) = &args.settle {
         if !matches!(mode.as_str(), "strict" | "content" | "fast") {
             let envelope = fail(
@@ -2129,6 +2165,46 @@ mod tests {
         assert!(full_text.0.contains("--full"));
         assert!(observe_flag_conflict(false, true, true, false).is_none());
         assert!(observe_flag_conflict(false, true, false, true).is_none());
+    }
+
+    #[test]
+    fn session_swipe_omits_duration_when_unset_and_rejects_partial_points() {
+        let make = |from: (Option<i32>, Option<i32>),
+                    to: (Option<i32>, Option<i32>),
+                    duration_ms: Option<u64>,
+                    fling: bool| SessionSwipeArgs {
+            session: "s_cli".to_string(),
+            from_x: from.0,
+            from_y: from.1,
+            to_x: to.0,
+            to_y: to.1,
+            direction: Some("up".to_string()),
+            distance: None,
+            duration_ms,
+            fling,
+            settle: None,
+            settle_timeout_ms: None,
+            json: false,
+        };
+        let payload = build_session_swipe_args(&make((None, None), (None, None), None, true))
+            .expect("valid fling swipe");
+        assert_eq!(payload["fling"], json!(true));
+        assert!(
+            payload.get("duration_ms").is_none(),
+            "a fling without --duration-ms must let the engine pick its 120 ms default: {payload}"
+        );
+        let payload = build_session_swipe_args(&make((None, None), (None, None), Some(250), false))
+            .expect("explicit duration");
+        assert_eq!(payload["duration_ms"], json!(250));
+
+        let partial_from = make((Some(10), None), (None, None), Some(200), false);
+        assert_eq!(build_session_swipe_args(&partial_from).unwrap_err().0, "from");
+        let partial_to = make((None, None), (None, Some(20)), Some(200), false);
+        assert_eq!(build_session_swipe_args(&partial_to).unwrap_err().0, "to");
+        let from_without_to = make((Some(10), Some(20)), (None, None), Some(200), false);
+        assert_eq!(build_session_swipe_args(&from_without_to).unwrap_err().0, "to");
+        let to_without_from = make((None, None), (Some(10), Some(20)), Some(200), false);
+        assert_eq!(build_session_swipe_args(&to_without_from).unwrap_err().0, "from");
     }
 
     #[test]

@@ -432,9 +432,31 @@ fn settle_modes_and_long_press_reach_the_art_daemon() {
 
     let press = server.tool(
         "acos_action",
-        json!({"base": base, "action": {"kind": "long_press", "x": 100, "y": 120, "duration_ms": 700}}),
+        json!({
+            "session_id": "s_settle",
+            "action": {"kind": "long_press", "x": 100, "y": 120, "duration_ms": 700},
+            "settle": "content",
+            "settle_timeout_ms": 2500,
+            "diff": false,
+            "expect_change": false
+        }),
     );
     assert_eq!(press["status"], "pass", "{press}");
+
+    let list = server.request("tools/list", json!({}));
+    let action_schema = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "acos_action")
+        .expect("acos_action in tools/list")["inputSchema"]
+        .clone();
+    for field in ["settle", "settle_timeout_ms", "diff", "expect_change", "session_id"] {
+        assert!(
+            action_schema["properties"].get(field).is_some(),
+            "acos_action schema must publish `{field}`: {action_schema}"
+        );
+    }
 
     let calls = log_lines(&log);
     let call = |tool: &str| {
@@ -451,6 +473,11 @@ fn settle_modes_and_long_press_reach_the_art_daemon() {
     let press_call = call("acos_action");
     assert_eq!(press_call["args"]["action"]["kind"], "long_press");
     assert_eq!(press_call["args"]["action"]["duration_ms"], 700);
+    assert_eq!(press_call["args"]["settle"], "content");
+    assert_eq!(press_call["args"]["settle_timeout_ms"], 2500);
+    assert_eq!(press_call["args"]["diff"], false);
+    assert_eq!(press_call["args"]["expect_change"], false);
+    assert_eq!(press_call["session_id"], "s_settle");
     let _ = server.close();
 }
 
