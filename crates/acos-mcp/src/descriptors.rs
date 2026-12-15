@@ -540,7 +540,10 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              the honest launch stage ladder (apk_parsed -> process_booted -> bind_application -> \
              application_on_create -> client_transaction -> activity_on_create -> on_resume -> \
              first_frame), `session_id`, `artifacts_dir`, `reached_stage`, `classes_loaded`, and \
-             the full `modules` catalog (`id`, `profile`, `state`, `fidelity`). `ok:true` is \
+             the full `modules` catalog (`id`, `profile`, `state`, `fidelity`). \
+             `{theme: \"light\"|\"dark\"}` sets the launch-time Android UI theme before the first \
+             frame (`-night` resources apply); change it live with `acos_service_ctl {module: \
+             \"ui\", op: \"set_theme\"}`. `ok:true` is \
              only returned when every rung ran; otherwise the first blocked rung carries the \
              structured blocker with a code and `details`. Re-launching the same session id on \
              a live guest is idempotent: it returns the existing tree with \
@@ -671,6 +674,16 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                                     framework's ~0.9 s press/elevation animator; never use it for \
                                     animation/transition testing. Launch-time only: every reply states \
                                     `animations`."
+                },
+                "theme": {
+                    "type": "string", "enum": ["light", "dark"],
+                    "description": "Launch-time Android UI theme (`light` default, `dark` night mode). \
+                                    Sets `Configuration.uiMode` before the first frame so `-night` \
+                                    resources and day/night themes resolve dark. Launch-time only: \
+                                    change it live with `acos_service_ctl {module: \"ui\", op: \
+                                    \"set_theme\", args: {\"theme\": \"dark\"|\"light\"}}`. WebView CSS \
+                                    `prefers-color-scheme` is not changed; an attached `webview` \
+                                    module returns an explicit fidelity note."
                 },
                 "native": {
                     "type": "boolean",
@@ -1093,7 +1106,11 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              session (`acos_service_ctl`). `module` is the id (`intents`, `net.telephony`, \
              `hw.biometric`, ...), `op` is the module's own control operation (`open_url`, \
              `pick_file`, `last`, `list`, `result`, `clear`, `calls`, `reset`, `sms`, \
-             `call_state`, `scan`, `auth`, ...) and `args` is that op's object. For `intents`: \
+             `call_state`, `scan`, `auth`, ...) and `args` is that op's object. The built-in \
+             `module: ui` has `op: set_theme` with `args: {\"theme\": \"dark\"|\"light\"}` for \
+             a live Android `uiMode` change; when the `webview` module is attached the reply \
+             carries an explicit fidelity note that WebView CSS `prefers-color-scheme` is not \
+             changed. For `intents`: \
              `open_url` (`{url, package?, mime_type?, flags?}`) resolves and delivers an \
              `ACTION_VIEW` deep link / App Link (when unmatched, `error.code` is \
              `INVALID_ARGUMENT` and clients should check `error.details.art_code` for \

@@ -1366,6 +1366,9 @@ pub struct Scenario {
     /// it is never for animation/transition testing. Launch-time only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animations: Option<String>,
+    /// Launch theme.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
     /// ADR-0029 item 4: the service modules this scenario attaches at launch,
     /// in order. Shape is the launch-request shape (`{id, profile, config}`);
     /// the profiles and ids are validated here so a typo is an invalid
@@ -2087,6 +2090,11 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
             v.push("$.animations", "animations must be `on` or `off`");
         }
     }
+    if let Some(theme) = &scenario.theme {
+        if !theme.eq_ignore_ascii_case("light") && !theme.eq_ignore_ascii_case("dark") {
+            v.push("$.theme", "theme must be `light` or `dark`");
+        }
+    }
     if let Some(insets) = &scenario.insets {
         if !insets.eq_ignore_ascii_case("carve") && !insets.eq_ignore_ascii_case("report") {
             v.push("$.insets", "insets must be `carve` or `report`");
@@ -2761,8 +2769,9 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                 // but the step that *does* the attaching is never one.
                 // `react_native` `reload` / `dev_menu` are the ART session's
                 // own dev-loop controls (METRO5), not an attachable module.
-                let session_control = ctl.module == "react_native"
-                    && matches!(ctl.op.as_str(), "reload" | "dev_menu");
+                let session_control = (ctl.module == "react_native"
+                    && matches!(ctl.op.as_str(), "reload" | "dev_menu"))
+                    || (ctl.module == "ui" && ctl.op == "set_theme");
                 if ctl.op != "attach" && !ctl.module.trim().is_empty() && !session_control {
                     let attached_at_launch = scenario
                         .services

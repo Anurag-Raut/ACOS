@@ -790,6 +790,16 @@ impl ServeEngine {
             self.default_engine
         });
         if engine == Engine::RustVm {
+            if args.get("theme").is_some() {
+                return art_failure(
+                    request_id,
+                    Some(id),
+                    Trust::Trusted,
+                    ErrorCode::UnsupportedBackend,
+                    "theme requires the ART engine",
+                    json!({"capability": "theme", "requested_engine": ENGINE_RUST_VM}),
+                );
+            }
             // Explicit Rust VM request (or a native-child APK): the legacy
             // route is frozen, and every reply is labelled with the engine that
             // actually ran.
@@ -891,6 +901,23 @@ impl ServeEngine {
                         ErrorCode::InvalidArgument,
                         format!("insets must be \"carve\" or \"report\" (got {value:?})"),
                         json!({"field": "insets"}),
+                    )
+                }
+            },
+        };
+        let theme: &'static str = match args.get("theme").and_then(Value::as_str) {
+            None => "light",
+            Some(value) => match value.trim().to_ascii_lowercase().as_str() {
+                "light" => "light",
+                "dark" => "dark",
+                other => {
+                    return art_failure(
+                        request_id,
+                        Some(id),
+                        trust,
+                        ErrorCode::InvalidArgument,
+                        format!("theme must be \"light\" or \"dark\" (got {other:?})"),
+                        json!({"field": "theme"}),
                     )
                 }
             },
@@ -1131,6 +1158,26 @@ impl ServeEngine {
                          acos_launch with the new choice.",
                     );
                 }
+                if args.get("theme").is_some() && session.theme() != theme {
+                    return with_hint(
+                        art_failure(
+                            request_id,
+                            Some(id),
+                            held.trust,
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "session `{id}` runs with theme:{} and a live launch cannot \
+                                 change it",
+                                session.theme()
+                            ),
+                            json!({
+                                "held_theme": session.theme(),
+                                "requested_theme": theme,
+                            }),
+                        ),
+                        "theme is launch-time on acos_launch: use acos_service_ctl {module: \"ui\", op: \"set_theme\", args: {\"theme\": \"dark\"|\"light\"}} for a live change, or acos_destroy then acos_launch.",
+                    );
+                }
                 session.set_settle_timeout(settle_timeout_ms);
                 session.liveness().map(|exit| {
                     let discarded = session.invalidate_frame();
@@ -1281,6 +1328,7 @@ impl ServeEngine {
             &artifacts,
             animations,
             insets,
+            theme,
             idle_kill_seconds,
             Some(Arc::clone(&self.zygote)),
             // NET3: the relay session takes this session's id, so `acos_net`
@@ -2691,7 +2739,14 @@ fn launch_reply(
     // so the launch reply is unchanged byte for byte.
     merge_zygote_fields(&mut result, session);
     result["animations"] = json!(session.animations());
+    result["theme"] = json!(session.theme());
     result["insets"] = json!(session.insets());
+    if session.webview_attached() && session.theme() == "dark" {
+        result["webview_css_color_scheme"] = json!("unchanged");
+        result["fidelity_note"] = json!(
+            "WebView CSS prefers-color-scheme is not changed by ACOS theme control: the host-shared Chromium broker has no theme channel; pages using prefers-color-scheme keep the broker default. Android framework resources (-night) and uiMode are changed."
+        );
+    }
     // ADR-0029 item 4: the attached modules and their fidelity, as the
     // launcher's ready line reported them.
     result["modules"] = json!(session.modules());
@@ -5157,12 +5212,13 @@ fn status_value(session: &ArtSession) -> Value {
         "live": true,
         "mode": "live",
         "animations": session.animations(),
+        "theme": session.theme(),
         "insets": session.insets(),
         "extra_apks": extra_apks_json(session.extra_apks()),
         "capabilities": {
             "tree": true, "screenshot": true, "tap": true, "tap_text": true,
             "type_text": true, "key": true, "reset": true, "logs": true,
-            "assert": true, "swipe": true, "environment": false,
+            "assert": true, "swipe": true, "environment": true,
         },
         "unsupported": [],
     });

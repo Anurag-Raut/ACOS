@@ -1,0 +1,37 @@
+version: 1
+name: negative-theme-dark-light-wrong
+description: >-
+  Switch theme-probe from dark to light and assert the dark pixel hash it no
+  longer has; the run must fail with ASSERTION_FAILED.
+app: fixtures/build/apps/theme-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+theme: dark
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+steps:
+  - launch: {activity: dev.acos.fixtures.themeprobe/.MainActivity, clear_state: true}
+  - wait_for:
+      selector: {id: label}
+      timeout_ms: 10000
+  - assert_region:
+      x: 500
+      y: 1200
+      w: 100
+      h: 100
+      hash: "9459f15b5d61db6f95e1f6065771339085de96c76951b4da5c8ca560ca961084"
+  - set_theme:
+      theme: light
+  - wait_for:
+      selector: {id: label}
+      text: {contains: "night=false"}
+      timeout_ms: 10000
+  - assert_region:
+      x: 500
+      y: 1200
+      w: 100
+      h: 100
+      hash: "9459f15b5d61db6f95e1f6065771339085de96c76951b4da5c8ca560ca961084"
