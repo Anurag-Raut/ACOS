@@ -220,7 +220,11 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> fil
    `"max_nodes"` when the cap omitted visible nodes, or `"guest"` when the guest
    probe itself truncated. An incomplete (or truncated-to-zero) compact tree
    never proves a node is absent; a complete empty compact tree is a valid
-   canvas/icon-only screen. Each window's nodes carry its `window` label; a
+   canvas/icon-only screen. Nodes fully covered by a later-drawn opaque sibling
+   subtree are omitted from the compact tree and selectors, and counted in
+   `tree.occluded_hidden` (the raw occluded node count, including when
+   `include_occluded: true`); `include_occluded: true` returns them flagged
+   `occluded: true`. Each window's nodes carry its `window` label; a
    dialog or React Native `Modal` appears only under its own dialog window,
    never also duplicated under `main`. The full untruncated tree is always
    written to `tree_path` (even when `max_nodes` caps the inline result); an
@@ -1179,6 +1183,16 @@ frame), so a `bounds` claim — an assertion's own `bounds` **or**
 fresh settled observations until the condition holds or the deadline passes;
 without it they evaluate the frame the previous step bound (one observation, no
 extra traversal). A scenario that cannot prove its claim must fail.
+
+**Occlusion contract (v0.8.0).** A node covered by a later-drawn opaque sibling
+subtree is marked `occluded: true` and is not user-visible for selectors or
+assertions. `assert_not_visible` and `assert_state {visible: false}` first check
+whether any user-visible, non-occluded match exists: if one does, the assertion
+fails even when an occluded match appears earlier in the tree. Only when no
+visible match exists do they pass on an occluded node; that passing actual
+includes `occluded: true` and its message says the node is occluded.
+`assert_visible`/`assert_text`/`tap` on a selector that matches only an occluded
+node fail with `ELEMENT_OFFSCREEN`.
 
 `settle` on an assertion therefore takes effect **only together with
 `timeout_ms`**: without a timeout there is no second observation to make, so the

@@ -1158,6 +1158,19 @@ Matching is case-sensitive. Regexes are unanchored Rust `Regex::is_match`
 (anchor explicitly with `^`/`$`). Document order is pre-order depth-first. An
 empty selector is invalid. `bounds` are `[left, top, right, bottom]` pixels.
 
+### 9.1.1 Occlusion and visibility assertions (v0.8.0)
+
+`assert_not_visible` and `assert_state {visible: false}` are checks about
+invisibility, but a visible match always wins: they check all user-visible,
+non-occluded nodes matching the selector first and fail if any match is visible,
+even when an earlier match is occluded. Only when no visible match exists do they
+pass on an invisible or occluded node. When a passing result is about an
+occluded node its `actual` includes `"occluded": true` and the message says the
+node is occluded, never that it is absent. Every other selector step
+(`assert_visible`, `assert_text`, `wait_for`, `tap`) matches user-visible,
+non-occluded nodes only; a selector matching only an occluded node fails with
+`ELEMENT_OFFSCREEN`.
+
 ### 9.2 Validation
 
 `validate_scenario` returns **all** errors with JSON paths:
@@ -2206,7 +2219,7 @@ thing that makes `observe` a pass:
   group, such as a React Native `ReactModalHostView` forwarding its dialog
   content from another window) and
   return `result.tree` with `nodes` (`id`, `class`, `resource_id`, `text`,
-  `content_desc`, `bounds`, `visible_bounds`, `visible`, `enabled`, `focused`,
+  `content_desc`, `bounds`, `visible_bounds`, `visible`, `occluded`, `enabled`, `focused`,
   `clickable`, `scrollable`, `checked`, `package`, `children`), `result.windows`
   and `result.truncated`; `--text` adds the flat `result.text` rendering. No
   screenshot is required or taken. `bounds` are the framework's own
@@ -2223,6 +2236,14 @@ thing that makes `observe` a pass:
   diagnostics); a selector that matches only an invisible node fails with
   `ELEMENT_OFFSCREEN` naming its bounds, and a tap lands on the centre of the
   node's `visible_bounds`, never outside it.
+  A node fully covered by a later-drawn opaque sibling subtree carries
+  `occluded: true` and is excluded from the compact tree, selectors and
+  content-settle hashing; `tree.occluded_hidden` reports the raw occluded node
+  count (including when `include_occluded: true` returns those nodes flagged in
+  the compact tree). Occlusion is conservative: only provably rectangular-opaque
+  drawables (exact `ColorDrawable`, rectangular opaque `GradientDrawable`,
+  rectangular `LayerDrawable`/RN composite with a provably opaque full-bounds
+  layer), alpha-1 animation-free ancestors and full-bounds containment count.
   Before the app adds a root window this is `status: unsupported`,
   `error.code: UNSUPPORTED_BACKEND`, `error.details.reason: "not_ready"`
   (`no_view_hierarchy_api` when the boot classpath lacks the root list), so an

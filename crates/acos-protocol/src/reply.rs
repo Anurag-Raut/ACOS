@@ -72,6 +72,8 @@ pub struct TreeShapeOptions {
     pub session: Option<String>,
     /// Maximum visible compact nodes returned before paging.
     pub max_nodes: Option<usize>,
+    /// Include nodes covered by a later-drawn opaque sibling subtree.
+    pub include_occluded: bool,
 }
 
 impl TreeShapeOptions {
@@ -132,6 +134,7 @@ const COMPACT_METADATA_KEYS: &[&str] = &[
     "max_nodes",
     "package",
     "frame",
+    "occluded_hidden",
 ];
 
 fn render_compact_view(
@@ -228,8 +231,9 @@ fn shape_compact_page(
     requested_max: Option<usize>,
     guest_truncated: bool,
     tree_path: Option<&str>,
+    include_occluded: bool,
 ) -> CompactShape {
-    let all_nodes = compact_nodes(tree);
+    let all_nodes = compact_nodes_with(tree, include_occluded);
     let uncapped_total = all_nodes.len();
     let requested_max = requested_max.map(|max| max.max(1));
     let max_nodes_truncated = requested_max.is_some_and(|max| uncapped_total > max);
@@ -331,20 +335,26 @@ fn sync_tree_text(result: &mut Map<String, Value>) {
 /// (`focused`, `password`) an agent needs to type into it.
 #[must_use]
 pub fn compact_nodes(tree: &Value) -> Vec<Value> {
+    compact_nodes_with(tree, false)
+}
+
+/// Compact nodes with control over occluded-node inclusion.
+#[must_use]
+pub fn compact_nodes_with(tree: &Value, include_occluded: bool) -> Vec<Value> {
     let mut out = Vec::new();
     match tree {
         Value::Array(nodes) => {
             for node in nodes {
-                walk_compact(node, &mut out);
+                walk_compact(node, include_occluded, &mut out);
             }
         }
         Value::Object(map) => {
             if let Some(Value::Array(nodes)) = map.get("nodes") {
                 for node in nodes {
-                    walk_compact(node, &mut out);
+                    walk_compact(node, include_occluded, &mut out);
                 }
             } else {
-                walk_compact(tree, &mut out);
+                walk_compact(tree, include_occluded, &mut out);
             }
         }
         _ => {}
@@ -352,18 +362,23 @@ pub fn compact_nodes(tree: &Value) -> Vec<Value> {
     out
 }
 
-fn walk_compact(node: &Value, out: &mut Vec<Value>) {
+fn walk_compact(node: &Value, include_occluded: bool, out: &mut Vec<Value>) {
     let Some(map) = node.as_object() else {
         return;
     };
     let visible = map.get("visible").and_then(Value::as_bool).unwrap_or(true);
+    let occluded = map
+        .get("occluded")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let text = string_field(map, "text");
     let content_desc = map
         .get("content_desc")
         .or_else(|| map.get("content_description"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    if visible && (!text.is_empty() || !content_desc.is_empty()) {
+    if visible && (!occluded || include_occluded) && (!text.is_empty() || !content_desc.is_empty())
+    {
         let mut compact = Map::new();
         compact.insert("id".into(), node_id(map));
         compact.insert(
@@ -397,6 +412,9 @@ fn walk_compact(node: &Value, out: &mut Vec<Value>) {
                     .unwrap_or(false),
             ),
         );
+        if occluded {
+            compact.insert("occluded".into(), Value::Bool(true));
+        }
         // The node's *state* flags. `focused`/`password` are the live-input
         // evidence (FB1: "the tree now says the field is focused", "password
         // typing is masked"), `scrollable`/`enabled`/`checked`/`selected` are
@@ -425,7 +443,7 @@ fn walk_compact(node: &Value, out: &mut Vec<Value>) {
     }
     if let Some(Value::Array(children)) = map.get("children") {
         for child in children {
-            walk_compact(child, out);
+            walk_compact(child, include_occluded, out);
         }
     }
 }
@@ -549,7 +567,7 @@ pub fn shape_tree_with_disk(
             .map(|path| path.display().to_string())
     });
     if opts.full && opts.cursor == 0 {
-        let uncapped_total = compact_nodes(inline_tree).len();
+        let uncapped_total = compact_nodes_with(inline_tree, opts.include_occluded).len();
         let full_truncated_by = if guest_truncated { Some("guest") } else { None };
         let mut full_view = inline_tree.clone();
         if let Some(map) = full_view.as_object_mut() {
@@ -580,6 +598,7 @@ pub fn shape_tree_with_disk(
         opts.max_nodes,
         guest_truncated,
         tree_path.as_deref(),
+        opts.include_occluded,
     );
     ShapedTree {
         view: page.view,
@@ -1422,6 +1441,7 @@ fn convert_full_tree_for_cap(value: &mut Value) {
             max_nodes,
             guest_truncated,
             tree_path.as_deref(),
+            false,
         )
     };
     let completeness = converted.completeness;
@@ -1598,6 +1618,37 @@ mod tests {
         assert_eq!(nodes[0]["clickable"], true);
         assert_eq!(nodes[0]["id"], "n0");
         assert_eq!(nodes[0]["resource_id"], "app:id/row0");
+    }
+
+    #[test]
+    fn compact_view_omits_occluded_nodes_unless_requested() {
+        let tree = json!({
+            "truncated": false,
+            "occluded_hidden": 1,
+            "nodes": [
+                {"id": "n1", "class": "android.widget.TextView", "resource_id": "",
+                 "text": "Covered", "content_desc": "", "bounds": "[0,0][10,10]",
+                 "visible": true, "occluded": true, "clickable": false, "children": []},
+                {"id": "n2", "class": "android.widget.TextView", "resource_id": "",
+                 "text": "Visible", "content_desc": "", "bounds": "[0,0][10,10]",
+                 "visible": true, "clickable": false, "children": []}
+            ]
+        });
+        let nodes = compact_nodes(&tree);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0]["text"], "Visible");
+        let opts = TreeShapeOptions {
+            artifacts_dir: None,
+            ..TreeShapeOptions::default()
+        };
+        let shaped = shape_tree(&tree, None, &opts);
+        assert_eq!(shaped.view["occluded_hidden"], 1);
+        assert_eq!(shaped.total, 1);
+        let included = compact_nodes_with(&tree, true);
+        assert_eq!(included.len(), 2);
+        assert_eq!(included[0]["text"], "Covered");
+        assert_eq!(included[0]["occluded"], true);
+        assert!(included[1].get("occluded").is_none());
     }
 
     #[test]
@@ -1959,6 +2010,7 @@ mod tests {
                     artifacts_dir: Some(dir.clone()),
                     session: Some("s_array".to_string()),
                     max_nodes: Some(max_nodes.unwrap_or(2000)),
+                    include_occluded: false,
                 };
                 assert!(shape_result_tree(&mut envelope, Some(5), &opts));
                 let reduced = enforce_cap(&mut envelope, MAX_REPLY_BYTES);

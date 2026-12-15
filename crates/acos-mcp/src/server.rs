@@ -876,6 +876,10 @@ fn shape_reply_tree(mut value: Value, config: &ServerConfig, args: &Value) -> Va
         artifacts_dir: Some(dir),
         session: Some(session.to_string()),
         max_nodes,
+        include_occluded: args
+            .get("include_occluded")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     };
     reply::shape_result_tree(&mut value, None, &opts);
     value
@@ -1803,6 +1807,7 @@ mod tests {
             artifacts_dir: Some(daemon_dir.clone()),
             session: Some("s_array".to_string()),
             max_nodes: Some(2000),
+            include_occluded: false,
         };
         let mut envelope = json!({
             "result": {
@@ -1826,7 +1831,8 @@ mod tests {
                     artifacts_dir: Some(daemon_dir.clone()),
                     session: Some("s_array".to_string()),
                     max_nodes: Some(2000),
-                };
+                    include_occluded: false,
+        };
                 let mut page = json!({
                     "result": {
                         "session_id": "s_array",
@@ -1868,6 +1874,7 @@ mod tests {
             artifacts_dir: Some(daemon_dir.clone()),
             session: Some("s_array".to_string()),
             max_nodes: Some(1),
+            include_occluded: false,
         };
         let mut one = json!({
             "result": {
@@ -1922,6 +1929,7 @@ mod tests {
             artifacts_dir: Some(daemon_dir.clone()),
             session: Some("s_text".to_string()),
             max_nodes: Some(2000),
+            include_occluded: false,
         };
         let mut shaped = json!({"result": {"session_id": "s_text", "tree": raw, "text": ""}});
         assert!(reply::shape_result_tree(&mut shaped, Some(3), &opts));

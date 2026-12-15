@@ -1550,9 +1550,9 @@ fn execute_step(
                             return failure;
                         }
                         let matched = observation.tree.find_one(&wait.selector).cloned();
-                        let satisfied = matched
-                            .as_ref()
-                            .is_some_and(|node| !wait.require_visible || node.visible);
+                        let satisfied = matched.as_ref().is_some_and(|node| {
+                            !wait.require_visible || (node.visible && !node.occluded)
+                        });
                         let settle_record = settle_record_of(
                             &observation,
                             mode,

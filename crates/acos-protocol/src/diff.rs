@@ -477,6 +477,7 @@ fn field_changes(old: &UiNode, new: &UiNode) -> BTreeMap<String, FieldChange> {
         }
     };
     flag("visible", old.visible, new.visible);
+    flag("occluded", old.occluded, new.occluded);
     flag("enabled", old.enabled, new.enabled);
     flag("focused", old.focused, new.focused);
     flag("clickable", old.clickable, new.clickable);

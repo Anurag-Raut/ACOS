@@ -2167,6 +2167,10 @@ fn ui_node_from_json(value: &serde_json::Value, depth: usize) -> UiNode {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     node.visible = visible;
+    node.occluded = value
+        .get("occluded")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     node.visible_bounds = visible_bounds;
     node.enabled = value
         .get("enabled")
