@@ -2242,6 +2242,10 @@ fn shape_legacy_tree_reply(
         artifacts_dir: Some(dir),
         session: Some(session.to_string()),
         max_nodes: Some(max_nodes),
+        include_occluded: args
+            .get("include_occluded")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     };
     if !reply::shape_result_tree(&mut value, None, &opts) {
         return envelope;
@@ -6008,6 +6012,10 @@ fn shaped_tree(artifacts: &Path, tree: &UiTree, max_nodes: usize, args: &Value) 
         artifacts_dir: Some(artifacts.to_path_buf()),
         session: None,
         max_nodes: Some(max_nodes),
+        include_occluded: args
+            .get("include_occluded")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     };
     let shaped = reply::shape_tree_with_disk(
         &full_value,
@@ -6030,15 +6038,22 @@ fn shaped_tree(artifacts: &Path, tree: &UiTree, max_nodes: usize, args: &Value) 
 }
 
 fn tree_json_full(tree: &UiTree) -> Value {
+    fn count(nodes: &[UiNode]) -> usize {
+        nodes
+            .iter()
+            .map(|node| usize::from(node.occluded) + count(&node.children))
+            .sum()
+    }
     json!({
         "truncated": tree.truncated,
         "windows": tree.windows,
+        "occluded_hidden": count(&tree.nodes),
         "nodes": tree.nodes.iter().map(node_json_full).collect::<Vec<_>>(),
     })
 }
 
 fn node_json_full(node: &UiNode) -> Value {
-    json!({
+    let mut value = json!({
         "id": node.id,
         "class": node.class,
         "resource_id": node.resource_id,
@@ -6062,7 +6077,11 @@ fn node_json_full(node: &UiNode) -> Value {
         "window_z": node.window_z,
         "package": node.package,
         "children": node.children.iter().map(node_json_full).collect::<Vec<_>>(),
-    })
+    });
+    if node.occluded {
+        value["occluded"] = json!(true);
+    }
+    value
 }
 
 fn distinct_windows(tree: &UiTree) -> usize {
@@ -7971,6 +7990,31 @@ mod tests {
             serde_json::to_string(&summary).unwrap().len() < 200,
             "modules_summary must stay compact: {summary}"
         );
+    }
+
+    #[test]
+    fn shaped_tree_excludes_occluded_nodes_and_counts_them() {
+        let dir = fb2_scratch("occluded");
+        let mut hidden = node("hidden", "Covered", vec![]);
+        hidden.visible = true;
+        hidden.occluded = true;
+        let mut shown = node("shown", "Visible", vec![]);
+        shown.visible = true;
+        let t = tree(vec![shown, hidden]);
+
+        let default = shaped_tree(&dir, &t, 2000, &json!({}));
+        assert_eq!(default.node_count, 1);
+        assert_eq!(default.view["occluded_hidden"], json!(1));
+        assert_eq!(default.view["nodes"].as_array().unwrap().len(), 1);
+        assert_eq!(default.view["nodes"][0]["text"], json!("Visible"));
+
+        let included = shaped_tree(&dir, &t, 2000, &json!({"include_occluded": true}));
+        assert_eq!(included.node_count, 2);
+        assert_eq!(included.view["occluded_hidden"], json!(1));
+        assert_eq!(included.view["nodes"].as_array().unwrap().len(), 2);
+        assert_eq!(included.view["nodes"][1]["text"], json!("Covered"));
+        assert_eq!(included.view["nodes"][1]["occluded"], json!(true));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

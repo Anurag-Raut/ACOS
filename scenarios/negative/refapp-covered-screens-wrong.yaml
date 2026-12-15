@@ -1,0 +1,40 @@
+version: 1
+name: negative-refapp-covered-screens-wrong
+description: >-
+  On the Connect WaniKani step the warm-mounted Home screen is hidden, so
+  asserting Daily streak visible must fail as ELEMENT_OFFSCREEN.
+app: /home/user/acos/.cache/refapp/refapp-dev-f52df4f-x86_64-debug.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 400}
+animations: off
+expectation: fail
+expect_error: {code: ELEMENT_OFFSCREEN}
+budgets: {memory_mib: 4096, wall_ms: 240000}
+steps:
+  - launch:
+      activity: com.refapp.app.MainActivity
+      clear_state: true
+      settle: content
+      settle_timeout_ms: 20000
+  - tap:
+      selector: {content_desc: {exact: "Set up RefApp"}}
+      settle: content
+      settle_timeout_ms: 20000
+  - tap:
+      selector: {content_desc: {exact: "Skip lookup mode setup"}}
+      settle: content
+      settle_timeout_ms: 20000
+  - tap:
+      selector: {content_desc: {exact: "Skip Anki setup"}}
+      settle: content
+      settle_timeout_ms: 20000
+  - wait_for:
+      selector: {text: {contains: "Connect WaniKani"}}
+      timeout_ms: 30000
+      settle: content
+      settle_timeout_ms: 20000
+  - assert_visible:
+      selector: {text: {contains: "Daily streak"}}
