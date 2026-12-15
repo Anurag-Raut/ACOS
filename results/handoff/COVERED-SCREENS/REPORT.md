@@ -9,8 +9,8 @@
 | Fix | Guest marks a node `occluded` only when a later-drawn opaque sibling subtree fully covers it; host excludes occluded nodes from compact tree, selectors and content-settle hash |
 | New reply fields | raw tree node `occluded: true`; tree metadata `occluded_hidden`; opt-in `acos_observe_tree {include_occluded:true}` returns occluded nodes flagged |
 | New tests | fixture `covered-screens` (opaque cover, translucent + partial sheet), RefApp fresh onboarding; 3 positive scenarios + 3 negative twins; unit tests in protocol/verify/serve |
-| Regression | 33 pass; `modal-forward` pass after building its missing fixture APK; `theme-backstack` fails its own pre-existing log-order assertion (no occlusion, counts unchanged); `metro-reload` not runnable (missing `.cache/rn-0.81.4` Metro prerequisite) |
-| Docs | `docs/AGENT_GUIDE.md` workflow topic updated (default help skeleton remains 3067 bytes, within 3072 budget) |
+| Regression table | 36/36 pass, including `theme-backstack` (5/5 repeated runs) and `metro-reload` |
+| Docs / schemas | `docs/AGENT_GUIDE.md` workflow topic updated; generated `crates/acos-protocol/schema/ui-tree.json` refreshed |
 
 ## AOSP reference and ACOS extension
 
@@ -20,10 +20,27 @@
 
 ## Behaviour
 
-- Guest (`LaunchMain.java`): precomputes per-root occluded views and writes `"occluded":true` on raw nodes (View nodes and virtual WebView children inherit host occlusion). Raw nodes stay in the full tree.
+- Guest (`LaunchMain.java`): precomputes per-root occluded views and writes `"occluded":true` on raw nodes (View nodes and virtual WebView children inherit host occlusion). Raw nodes stay in the full tree. The occlusion state uses reference-equality `ViewSet`/`CoverCache` containers (no `IdentityHashMap`/`System.identityHashCode`) so probes do not perturb the app's identity-hash sequence.
 - Protocol (`ui.rs`): `UiNode.occluded`; selectors skip occluded nodes unless `include_invisible`; `text_lines`, focused-node lookup and hit-testing skip occluded nodes.
 - Reply (`reply.rs`, `serve.rs`): compact tree omits occluded nodes by default; `compact_nodes_with(_, true)` includes them flagged; `occluded_hidden` is emitted in tree metadata and preserved through compact shaping; `include_occluded:true` is accepted by `acos_observe_tree` and wired through shaping. No text/bounds dedupe was added.
 - Verify (`settle.rs`): `content_signature` hashes only non-occluded nodes (occluded subtrees are spliced out); `assert_not_visible`/`assert_state visible:false` treat occluded nodes as not user-visible.
+
+## Root cause and fix for the `theme-backstack` regression
+
+- Compared the base `e18b3bc2d` and branch runs step by step: both use strict settle (`strict-event`), all step settle records match, and `theme-backstack` trees contain zero occluded nodes, so content-settle hashing and selector skipping were not the cause.
+- The differing artifact was the activity relaunch order in logcat. Passing order is:
+  `Main.onDestroy -> Main.onCreate -> Main.restored -> Second.onPause/onStop/onDestroy -> Second.onCreate -> Second.received`.
+  Failing order recreated `Second` first, putting `Main.restored` after `Second.onCreate`.
+- `applyTheme` iterated `ActivityThread.mActivities.entrySet()`. AOSP `mActivities` is an `ArrayMap` keyed by `Binder` token, so its iteration order is key-hash order. The occlusion walk used `IdentityHashMap` on every probe on the main thread; computing identity hashes for all visited Views advanced ART's main-thread identity-hash sequence, changing the `SecondActivity` token's identity hash and therefore flipping the `ArrayMap` order relative to base. Base itself is order-sensitive (repeated local runs were 4/5 pass, 1/5 fail with the same order assertion), but the branch perturbed the hash sequence and failed 2/2 in the lead's run.
+- Fix in `LaunchMain.java`:
+  1. Replaced the occlusion walk's `IdentityHashMap`s with linear reference-equality `ViewSet`/`CoverCache`, so probes no longer compute identity hashes on app Views.
+  2. Made `applyTheme` iterate live activity records in deterministic launch order (`sActivityLaunchOrder`, recorded when activity tokens are created/adopted), preserving the expected `Main`-before-`Second` relaunch order regardless of `ArrayMap` hash order.
+- Verified `theme-backstack.yaml` passes 5/5 repeated runs after the fix, and passes in the full regression table; the scenario was not modified.
+
+## Metro prerequisite
+
+- Linked the shared Metro fixture cache into the worktree: `.cache/rn-0.81.4 -> /home/user/acos/.cache/rn-0.81.4` (same per-worktree symlink pattern as boot/fonts).
+- Built `acos-netd` (`cargo build -p acos-netd`) so the network module can launch the relay, then ran `scenarios/metro-reload.yaml`: **pass** (12 steps).
 
 ## New fixture and scenario results
 
@@ -66,8 +83,8 @@ Counts are from the scenario tree artifacts: **before** = visible text nodes ign
 | `counter.yaml` | pass | 4 → 4 | 0 → 0 | 0 | no |
 | `form-validation.yaml` | pass | 7 → 7 | 7 → 7 | 0 | no |
 | `refapp-support.yaml` | pass | 40 → 40 | 31 → 31 | 3 (empty `b5.g` wrapper) | no |
-| `modal-forward.yaml` | pass (after building fixture APK) | 6 → 6 | 4 → 4 | 0 | no |
-| `theme-backstack.yaml` | fail (log order; unrelated) | 3 → 3 | 3 → 3 | 0 | no |
+| `modal-forward.yaml` | pass | 6 → 6 | 4 → 4 | 0 | no |
+| `theme-backstack.yaml` | pass | 3 → 3 | 2 → 2 | 0 | no |
 | `p11-dialog.yaml` | pass | 27 → 27 | 24 → 24 | 0 | no |
 | `w15-dialog-menu.yaml` | pass | 5 → 5 | 5 → 5 | 0 | no |
 | `w15-dialogs-menus.yaml` | pass | 7 → 7 | 7 → 7 | 0 | no |
@@ -78,23 +95,22 @@ Counts are from the scenario tree artifacts: **before** = visible text nodes ign
 | `refapp-tabs.yaml` | pass | 35 → 35 | 35 → 35 | 3 (empty `b5.g` wrapper) | no |
 | `refapp-settings.yaml` | pass | 35 → 35 | 31 → 31 | 3 (empty `b5.g` wrapper) | no |
 | `refapp-backstack.yaml` | pass | 35 → 35 | 27 → 27 | 3 (empty `b5.g` wrapper) | no |
-| `metro-reload.yaml` | not runnable | n/a (UNSUPPORTED_BACKEND: missing Metro prerequisite) | n/a | n/a | n/a |
+| `metro-reload.yaml` | pass | 8 → 8 | 5 → 5 | 0 | no |
 | `theme-multiwindow-split.yaml` | pass | 6 → 6 | 6 → 6 | 0 | no |
 
 Explanations:
 
 - No regression scenario changed any compact visible text/content_desc node. The RefApp RN scenarios carry 1–3 occluded nodes in some frames, all empty wrapper views (`class b5.g`, full-screen, no text/content_desc), so their visible compact counts are unchanged. `refapp-support` similarly has a single hidden empty `b5.g` wrapper on most frames.
 - `back-layers`/`back-layers-ime`/`counter` final count is 0 because the scenario ends after the task finishes and the tree is empty; peak counts are unchanged.
-- `modal-forward` initially failed only because its fixture APK was absent from the worktree fixture build; after `ACOS_APP_ONLY=modal-forward tools/build/build-apps.sh` it passed with unchanged counts.
-- `theme-backstack` fails its own ordered log assertion (`Main.restored` expected before `Second.onCreate`, while the log shows `Second.onCreate` before `Main.restored`); it has zero occluded nodes and identical counts, so this is unrelated to this change and was left untouched.
-- `metro-reload` requires the missing Metro node_modules prerequisite (`.cache/rn-0.81.4` not present); six RefApp RN scenarios (`refapp-home`, `refapp-tabs`, `refapp-settings`, `refapp-backstack`, `refapp-bubble-overlay`, `refapp-support`) ran and passed.
+- `theme-backstack` now passes deterministically with the activity-order fix above; 5/5 repeated runs passed before the full regression rerun.
+- `metro-reload` passes after linking `.cache/rn-0.81.4` and building `acos-netd`.
 
 ## Verification run
 
-- `cargo test -p acos-protocol -p acos-verify` (including new unit tests and scenario parse test) — pass.
-- `cargo test -p acos-cli --bin acos` — pass (369 tests).
+- `cargo test -p acos-protocol -p acos-verify` (including updated `ui-tree.json` schema and scenario parse test) — pass.
+- `cargo test -p acos-cli --bin acos` — pass (380 tests).
 - `cargo test -p acos-mcp --lib` — pass (106 tests).
 - `cargo test -p acos-art --lib` — pass (279 passed, 1 ignored).
 - `cargo test -p acos-mcp --test docs --test guide --test documentation_args` — pass.
 - `tools/verify/check-layout.sh` — pass.
-- New scenarios + negative twins above, and MCP `include_occluded` check — pass as expected.
+- New scenarios + negative twins above, MCP `include_occluded` check, `theme-backstack` 5/5 repeated, and full 36-scenario regression table — pass as expected.
