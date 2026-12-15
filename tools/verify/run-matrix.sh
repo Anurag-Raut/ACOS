@@ -153,16 +153,22 @@ if path.endswith(".json"):
     if not isinstance(entries, list):
         print("run-matrix: suite manifest has no scenarios list", file=sys.stderr)
         sys.exit(2)
-    for entry in entries:
-        if isinstance(entry, str):
+    for idx, entry in enumerate(entries):
+        if isinstance(entry, str) and entry.strip():
             items.append(entry.strip())
         elif isinstance(entry, dict):
             value = entry.get("scenario") or entry.get("path") or entry.get("id")
-            if isinstance(value, str):
+            if isinstance(value, str) and value.strip():
                 items.append(value.strip())
+            else:
+                print(f"run-matrix: malformed suite manifest entry at index {idx}", file=sys.stderr)
+                sys.exit(2)
+        else:
+            print(f"run-matrix: malformed suite manifest entry at index {idx}", file=sys.stderr)
+            sys.exit(2)
 else:
     in_scenarios = False
-    for raw in text.splitlines():
+    for lineno, raw in enumerate(text.splitlines(), 1):
         line = raw.split("#", 1)[0].rstrip()
         if not line.strip():
             continue
@@ -172,9 +178,16 @@ else:
         if in_scenarios:
             m = re.match(r"^\s*-\s*(.+)$", line)
             if m:
-                items.append(m.group(1).strip().strip("'\""))
+                val = m.group(1).strip().strip("'\"")
+                if not val or val.startswith(("{", "[")):
+                    print(f"run-matrix: malformed suite manifest line {lineno}", file=sys.stderr)
+                    sys.exit(2)
+                items.append(val)
             elif re.match(r"^[A-Za-z0-9_.-]+:", line):
                 in_scenarios = False
+            else:
+                print(f"run-matrix: malformed suite manifest line {lineno}", file=sys.stderr)
+                sys.exit(2)
 items = [item for item in items if item]
 if not items:
     print(f"run-matrix: suite manifest selected no scenarios: {path}", file=sys.stderr)

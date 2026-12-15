@@ -812,7 +812,6 @@ def full_primary_extras(client: "Mcp", args, sid: str, host_dir: Path):
                 and net_reply_code == "SERVICE_MODULE_REJECTED"
             )
             or net_code == "SERVICE_MODULE_REJECTED"
-            or net_reply_code == "SERVICE_MODULE_REJECTED"
         )
         and "service module network: module is off" in net_text
         and '"status" was not applied' in net_text
