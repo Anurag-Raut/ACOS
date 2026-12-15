@@ -1943,8 +1943,30 @@ impl SessionBackend {
     }
 
     fn call_reset(&self, request_id: &str, args: &Value, _ctx: &CallContext) -> Envelope {
+        let scope = match args.get("scope") {
+            None => "all",
+            Some(Value::String(scope))
+                if matches!(scope.as_str(), "task" | "app" | "data" | "all") =>
+            {
+                scope.as_str()
+            }
+            Some(_) => {
+                return invalid_argument(
+                    request_id,
+                    "scope",
+                    "scope must be one of task, app, data or all",
+                )
+            }
+        };
         let id = session_id(args);
         if self.rn.contains(&id) {
+            if scope != "all" {
+                return invalid_argument(
+                    request_id,
+                    "scope",
+                    "the react-native session only supports scope all; pass `--scope all`",
+                );
+            }
             self.rn.remove(&id);
             return Envelope::pass(
                 request_id,
@@ -1963,6 +1985,13 @@ impl SessionBackend {
             }));
         }
         if self.flutter.contains(&id) {
+            if scope != "all" {
+                return invalid_argument(
+                    request_id,
+                    "scope",
+                    "the flutter session only supports scope all; pass `--scope all`",
+                );
+            }
             self.flutter.remove(&id);
             return Envelope::pass(
                 request_id,
@@ -1995,7 +2024,7 @@ impl SessionBackend {
             .with_session_id(id.clone())
             .with_value_result(json!({
                 "session_id": id,
-                "scope": "all",
+                "scope": scope,
                 "state_reset": true,
                 "data_cleared": false,
                 "isolation": "shared-task",
@@ -2418,6 +2447,12 @@ impl SessionBackend {
                 Some(json!({
                     "session_id": id,
                     "label": session.label,
+                    "launched": entry.and_then(|entry| entry.get("launched")).cloned()
+                        .unwrap_or(Value::Null),
+                    "reason": entry.and_then(|entry| entry.get("reason")).cloned()
+                        .unwrap_or(Value::Null),
+                    "task_finished": entry.and_then(|entry| entry.get("task_finished")).cloned()
+                        .unwrap_or(Value::Null),
                     "package": entry.and_then(|entry| entry.get("package")).cloned()
                         .unwrap_or(Value::Null),
                     "activity": entry.and_then(|entry| entry.get("activity")).cloned()

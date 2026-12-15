@@ -1,0 +1,66 @@
+version: 1
+name: reset-scope-mproc
+description: >-
+  A multi-process session: proc-a starts proc-b, proc-b persists a
+  SharedPreferences visit counter, scope task reset restarts the primary guest
+  while preserving both packages' app data, and the second proc-b visit reads
+  the persisted counter.
+app: fixtures/build/apps/proc-a.apk
+extra_apks:
+  - fixtures/build/apps/proc-b.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.text
+  - input
+  - reset
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 240000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.proca/.ProcAActivity
+      clear_state: true
+  - assert_text:
+      selector: {id: start_b}
+      text: {exact: "Start B"}
+      timeout_ms: 10000
+  - tap:
+      selector: {id: start_b}
+  - wait_for:
+      selector: {id: finish}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: persist}
+      text: {exact: "persist=1"}
+  - tap:
+      selector: {id: finish}
+  - wait_for:
+      selector: {id: start_b}
+      timeout_ms: 30000
+  - reset:
+      scope: task
+  - assert_text:
+      selector: {id: start_b}
+      text: {exact: "Start B"}
+      timeout_ms: 10000
+  - tap:
+      selector: {id: start_b}
+  - wait_for:
+      selector: {id: finish}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: persist}
+      text: {exact: "persist=2"}
+  - assert_text:
+      selector: {id: finish}
+      text: {exact: "Finish B"}
