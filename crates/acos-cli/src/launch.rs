@@ -173,31 +173,49 @@ pub struct LaunchArgs {
 ///
 /// `--reference` selects the full phone configuration; `--density` /
 /// `--display` change one axis while keeping the API-34 reference geometry.
-fn display_override_from_args(args: &LaunchArgs) -> Option<acos_runtime::DisplayOverride> {
+fn display_override_from_args(
+    args: &LaunchArgs,
+) -> Result<Option<acos_runtime::DisplayOverride>, String> {
+    let parsed_display = match args.display.as_deref() {
+        Some(spec) => Some(acos_runtime::DisplayOverride::parse_result(spec)?),
+        None => None,
+    };
     if args.reference {
-        return Some(acos_runtime::DisplayOverride::phone());
+        return Ok(Some(acos_runtime::DisplayOverride::phone()));
     }
-    if args.density.is_none() && args.display.is_none() {
-        return None;
+    if args.density.is_none() && parsed_display.is_none() {
+        return Ok(None);
     }
-    let mut o = acos_runtime::DisplayOverride {
-        width: 1080,
-        height: 2400,
-        density_dpi: 420,
-        status_bar_top: 128,
-        nav_bar_bottom: 63,
+    let mut o = match parsed_display {
+        Some(o) => o,
+        None => acos_runtime::DisplayOverride {
+            width: 1080,
+            height: 2400,
+            density_dpi: 420,
+            status_bar_top: 128,
+            nav_bar_bottom: 63,
+        },
     };
     if let Some(d) = args.density {
         o.density_dpi = d as i32;
     }
-    if let Some(spec) = &args.display {
-        let (w, h) = spec.split_once('x').unwrap_or((spec.as_str(), ""));
-        if let (Ok(w), Ok(h)) = (w.parse::<i32>(), h.parse::<i32>()) {
-            o.width = w;
-            o.height = h;
-        }
-    }
-    Some(o)
+    Ok(Some(o))
+}
+
+fn reject_display(request_id: &str, args: &LaunchArgs, message: &str) -> ExitCode {
+    let envelope = Envelope::failure(
+        request_id,
+        ProtocolBackend::AcosNative,
+        Fidelity::NativeRuntime,
+        ProtocolError::new(ErrorCode::InvalidArgument, format!("display: {message}"))
+            .with_hint(
+                "Use `--display WIDTHxHEIGHT` or `--display WIDTHxHEIGHT@DPI[/STATUS[/NAV]]`, \
+                 for example `--display 1125x2436@420`.",
+            )
+            .with_details(json!({"field": "display", "value": args.display})),
+        Metrics::wall_ms(0),
+    );
+    finish_daemon(&envelope, args.json)
 }
 
 /// Structurally detect a Flutter APK (engine `.so` and/or `flutter_assets`).
@@ -213,7 +231,10 @@ pub fn detect_react_native(apk: &std::path::Path) -> bool {
 /// Run `acos launch`.
 pub fn run(args: LaunchArgs) -> ExitCode {
     let request_id = new_request_id();
-    let display = display_override_from_args(&args);
+    let display = match display_override_from_args(&args) {
+        Ok(display) => display,
+        Err(message) => return reject_display(&request_id, &args, &message),
+    };
     acos_runtime::set_display_override(display);
     match display {
         Some(o) => std::env::set_var("ACOS_DISPLAY_OVERRIDE", o.spec()),
@@ -427,7 +448,10 @@ fn run_keep(
     engine: Option<Engine>,
     services: &[serde_json::Value],
 ) -> ExitCode {
-    let display = display_override_from_args(args);
+    let display = match display_override_from_args(args) {
+        Ok(display) => display,
+        Err(message) => return reject_display(request_id, args, &message),
+    };
     let native = crate::native_launch::native_requested(args.native) || flutter || rn;
     let mut client = match crate::serve::ensure_daemon() {
         Ok(client) => client,

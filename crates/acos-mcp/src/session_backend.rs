@@ -1574,9 +1574,9 @@ impl SessionBackend {
         // the WMS display and the layout all use the phone's configuration.
         match args.get("display") {
             None | Some(Value::Null) => acos_runtime::set_display_override(None),
-            Some(Value::String(spec)) => match acos_runtime::DisplayOverride::parse(spec) {
-                Some(o) => acos_runtime::set_display_override(Some(o)),
-                None => return invalid_argument(request_id, "display", "unparsable display spec"),
+            Some(Value::String(spec)) => match acos_runtime::DisplayOverride::parse_result(spec) {
+                Ok(o) => acos_runtime::set_display_override(Some(o)),
+                Err(reason) => return invalid_argument(request_id, "display", &reason),
             },
             Some(_) => return invalid_argument(request_id, "display", "expected a string spec"),
         }

@@ -121,6 +121,24 @@ fn run(args: &[String]) -> Result<i32, ProtoError> {
             }
             Ok(code)
         }
+        "join" => {
+            let (target, argv) = name_and_argv(rest)?;
+            let name = format!("{target}#{}", std::process::id());
+            let mut c = Client::attach_client()?;
+            let fds = stdio_fds();
+            let cgroup = acos_netd::client::own_cgroup();
+            let (s, ms) =
+                c.spawn_join_stdio(&name, &target, argv, &fds, Some(std::process::id()), cgroup)?;
+            eprintln!(
+                "acos-netd: session {name} joined {target} idx={} addr={} gw={} pid={:?} attach_ms={ms:.1}",
+                s.index, s.address, s.gateway, s.pid
+            );
+            let code = wait_exit(&name, &mut c);
+            if let Err(e) = c.detach(&name) {
+                eprintln!("acos-netd: detach {name}: {}", e.message);
+            }
+            Ok(code)
+        }
         "spawn" => {
             let (name, argv) = name_and_argv(rest)?;
             let stdout = flag_value(rest, "--stdout");
@@ -328,7 +346,7 @@ fn invalid(msg: &str) -> ProtoError {
 
 fn usage() {
     eprintln!(
-        "usage: acos-netd <up|status|identity|spawn|run|detach|offline|online|delay|clear|hostport|pasta|kill-pasta|shutdown|serve|fabric|forward> [args]"
+        "usage: acos-netd <up|status|identity|spawn|run|join|detach|offline|online|delay|clear|hostport|pasta|kill-pasta|shutdown|serve|fabric|forward> [args]"
     );
 }
 

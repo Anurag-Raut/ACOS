@@ -850,6 +850,11 @@ impl ServeEngine {
                 )
             }
         };
+        let display_requested = matches!(args.get("display"), Some(value) if !value.is_null());
+        let display_override = match display_override_arg(args) {
+            Ok(display) => display,
+            Err(error) => return art_error(request_id, Some(id), trust, &error),
+        };
         let verb_started = std::time::Instant::now();
         if let Err(error) = verbose_requested(args) {
             return art_error(request_id, Some(id), trust, &error);
@@ -1267,6 +1272,27 @@ impl ServeEngine {
                         "theme is launch-time on acos_launch: use acos_service_ctl {module: \"ui\", op: \"set_theme\", args: {\"theme\": \"dark\"|\"light\"}} for a live change, or acos_destroy then acos_launch.",
                     );
                 }
+                if display_requested && session.display_override() != display_override {
+                    let held_display = session.display_override().map(|o| o.spec());
+                    let requested_display = display_override.map(|o| o.spec());
+                    return with_hint(
+                        art_failure(
+                            request_id,
+                            Some(id),
+                            held.trust,
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "session `{id}` runs with display {} and a live session cannot change it",
+                                held_display.as_deref().unwrap_or("default")
+                            ),
+                            json!({
+                                "held_display": held_display,
+                                "requested_display": requested_display,
+                            }),
+                        ),
+                        "display is launch-time: call acos_destroy for this session id, then acos_launch with the display you want.",
+                    );
+                }
                 session.set_settle_timeout(settle_timeout_ms);
                 session.liveness().map(|exit| {
                     let discarded = session.invalidate_frame();
@@ -1438,6 +1464,7 @@ impl ServeEngine {
             animations,
             insets,
             theme,
+            display_override,
             idle_kill_seconds,
             Some(Arc::clone(&self.zygote)),
             // NET3: the relay session takes this session's id, so `acos_net`
@@ -7589,6 +7616,35 @@ fn sanitize_session_id(id: &str) -> String {
     }
 }
 
+fn display_override_arg(
+    args: &Value,
+) -> Result<Option<acos_services::display::DisplayOverride>, BackendError> {
+    let invalid = |reason: String, details: Value| BackendError::Protocol {
+        code: ErrorCode::InvalidArgument,
+        detail: format!("invalid argument `display`: {reason}"),
+        hint: Some(
+            "Use `display: \"WIDTHxHEIGHT\"` or `\"WIDTHxHEIGHT@DPI[/STATUS[/NAV]]\"`, for example \
+             `1125x2436@420`."
+                .to_string(),
+        ),
+        details: Some(details),
+    };
+    match args.get("display") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(spec)) => match acos_services::display::DisplayOverride::parse_result(spec) {
+            Ok(display) => Ok(Some(display)),
+            Err(reason) => Err(invalid(
+                reason,
+                json!({"field": "display", "value": spec}),
+            )),
+        },
+        Some(other) => Err(invalid(
+            format!("must be a string spec (got {})", json_kind(other)),
+            json!({"field": "display"}),
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -11402,6 +11458,37 @@ done\n",
         assert_eq!(error.reason, "dump_invalid", "{}", error.detail);
         assert!(!dir.join("logs/logcat.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_display_argument_validation() {
+        assert_eq!(display_override_arg(&json!({})).unwrap(), None);
+        assert_eq!(display_override_arg(&json!({"display": null})).unwrap(), None);
+        let parsed = display_override_arg(&json!({"display": "1125x2436"}))
+            .unwrap()
+            .expect("plain display");
+        assert_eq!(
+            (parsed.width, parsed.height, parsed.density_dpi),
+            (1125, 2436, 420)
+        );
+        let parsed = display_override_arg(&json!({"display": "1125x2436@420"}))
+            .unwrap()
+            .expect("density display");
+        assert_eq!(parsed.width, 1125);
+        assert_eq!(parsed.height, 2436);
+        for bad in [
+            json!({"display": ""}),
+            json!({"display": "not-a-size"}),
+            json!({"display": "0x2436"}),
+            json!({"display": 1125}),
+            json!({"display": ["1125x2436"]}),
+        ] {
+            let error = display_override_arg(&bad).expect_err("invalid display");
+            assert_eq!(error.code(), ErrorCode::InvalidArgument, "{bad}");
+            let protocol = error.to_protocol_error();
+            let details = protocol.details.expect("details");
+            assert_eq!(details["field"], json!("display"), "{bad}");
+        }
     }
 
     fn repo_root_for_test() -> std::path::PathBuf {

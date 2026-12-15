@@ -597,10 +597,11 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                 },
                 "display": {
                     "type": "string",
-                    "description": "Display override for the in-process session, `WIDTHxHEIGHT@DPI` (for \
-                                    example `1080x2400@400`). This argument is accepted by the \
-                                    in-process engine; the ART daemon route reports the display it \
-                                    used instead of overriding it."
+                    "description": "Display override, `WIDTHxHEIGHT` or \
+                                    `WIDTHxHEIGHT@DPI[/STATUS[/NAV]]` (for example `1125x2436` or \
+                                    `1080x2400@400`). Applies to both the in-process engine and \
+                                    ART sessions; launch-time on a live ART session (a differing \
+                                    value is refused until acos_destroy then relaunch)."
                 },
                 "settle": {
                     "type": "string", "enum": ["fast", "strict", "content"],

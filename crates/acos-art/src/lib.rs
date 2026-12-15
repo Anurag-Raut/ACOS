@@ -1558,6 +1558,7 @@ pub struct Sandbox<'a> {
     /// NET2: the session id this run belongs to. The relay arm names its net
     /// session after it, so the live session API addresses the same session.
     net_session: Option<String>,
+    net_join: Option<String>,
 }
 
 /// The guest's `ANDROID_ROOT`.
@@ -1624,6 +1625,7 @@ impl<'a> Sandbox<'a> {
             app_uid: None,
             staging: false,
             net_session: None,
+            net_join: None,
         }
     }
 
@@ -1631,6 +1633,11 @@ impl<'a> Sandbox<'a> {
     /// `offline`/`delay`/`hostport` on that id reach the guest's netns.
     pub fn net_session(&mut self, id: Option<&str>) -> &mut Self {
         self.net_session = id.map(str::to_string);
+        self
+    }
+
+    pub fn net_join_session(&mut self, target: Option<&str>) -> &mut Self {
+        self.net_join = target.map(str::to_string);
         self
     }
 
@@ -2117,6 +2124,10 @@ impl<'a> Sandbox<'a> {
                 // network, and every attach costs a netns + veth.
                 Ok(acos_netd::client::Arm::Relay) => {
                     if self.active_run_root().is_some() {
+                        if let Some(target) = self.net_join.as_deref() {
+                            spike_net::netd_bin_resolved().map_err(Error::Layout)?;
+                            return Ok(spike_net::relay_join_wrap(&a, target));
+                        }
                         // NET4: a relay session is *named by the session id* and
                         // nothing else. A session without one could not be
                         // addressed by `acos_net`, so this fails closed instead of

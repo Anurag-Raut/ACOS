@@ -439,6 +439,7 @@ pub struct ArtSession {
     /// evidence.
     animations: &'static str,
     theme: &'static str,
+    display_override: Option<acos_services::display::DisplayOverride>,
     /// MPROC1: the extra APKs this session installed beside the launched one,
     /// as the caller named them. Launch-time: a live session cannot gain a
     /// package (the same rule `animations`/`insets` follow), and a `reset`
@@ -1844,6 +1845,7 @@ impl ArtSession {
             None,
             None,
             None,
+            None,
             &[],
             &acos_protocol::LaunchIntent::default(),
             &[],
@@ -1900,6 +1902,7 @@ impl ArtSession {
             insets,
             "light",
             None,
+            None,
             zygote,
             session_id,
             services,
@@ -1922,6 +1925,7 @@ impl ArtSession {
         animations: &str,
         insets: &str,
         theme: &str,
+        display_override: Option<acos_services::display::DisplayOverride>,
         idle_kill_seconds: Option<u64>,
         zygote: Option<Arc<ZygoteHost>>,
         session_id: Option<&str>,
@@ -1936,6 +1940,7 @@ impl ArtSession {
             animations,
             insets,
             theme,
+            display_override,
             idle_kill_seconds,
             zygote,
             session_id,
@@ -1956,6 +1961,7 @@ impl ArtSession {
         animations: &str,
         insets: &str,
         theme: &str,
+        display_override: Option<acos_services::display::DisplayOverride>,
         idle_kill_seconds: Option<u64>,
         zygote: Option<Arc<ZygoteHost>>,
         session_id: Option<&str>,
@@ -1965,7 +1971,7 @@ impl ArtSession {
         app_files: &[acos_protocol::AppFile],
     ) -> Result<ArtSession, BackendError> {
         let start = zygote.map(|host| ZygoteStart {
-            key: zygote_key_of(apk, insets, animations, extra_apks, theme),
+            key: zygote_key_of(apk, insets, animations, extra_apks, theme, display_override),
             host,
             reuse_tag: None,
         });
@@ -1976,6 +1982,7 @@ impl ArtSession {
             animations,
             insets,
             theme,
+            display_override,
             idle_kill_seconds,
             start,
             session_id,
@@ -1994,6 +2001,7 @@ impl ArtSession {
         animations: &str,
         insets: &str,
         theme: &str,
+        display_override: Option<acos_services::display::DisplayOverride>,
         idle_kill_seconds: Option<u64>,
         zygote: Option<ZygoteStart>,
         session_id: Option<&str>,
@@ -2304,28 +2312,48 @@ impl ArtSession {
         // (`acos-services::display`), so the window frame, the insets the app
         // sees and the DisplayInfo reply all come from one source instead of
         // the guest's reference constants.
-        for (var, flag) in [
-            ("ACOS_ART_WIDTH", "--width"),
-            ("ACOS_ART_PANEL_HEIGHT", "--panel-height"),
-            ("ACOS_ART_DENSITY", "--density"),
-            ("ACOS_ART_STATUS_INSET", "--status-inset"),
-            ("ACOS_ART_NAV_INSET", "--nav-inset"),
-        ] {
-            if let Ok(value) = std::env::var(var) {
-                command.arg(flag).arg(value);
+        if let Some(display) = display_override {
+            command
+                .arg("--width")
+                .arg(display.width.to_string())
+                .arg("--panel-height")
+                .arg(display.height.to_string())
+                .arg("--density")
+                .arg(display.density_dpi.to_string())
+                .arg("--status-inset")
+                .arg(display.status_bar_top.to_string())
+                .arg("--nav-inset")
+                .arg(display.nav_bar_bottom.to_string());
+            command.env("ACOS_DISPLAY_OVERRIDE", display.spec());
+            command.env("ACOSLAUNCH_WIDTH", display.width.to_string());
+            command.env("ACOSLAUNCH_PANEL_HEIGHT", display.height.to_string());
+            command.env("ACOSLAUNCH_DENSITY", display.density_dpi.to_string());
+            command.env("ACOSLAUNCH_STATUS_INSET", display.status_bar_top.to_string());
+            command.env("ACOSLAUNCH_NAV_INSET", display.nav_bar_bottom.to_string());
+        } else {
+            for (var, flag) in [
+                ("ACOS_ART_WIDTH", "--width"),
+                ("ACOS_ART_PANEL_HEIGHT", "--panel-height"),
+                ("ACOS_ART_DENSITY", "--density"),
+                ("ACOS_ART_STATUS_INSET", "--status-inset"),
+                ("ACOS_ART_NAV_INSET", "--nav-inset"),
+            ] {
+                if let Ok(value) = std::env::var(var) {
+                    command.arg(flag).arg(value);
+                }
             }
-        }
-        if let (Ok(w), Ok(h), Ok(dpi), Ok(top), Ok(bottom)) = (
-            std::env::var("ACOS_ART_WIDTH"),
-            std::env::var("ACOS_ART_PANEL_HEIGHT"),
-            std::env::var("ACOS_ART_DENSITY"),
-            std::env::var("ACOS_ART_STATUS_INSET"),
-            std::env::var("ACOS_ART_NAV_INSET"),
-        ) {
-            command.env(
-                "ACOS_DISPLAY_OVERRIDE",
-                format!("{w}x{h}@{dpi}/{top}/{bottom}"),
-            );
+            if let (Ok(w), Ok(h), Ok(dpi), Ok(top), Ok(bottom)) = (
+                std::env::var("ACOS_ART_WIDTH"),
+                std::env::var("ACOS_ART_PANEL_HEIGHT"),
+                std::env::var("ACOS_ART_DENSITY"),
+                std::env::var("ACOS_ART_STATUS_INSET"),
+                std::env::var("ACOS_ART_NAV_INSET"),
+            ) {
+                command.env(
+                    "ACOS_DISPLAY_OVERRIDE",
+                    format!("{w}x{h}@{dpi}/{top}/{bottom}"),
+                );
+            }
         }
         if std::env::var_os("ACOSLAUNCH_FRAME_WAIT_SECS").is_none() {
             command.env("ACOSLAUNCH_FRAME_WAIT_SECS", frame_wait_secs.to_string());
@@ -2629,6 +2657,7 @@ impl ArtSession {
             insets,
             animations,
             theme,
+            display_override,
             extra_apks: extra_apks.to_vec(),
             idle_kill_seconds,
             rn_debug_http_host: rn_debug_http_host.map(str::to_string),
@@ -3251,6 +3280,10 @@ impl ArtSession {
 
     pub fn theme(&self) -> &'static str {
         self.theme
+    }
+
+    pub fn display_override(&self) -> Option<acos_services::display::DisplayOverride> {
+        self.display_override
     }
 
     pub fn webview_attached(&self) -> bool {
@@ -7073,6 +7106,7 @@ impl SessionBackend for ArtSession {
                 self.animations,
                 self.insets(),
                 self.theme,
+                self.display_override,
                 self.idle_kill_seconds,
                 zygote_start.clone(),
                 // A relaunch is the same session: it keeps the id (and therefore
@@ -7248,6 +7282,7 @@ pub struct DeferredArtStart {
     pub animations: String,
     pub insets: String,
     pub theme: String,
+    pub display_override: Option<acos_services::display::DisplayOverride>,
     pub idle_kill_seconds: Option<u64>,
     pub zygote: Option<Arc<ZygoteHost>>,
     pub session_id: Option<String>,
@@ -7326,6 +7361,7 @@ impl DeferredArtSession {
                 &cfg.animations,
                 &cfg.insets,
                 &cfg.theme,
+                cfg.display_override,
                 cfg.idle_kill_seconds,
                 cfg.zygote,
                 cfg.session_id.as_deref(),
@@ -8162,6 +8198,7 @@ fn zygote_key_of(
     animations: &str,
     extra_apks: &[PathBuf],
     theme: &str,
+    display_override: Option<acos_services::display::DisplayOverride>,
 ) -> acos_art::zygote_prod::ZygoteKey {
     let num = |name: &str, default: u32| {
         std::env::var(name)
@@ -8169,12 +8206,21 @@ fn zygote_key_of(
             .and_then(|value| value.parse().ok())
             .unwrap_or(default)
     };
+    let width = display_override
+        .map(|d| d.width as u32)
+        .unwrap_or_else(|| num("ACOS_ART_WIDTH", 1080));
+    let height = display_override
+        .map(|d| d.height as u32)
+        .unwrap_or_else(|| num("ACOS_ART_PANEL_HEIGHT", 2400));
+    let density = display_override
+        .map(|d| d.density_dpi as u32)
+        .unwrap_or_else(|| num("ACOS_ART_DENSITY", 420));
     acos_art::zygote_prod::ZygoteKey {
         apk: apk.display().to_string(),
         boot_image: std::env::var("ACOS_ART_BOOT_IMAGE").unwrap_or_else(|_| "default".to_string()),
-        width: num("ACOS_ART_WIDTH", 1080),
-        height: num("ACOS_ART_PANEL_HEIGHT", 2400),
-        density: num("ACOS_ART_DENSITY", 420),
+        width,
+        height,
+        density,
         insets: insets.trim().to_ascii_lowercase(),
         animations: animations.trim().to_ascii_lowercase(),
         theme: theme.trim().to_ascii_lowercase(),
@@ -11083,7 +11129,7 @@ pub(crate) mod tests {
             ArtSession::start(&apk, &dir.join("zg")).expect("zygote-shaped session starts");
         zg.zygote = Some(ZygoteBinding {
             host: Arc::new(ZygoteHost::disabled()),
-            key: zygote_key_of(&apk, "report", "on", &[], "light"),
+            key: zygote_key_of(&apk, "report", "on", &[], "light", None),
             facts: ZygoteFacts {
                 tag: 0,
                 child_pid: 0,

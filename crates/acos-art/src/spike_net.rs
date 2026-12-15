@@ -323,6 +323,17 @@ pub fn relay_wrap(bwrap_argv: &[std::ffi::OsString], session_id: &str) -> Comman
     c
 }
 
+#[must_use]
+pub fn relay_join_wrap(bwrap_argv: &[std::ffi::OsString], target: &str) -> Command {
+    let mut c = Command::new(netd_bin());
+    c.arg("join");
+    c.arg(target);
+    c.arg("--");
+    c.arg("bwrap");
+    c.args(bwrap_argv);
+    c
+}
+
 /// Wrap a bwrap argv in `pasta` + the boundary shim.
 ///
 /// The returned command runs `/bin/sh -c '<boundary script>' sh bwrap ...`
