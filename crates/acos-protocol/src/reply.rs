@@ -1245,17 +1245,12 @@ fn capped_result_pointer(result: &Value, max_bytes: usize, measure: fn(&Value) -
         }
     }
 
-    // An `inspect` reply is mostly component/DEX/native inventory. Its scalar
-    // summary is the answer an agent acts on, so the cap keeps it inline even
-    // when every detail list is dropped.
     if let Some(summary) = inspect_summary(result) {
         for (key, value) in summary {
             replacement.insert(key, value);
         }
     }
 
-    // C5: a verify run's capture and evidence maps are paths, not bulk. Keep
-    // them (and lift them off the verdict when the result only nests them).
     let verdict = result.get("verdict");
     for key in ["captures", "evidence"] {
         if let Some(value) = result.get(key).or_else(|| verdict.and_then(|v| v.get(key))) {

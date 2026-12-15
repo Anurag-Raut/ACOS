@@ -6237,11 +6237,11 @@ impl ArtSession {
         let before = self
             .diff_baseline
             .as_ref()
-            .map_or(0, |baseline| baseline.tree.all_nodes().len());
+            .map_or(0, |baseline| acos_protocol::diff::visible_leaf_count(&baseline.tree));
         let after = self
             .cached
             .as_ref()
-            .map_or(0, |frame| frame.tree.all_nodes().len());
+            .map_or(0, |frame| acos_protocol::diff::visible_leaf_count(&frame.tree));
         changes.summary(before, after)
     }
 }

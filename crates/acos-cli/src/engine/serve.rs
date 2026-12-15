@@ -2831,7 +2831,6 @@ fn launch_reply(
     if args.get("full").and_then(Value::as_bool).unwrap_or(false) {
         result["full_tree"] = json!(true);
     }
-    lean_launch_result(&mut result, verbose_requested(args).unwrap_or(false));
     // FB2: a window whose content never mounted is **not** a launch pass. The
     // placeholder label above was the evidence `acos_launch` used to publish as
     // `pass` / `first_frame` (feedback: launch `pass`, `first_frame`, 9 nodes,
@@ -2903,6 +2902,7 @@ fn launch_reply(
         .with_value_result(result)
         .with_capabilities(["apk.inspect", "lifecycle", "ui.frame", "ui.tree"]);
     }
+    lean_launch_result(&mut result, verbose_requested(args).unwrap_or(false));
     Envelope::pass(
         request_id,
         ProtocolBackend::AcosNative,
@@ -6046,8 +6046,19 @@ fn attached_modules(modules: &[Value]) -> (Vec<Value>, usize) {
     (attached, off)
 }
 
+fn launch_reply_can_compact(result: &Value) -> bool {
+    result
+        .pointer("/settle/settled")
+        .and_then(Value::as_bool)
+        != Some(false)
+        && result
+            .pointer("/first_frame/placeholder")
+            .and_then(Value::as_bool)
+            != Some(true)
+}
+
 fn lean_launch_result(result: &mut Value, verbose: bool) {
-    if verbose {
+    if verbose || !launch_reply_can_compact(result) {
         return;
     }
     let Some(object) = result.as_object_mut() else {
@@ -6085,7 +6096,12 @@ fn lean_launch_result(result: &mut Value, verbose: bool) {
 }
 
 fn lean_art_result(result: &mut Value, tool: &str, verbose: bool) {
-    if verbose {
+    if verbose
+        || result
+            .pointer("/settle/settled")
+            .and_then(Value::as_bool)
+            == Some(false)
+    {
         return;
     }
     let Some(object) = result.as_object_mut() else {
@@ -7701,6 +7717,364 @@ mod tests {
         assert!(hint.contains("input landed"), "{hint}");
         assert!(hint.contains("settle: \"content\""), "{hint}");
         assert!(hint.contains("acos_observe_tree"), "{hint}");
+    }
+
+    fn budget_tree() -> Value {
+        let nodes: Vec<Value> = (0..4)
+            .map(|i| {
+                json!({
+                    "id": format!("n{i}_dev.acos.fixtures.counter:id/id{i}"),
+                    "resource_id": format!("dev.acos.fixtures.counter:id/id{i}"),
+                    "class": "android.widget.Button",
+                    "text": format!("Control {i}"),
+                    "content_desc": "",
+                    "bounds": format!("[42,{}][1022,{}]", 300 + i * 120, 420 + i * 120),
+                    "clickable": true,
+                    "visible": true,
+                    "window": "main",
+                    "package": "dev.acos.fixtures.counter",
+                    "enabled": true,
+                    "focused": false,
+                    "password": false,
+                    "scrollable": false,
+                    "checked": false,
+                    "selected": false,
+                })
+            })
+            .collect();
+        json!({
+            "compact": true,
+            "complete": true,
+            "truncated": false,
+            "truncated_by": null,
+            "guest_truncated": false,
+            "max_nodes_truncated": false,
+            "max_nodes": 2000,
+            "node_count": 4,
+            "returned": 4,
+            "cursor": 0,
+            "next_cursor": null,
+            "windows": [],
+            "nodes": nodes,
+            "note": "compact view: visible text/content_desc nodes in reading order; full tree: /run/user/1000/acos/art-sessions/s_budget-0123456789abcdef/tree/1.json"
+        })
+    }
+
+    fn budget_settle() -> Value {
+        json!({
+            "mode": "strict",
+            "settled": true,
+            "bound": "strict-event",
+            "ack_ms": 5,
+            "first_change_ms": 120,
+            "frame_ms": 606,
+            "pixels_changed": true,
+            "state_changed": true,
+            "meaning": "mode=strict frames are event-settled; ack_ms is publish -> the gesture's own FINISHED, first_change_ms is publish -> the probe sample that differs from the pre-action tree, frame_ms is publish -> the bound C1 store",
+            "strict_rule": "event",
+        })
+    }
+
+    fn budget_timing() -> Value {
+        json!({
+            "total_ms": 806,
+            "note": "total_ms is the whole serve verb; the other fields are measured around the acos-art round trip and the host-side absorb",
+            "input": {
+                "absorb_ms": 0,
+                "ack_ms": 5,
+                "bound": "strict-event",
+                "first_change_ms": 120,
+                "frame_ms": 606,
+                "frame_seq_after": 4,
+                "frame_seq_before": 2,
+                "guest_command_ms": 805,
+                "host_recovery_ms": 0,
+                "how": "guest_command_ms is the whole tap/key/type_text round trip (guest delivery + its settle window + C1 capture); input_ack_ms is the guest's own delivery ack; absorb_ms is host PNG read + tree parse; settle_estimate_ms is the remainder",
+                "input_ack_ms": 5,
+                "mode": "strict",
+                "recovery_polls": 0,
+                "settle_estimate_ms": 800,
+                "settled": true,
+            }
+        })
+    }
+
+    fn budget_launch_result() -> Value {
+        let modules: Vec<Value> = (0..32)
+            .map(|i| {
+                json!({
+                    "id": if i == 0 { "core".to_string() } else { format!("module.{i}") },
+                    "profile": if i == 0 { "real" } else { "off" },
+                    "attach": "hot",
+                    "state": if i == 0 { "attached" } else { "off" },
+                    "fidelity": if i == 0 { "real" } else { "off" },
+                    "reason": "x".repeat(300),
+                    "details": {"services": 24, "note": "y".repeat(200)},
+                })
+            })
+            .collect();
+        let mut result = json!({
+            "session_id": "s_budget",
+            "session_token": "0123456789abcdef",
+            "launched": true,
+            "relaunch": false,
+            "reused_live_session": false,
+            "restarted_finished_task": false,
+            "data_preserved": false,
+            "replaced_guest": null,
+            "activity": "dev.acos.fixtures.counter/.MainActivity",
+            "apk": "/home/user/acos/fixtures/build/apps/counter.apk",
+            "artifacts_dir": "/run/user/1000/acos/art-sessions/s_budget-0123456789abcdef",
+            "stage_reached": "first_frame",
+            "isolation": "fresh-guest-process",
+            "tree": budget_tree(),
+        });
+        result["tree_shaped"] = json!(true);
+        result["tree_max_nodes"] = json!(2000);
+        result["tree_node_count"] = json!(4);
+        result["tree_truncated"] = json!(false);
+        result["tree_complete"] = json!(true);
+        result["tree_truncated_by"] = Value::Null;
+        result["tree_guest_truncated"] = json!(false);
+        result["tree_max_nodes_truncated"] = json!(false);
+        result["tree_path"] = json!("/run/user/1000/acos/art-sessions/s_budget-0123456789abcdef/tree/1.json");
+        result["tree_next_cursor"] = Value::Null;
+        result["events"] = json!([]);
+        result["boot_ms"] = json!(3);
+        result["ms_basis"] = json!("observed_at_ready");
+        result["stages"] = json!([
+            {"stage": "process", "ok": true, "status": "ok", "ms": 3},
+            {"stage": "activity_resumed", "ok": true, "status": "ok", "ms": 3},
+            {"stage": "first_frame", "ok": true, "status": "ok", "ms": 3}
+        ]);
+        result["provenance"] = json!({
+            "apk": {"path": "/home/user/acos/fixtures/build/apps/counter.apk",
+                    "sha256": "ab".repeat(32), "sha256_12": "abababababab", "size_bytes": 12756},
+            "engine": "art",
+            "fidelity": "art-reference",
+            "warnings": [],
+            "rule": "x".repeat(120),
+        });
+        result["animations"] = json!("on");
+        result["theme"] = json!("light");
+        result["insets"] = json!("carve");
+        result["modules"] = json!(modules);
+        result["extra_apks"] = json!([]);
+        result["boot_image"] = json!({"boot_image": "z".repeat(120), "cache": "hit"});
+        result["frame"] = json!({"frame_seq": 1, "md5": "", "captured_at": "2026-01-01T00:00:00Z",
+                                 "buffer_generation": 1, "frame_number": 1, "pixels": false,
+                                 "identity": "C1 buffer metadata (no pixel copy)"});
+        result["last_frame_seq"] = json!(1);
+        result["settle"] = budget_settle();
+        result["first_frame"] = json!({"traversals": 1, "waited_ms": 4, "event_waits": 0,
+                                       "settled": true, "bound": "strict-event", "nodes": 4,
+                                       "placeholder": false, "placeholder_suspect": false,
+                                       "budget_ms": 3000, "frame_seq": 1, "frame_number": 1,
+                                       "frames": 1, "frames_advanced": false,
+                                       "pixels_compared": false, "pixels_changed": false,
+                                       "window_ms": 3000, "window_spent": false});
+        result["timing"] = json!({"total_ms": 350, "note": "total_ms is the whole serve verb; the other fields are measured around the acos-art round trip and the host-side absorb"});
+        result["engine"] = json!("art");
+        result["engine_frozen"] = json!(false);
+        result["trust"] = json!("trusted");
+        result["evidence_label"] = json!("host-pixel");
+        result["evidence"] = json!({"frame": "host-observed", "tree": "guest-asserted",
+                                    "logs": "guest-asserted", "input_acks": "guest-asserted",
+                                    "state_change": "host-observed"});
+        result
+    }
+
+    fn budget_tap_result() -> Value {
+        let mut button = UiNode::new(
+            "n4_dev.acos.fixtures.counter:id/inc",
+            "android.widget.Button",
+            Bounds::new(42, 368, 273, 494),
+        )
+        .with_resource_id("dev.acos.fixtures.counter:id/inc")
+        .with_text("Increment");
+        button.clickable = true;
+        button.window = "main".into();
+        let target = acos_protocol::ui::tap_target_json(
+            Some(&json!({"id": "inc"})),
+            Some(&button),
+            None,
+            157,
+            431,
+        );
+        let changes = acos_protocol::TreeChanges::none(Default::default(), "Main").summary(0, 0);
+        json!({
+            "action": "tap",
+            "accepted": true,
+            "state_changed": true,
+            "handled": true,
+            "handled_evidence": {"source": "guest", "published": 2, "acked": 2, "unhandled": []},
+            "acks": [{"seq": 1, "handled": true, "latency_us": 5}],
+            "target": target,
+            "settle": budget_settle(),
+            "input_evidence": "`handled` is the app window's own finishInputEvent(handled) answer (guest-asserted, one ack per InputMessage); state_changed is the host's own strict pixel+tree comparison in strict mode, the content-signature comparison in content mode (icons/geometry animation excluded), and the guest's tree-change verdict in fast mode (a fast frame may be mid-animation)",
+            "changes": changes,
+            "timing": budget_timing(),
+            "session_id": "s_budget",
+            "animations": "on",
+            "theme": "light",
+            "insets": "carve",
+            "engine": "art",
+            "engine_frozen": false,
+            "trust": "trusted",
+            "evidence_label": "host-pixel",
+            "evidence": {"frame": "host-observed", "tree": "guest-asserted",
+                         "logs": "guest-asserted", "input_acks": "guest-asserted",
+                         "state_change": "host-observed"},
+            "modules_summary": {"attached": [{"id": "core", "profile": "real"}], "total": 32},
+            "extra_apks": [],
+            "frame": {"frame_seq": 4, "md5": "", "captured_at": "2026-01-01T00:00:00Z",
+                      "buffer_generation": 4, "frame_number": 4, "pixels": false,
+                      "identity": "C1 buffer metadata (no pixel copy)"},
+            "last_frame_seq": 4,
+        })
+    }
+
+    fn budget_observe_result() -> Value {
+        json!({
+            "package": "dev.acos.fixtures.counter",
+            "activity": "dev.acos.fixtures.counter/.MainActivity",
+            "display": {"w": 1080, "h": 2400},
+            "stage_reached": "first_frame",
+            "windows": 1,
+            "truncated": false,
+            "tree_complete": true,
+            "tree_truncated_by": null,
+            "tree_guest_truncated": false,
+            "tree_max_nodes_truncated": false,
+            "max_nodes": 2000,
+            "node_count": 4,
+            "tree": budget_tree(),
+            "tree_shaped": true,
+            "tree_path": "/run/user/1000/acos/art-sessions/s_budget-0123456789abcdef/tree/1.json",
+            "tree_next_cursor": null,
+            "settle": budget_settle(),
+            "timing": {"total_ms": 180, "note": "x".repeat(120), "read": {"traverse_ms": 40}},
+            "session_id": "s_budget",
+            "animations": "on",
+            "theme": "light",
+            "insets": "carve",
+            "engine": "art",
+            "engine_frozen": false,
+            "trust": "trusted",
+            "evidence_label": "guest-asserted",
+            "evidence": {"frame": "host-observed", "tree": "guest-asserted",
+                         "logs": "guest-asserted", "input_acks": "guest-asserted",
+                         "state_change": "host-observed"},
+            "modules_summary": {"attached": [{"id": "core", "profile": "real"}], "total": 32},
+            "extra_apks": [],
+            "frame": {"frame_seq": 1, "md5": "", "captured_at": "2026-01-01T00:00:00Z",
+                      "buffer_generation": 1, "frame_number": 1, "pixels": false,
+                      "identity": "C1 buffer metadata (no pixel copy)"},
+            "last_frame_seq": 1,
+        })
+    }
+
+    fn envelope_bytes(result: Value) -> usize {
+        let envelope = Envelope::pass(
+            "req_budget",
+            ProtocolBackend::AcosNative,
+            Fidelity::ArtReference,
+            Metrics::wall_ms(1),
+        )
+        .with_session_id("s_budget".to_string())
+        .with_value_result(result);
+        serde_json::to_string(&envelope).unwrap().len()
+    }
+
+    #[test]
+    fn default_launch_observe_and_tap_envelopes_fit_the_byte_budgets() {
+        let mut launch = budget_launch_result();
+        lean_launch_result(&mut launch, false);
+        let launch_bytes = envelope_bytes(launch);
+        assert!(
+            launch_bytes < 4096,
+            "default counter-shaped launch envelope is {launch_bytes} bytes"
+        );
+
+        let mut observe = budget_observe_result();
+        lean_art_result(&mut observe, "acos_observe_tree", false);
+        let observe_bytes = envelope_bytes(observe);
+        assert!(
+            observe_bytes < 8192,
+            "default counter-shaped observe_tree envelope is {observe_bytes} bytes"
+        );
+
+        let mut tap = budget_tap_result();
+        lean_art_result(&mut tap, "acos_tap", false);
+        let tap_bytes = envelope_bytes(tap);
+        assert!(
+            tap_bytes < 6144,
+            "default counter-shaped tap envelope is {tap_bytes} bytes"
+        );
+    }
+
+    #[test]
+    fn unsettled_observe_keeps_the_full_settle_diagnostics() {
+        let mut result = budget_observe_result();
+        result["settle"] = json!({
+            "mode": "strict",
+            "settled": false,
+            "bound": "timeout",
+            "reason": "newer-store",
+            "pending": {"views": 2, "messages": 1},
+            "stall_pending_ms": 442,
+            "stale_samples": [{"seq": 1, "age_ms": 900}],
+            "anim_callbacks": 3,
+            "meaning": "strict settle could not prove a quiet window",
+            "waited_ms": 3000,
+        });
+        lean_art_result(&mut result, "acos_observe_tree", false);
+        assert_eq!(result["settle"]["settled"], json!(false));
+        assert_eq!(result["settle"]["reason"], json!("newer-store"));
+        assert!(result["settle"]["meaning"].is_string());
+        assert!(result["settle"]["pending"].is_object());
+        assert_eq!(result["settle"]["stall_pending_ms"], json!(442));
+        assert!(result["settle"]["stale_samples"].is_array());
+        assert_eq!(result["settle"]["anim_callbacks"], json!(3));
+        assert!(result["settle"]["waited_ms"].is_number());
+    }
+
+    #[test]
+    fn unsettled_and_placeholder_launches_keep_full_failure_diagnostics() {
+        let mut unsettled = budget_launch_result();
+        unsettled["settle"] = json!({
+            "mode": "strict",
+            "settled": false,
+            "bound": "timeout",
+            "reason": "newer-store",
+            "meaning": "strict settle could not prove a quiet window",
+            "pending": {"views": 2},
+            "stall_pending_ms": 442,
+            "stale_samples": [{"seq": 1}],
+            "anim_callbacks": 3,
+        });
+        unsettled["first_frame"]["settled"] = json!(false);
+        lean_launch_result(&mut unsettled, false);
+        assert_eq!(unsettled["modules"].as_array().unwrap().len(), 32);
+        assert!(unsettled.get("modules_off").is_none());
+        assert!(unsettled.get("boot_image").is_some());
+        assert!(unsettled.get("evidence").is_some());
+        assert!(unsettled["settle"]["meaning"].is_string());
+        assert!(unsettled["settle"]["pending"].is_object());
+        assert_eq!(unsettled["settle"]["stall_pending_ms"], json!(442));
+        assert!(unsettled["settle"]["stale_samples"].is_array());
+        assert_eq!(unsettled["settle"]["anim_callbacks"], json!(3));
+        assert_eq!(unsettled["first_frame"]["window_ms"], json!(3000));
+
+        let mut placeholder = budget_launch_result();
+        placeholder["first_frame"]["placeholder"] = json!(true);
+        placeholder["settle"]["settled"] = json!(true);
+        lean_launch_result(&mut placeholder, false);
+        assert_eq!(placeholder["modules"].as_array().unwrap().len(), 32);
+        assert!(placeholder.get("modules_off").is_none());
+        assert!(placeholder.get("boot_image").is_some());
+        assert!(placeholder["first_frame"]["placeholder"].is_boolean());
+        assert!(placeholder["settle"]["meaning"].is_string());
     }
 
     #[test]
