@@ -11630,6 +11630,7 @@ fn interactive_serve(
                 // v0.3.0 M8 regression. See `unhandled_entry_fnv` below for where
                 // the value is taken now and why moving it changes nothing.
                 let is_home_key = cmd == "key" && key_code == Some(3);
+                let mut no_focused_editor = false;
                 let injected = if is_home_key {
                     match control.submit(
                         serde_json::json!({"cmd": "services", "op": "launch_home"}),
@@ -11709,8 +11710,28 @@ fn interactive_serve(
                                             ],
                                         },
                                     ),
-                                    GuestCommitResult::NoFocusedEditor { focus_class, error }
-                                    | GuestCommitResult::Rejected { focus_class, error } => {
+                                    GuestCommitResult::NoFocusedEditor { focus_class, error } => {
+                                        no_focused_editor = true;
+                                        if text.is_ascii() {
+                                            live.input.type_text(text, ack_wait)
+                                        } else {
+                                            let suffix = focus_class
+                                                .map(|cls| format!(" (focused={cls})"))
+                                                .unwrap_or_default();
+                                            let reply = serde_json::json!({
+                                                "ok": false,
+                                                "cmd": cmd,
+                                                "code": "INPUT_UNAVAILABLE",
+                                                "error": format!(
+                                                    "InputConnection.commitText failed for non-ASCII text{suffix}: {error}"
+                                                ),
+                                            });
+                                            protocol_write(&reply);
+                                            evidence.push(reply);
+                                            continue;
+                                        }
+                                    }
+                                    GuestCommitResult::Rejected { focus_class, error } => {
                                         if text.is_ascii() {
                                             live.input.type_text(text, ack_wait)
                                         } else {
@@ -12000,6 +12021,7 @@ fn interactive_serve(
                                 })).collect::<Vec<_>>(),
                                 "token": format!("{:#x}", injected.token.0),
                                 "window_removed": window_removed,
+                                "no_focused_editor": no_focused_editor,
                             },
                             "settle": settle_timing.to_json(false, ack_ms),
                         });
@@ -12053,6 +12075,7 @@ fn interactive_serve(
                             })).collect::<Vec<_>>(),
                             "token": format!("{:#x}", injected.token.0),
                             "window_removed": window_removed,
+                            "no_focused_editor": no_focused_editor,
                         }),
                     );
                     let mut settle_json = settle_timing.to_json(false, ack_ms);
@@ -12122,6 +12145,7 @@ fn interactive_serve(
                                 })).collect::<Vec<_>>(),
                                 "token": format!("{:#x}", injected.token.0),
                                 "window_removed": window_removed,
+                                "no_focused_editor": no_focused_editor,
                                 "new_buffer_generation": g1,
                                 "new_probe_seq": p1,
                             },
@@ -12199,6 +12223,7 @@ fn interactive_serve(
                         })).collect::<Vec<_>>(),
                         "token": format!("{:#x}", injected.token.0),
                         "window_removed": window_removed,
+                        "no_focused_editor": no_focused_editor,
                         "new_buffer_generation": g1,
                         "new_probe_seq": p1,
                     }),

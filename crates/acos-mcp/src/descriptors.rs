@@ -908,10 +908,13 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              as the tree shows it (the focused node). The typed text is echoed only for a focused non-password field; \
              otherwise it is masked (`target.text_masked = true`, `chars` only, `reason`): a \
              password field, `mask: true`, or an unknown target (the tree names no focused field \
-             -- nothing is guessed). Common errors: UNSUPPORTED_BACKEND when a character cannot be \
-             represented on the key-event fallback, TIMEOUT when the screen never settles. Composing text and IME \
-             actions are not modelled. Returns `changes` (the settled tree diff of the typing) \
-             by default; `diff:false` turns it off.",
+             -- nothing is guessed). When the tree names no focused field and every key ack is \
+             unhandled, the call fails INPUT_NOT_HANDLED with `details.acks`, `details.focused_node: \
+             null` and a hint to tap the field first instead of passing with nothing typed. Common \
+             errors: INPUT_NOT_HANDLED (no focused field), UNSUPPORTED_BACKEND when a character \
+             cannot be represented on the key-event fallback, TIMEOUT when the screen never settles. \
+             Composing text and IME actions are not modelled. Returns `changes` (the settled tree \
+             diff of the typing) by default; `diff:false` turns it off.",
             with_base(json!({
                 "diff": {
                     "type": "boolean",
