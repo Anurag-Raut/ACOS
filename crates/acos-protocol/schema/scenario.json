@@ -92,6 +92,7 @@
       ]
     },
     "CaptureStep": {
+      "additionalProperties": false,
       "description": "`capture`.",
       "properties": {
         "format": {
@@ -111,6 +112,26 @@
         "name": {
           "description": "Artifact name (`frames/<seq>.png` is always written; this names the step).",
           "type": "string"
+        },
+        "settle": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StepSettle"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Settle rule for the capture's observation (`strict` default, `content` opt-in)."
+        },
+        "settle_timeout_ms": {
+          "description": "P12b: settle deadline for the capture observation (milliseconds).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [
@@ -893,6 +914,78 @@
       "required": [
         "patterns"
       ],
+      "type": "object"
+    },
+    "LongPressStep": {
+      "additionalProperties": false,
+      "description": "`long_press`.",
+      "properties": {
+        "duration_ms": {
+          "default": 600,
+          "description": "Hold duration in milliseconds (default 600).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "expect_change": {
+          "description": "SE1: fail the step when the settled frame's pixels are unchanged.",
+          "type": "boolean"
+        },
+        "expect_handled": {
+          "description": "REL3H2: `true` fails the step with `INPUT_NOT_HANDLED` when nothing consumed the gesture; `false` silences the `INPUT_UNHANDLED` warning.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "selector": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Selector"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Target selector."
+        },
+        "settle": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StepSettle"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Settle rule for this input (`strict` default, `fast`/`content` opt-in)."
+        },
+        "settle_timeout_ms": {
+          "description": "P12b: strict/fast settle deadline for this long press (milliseconds).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "x": {
+          "description": "Explicit x.",
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "y": {
+          "description": "Explicit y.",
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
       "type": "object"
     },
     "NetworkRule": {
@@ -1858,6 +1951,17 @@
             }
           ],
           "description": "Launch the app."
+        },
+        "long_press": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/LongPressStep"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Long-press a selector or point."
         },
         "requires_services": {
           "description": "ADR-0029 item 4/5: module ids this step needs attached (`feedback.vibrator`).\n\nA step whose module is `off` is `unsupported`, never `pass`: the executor refuses to run an assertion against behaviour the session does not have.",

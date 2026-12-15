@@ -416,6 +416,12 @@ impl SessionBackend for FakeSession {
         }
     }
 
+    fn long_press(&mut self, x: i32, y: i32, duration_ms: u64) -> Result<(), BackendError> {
+        self.record(&format!("long_press({x},{y},{duration_ms})"));
+        self.publish(self.seq);
+        Ok(())
+    }
+
     fn tap_text(&mut self, text: &str) -> Result<(), BackendError> {
         self.record(&format!("tap_text({text})"));
         if self.fault == Fault::StaleTap {

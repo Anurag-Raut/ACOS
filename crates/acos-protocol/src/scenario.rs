@@ -131,6 +131,9 @@ pub struct Step {
     /// Tap a selector or point.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tap: Option<TapStep>,
+    /// Long-press a selector or point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_press: Option<LongPressStep>,
     /// Swipe/scroll the screen with a real touch gesture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swipe: Option<SwipeStep>,
@@ -259,6 +262,8 @@ pub enum StepRef<'a> {
     Wait(&'a WaitStep),
     /// See [`Step::tap`].
     Tap(&'a TapStep),
+    /// See [`Step::long_press`].
+    LongPress(&'a LongPressStep),
     /// See [`Step::swipe`].
     Swipe(&'a SwipeStep),
     /// See [`Step::scroll_until`].
@@ -325,6 +330,7 @@ impl StepRef<'_> {
             StepRef::WaitFor(_) => "wait_for",
             StepRef::Wait(_) => "wait",
             StepRef::Tap(_) => "tap",
+            StepRef::LongPress(_) => "long_press",
             StepRef::Swipe(_) => "swipe",
             StepRef::ScrollUntil(_) => "scroll_until",
             StepRef::Type(_) => "type",
@@ -365,6 +371,7 @@ impl Step {
             self.wait_for.is_some(),
             self.wait.is_some(),
             self.tap.is_some(),
+            self.long_press.is_some(),
             self.swipe.is_some(),
             self.scroll_until.is_some(),
             self.r#type.is_some(),
@@ -412,6 +419,9 @@ impl Step {
         }
         if self.tap.is_some() {
             return self.tap.as_ref().map(StepRef::Tap);
+        }
+        if self.long_press.is_some() {
+            return self.long_press.as_ref().map(StepRef::LongPress);
         }
         if self.swipe.is_some() {
             return self.swipe.as_ref().map(StepRef::Swipe);
@@ -718,6 +728,41 @@ pub struct TapStep {
     pub expect_handled: Option<bool>,
 }
 
+/// `long_press`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LongPressStep {
+    /// Target selector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<Selector>,
+    /// Explicit x.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<i32>,
+    /// Explicit y.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<i32>,
+    /// Hold duration in milliseconds (default 600).
+    #[serde(default = "default_long_press_ms")]
+    pub duration_ms: u64,
+    /// P12b: strict/fast settle deadline for this long press (milliseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle_timeout_ms: Option<u64>,
+    /// Settle rule for this input (`strict` default, `fast`/`content` opt-in).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle: Option<StepSettle>,
+    /// SE1: fail the step when the settled frame's pixels are unchanged.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub expect_change: bool,
+    /// REL3H2: `true` fails the step with `INPUT_NOT_HANDLED` when nothing
+    /// consumed the gesture; `false` silences the `INPUT_UNHANDLED` warning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_handled: Option<bool>,
+}
+
+const fn default_long_press_ms() -> u64 {
+    600
+}
+
 /// The direction of a swipe gesture (the direction the **finger** travels).
 ///
 /// `up` moves the finger toward the top of the screen, so the content scrolls
@@ -905,6 +950,7 @@ pub struct RotateStep {
 
 /// `capture`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CaptureStep {
     /// Artifact name (`frames/<seq>.png` is always written; this names the step).
     pub name: String,
@@ -914,6 +960,12 @@ pub struct CaptureStep {
     /// Require a fresh frame.
     #[serde(default = "default_true")]
     pub fresh: bool,
+    /// Settle rule for the capture's observation (`strict` default, `content` opt-in).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle: Option<StepSettle>,
+    /// P12b: settle deadline for the capture observation (milliseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle_timeout_ms: Option<u64>,
 }
 
 /// `reset`.
@@ -2393,6 +2445,29 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                 );
                 validate_expect_change(&mut v, &path, tap.expect_change, tap.settle);
             }
+            StepRef::LongPress(press) => {
+                if press.selector.is_none() && (press.x.is_none() || press.y.is_none()) {
+                    v.push(&path, "needs `selector` or both `x` and `y`");
+                }
+                if press.selector.is_some() && (press.x.is_some() || press.y.is_some()) {
+                    v.push(&path, "accepts `selector` or `x`/`y`, not both");
+                }
+                if let Some(selector) = &press.selector {
+                    validate_selector(&mut v, &path, selector, "selector");
+                }
+                if press.duration_ms == 0 || press.duration_ms > 30_000 {
+                    v.push(
+                        format!("{path}.duration_ms"),
+                        "duration_ms must be in 1..=30000",
+                    );
+                }
+                validate_timeout(
+                    &mut v,
+                    &format!("{path}.settle_timeout_ms"),
+                    press.settle_timeout_ms,
+                );
+                validate_expect_change(&mut v, &path, Some(press.expect_change), press.settle);
+            }
             StepRef::Swipe(swipe) => {
                 validate_swipe_geometry(
                     &mut v,
@@ -2638,6 +2713,19 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                             "capture name {:?} is also used by step {previous}; artifacts stay unique by frame seq",
                             capture.name
                         ),
+                    );
+                }
+                validate_timeout(
+                    &mut v,
+                    &format!("{path}.settle_timeout_ms"),
+                    capture.settle_timeout_ms,
+                );
+                if matches!(capture.settle, Some(StepSettle::Fast)) {
+                    v.push(
+                        format!("{path}.settle"),
+                        "`settle: fast` is navigation-only and cannot back a capture: use \
+                         `settle: strict` (event/pixel settle) or `settle: content` \
+                         (content-stable; the pixels may still be animating)",
                     );
                 }
             }
@@ -3872,6 +3960,8 @@ steps:
   - tap: {selector: {id: inc}, settle_timeout_ms: 0}
   - type: {text: "1", settle_timeout_ms: 0}
   - key: {key: enter, settle_timeout_ms: 0}
+  - long_press: {x: 1, y: 2, settle_timeout_ms: 0}
+  - capture: {name: shot, settle_timeout_ms: 0}
   - reset: {scope: all, settle_timeout_ms: 0}
 "#;
         let scenario = Scenario::from_yaml_str_unvalidated(yaml).expect("parses");
@@ -3881,7 +3971,9 @@ steps:
             "steps[1].tap.settle_timeout_ms",
             "steps[2].type.settle_timeout_ms",
             "steps[3].key.settle_timeout_ms",
-            "steps[4].reset.settle_timeout_ms",
+            "steps[4].long_press.settle_timeout_ms",
+            "steps[5].capture.settle_timeout_ms",
+            "steps[6].reset.settle_timeout_ms",
         ] {
             assert!(
                 validation.errors.iter().any(|error| error.path == path),
@@ -3889,5 +3981,108 @@ steps:
                 validation.errors
             );
         }
+    }
+
+    #[test]
+    fn capture_settle_and_long_press_parse_and_validate() {
+        let yaml = r#"
+version: 1
+name: capture-settle
+app: fixtures/build/apps/settle-lab.apk
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+steps:
+  - launch: {activity: .MainActivity}
+  - capture: {name: shot, format: png, fresh: true, settle: content, settle_timeout_ms: 5000}
+  - long_press: {selector: {id: longclick}, duration_ms: 700, settle: content}
+  - long_press: {x: 100, y: 200}
+"#;
+        let scenario = Scenario::from_yaml_str(yaml).expect("parses");
+        assert!(scenario.validate().is_ok(), "{:?}", scenario.validate());
+        assert_eq!(scenario.steps[1].kind(), "capture");
+        assert_eq!(scenario.steps[2].kind(), "long_press");
+        let capture = scenario.steps[1].capture.as_ref().expect("capture");
+        assert_eq!(capture.settle, Some(StepSettle::Content));
+        assert_eq!(capture.settle_timeout_ms, Some(5000));
+        let press = scenario.steps[2].long_press.as_ref().expect("long_press");
+        assert_eq!(press.duration_ms, 700);
+        assert_eq!(press.settle, Some(StepSettle::Content));
+        assert_eq!(
+            scenario.steps[3]
+                .long_press
+                .as_ref()
+                .expect("long_press")
+                .duration_ms,
+            600
+        );
+
+        let bad_capture = "version: 1\nname: x\napp: y\nisolation: process\ndisplay: {mode: offscreen, width: 8, height: 8, density_dpi: 420}\nsteps:\n  - capture: {name: shot, settle: fast}\n";
+        let parsed = Scenario::from_yaml_str_unvalidated(bad_capture).expect("parses");
+        let validation = parsed.validate();
+        assert!(
+            validation
+                .errors
+                .iter()
+                .any(|error| error.path == "steps[0].capture.settle"),
+            "{:?}",
+            validation.errors
+        );
+
+        let unknown_capture = "version: 1\nname: x\napp: y\nisolation: process\ndisplay: {mode: offscreen, width: 8, height: 8, density_dpi: 420}\nsteps:\n  - capture: {name: shot, settle: bogus}\n";
+        let error = Scenario::from_yaml_str(unknown_capture).expect_err("unknown settle mode");
+        assert!(error
+            .errors
+            .iter()
+            .any(|error| error.code == ErrorCode::InvalidScenario));
+
+        for (kind, body) in [
+            ("capture", "{name: shot, frame_typo: true}"),
+            ("long_press", "{x: 1, y: 2, typo: true}"),
+        ] {
+            let yaml = format!("version: 1\nname: x\napp: y\nisolation: process\ndisplay: {{mode: offscreen, width: 8, height: 8, density_dpi: 420}}\nsteps:\n  - {kind}: {body}\n");
+            let error = Scenario::from_yaml_str(&yaml)
+                .expect_err("unknown fields on capture/long_press must be rejected");
+            assert!(error
+                .errors
+                .iter()
+                .any(|error| error.code == ErrorCode::InvalidScenario));
+        }
+
+        for (body, expected_path) in [
+            ("{}", "steps[0].long_press"),
+            ("{selector: {id: a}, x: 1, y: 2}", "steps[0].long_press"),
+            ("{selector: {id: a}, duration_ms: 0}", "steps[0].long_press.duration_ms"),
+            ("{selector: {id: a}, duration_ms: 30001}", "steps[0].long_press.duration_ms"),
+        ] {
+            let yaml = format!("version: 1\nname: x\napp: y\nisolation: process\ndisplay: {{mode: offscreen, width: 8, height: 8, density_dpi: 420}}\nsteps:\n  - long_press: {body}\n");
+            let scenario = Scenario::from_yaml_str_unvalidated(&yaml).expect("parses");
+            let validation = scenario.validate();
+            assert!(
+                validation.errors.iter().any(|error| error.path == expected_path),
+                "long_press {body}: expected {expected_path} in {:?}",
+                validation.errors
+            );
+        }
+
+        let both = Action::LongPress {
+            selector: Some(Selector::by_id("a")),
+            x: Some(1),
+            y: Some(2),
+            duration_ms: 600,
+        };
+        assert!(both
+            .validation_errors()
+            .iter()
+            .any(|error| error.contains("not both")));
+        let too_long = Action::LongPress {
+            selector: Some(Selector::by_id("a")),
+            x: None,
+            y: None,
+            duration_ms: 30001,
+        };
+        assert!(too_long
+            .validation_errors()
+            .iter()
+            .any(|error| error.contains("1..=30000")));
     }
 }
