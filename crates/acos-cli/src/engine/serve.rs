@@ -790,6 +790,16 @@ impl ServeEngine {
             self.default_engine
         });
         if engine == Engine::RustVm {
+            if args.get("theme").is_some() {
+                return art_failure(
+                    request_id,
+                    Some(id),
+                    Trust::Trusted,
+                    ErrorCode::UnsupportedBackend,
+                    "theme requires the ART engine",
+                    json!({"capability": "theme", "requested_engine": ENGINE_RUST_VM}),
+                );
+            }
             // Explicit Rust VM request (or a native-child APK): the legacy
             // route is frozen, and every reply is labelled with the engine that
             // actually ran.
@@ -891,6 +901,23 @@ impl ServeEngine {
                         ErrorCode::InvalidArgument,
                         format!("insets must be \"carve\" or \"report\" (got {value:?})"),
                         json!({"field": "insets"}),
+                    )
+                }
+            },
+        };
+        let theme: &'static str = match args.get("theme").and_then(Value::as_str) {
+            None => "light",
+            Some(value) => match value.trim().to_ascii_lowercase().as_str() {
+                "light" => "light",
+                "dark" => "dark",
+                other => {
+                    return art_failure(
+                        request_id,
+                        Some(id),
+                        trust,
+                        ErrorCode::InvalidArgument,
+                        format!("theme must be \"light\" or \"dark\" (got {other:?})"),
+                        json!({"field": "theme"}),
                     )
                 }
             },
@@ -1131,6 +1158,26 @@ impl ServeEngine {
                          acos_launch with the new choice.",
                     );
                 }
+                if args.get("theme").is_some() && session.theme() != theme {
+                    return with_hint(
+                        art_failure(
+                            request_id,
+                            Some(id),
+                            held.trust,
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "session `{id}` runs with theme:{} and a live launch cannot \
+                                 change it",
+                                session.theme()
+                            ),
+                            json!({
+                                "held_theme": session.theme(),
+                                "requested_theme": theme,
+                            }),
+                        ),
+                        "theme is launch-time on acos_launch: use acos_service_ctl {module: \"ui\", op: \"set_theme\", args: {\"theme\": \"dark\"|\"light\"}} for a live change, or acos_destroy then acos_launch.",
+                    );
+                }
                 session.set_settle_timeout(settle_timeout_ms);
                 session.liveness().map(|exit| {
                     let discarded = session.invalidate_frame();
@@ -1281,6 +1328,7 @@ impl ServeEngine {
             &artifacts,
             animations,
             insets,
+            theme,
             idle_kill_seconds,
             Some(Arc::clone(&self.zygote)),
             // NET3: the relay session takes this session's id, so `acos_net`
@@ -2692,7 +2740,14 @@ fn launch_reply(
     // so the launch reply is unchanged byte for byte.
     merge_zygote_fields(&mut result, session);
     result["animations"] = json!(session.animations());
+    result["theme"] = json!(session.theme());
     result["insets"] = json!(session.insets());
+    if session.webview_attached() && session.theme() == "dark" {
+        result["webview_css_color_scheme"] = json!("unchanged");
+        result["fidelity_note"] = json!(
+            "WebView CSS prefers-color-scheme is not changed by ACOS theme control: the host-shared Chromium broker has no theme channel; pages using prefers-color-scheme keep the broker default. Android framework resources (-night) and uiMode are changed."
+        );
+    }
     // ADR-0029 item 4: the attached modules and their fidelity, as the
     // launcher's ready line reported them.
     result["modules"] = json!(session.modules());
@@ -3001,6 +3056,7 @@ fn screenshot_request(args: &Value) -> Result<ScreenshotRequest, BackendError> {
             Ok(ScreenshotRequest::None)
         }
         Some(Value::String(path)) if !path.trim().is_empty() => {
+            let path = screenshot_path(path)?;
             Ok(ScreenshotRequest::Path(PathBuf::from(path)))
         }
         Some(other) => Err(BackendError::Error {
@@ -3011,6 +3067,39 @@ fn screenshot_request(args: &Value) -> Result<ScreenshotRequest, BackendError> {
             ),
         }),
     }
+}
+
+fn screenshot_path(raw: &str) -> Result<&str, BackendError> {
+    let trimmed = raw.trim();
+    let Some(first) = trimmed.chars().next() else {
+        return Err(BackendError::Error {
+            code: ErrorCode::InvalidArgument,
+            detail: "`screenshot` path must not be empty".to_string(),
+        });
+    };
+    if first == '"' || first == '\'' {
+        if trimmed.len() < 2 || trimmed.chars().last() != Some(first) {
+            return Err(BackendError::Error {
+                code: ErrorCode::InvalidArgument,
+                detail: "`screenshot` path has an unbalanced surrounding quote".to_string(),
+            });
+        }
+        let inner = &trimmed[first.len_utf8()..trimmed.len() - first.len_utf8()];
+        if inner.trim().is_empty() {
+            return Err(BackendError::Error {
+                code: ErrorCode::InvalidArgument,
+                detail: "`screenshot` path must not be empty".to_string(),
+            });
+        }
+        return Ok(inner);
+    }
+    if matches!(trimmed.chars().last(), Some('"') | Some('\'')) {
+        return Err(BackendError::Error {
+            code: ErrorCode::InvalidArgument,
+            detail: "`screenshot` path has an unbalanced surrounding quote".to_string(),
+        });
+    }
+    Ok(trimmed)
 }
 
 /// `png: true` is the documented shorthand for "write this frame's PNG"
@@ -4862,6 +4951,7 @@ fn logs(
         "stage_reached": "first_frame",
         "total": total,
         "count": matched,
+        "matched": matched,
         "collapsed": 0,
         "filter": view.filter,
         "logs": view.lines,
@@ -5155,6 +5245,7 @@ fn dead_logs(
         "live": false,
         "total": total,
         "count": matched,
+        "matched": matched,
         "collapsed": 0,
         "filter": view.filter,
         "logs": view.lines,
@@ -5358,12 +5449,13 @@ fn status_value(session: &ArtSession) -> Value {
         "live": true,
         "mode": "live",
         "animations": session.animations(),
+        "theme": session.theme(),
         "insets": session.insets(),
         "extra_apks": extra_apks_json(session.extra_apks()),
         "capabilities": {
             "tree": true, "screenshot": true, "tap": true, "tap_text": true,
             "type_text": true, "key": true, "reset": true, "logs": true,
-            "assert": true, "swipe": true, "environment": false,
+            "assert": true, "swipe": true, "environment": true,
         },
         "unsupported": [],
     });
@@ -7495,6 +7587,21 @@ mod tests {
         assert!(tmp_dest.is_file(), "temp dir destination should succeed");
         let _ = std::fs::remove_dir_all(tmp_dest.parent().unwrap());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_screenshot_path_strips_one_level_of_literal_quotes() {
+        assert_eq!(screenshot_path("\"quoted.png\"").unwrap(), "quoted.png");
+        assert_eq!(screenshot_path(" 'quoted.png' ").unwrap(), "quoted.png");
+        assert_eq!(screenshot_path("relshot.png").unwrap(), "relshot.png");
+        assert_eq!(screenshot_path("\"\"x.png\"\"").unwrap(), "\"x.png\"");
+        assert!(screenshot_path("\"unbalanced.png").is_err());
+        assert!(screenshot_path("unbalanced.png\"").is_err());
+        assert!(screenshot_path("\"\"").is_err());
+        match screenshot_request(&json!({"screenshot": "\"quoted.png\""})).unwrap() {
+            ScreenshotRequest::Path(path) => assert_eq!(path, PathBuf::from("quoted.png")),
+            other => panic!("expected a path request, got {other:?}"),
+        }
     }
 
     /// FB2c item 5: the screenshot destination is caller input, so it is confined

@@ -308,7 +308,8 @@ build_apk native-hostile "$HOSTILE_JNI_WORK:lib"
 for app in counter tree-cap widget-gallery todo-list multi-activity two-activity finish-start form-validation settle-lab \
            thread-heavy svg-viewbox offscreen-pager looper-wake sensor-probe \
            notif-perm-probe permissioncontroller perm-probe systemui \
-           launcher settings settings-probe launch-extras-probe jobs-probe crash-button; do
+           launcher settings settings-probe launch-extras-probe jobs-probe crash-button \
+           theme-probe theme-config-probe; do
     build_apk "$app"
 done
 

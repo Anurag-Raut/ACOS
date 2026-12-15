@@ -92,10 +92,6 @@ fn daemon_base(session: &str) -> Value {
     json!({"request_id": new_request_id(), "session_id": session})
 }
 
-fn emit_daemon_call(client: DaemonClient, tool: &str, args: &Value, json: bool) -> ExitCode {
-    emit_daemon_call_with(client, tool, args, json, None)
-}
-
 fn emit_daemon_call_with(
     mut client: DaemonClient,
     tool: &str,
@@ -119,8 +115,17 @@ fn emit_daemon_call_with(
 
 /// Use a daemon that is already running. Top-level commands never auto-start.
 fn call_running_daemon(tool: &str, args: &Value, json: bool) -> Option<ExitCode> {
+    call_running_daemon_with(tool, args, json, None)
+}
+
+fn call_running_daemon_with(
+    tool: &str,
+    args: &Value,
+    json: bool,
+    text: Option<ResultText>,
+) -> Option<ExitCode> {
     let client = serve::try_daemon()?;
-    Some(emit_daemon_call(client, tool, args, json))
+    Some(emit_daemon_call_with(client, tool, args, json, text))
 }
 
 /// Use the daemon, starting one detached if needed (`acos session …`).
@@ -818,7 +823,12 @@ pub fn logs(args: LogsArgs) -> ExitCode {
             "tag": args.tag,
             "min_priority": args.min_priority,
         });
-        if let Some(code) = call_running_daemon("acos_logs", &daemon_args, args.json) {
+        if let Some(code) = call_running_daemon_with(
+            "acos_logs",
+            &daemon_args,
+            args.json,
+            Some(session_logs_text),
+        ) {
             return code;
         }
     }
@@ -879,6 +889,7 @@ pub fn logs(args: LogsArgs) -> ExitCode {
                 "stage_reached": stage_reached,
                 "total": lines.len(),
                 "count": records.len(),
+                "matched": records.len(),
                 "collapsed": collapsed,
                 "filter": {
                     "min_priority": args.min_priority.clone().unwrap_or_else(|| "W".to_string()),
@@ -895,7 +906,30 @@ pub fn logs(args: LogsArgs) -> ExitCode {
         }
         Err(err) => session_error_envelope(&request_id, &err),
     };
-    emit(&envelope, args.json)
+    emit_with_text(&envelope, args.json, Some(session_logs_text))
+}
+
+fn session_logs_text(envelope: &Envelope) -> String {
+    let Some(result) = envelope.result() else {
+        return String::new();
+    };
+    let matched = result
+        .get("matched")
+        .and_then(Value::as_u64)
+        .or_else(|| result.get("count").and_then(Value::as_u64))
+        .unwrap_or(0);
+    let total = result.get("total").and_then(Value::as_u64).unwrap_or(0);
+    let mut out = String::new();
+    if let Some(logs) = result.get("logs").and_then(Value::as_array) {
+        for record in logs {
+            if let Some(line) = record.get("line").and_then(Value::as_str) {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    out.push_str(&format!("{matched} records matched (total {total})\n"));
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1739,7 +1773,12 @@ fn session_logs(args: SessionCmdArgs) -> ExitCode {
         "tag": args.tag,
         "min_priority": args.min_priority,
     });
-    if let Some(code) = call_ensure_daemon("acos_logs", &daemon_args, args.json) {
+    if let Some(code) = call_ensure_daemon_with(
+        "acos_logs",
+        &daemon_args,
+        args.json,
+        Some(session_logs_text),
+    ) {
         return code;
     }
     logs(LogsArgs {
@@ -2298,5 +2337,16 @@ mod tests {
         assert!(full_text.0.contains("--full"));
         assert!(observe_flag_conflict(false, true, true, false).is_none());
         assert!(observe_flag_conflict(false, true, false, true).is_none());
+    }
+
+    #[test]
+    fn logs_text_reports_zero_records_when_the_filter_matches_nothing() {
+        let envelope = pass_with(json!({
+            "total": 40,
+            "count": 0,
+            "matched": 0,
+            "logs": [],
+        }));
+        assert_eq!(session_logs_text(&envelope), "0 records matched (total 40)\n");
     }
 }
