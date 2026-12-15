@@ -38,9 +38,14 @@ pub fn verify_with_clock(
         Ok(text) => Some(text),
         Err(_) => None,
     };
+    let override_app = request
+        .apk
+        .as_deref()
+        .map(|path| acos_protocol::provenance::absolute(Path::new(path)))
+        .map(|path| path.display().to_string());
     let parsed = match scenario_text.as_deref() {
-        Some(text) => Scenario::from_yaml_str(text),
-        None => Scenario::load(Path::new(&request.scenario)),
+        Some(text) => Scenario::from_yaml_str_with_apk(text, override_app.as_deref()),
+        None => Scenario::load_with_apk(Path::new(&request.scenario), override_app.as_deref()),
     };
     let scenario = match parsed {
         Ok(scenario) => scenario,
@@ -108,7 +113,7 @@ pub fn verify_with_clock(
     // flag is documented to override), but it is never silent: the warning goes
     // into `provenance.warnings[]` in the envelope and in `verdict.json`.
     let mut warnings: Vec<serde_json::Value> = Vec::new();
-    if request.apk.is_some() {
+    if request.apk.is_some() && !scenario.app.trim().is_empty() {
         let declared = acos_protocol::provenance::absolute(&declared_app);
         let used = acos_protocol::provenance::absolute(&apk);
         if declared != used {

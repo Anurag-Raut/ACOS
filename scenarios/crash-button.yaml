@@ -1,0 +1,33 @@
+version: 1
+name: crash-button
+description: >-
+  Tap the Crash button so the main looper throws while a wait_for is polling for
+  a target that never appears; the verdict must fail fast as APP_CRASHED with the
+  exception, never as TIMEOUT.
+app: fixtures/build/apps/crash-button.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities: [lifecycle, ui.text, input]
+expectation: non_pass
+expectation_reason: >-
+  The fixture deliberately throws on the main looper after the tap; the scenario
+  pins APP_CRASHED (not a wait timeout) and carries the exception details.
+expect_error: {code: APP_CRASHED}
+budgets: {memory_mib: 512, wall_ms: 60000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.crashbutton/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: crash}
+      timeout_ms: 5000
+  - tap:
+      selector: {id: crash}
+      settle: fast
+      expect_change: false
+  - wait_for:
+      selector: {id: absent_after_crash}
+      timeout_ms: 15000

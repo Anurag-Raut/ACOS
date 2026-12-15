@@ -1459,8 +1459,33 @@ fn execute_step(
             // settled) clears the pending confirmation.
             let content_window = Duration::from_millis(crate::settle::content_window_ms(None));
             let mut content_confirmation: Option<Instant> = None;
+            let mut poll_log_seq = all_logs.last().map(|record| record.seq).unwrap_or(0);
             loop {
                 polls += 1;
+                if caps.logs {
+                    match backend.logs_since(poll_log_seq) {
+                        Ok(records) => {
+                            for record in records {
+                                poll_log_seq = poll_log_seq.max(record.seq);
+                            }
+                        }
+                        Err(error)
+                            if matches!(
+                                error.code(),
+                                ErrorCode::AppCrashed
+                                    | ErrorCode::GuestExited
+                                    | ErrorCode::SeccompUnavailable
+                                    | ErrorCode::HostPanic
+                                    | ErrorCode::HostMemoryLimit
+                                    | ErrorCode::HostDiskFull
+                                    | ErrorCode::ZygoteDead
+                            ) =>
+                        {
+                            return StepExec::backend_error(&error, backend.id(), "wait_for");
+                        }
+                        Err(_) => {}
+                    }
+                }
                 let mode = match requested {
                     Some(mode) => mode,
                     None if fell_back_from.is_some() => ObservationSettle::Content,
@@ -1491,6 +1516,15 @@ fn execute_step(
                     }
                     Ok(observation) => {
                         unsettled = None;
+                        if let Some(record) = &observation.crashed {
+                            let error = BackendError::Crash {
+                                exception: record.exception.clone(),
+                                message: record.message.clone(),
+                                stack: record.stack.clone(),
+                                fatal: record.fatal,
+                            };
+                            return StepExec::backend_error(&error, backend.id(), "wait_for");
+                        }
                         if let Some(failure) = observation_binding_error(backend.id(), &observation)
                         {
                             return failure;

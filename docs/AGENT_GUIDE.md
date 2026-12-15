@@ -76,6 +76,23 @@ frame carries no pixels. Alternatives: (a) a
 scenario (`frames/<seq>.png`), or (b) on the CLI against a live daemon session,
 `acos observe --screenshot out/shot.png --json`.
 
+**Background the app and return.** Attach the guest launcher at launch with
+`services: [{"id": "system.launcher", "profile": "real"}]` (CLI
+`--service system.launcher:real`). Sending HOME (`acos_key {"code": "home"}` /
+`key: {key: home}`) pauses and stops the app (`onPause`, `onStop`) and brings the
+launcher to the foreground; returning by launching the app from the launcher
+(for example tapping its row) or relaunching the task restarts and resumes the
+same task (`onRestart`, `onResume`). Without `system.launcher:real`, HOME returns
+`UNSUPPORTED_ANDROID_API` with `HOME_UNAVAILABLE`; APP_SWITCH/recents (187) is
+`UNSUPPORTED_ANDROID_API` (`recents not implemented`).
+
+**Screenshot paths.** `screenshot: true` writes under the session's artifacts
+and inlines a preview. `screenshot: "<path>"` writes the PNG to that path (inside
+the session's artifacts, an allowed workspace root, or the OS temp directory)
+and returns only the path metadata (`screenshot.path`, `bytes`, `md5`,
+`frame_seq`, geometry) with no inline image; one level of surrounding literal
+quotes is stripped (and unbalanced quotes are refused).
+
 **Type into a field.** Observe the tree, tap the field (`acos_tap {"id": ...}`
 or `{"text": ...}`), type with `acos_text {"text": "Ada"}`, then observe again to
 read the value. Text goes to the *focused* editor through the real
@@ -327,7 +344,15 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> ver
    names the app), which keeps SoLoader/framework noise out of the reply. The
    full buffer stays in `logs/logcat.txt` (a live reply names `log_path`),
    `"all": true` or `min_priority: "V"` returns all of it, and `tag` narrows
-   further.
+   further. If the guest died (including an app crash), `acos_logs` still
+   succeeds with `live: false`: it serves the persisted `logs/logcat.txt` and
+   the `session-exit.json` crash record in `crash` (`exception`, `message`,
+   `stack`, `root_cause`); `acos_status` also reports `live: false`. Missing,
+   unreadable or invalid persisted log evidence is a structured
+   `ARTIFACTS_INVALID` diagnostic (`details.reason` is `logcat_missing`,
+   `logcat_unreadable` or `logcat_invalid`), never an empty-success buffer.
+   `reset` clears the previous guest's persisted log dump and logcat so the
+   replacement guest cannot inherit stale log lines.
 7. **Prove the flow.** `acos_verify {"apk": ..., "scenario": ...}` (or
    `acos verify <scenario.yaml> --artifacts out/<name>`) runs a YAML scenario and
    writes `verdict.json`, per-step JSON and the frames. The tool runs **real
@@ -534,7 +559,8 @@ A step is a **one-key map**. Valid keys:
 | `reset` | `scope: task\|app\|data\|all` — `task` restarts the guest and keeps app data; `app`/`data`/`all` clear it |
 | `set_network` | `offline`, `rules[]` (`method`,`url`,`status`,`headers`,`body`,`delay_ms`,`times`) — unsupported on ART (`environment: false`; use `service_ctl` `network`) |
 | `set_permission` | `permission`, `state: grant\|deny\|revoke\|reset` — unsupported on ART (`environment: false`; use `service_ctl` `system.permissions`) |
-| `set_locale` / `set_density` / `set_theme` / `set_time` | `locale` / `density_dpi` / `theme` / `timestamp` — unsupported on ART (`UNSUPPORTED_BACKEND`, `capability: environment`) |
+| `set_theme` | `theme: light\|dark` — sets Android night mode (`Configuration.uiMode`) live through the same `ActivityThread` configuration-change path as `rotate`: an Activity that declares `android:configChanges="uiMode"` gets `onConfigurationChanged`; one that does not is recreated with state restored. All non-finishing activities in the process are updated. Refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. `theme: system` is `UNSUPPORTED_BACKEND` (no system night setting). To launch already dark, set the scenario's top-level `theme: dark` (or `acos_launch {theme}` / `acos launch --theme dark`). |
+| `set_locale` / `set_density` / `set_time` | `locale` / `density_dpi` / `timestamp` — unsupported on ART (`UNSUPPORTED_BACKEND`, `capability: environment`) |
 | `service_ctl` | `module`, `op` (`attach`/`detach`/a module control op), optional `profile`+`config` (attach), `args` (control arguments), `expect` (a JSON subset the reply must contain — this is what makes the op an assertion) |
 | `dev_server` | `op` (`start`\|`edit`\|`wait_serves`\|`fast_refresh`\|`reload`\|`dev_menu`\|`stop`) — drives a run-owned host Metro server for a React Native dev loop (`needs_env: [pasta, metro]`); `start` copies `project`, opens the relay host-loopback opt-in (`expose_to_guest`, default `true`), optionally writes the app's `debug_http_host = localhost:<port>` before the guest boots (`debug_http_host: true`, must precede `launch`), and waits for `/status`; `edit` edits only the copy; `fast_refresh` (default) waits for Metro to serve the edit for `/hot` delivery; `reload` sends best-effort `POST /reload`; `dev_menu` opens the RN dev menu without a shake (Metro `/message` broadcast `devMenu`; fails when no React Native app is connected, or when the peer probe could not tell); `stop` terminates Metro and deletes the copy (also enforced automatically on every exit path, failure, or timeout) |
 | `assert_js_error` | the React Native JS error (redbox / LogBox / `ExceptionsManager`) in scope: `name` (exact), `message` (substring), `file` (frame file suffix) + `line`, `symbolicated`; or `none: true` (no error, e.g. after a fix + reload — usually with `since_previous_step: true`, or `since_last_js_assert: true` when the fix spans several steps); or `bundle_unreachable: true`. Optional `timeout_ms` (counted from the start of the step, its first log fetch included) waits until the whole assertion holds, source frame included; no read starts after it, and evidence completed later never passes the step (without it, one read). An unreachable bundle fails a JS-error assertion as `BUNDLE_UNREACHABLE` (blocked), never as a JS fail. When the screen and a log line fetched after it was read disagree on whether the bundle failure or the JS error came last, every form fails with `order unknown` (`ASSERTION_FAILED`); with `timeout_ms` the step reads again first. A blank/placeholder (non-meaningful) frame is no screen evidence: `none: true` never passes on it (`NO_FRESH_FRAME`; with `timeout_ms` the step reads again first), while log evidence is judged as usual |
@@ -1055,11 +1081,13 @@ and frame assertions decode it, so nothing about them changed) in roughly
 reply says which. Read the file for exact pixels:
 `acos observe --screenshot out/counter.png`.
 
-**In an MCP reply the image is a bounded preview.** `acos_observe` (and any tool
-that returns a screenshot) inlines at most 1280 px on the long side and 512 KiB
-(`ACOS_MCP_PREVIEW_MAX_SIDE`, `ACOS_MCP_MAX_IMAGE_BYTES`); a 1080x2400 capture
-arrives as a 576x1280 PNG plus the path of the lossless file. Use the file when
-you need to compare pixels, and the inline preview for "is it the right screen".
+**In an MCP reply `screenshot: true` inlines a bounded preview.** `acos_observe`
+(and any tool that returns a screenshot) inlines at most 1280 px on the long
+side and 512 KiB (`ACOS_MCP_PREVIEW_MAX_SIDE`, `ACOS_MCP_MAX_IMAGE_BYTES`); a
+1080x2400 capture arrives as a 576x1280 PNG plus the path of the lossless file.
+Use the file when you need to compare pixels, and the inline preview for "is it
+the right screen". A path-valued screenshot (`screenshot: "<path>"`) writes the
+file and returns no inline image; it reports the path metadata only.
 
 **Ask the observe verb for the frame you just read.**
 `acos_observe_tree {"screenshot": true}` (or `screenshot: "<path>"`) writes a PNG
@@ -1323,7 +1351,7 @@ Rules and lifecycle guarantees:
 | `PLACEHOLDER_CONTENT` | the window exists but the app's own content never mounted (a bare skeleton tree **and** no frame movement: `frame.placeholder: true`, unchanged `frame_number`/`frame_seq`, identical pixels, after the whole `ACOS_ART_FIRST_FRAME_MS` budget) | read `error.details.log_hint` (one quoted log line) and `error.details` (`nodes`, `traversals`, `waited_ms`, `budget_ms`, `frames_advanced`, `pixels_changed`); then run `acos_inspect` and look at `native_lib_check.warnings` (`NATIVE_LIB_MISSING`) — a missing `lib/<abi>/*.so` is a common **hint**, not a proven cause. A longer timeout cannot help (the budget was already spent). Not a pass, and not an app verdict until the library or the JS bundle is fixed |
 | `JS_ERROR` | the React Native app threw (redbox / LogBox) | read `details.js_error` (name, message, frames, component_stack); frames are source positions when `symbolicated` is true, otherwise `symbolication_reason` says why. Fix the JS, reload, then `assert_js_error: {none: true, since_previous_step: true}` |
 | `BUNDLE_UNREACHABLE` | the debug app never got its JS bundle (Metro down, port not opted in, app pointed at `10.0.2.2`) — no app code ran | not a JS bug: start Metro, open its port (`acos_net {action: "hostport", port: 8081}`, the `adb reverse` equivalent), point the app at `localhost:PORT` (`debug_http_host`). `details.bundle_unreachable` has `url` and the low-level `error` |
-| `APP_CRASHED`, `APP_NOT_RESPONDING`, `JAVA_EXCEPTION` | the app crashed or hung | read `details.root_cause` (deepest `caused by:`) and `acos_logs`; fix the app |
+| `APP_CRASHED`, `APP_NOT_RESPONDING`, `JAVA_EXCEPTION` | the app crashed or hung | read `error.message` (exception class, message and top stack lines inline), `details.crash` (`exception`, `message`, `stack`, `root_cause`) and `acos_logs` (`live: false` with the persisted logcat and `crash` after death); fix the app. A crash during `wait_for` fails fast as `APP_CRASHED`, never as a timeout |
 | `APK_*`, `AXML_MALFORMED`, `ARSC_MALFORMED`, `DEX_*`, `ELF_MALFORMED`, `NATIVE_*` | the build artifact is broken | rebuild/re-sign/repackage, then `acos inspect` again. Not an app verdict |
 | `UNSUPPORTED_ABI` | the APK ships native code but no `lib/x86_64/` | rebuild with the x86_64 ABI, or run the pure-Java path |
 | `SESSION_NOT_FOUND`, `SESSION_BUSY`, `STALE_REF` | session misuse — or the session **expired**: `details.reason=idle_ttl_expired` means the server destroyed it after `details.idle_ttl_s` seconds of idleness | create/relaunch the session (`acos_launch`), serialise mutations on one session, re-observe before using a node; pass a longer `idle_ttl_s` if you intend to park it |
@@ -1474,14 +1502,15 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   foreground (`Stdio::null()` has no stdin `ROTATE` pipe) or while a
   `multiwindow` split or freeform task is active (call `multiwindow` `exit`
   first). (`rust-vm` does not support `rotate` and returns `UNSUPPORTED_BACKEND`.)
-* **Environment steps (`set_locale`, `set_density`, `set_theme`, `set_time`) are unsupported on ART.**
-  `caps.environment` is `false` on ART, so `set_locale`, `set_density`,
-  `set_theme`, `set_time`, and the `EnvironmentChange`-based `set_network` /
-  `set_permission` scenario steps return `UNSUPPORTED_BACKEND`
+* **Dark theme on ART.** `acos_launch {theme:"light"|"dark"}` / `acos launch --theme dark` / a scenario's top-level `theme: dark` set `Configuration.uiMode` before the first frame, so `-night` resources and day/night themes are dark from the first frame. Change it live with `acos_service_ctl {module:"ui", op:"set_theme", args:{"theme":"dark"|"light"}}` (CLI: `acos session ctl --module ui --op set_theme --args '{"theme":"dark"}'`) or scenario `set_theme` / `service_ctl: {module: ui, op: set_theme}`. `UiModeManager.getNightMode()`/`setNightMode()` answer the same state (`MODE_NIGHT_NO=1`, `MODE_NIGHT_YES=2`; auto/custom schedules are unsupported; an invalid mode raises `IllegalArgumentException`); the Binder `setNightMode()` updates manager and WMS state but does not push a live configuration change to already-running activities, so use the `ui` control op or `set_theme` for live delivery. Activities declaring `android:configChanges="uiMode"` get `onConfigurationChanged`; others are relaunched with saved state via `ActivityRelaunchItem`, as AOSP does, and all non-finishing activities in the process are updated. Live theme is refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. `theme: system` is `UNSUPPORTED_BACKEND`.
+* **WebView CSS color-scheme is not changed by ACOS theme control.** If the `webview` module is attached, the host-shared Chromium broker has no theme channel: `prefers-color-scheme` keeps the broker default. Theme replies and `acos verify` verdicts for a dark request carry `webview_css_color_scheme: "unchanged"` and an explicit `fidelity_note`; Android framework resources (`-night`) and `uiMode` are changed, WebView CSS is not.
+* **Other environment steps (`set_locale`, `set_density`, `set_time`) are unsupported on ART.**
+  `set_locale`, `set_density`, `set_time`, and the `EnvironmentChange`-based
+  `set_network` / `set_permission` scenario steps return `UNSUPPORTED_BACKEND`
   (`capability: environment`). Drive network and permissions on ART through
   `service_ctl` / `acos_service_ctl` / `acos_net` (`network`,
-  `system.permissions`); locale, density, theme, and guest clock overrides are
-  not implemented on ART.
+  `system.permissions`); locale, density, and guest clock overrides are not
+  implemented on ART.
 * **App types, one row per route.** Same APK, same engine, same verdict rules:
 
   | app type | MCP session tools (`acos_launch` -> `acos_verify`) | CLI `acos launch/observe/verify --engine art` | notes |
@@ -1503,6 +1532,16 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   `all`, while an explicit `scope:null` is rejected; MCP `acos_reset` requires
   an explicit scope. Legacy Flutter/RN sessions accept only `scope all`, and the
   CLI default returns an error naming `--scope all` for them.
+* **v0.8.0 contract changes (session addressing, recents, screenshot paths):**
+  omitting `session_id` on a session-targeted MCP tool resolves to the only live
+  session; with two or more live sessions it returns `SESSION_NOT_FOUND` with
+  `details.reason=ambiguous_session` and the live ids in
+  `details.live_session_ids` (zero live sessions returns `SESSION_NOT_FOUND`
+  with `details.reason=no_live_session`). Key 187 / `APP_SWITCH` (recents)
+  returns `UNSUPPORTED_ANDROID_API` (`recents not implemented`) instead of a
+  no-op pass. A path-valued screenshot (`screenshot: "<path>"`) writes the PNG
+  without inlining an image preview in the MCP reply; only `screenshot: true`
+  inlines a preview.
 * **Launching a live session id is idempotent**: `acos_launch` with the same APK
   returns the existing tree with `reused_live_session:true` and
   `relaunch:false`. Pass `replace:true` to restart the task through the reset

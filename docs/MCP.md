@@ -251,7 +251,11 @@ that daemon is not listening the server falls back to its own private ART
 daemon.
 
 Default session ids are unique per server process (`mcp-<pid>`), so two agents
-sharing one external daemon never address each other's session.
+sharing one external daemon never address each other's session. When a session
+tool omits `session_id` it resolves to the only live session; with two or more
+live sessions it returns `SESSION_NOT_FOUND` (`details.reason=ambiguous_session`)
+listing the live ids, and with none it returns `SESSION_NOT_FOUND`
+(`details.reason=no_live_session`).
 
 ### The `engine` argument
 
@@ -733,12 +737,15 @@ artifacts. `{"all": true}` returns the whole in-memory view (subject to the
   appending `-1`, `-2`, … instead of overwriting if that file already exists on
   the same `frame_seq` (`false` / `"false"` disables capture); a
   **relative** path resolves against the session's artifacts directory (never the
-  daemon's cwd) and an **absolute** path must stay inside it. `..` components, a
-  symlink that leaves the directory and a destination that is the frame artifact
-  itself are refused with `INVALID_ARGUMENT` before anything is created or
-  written — a screenshot can never create directories or overwrite files outside
-  the session. Anything that is not a boolean/boolean-string or such a path (`7`,
-  `""`) is `INVALID_ARGUMENT` — never a silent no-op.
+  daemon's cwd) and an **absolute** path must stay inside that directory, an
+  allowed workspace root (`ACOS_ALLOWED_ROOTS`), or the OS temp directory. A path
+  string writes the PNG there and returns no inline image preview; one level of
+  surrounding literal quotes is stripped (unbalanced quotes are refused). `..`
+  components, a symlink that leaves the allowed roots and a destination that is
+  the frame artifact itself are refused with `INVALID_ARGUMENT` before anything
+  is created or written — a screenshot can never create directories or overwrite
+  files outside the allowed roots. Anything that is not a boolean/boolean-string
+  or such a path (`7`, `""`) is `INVALID_ARGUMENT` — never a silent no-op.
 * The screenshot is always bound to the frame of the tree in the same reply: a
   request that asks for a screenshot makes the tree traversal capture pixels
   itself, so the reply's `screenshot.frame_seq` equals the tree's. A bound tree

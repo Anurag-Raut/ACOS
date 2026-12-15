@@ -29,7 +29,7 @@ expectation: non_pass
 expectation_reason: >-
   The APK cannot start on this image (GUEST_EXITED before the first frame); the
   scenario proves the structured refusal, never a pass.
-expect_error: {code: GUEST_EXITED}
+expect_error: {code: APP_CRASHED}
 version: 1
 name: w25-gaten-launch
 description: >-
