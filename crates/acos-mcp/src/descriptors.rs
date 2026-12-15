@@ -286,8 +286,9 @@ fn session_id_property() -> Value {
         "type": "string",
         "description": "Session to address, the same value as `base.session_id` (the \
                         documented short form: `acos_observe_tree {\"session_id\": \
-                        \"mcp-1234\", \"screenshot\": true}`). Omit it for this server \
-                        process's default session."
+                        \"mcp-1234\", \"screenshot\": true}`). Omit it when exactly one \
+                        live session exists; with zero or two or more live sessions the \
+                        tool returns SESSION_NOT_FOUND listing the live session ids."
     })
 }
 
@@ -540,7 +541,10 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              the honest launch stage ladder (apk_parsed -> process_booted -> bind_application -> \
              application_on_create -> client_transaction -> activity_on_create -> on_resume -> \
              first_frame), `session_id`, `artifacts_dir`, `reached_stage`, `classes_loaded`, and \
-             the full `modules` catalog (`id`, `profile`, `state`, `fidelity`). `ok:true` is \
+             the full `modules` catalog (`id`, `profile`, `state`, `fidelity`). \
+             `{theme: \"light\"|\"dark\"}` sets the launch-time Android UI theme before the first \
+             frame (`-night` resources apply); change it live with `acos_service_ctl {module: \
+             \"ui\", op: \"set_theme\"}`. `ok:true` is \
              only returned when every rung ran; otherwise the first blocked rung carries the \
              structured blocker with a code and `details`. Re-launching the same session id on \
              a live guest is idempotent: it returns the existing tree with \
@@ -672,6 +676,16 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                                     animation/transition testing. Launch-time only: every reply states \
                                     `animations`."
                 },
+                "theme": {
+                    "type": "string", "enum": ["light", "dark"],
+                    "description": "Launch-time Android UI theme (`light` default, `dark` night mode). \
+                                    Sets `Configuration.uiMode` before the first frame so `-night` \
+                                    resources and day/night themes resolve dark. Launch-time only: \
+                                    change it live with `acos_service_ctl {module: \"ui\", op: \
+                                    \"set_theme\", args: {\"theme\": \"dark\"|\"light\"}}`. WebView CSS \
+                                    `prefers-color-scheme` is not changed; an attached `webview` \
+                                    module returns an explicit fidelity note."
+                },
                 "native": {
                     "type": "boolean",
                     "description": "Run the APK's lib/<abi>/*.so under the ADR-0022 confinement. \
@@ -788,12 +802,15 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                                     artifacts (`<verb>-<frame_seq>.png`, appending `-1`/`-2`... if that \
                                     file already exists) and returns `screenshot.path` (absolute), \
                                     `width`, `height`, `display_size`, `display_origin` and `frame_seq`, \
-                                    plus a bounded inline preview in this reply. A string writes to \
-                                    that path instead (\"true\"/\"false\" strings are treated as \
-                                    booleans, never literal filenames). A placeholder/no-pixel frame \
-                                    answers NO_FRESH_FRAME, never an empty success. `display_origin` \
-                                    is the offset between PNG pixels and tree bounds: png_y = \
-                                    display_y - display_origin.y."
+                                    plus a bounded inline preview in this reply. A path string writes \
+                                    to that path instead (inside the session's artifacts, an allowed \
+                                    workspace root, or the temp directory) and returns no inline image \
+                                    preview (\"true\"/\"false\" strings are treated as booleans, never \
+                                    literal filenames; one level of surrounding literal quotes is \
+                                    stripped). \
+                                    A placeholder/no-pixel frame answers NO_FRESH_FRAME, never an empty \
+                                    success. `display_origin` is the offset between PNG pixels and tree \
+                                    bounds: png_y = display_y - display_origin.y."
                 }
             })),
         ),
@@ -870,9 +887,12 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
             "Press a key in the held session. `code` is an Android key code (4=BACK, 66=ENTER, \
              3=HOME) or a name (`back`, `home`, `enter`, `menu`, `tab`, `escape`, `delete`, \
              `volume_up`, `volume_down`, `power`, `dpad_up`, `dpad_down`, `dpad_left`, \
-             `dpad_right`). \
-             Returns `changes` (the settled tree diff of the key) by default. \
-             Common errors: ELEMENT_NOT_FOUND with `details.kind=NoFocusedWindow` (launch/observe first).",
+             `dpad_right`). HOME needs the guest launcher attached at launch (`services: \
+             [{\"id\":\"system.launcher\",\"profile\":\"real\"}]`); without it HOME returns \
+             UNSUPPORTED_ANDROID_API / HOME_UNAVAILABLE. APP_SWITCH (187, recents) returns \
+             UNSUPPORTED_ANDROID_API (`recents not implemented`). Returns `changes` (the settled \
+             tree diff of the key) by default. Common errors: ELEMENT_NOT_FOUND with \
+             `details.kind=NoFocusedWindow` (launch/observe first).",
             with_base(json!({
                 "diff": {
                     "type": "boolean",
@@ -1125,7 +1145,11 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              session (`acos_service_ctl`). `module` is the id (`intents`, `net.telephony`, \
              `hw.biometric`, ...), `op` is the module's own control operation (`open_url`, \
              `pick_file`, `last`, `list`, `result`, `clear`, `calls`, `reset`, `sms`, \
-             `call_state`, `scan`, `auth`, ...) and `args` is that op's object. For `intents`: \
+             `call_state`, `scan`, `auth`, ...) and `args` is that op's object. The built-in \
+             `module: ui` has `op: set_theme` with `args: {\"theme\": \"dark\"|\"light\"}` for \
+             a live Android `uiMode` change; when the `webview` module is attached the reply \
+             carries an explicit fidelity note that WebView CSS `prefers-color-scheme` is not \
+             changed. For `intents`: \
              `open_url` (`{url, package?, mime_type?, flags?}`) resolves and delivers an \
              `ACTION_VIEW` deep link / App Link (when unmatched, `error.code` is \
              `INVALID_ARGUMENT` and clients should check `error.details.art_code` for \

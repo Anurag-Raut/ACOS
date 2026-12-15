@@ -791,6 +791,11 @@ pub fn art_error_with_reply(
             "This service-module operation is refused, never silently ignored: an `at-launch`              module (e.g. `core`) can only be attached at launch, and only `hot` modules change              on a live session. Read the message for the module and the launch call              (`acos_launch {services: [...]}` / `--service id:profile`).",
         );
     }
+    if code == "HOME_UNAVAILABLE" {
+        error = error.with_hint(
+            "No HOME activity is installed in this session. Attach the guest launcher with `services: [{\"id\":\"system.launcher\",\"profile\":\"real\"}]` (CLI `--service system.launcher:real`), or do not press HOME: without it the app stays foreground and there is no home screen to switch to.",
+        );
+    }
     if mapped == ErrorCode::UnsupportedAndroidApi && message.contains("no explicit component") {
         error = error.with_hint(
             "The app started an activity through an IMPLICIT intent (action/category/data, no              component), and no other apps exist in this guest: there is no Settings, browser,              share sheet, file picker or dialer to resolve it against. Such screens are              untestable here, and that is a capability gap, not an app bug. Do not stub the              Activity: assert up to the intent instead — prove the app issued it (`assert_log` on              the app's own log line, or `assert_state` on the control that triggered it) and              report the screen beyond it as unsupported.",
@@ -1009,6 +1014,18 @@ mod tests {
         );
         assert!(!generic.hint.contains("no other apps"), "{}", generic.hint);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn home_unavailable_hint_names_the_launcher_module() {
+        let dir = std::env::temp_dir().join(format!("acos-failure-home-{}", std::process::id()));
+        let error = art_error(
+            "HOME_UNAVAILABLE",
+            "no installed package handles action MAIN",
+            &dir,
+        );
+        assert_eq!(error.code, ErrorCode::UnsupportedAndroidApi);
+        assert!(error.hint.contains("system.launcher:real"), "{}", error.hint);
     }
 
     #[test]

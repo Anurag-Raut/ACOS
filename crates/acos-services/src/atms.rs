@@ -600,6 +600,7 @@ pub struct AtmsState {
     /// task stack for later `NEW_TASK` / Launcher switches.
     pub primary_activity: Option<(String, String)>,
     pub expected_guest_activities: std::collections::VecDeque<(String, i32)>,
+    pub uimode: Option<std::sync::Arc<std::sync::Mutex<crate::declared::UiModeState>>>,
 }
 
 impl AtmsState {
@@ -632,6 +633,7 @@ impl AtmsState {
             primary_package: None,
             primary_activity: None,
             expected_guest_activities: std::collections::VecDeque::new(),
+            uimode: None,
         }
     }
 

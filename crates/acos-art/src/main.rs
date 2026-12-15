@@ -34,7 +34,7 @@ USAGE:
   acos-art launch --apk FILE [--until POINT] [--out DIR] [--width PX]
                      [--panel-height PX] [--status-inset PX] [--nav-inset PX]
                      [--density DPI] [--insets carve|report]
-                     [--animations on|off]
+                     [--animations on|off] [--theme light|dark]
                      [--intent-action ACTION] [--data URI]
                      [--extra KEY=VALUE]... # typed launch Intent extras
                                             # (JSON value or {type,value})
@@ -134,6 +134,7 @@ fn real_main() -> Result<ExitCode> {
     let mut apk: Option<PathBuf> = None;
     let mut until = "application-created".to_string();
     let mut animations = acos_art::launch::Animations::On;
+    let mut theme = std::env::var("ACOSLAUNCH_THEME").unwrap_or_else(|_| "light".to_string());
     let mut extra_apks: Vec<PathBuf> = Vec::new();
     // MPROC5c: the idle kill's timeout. `ACOSLAUNCH_IDLE_KILL_SECS` is the
     // plan/env spelling the zygote path already uses; the flag overrides it.
@@ -217,6 +218,9 @@ fn real_main() -> Result<ExitCode> {
             "--animations" => {
                 let value = next(&mut i)?;
                 animations = acos_art::launch::Animations::parse(&value).map_err(Error::Layout)?;
+            }
+            "--theme" => {
+                theme = next(&mut i)?;
             }
 
             // ADR-0029 item 4: `--service id[:profile][,config]`, repeatable.
@@ -450,7 +454,7 @@ fn real_main() -> Result<ExitCode> {
                 nav_inset,
                 insets,
                 animations,
-
+                theme,
                 services,
                 extra_apks,
                 intent,

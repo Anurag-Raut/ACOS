@@ -55,7 +55,7 @@ use acos_protocol::ui::{UiNode, UiTree};
 use acos_protocol::{ErrorCode, FrameMeta, LogLevel, Selector};
 use acos_verify::backend::{CrashRecord, InputAck, InputDelivery, LogRecord};
 use acos_verify::dev_server::RnApps;
-use acos_verify::{BackendError, LaunchOutcome};
+use acos_verify::{BackendError, EnvironmentChange, LaunchOutcome};
 
 use super::host_mem;
 use super::zygote_host::{reply_fields, zygote_dead, ZygoteFacts, ZygoteHost};
@@ -437,6 +437,7 @@ pub struct ArtSession {
     /// reply states it so a functional result is never mistaken for animation
     /// evidence.
     animations: &'static str,
+    theme: &'static str,
     /// MPROC1: the extra APKs this session installed beside the launched one,
     /// as the caller named them. Launch-time: a live session cannot gain a
     /// package (the same rule `animations`/`insets` follow), and a `reset`
@@ -1822,6 +1823,7 @@ impl ArtSession {
             artifacts,
             animations,
             insets,
+            "light",
             None,
             None,
             None,
@@ -1878,6 +1880,7 @@ impl ArtSession {
             artifacts,
             animations,
             insets,
+            "light",
             None,
             zygote,
             session_id,
@@ -1899,6 +1902,7 @@ impl ArtSession {
         artifacts: &Path,
         animations: &str,
         insets: &str,
+        theme: &str,
         idle_kill_seconds: Option<u64>,
         zygote: Option<Arc<ZygoteHost>>,
         session_id: Option<&str>,
@@ -1911,6 +1915,7 @@ impl ArtSession {
             artifacts,
             animations,
             insets,
+            theme,
             idle_kill_seconds,
             zygote,
             session_id,
@@ -1929,6 +1934,7 @@ impl ArtSession {
         artifacts: &Path,
         animations: &str,
         insets: &str,
+        theme: &str,
         idle_kill_seconds: Option<u64>,
         zygote: Option<Arc<ZygoteHost>>,
         session_id: Option<&str>,
@@ -1937,7 +1943,7 @@ impl ArtSession {
         rn_debug_http_host: Option<&str>,
     ) -> Result<ArtSession, BackendError> {
         let start = zygote.map(|host| ZygoteStart {
-            key: zygote_key_of(apk, insets, animations, extra_apks),
+            key: zygote_key_of(apk, insets, animations, extra_apks, theme),
             host,
             reuse_tag: None,
         });
@@ -1947,6 +1953,7 @@ impl ArtSession {
             artifacts,
             animations,
             insets,
+            theme,
             idle_kill_seconds,
             start,
             session_id,
@@ -1963,6 +1970,7 @@ impl ArtSession {
         artifacts: &Path,
         animations: &str,
         insets: &str,
+        theme: &str,
         idle_kill_seconds: Option<u64>,
         zygote: Option<ZygoteStart>,
         session_id: Option<&str>,
@@ -1996,6 +2004,16 @@ impl ArtSession {
                 return Err(BackendError::Failed {
                     code: acos_protocol::ErrorCode::InvalidArgument,
                     detail: format!("animations must be \"on\" or \"off\" (got {other:?})"),
+                })
+            }
+        };
+        let theme: &'static str = match theme.trim().to_ascii_lowercase().as_str() {
+            "light" => "light",
+            "dark" => "dark",
+            other => {
+                return Err(BackendError::Failed {
+                    code: acos_protocol::ErrorCode::InvalidArgument,
+                    detail: format!("theme must be \"light\" or \"dark\" (got {other:?})"),
                 })
             }
         };
@@ -2102,6 +2120,9 @@ impl ArtSession {
             .arg(animations)
             .arg("--insets")
             .arg(insets)
+            .arg("--theme")
+            .arg(theme)
+            .env("ACOSLAUNCH_THEME", theme)
             // ADR-0029 item 4: the module specs. The launcher attaches them
             // before the guest boots; an invalid spec is refused there with a
             // structured error instead of a silently defaulted session.
@@ -2559,6 +2580,7 @@ impl ArtSession {
             last_reply_probe_seq: None,
             insets,
             animations,
+            theme,
             extra_apks: extra_apks.to_vec(),
             idle_kill_seconds,
             rn_debug_http_host: rn_debug_http_host.map(str::to_string),
@@ -2769,16 +2791,24 @@ impl ArtSession {
     ) -> Result<serde_json::Value, BackendError> {
         // METRO5: `service_ctl: {module: react_native, ...}` is the session's
         // own dev-loop control, not a service module.
-        if request.get("op").and_then(serde_json::Value::as_str) == Some("ctl")
-            && request.get("id").and_then(serde_json::Value::as_str) == Some(REACT_NATIVE_CTL)
-        {
-            let op = request
-                .get("ctl_op")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let args = request.get("args").cloned().unwrap_or(serde_json::Value::Null);
-            return self.react_native_ctl(&op, &args);
+        if request.get("op").and_then(serde_json::Value::as_str) == Some("ctl") {
+            let id = request.get("id").and_then(serde_json::Value::as_str);
+            if id == Some(REACT_NATIVE_CTL) || id == Some("ui") {
+                let op = request
+                    .get("ctl_op")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let args = request
+                    .get("args")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                return if id == Some(REACT_NATIVE_CTL) {
+                    self.react_native_ctl(&op, &args)
+                } else {
+                    self.ui_ctl(&op, &args)
+                };
+            }
         }
         let mut request = request;
         request["cmd"] = serde_json::json!("services");
@@ -3068,6 +3098,9 @@ impl ArtSession {
         if module == REACT_NATIVE_CTL {
             return self.react_native_ctl(op, &args);
         }
+        if module == "ui" {
+            return self.ui_ctl(op, &args);
+        }
         let request = serde_json::json!({
             "cmd": "ctl",
             "module": module,
@@ -3158,6 +3191,69 @@ impl ArtSession {
     /// W7: the app-window inset model this guest was launched with.
     pub fn insets(&self) -> &'static str {
         self.insets
+    }
+
+    pub fn theme(&self) -> &'static str {
+        self.theme
+    }
+
+    pub fn webview_attached(&self) -> bool {
+        self.modules.iter().any(|row| {
+            row.get("id").and_then(|v| v.as_str()) == Some("webview")
+                && row.get("state").and_then(|v| v.as_str()) == Some("attached")
+        })
+    }
+
+    fn ui_ctl(
+        &mut self,
+        op: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, BackendError> {
+        if op != "set_theme" {
+            return Err(BackendError::Failed {
+                code: acos_protocol::ErrorCode::InvalidArgument,
+                detail: format!("ui control op {op:?} does not exist (ops: set_theme)"),
+            });
+        }
+        let theme = args
+            .get("theme")
+            .and_then(|value| value.as_str())
+            .ok_or_else(|| BackendError::Failed {
+                code: acos_protocol::ErrorCode::InvalidArgument,
+                detail: "ui.set_theme needs `args: {\"theme\": \"dark\"|\"light\"}`".to_string(),
+            })?;
+        let mut reply = self.set_theme(theme)?;
+        if let Some(object) = reply.as_object_mut() {
+            object.insert("module".into(), serde_json::json!("ui"));
+            object.insert("op".into(), serde_json::json!("set_theme"));
+            object.remove("tree");
+        }
+        Ok(reply)
+    }
+
+    pub fn set_theme(&mut self, theme: &str) -> Result<serde_json::Value, BackendError> {
+        let normalized: &'static str = match theme.trim().to_ascii_lowercase().as_str() {
+            "light" => "light",
+            "dark" => "dark",
+            other => {
+                return Err(BackendError::Failed {
+                    code: acos_protocol::ErrorCode::InvalidArgument,
+                    detail: format!("theme must be \"light\" or \"dark\" (got {other:?})"),
+                })
+            }
+        };
+        let reply = self.command(serde_json::json!({
+            "cmd": "theme",
+            "theme": normalized,
+        }))?;
+        self.theme = normalized;
+        let settle = if self.settle_mode == "fast" {
+            "fast"
+        } else {
+            "strict"
+        };
+        self.request_tree_with(settle, true)?;
+        Ok(reply)
     }
 
     /// P1: the guest's settle block for the most recent input, verbatim.
@@ -6188,6 +6284,28 @@ impl SessionBackend for ArtSession {
         Some(ArtSession::display_size(self))
     }
 
+    fn configure(&mut self, change: &EnvironmentChange) -> Result<(), BackendError> {
+        match change {
+            EnvironmentChange::Theme(setup) => match setup.theme {
+                acos_protocol::scenario::Theme::Light => {
+                    self.set_theme("light").map(|_| ())
+                }
+                acos_protocol::scenario::Theme::Dark => self.set_theme("dark").map(|_| ()),
+                acos_protocol::scenario::Theme::System => Err(BackendError::unsupported(
+                    "theme",
+                    "theme `system` is not supported: ACOS has no system night-mode setting; use `light` or `dark`",
+                )),
+            },
+            _ => Err(BackendError::unsupported(
+                "environment",
+                format!(
+                    "the ART session protocol has no `{}` command yet",
+                    change.kind()
+                ),
+            )),
+        }
+    }
+
     fn capabilities(&self) -> SessionCapabilities {
         SessionCapabilities {
             launch: true,
@@ -6215,7 +6333,7 @@ impl SessionBackend for ArtSession {
             close: true,
             // The guest logd sink, snapshotted live (provenance guest-asserted).
             logs: true,
-            environment: false,
+            environment: true,
             // Fatal guest log entries (ART LOG(FATAL)/CHECK/abort_message and
             // the JVM's `FATAL EXCEPTION` line) are a real crash signature.
             crash_reports: true,
@@ -6776,10 +6894,21 @@ impl SessionBackend for ArtSession {
             )
         });
         let zygote_previous_child_pid = self.zygote.as_ref().map(|b| b.facts.child_pid);
-        let zygote_start = self.zygote.as_ref().map(|binding| ZygoteStart {
-            host: Arc::clone(&binding.host),
-            key: binding.key.clone(),
-            reuse_tag: Some(binding.facts.tag),
+        let zygote_start = self.zygote.as_ref().map(|binding| {
+            let theme_changed = binding.key.theme != self.theme;
+            let mut key = binding.key.clone();
+            if theme_changed {
+                key.theme = self.theme.to_string();
+            }
+            ZygoteStart {
+                host: Arc::clone(&binding.host),
+                key,
+                reuse_tag: if theme_changed {
+                    None
+                } else {
+                    Some(binding.facts.tag)
+                },
+            }
         });
         // Same teardown rule as `close`: the old guest's whole process group
         // must be gone before the replacement starts (one ART guest at a time).
@@ -6849,6 +6978,7 @@ impl SessionBackend for ArtSession {
                 &artifacts,
                 self.animations,
                 self.insets(),
+                self.theme,
                 self.idle_kill_seconds,
                 zygote_start.clone(),
                 // A relaunch is the same session: it keeps the id (and therefore
@@ -7019,6 +7149,7 @@ pub struct DeferredArtStart {
     pub artifacts: PathBuf,
     pub animations: String,
     pub insets: String,
+    pub theme: String,
     pub idle_kill_seconds: Option<u64>,
     pub zygote: Option<Arc<ZygoteHost>>,
     pub session_id: Option<String>,
@@ -7037,6 +7168,7 @@ pub struct DeferredArtMeta {
     pub session_boot_ms: Option<u64>,
     pub session_animations: Option<&'static str>,
     pub session_insets: Option<&'static str>,
+    pub session_theme: Option<&'static str>,
     pub session_extra_apks: Vec<PathBuf>,
     pub session_boot_image: Option<serde_json::Value>,
     pub module_rows: Option<Arc<std::sync::Mutex<Vec<serde_json::Value>>>>,
@@ -7094,6 +7226,7 @@ impl DeferredArtSession {
                 &cfg.artifacts,
                 &cfg.animations,
                 &cfg.insets,
+                &cfg.theme,
                 cfg.idle_kill_seconds,
                 cfg.zygote,
                 cfg.session_id.as_deref(),
@@ -7106,6 +7239,7 @@ impl DeferredArtSession {
                 meta.session_boot_ms = Some(session.session_start_ms());
                 meta.session_animations = Some(session.animations());
                 meta.session_insets = Some(session.insets());
+                meta.session_theme = Some(session.theme());
                 meta.session_extra_apks = session.extra_apks().to_vec();
                 meta.session_boot_image = session.boot_image().cloned();
                 meta.module_rows = Some(session.module_rows());
@@ -7150,7 +7284,7 @@ impl DeferredArtSession {
             reset: true,
             close: true,
             logs: true,
-            environment: false,
+            environment: true,
             crash_reports: true,
             services: true,
         }
@@ -7174,6 +7308,10 @@ impl SessionBackend for DeferredArtSession {
             .as_ref()
             .map(SessionBackend::modules)
             .unwrap_or_default()
+    }
+
+    fn configure(&mut self, change: &EnvironmentChange) -> Result<(), BackendError> {
+        self.ensure_started()?.configure(change)
     }
 
     fn service_op(
@@ -7919,6 +8057,7 @@ fn zygote_key_of(
     insets: &str,
     animations: &str,
     extra_apks: &[PathBuf],
+    theme: &str,
 ) -> acos_art::zygote_prod::ZygoteKey {
     let num = |name: &str, default: u32| {
         std::env::var(name)
@@ -7934,6 +8073,7 @@ fn zygote_key_of(
         density: num("ACOS_ART_DENSITY", 420),
         insets: insets.trim().to_ascii_lowercase(),
         animations: animations.trim().to_ascii_lowercase(),
+        theme: theme.trim().to_ascii_lowercase(),
         // MPROC1: the installed package set is part of the key. A keeper
         // child forked for one set must never serve a session that asks for a
         // different one.
@@ -8814,7 +8954,7 @@ pub(crate) mod tests {
             reset: true,
             close: true,
             logs: true,
-            environment: false,
+            environment: true,
             // Fatal guest log entries (ART LOG(FATAL)/CHECK/abort_message and
             // the JVM's `FATAL EXCEPTION` line) are a real crash signature.
             crash_reports: true,
@@ -8822,11 +8962,10 @@ pub(crate) mod tests {
             // registry, so `service_ctl` is a command.
             services: true,
         };
-        assert_eq!(caps.missing(), vec!["environment"]);
-        // The executor sees the same two gaps through its capability names.
+        assert!(caps.missing().is_empty());
         let protocol = caps.to_protocol();
         assert!(protocol.logs && protocol.reset);
-        assert!(!protocol.environment && protocol.crash_reports);
+        assert!(protocol.environment && protocol.crash_reports);
     }
 
     #[test]
@@ -10601,7 +10740,7 @@ pub(crate) mod tests {
             ArtSession::start(&apk, &dir.join("zg")).expect("zygote-shaped session starts");
         zg.zygote = Some(ZygoteBinding {
             host: Arc::new(ZygoteHost::disabled()),
-            key: zygote_key_of(&apk, "report", "on", &[]),
+            key: zygote_key_of(&apk, "report", "on", &[], "light"),
             facts: ZygoteFacts {
                 tag: 0,
                 child_pid: 0,

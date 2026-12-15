@@ -280,6 +280,12 @@ fn path_escape_attempts_are_rejected() {
         let envelope = envelope_of(&response);
         assert_eq!(envelope["status"], "error");
         assert_eq!(envelope["error"]["code"], "UNSAFE_PATH");
+        let root = std::fs::canonicalize(common::repo_root()).unwrap();
+        let hint = envelope["error"]["hint"].as_str().unwrap_or_default();
+        assert!(
+            hint.contains(&root.display().to_string()),
+            "the hint must name the actual allowed root {root:?}: {envelope}"
+        );
     }
     // FB5: a **relative** path (with or without `..`) is refused before any
     // resolution: the server's cwd is not the client's, and the reply carries

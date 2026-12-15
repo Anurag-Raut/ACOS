@@ -390,6 +390,13 @@ pub trait SessionBackend {
         None
     }
 
+    fn configure(&mut self, change: &EnvironmentChange) -> Result<(), BackendError> {
+        Err(BackendError::unsupported(
+            "environment",
+            format!("this session engine cannot apply `{}`", change.kind()),
+        ))
+    }
+
     /// Start the app and return the first completed frame.
     fn launch(&mut self, apk: &Path) -> Result<LaunchOutcome, BackendError>;
 
@@ -1644,13 +1651,7 @@ impl Backend for EngineBackend {
     fn configure(&mut self, change: &EnvironmentChange) -> Result<(), BackendError> {
         match self {
             EngineBackend::Native(backend) => backend.configure(change),
-            EngineBackend::Session { .. } => Err(BackendError::unsupported(
-                "environment",
-                format!(
-                    "the ART session protocol has no `{}` command yet",
-                    change.kind()
-                ),
-            )),
+            EngineBackend::Session { session, .. } => session.configure(change),
         }
     }
 
@@ -2810,9 +2811,11 @@ mod engine_tests {
             None,
             None,
             None,
+            None,
             &[],
             None,
             &[],
+            false,
             None,
         );
         let verdict = envelope.result().unwrap().get("verdict").unwrap();
@@ -3175,9 +3178,11 @@ mod engine_tests {
             None,
             None,
             None,
+            None,
             &[],
             None,
             &[],
+            false,
             None,
         );
         assert!(!envelope.status().is_pass());
