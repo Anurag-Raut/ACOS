@@ -22,13 +22,12 @@ MAX_SYMBOLS = 8
 
 
 def parse_out(argv):
-    out = ROOT / ".cache/CODE_MAP.md"
     if not argv:
-        return out
-    if len(argv) == 2 and argv[0] == "--out":
-        return Path(argv[1])
+        return ROOT / ".cache/CODE_MAP.md"
     if len(argv) == 1 and argv[0].startswith("--out="):
-        return Path(argv[0].split("=", 1)[1])
+        argv = argv[0].split("=", 1)
+    if len(argv) == 2 and argv[0] == "--out" and argv[1]:
+        return Path(argv[1])
     print("usage: tools/dev/gen-code-map.py [--out PATH]", file=sys.stderr)
     raise SystemExit(2)
 
