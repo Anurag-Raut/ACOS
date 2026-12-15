@@ -69,6 +69,17 @@
           "scenario": {"type": "string", "description": "repo-relative scenario path"},
           "scenario_sha256": {"type": ["string", "null"]},
           "apk_sha256": {"type": ["string", "null"]},
+          "extra_apks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["path", "sha256"],
+              "properties": {
+                "path": {"type": "string"},
+                "sha256": {"type": ["string", "null"]}
+              }
+            }
+          },
           "variant": {"enum": ["good", "wrong", "negative"]},
           "expected": {"enum": ["pass", "fail"]},
           "verdict": {"enum": ["pass", "fail", "error"]},

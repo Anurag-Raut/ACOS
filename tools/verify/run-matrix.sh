@@ -128,9 +128,7 @@ ACOS_ART="$BIN_ROOT/$PROFILE/acos-art"
 
 if [ -n "$SUITE_MANIFEST" ]; then
     [ -f "$SUITE_MANIFEST" ] || { echo "run-matrix: suite manifest not found: $SUITE_MANIFEST" >&2; exit 2; }
-    while IFS= read -r _s; do
-        [ -n "$_s" ] && SCENARIOS+=("$_s")
-    done < <(python3 -I - "$SUITE_MANIFEST" <<'PY'
+    if ! manifest_output="$(python3 -I - "$SUITE_MANIFEST" <<'PY'
 import json
 import re
 import sys
@@ -140,13 +138,28 @@ with open(path, errors="replace") as f:
     text = f.read()
 items = []
 if path.endswith(".json"):
-    data = json.loads(text)
-    entries = data.get("scenarios", []) if isinstance(data, dict) else data
+    try:
+        data = json.loads(text)
+    except Exception as exc:
+        print(f"run-matrix: invalid suite manifest JSON: {exc}", file=sys.stderr)
+        sys.exit(2)
+    if isinstance(data, dict):
+        entries = data.get("scenarios")
+    elif isinstance(data, list):
+        entries = data
+    else:
+        print("run-matrix: suite manifest must be an object or list", file=sys.stderr)
+        sys.exit(2)
+    if not isinstance(entries, list):
+        print("run-matrix: suite manifest has no scenarios list", file=sys.stderr)
+        sys.exit(2)
     for entry in entries:
         if isinstance(entry, str):
-            items.append(entry)
+            items.append(entry.strip())
         elif isinstance(entry, dict):
-            items.append(entry.get("scenario") or entry.get("path") or entry.get("id"))
+            value = entry.get("scenario") or entry.get("path") or entry.get("id")
+            if isinstance(value, str):
+                items.append(value.strip())
 else:
     in_scenarios = False
     for raw in text.splitlines():
@@ -160,13 +173,27 @@ else:
             m = re.match(r"^\s*-\s*(.+)$", line)
             if m:
                 items.append(m.group(1).strip().strip("'\""))
-            elif re.match(r"^[A-Za-z0-9_]+:", line):
+            elif re.match(r"^[A-Za-z0-9_.-]+:", line):
                 in_scenarios = False
+items = [item for item in items if item]
+if not items:
+    print(f"run-matrix: suite manifest selected no scenarios: {path}", file=sys.stderr)
+    sys.exit(2)
 for item in items:
-    if item:
-        print(item)
+    print(item)
 PY
-)
+    )"; then
+        echo "run-matrix: failed to parse suite manifest: $SUITE_MANIFEST" >&2
+        exit 2
+    fi
+    while IFS= read -r _s; do
+        [ -n "$_s" ] && SCENARIOS+=("$_s")
+    done <<<"$manifest_output"
+    if [ "${#SCENARIOS[@]}" -eq 0 ]; then
+        echo "run-matrix: suite manifest selected no scenarios: $SUITE_MANIFEST" >&2
+        exit 2
+    fi
+    EXPLICIT_SCENARIOS=1
 fi
 
 # ---- default scenario set: the ART counter path + every negative twin ----
@@ -389,8 +416,9 @@ import time
 import uuid
 
 (ROOT, OUT, PROFILE, ACOS, ACOS_ART, ENGINE, REPS, SAMPLE_MS, SETTLE_S,
- TIMEOUT_S, ARTIFACTS, APK_OVERRIDE, CONTAMINATED) = sys.argv[1:14]
-SCENARIOS = sys.argv[14:]
+ TIMEOUT_S, ARTIFACTS, APK_OVERRIDE, CONTAMINATED,
+ SUITE_MANIFEST) = sys.argv[1:15]
+SCENARIOS = sys.argv[15:]
 REPS, SAMPLE_MS, SETTLE_S, TIMEOUT_S = int(REPS), int(SAMPLE_MS), int(SETTLE_S), int(TIMEOUT_S)
 sys.path.insert(0, os.path.join(ROOT, "tools", "bench"))
 import benchlib  # noqa: E402
@@ -475,12 +503,21 @@ def read_scenario(path):
         m = re.search(r"(?m)^needs_env:\s*\n((?:[ \t]+-[ \t]+.*\n?)+)", text)
         if m:
             needs = [line.split("-", 1)[1].strip().strip('"\'') for line in m.group(1).splitlines() if "-" in line]
+    extra_apks = []
+    m = re.search(r"(?m)^extra_apks:\s*\[(.*?)\]\s*$", text)
+    if m:
+        extra_apks = [w.strip().strip('"\'') for w in m.group(1).split(",") if w.strip()]
+    else:
+        m = re.search(r"(?m)^extra_apks:\s*\n((?:[ \t]+-[ \t]+.*\n?)+)", text)
+        if m:
+            extra_apks = [line.split("-", 1)[1].strip().strip('"\'') for line in m.group(1).splitlines() if "-" in line]
     norm = path.replace(os.sep, "/")
     if "/negative/" in norm or expectation in ("fail", "non_pass", "unsupported"):
         variant = "negative"
     else:
         variant = "good"
     return {"name": name, "app": app, "app_path": resolve_app(path, app),
+            "extra_apks": extra_apks,
             "expectation": expectation,
             "expected": "pass" if expectation == "pass" else "fail",
             "expect_error": expect_error, "needs_env": needs,
@@ -812,6 +849,13 @@ def run_one(scenario, rep, index):
     acos_mem = {"value_mib": anon_settled, "metric_type": "CGROUP_ANON_SHMEM",
                 "state": "cold-process", "settle_s": SETTLE_S if anon_settled is not None else None}
     legacy_cmp = benchlib.compare_memory(acos_mem, benchlib.legacy_memory_reference())
+    extra_apk_shas = []
+    for raw in meta.get("extra_apks") or []:
+        resolved = resolve_app(scenario, raw)
+        extra_apk_shas.append({"path": resolved, "sha256": sha256(resolved)})
+    fallback_apk = (
+        resolve_app(scenario, APK_OVERRIDE) if APK_OVERRIDE else meta["app_path"]
+    )
     return {
         "run_id": rid,
         "utc": utc(),
@@ -822,7 +866,8 @@ def run_one(scenario, rep, index):
         "engine": ENGINE_LABEL,
         "scenario": scenario,
         "scenario_sha256": meta["sha256"],
-        "apk_sha256": (verdict_obj.get("app") or {}).get("sha256") or sha256(meta["app_path"]),
+        "apk_sha256": (verdict_obj.get("app") or {}).get("sha256") or sha256(fallback_apk),
+        "extra_apks": extra_apk_shas,
         "variant": meta["variant"],
         "expected": meta["expected"],
         "expectation": meta["expectation"],
@@ -977,6 +1022,10 @@ def main():
             "no_skipped_required": len(skipped_required) == 0,
         },
     }
+    suite_manifest_prov = {
+        "path": SUITE_MANIFEST or None,
+        "sha256": sha256(SUITE_MANIFEST) if SUITE_MANIFEST else None,
+    }
     result = {
         "schema": benchlib.MATRIX_SCHEMA,
         "utc": utc(),
@@ -986,7 +1035,8 @@ def main():
             engine=ENGINE_LABEL,
             extra={"artifacts_dir": os.path.relpath(ARTIFACTS, ROOT),
                    "sample_ms": SAMPLE_MS, "settle_s": SETTLE_S,
-                   "engine_flag": ENGINE_FLAG, "strict": STRICT}),
+                   "engine_flag": ENGINE_FLAG, "strict": STRICT,
+                   "suite_manifest": suite_manifest_prov}),
         "legacy_reference": benchlib.legacy_memory_reference(),
         "runs": rows,
         "summary": summary,
@@ -1047,4 +1097,4 @@ exec "$ROOT/tools/art-runtime/run-exclusive.sh" --task "W29-matrix" -- \
     "$ROOT/tools/guard/guarded.sh" --mem 8G --time 900 -- \
     python3 -I "$ARTIFACTS/driver.py" "$ROOT" "$OUT" "$PROFILE" "$ACOS" "$ACOS_ART" \
     "$ENGINE" "$REPS" "$SAMPLE_MS" "$SETTLE_S" "$TIMEOUT_S" "$ARTIFACTS" \
-    "$APK_OVERRIDE" "$CONTAMINATED" "${SCENARIOS[@]}"
+    "$APK_OVERRIDE" "$CONTAMINATED" "$SUITE_MANIFEST" "${SCENARIOS[@]}"

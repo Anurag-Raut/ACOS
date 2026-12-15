@@ -792,13 +792,30 @@ def full_primary_extras(client: "Mcp", args, sid: str, host_dir: Path):
         )
     )
     net_error = net.get("error") or {}
-    net_text = (net_error.get("message") or "") + json.dumps(
-        net_error.get("details") or {}
-    )
+    net_details = net_error.get("details") or {}
+    if not isinstance(net_details, dict):
+        net_details = {}
+    net_reply = net_details.get("reply") or {}
+    if not isinstance(net_reply, dict):
+        net_reply = {}
+    net_message = net_error.get("message") or ""
+    net_reply_message = net_reply.get("message") or ""
+    net_text = (net_message + " " + net_reply_message).lower()
+    net_code = net_error.get("code")
+    net_reply_code = net_reply.get("code")
     net_refused = (
-        net_error.get("code")
-        in {"INVALID_ARGUMENT", "NETWORK_UNAVAILABLE", "SERVICE_MODULE_REJECTED"}
-        and "network" in net_text.lower()
+        net.get("status") != "pass"
+        and (
+            (
+                net_code == "INVALID_ARGUMENT"
+                and net_details.get("art_code") == "SERVICE_MODULE_REJECTED"
+                and net_reply_code == "SERVICE_MODULE_REJECTED"
+            )
+            or net_code == "SERVICE_MODULE_REJECTED"
+            or net_reply_code == "SERVICE_MODULE_REJECTED"
+        )
+        and "service module network: module is off" in net_text
+        and '"status" was not applied' in net_text
     )
     check(
         "acos_net",
@@ -1812,13 +1829,16 @@ def main() -> int:
             if not scenario.is_file():
                 raise SmokeError(f"--scenario {scenario} is not a file")
             artifacts.mkdir(parents=True, exist_ok=True)
-            if scratch_dir is None:
-                scratch_dir = Path(
-                    tempfile.mkdtemp(
-                        prefix="acos-mcp-scenario-", dir=str(full_work_root())
+            if args.mode == "full":
+                if scratch_dir is None:
+                    scratch_dir = Path(
+                        tempfile.mkdtemp(
+                            prefix="acos-mcp-scenario-", dir=str(full_work_root())
+                        )
                     )
-                )
-            run_scenario = scratch_dir / (scenario.stem + ".scenario.yaml")
+                run_scenario = scratch_dir / (scenario.stem + ".scenario.yaml")
+            else:
+                run_scenario = artifacts / (scenario.stem + ".scenario.yaml")
             text = scenario.read_text()
             scenario_apk = (
                 Path(args.scenario_apk).resolve()

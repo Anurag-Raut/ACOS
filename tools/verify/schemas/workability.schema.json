@@ -8,6 +8,7 @@
     "schema": {"const": "acos.workability.v1"},
     "provenance": {
       "type": "object",
+      "minProperties": 1,
       "required": [
         "utc",
         "git_head",
@@ -28,6 +29,8 @@
         "tier": {"type": "integer", "enum": [0, 1, 2]},
         "strict": {"type": "boolean"},
         "partial": {"type": "boolean"},
+        "interrupted": {"type": "boolean"},
+        "interruption_reason": {"type": ["string", "null"]},
         "only": {"type": ["string", "null"]},
         "with_install": {"type": "boolean"},
         "no_build": {"type": "boolean"},
@@ -61,9 +64,11 @@
     },
     "summary": {
       "type": "object",
+      "minProperties": 1,
       "required": [
         "total",
         "passed",
+        "pinned_failed",
         "failed",
         "skipped",
         "unsupported",
@@ -80,6 +85,7 @@
       "properties": {
         "total": {"type": "integer", "minimum": 0},
         "passed": {"type": "integer", "minimum": 0},
+        "pinned_failed": {"type": "integer", "minimum": 0},
         "failed": {"type": "integer", "minimum": 0},
         "skipped": {"type": "integer", "minimum": 0},
         "unsupported": {"type": "integer", "minimum": 0},
@@ -89,6 +95,7 @@
         "expired_quarantine": {"type": "integer", "minimum": 0},
         "quarantine_errors": {"type": "integer", "minimum": 0},
         "partial": {"type": "boolean"},
+        "interrupted": {"type": "boolean"},
         "strict": {"type": "boolean"},
         "gates": {"type": "object"},
         "ok": {"type": "boolean"}
@@ -96,8 +103,10 @@
     },
     "items": {
       "type": "array",
+      "minItems": 1,
       "items": {
         "type": "object",
+        "minProperties": 1,
         "required": [
           "id",
           "kind",
@@ -121,7 +130,8 @@
               "smoke_system_apps",
               "rust_ignored",
               "heavy_test",
-              "install_smoke"
+              "install_smoke",
+              "webview_settings"
             ]
           },
           "pillar": {"type": ["string", "null"]},
