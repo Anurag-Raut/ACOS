@@ -1031,7 +1031,10 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              its `line` gains a `(repeated N times)` suffix. Returns `total`, `count`, `collapsed`, \
              `filter` (the defaults that were applied) plus `launched` and `stage_reached`. An empty \
              buffer is a valid pass, but is only meaningful once the app reached `onCreate`; check \
-             `stage_reached` before concluding the run was clean. It never fabricates lifecycle lines.",
+             `stage_reached` before concluding the run was clean. It never fabricates lifecycle lines. \
+             After the guest dies (including an app crash) it still succeeds with `live: false`, \
+             serving the persisted `logs/logcat.txt` and the `session-exit.json` crash record in \
+             `crash` (`exception`, `message`, `stack`).",
             with_base(json!({
                 "tag": {"type": "string", "description": "Keep only records whose tag contains this substring."},
                 "min_priority": {"type": ["string", "integer"], "description": "Minimum logcat priority (`V`/`D`/`I`/`W`/`E`/`F` or 2..7). Defaults to `W`."},

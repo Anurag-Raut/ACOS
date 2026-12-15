@@ -42,6 +42,7 @@ use acos_protocol::{
     Backend as ProtocolBackend, Envelope, ErrorCode, Fidelity, LogLevel, Metrics, ProtocolError,
     Selector,
 };
+use acos_verify::backend::LogRecord;
 use acos_verify::BackendError;
 use serde_json::{json, Value};
 
@@ -1549,6 +1550,55 @@ impl ServeEngine {
         // Correctness first: a dead guest must never answer from its cache.
         // Every verb starts with the child's own liveness, not with a frame.
         if let Some(exit) = session.liveness() {
+            if tool == "acos_logs" {
+                let started = std::time::Instant::now();
+                if let Some((assertion, message)) = trust_refusal(trust, tool, args) {
+                    return art_failure(
+                        request_id,
+                        Some(id),
+                        trust,
+                        ErrorCode::InsufficientHostEvidence,
+                        message,
+                        json!({
+                            "engine": ENGINE_ART,
+                            "verb": tool,
+                            "assertion": assertion,
+                            "trust_guard": "crate::trust::TrustGuard (observe/logs_since fail closed)",
+                            "allowed": ["acos_observe (frame only)", "acos_tap", "acos_key", "acos_text", "acos_swipe"],
+                        }),
+                    );
+                }
+                return match dead_logs(&mut session, &held.artifacts, args) {
+                    Ok(result) => {
+                        let mut result = result;
+                        result["session_id"] = json!(id);
+                        label_meta(&mut result, ENGINE_ART, trust, evidence_for(tool));
+                        if let Some(object) = result.as_object_mut() {
+                            object.insert("animations".into(), json!(session.animations()));
+                            object.insert("insets".into(), json!(session.insets()));
+                            object.insert(
+                                "modules_summary".into(),
+                                modules_summary(session.modules()),
+                            );
+                            object.insert(
+                                "extra_apks".into(),
+                                extra_apks_json(session.extra_apks()),
+                            );
+                        }
+                        label_timing(&mut result, &session, tool, started);
+                        Envelope::pass(
+                            request_id,
+                            ProtocolBackend::AcosNative,
+                            Fidelity::ArtReference,
+                            Metrics::wall_ms(0),
+                        )
+                        .with_session_id(id.to_string())
+                        .with_value_result(result)
+                        .with_capabilities(capabilities_for(tool))
+                    }
+                    Err(error) => art_error(request_id, Some(id), trust, &error),
+                };
+            }
             return guest_exit_envelope(request_id, id, held, &mut session, tool, &exit);
         }
         // Then policy: the same fail-closed rules verify's TrustGuard applies.
@@ -2141,18 +2191,10 @@ fn trust_refusal(trust: Trust, tool: &str, args: &Value) -> Option<(&'static str
 /// `INTERNAL` is never used for a guest death (W53/W55).
 /// Ensure `<artifacts>/logs/logcat.txt` exists and carries any entries written
 /// to `art-frames/logd-final.jsonl` at teardown (trusted runs only).
-fn flush_logcat_from_final(artifacts: &Path) {
-    let logcat = artifacts.join(acos_protocol::artifacts::logcat_file_name());
-    if !logcat.is_file() {
-        let dump = artifacts.join("art-frames").join("logd-final.jsonl");
-        if dump.is_file() {
-            if let Some(parent) = logcat.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::write(&logcat, "--------- beginning of main\n");
-        }
-    }
-    crate::verify::merge_final_logd(artifacts);
+fn flush_logcat_from_final(
+    artifacts: &Path,
+) -> Result<(), crate::verify::LogdMergeError> {
+    crate::verify::merge_final_logd(artifacts)
 }
 
 fn guest_exit_envelope(
@@ -2165,7 +2207,12 @@ fn guest_exit_envelope(
 ) -> Envelope {
     let discarded = session.invalidate_frame();
     if held.trust == Trust::Trusted {
-        flush_logcat_from_final(&held.artifacts);
+        if let Err(error) = flush_logcat_from_final(&held.artifacts) {
+            eprintln!(
+                "acos serve: persisted log merge failed ({}): {}",
+                error.reason, error.detail
+            );
+        }
     }
     let exit_doc = crate::failure::read_session_exit(&held.artifacts);
     let classified = crate::failure::classify_session_exit(&held.artifacts).or_else(|| {
@@ -2177,11 +2224,24 @@ fn guest_exit_envelope(
         Some((code, facts)) => (code, json!(facts)),
         None => (ErrorCode::GuestExited, Value::Null),
     };
-    let detail = format!(
-        "GUEST_EXITED: the ART guest for session `{id}` is not alive ({}), so `{verb}` has no \
-         live frame to observe; the cached frame was discarded, not served",
-        describe_exit(exit)
-    );
+    let crash_summary = (code == ErrorCode::AppCrashed)
+        .then(|| crate::failure::crash_summary(&facts))
+        .flatten();
+    let detail = match crash_summary {
+        Some(summary) => format!(
+            "{}: the ART guest for session `{id}` crashed ({}; {}), so `{verb}` has no live \
+             frame to observe; the cached frame was discarded, not served",
+            code.as_str(),
+            describe_exit(exit),
+            summary
+        ),
+        None => format!(
+            "{}: the ART guest for session `{id}` is not alive ({}), so `{verb}` has no \
+             live frame to observe; the cached frame was discarded, not served",
+            code.as_str(),
+            describe_exit(exit)
+        ),
+    };
     let mut details = json!({
         "verb": verb,
         "guest_exit": exit.to_json(),
@@ -2197,6 +2257,9 @@ fn guest_exit_envelope(
         })),
         "launch_hint": "call acos_launch with this session id to start a fresh guest",
     });
+    if let Some(crash) = crate::failure::crash_record(&details["session_exit"]) {
+        details["crash"] = crash;
+    }
     if let Some(doc) = exit_doc.as_ref() {
         if let Some(error_logs) = doc
             .get("error_logs")
@@ -2226,12 +2289,20 @@ fn guest_exit_envelope(
             details["stderr_tail"] = Value::Array(stderr_tail.clone());
         }
     }
-    with_hint(
-        art_failure(request_id, Some(id), held.trust, code, detail, details),
+    let hint = if code == ErrorCode::AppCrashed {
+        "The app process crashed (uncaught exception or native signal). Read error.message \
+         and details.crash (exception, message, stack, root_cause); `acos_logs` still serves \
+         the persisted logcat and crash record after death (`live:false`). `acos_launch` on \
+         this session id relaunches a fresh guest (the dead session's frame is never returned)."
+    } else {
         "The guest process ended. `acos_launch` on this session id relaunches a fresh guest \
          (it never returns the dead session's frame). Read details.session_exit / \
          details.error_logs / details.unsupported_apis / details.guest_exit and the session's \
-         logcat before retrying the same app.",
+         logcat before retrying the same app."
+    };
+    with_hint(
+        art_failure(request_id, Some(id), held.trust, code, detail, details),
+        hint,
     )
 }
 
@@ -4408,12 +4479,7 @@ impl PendingRn {
     }
 }
 
-fn logs(
-    session: &mut ArtSession,
-    artifacts: &Path,
-    args: &Value,
-) -> Result<(Value, Option<PendingRn>), BackendError> {
-    // Arguments first: an invalid one fails before the guest buffer is read.
+fn log_filter_args(args: &Value) -> Result<(bool, Option<i32>, Option<String>), BackendError> {
     let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
     let requested = args.get("min_priority");
     let explicit_priority = match requested {
@@ -4430,8 +4496,8 @@ fn logs(
                     return Err(BackendError::Error {
                         code: ErrorCode::InvalidArgument,
                         detail: format!(
-                        "min_priority `{text}` is not a logcat priority; use V/D/I/W/E/F or 2..7"
-                    ),
+                            "min_priority `{text}` is not a logcat priority; use V/D/I/W/E/F or 2..7"
+                        ),
                     })
                 }
             }
@@ -4441,6 +4507,15 @@ fn logs(
         .get("tag")
         .and_then(Value::as_str)
         .map(str::to_ascii_lowercase);
+    Ok((all, explicit_priority, tag))
+}
+
+fn logs(
+    session: &mut ArtSession,
+    artifacts: &Path,
+    args: &Value,
+) -> Result<(Value, Option<PendingRn>), BackendError> {
+    let (all, explicit_priority, tag) = log_filter_args(args)?;
     let records = session.logs_since(0)?;
     // METRO4/METRO6: the React Native redbox as data, read from the whole
     // buffer (not the filtered view).
@@ -4463,9 +4538,50 @@ fn logs(
             .display()
             .to_string()
     });
-    let package = session.package().to_string();
-    // An explicit request disables the default package union: the caller asked
-    // for one filter and must get exactly that.
+    let view = build_log_view(
+        all,
+        explicit_priority,
+        tag.as_deref(),
+        session.package(),
+        false,
+        records,
+    );
+    let total = view.total;
+    let matched = view.matched;
+    let reply = json!({
+        "launched": true,
+        "stage_reached": "first_frame",
+        "total": total,
+        "count": matched,
+        "collapsed": 0,
+        "filter": view.filter,
+        "logs": view.lines,
+        "log_path": log_path,
+        "crash": crash.map(|crash| json!({
+            "exception": crash.exception,
+            "message": crash.message,
+            "fatal": crash.fatal,
+        })),
+        "note": logs_empty_note(total, matched),
+    });
+    Ok((reply, rn))
+}
+
+struct LogView {
+    lines: Vec<Value>,
+    filter: Value,
+    total: usize,
+    matched: usize,
+}
+
+fn build_log_view(
+    all: bool,
+    explicit_priority: Option<i32>,
+    tag: Option<&str>,
+    package: &str,
+    persisted: bool,
+    records: Vec<LogRecord>,
+) -> LogView {
     let default_view = !all && explicit_priority.is_none() && tag.is_none();
     let floor = if all {
         2
@@ -4475,7 +4591,7 @@ fn logs(
     let package_filter = default_view && !package.is_empty();
     let total = records.len();
     let package = if package_filter {
-        Some(package.as_str())
+        Some(package)
     } else {
         None
     };
@@ -4487,7 +4603,7 @@ fn logs(
                 &record.tag,
                 &record.message,
                 floor,
-                tag.as_deref(),
+                tag,
                 package,
             )
         })
@@ -4521,34 +4637,25 @@ fn logs(
             })
         })
         .collect();
-    let reply = json!({
-        "launched": true,
-        "stage_reached": "first_frame",
-        "total": total,
-        "count": records.len(),
-        "collapsed": 0,
-        "filter": {
+    let note = if default_view {
+        "default view: priority >= W plus records naming the app package; pass \"all\": true (or min_priority \"V\") for the whole buffer"
+    } else if persisted {
+        "explicit filter applied; the persisted logs/logcat.txt keeps every record"
+    } else {
+        "explicit filter applied; the guest buffer and logs/logcat.txt keep every record"
+    };
+    LogView {
+        matched: records.len(),
+        total,
+        lines,
+        filter: json!({
             "min_priority": min_priority,
             "package": if package_filter { json!(package) } else { Value::Null },
             "default_view": default_view,
             "dropped": filtered,
-            "note": if default_view {
-                "default view: priority >= W plus records naming the app package; pass \
-                 \"all\": true (or min_priority \"V\") for the whole buffer"
-            } else {
-                "explicit filter applied; the guest buffer and logs/logcat.txt keep every record"
-            },
-        },
-        "logs": lines,
-        "log_path": log_path,
-        "crash": crash.map(|crash| json!({
-            "exception": crash.exception,
-            "message": crash.message,
-            "fatal": crash.fatal,
-        })),
-        "note": logs_empty_note(total, records.len()),
-    });
-    Ok((reply, rn))
+            "note": note,
+        }),
+    }
 }
 
 fn logs_empty_note(total: usize, matched: usize) -> String {
@@ -4561,6 +4668,192 @@ fn logs_empty_note(total: usize, matched: usize) -> String {
             "0 of {total} buffered log records matched the active filter; pass \"all\": true (or min_priority \"V\") or inspect logs/logcat.txt for the full buffer"
         )
     }
+}
+
+fn parse_logcat_line(line: &str) -> Option<LogRecord> {
+    let mut rest = line.trim_start();
+    let ts_end = rest.find(char::is_whitespace)?;
+    let timestamp_ms: u64 = rest[..ts_end].parse().ok()?;
+    rest = rest[ts_end..].trim_start();
+    let seq_end = rest.find(char::is_whitespace)?;
+    let seq: u64 = rest[..seq_end].parse().ok()?;
+    rest = rest[seq_end..].trim_start();
+    let level_end = rest.find(char::is_whitespace)?;
+    let token = &rest[..level_end];
+    if token.chars().count() != 1 {
+        return None;
+    }
+    let level = match token {
+        "V" => LogLevel::Verbose,
+        "D" => LogLevel::Debug,
+        "W" => LogLevel::Warn,
+        "E" | "F" => LogLevel::Error,
+        "I" => LogLevel::Info,
+        _ => return None,
+    };
+    rest = rest[level_end..].trim_start_matches(' ');
+    let (tag, message) = rest.split_once(": ").unwrap_or((rest, ""));
+    Some(LogRecord {
+        seq,
+        timestamp_ms,
+        level,
+        tag: tag.to_string(),
+        message: message.to_string(),
+    })
+}
+
+fn parse_logcat_records(text: &str) -> Vec<LogRecord> {
+    let mut records: Vec<LogRecord> = Vec::new();
+    for raw in text.lines() {
+        if raw.starts_with("--------- ") || raw.starts_with("--- logcat mirror truncated") {
+            continue;
+        }
+        if let Some(record) = parse_logcat_line(raw) {
+            records.push(record);
+        } else if let Some(last) = records.last_mut() {
+            last.message.push('\n');
+            last.message.push_str(raw);
+        }
+    }
+    records
+}
+
+fn logcat_has_body(text: &str) -> bool {
+    text.lines().any(|raw| {
+        let trimmed = raw.trim();
+        !trimmed.is_empty()
+            && !raw.starts_with("--------- ")
+            && !raw.starts_with("--- logcat mirror truncated")
+    })
+}
+
+fn dead_logs_read_error(
+    artifacts: &Path,
+    logcat_path: &Path,
+    reason: &str,
+    detail: String,
+    crash: &Value,
+) -> BackendError {
+    BackendError::Protocol {
+        code: ErrorCode::ArtifactsInvalid,
+        detail,
+        hint: Some(format!(
+            "The persisted log evidence at {} is unavailable. The session's runtime artifacts are              under {}; check that logs/logcat.txt exists, is a regular file owned by this user,              and is valid logcat text. Never treat missing evidence as an empty log buffer.",
+            logcat_path.display(),
+            artifacts.display()
+        )),
+        details: Some(json!({
+            "reason": reason,
+            "path": logcat_path.display().to_string(),
+            "live": false,
+            "crash": crash,
+        })),
+    }
+}
+
+fn dead_logs(
+    session: &ArtSession,
+    artifacts: &Path,
+    args: &Value,
+) -> Result<Value, BackendError> {
+    let (all, explicit_priority, tag) = log_filter_args(args)?;
+    let logcat_path = artifacts.join(acos_protocol::artifacts::logcat_file_name());
+    let doc = crate::failure::read_session_exit(artifacts);
+    let facts = doc
+        .as_ref()
+        .map(|doc| crate::failure::session_exit_facts_for(doc, artifacts));
+    let crash = facts.as_ref().and_then(crate::failure::crash_record);
+    let crash_json = crash.clone().unwrap_or(Value::Null);
+    if let Err(error) = flush_logcat_from_final(artifacts) {
+        return Err(dead_logs_read_error(
+            artifacts,
+            &logcat_path,
+            error.reason,
+            error.detail,
+            &crash_json,
+        ));
+    }
+    let text = match crate::failure::read_confined_file(&logcat_path) {
+        Ok(bytes) => String::from_utf8(bytes).map_err(|error| {
+            dead_logs_read_error(
+                artifacts,
+                &logcat_path,
+                "logcat_invalid",
+                format!(
+                    "persisted logcat {} is not valid UTF-8: {error}",
+                    logcat_path.display()
+                ),
+                &crash_json,
+            )
+        })?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(dead_logs_read_error(
+                artifacts,
+                &logcat_path,
+                "logcat_missing",
+                format!(
+                    "persisted logcat {} is missing; the guest died before writing log evidence",
+                    logcat_path.display()
+                ),
+                &crash_json,
+            ))
+        }
+        Err(error) => {
+            return Err(dead_logs_read_error(
+                artifacts,
+                &logcat_path,
+                "logcat_unreadable",
+                format!(
+                    "persisted logcat {} cannot be read: {error}",
+                    logcat_path.display()
+                ),
+                &crash_json,
+            ))
+        }
+    };
+    let records = parse_logcat_records(&text);
+    if records.is_empty() && logcat_has_body(&text) {
+        return Err(dead_logs_read_error(
+            artifacts,
+            &logcat_path,
+            "logcat_invalid",
+            format!(
+                "persisted logcat {} contains no valid logcat records",
+                logcat_path.display()
+            ),
+            &crash_json,
+        ));
+    }
+    let view = build_log_view(
+        all,
+        explicit_priority,
+        tag.as_deref(),
+        session.package(),
+        true,
+        records,
+    );
+    let total = view.total;
+    let matched = view.matched;
+    let log_path = Some(
+        std::fs::canonicalize(&logcat_path)
+            .unwrap_or_else(|_| logcat_path.clone())
+            .display()
+            .to_string(),
+    );
+    Ok(json!({
+        "launched": true,
+        "stage_reached": "first_frame",
+        "live": false,
+        "total": total,
+        "count": matched,
+        "collapsed": 0,
+        "filter": view.filter,
+        "logs": view.lines,
+        "log_path": log_path,
+        "crash": crash,
+        "session_exit": facts,
+        "note": logs_empty_note(total, matched),
+    }))
 }
 
 /// MPROC1: the session's extra APKs as reply data — the caller's spelling of
@@ -8801,6 +9094,32 @@ done\n",
             settle_timeout_arg(&json!({"settle_timeout_ms": 200})).unwrap(),
             Some(200)
         );
+    }
+
+    #[test]
+    fn corrupt_final_dump_is_invalid_evidence_not_an_empty_buffer() {
+        let dir = repo_root_for_test().join(format!(
+            "serve-corrupt-dump-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("art-frames")).unwrap();
+        std::fs::write(
+            dir.join("art-frames/logd-final.jsonl"),
+            "{\"seq\":1,\"tag\":\"t\",\"message\":\"ok\"}\nnot json\n",
+        )
+        .unwrap();
+        let error = flush_logcat_from_final(&dir).expect_err("corrupt dump must fail");
+        assert_eq!(error.reason, "dump_invalid", "{}", error.detail);
+        assert!(!dir.join("logs/logcat.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn repo_root_for_test() -> std::path::PathBuf {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let cache = dir.join(".cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::canonicalize(&cache).unwrap_or(cache)
     }
 
 }

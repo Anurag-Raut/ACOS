@@ -736,6 +736,10 @@ pub trait SessionBackend {
         None
     }
 
+    fn observation_crash(&mut self) -> Option<acos_verify::backend::CrashRecord> {
+        self.last_crash()
+    }
+
     /// Log records newer than `since` (monotonic per-session sequence).
     ///
     /// A backend that reports `logs: true` must implement this; the default is
@@ -883,7 +887,7 @@ impl EngineBackend {
     /// a tree whose `frame_seq` differs from the capture's is a backend defect
     /// and is reported, never patched over.
     fn bind_observation(
-        &self,
+        &mut self,
         observed: ObservedFrame,
     ) -> Result<SessionObservation, BackendError> {
         let seq = observed.frame_seq();
@@ -923,7 +927,7 @@ impl EngineBackend {
         };
         let (crashed, settle) = match self {
             EngineBackend::Session { session, .. } => {
-                (session.last_crash(), session.bound_settle().cloned())
+                (session.observation_crash(), session.bound_settle().cloned())
             }
             EngineBackend::Native(_) => (None, None),
         };
