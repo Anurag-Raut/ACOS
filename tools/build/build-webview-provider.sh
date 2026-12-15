@@ -37,6 +37,7 @@ APKSIGNER="$BT/apksigner"
 
 APP_DIR="$ROOT/fixtures/apps/webview-provider"
 APPEND_PY="$ROOT/tools/build/apk_append.py"
+KEYSTORE_PY="$ROOT/tools/build/gen-debug-keystore.py"
 
 OUT="$ROOT/fixtures/build/apps/webview-provider.apk"
 WORK=""
@@ -75,6 +76,8 @@ for t in "$AAPT2" "$D8" "$ZIPALIGN" "$APKSIGNER"; do
 done
 [ -f "$ANDROID_JAR" ] || die "android.jar not found: $ANDROID_JAR"
 [ -f "$APPEND_PY" ] || die "helper not found: $APPEND_PY"
+[ -f "$KEYSTORE_PY" ] || die "helper not found: $KEYSTORE_PY"
+command -v openssl >/dev/null 2>&1 || die "openssl not found on PATH"
 [ -d "$APP_DIR/hidden-stubs" ] || die "provider stubs directory not found: $APP_DIR/hidden-stubs"
 [ -d "$APP_DIR/src" ] || die "provider sources not found: $APP_DIR/src"
 
@@ -86,15 +89,14 @@ mkdir -p "$WORK/stub-classes" "$WORK/classes" "$WORK/dex" "$(dirname -- "$OUT")"
 
 # The keystore: one per build tree, the same debug key build-apps.sh uses, so a
 # session's `PackageInfo` signature is stable across rebuilds.
-KEYSTORE="${ACOS_DEBUG_KEYSTORE:-$(dirname -- "$OUT")/debug.keystore}"
 KEY_ALIAS="androiddebugkey"
 KEY_PASS="android"
-if [ ! -f "$KEYSTORE" ]; then
-    log "generating debug keystore $KEYSTORE"
-    keytool -genkeypair -keystore "$KEYSTORE" -storepass "$KEY_PASS" \
-        -keypass "$KEY_PASS" -alias "$KEY_ALIAS" -keyalg RSA -keysize 2048 \
-        -validity 10000 -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1 ||
-        die "keytool failed to create $KEYSTORE"
+if [ -n "${ACOS_DEBUG_KEYSTORE:-}" ] && [ -f "$ACOS_DEBUG_KEYSTORE" ]; then
+    KEYSTORE="$ACOS_DEBUG_KEYSTORE"
+else
+    KEYSTORE="${ACOS_DEBUG_KEYSTORE:-$(dirname -- "$OUT")/debug.p12}"
+    python3 "$KEYSTORE_PY" "$KEYSTORE" "$KEY_ALIAS" "$KEY_PASS" ||
+        die "failed to create $KEYSTORE"
 fi
 
 log "generating hidden-API stubs + provider surface"

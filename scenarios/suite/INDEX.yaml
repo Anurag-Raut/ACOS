@@ -25,7 +25,7 @@ tasks:
     title: build/install then first frame
     app: counter
     apk: fixtures/build/apps/counter.apk
-    apk_sha256: e037aee210471283479f04339235e783c1d344aa560f82a22ae1b53ee6610366
+    apk_sha256: f455f8930812568b4476f913de1353d50c358980e026b0c633934d58b50c9069
     verbs: [launch, wait_for, assert_text, assert_no_crash]
     good:
       scenario: T01-install-good.yaml
@@ -46,7 +46,7 @@ tasks:
     title: state logic 0 -> 1 -> 2 -> reset
     app: counter
     apk: fixtures/build/apps/counter.apk
-    apk_sha256: e037aee210471283479f04339235e783c1d344aa560f82a22ae1b53ee6610366
+    apk_sha256: f455f8930812568b4476f913de1353d50c358980e026b0c633934d58b50c9069
     verbs: [launch, assert_text, tap, assert_log]
     good:
       scenario: T02-state-good.yaml
@@ -66,7 +66,7 @@ tasks:
     title: component render vs a frozen live-ART baseline
     app: hello-views
     apk: fixtures/build/apps/hello-views.apk
-    apk_sha256: 3c00f4cacca563351f43b797b8fe855c3413593a1c81aeb6ec0f3cc155a5e429
+    apk_sha256: 958a7019f1a0ec94846aed9dfbecc5fa0b941bf836768e6e258981171cf95fba
     verbs: [launch, wait_for, assert_text, assert_region]
     good:
       scenario: T03-render-good.yaml
@@ -95,7 +95,7 @@ tasks:
     title: long text, RTL and spanned runs
     app: widget-gallery
     apk: fixtures/build/apps/widget-gallery.apk
-    apk_sha256: bad162f7928da534e4d4ef149b003bb3823ff9a72583699de583bb3ad2a08d76
+    apk_sha256: 3c88c146de5f27432a6deee2872bb66e57762910f34d7ad4de15b5b514f5dd64
     verbs: [launch, assert_text]
     good:
       scenario: T04-text-good.yaml
@@ -119,7 +119,7 @@ tasks:
     status: UNSUPPORTED
     app: sqlite-crud
     apk: fixtures/build/apps/sqlite-crud.apk
-    apk_sha256: 0e50ebbd2ea3c037f1e92dc87cab370c5132af7890db80df971d9b050f0ef412
+    apk_sha256: 08ac68b0ac6b842462114c6bf16425d3262f59204eece4efc1c338a92e24c5b9
     verbs: []
     good: null
     wrong: null
@@ -141,7 +141,7 @@ tasks:
     title: tap -> new screen -> back
     app: fragments-nav
     apk: fixtures/build/apps/fragments-nav.apk
-    apk_sha256: 7636339889eab262f92e6d476043f76a5e58513082d2393bbea2ddf953c7a790
+    apk_sha256: d7a8d24ab0462504956c90f124b5fabd7641e90bb604d88b11ece1332e00eaa8
     verbs: [launch, assert_text, tap, back]
     good:
       scenario: T06-nav-good.yaml
@@ -168,7 +168,7 @@ tasks:
     title: type, submit, validated result
     app: form-validation
     apk: fixtures/build/apps/form-validation.apk
-    apk_sha256: 5528815228b63e3e29a5fda7aa45532024d0da056637daa2a7d98264b64efa10
+    apk_sha256: 5413897d590b5e0343cce5420823ac6583446d2dc6057f698adf927c149b577f
     verbs: [launch, wait_for, tap, type, assert_log, assert_text]
     good:
       scenario: T07-form-good.yaml
@@ -191,7 +191,7 @@ tasks:
     title: disk-backed persistence (single session)
     app: sqlite-crud
     apk: fixtures/build/apps/sqlite-crud.apk
-    apk_sha256: 0e50ebbd2ea3c037f1e92dc87cab370c5132af7890db80df971d9b050f0ef412
+    apk_sha256: 08ac68b0ac6b842462114c6bf16425d3262f59204eece4efc1c338a92e24c5b9
     verbs: [launch, assert_text, tap, type]
     good:
       scenario: T08-persist-good.yaml
@@ -214,7 +214,7 @@ tasks:
     title: reset returns to initial state
     app: counter
     apk: fixtures/build/apps/counter.apk
-    apk_sha256: e037aee210471283479f04339235e783c1d344aa560f82a22ae1b53ee6610366
+    apk_sha256: f455f8930812568b4476f913de1353d50c358980e026b0c633934d58b50c9069
     verbs: [launch, assert_text, tap, reset]
     good:
       scenario: T09-reset-good.yaml
@@ -238,7 +238,7 @@ tasks:
     title: per-session list isolation (no leakage between items)
     app: todo-list
     apk: fixtures/build/apps/todo-list.apk
-    apk_sha256: 4a8c72bac5c642af7ed766f495b8775a7f8a5414cc4afdb7bf435356689cabcf
+    apk_sha256: 0a28b126fc1970b5c87248e12be806957bf2e17c31b2f72a40ebb74c14c05351
     verbs: [launch, tap, type, assert_text, assert_not_visible]
     good:
       scenario: T10-isolation-good.yaml
@@ -261,7 +261,7 @@ tasks:
     title: shared state across two views
     app: fragments-nav
     apk: fixtures/build/apps/fragments-nav.apk
-    apk_sha256: 7636339889eab262f92e6d476043f76a5e58513082d2393bbea2ddf953c7a790
+    apk_sha256: d7a8d24ab0462504956c90f124b5fabd7641e90bb604d88b11ece1332e00eaa8
     verbs: [launch, assert_text, tap]
     good:
       scenario: T11-shared-good.yaml
@@ -281,7 +281,7 @@ tasks:
     title: dialog invocation (provider round trip blocked)
     app: dialogs-menus
     apk: fixtures/build/apps/dialogs-menus.apk
-    apk_sha256: e3e25ff139baf623abe65ccbcb126c694cb39c46c9366883010e0be8d6da6ae6
+    apk_sha256: fa8a361cc128e7ada70b4c0ad218dc23ac1300ce06f573a8d2ed649f4ce3b962
     verbs: [launch, assert_text, tap, assert_log, assert_no_crash]
     good:
       scenario: T12-dialog-good.yaml

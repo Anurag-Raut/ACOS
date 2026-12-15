@@ -202,6 +202,146 @@ def stats(values, resamples=BOOTSTRAP_RESAMPLES, seed=BOOTSTRAP_SEED, ci=0.95):
     return base
 
 
+def iqr(values):
+    xs = _clean(values)
+    if not xs:
+        return None
+    return percentile(xs, 75) - percentile(xs, 25)
+
+
+def mad(values):
+    xs = _clean(values)
+    if not xs:
+        return None
+    center = percentile(xs, 50)
+    return percentile([abs(x - center) for x in xs], 50)
+
+
+def trimmed_mean(values, fraction=0.05):
+    xs = sorted(_clean(values))
+    n = len(xs)
+    if n == 0:
+        return None
+    k = int(math.floor(n * float(fraction)))
+    if k <= 0:
+        return sum(xs) / n
+    if 2 * k >= n:
+        k = max(0, (n - 1) // 2)
+    kept = xs[k:n - k] if k else xs
+    return sum(kept) / len(kept)
+
+
+def summary(values, resamples=BOOTSTRAP_RESAMPLES, seed=BOOTSTRAP_SEED, ci=0.95):
+    xs = _clean(values)
+    base = stats(xs, resamples=resamples, seed=seed, ci=ci)
+    base.update({
+        "p25": percentile(xs, 25),
+        "p75": percentile(xs, 75),
+        "p99": percentile(xs, 99),
+        "iqr": iqr(xs),
+        "mad": mad(xs),
+        "trimmed_mean": trimmed_mean(xs),
+        "ci95": ([base["ci95_low"], base["ci95_high"]]
+                 if base.get("ci95_low") is not None else None),
+    })
+    base["method"] = ("linear-interpolated percentile; spread=(p95-p5)/p50; "
+                      "mad=median(|x-median|); iqr=p75-p25; trimmed_mean=5%; "
+                      "bootstrap 95% CI of the median")
+    return base
+
+
+def _normal_two_sided_p(z):
+    return math.erfc(abs(z) / math.sqrt(2.0))
+
+
+def mann_whitney_u(a, b):
+    xs = _clean(a)
+    ys = _clean(b)
+    n1, n2 = len(xs), len(ys)
+    out = {
+        "u": None, "u_a": None, "u_b": None,
+        "n_a": n1, "n_b": n2,
+        "z": None, "p": None, "p_value": None, "method": None,
+    }
+    if n1 == 0 or n2 == 0:
+        out["method"] = "empty sample"
+        return out
+    pooled = [(v, 0) for v in xs] + [(v, 1) for v in ys]
+    pooled.sort(key=lambda item: item[0])
+    ranks = [0.0] * len(pooled)
+    tie_groups = []
+    i = 0
+    while i < len(pooled):
+        j = i + 1
+        while j < len(pooled) and pooled[j][0] == pooled[i][0]:
+            j += 1
+        avg_rank = (i + 1 + j) / 2.0
+        for k in range(i, j):
+            ranks[k] = avg_rank
+        if j - i > 1:
+            tie_groups.append(j - i)
+        i = j
+    r1 = sum(ranks[k] for k in range(len(pooled)) if pooled[k][1] == 0)
+    u1 = r1 - n1 * (n1 + 1) / 2.0
+    u2 = n1 * n2 - u1
+    u = min(u1, u2)
+    total = n1 + n2
+    tie_term = sum(t ** 3 - t for t in tie_groups)
+    variance = (n1 * n2 / 12.0) * ((total + 1) - tie_term / (total * (total - 1)))
+    mean = n1 * n2 / 2.0
+    if variance <= 0:
+        z = 0.0
+        p = 1.0
+    else:
+        z = (abs(u - mean) - 0.5)
+        if z < 0:
+            z = 0.0
+        z = z / math.sqrt(variance)
+        p = min(1.0, _normal_two_sided_p(z))
+    out.update({
+        "u": u, "u_a": u1, "u_b": u2, "z": z, "p": p, "p_value": p,
+        "method": "two-sided normal approximation with tie and continuity correction",
+    })
+    return out
+
+
+def bootstrap_diff_ci(a, b, resamples=BOOTSTRAP_RESAMPLES, seed=BOOTSTRAP_SEED,
+                      ci=0.95, statistic=None):
+    xs = _clean(a)
+    ys = _clean(b)
+    stat = statistic or (lambda values: percentile(values, 50))
+    out = {
+        "estimate": None, "diff": None, "low": None, "high": None,
+        "ci95_low": None, "ci95_high": None,
+        "n_a": len(xs), "n_b": len(ys),
+        "resamples": 0, "seed": int(seed),
+        "method": "percentile bootstrap of statistic(b) - statistic(a)",
+    }
+    if not xs or not ys:
+        return out
+    est = stat(ys) - stat(xs)
+    out["estimate"] = est
+    out["diff"] = est
+    if resamples <= 0:
+        return out
+    rng = random.Random(seed)
+    diffs = []
+    for _ in range(int(resamples)):
+        sa = [xs[rng.randrange(len(xs))] for _ in range(len(xs))]
+        sb = [ys[rng.randrange(len(ys))] for _ in range(len(ys))]
+        diffs.append(stat(sb) - stat(sa))
+    diffs.sort()
+    tail = (1.0 - ci) / 2.0
+    low = percentile(diffs, 100.0 * tail)
+    high = percentile(diffs, 100.0 * (1.0 - tail))
+    out.update({
+        "low": low, "high": high,
+        "ci95_low": low, "ci95_high": high,
+        "resamples": int(resamples),
+    })
+    return out
+
+
 def is_noisy(st, max_spread=MAX_SPREAD):
     """True when the row's spread exceeds the gate (or is unmeasurable)."""
     if not st or st.get("n", 0) < 2:
