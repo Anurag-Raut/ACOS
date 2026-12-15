@@ -50,15 +50,15 @@ The differences are within run-to-run noise (~0.2 ms); no regression from the fe
 
 | Check | Result |
 |---|---|
-| `cargo test -p acos-cli --bin acos` | 384 passed |
+| `cargo test -p acos-cli --bin acos` | 390 passed |
 | `cargo test -p acos-verify --lib` | 226 passed |
 | `cargo test -p acos-protocol --lib` | 121 passed |
 | `cargo test -p acos-protocol --test schemas` | 2 passed |
 | `cargo test -p acos-mcp --lib` | 106 passed |
-| `cargo test -p acos-cli --bin acos engine::record::tests` (manifest + limits + options + ffmpeg lookup) | 5 passed |
+| `cargo test -p acos-cli --bin acos engine::record::tests` (manifest + caps + concat + stderr drain + cancel + APNG size/tmp + dropped + ffmpeg lookup) | 11 passed |
 | `cargo test -p acos-mcp --test docs --test guide --test documentation_args` | 1 + 14 + 4 passed (re-run post-merge) |
 | `cargo test -p acos-services --test modules_doc` | 2 passed |
-| MCP stdio integration `cargo test -p acos-mcp --test record` | 2 passed |
+| MCP stdio integration `cargo test -p acos-mcp --test record` | 3 passed |
 | Positive scenario `scenarios/record-counter.yaml` | pass (11 steps; 7 frames recorded; re-run post-merge) |
 | Negative scenario `scenarios/negative/record-double-start.yaml` | non-pass as declared: `INVALID_ARGUMENT` (second start refused) |
 | Regression `scenarios/counter.yaml` | pass |
@@ -76,3 +76,18 @@ The differences are within run-to-run noise (~0.2 ms); no regression from the fe
 - Asserts `mp4` exists and starts with an `ftyp` box when ffmpeg is present; asserts APNG output with `acTL`/`fcTL` chunks.
 - Asserts `max_frames: 1` auto-stops with `stop_reason: "max_frames"`.
 - Negative test with a PATH shadow directory that omits `ffmpeg`: `acos_capabilities.recording.mp4.available` is false, `format: mp4` start returns `UNSUPPORTED_BACKEND` with `details.capability == "ffmpeg"`, and `format: frames` still records.
+
+
+## Review round 1 fixes
+
+| Review item | Fix | Test that proves it |
+|---|---|---|
+| 1. Resource limits had no upper caps | `MAX_DURATION_MS_CAP = 120000`, `MAX_FRAMES_CAP = 3600`, `MAX_BYTES_CAP = 256 MiB`; defaults alias the caps; `parse_record_options` rejects over-cap with `INVALID_ARGUMENT`; `acos_record` schema publishes matching `maximum`; scenario validation rejects over-cap values | `record_options_defaults_and_ranges`; MCP `record` test checks schema maxima and over-cap MCP calls return `INVALID_ARGUMENT` naming the field |
+| 2. MP4 stderr pipe could block ffmpeg | `encode_mp4_at` drains stderr concurrently on a reader thread, keeping a bounded 64 KiB tail for errors | `encode_mp4_drains_large_stderr_and_passes_relative_output` (fake ffmpeg writes ~1.2 MiB to stderr and still completes) |
+| 3. MP4 encode ignored cancellation; destroy could wait 120 s | Added separate `cancel` flag to recorder shared state; `stop_on_close` sets it; `encode_mp4_at` polls it, kills/reaps ffmpeg, removes `concat.txt` and partial output, and returns promptly | `encode_mp4_cancel_kills_ffmpeg_and_removes_partial_outputs`; MCP `mcp_record_destroy_during_mp4_encode_is_fast` (fake ffmpeg sleeps; `acos_destroy` returns < 3 s, partial files removed, child gone) |
+| 4. Concat list dropped final frame hold | `concat_list` repeats the last `file` line once with no duration | `concat_list_repeats_last_file_for_one_frame`; MCP one-frame `max_frames: 1` recording with real ffmpeg produces a valid `ftyp` MP4 and ffprobe duration > 0 |
+| 5. MP4 output used absolute path and `-safe 0` | Output arg is relative filename (`recording.mp4`) with `current_dir` = recording dir; `-safe 0` removed | Same `encode_mp4_drains_large_stderr_and_passes_relative_output` checks captured argv last arg and absence of `-safe` |
+| 6. APNG mixed frame sizes / leftover `.tmp` | Different IHDR size returns a structured `RENDER_IO` error naming both sizes and noting PNG frames/manifest were kept; temp file removed on any error | `encode_apng_rejects_size_change_and_keeps_frames`; `encode_apng_removes_tmp_on_write_failure` |
+| 7. `dropped` counted rejected frame; docs nits | Gap accounting moved after frame acceptance/write; manifest carries `dropped_note`; docs explain drops after last received frame are not observable; `docs/MCP.md` has a `### Screen recording (acos_record)` subsection | `dropped_does_not_count_a_frame_rejected_on_max_bytes` (synthetic producer: seq 5 recorded, seq 8 rejected on `max_bytes` -> `dropped: 0`); doc tests pass |
+
+Post-fix rerun: CLI 390, verify 226, protocol 121 + schemas 2, MCP lib 106, MCP record 3, docs/guide/documentation_args 1/14/4, modules_doc 2, check-layout ok; scenarios record-counter pass, record-double-start expected `INVALID_ARGUMENT`, counter/a11y-overlay-drag/tree-cap pass.

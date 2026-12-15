@@ -17,9 +17,12 @@ use serde_json::{json, Value};
 pub const DEFAULT_MAX_FPS: u32 = 10;
 pub const MAX_FPS_CAP: u32 = 30;
 pub const DEFAULT_SCALE: f32 = 0.5;
-pub const DEFAULT_MAX_DURATION_MS: u64 = 120_000;
-pub const DEFAULT_MAX_FRAMES: u64 = 3600;
-pub const DEFAULT_MAX_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_DURATION_MS_CAP: u64 = 120_000;
+pub const MAX_FRAMES_CAP: u64 = 3600;
+pub const MAX_BYTES_CAP: u64 = 256 * 1024 * 1024;
+pub const DEFAULT_MAX_DURATION_MS: u64 = MAX_DURATION_MS_CAP;
+pub const DEFAULT_MAX_FRAMES: u64 = MAX_FRAMES_CAP;
+pub const DEFAULT_MAX_BYTES: u64 = MAX_BYTES_CAP;
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(120);
 const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 
@@ -129,6 +132,12 @@ pub fn parse_record_options(args: &Value) -> Result<RecordOptions, BackendError>
             .as_u64()
             .filter(|value| *value > 0)
             .ok_or_else(|| invalid("max_duration_ms", "must be an integer > 0"))?;
+        if ms > MAX_DURATION_MS_CAP {
+            return Err(invalid(
+                "max_duration_ms",
+                format!("must be in 1..={MAX_DURATION_MS_CAP} (maximum hard cap)"),
+            ));
+        }
         options.max_duration_ms = ms;
     }
     if let Some(value) = args.get("max_frames").filter(|value| !value.is_null()) {
@@ -136,6 +145,12 @@ pub fn parse_record_options(args: &Value) -> Result<RecordOptions, BackendError>
             .as_u64()
             .filter(|value| *value > 0)
             .ok_or_else(|| invalid("max_frames", "must be an integer > 0"))?;
+        if frames > MAX_FRAMES_CAP {
+            return Err(invalid(
+                "max_frames",
+                format!("must be in 1..={MAX_FRAMES_CAP} (maximum hard cap)"),
+            ));
+        }
         options.max_frames = frames;
     }
     if let Some(value) = args.get("max_bytes").filter(|value| !value.is_null()) {
@@ -143,6 +158,12 @@ pub fn parse_record_options(args: &Value) -> Result<RecordOptions, BackendError>
             .as_u64()
             .filter(|value| *value > 0)
             .ok_or_else(|| invalid("max_bytes", "must be an integer > 0"))?;
+        if bytes > MAX_BYTES_CAP {
+            return Err(invalid(
+                "max_bytes",
+                format!("must be in 1..={MAX_BYTES_CAP} (maximum hard cap)"),
+            ));
+        }
         options.max_bytes = bytes;
     }
     Ok(options)
@@ -371,6 +392,7 @@ struct SharedSnapshot {
 
 struct Shared {
     stop: AtomicBool,
+    cancel: AtomicBool,
     snapshot: Mutex<SharedSnapshot>,
 }
 
@@ -602,6 +624,7 @@ impl SessionRecorder {
         });
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
+            cancel: AtomicBool::new(false),
             snapshot: Mutex::new(SharedSnapshot {
                 frames: 0,
                 dropped: 0,
@@ -731,6 +754,7 @@ impl SessionRecorder {
     pub fn stop_on_close(&mut self) {
         self.reap_finished();
         if let Some(mut active) = self.active.take() {
+            active.shared.cancel.store(true, Ordering::Release);
             active.shared.stop.store(true, Ordering::Release);
             if let Some(join) = active.join.take() {
                 let _ = join.join();
@@ -858,7 +882,6 @@ impl RecordingJob {
                 if seq <= previous {
                     continue;
                 }
-                dropped += dropped_between(previous, seq);
             }
             let Some(frame_w) = header
                 .get("w")
@@ -923,6 +946,9 @@ impl RecordingJob {
                 height: frame_h,
                 secure,
             });
+            if let Some(previous) = last_seq {
+                dropped += dropped_between(previous, seq);
+            }
             last_seq = Some(seq);
             width = frame_w;
             height = frame_h;
@@ -1002,7 +1028,13 @@ impl RecordingJob {
                         "mp4 recording needs an `ffmpeg` binary on PATH; the frames and manifest were kept",
                     ));
                 } else {
-                    match encode_mp4(&self.dir, &frames, duration_ms, &self.mp4_path) {
+                    match encode_mp4(
+                        &self.dir,
+                        &frames,
+                        duration_ms,
+                        &self.mp4_path,
+                        &self.shared.cancel,
+                    ) {
                         Ok(()) => mp4_output = Some(self.mp4_path.display().to_string()),
                         Err(error) => extra_error = Some(error),
                     }
@@ -1027,6 +1059,7 @@ impl RecordingJob {
             "frames": frames.iter().map(FrameEntry::to_json).collect::<Vec<_>>(),
             "frame_count": frame_count,
             "dropped": dropped,
+            "dropped_note": "observed C1 frame_seq gaps between recorded frames; drops after the last received frame are not observable from the stream",
             "fps": fps,
             "actual_fps": fps,
             "variable_frame_rate": true,
@@ -1153,6 +1186,15 @@ fn frame_delay_ms(frames: &[FrameEntry], index: usize, duration_ms: u64) -> u64 
     end.saturating_sub(current).max(1)
 }
 
+fn png_size(ihdr: &[u8]) -> Option<(u32, u32)> {
+    if ihdr.len() < 8 {
+        return None;
+    }
+    let width = u32::from_be_bytes([ihdr[0], ihdr[1], ihdr[2], ihdr[3]]);
+    let height = u32::from_be_bytes([ihdr[4], ihdr[5], ihdr[6], ihdr[7]]);
+    Some((width, height))
+}
+
 fn encode_apng(
     dir: &Path,
     frames: &[FrameEntry],
@@ -1160,6 +1202,7 @@ fn encode_apng(
     output: &Path,
 ) -> Result<(), BackendError> {
     let mut first_ihdr: Option<Vec<u8>> = None;
+    let mut first_size: Option<(u32, u32)> = None;
     let mut data: Vec<Vec<u8>> = Vec::with_capacity(frames.len());
     for entry in frames {
         let path = dir.join(&entry.file);
@@ -1167,17 +1210,23 @@ fn encode_apng(
             .map_err(|error| io_error(&format!("recording: read {}", path.display()), error))?;
         let (ihdr, idat) = png_chunks(&bytes)
             .map_err(|error| io_error(&format!("recording: parse {}", path.display()), error))?;
+        let size = png_size(&ihdr);
         match &first_ihdr {
             Some(expected) if *expected != ihdr => {
+                let (fw, fh) = first_size.unwrap_or((0, 0));
+                let (w, h) = size.unwrap_or((0, 0));
                 return Err(BackendError::Error {
                     code: ErrorCode::RenderIo,
                     detail: format!(
-                        "recording: frame {} has a different PNG header than frame 1",
-                        entry.index
+                        "recording: frame {} is {}x{} but frame 1 is {}x{}; APNG requires one frame size, so the APNG was not encoded (PNG frames and manifest were kept; use format frames or mp4 for size changes)",
+                        entry.index, w, h, fw, fh
                     ),
                 });
             }
-            None => first_ihdr = Some(ihdr),
+            None => {
+                first_ihdr = Some(ihdr);
+                first_size = size;
+            }
             _ => {}
         }
         data.push(idat);
@@ -1187,68 +1236,63 @@ fn encode_apng(
         detail: "recording: apng needs at least one frame".to_string(),
     })?;
     let tmp = output.with_extension("apng.tmp");
-    let file = File::create(&tmp)
-        .map_err(|error| io_error(&format!("recording: create {}", tmp.display()), error))?;
-    let mut out = std::io::BufWriter::new(file);
-    out.write_all(&PNG_SIGNATURE)
-        .map_err(|error| io_error("recording: write APNG signature", error))?;
-    write_chunk(&mut out, b"IHDR", &ihdr)
-        .map_err(|error| io_error("recording: write APNG IHDR", error))?;
-    let mut actl = Vec::with_capacity(8);
-    actl.extend_from_slice(&(frames.len() as u32).to_be_bytes());
-    actl.extend_from_slice(&0u32.to_be_bytes());
-    write_chunk(&mut out, b"acTL", &actl)
-        .map_err(|error| io_error("recording: write APNG acTL", error))?;
-    let mut sequence: u32 = 0;
-    for (index, (entry, idat)) in frames.iter().zip(data.iter()).enumerate() {
-        let delay = frame_delay_ms(frames, index, duration_ms).min(65535) as u16;
-        let mut fctl = Vec::with_capacity(26);
-        fctl.extend_from_slice(&sequence.to_be_bytes());
-        fctl.extend_from_slice(&entry.width.to_be_bytes());
-        fctl.extend_from_slice(&entry.height.to_be_bytes());
-        fctl.extend_from_slice(&0u32.to_be_bytes());
-        fctl.extend_from_slice(&0u32.to_be_bytes());
-        fctl.extend_from_slice(&delay.to_be_bytes());
-        fctl.extend_from_slice(&1000u16.to_be_bytes());
-        fctl.push(0);
-        fctl.push(0);
-        sequence = sequence.wrapping_add(1);
-        write_chunk(&mut out, b"fcTL", &fctl)
-            .map_err(|error| io_error("recording: write APNG fcTL", error))?;
-        if index == 0 {
-            write_chunk(&mut out, b"IDAT", idat)
-                .map_err(|error| io_error("recording: write APNG IDAT", error))?;
-        } else {
-            let mut fdat = Vec::with_capacity(4 + idat.len());
-            fdat.extend_from_slice(&sequence.to_be_bytes());
-            fdat.extend_from_slice(idat);
+    let result = (|| -> Result<(), BackendError> {
+        let file = File::create(&tmp)
+            .map_err(|error| io_error(&format!("recording: create {}", tmp.display()), error))?;
+        let mut out = std::io::BufWriter::new(file);
+        out.write_all(&PNG_SIGNATURE)
+            .map_err(|error| io_error("recording: write APNG signature", error))?;
+        write_chunk(&mut out, b"IHDR", &ihdr)
+            .map_err(|error| io_error("recording: write APNG IHDR", error))?;
+        let mut actl = Vec::with_capacity(8);
+        actl.extend_from_slice(&(frames.len() as u32).to_be_bytes());
+        actl.extend_from_slice(&0u32.to_be_bytes());
+        write_chunk(&mut out, b"acTL", &actl)
+            .map_err(|error| io_error("recording: write APNG acTL", error))?;
+        let mut sequence: u32 = 0;
+        for (index, (entry, idat)) in frames.iter().zip(data.iter()).enumerate() {
+            let delay = frame_delay_ms(frames, index, duration_ms).min(65535) as u16;
+            let mut fctl = Vec::with_capacity(26);
+            fctl.extend_from_slice(&sequence.to_be_bytes());
+            fctl.extend_from_slice(&entry.width.to_be_bytes());
+            fctl.extend_from_slice(&entry.height.to_be_bytes());
+            fctl.extend_from_slice(&0u32.to_be_bytes());
+            fctl.extend_from_slice(&0u32.to_be_bytes());
+            fctl.extend_from_slice(&delay.to_be_bytes());
+            fctl.extend_from_slice(&1000u16.to_be_bytes());
+            fctl.push(0);
+            fctl.push(0);
             sequence = sequence.wrapping_add(1);
-            write_chunk(&mut out, b"fdAT", &fdat)
-                .map_err(|error| io_error("recording: write APNG fdAT", error))?;
+            write_chunk(&mut out, b"fcTL", &fctl)
+                .map_err(|error| io_error("recording: write APNG fcTL", error))?;
+            if index == 0 {
+                write_chunk(&mut out, b"IDAT", idat)
+                    .map_err(|error| io_error("recording: write APNG IDAT", error))?;
+            } else {
+                let mut fdat = Vec::with_capacity(4 + idat.len());
+                fdat.extend_from_slice(&sequence.to_be_bytes());
+                fdat.extend_from_slice(idat);
+                sequence = sequence.wrapping_add(1);
+                write_chunk(&mut out, b"fdAT", &fdat)
+                    .map_err(|error| io_error("recording: write APNG fdAT", error))?;
+            }
         }
+        write_chunk(&mut out, b"IEND", &[])
+            .map_err(|error| io_error("recording: write APNG IEND", error))?;
+        out.flush()
+            .map_err(|error| io_error("recording: flush APNG", error))?;
+        drop(out);
+        std::fs::rename(&tmp, output)
+            .map_err(|error| io_error("recording: finalize APNG", error))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    write_chunk(&mut out, b"IEND", &[])
-        .map_err(|error| io_error("recording: write APNG IEND", error))?;
-    out.flush()
-        .map_err(|error| io_error("recording: flush APNG", error))?;
-    drop(out);
-    std::fs::rename(&tmp, output).map_err(|error| io_error("recording: finalize APNG", error))?;
-    Ok(())
+    result
 }
 
-fn encode_mp4(
-    dir: &Path,
-    frames: &[FrameEntry],
-    duration_ms: u64,
-    output: &Path,
-) -> Result<(), BackendError> {
-    let Some(ffmpeg) = find_ffmpeg() else {
-        return Err(BackendError::unsupported(
-            "ffmpeg",
-            "mp4 recording needs an `ffmpeg` binary on PATH",
-        ));
-    };
-    let concat_path = dir.join("concat.txt");
+fn concat_list(frames: &[FrameEntry], duration_ms: u64) -> String {
     let mut concat = String::new();
     for (index, entry) in frames.iter().enumerate() {
         let delay = frame_delay_ms(frames, index, duration_ms);
@@ -1258,9 +1302,45 @@ fn encode_mp4(
             delay as f64 / 1000.0
         ));
     }
-    std::fs::write(&concat_path, concat)
+    if let Some(last) = frames.last() {
+        concat.push_str(&format!("file '{}'\n", last.file));
+    }
+    concat
+}
+
+fn encode_mp4(
+    dir: &Path,
+    frames: &[FrameEntry],
+    duration_ms: u64,
+    output: &Path,
+    cancel: &AtomicBool,
+) -> Result<(), BackendError> {
+    let Some(ffmpeg) = find_ffmpeg() else {
+        return Err(BackendError::unsupported(
+            "ffmpeg",
+            "mp4 recording needs an `ffmpeg` binary on PATH",
+        ));
+    };
+    encode_mp4_at(&ffmpeg, dir, frames, duration_ms, output, cancel)
+}
+
+fn encode_mp4_at(
+    ffmpeg: &Path,
+    dir: &Path,
+    frames: &[FrameEntry],
+    duration_ms: u64,
+    output: &Path,
+    cancel: &AtomicBool,
+) -> Result<(), BackendError> {
+    let concat_path = dir.join("concat.txt");
+    std::fs::write(&concat_path, concat_list(frames, duration_ms))
         .map_err(|error| io_error("recording: write ffmpeg concat list", error))?;
-    let mut child = Command::new(&ffmpeg)
+    let output_name = output
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("recording.mp4")
+        .to_string();
+    let mut child = match Command::new(ffmpeg)
         .current_dir(dir)
         .args([
             "-y",
@@ -1270,8 +1350,6 @@ fn encode_mp4(
             "error",
             "-f",
             "concat",
-            "-safe",
-            "0",
             "-i",
             "concat.txt",
             "-fps_mode",
@@ -1287,16 +1365,54 @@ fn encode_mp4(
             "-movflags",
             "+faststart",
         ])
-        .arg(output)
+        .arg(&output_name)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| io_error("recording: spawn ffmpeg", error))?;
+    {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = std::fs::remove_file(&concat_path);
+            return Err(io_error("recording: spawn ffmpeg", error));
+        }
+    };
+    let mut stderr_pipe = child.stderr.take();
+    let stderr_reader = std::thread::spawn(move || -> Vec<u8> {
+        const MAX_STDERR: usize = 64 * 1024;
+        let mut collected = Vec::new();
+        if let Some(pipe) = stderr_pipe.as_mut() {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        if collected.len() < MAX_STDERR {
+                            let take = (MAX_STDERR - collected.len()).min(read);
+                            collected.extend_from_slice(&chunk[..take]);
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        }
+        collected
+    });
     let deadline = Instant::now() + FFMPEG_TIMEOUT;
-    loop {
+    let status = loop {
+        if cancel.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&concat_path);
+            let _ = std::fs::remove_file(output);
+            return Err(BackendError::Error {
+                code: ErrorCode::Internal,
+                detail: "recording: mp4 encode cancelled by session close".to_string(),
+            });
+        }
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -1304,6 +1420,7 @@ fn encode_mp4(
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = std::fs::remove_file(&concat_path);
+                let _ = std::fs::remove_file(output);
                 return Err(BackendError::Failed {
                     code: ErrorCode::Timeout,
                     detail: format!(
@@ -1316,22 +1433,21 @@ fn encode_mp4(
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = std::fs::remove_file(&concat_path);
+                let _ = std::fs::remove_file(output);
                 return Err(io_error("recording: wait for ffmpeg", error));
             }
         }
-    }
-    let result = child
-        .wait_with_output()
-        .map_err(|error| io_error("recording: collect ffmpeg output", error))?;
+    };
+    let stderr = stderr_reader.join().unwrap_or_default();
     let _ = std::fs::remove_file(&concat_path);
-    if !result.status.success() {
-        let stderr = String::from_utf8_lossy(&result.stderr);
+    if !status.success() {
+        let _ = std::fs::remove_file(output);
         return Err(BackendError::Error {
             code: ErrorCode::RenderIo,
             detail: format!(
                 "recording: ffmpeg exited with {}: {}",
-                result.status,
-                stderr.trim()
+                status,
+                String::from_utf8_lossy(&stderr).trim()
             ),
         });
     }
@@ -1341,6 +1457,7 @@ fn encode_mp4(
             .unwrap_or(0)
             == 0
     {
+        let _ = std::fs::remove_file(output);
         return Err(BackendError::Error {
             code: ErrorCode::RenderIo,
             detail: "recording: ffmpeg reported success but wrote no mp4".to_string(),
@@ -1377,6 +1494,15 @@ mod tests {
         assert_eq!(custom.max_duration_ms, 5000);
         assert_eq!(custom.max_frames, 100);
         assert_eq!(custom.max_bytes, 123456);
+        let at_cap = parse_record_options(&json!({
+            "max_duration_ms": MAX_DURATION_MS_CAP,
+            "max_frames": MAX_FRAMES_CAP,
+            "max_bytes": MAX_BYTES_CAP
+        }))
+        .expect("exact caps accepted");
+        assert_eq!(at_cap.max_duration_ms, MAX_DURATION_MS_CAP);
+        assert_eq!(at_cap.max_frames, MAX_FRAMES_CAP);
+        assert_eq!(at_cap.max_bytes, MAX_BYTES_CAP);
         for bad in [
             json!({"max_fps": 0}),
             json!({"max_fps": 31}),
@@ -1387,8 +1513,11 @@ mod tests {
             json!({"format": "gif"}),
             json!({"format": 3}),
             json!({"max_duration_ms": 0}),
+            json!({"max_duration_ms": MAX_DURATION_MS_CAP + 1}),
             json!({"max_frames": 0}),
+            json!({"max_frames": MAX_FRAMES_CAP + 1}),
             json!({"max_bytes": 0}),
+            json!({"max_bytes": MAX_BYTES_CAP + 1}),
         ] {
             let error = parse_record_options(&bad).expect_err("must reject");
             assert_eq!(error.code(), ErrorCode::InvalidArgument, "{bad}");
@@ -1492,5 +1621,312 @@ mod tests {
 
     fn next_wall_ms() -> u64 {
         now_wall_ms()
+    }
+
+    fn test_dir(prefix: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("acos-rec-{prefix}-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("test dir");
+        dir
+    }
+
+    fn frame_entry(
+        index: u64,
+        file: &str,
+        monotonic_ms: u64,
+        width: u32,
+        height: u32,
+    ) -> FrameEntry {
+        FrameEntry {
+            index,
+            file: file.to_string(),
+            frame_seq: index,
+            monotonic_ms,
+            wall_ms: 1000 + index,
+            width,
+            height,
+            secure: false,
+        }
+    }
+
+    fn fake_ffmpeg(dir: &Path, body: &str) -> PathBuf {
+        let path = dir.join("ffmpeg");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake ffmpeg");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake ffmpeg");
+        path
+    }
+
+    fn png_chunk_bytes(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(kind);
+        hasher.update(data);
+        out.extend_from_slice(&hasher.finalize().to_be_bytes());
+        out
+    }
+
+    fn fake_png(width: u32, height: u32) -> Vec<u8> {
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        let mut out = PNG_SIGNATURE.to_vec();
+        out.extend_from_slice(&png_chunk_bytes(b"IHDR", &ihdr));
+        out.extend_from_slice(&png_chunk_bytes(b"IDAT", b"z"));
+        out.extend_from_slice(&png_chunk_bytes(b"IEND", &[]));
+        out
+    }
+
+    #[test]
+    fn concat_list_repeats_last_file_for_one_frame() {
+        let frames = vec![frame_entry(1, "frames/frame_000001_1000.png", 0, 540, 1200)];
+        let list = concat_list(&frames, 500);
+        assert_eq!(
+            list,
+            "file 'frames/frame_000001_1000.png'\nduration 0.500000\nfile 'frames/frame_000001_1000.png'\n"
+        );
+        let two = vec![
+            frame_entry(1, "frames/a.png", 0, 540, 1200),
+            frame_entry(2, "frames/b.png", 250, 540, 1200),
+        ];
+        let list = concat_list(&two, 500);
+        assert!(list.ends_with("file 'frames/b.png'\n"), "{list}");
+        assert_eq!(list.matches("file 'frames/b.png'").count(), 2, "{list}");
+        assert_eq!(list.matches("duration ").count(), 2, "{list}");
+    }
+
+    #[test]
+    fn encode_mp4_drains_large_stderr_and_passes_relative_output() {
+        let dir = test_dir("drain");
+        std::fs::create_dir_all(dir.join("frames")).expect("frames dir");
+        std::fs::write(dir.join("frames/frame_000001_1000.png"), b"png").expect("frame");
+        let frames = vec![frame_entry(1, "frames/frame_000001_1000.png", 0, 16, 16)];
+        let output = dir.join("recording.mp4");
+        let ffmpeg = fake_ffmpeg(
+            &dir,
+            r#"printf '%s\n' "$@" > args.txt
+cp concat.txt concat.copy
+i=0
+while [ "$i" -lt 6000 ]; do printf '%200s\n' x >&2; i=$((i + 1)); done
+printf 'fake-mp4' > recording.mp4
+exit 0"#,
+        );
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        encode_mp4_at(&ffmpeg, &dir, &frames, 500, &output, &cancel).expect("encode drains stderr");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "encode took too long: {:?}",
+            started.elapsed()
+        );
+        let args = std::fs::read_to_string(dir.join("args.txt")).expect("args");
+        let args: Vec<&str> = args.lines().collect();
+        assert_eq!(args.last().copied(), Some("recording.mp4"));
+        assert!(!args.contains(&"-safe"), "{args:?}");
+        let concat = std::fs::read_to_string(dir.join("concat.copy")).expect("concat copy");
+        assert!(
+            concat.ends_with("file 'frames/frame_000001_1000.png'\n"),
+            "{concat}"
+        );
+        assert!(output.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encode_mp4_cancel_kills_ffmpeg_and_removes_partial_outputs() {
+        let dir = test_dir("cancel");
+        std::fs::create_dir_all(dir.join("frames")).expect("frames dir");
+        std::fs::write(dir.join("frames/frame_000001_1000.png"), b"png").expect("frame");
+        let ffmpeg = fake_ffmpeg(
+            &dir,
+            r#"printf 'partial' > recording.mp4
+printf '%s\n' "$$" > ffmpeg.pid
+: > started.flag
+exec sleep 30"#,
+        );
+        let output = dir.join("recording.mp4");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_thread = Arc::clone(&cancel);
+        let thread_dir = dir.clone();
+        let thread_output = output.clone();
+        let thread_ffmpeg = ffmpeg.clone();
+        let handle = std::thread::spawn(move || {
+            let frames = vec![frame_entry(1, "frames/frame_000001_1000.png", 0, 16, 16)];
+            encode_mp4_at(
+                &thread_ffmpeg,
+                &thread_dir,
+                &frames,
+                500,
+                &thread_output,
+                &cancel_thread,
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !dir.join("started.flag").exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            dir.join("started.flag").exists(),
+            "fake ffmpeg did not start"
+        );
+        let cancel_started = Instant::now();
+        cancel.store(true, Ordering::Release);
+        let result = handle.join().expect("encode thread");
+        assert!(
+            cancel_started.elapsed() < Duration::from_secs(2),
+            "cancel took {:?}",
+            cancel_started.elapsed()
+        );
+        let error = result.expect_err("cancelled encode must fail");
+        assert!(
+            error.to_protocol_error().message.contains("cancelled"),
+            "{error:?}"
+        );
+        assert!(!output.exists(), "partial output must be removed");
+        assert!(
+            !dir.join("concat.txt").exists(),
+            "concat list must be removed"
+        );
+        let pid = std::fs::read_to_string(dir.join("ffmpeg.pid"))
+            .expect("pid file")
+            .trim()
+            .to_string();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Path::new(&format!("/proc/{pid}")).exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "fake ffmpeg pid {pid} still alive"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encode_apng_rejects_size_change_and_keeps_frames() {
+        let dir = test_dir("apng-size");
+        std::fs::create_dir_all(dir.join("frames")).expect("frames dir");
+        std::fs::write(dir.join("frames/frame_000001_1000.png"), fake_png(8, 8)).expect("png1");
+        std::fs::write(dir.join("frames/frame_000002_1250.png"), fake_png(16, 16)).expect("png2");
+        let frames = vec![
+            frame_entry(1, "frames/frame_000001_1000.png", 0, 8, 8),
+            frame_entry(2, "frames/frame_000002_1250.png", 250, 16, 16),
+        ];
+        let output = dir.join("recording.apng");
+        let error = encode_apng(&dir, &frames, 500, &output).expect_err("size change must fail");
+        let message = error.to_protocol_error().message;
+        assert!(
+            message.contains("APNG requires one frame size"),
+            "{message}"
+        );
+        assert!(message.contains("8x8"), "{message}");
+        assert!(message.contains("16x16"), "{message}");
+        assert!(dir.join("frames/frame_000001_1000.png").exists());
+        assert!(dir.join("frames/frame_000002_1250.png").exists());
+        assert!(!output.exists());
+        assert!(!dir.join("recording.apng.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encode_apng_removes_tmp_on_write_failure() {
+        let dir = test_dir("apng-tmp");
+        std::fs::create_dir_all(dir.join("frames")).expect("frames dir");
+        std::fs::write(dir.join("frames/frame_000001_1000.png"), fake_png(8, 8)).expect("png");
+        let frames = vec![frame_entry(1, "frames/frame_000001_1000.png", 0, 8, 8)];
+        let output = dir.join("recording.apng");
+        std::fs::create_dir_all(&output).expect("block rename with a directory");
+        let error = encode_apng(&dir, &frames, 500, &output).expect_err("rename must fail");
+        assert_eq!(error.code(), ErrorCode::RenderIo);
+        assert!(dir.join("frames/frame_000001_1000.png").exists());
+        assert!(
+            !dir.join("recording.apng.tmp").exists(),
+            "apng temporary file must be removed on error"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn fake_producer(socket: &Path, frames: Vec<(u64, Vec<u8>)>) -> std::thread::JoinHandle<()> {
+        use std::io::BufRead;
+        let listener = std::os::unix::net::UnixListener::bind(socket).expect("bind producer");
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept recorder");
+            let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone"));
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let mut writer = stream;
+            let hello = json!({
+                "v": 1,
+                "session": 1,
+                "display": {"w": 1080, "h": 2400},
+                "format": "png",
+                "scale": 0.5
+            });
+            writer
+                .write_all(&acos_art::live_view::frame_message(
+                    TYPE_HELLO,
+                    hello.to_string().as_bytes(),
+                ))
+                .expect("write hello");
+            for (seq, image) in frames {
+                let header = json!({
+                    "seq": seq,
+                    "generation": seq,
+                    "w": 540,
+                    "h": 1200,
+                    "format": "png",
+                    "ts_ms": 1000 + seq,
+                    "secure": false
+                });
+                let mut payload = header.to_string().into_bytes();
+                payload.push(b'\n');
+                payload.extend_from_slice(&image);
+                writer
+                    .write_all(&acos_art::live_view::frame_message(TYPE_FRAME, &payload))
+                    .expect("write frame");
+                writer.flush().expect("flush frame");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        })
+    }
+
+    #[test]
+    fn dropped_does_not_count_a_frame_rejected_on_max_bytes() {
+        let dir = test_dir("dropped");
+        let socket = dir.join("view.sock");
+        let producer = fake_producer(&socket, vec![(5, vec![b'a'; 4]), (8, vec![b'b'; 100])]);
+        let artifacts = dir.join("artifacts");
+        let mut recorder = SessionRecorder::default();
+        recorder
+            .start(
+                &json!({"action": "start", "format": "frames", "max_bytes": 10}),
+                Some(&socket),
+                &artifacts,
+                "sess",
+            )
+            .expect("start");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = recorder.status().expect("status");
+            if status["active"] == false || Instant::now() > deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let result = recorder.stop().expect("stop");
+        assert_eq!(result["frames"], 1, "{result}");
+        assert_eq!(result["dropped"], 0, "{result}");
+        assert_eq!(result["stop_reason"], "max_bytes", "{result}");
+        producer.join().expect("producer");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

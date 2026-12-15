@@ -208,9 +208,35 @@ fn mcp_record_counter_mp4_manifest_and_apng() {
     ] {
         assert!(schema.contains_key(name), "acos_record schema lacks {name}");
     }
+    assert_eq!(schema["max_duration_ms"]["maximum"], 120000);
+    assert_eq!(schema["max_frames"]["maximum"], 3600);
+    assert_eq!(schema["max_bytes"]["maximum"], 268435456);
 
     let session = "s_record";
     launch_counter(&mut client, session);
+
+    for (field, value) in [
+        ("max_duration_ms", 120001),
+        ("max_frames", 3601),
+        ("max_bytes", 268435457),
+    ] {
+        let mut args = json!({
+            "base": {"request_id": format!("r_over_{field}"), "session_id": session},
+            "action": "start",
+        });
+        args[field] = json!(value);
+        let over_cap = client.call(19, "acos_record", args);
+        assert_eq!(over_cap["ok"], false, "{field} over cap: {over_cap}");
+        assert_eq!(over_cap["status"], "error", "{over_cap}");
+        assert_eq!(over_cap["error"]["code"], "INVALID_ARGUMENT", "{over_cap}");
+        assert!(
+            over_cap["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains(field),
+            "{over_cap}"
+        );
+    }
 
     let format = if has_ffmpeg { "mp4" } else { "frames" };
     let start = client.call(
@@ -408,13 +434,14 @@ fn mcp_record_counter_mp4_manifest_and_apng() {
         "APNG has fcTL chunk"
     );
 
+    let limited_format = if has_ffmpeg { "mp4" } else { "frames" };
     let limited_start = client.call(
         55,
         "acos_record",
         json!({
             "base": {"request_id": "r_limit_start", "session_id": session},
             "action": "start",
-            "format": "frames",
+            "format": limited_format,
             "max_frames": 1,
         }),
     );
@@ -434,6 +461,33 @@ fn mcp_record_counter_mp4_manifest_and_apng() {
         limited_stop["result"]["stop_reason"], "max_frames",
         "{limited_stop}"
     );
+    if has_ffmpeg {
+        let mp4 = limited_stop["result"]["mp4_path"]
+            .as_str()
+            .expect("one-frame mp4_path");
+        let bytes = std::fs::read(mp4).expect("one-frame mp4 exists");
+        assert!(bytes.len() > 100, "one-frame mp4 has content");
+        if let Ok(probe) = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=nw=1:nk=1",
+                mp4,
+            ])
+            .output()
+        {
+            if probe.status.success() {
+                let duration: f64 = String::from_utf8_lossy(&probe.stdout)
+                    .trim()
+                    .parse()
+                    .unwrap_or(0.0);
+                assert!(duration > 0.0, "one-frame mp4 duration {duration}");
+            }
+        }
+    }
 
     let destroy = client.call(
         60,
@@ -441,6 +495,104 @@ fn mcp_record_counter_mp4_manifest_and_apng() {
         json!({"base": {"request_id": "r_destroy", "session_id": session}}),
     );
     assert_eq!(destroy["status"], "pass");
+}
+
+#[test]
+fn mcp_record_destroy_during_mp4_encode_is_fast() {
+    if !prereqs_available() {
+        return;
+    }
+    let root = repo_root();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let fake_dir = root
+        .join(".cache")
+        .join(format!("record-fake-ffmpeg-{}-{nonce}", std::process::id()));
+    std::fs::create_dir_all(&fake_dir).expect("fake ffmpeg dir");
+    let script = fake_dir.join("ffmpeg");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+printf '%s\n' "$$" > ffmpeg.pid
+printf 'partial' > recording.mp4
+: > started.flag
+exec sleep 30
+"#,
+    )
+    .expect("write fake ffmpeg");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fake ffmpeg");
+    let mut paths = vec![fake_dir.clone()];
+    if let Some(original) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&original));
+    }
+    let path = std::env::join_paths(paths).expect("PATH");
+    let mut client = ChildClient::spawn(&[("PATH".to_string(), path)]);
+    client.initialize();
+    let session = "s_destroy_encode";
+    launch_counter(&mut client, session);
+    let start = client.call(
+        20,
+        "acos_record",
+        json!({
+            "base": {"request_id": "r_destroy_encode_start", "session_id": session},
+            "action": "start",
+            "format": "mp4",
+            "max_frames": 1,
+        }),
+    );
+    assert_eq!(start["status"], "pass", "{start}");
+    let recording_dir = PathBuf::from(
+        start["result"]["paths"]["dir"]
+            .as_str()
+            .expect("recording dir"),
+    );
+    let marker = recording_dir.join("started.flag");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !marker.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        marker.exists(),
+        "fake ffmpeg did not start encoding in {}",
+        recording_dir.display()
+    );
+    let started = std::time::Instant::now();
+    let destroy = client.call(
+        30,
+        "acos_destroy",
+        json!({"base": {"request_id": "r_destroy_encode", "session_id": session}}),
+    );
+    let elapsed = started.elapsed();
+    assert_eq!(destroy["status"], "pass", "{destroy}");
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "destroy during encode took {elapsed:?}"
+    );
+    assert!(
+        !recording_dir.join("recording.mp4").exists(),
+        "partial mp4 must be removed"
+    );
+    assert!(
+        !recording_dir.join("concat.txt").exists(),
+        "concat list must be removed"
+    );
+    let pid = std::fs::read_to_string(recording_dir.join("ffmpeg.pid"))
+        .expect("ffmpeg pid file")
+        .trim()
+        .to_string();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while Path::new(&format!("/proc/{pid}")).exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !Path::new(&format!("/proc/{pid}")).exists(),
+        "fake ffmpeg pid {pid} still alive"
+    );
+    drop(client);
+    let _ = std::fs::remove_dir_all(&fake_dir);
 }
 
 fn path_without_ffmpeg(root: &Path) -> Option<OsString> {
