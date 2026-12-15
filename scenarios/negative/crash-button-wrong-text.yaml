@@ -1,0 +1,25 @@
+version: 1
+name: negative-crash-button-wrong-text
+description: >-
+  A wrong assertion on the crash fixture before its Crash button is tapped must
+  fail normally with ASSERTION_FAILED, never as APP_CRASHED.
+app: fixtures/build/apps/crash-button.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities: [lifecycle, ui.text, input]
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 512, wall_ms: 60000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.crashbutton/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 5000
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "Never shown"}

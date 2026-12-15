@@ -638,7 +638,7 @@ impl ErrorCode {
                 "An exception escaped. Inspect exception/stack, fix the app (or the missing platform behaviour), and rerun."
             }
             ErrorCode::AppCrashed => {
-                "Read crash.exception/stack and the last events. Fix the app or report the unsupported platform call; a crash is never a pass."
+                "Read error.message and, when present, error.details.crash (exception, message, stack, root_cause); `acos_logs` still serves the persisted logcat and crash record after death with live:false. Fix the app or report the unsupported platform call; a crash is never a pass."
             }
             ErrorCode::AppNotResponding => {
                 "The main thread is blocked. Inspect the ANR stack and recent events; fix the deadlock/long task, then rerun."
@@ -734,7 +734,7 @@ impl ErrorCode {
                 "The host scratch filesystem is full (or below ACOS_ART_MIN_DISK_MB). This is a host condition, not app behaviour: free space under .cache/ (old frames, run data), or point --artifacts/ACOS_ART_DATA at a filesystem with room, then retry the same request."
             }
             ErrorCode::HostPanic => {
-                "An ACOS harness process panicked. Do not treat this as app behaviour; read error.details.session_exit (stage, panic message) and the stderr tail, report the harness bug, and retry only after it is fixed."
+                "An ACOS harness process panicked. Do not treat this as app behaviour; read error.details.session_exit (panic message and stage when recorded) and the stderr tail, report the harness bug, and retry only after it is fixed."
             }
             ErrorCode::HostMemoryLimit => {
                 "A host memory ceiling was hit (launcher watchdog, cgroup limit or memcg OOM). Reduce N/concurrency or run on a host with more MemAvailable, then retry; do not lower the guest limit silently."
@@ -746,7 +746,7 @@ impl ErrorCode {
                 "The guest seccomp filter could not be installed or proven (`OK guard=active` absent). Guest code is refused (fail closed): fix the host seccomp configuration (or the filter), then retry. This is not an app failure."
             }
             ErrorCode::GuestExited => {
-                "The guest process ended before the requested stage. Read error.details.session_exit for guest_exit, guest_signal, stage and the guest's own ACOSLAUNCH crash line: exit 126/signal 31 with a guard ERR is a host isolation condition; a guest SIGSEGV/abort or a fatal ART log is an app crash. Do not retry unchanged until the cause is named."
+                "The guest process ended without enough crash or signal evidence to name an app crash. Read error.details.session_exit for guest_exit, guest_signal, stage and the guest's own ACOSLAUNCH crash line: exit 126/signal 31 with a guard ERR is a host isolation condition; a guest SIGSEGV/abort or a fatal ART log is an app crash. Do not retry unchanged until the cause is named."
             }
             ErrorCode::ZygoteDead => {
                 "The persistent zygote keeper died or stopped acking (ACOS_ART_ZYGOTE=on). Read error.details.zygote for the keeper exit status and the last zygote log lines; the session is closed, not silently re-run on the exec path. Re-launch the session (a fresh keeper boots a new zygote and a new boot epoch) after the log names the cause."

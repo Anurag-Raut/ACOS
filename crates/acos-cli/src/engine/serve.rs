@@ -20,7 +20,8 @@
 //!   `guest-asserted` for the guest's own tree/logs/input acks), matching the
 //!   provenance labels `verify` records (`crates/acos-cli/src/trust.rs`);
 //! * `acos_reset` is the engine's honest reset: the guest process is stopped and
-//!   the same APK is launched again in a fresh process with empty app-data, so
+//!   the same APK is launched again in a fresh process with session-owned
+//!   app-data (preserved by `task`, replaced by clearing scopes), so
 //!   the frame after a reset is provably newer than the one before it;
 //! * `acos_destroy` closes the guest and reports the teardown check
 //!   (process group empty) — a survivor is a failure, never a quiet success.
@@ -34,12 +35,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use acos_mcp::{CallContext, SessionBackend as LegacyBackend};
+use acos_protocol::commands::ResetScope;
 use acos_protocol::reply::{self, TreeShapeOptions};
 use acos_protocol::ui::{Bounds, UiNode, UiTree};
 use acos_protocol::{
     Backend as ProtocolBackend, Envelope, ErrorCode, Fidelity, LogLevel, Metrics, ProtocolError,
     Selector,
 };
+use acos_verify::backend::LogRecord;
 use acos_verify::BackendError;
 use serde_json::{json, Value};
 
@@ -439,6 +442,7 @@ impl ServeEngine {
         args: &Value,
     ) -> Result<Value, BackendError> {
         // A refused request never touches the guest, so it keeps its identity.
+        reset_scope_arg(args)?;
         reset_bind(args)?;
         let _ = held.rotate_guest_token();
         let mut republished = false;
@@ -515,9 +519,10 @@ impl ServeEngine {
             // A dead guest is reported as dead, with its own exit facts, never
             // as a live frame sequence (W55).
             let exit = session.liveness();
+            let finished = exit.is_none() && session.task_finished();
             sessions.push(json!({
                 "session_id": id,
-                "launched": true,
+                "launched": exit.is_none() && !finished,
                 "package": session.package(),
                 // FB5: the launcher activity and the guest's own pid, so the
                 // owning MCP server can list its sessions with `activity` and a
@@ -539,8 +544,16 @@ impl ServeEngine {
                 },
                 "engine": ENGINE_ART,
                 "boot_image": session.boot_image().cloned().unwrap_or(Value::Null),
-                "mode": if exit.is_some() { "dead" } else { "live" },
+                "mode": if exit.is_some() {
+                    "dead"
+                } else if finished {
+                    "finished"
+                } else {
+                    "live"
+                },
                 "live": exit.is_none(),
+                "task_finished": finished,
+                "reason": if finished { "task_finished" } else { "" },
                 "guest_exit": exit.as_ref().map(GuestExit::to_json),
                 "native": true,
                 "trust": held.trust.as_str(),
@@ -794,6 +807,20 @@ impl ServeEngine {
         ctx: &CallContext,
     ) -> Envelope {
         let trust = trust_arg(args);
+        let replace = match args.get("replace") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(value)) => *value,
+            Some(other) => {
+                return art_failure(
+                    request_id,
+                    Some(id),
+                    trust,
+                    ErrorCode::InvalidArgument,
+                    format!("replace must be a boolean (got {})", json_kind(other)),
+                    json!({"field": "replace"}),
+                )
+            }
+        };
         let agent_label = args
             .get("label")
             .and_then(Value::as_str)
@@ -1149,6 +1176,33 @@ impl ServeEngine {
                     if device_name.is_some() {
                         held.set_device_name(device_name.clone());
                     }
+                    let task_finished = session.task_finished();
+                    if replace || task_finished {
+                        let mut task_args = args.clone();
+                        if let Some(object) = task_args.as_object_mut() {
+                            object.insert("scope".into(), json!("task"));
+                        }
+                        if let Err(error) = self.reset_guest(id, &held, &mut session, &task_args) {
+                            return art_error(request_id, Some(id), held.trust, &error);
+                        }
+                        return match session.ensure_bound_tree() {
+                            Ok(tree) => launch_reply(
+                                request_id,
+                                id,
+                                &held,
+                                &mut session,
+                                &tree,
+                                true,
+                                false,
+                                true,
+                                task_finished,
+                                None,
+                                verb_started,
+                                args,
+                            ),
+                            Err(error) => art_error(request_id, Some(id), held.trust, &error),
+                        };
+                    }
                     self.publish_live(id, &held, &session);
                     return match session.ensure_launch_tree(settle, pixels) {
                         Ok(tree) => launch_reply(
@@ -1157,6 +1211,9 @@ impl ServeEngine {
                             &held,
                             &mut session,
                             &tree,
+                            false,
+                            true,
+                            false,
                             false,
                             None,
                             verb_started,
@@ -1295,6 +1352,9 @@ impl ServeEngine {
                     &mut guard,
                     &started,
                     true,
+                    false,
+                    false,
+                    false,
                     replaced_guest,
                     verb_started,
                     args,
@@ -1490,6 +1550,55 @@ impl ServeEngine {
         // Correctness first: a dead guest must never answer from its cache.
         // Every verb starts with the child's own liveness, not with a frame.
         if let Some(exit) = session.liveness() {
+            if tool == "acos_logs" {
+                let started = std::time::Instant::now();
+                if let Some((assertion, message)) = trust_refusal(trust, tool, args) {
+                    return art_failure(
+                        request_id,
+                        Some(id),
+                        trust,
+                        ErrorCode::InsufficientHostEvidence,
+                        message,
+                        json!({
+                            "engine": ENGINE_ART,
+                            "verb": tool,
+                            "assertion": assertion,
+                            "trust_guard": "crate::trust::TrustGuard (observe/logs_since fail closed)",
+                            "allowed": ["acos_observe (frame only)", "acos_tap", "acos_key", "acos_text", "acos_swipe"],
+                        }),
+                    );
+                }
+                return match dead_logs(&mut session, &held.artifacts, args) {
+                    Ok(result) => {
+                        let mut result = result;
+                        result["session_id"] = json!(id);
+                        label_meta(&mut result, ENGINE_ART, trust, evidence_for(tool));
+                        if let Some(object) = result.as_object_mut() {
+                            object.insert("animations".into(), json!(session.animations()));
+                            object.insert("insets".into(), json!(session.insets()));
+                            object.insert(
+                                "modules_summary".into(),
+                                modules_summary(session.modules()),
+                            );
+                            object.insert(
+                                "extra_apks".into(),
+                                extra_apks_json(session.extra_apks()),
+                            );
+                        }
+                        label_timing(&mut result, &session, tool, started);
+                        Envelope::pass(
+                            request_id,
+                            ProtocolBackend::AcosNative,
+                            Fidelity::ArtReference,
+                            Metrics::wall_ms(0),
+                        )
+                        .with_session_id(id.to_string())
+                        .with_value_result(result)
+                        .with_capabilities(capabilities_for(tool))
+                    }
+                    Err(error) => art_error(request_id, Some(id), trust, &error),
+                };
+            }
             return guest_exit_envelope(request_id, id, held, &mut session, tool, &exit);
         }
         // Then policy: the same fail-closed rules verify's TrustGuard applies.
@@ -2082,18 +2191,10 @@ fn trust_refusal(trust: Trust, tool: &str, args: &Value) -> Option<(&'static str
 /// `INTERNAL` is never used for a guest death (W53/W55).
 /// Ensure `<artifacts>/logs/logcat.txt` exists and carries any entries written
 /// to `art-frames/logd-final.jsonl` at teardown (trusted runs only).
-fn flush_logcat_from_final(artifacts: &Path) {
-    let logcat = artifacts.join(acos_protocol::artifacts::logcat_file_name());
-    if !logcat.is_file() {
-        let dump = artifacts.join("art-frames").join("logd-final.jsonl");
-        if dump.is_file() {
-            if let Some(parent) = logcat.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::write(&logcat, "--------- beginning of main\n");
-        }
-    }
-    crate::verify::merge_final_logd(artifacts);
+fn flush_logcat_from_final(
+    artifacts: &Path,
+) -> Result<(), crate::verify::LogdMergeError> {
+    crate::verify::merge_final_logd(artifacts)
 }
 
 fn guest_exit_envelope(
@@ -2106,7 +2207,12 @@ fn guest_exit_envelope(
 ) -> Envelope {
     let discarded = session.invalidate_frame();
     if held.trust == Trust::Trusted {
-        flush_logcat_from_final(&held.artifacts);
+        if let Err(error) = flush_logcat_from_final(&held.artifacts) {
+            eprintln!(
+                "acos serve: persisted log merge failed ({}): {}",
+                error.reason, error.detail
+            );
+        }
     }
     let exit_doc = crate::failure::read_session_exit(&held.artifacts);
     let classified = crate::failure::classify_session_exit(&held.artifacts).or_else(|| {
@@ -2118,11 +2224,24 @@ fn guest_exit_envelope(
         Some((code, facts)) => (code, json!(facts)),
         None => (ErrorCode::GuestExited, Value::Null),
     };
-    let detail = format!(
-        "GUEST_EXITED: the ART guest for session `{id}` is not alive ({}), so `{verb}` has no \
-         live frame to observe; the cached frame was discarded, not served",
-        describe_exit(exit)
-    );
+    let crash_summary = (code == ErrorCode::AppCrashed)
+        .then(|| crate::failure::crash_summary(&facts))
+        .flatten();
+    let detail = match crash_summary {
+        Some(summary) => format!(
+            "{}: the ART guest for session `{id}` crashed ({}; {}), so `{verb}` has no live \
+             frame to observe; the cached frame was discarded, not served",
+            code.as_str(),
+            describe_exit(exit),
+            summary
+        ),
+        None => format!(
+            "{}: the ART guest for session `{id}` is not alive ({}), so `{verb}` has no \
+             live frame to observe; the cached frame was discarded, not served",
+            code.as_str(),
+            describe_exit(exit)
+        ),
+    };
     let mut details = json!({
         "verb": verb,
         "guest_exit": exit.to_json(),
@@ -2138,6 +2257,9 @@ fn guest_exit_envelope(
         })),
         "launch_hint": "call acos_launch with this session id to start a fresh guest",
     });
+    if let Some(crash) = crate::failure::crash_record(&details["session_exit"]) {
+        details["crash"] = crash;
+    }
     if let Some(doc) = exit_doc.as_ref() {
         if let Some(error_logs) = doc
             .get("error_logs")
@@ -2167,12 +2289,20 @@ fn guest_exit_envelope(
             details["stderr_tail"] = Value::Array(stderr_tail.clone());
         }
     }
-    with_hint(
-        art_failure(request_id, Some(id), held.trust, code, detail, details),
+    let hint = if code == ErrorCode::AppCrashed {
+        "The app process crashed (uncaught exception or native signal). Read error.message \
+         and details.crash (exception, message, stack, root_cause); `acos_logs` still serves \
+         the persisted logcat and crash record after death (`live:false`). `acos_launch` on \
+         this session id relaunches a fresh guest (the dead session's frame is never returned)."
+    } else {
         "The guest process ended. `acos_launch` on this session id relaunches a fresh guest \
          (it never returns the dead session's frame). Read details.session_exit / \
          details.error_logs / details.unsupported_apis / details.guest_exit and the session's \
-         logcat before retrying the same app.",
+         logcat before retrying the same app."
+    };
+    with_hint(
+        art_failure(request_id, Some(id), held.trust, code, detail, details),
+        hint,
     )
 }
 
@@ -2421,6 +2551,9 @@ fn launch_reply(
     session: &mut ArtSession,
     tree: &UiTree,
     fresh_guest: bool,
+    reused_live_session: bool,
+    restarted_on_live_session: bool,
+    restarted_finished_task: bool,
     replaced_guest: Option<Value>,
     started: std::time::Instant,
     args: &Value,
@@ -2435,7 +2568,10 @@ fn launch_reply(
         "session_id": id,
         "session_token": session_token,
         "launched": true,
-        "relaunch": !fresh_guest,
+        "relaunch": restarted_on_live_session,
+        "reused_live_session": reused_live_session,
+        "restarted_finished_task": restarted_finished_task,
+        "data_preserved": restarted_on_live_session,
         "replaced_guest": replaced_guest,
         "activity": session.activity(),
         "apk": held.apk.display().to_string(),
@@ -2472,6 +2608,11 @@ fn launch_reply(
         acos_protocol::provenance::block(&held.apk, None, ENGINE_ART, Fidelity::ArtReference);
     if let Some(name) = held.device_name() {
         result["device_name"] = json!(name);
+    }
+    if restarted_finished_task {
+        result["note"] = json!(
+            "the previous task had finished; the guest was restarted with app-data preserved"
+        );
     }
     label_meta(&mut result, ENGINE_ART, held.trust, EVIDENCE_HOST_PIXEL);
     // ZPROD3: a session that really runs a zygote child says so, with the facts
@@ -4414,12 +4555,7 @@ impl PendingRn {
     }
 }
 
-fn logs(
-    session: &mut ArtSession,
-    artifacts: &Path,
-    args: &Value,
-) -> Result<(Value, Option<PendingRn>), BackendError> {
-    // Arguments first: an invalid one fails before the guest buffer is read.
+fn log_filter_args(args: &Value) -> Result<(bool, Option<i32>, Option<String>), BackendError> {
     let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
     let requested = args.get("min_priority");
     let explicit_priority = match requested {
@@ -4436,8 +4572,8 @@ fn logs(
                     return Err(BackendError::Error {
                         code: ErrorCode::InvalidArgument,
                         detail: format!(
-                        "min_priority `{text}` is not a logcat priority; use V/D/I/W/E/F or 2..7"
-                    ),
+                            "min_priority `{text}` is not a logcat priority; use V/D/I/W/E/F or 2..7"
+                        ),
                     })
                 }
             }
@@ -4447,6 +4583,15 @@ fn logs(
         .get("tag")
         .and_then(Value::as_str)
         .map(str::to_ascii_lowercase);
+    Ok((all, explicit_priority, tag))
+}
+
+fn logs(
+    session: &mut ArtSession,
+    artifacts: &Path,
+    args: &Value,
+) -> Result<(Value, Option<PendingRn>), BackendError> {
+    let (all, explicit_priority, tag) = log_filter_args(args)?;
     let records = session.logs_since(0)?;
     // METRO4/METRO6: the React Native redbox as data, read from the whole
     // buffer (not the filtered view).
@@ -4469,9 +4614,50 @@ fn logs(
             .display()
             .to_string()
     });
-    let package = session.package().to_string();
-    // An explicit request disables the default package union: the caller asked
-    // for one filter and must get exactly that.
+    let view = build_log_view(
+        all,
+        explicit_priority,
+        tag.as_deref(),
+        session.package(),
+        false,
+        records,
+    );
+    let total = view.total;
+    let matched = view.matched;
+    let reply = json!({
+        "launched": true,
+        "stage_reached": "first_frame",
+        "total": total,
+        "count": matched,
+        "collapsed": 0,
+        "filter": view.filter,
+        "logs": view.lines,
+        "log_path": log_path,
+        "crash": crash.map(|crash| json!({
+            "exception": crash.exception,
+            "message": crash.message,
+            "fatal": crash.fatal,
+        })),
+        "note": logs_empty_note(total, matched),
+    });
+    Ok((reply, rn))
+}
+
+struct LogView {
+    lines: Vec<Value>,
+    filter: Value,
+    total: usize,
+    matched: usize,
+}
+
+fn build_log_view(
+    all: bool,
+    explicit_priority: Option<i32>,
+    tag: Option<&str>,
+    package: &str,
+    persisted: bool,
+    records: Vec<LogRecord>,
+) -> LogView {
     let default_view = !all && explicit_priority.is_none() && tag.is_none();
     let floor = if all {
         2
@@ -4481,7 +4667,7 @@ fn logs(
     let package_filter = default_view && !package.is_empty();
     let total = records.len();
     let package = if package_filter {
-        Some(package.as_str())
+        Some(package)
     } else {
         None
     };
@@ -4493,7 +4679,7 @@ fn logs(
                 &record.tag,
                 &record.message,
                 floor,
-                tag.as_deref(),
+                tag,
                 package,
             )
         })
@@ -4527,34 +4713,25 @@ fn logs(
             })
         })
         .collect();
-    let reply = json!({
-        "launched": true,
-        "stage_reached": "first_frame",
-        "total": total,
-        "count": records.len(),
-        "collapsed": 0,
-        "filter": {
+    let note = if default_view {
+        "default view: priority >= W plus records naming the app package; pass \"all\": true (or min_priority \"V\") for the whole buffer"
+    } else if persisted {
+        "explicit filter applied; the persisted logs/logcat.txt keeps every record"
+    } else {
+        "explicit filter applied; the guest buffer and logs/logcat.txt keep every record"
+    };
+    LogView {
+        matched: records.len(),
+        total,
+        lines,
+        filter: json!({
             "min_priority": min_priority,
             "package": if package_filter { json!(package) } else { Value::Null },
             "default_view": default_view,
             "dropped": filtered,
-            "note": if default_view {
-                "default view: priority >= W plus records naming the app package; pass \
-                 \"all\": true (or min_priority \"V\") for the whole buffer"
-            } else {
-                "explicit filter applied; the guest buffer and logs/logcat.txt keep every record"
-            },
-        },
-        "logs": lines,
-        "log_path": log_path,
-        "crash": crash.map(|crash| json!({
-            "exception": crash.exception,
-            "message": crash.message,
-            "fatal": crash.fatal,
-        })),
-        "note": logs_empty_note(total, records.len()),
-    });
-    Ok((reply, rn))
+            "note": note,
+        }),
+    }
 }
 
 fn logs_empty_note(total: usize, matched: usize) -> String {
@@ -4567,6 +4744,192 @@ fn logs_empty_note(total: usize, matched: usize) -> String {
             "0 of {total} buffered log records matched the active filter; pass \"all\": true (or min_priority \"V\") or inspect logs/logcat.txt for the full buffer"
         )
     }
+}
+
+fn parse_logcat_line(line: &str) -> Option<LogRecord> {
+    let mut rest = line.trim_start();
+    let ts_end = rest.find(char::is_whitespace)?;
+    let timestamp_ms: u64 = rest[..ts_end].parse().ok()?;
+    rest = rest[ts_end..].trim_start();
+    let seq_end = rest.find(char::is_whitespace)?;
+    let seq: u64 = rest[..seq_end].parse().ok()?;
+    rest = rest[seq_end..].trim_start();
+    let level_end = rest.find(char::is_whitespace)?;
+    let token = &rest[..level_end];
+    if token.chars().count() != 1 {
+        return None;
+    }
+    let level = match token {
+        "V" => LogLevel::Verbose,
+        "D" => LogLevel::Debug,
+        "W" => LogLevel::Warn,
+        "E" | "F" => LogLevel::Error,
+        "I" => LogLevel::Info,
+        _ => return None,
+    };
+    rest = rest[level_end..].trim_start_matches(' ');
+    let (tag, message) = rest.split_once(": ").unwrap_or((rest, ""));
+    Some(LogRecord {
+        seq,
+        timestamp_ms,
+        level,
+        tag: tag.to_string(),
+        message: message.to_string(),
+    })
+}
+
+fn parse_logcat_records(text: &str) -> Vec<LogRecord> {
+    let mut records: Vec<LogRecord> = Vec::new();
+    for raw in text.lines() {
+        if raw.starts_with("--------- ") || raw.starts_with("--- logcat mirror truncated") {
+            continue;
+        }
+        if let Some(record) = parse_logcat_line(raw) {
+            records.push(record);
+        } else if let Some(last) = records.last_mut() {
+            last.message.push('\n');
+            last.message.push_str(raw);
+        }
+    }
+    records
+}
+
+fn logcat_has_body(text: &str) -> bool {
+    text.lines().any(|raw| {
+        let trimmed = raw.trim();
+        !trimmed.is_empty()
+            && !raw.starts_with("--------- ")
+            && !raw.starts_with("--- logcat mirror truncated")
+    })
+}
+
+fn dead_logs_read_error(
+    artifacts: &Path,
+    logcat_path: &Path,
+    reason: &str,
+    detail: String,
+    crash: &Value,
+) -> BackendError {
+    BackendError::Protocol {
+        code: ErrorCode::ArtifactsInvalid,
+        detail,
+        hint: Some(format!(
+            "The persisted log evidence at {} is unavailable. The session's runtime artifacts are              under {}; check that logs/logcat.txt exists, is a regular file owned by this user,              and is valid logcat text. Never treat missing evidence as an empty log buffer.",
+            logcat_path.display(),
+            artifacts.display()
+        )),
+        details: Some(json!({
+            "reason": reason,
+            "path": logcat_path.display().to_string(),
+            "live": false,
+            "crash": crash,
+        })),
+    }
+}
+
+fn dead_logs(
+    session: &ArtSession,
+    artifacts: &Path,
+    args: &Value,
+) -> Result<Value, BackendError> {
+    let (all, explicit_priority, tag) = log_filter_args(args)?;
+    let logcat_path = artifacts.join(acos_protocol::artifacts::logcat_file_name());
+    let doc = crate::failure::read_session_exit(artifacts);
+    let facts = doc
+        .as_ref()
+        .map(|doc| crate::failure::session_exit_facts_for(doc, artifacts));
+    let crash = facts.as_ref().and_then(crate::failure::crash_record);
+    let crash_json = crash.clone().unwrap_or(Value::Null);
+    if let Err(error) = flush_logcat_from_final(artifacts) {
+        return Err(dead_logs_read_error(
+            artifacts,
+            &logcat_path,
+            error.reason,
+            error.detail,
+            &crash_json,
+        ));
+    }
+    let text = match crate::failure::read_confined_file(&logcat_path) {
+        Ok(bytes) => String::from_utf8(bytes).map_err(|error| {
+            dead_logs_read_error(
+                artifacts,
+                &logcat_path,
+                "logcat_invalid",
+                format!(
+                    "persisted logcat {} is not valid UTF-8: {error}",
+                    logcat_path.display()
+                ),
+                &crash_json,
+            )
+        })?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(dead_logs_read_error(
+                artifacts,
+                &logcat_path,
+                "logcat_missing",
+                format!(
+                    "persisted logcat {} is missing; the guest died before writing log evidence",
+                    logcat_path.display()
+                ),
+                &crash_json,
+            ))
+        }
+        Err(error) => {
+            return Err(dead_logs_read_error(
+                artifacts,
+                &logcat_path,
+                "logcat_unreadable",
+                format!(
+                    "persisted logcat {} cannot be read: {error}",
+                    logcat_path.display()
+                ),
+                &crash_json,
+            ))
+        }
+    };
+    let records = parse_logcat_records(&text);
+    if records.is_empty() && logcat_has_body(&text) {
+        return Err(dead_logs_read_error(
+            artifacts,
+            &logcat_path,
+            "logcat_invalid",
+            format!(
+                "persisted logcat {} contains no valid logcat records",
+                logcat_path.display()
+            ),
+            &crash_json,
+        ));
+    }
+    let view = build_log_view(
+        all,
+        explicit_priority,
+        tag.as_deref(),
+        session.package(),
+        true,
+        records,
+    );
+    let total = view.total;
+    let matched = view.matched;
+    let log_path = Some(
+        std::fs::canonicalize(&logcat_path)
+            .unwrap_or_else(|_| logcat_path.clone())
+            .display()
+            .to_string(),
+    );
+    Ok(json!({
+        "launched": true,
+        "stage_reached": "first_frame",
+        "live": false,
+        "total": total,
+        "count": matched,
+        "collapsed": 0,
+        "filter": view.filter,
+        "logs": view.lines,
+        "log_path": log_path,
+        "crash": crash,
+        "session_exit": facts,
+        "note": logs_empty_note(total, matched),
+    }))
 }
 
 /// MPROC1: the session's extra APKs as reply data — the caller's spelling of
@@ -4750,8 +5113,9 @@ fn keep_log_record(
 }
 
 fn status_value(session: &ArtSession) -> Value {
+    let finished = session.task_finished();
     let mut status = json!({
-        "launched": true,
+        "launched": !finished,
         "package": session.package(),
         "activity": session.activity(),
         "guest_pid": session.guest_pid(),
@@ -4770,6 +5134,10 @@ fn status_value(session: &ArtSession) -> Value {
         },
         "unsupported": [],
     });
+    if finished {
+        status["reason"] = json!("task_finished");
+        status["task_finished"] = json!(true);
+    }
     merge_zygote_fields(&mut status, session);
     status
 }
@@ -4931,6 +5299,22 @@ fn check_expected_launch_token(
     ))
 }
 
+fn reset_scope_arg(args: &Value) -> Result<ResetScope, BackendError> {
+    let Some(value) = args.get("scope") else {
+        return Ok(ResetScope::All);
+    };
+    match value.as_str() {
+        Some("task") => Ok(ResetScope::Task),
+        Some("app") => Ok(ResetScope::App),
+        Some("data") => Ok(ResetScope::Data),
+        Some("all") => Ok(ResetScope::All),
+        _ => Err(BackendError::Failed {
+            code: ErrorCode::InvalidArgument,
+            detail: "reset scope must be one of task, app, data or all".to_string(),
+        }),
+    }
+}
+
 fn reset<F>(
     session: &mut ArtSession,
     artifacts: &Path,
@@ -4948,10 +5332,11 @@ where
     // relaunched guest's first frame with a strict/fast traversal; a content
     // rule there was silently coerced to strict, which is exactly the kind of
     // quiet downgrade the rule must never allow. Refuse it instead.
+    let scope = reset_scope_arg(args)?;
     let (settle, pixels) = reset_bind(args)?;
     let before = session.last_frame_seq();
     session.set_reset_bind(settle, pixels, settle_timeout_arg(args)?);
-    session.reset()?;
+    session.reset(scope)?;
     // Rotate `guest_token` and republish the live registry entry under the
     // held session lock as soon as the fresh guest process replaces the old
     // one, so stale viewers bound to the pre-reset guest fail closed with
@@ -4963,10 +5348,25 @@ where
     // reset; serializing it costs ~1 ms). Same shape as the launch reply.
     let (tree_value, max_nodes, node_count, truncated, tree_path, next_cursor) =
         shaped_tree(artifacts, &tree, 2000, args);
+    let data_cleared = !matches!(scope, ResetScope::Task);
+    let note = match scope {
+        ResetScope::Task => {
+            "the guest process was stopped and the same APK relaunched with preserved app-data"
+        }
+        ResetScope::App => {
+            "the guest process was stopped and the same APK relaunched with empty app-data"
+        }
+        ResetScope::Data => {
+            "the guest process was stopped and the same APK relaunched with empty app-data and caches"
+        }
+        ResetScope::All => {
+            "the guest process was stopped and the same APK relaunched with empty app-data and reset session state"
+        }
+    };
     let mut reply = json!({
         "state_reset": true,
-        "data_cleared": true,
-        "scope": "all",
+        "data_cleared": data_cleared,
+        "scope": scope,
         "isolation": "fresh-guest-process",
         "stage_reached": "first_frame",
         "previous_frame_seq": before,
@@ -4979,7 +5379,7 @@ where
         "tree_path": tree_path,
         "tree_next_cursor": next_cursor,
         "settle": session.last_tree_settle().cloned().unwrap_or(Value::Null),
-        "note": "the guest process was stopped and the same APK relaunched with empty app-data",
+        "note": note,
     });
     merge_zygote_fields(&mut reply, session);
     // S3b: never a silent retry. The first host-transport failure and the path
@@ -7669,6 +8069,233 @@ mod tests {
         ServeEngine::new(legacy, Engine::Art, 4, artifacts_root)
     }
 
+    #[test]
+    fn reset_scope_is_honoured_and_invalid_scope_is_refused_before_destruction() {
+        use crate::engine::art::tests::{art_bin_env_lock, fake_art_binary};
+
+        let dir = fb2_scratch("serve-reset-scope");
+        let script = fake_art_binary(&dir);
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        let _art_bin = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let mut engine = test_serve_engine(dir.join("art-sessions"));
+        engine.live = crate::live_registry::LiveRegistry::at(dir.join("live"));
+        let session = ArtSession::start(&apk, &dir).expect("fake session starts");
+        let app_data = session
+            .app_data_dir()
+            .expect("session owns app-data")
+            .to_path_buf();
+        let state = app_data.join("dev.test/files/state.txt");
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        std::fs::write(&state, b"kept").unwrap();
+        let held = Arc::new(HeldArtSession {
+            apk: apk.clone(),
+            artifacts: dir.clone(),
+            trust: Trust::Trusted,
+            label: Mutex::new(String::new()),
+            device_name: Mutex::new(None),
+            started_ms: Mutex::new(0),
+            launch_token: Mutex::new(String::new()),
+            guest_token: Mutex::new(new_launch_token()),
+            published_guest_token: Mutex::new(PublishedGuestToken::default()),
+            default_settle: Mutex::new("strict"),
+            session: Mutex::new(session),
+            rn_symbols: Mutex::default(),
+            annotations: Mutex::new(crate::engine::annotations::AnnotationStore::new()),
+        });
+        engine.publish_live("s_scope", &held, &held.session.lock().unwrap());
+        let guest_token = held.guest_token();
+
+        let invalid = engine.call_art(
+            "r",
+            "s_scope",
+            &held,
+            "acos_reset",
+            &json!({"scope": "bogus"}),
+            &[],
+        );
+        assert!(!invalid.ok());
+        assert_eq!(
+            invalid.error().unwrap().code,
+            ErrorCode::InvalidArgument,
+            "{invalid:?}"
+        );
+        assert_eq!(held.guest_token(), guest_token);
+        assert_eq!(std::fs::read(&state).unwrap(), b"kept");
+
+        let numeric = engine.call_art(
+            "r",
+            "s_scope",
+            &held,
+            "acos_reset",
+            &json!({"scope": 7}),
+            &[],
+        );
+        assert_eq!(numeric.error().unwrap().code, ErrorCode::InvalidArgument);
+        let null_scope = engine.call_art(
+            "r",
+            "s_scope",
+            &held,
+            "acos_reset",
+            &json!({"scope": null}),
+            &[],
+        );
+        assert_eq!(null_scope.error().unwrap().code, ErrorCode::InvalidArgument);
+        assert_eq!(held.guest_token(), guest_token);
+        assert_eq!(std::fs::read(&state).unwrap(), b"kept");
+
+        let task = engine.call_art(
+            "r",
+            "s_scope",
+            &held,
+            "acos_reset",
+            &json!({"scope": "task"}),
+            &[],
+        );
+        assert!(task.ok(), "{task:?}");
+        assert_eq!(task.result().unwrap()["scope"], json!("task"));
+        assert_eq!(task.result().unwrap()["data_cleared"], json!(false));
+        assert_eq!(std::fs::read(&state).unwrap(), b"kept");
+
+        for scope in ["app", "data", "all"] {
+            std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+            std::fs::write(&state, b"clear").unwrap();
+            let reply = engine.call_art(
+                "r",
+                "s_scope",
+                &held,
+                "acos_reset",
+                &json!({"scope": scope}),
+                &[],
+            );
+            assert!(reply.ok(), "{reply:?}");
+            assert_eq!(reply.result().unwrap()["scope"], json!(scope));
+            assert_eq!(reply.result().unwrap()["data_cleared"], json!(true));
+            assert!(!state.exists(), "scope {scope} must clear app data");
+        }
+
+        held.session.lock().unwrap().close().expect("close");
+        assert!(!app_data.exists(), "close removes session app-data");
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_relaunch_is_honest_and_replace_restarts_the_task() {
+        use crate::engine::art::tests::{art_bin_env_lock, fake_art_binary};
+
+        let dir = fb2_scratch("serve-launch-reuse");
+        let script = fake_art_binary(&dir);
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        let _art_bin = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let engine = test_serve_engine(dir.join("art-sessions"));
+        let ctx = test_call_ctx(&dir);
+        let base = json!({"request_id": "r1", "session_id": "s_live"});
+
+        let first = engine.call(
+            "acos_launch",
+            &json!({"base": base, "apk": apk, "settle": "fast", "pixels": false}),
+            &ctx,
+        );
+        assert!(first.ok(), "{first:?}");
+        assert_eq!(first.result().unwrap()["reused_live_session"], json!(false));
+        assert_eq!(first.result().unwrap()["relaunch"], json!(false));
+        let app_data = engine
+            .held("s_live")
+            .expect("held session")
+            .session
+            .lock()
+            .unwrap()
+            .app_data_dir()
+            .expect("session owns app-data")
+            .to_path_buf();
+        assert_eq!(first.result().unwrap()["data_preserved"], json!(false));
+        let state = app_data.join("dev.test/files/state.txt");
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        std::fs::write(&state, b"kept").unwrap();
+
+        let reused = engine.call(
+            "acos_launch",
+            &json!({"base": base, "apk": apk, "settle": "fast", "pixels": false}),
+            &ctx,
+        );
+        assert!(reused.ok(), "{reused:?}");
+        assert_eq!(reused.result().unwrap()["reused_live_session"], json!(true));
+        assert_eq!(reused.result().unwrap()["relaunch"], json!(false));
+
+        let bad = engine.call(
+            "acos_launch",
+            &json!({"base": base, "apk": apk, "replace": "yes"}),
+            &ctx,
+        );
+        assert_eq!(bad.error().unwrap().code, ErrorCode::InvalidArgument);
+
+        let replaced = engine.call(
+            "acos_launch",
+            &json!({"base": base, "apk": apk, "settle": "fast", "pixels": false, "replace": true}),
+            &ctx,
+        );
+        assert!(replaced.ok(), "{replaced:?}");
+        assert_eq!(replaced.result().unwrap()["reused_live_session"], json!(false));
+        assert_eq!(replaced.result().unwrap()["relaunch"], json!(true));
+        assert_eq!(replaced.result().unwrap()["data_preserved"], json!(true));
+        assert_eq!(std::fs::read(&state).unwrap(), b"kept");
+
+        let destroyed = engine.call("acos_destroy", &json!({"base": base}), &ctx);
+        assert!(destroyed.ok(), "{destroyed:?}");
+        assert!(!app_data.exists(), "destroy removes session app-data");
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_reports_task_finished_after_the_last_window_is_gone() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = fb2_scratch("serve-task-finished");
+        let script = dir.join("fake-acos-art-gone.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             echo '{\"ok\":true,\"cmd\":\"ready\",\"package\":\"dev.test\",\"activity\":\"dev.test/.Main\",\"width\":1080,\"height\":2400,\"density\":420}'\n\
+             while IFS= read -r line; do\n\
+               case \"$line\" in\n\
+                 *'\"cmd\":\"key\"'*)\n\
+                   echo '{\"ok\":true,\"cmd\":\"key\",\"frame_seq\":1,\"window_gone\":true,\"task_finished\":true,\"tree\":{\"nodes\":[],\"windows\":[]},\"gesture\":{\"seqs\":[1,2],\"acks\":[],\"window_removed\":true},\"settle\":{\"mode\":\"strict\",\"settled\":true,\"bound\":\"window-gone\",\"task_finished\":true,\"window_gone\":true}}'\n\
+                   ;;\n\
+                 *'\"cmd\":\"close\"'*)\n\
+                   echo '{\"ok\":true,\"cmd\":\"close\"}'\n\
+                   exit 0\n\
+                   ;;\n\
+                 *)\n\
+                   echo '{\"ok\":false,\"code\":\"UNSUPPORTED_ANDROID_API\",\"error\":\"unsupported\"}'\n\
+                   ;;\n\
+               esac\n\
+             done\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        let _art_bin = crate::engine::art::tests::art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let mut session = ArtSession::start(&apk, &dir).expect("fake session starts");
+        session.key("back").expect("key finishes the task");
+        assert!(session.task_finished());
+        let status = status_value(&session);
+        assert_eq!(status["launched"], json!(false));
+        assert_eq!(status["reason"], json!("task_finished"));
+        assert_eq!(status["task_finished"], json!(true));
+        session.close().expect("clean close");
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `acos_reset` replaces the guest, so a control op validated against the
     /// old one (`expected_launch_token`) is refused, including one that was
     /// already waiting for the session when the reset ran.
@@ -8602,6 +9229,32 @@ done\n",
             settle_timeout_arg(&json!({"settle_timeout_ms": 200})).unwrap(),
             Some(200)
         );
+    }
+
+    #[test]
+    fn corrupt_final_dump_is_invalid_evidence_not_an_empty_buffer() {
+        let dir = repo_root_for_test().join(format!(
+            "serve-corrupt-dump-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("art-frames")).unwrap();
+        std::fs::write(
+            dir.join("art-frames/logd-final.jsonl"),
+            "{\"seq\":1,\"tag\":\"t\",\"message\":\"ok\"}\nnot json\n",
+        )
+        .unwrap();
+        let error = flush_logcat_from_final(&dir).expect_err("corrupt dump must fail");
+        assert_eq!(error.reason, "dump_invalid", "{}", error.detail);
+        assert!(!dir.join("logs/logcat.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn repo_root_for_test() -> std::path::PathBuf {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let cache = dir.join(".cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::canonicalize(&cache).unwrap_or(cache)
     }
 
 }

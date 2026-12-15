@@ -526,11 +526,15 @@ impl PersistentZygote {
         fs::create_dir_all(&dir)?;
         for sub in ["run", "sock"] {
             let path = dir.join(sub);
-            let _ = fs::remove_dir_all(&path);
+            crate::session_data::remove_tree(&path)?;
             fs::create_dir_all(&path)?;
         }
         for name in ["argv", "binds", "session.json", "spawned", "reaped", "pid"] {
-            let _ = fs::remove_file(dir.join(name));
+            match fs::remove_file(dir.join(name)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
         }
         // The child binds its own run root; the directories it mounts must exist
         // before `spawn` so the bind cannot race the fork.
@@ -540,7 +544,6 @@ impl PersistentZygote {
             "run/tmp",
             "run/out",
             "run/task",
-            "run/app-data",
             "run/app-lib",
         ] {
             fs::create_dir_all(dir.join(sub))?;
@@ -568,7 +571,13 @@ impl PersistentZygote {
             (format!("/sessions/{tag}/run/tmp"), "/data/tmp"),
             (format!("/sessions/{tag}/run/out"), "/data/out"),
             (format!("/sessions/{tag}/run/task"), "/data/task"),
-            (format!("/sessions/{tag}/run/app-data"), "/data/app-data"),
+            (
+                format!(
+                    "/session-data/{}",
+                    crate::session_data::zygote_data_name(&self.key.dir_name(), tag)
+                ),
+                "/data/app-data",
+            ),
             (format!("/sessions/{tag}/run/app-lib"), "/data/app-lib"),
             (format!("/sessions/{tag}/sock"), "/dev/socket"),
             (
@@ -685,9 +694,19 @@ impl PersistentZygote {
     /// The session launcher is the caller's business (it is the session's peer and
     /// its `ServiceHost`): the engine stops the old launcher, calls this, and
     /// starts a new launcher for the returned tag. Returns `(previous, fresh)`.
-    pub fn reset(&mut self, tag: u32) -> ZygoteResult<(Option<u32>, ZygoteChild)> {
+    pub fn clear_app_data(&self, tag: u32) -> ZygoteResult<()> {
+        let path = crate::session_data::zygote_data_path(&self.key.dir_name(), tag)
+            .map_err(|error| ZygoteError::Io(error.to_string()))?;
+        crate::session_data::remove_session_path(&path)
+            .map_err(|error| ZygoteError::Io(error.to_string()))
+    }
+
+    pub fn reset(&mut self, tag: u32, clear_app_data: bool) -> ZygoteResult<(Option<u32>, ZygoteChild)> {
         let previous = self.kill(tag)?;
         self.prepare_session(tag)?;
+        if clear_app_data {
+            self.clear_app_data(tag)?;
+        }
         let fresh = self.spawn(tag)?;
         Ok((previous, fresh))
     }
@@ -950,18 +969,18 @@ mod tests {
             dns: None,
         };
         let tag_dir = dir.join("7");
-        fs::create_dir_all(tag_dir.join("run/app-data")).unwrap();
-        fs::write(tag_dir.join("run/app-data/state.txt"), b"leaked").unwrap();
+        fs::create_dir_all(tag_dir.join("run/tmp")).unwrap();
+        fs::write(tag_dir.join("run/tmp/state.txt"), b"leaked").unwrap();
         fs::write(tag_dir.join("spawned"), b"pid=41\n").unwrap();
         fs::write(tag_dir.join("pid"), b"41\n").unwrap();
         fs::write(tag_dir.join("argv"), b"stale").unwrap();
         keeper.prepare_session(7).unwrap();
         assert!(
-            !tag_dir.join("run/app-data/state.txt").exists(),
+            !tag_dir.join("run/tmp/state.txt").exists(),
             "run root must be empty"
         );
         assert!(
-            tag_dir.join("run/app-data").is_dir(),
+            tag_dir.join("run/tmp").is_dir(),
             "the mount points must exist"
         );
         assert!(
@@ -996,10 +1015,11 @@ mod tests {
         keeper.prepare_session(3).unwrap();
         keeper.publish_binds(3).unwrap();
         let text = fs::read_to_string(dir.join("3/binds")).unwrap();
-        assert!(
-            text.contains("/sessions/3/run/app-data\t/data/app-data"),
-            "{text}"
+        let data_guest = format!(
+            "/session-data/{}\t/data/app-data",
+            crate::session_data::zygote_data_name(&key().dir_name(), 3)
         );
+        assert!(text.contains(&data_guest), "{text}");
         assert!(
             text.contains("/sessions/3/sock/peer.sock\t/data/acos-launch.sock"),
             "{text}"
@@ -1039,9 +1059,13 @@ done < "$plan/cmd"
 
     #[test]
     fn the_keeper_protocol_spawn_kill_reset_and_shutdown() {
+        let _env = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("zprod2-proto-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        let previous_data = std::env::var_os("ACOS_ART_DATA");
+        let data_root = dir.join("data");
+        std::env::set_var("ACOS_ART_DATA", &data_root);
         let script = mock_keeper(&dir);
         let zygote_build = dir.join("zbuild");
         fs::create_dir_all(&zygote_build).unwrap();
@@ -1062,7 +1086,11 @@ done < "$plan/cmd"
 
         // A session: prepare (fresh run root), publish binds, spawn.
         keeper.prepare_session(0).unwrap();
-        fs::write(keeper.run_root_of(0).join("app-data/state.txt"), b"leak").unwrap();
+        let data_path = crate::session_data::zygote_data_path(&key().dir_name(), 0).unwrap();
+        fs::create_dir_all(&data_path).unwrap();
+        let state = data_path.join("state.txt");
+        fs::write(&state, b"keep").unwrap();
+        fs::write(keeper.run_root_of(0).join("tmp/state.txt"), b"leak").unwrap();
         keeper.publish_binds(0).unwrap();
         let first = keeper.spawn(0).expect("spawn is acked");
         assert_eq!(first.child_pid, 101);
@@ -1070,7 +1098,7 @@ done < "$plan/cmd"
 
         // The reset: kill one child, wipe its run root, fork one fresh child from
         // the same zygote (same pid, same boot epoch).
-        let (previous, fresh) = keeper.reset(0).expect("reset is acked");
+        let (previous, fresh) = keeper.reset(0, false).expect("reset is acked");
         assert_eq!(
             previous,
             Some(101),
@@ -1081,7 +1109,16 @@ done < "$plan/cmd"
             "a genuinely different process answered"
         );
         assert_ne!(fresh.child_pid, previous.unwrap());
-        assert!(!keeper.run_root_of(0).join("app-data/state.txt").exists());
+        assert!(!keeper.run_root_of(0).join("tmp/state.txt").exists());
+        assert_eq!(
+            fs::read(&state).unwrap(),
+            b"keep",
+            "a task reset preserves app data"
+        );
+        let (previous, fresh) = keeper.reset(0, true).expect("data-clearing reset is acked");
+        assert_eq!(previous, Some(102));
+        assert_eq!(fresh.child_pid, 103);
+        assert!(!state.exists(), "a data-clearing reset removes app data");
         assert_eq!(
             keeper.boot_epoch(),
             epoch,
@@ -1098,6 +1135,10 @@ done < "$plan/cmd"
             !Path::new(&format!("/proc/{keeper_pid}")).exists(),
             "the keeper process {keeper_pid} is gone"
         );
+        match previous_data {
+            Some(value) => std::env::set_var("ACOS_ART_DATA", value),
+            None => std::env::remove_var("ACOS_ART_DATA"),
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

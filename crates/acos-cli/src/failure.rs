@@ -112,6 +112,139 @@ pub fn session_exit_path(artifacts: &Path) -> PathBuf {
     artifacts.join("art-frames").join(SESSION_EXIT_FILE)
 }
 
+fn confined_parent(path: &Path) -> io::Result<(std::fs::File, std::ffi::CString)> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::FromRawFd;
+
+    let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} names no file", path.display()),
+        ));
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let root = match parent.parent() {
+        Some(root) if !root.as_os_str().is_empty() => root,
+        _ => Path::new("."),
+    };
+    let root_real = std::fs::canonicalize(root)?;
+    let parent_meta = std::fs::symlink_metadata(parent)?;
+    let open_parent = if parent_meta.file_type().is_symlink() {
+        let resolved = std::fs::canonicalize(parent)?;
+        if !resolved.starts_with(&root_real) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} is a symlink resolving outside the session root {}",
+                    parent.display(),
+                    root_real.display()
+                ),
+            ));
+        }
+        resolved
+    } else {
+        parent.to_path_buf()
+    };
+    let c_parent = CString::new(open_parent.as_os_str().as_bytes())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    let c_leaf = CString::new(leaf.as_bytes())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    let dir_fd = unsafe {
+        libc::open(
+            c_parent.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if dir_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let dir = unsafe { std::fs::File::from_raw_fd(dir_fd) };
+    let meta = dir.metadata()?;
+    let uid = unsafe { libc::geteuid() };
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o002 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is not a directory owned by uid {uid} and closed to other users",
+                open_parent.display()
+            ),
+        ));
+    }
+    Ok((dir, c_leaf))
+}
+
+pub fn read_confined_file(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    let (dir, c_leaf) = confined_parent(path)?;
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c_leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+pub fn read_confined_string(path: &Path) -> io::Result<String> {
+    let bytes = read_confined_file(path)?;
+    String::from_utf8(bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))
+}
+
+pub fn write_confined_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    let (dir, c_leaf) = confined_parent(path)?;
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c_leaf.as_ptr(),
+            libc::O_WRONLY
+                | libc::O_CREAT
+                | libc::O_TRUNC
+                | libc::O_NOFOLLOW
+                | libc::O_CLOEXEC
+                | libc::O_NONBLOCK,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    file.write_all(bytes)
+}
+
 /// Name of the Google Play services probe record the session controller writes
 /// next to `session-exit.json` when the app probed GMS (S3).
 pub const GMS_PROBED_FILE: &str = "gms-probed.json";
@@ -127,7 +260,7 @@ pub fn read_gms_probed(artifacts: &Path) -> Option<Value> {
 /// Read `<artifacts>/art-frames/session-exit.json`, if the session wrote one.
 pub fn read_session_exit(artifacts: &Path) -> Option<Value> {
     let path = session_exit_path(artifacts);
-    let text = std::fs::read_to_string(&path).ok()?;
+    let text = read_confined_string(&path).ok()?;
     match serde_json::from_str::<Value>(&text) {
         Ok(value) => Some(value),
         Err(_) => Some(json!({
@@ -278,18 +411,202 @@ pub fn prelaunch_exit_facts(
     })
 }
 
-/// Classify a fact record that carries no usable code.
-///
-/// A guest signal is evidence: SIGSYS is the guard refusing a syscall (host
-/// isolation layer), a segfault/abort/bus/trap is the guest crashing, and
-/// anything else is a guest exit that needs triage.
+fn signal_name(signal: i64) -> &'static str {
+    match signal {
+        4 => "SIGILL",
+        5 => "SIGTRAP",
+        6 => "SIGABRT",
+        7 => "SIGBUS",
+        8 => "SIGFPE",
+        9 => "SIGKILL",
+        11 => "SIGSEGV",
+        31 => "SIGSYS",
+        _ => "signal",
+    }
+}
+
+fn crash_signal_code(signal: i64) -> Option<ErrorCode> {
+    match signal {
+        31 => Some(ErrorCode::SeccompUnavailable),
+        11 | 6 | 5 | 4 | 8 | 7 => Some(ErrorCode::AppCrashed),
+        _ => None,
+    }
+}
+
+fn nonempty_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+fn string_list(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn guest_crash_record(detail: &Value) -> Option<Value> {
+    let code = nonempty_str(detail, "code").unwrap_or("");
+    let exception = nonempty_str(detail, "exception");
+    let message = nonempty_str(detail, "message");
+    let stack = string_list(detail.get("stack"));
+    let known_code = matches!(code, "LOOPER_THREW" | "ART_CRASH" | "GUEST_ERROR");
+    if !known_code && exception.is_none() && message.is_none() && stack.is_empty() {
+        return None;
+    }
+    let causes = detail.get("causes").cloned().unwrap_or_else(|| json!([]));
+    let mut record = json!({
+        "code": code,
+        "exception": exception.unwrap_or(code),
+        "message": message.unwrap_or(""),
+        "stack": stack,
+        "fatal": true,
+        "causes": causes,
+    });
+    if let Some(root) = detail
+        .get("causes")
+        .and_then(Value::as_array)
+        .and_then(|causes| causes.last())
+    {
+        record["root_cause"] = json!({
+            "class": root.get("class").cloned().unwrap_or(Value::Null),
+            "message": root.get("message").cloned().unwrap_or(Value::Null),
+            "stack": root.get("stack").cloned().unwrap_or_else(|| json!([])),
+        });
+    }
+    Some(record)
+}
+
+fn native_crash_record(native: &Value) -> Option<Value> {
+    if !native.is_object() {
+        return None;
+    }
+    let signal = native.get("signal").and_then(Value::as_i64);
+    let signal_name = nonempty_str(native, "signal_name")
+        .map(str::to_string)
+        .or_else(|| signal.map(|value| signal_name(value).to_string()));
+    let summary = nonempty_str(native, "summary")
+        .map(str::to_string)
+        .unwrap_or_else(|| match (&signal_name, signal) {
+            (Some(name), Some(value)) => format!("native crash {name} ({value})"),
+            (Some(name), None) => format!("native crash {name}"),
+            (None, Some(value)) => format!("native crash signal {value}"),
+            (None, None) => "native crash".to_string(),
+        });
+    let frames: Vec<String> = native
+        .get("frames")
+        .and_then(Value::as_array)
+        .map(|frames| {
+            frames
+                .iter()
+                .filter_map(|frame| {
+                    let map = nonempty_str(frame, "map").unwrap_or("");
+                    let symbol = nonempty_str(frame, "symbol").unwrap_or("");
+                    let offset = nonempty_str(frame, "offset").unwrap_or("");
+                    let pc = nonempty_str(frame, "pc").unwrap_or("");
+                    if !map.is_empty() && !symbol.is_empty() {
+                        Some(format!("{map} ({symbol})"))
+                    } else if !map.is_empty() && !offset.is_empty() {
+                        Some(format!("{map} at {offset}"))
+                    } else if !map.is_empty() {
+                        Some(map.to_string())
+                    } else if !pc.is_empty() {
+                        Some(format!("pc {pc}"))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(json!({
+        "code": "NATIVE_SIGNAL",
+        "exception": signal_name.unwrap_or_else(|| "native-signal".to_string()),
+        "message": summary,
+        "stack": frames,
+        "fatal": true,
+        "native_crash": native.clone(),
+    }))
+}
+
+fn guest_signal_record(signal: i64, facts: &Value) -> Value {
+    json!({
+        "code": "GUEST_SIGNAL",
+        "exception": signal_name(signal),
+        "message": format!("killed by signal {signal} ({})", signal_name(signal)),
+        "stack": [],
+        "fatal": true,
+        "signal": signal,
+        "session_exit": facts,
+    })
+}
+
+pub fn crash_record(facts: &Value) -> Option<Value> {
+    if facts.get("guest_signal").and_then(Value::as_i64) == Some(31) {
+        return None;
+    }
+    if let Some(detail) = facts.get("guest_crash_detail").filter(|value| value.is_object()) {
+        if let Some(record) = guest_crash_record(detail) {
+            return Some(record);
+        }
+    }
+    if let Some(native) = facts.get("native_crash").filter(|value| value.is_object()) {
+        if let Some(record) = native_crash_record(native) {
+            return Some(record);
+        }
+    }
+    if let Some(signal) = facts.get("guest_signal").and_then(Value::as_i64) {
+        if crash_signal_code(signal) == Some(ErrorCode::AppCrashed) {
+            return Some(guest_signal_record(signal, facts));
+        }
+    }
+    None
+}
+
+pub fn crash_summary(facts: &Value) -> Option<String> {
+    let record = crash_record(facts)?;
+    let exception = record
+        .get("exception")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let message = record
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let headline = if !exception.is_empty()
+        && !message.is_empty()
+        && !message.starts_with(exception)
+    {
+        format!("{exception}: {message}")
+    } else if !message.is_empty() {
+        message.to_string()
+    } else if !exception.is_empty() {
+        exception.to_string()
+    } else {
+        return None;
+    };
+    let stack: Vec<String> = string_list(record.get("stack")).into_iter().take(3).collect();
+    if stack.is_empty() {
+        Some(headline)
+    } else {
+        Some(format!("{headline}; at {}", stack.join("; at ")))
+    }
+}
+
 fn classify_facts_by_process(doc: &Value) -> Option<ErrorCode> {
     if let Some(signal) = doc.get("guest_signal").and_then(Value::as_i64) {
-        return Some(match signal {
-            31 => ErrorCode::SeccompUnavailable,         // SIGSYS
-            11 | 6 | 4 | 8 | 7 => ErrorCode::AppCrashed, // SEGV/ABRT/ILL/FPE/BUS
-            _ => ErrorCode::GuestExited,
-        });
+        return Some(crash_signal_code(signal).unwrap_or(ErrorCode::GuestExited));
     }
     if doc.get("guest_exit").map(|v| !v.is_null()).unwrap_or(false) {
         return Some(ErrorCode::GuestExited);
@@ -297,32 +614,57 @@ fn classify_facts_by_process(doc: &Value) -> Option<ErrorCode> {
     None
 }
 
-/// Classify a session's end from its own record.
-///
-/// Returns `(code, facts)` when the record names a failure. `None` means the
-/// record describes a clean end (or there is no record), so the caller keeps
-/// its own error.
+fn classify_crash_facts(doc: &Value) -> Option<ErrorCode> {
+    if doc.get("guest_signal").and_then(Value::as_i64) == Some(31) {
+        return Some(ErrorCode::SeccompUnavailable);
+    }
+    if let Some(detail) = doc.get("guest_crash_detail").filter(|value| value.is_object()) {
+        let code = nonempty_str(detail, "code").unwrap_or("");
+        let has_crash = matches!(code, "LOOPER_THREW" | "ART_CRASH" | "GUEST_ERROR")
+            || nonempty_str(detail, "exception").is_some()
+            || !string_list(detail.get("stack")).is_empty();
+        if has_crash {
+            return Some(ErrorCode::AppCrashed);
+        }
+    }
+    if let Some(signal) = doc.get("guest_signal").and_then(Value::as_i64) {
+        if let Some(code) = crash_signal_code(signal) {
+            return Some(code);
+        }
+    }
+    if let Some(native) = doc.get("native_crash").filter(|value| value.is_object()) {
+        let signal = native.get("signal").and_then(Value::as_i64);
+        match signal {
+            Some(31) => return Some(ErrorCode::SeccompUnavailable),
+            Some(9) | Some(15) => {}
+            _ => return Some(ErrorCode::AppCrashed),
+        }
+    }
+    None
+}
+
 pub fn classify_session_exit(artifacts: &Path) -> Option<(ErrorCode, Value)> {
     let doc = read_session_exit(artifacts)?;
     let facts = session_exit_facts(&doc, artifacts);
     let outcome = doc.get("outcome").and_then(Value::as_str).unwrap_or("");
     let raw_code = doc.get("code").and_then(Value::as_str);
+    if let Some(code) = classify_crash_facts(&doc) {
+        return Some((code, facts));
+    }
+    if raw_code.is_none() {
+        if outcome == "ok" && doc.get("guest_exit").and_then(Value::as_i64) == Some(0) {
+            return None;
+        }
+        let code = classify_facts_by_process(&doc).unwrap_or(ErrorCode::GuestExited);
+        return Some((code, facts));
+    }
     let code = match raw_code.map(map_art_code) {
-        // A concrete art code wins, unless it says INTERNAL while the record
-        // carries process evidence that names the cause.
         Some(ErrorCode::Internal) | None => {
             classify_facts_by_process(&doc).unwrap_or(ErrorCode::Internal)
         }
         Some(code) => code,
     };
-    if raw_code.is_none() {
-        if outcome == "ok" && doc.get("guest_exit").and_then(Value::as_i64) == Some(0) {
-            return None;
-        }
-        return classify_facts_by_process(&doc).map(|code| (code, facts));
-    }
     if code == ErrorCode::Internal && outcome == "ok" {
-        // No failure named and the session says it ended cleanly: not a failure.
         return None;
     }
     Some((code, facts))
@@ -354,15 +696,89 @@ pub fn classify_child_exit(status: std::process::ExitStatus) -> Option<(ErrorCod
 /// Build the protocol error for one art reply / launch code, attaching every
 /// session-exit fact the session left behind.
 pub fn art_error(code: &str, message: &str, artifacts: &Path) -> ProtocolError {
+    art_error_with_reply(code, message, artifacts, None)
+}
+
+pub fn art_error_with_reply(
+    code: &str,
+    message: &str,
+    artifacts: &Path,
+    reply: Option<&Value>,
+) -> ProtocolError {
     let known = is_known_art_code(code);
-    let mapped = map_art_code(code);
-    let text = if matches!(code, "NO_LIVE_FRAME" | "POST_RESUME_NOT_READY") {
+    let base_mapped = map_art_code(code);
+    let reply_doc = reply.and_then(|reply| {
+        let has_evidence = reply
+            .get("guest_exit")
+            .is_some_and(|value| !value.is_null())
+            || reply
+                .get("guest_signal")
+                .is_some_and(|value| !value.is_null())
+            || reply
+                .get("guest_crash_detail")
+                .is_some_and(Value::is_object)
+            || reply.get("native_crash").is_some_and(Value::is_object)
+            || nonempty_str(reply, "guest_crash").is_some();
+        if !has_evidence {
+            return None;
+        }
+        let mut doc = serde_json::Map::new();
+        let outcome = reply
+            .get("outcome")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                reply
+                    .get("guest_crash_detail")
+                    .and_then(|detail| detail.get("outcome"))
+                    .and_then(Value::as_str)
+            });
+        doc.insert(
+            "outcome".to_string(),
+            outcome.map(|s| json!(s)).unwrap_or(Value::Null),
+        );
+        for key in [
+            "code",
+            "guest_exit",
+            "guest_signal",
+            "guest_crash",
+            "guest_crash_detail",
+            "native_crash",
+        ] {
+            if let Some(value) = reply.get(key).filter(|value| !value.is_null()) {
+                doc.insert(key.to_string(), value.clone());
+            }
+        }
+        Some(Value::Object(doc))
+    });
+    let session_exit_doc = read_session_exit(artifacts).or(reply_doc);
+    let session_exit_facts_value = session_exit_doc
+        .as_ref()
+        .map(|doc| session_exit_facts(doc, artifacts));
+    let crash = session_exit_facts_value
+        .as_ref()
+        .and_then(crash_record);
+    let mapped = if matches!(base_mapped, ErrorCode::GuestExited | ErrorCode::Internal) {
+        session_exit_doc
+            .as_ref()
+            .and_then(classify_crash_facts)
+            .unwrap_or(base_mapped)
+    } else {
+        base_mapped
+    };
+    let mut text = if matches!(code, "NO_LIVE_FRAME" | "POST_RESUME_NOT_READY") {
         // Keep the engine's established marker so an agent still sees that no
         // live frame existed, while the code is the honest NO_FRESH_FRAME.
-        format!("LIVE_FRAME_UNAVAILABLE: acos-art: {code}: {message}")
+        format!("LIVE_FRAME_UNAVAILABLE: acos-art: {}: {message}", mapped.as_str())
     } else {
-        format!("acos-art: {code}: {message}")
+        format!("acos-art: {}: {message}", mapped.as_str())
     };
+    if mapped == ErrorCode::AppCrashed {
+        if let Some(summary) = session_exit_facts_value.as_ref().and_then(crash_summary) {
+            if !text.contains(&summary) {
+                text = format!("{text}: {summary}");
+            }
+        }
+    }
     let mut error = ProtocolError::new(mapped, text);
     // A situation-specific hint beats the generic taxonomy hint when the message
     // names the exact blocker. The one that bites agents hardest: an app that
@@ -387,9 +803,15 @@ pub fn art_error(code: &str, message: &str, artifacts: &Path) -> ProtocolError {
         ));
     }
     let mut details = json!({"art_code": code});
-    if let Some(doc) = read_session_exit(artifacts) {
-        details["session_exit"] = session_exit_facts(&doc, artifacts);
-        attach_abi_facts(&mut details, &doc);
+    if let Some(doc) = session_exit_doc.as_ref() {
+        details["session_exit"] =
+            session_exit_facts_value.clone().unwrap_or(Value::Null);
+        attach_abi_facts(&mut details, doc);
+    } else {
+        details["session_exit"] = Value::Null;
+    }
+    if let Some(crash) = crash {
+        details["crash"] = crash;
     }
     details["session_exit_path"] = json!(session_exit_path(artifacts).display().to_string());
     error.with_details(details)
@@ -472,17 +894,37 @@ pub fn session_exit_summary(doc: &Value, artifacts: &Path) -> Value {
 /// refusal), so the facts reach a caller even when no step ran.
 pub fn attach_session_exit(error: &mut ProtocolError, artifacts: &Path) {
     let Some(doc) = read_session_exit(artifacts) else {
+        let mut details = error.details.clone().unwrap_or_else(|| json!({}));
+        if let Some(object) = details.as_object_mut() {
+            object.insert("session_exit".to_string(), Value::Null);
+            object.insert(
+                "session_exit_path".to_string(),
+                json!(session_exit_path(artifacts).display().to_string()),
+            );
+        }
+        error.details = Some(details);
         return;
     };
     let facts = session_exit_facts(&doc, artifacts);
+    let crash = crash_record(&facts);
     if error.code == ErrorCode::Internal {
         if let Some((code, _)) = classify_session_exit(artifacts) {
-            let message = error.message.clone();
+            let mut message = error.message.clone();
+            if code == ErrorCode::AppCrashed {
+                if let Some(summary) = crash_summary(&facts) {
+                    if !message.contains(&summary) {
+                        message = format!("{}: {summary}", message.trim_end_matches([':', ' ']));
+                    }
+                }
+            }
             *error = ProtocolError::new(code, message);
         }
     }
     let mut details = error.details.clone().unwrap_or_else(|| json!({}));
     if let Some(object) = details.as_object_mut() {
+        if let Some(crash) = crash {
+            object.insert("crash".to_string(), crash);
+        }
         object.insert("session_exit".to_string(), facts);
         object.insert(
             "session_exit_path".to_string(),
@@ -498,10 +940,20 @@ pub fn attach_session_exit(error: &mut ProtocolError, artifacts: &Path) {
 pub fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        let panic = info.to_string();
         let error = ProtocolError::new(
             ErrorCode::HostPanic,
-            format!("the acos harness panicked: {info}"),
-        );
+            format!("the acos harness panicked: {panic}"),
+        )
+        .with_details(json!({
+            "session_exit": {
+                "outcome": "crash",
+                "code": "HOST_PANIC",
+                "retryable": false,
+                "panic": panic,
+                "stage": Value::Null,
+            }
+        }));
         let envelope = json!({
             "request_id": format!("req_panic_{}", std::process::id()),
             "ok": false,
@@ -750,5 +1202,207 @@ mod tests {
             prelaunch_exit_facts(Some(&doc), None, None)["class"],
             "guest-exited-zero"
         );
+    }
+
+    #[test]
+    fn looper_crash_after_resume_is_app_crashed_with_the_exception() {
+        let dir = std::env::temp_dir().join(format!("acos-crash-looper-{}", std::process::id()));
+        let frames = dir.join("art-frames");
+        std::fs::create_dir_all(&frames).unwrap();
+        let doc = json!({
+            "outcome": "crash",
+            "code": "GUEST_EXIT_AFTER_RESUME",
+            "stage": "teardown-evidence",
+            "guest_exit": 1,
+            "guest_signal": null,
+            "guest_crash_detail": {
+                "outcome": "crash",
+                "code": "LOOPER_THREW",
+                "activity_resumed": true,
+                "exception": "java.lang.RuntimeException",
+                "message": "java.lang.RuntimeException: V1_TEST_CRASH_BOOM",
+                "stack": [
+                    "dev.acos.v1crash.MainActivity.lambda$onCreate$0(MainActivity.java:20)",
+                    "android.os.Handler.handleCallback(Handler.java:958)",
+                    "android.os.Looper.loop(Looper.java:294)"
+                ],
+                "causes": []
+            }
+        });
+        std::fs::write(
+            frames.join(SESSION_EXIT_FILE),
+            serde_json::to_vec(&doc).unwrap(),
+        )
+        .unwrap();
+        let (code, facts) = classify_session_exit(&dir).expect("a crash record");
+        assert_eq!(code, ErrorCode::AppCrashed);
+        assert_eq!(
+            facts["guest_crash_detail"]["code"],
+            json!("LOOPER_THREW")
+        );
+        let summary = crash_summary(&facts).expect("a crash summary");
+        assert!(summary.contains("java.lang.RuntimeException"), "{summary}");
+        assert!(summary.contains("V1_TEST_CRASH_BOOM"), "{summary}");
+        assert!(summary.contains("MainActivity.lambda$onCreate$0"), "{summary}");
+        assert!(summary.contains("Handler.handleCallback"), "{summary}");
+        let record = crash_record(&facts).expect("a crash record object");
+        assert_eq!(record["exception"], json!("java.lang.RuntimeException"));
+        assert_eq!(record["fatal"], json!(true));
+        assert_eq!(record["stack"].as_array().map(Vec::len), Some(3));
+
+        let error = art_error("GUEST_EXIT_AFTER_RESUME", "exited", &dir);
+        assert_eq!(error.code, ErrorCode::AppCrashed);
+        assert_eq!(error.class, acos_protocol::error::ErrorClass::AppCrash);
+        assert!(error.message.contains("V1_TEST_CRASH_BOOM"), "{}", error.message);
+        let details = error.details.as_ref().expect("details");
+        assert_eq!(details["crash"]["exception"], json!("java.lang.RuntimeException"));
+        assert_eq!(details["session_exit"]["code"], json!("GUEST_EXIT_AFTER_RESUME"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_signal_crash_maps_to_app_crashed_not_guest_exited() {
+        let dir = std::env::temp_dir().join(format!("acos-crash-native-{}", std::process::id()));
+        let frames = dir.join("art-frames");
+        std::fs::create_dir_all(&frames).unwrap();
+        let doc = json!({
+            "outcome": "crash",
+            "code": "GUEST_KILLED_BY_SIGNAL",
+            "stage": "teardown-evidence",
+            "guest_exit": null,
+            "guest_signal": 11,
+            "guest_crash_detail": null,
+            "native_crash": {
+                "signal": 11,
+                "signal_name": "SIGSEGV",
+                "fault_addr": "0x0",
+                "thread": {"tid": 7, "name": "main"},
+                "summary": "SIGSEGV (11) fault_addr=0x0 in thread 7 \"main\": /data/app-lib/x86_64/libfoo.so (foo+0x10)",
+                "frames": [
+                    {"index": 0, "pc": "0000000000001000", "map": "/data/app-lib/x86_64/libfoo.so", "symbol": "foo+0x10", "offset": null},
+                    {"index": 1, "pc": "0000000000002000", "map": "/data/app-lib/x86_64/libbar.so", "symbol": "bar+0x20", "offset": null}
+                ]
+            }
+        });
+        std::fs::write(
+            frames.join(SESSION_EXIT_FILE),
+            serde_json::to_vec(&doc).unwrap(),
+        )
+        .unwrap();
+        let (code, facts) = classify_session_exit(&dir).expect("a crash record");
+        assert_eq!(code, ErrorCode::AppCrashed);
+        let summary = crash_summary(&facts).expect("a crash summary");
+        assert!(summary.contains("SIGSEGV"), "{summary}");
+        assert!(summary.contains("libfoo.so"), "{summary}");
+        assert!(summary.contains("libbar.so"), "{summary}");
+        let record = crash_record(&facts).expect("a crash record object");
+        assert_eq!(record["exception"], json!("SIGSEGV"));
+        assert_eq!(record["native_crash"]["signal"], json!(11));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clean_or_unexplained_exits_still_fall_back_to_guest_exited() {
+        let dir = std::env::temp_dir().join(format!("acos-crash-fallback-{}", std::process::id()));
+        let frames = dir.join("art-frames");
+        std::fs::create_dir_all(&frames).unwrap();
+        std::fs::write(
+            frames.join(SESSION_EXIT_FILE),
+            r#"{"outcome":"crash","code":"GUEST_EXIT_AFTER_RESUME","guest_exit":1,"guest_signal":null,"guest_crash_detail":null,"native_crash":null}"#,
+        )
+        .unwrap();
+        let (code, facts) = classify_session_exit(&dir).expect("a failure record");
+        assert_eq!(code, ErrorCode::GuestExited);
+        assert!(crash_record(&facts).is_none());
+
+        std::fs::write(
+            frames.join(SESSION_EXIT_FILE),
+            r#"{"outcome":"crash","code":"GUEST_KILLED_BY_SIGNAL","guest_exit":null,"guest_signal":9}"#,
+        )
+        .unwrap();
+        let (code, _) = classify_session_exit(&dir).expect("a signal record");
+        assert_eq!(code, ErrorCode::GuestExited);
+
+        std::fs::write(
+            frames.join(SESSION_EXIT_FILE),
+            r#"{"outcome":"crash","code":"GUEST_KILLED_BY_SIGNAL","guest_exit":null,"guest_signal":31}"#,
+        )
+        .unwrap();
+        let (code, _) = classify_session_exit(&dir).expect("a seccomp record");
+        assert_eq!(code, ErrorCode::SeccompUnavailable);
+
+        std::fs::write(
+            frames.join(SESSION_EXIT_FILE),
+            r#"{"outcome":"crash","code":"GUEST_KILLED_BY_SIGNAL","guest_exit":null,"guest_signal":5}"#,
+        )
+        .unwrap();
+        let (code, facts) = classify_session_exit(&dir).expect("a SIGTRAP record");
+        assert_eq!(code, ErrorCode::AppCrashed);
+        assert!(crash_summary(&facts)
+            .unwrap_or_default()
+            .contains("SIGTRAP"));
+
+        std::fs::write(
+            frames.join(SESSION_EXIT_FILE),
+            r#"{"outcome":"crash","code":"GUEST_EXIT_AFTER_RESUME","guest_exit":1,"guest_crash_detail":{"outcome":"crash","code":"ART_CRASH","exception":"art_aborter","message":"art_aborter: Check failed: foo","stack":["art::Runtime::Abort"]}}"#,
+        )
+        .unwrap();
+        let (code, facts) = classify_session_exit(&dir).expect("an ART crash");
+        assert_eq!(code, ErrorCode::AppCrashed);
+        assert!(crash_summary(&facts)
+            .unwrap_or_default()
+            .contains("Check failed"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn art_error_always_exposes_session_exit_for_its_hint() {
+        let dir = std::env::temp_dir().join(format!("acos-error-hint-{}", std::process::id()));
+        let error = art_error("GUEST_EXITED", "gone", &dir);
+        let details = error.details.as_ref().expect("details");
+        assert!(details.get("session_exit").is_some());
+        assert!(details["session_exit"].is_null());
+    }
+
+    #[test]
+    fn non_terminal_replies_do_not_fabricate_session_exit_facts() {
+        let dir = std::env::temp_dir().join(format!("acos-reply-facts-{}", std::process::id()));
+        let bad = json!({"ok": false, "code": "BAD_REQUEST", "error": "bad"});
+        let error = art_error_with_reply("BAD_REQUEST", "bad", &dir, Some(&bad));
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        let details = error.details.as_ref().expect("details");
+        assert!(details["session_exit"].is_null(), "{details}");
+        assert!(details.get("crash").is_none(), "{details}");
+
+        let clean = json!({"ok": true, "code": "GUEST_EXITED"});
+        let error = art_error_with_reply("GUEST_EXITED", "gone", &dir, Some(&clean));
+        let details = error.details.as_ref().expect("details");
+        assert!(details["session_exit"].is_null(), "{details}");
+
+        let terminal = json!({"ok": false, "code": "GUEST_EXITED", "guest_exit": 1});
+        let error = art_error_with_reply("GUEST_EXITED", "gone", &dir, Some(&terminal));
+        let details = error.details.as_ref().expect("details");
+        assert_eq!(details["session_exit"]["guest_exit"], json!(1));
+        assert!(details["session_exit"]["outcome"].is_null(), "{details}");
+        assert!(error.message.starts_with("acos-art: GUEST_EXITED:"), "{}", error.message);
+
+        let crash_reply = json!({
+            "ok": false,
+            "code": "GUEST_EXITED",
+            "guest_exit": 1,
+            "guest_crash_detail": {
+                "outcome": "crash",
+                "code": "LOOPER_THREW",
+                "exception": "java.lang.IllegalStateException",
+                "message": "boom",
+                "stack": ["a.B.c(B.java:1)"]
+            }
+        });
+        let error = art_error_with_reply("GUEST_EXITED", "gone", &dir, Some(&crash_reply));
+        assert_eq!(error.code, ErrorCode::AppCrashed);
+        assert!(error.message.starts_with("acos-art: APP_CRASHED:"), "{}", error.message);
+        let details = error.details.as_ref().expect("details");
+        assert_eq!(details["art_code"], json!("GUEST_EXITED"));
+        assert!(error.message.contains("boom"), "{}", error.message);
     }
 }

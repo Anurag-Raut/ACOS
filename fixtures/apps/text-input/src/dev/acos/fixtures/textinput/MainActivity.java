@@ -49,7 +49,7 @@ public class MainActivity extends Activity {
                 getSharedPreferences(PREFS, MODE_PRIVATE)
                         .edit()
                         .putString(KEY, value)
-                        .apply();
+                        .commit();
                 saved.setText("Saved: " + value);
                 Log.i(TAG, "save value=" + value);
             }

@@ -859,7 +859,12 @@ pub fn run(args: VerifyArgs) -> ExitCode {
         }
     }
     if trust == crate::trust::Trust::Trusted {
-        merge_final_logd(&artifacts);
+        if let Err(error) = merge_final_logd(&artifacts) {
+            eprintln!(
+                "acos verify: persisted log merge failed ({}): {}",
+                error.reason, error.detail
+            );
+        }
     }
     let session_modules = live_module_rows
         .and_then(|rows| rows.lock().ok().map(|rows| rows.clone()))
@@ -934,30 +939,83 @@ fn debug_http_host_of(scenario: &acos_protocol::scenario::Scenario) -> Option<St
 /// The launcher keeps the whole sink in `art-frames/logd-final.jsonl` at exit;
 /// append what the artifact is missing (entries with a `seq` past its last one).
 /// Guest-asserted, so the caller only runs this for a trusted run.
-pub(crate) fn merge_final_logd(artifacts: &Path) {
+#[derive(Debug)]
+pub(crate) struct LogdMergeError {
+    pub reason: &'static str,
+    pub detail: String,
+}
+
+pub(crate) fn merge_final_logd(artifacts: &Path) -> Result<(), LogdMergeError> {
     let dump = artifacts.join("art-frames").join("logd-final.jsonl");
-    let Ok(text) = std::fs::read_to_string(&dump) else {
-        return;
+    let text = match crate::failure::read_confined_string(&dump) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(LogdMergeError {
+                reason: "dump_unreadable",
+                detail: format!(
+                    "persisted log dump {} cannot be read: {error}",
+                    dump.display()
+                ),
+            })
+        }
     };
+    let mut entries = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let entry = serde_json::from_str::<serde_json::Value>(line).map_err(|error| {
+            LogdMergeError {
+                reason: "dump_invalid",
+                detail: format!(
+                    "persisted log dump {} line {} is not valid JSON: {error}",
+                    dump.display(),
+                    index + 1
+                ),
+            }
+        })?;
+        if !entry.is_object() {
+            return Err(LogdMergeError {
+                reason: "dump_invalid",
+                detail: format!(
+                    "persisted log dump {} line {} is not a JSON object",
+                    dump.display(),
+                    index + 1
+                ),
+            });
+        }
+        entries.push(entry);
+    }
     let logcat = artifacts.join(acos_protocol::artifacts::logcat_file_name());
-    let Ok(mut current) = std::fs::read_to_string(&logcat) else {
-        return;
+    let mut current = match crate::failure::read_confined_string(&logcat) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if entries.is_empty() {
+                return Ok(());
+            }
+            "--------- beginning of main\n".to_string()
+        }
+        Err(error) => {
+            return Err(LogdMergeError {
+                reason: "logcat_unreadable",
+                detail: format!(
+                    "persisted logcat {} cannot be read: {error}",
+                    logcat.display()
+                ),
+            })
+        }
     };
     let last_seq = current
         .lines()
         .filter_map(|line| line.split_whitespace().nth(1)?.parse::<u64>().ok())
         .max()
         .unwrap_or(0);
-    let stamp = std::fs::read_to_string(artifacts.join("art-frames").join("session-exit.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+    let stamp = crate::failure::read_session_exit(artifacts)
         .and_then(|v| v.get("utc_ms").and_then(|m| m.as_u64()))
         .unwrap_or(0);
     let mut added = 0usize;
-    for line in text.lines() {
-        let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
+    for entry in entries {
         let seq = entry.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
         if seq <= last_seq {
             continue;
@@ -981,8 +1039,17 @@ pub(crate) fn merge_final_logd(artifacts: &Path) {
         added += 1;
     }
     if added > 0 {
-        let _ = std::fs::write(&logcat, current);
+        crate::failure::write_confined_file(&logcat, current.as_bytes()).map_err(|error| {
+            LogdMergeError {
+                reason: "logcat_unwritable",
+                detail: format!(
+                    "cannot append persisted log entries to {}: {error}",
+                    logcat.display()
+                ),
+            }
+        })?;
     }
+    Ok(())
 }
 
 /// Put the engine choice and mode into the JSON verdict, enforce that preview is
@@ -1731,7 +1798,7 @@ mod final_logd_merge_tests {
         let logcat = dir.join("logs/logcat.txt");
         let head = "--------- beginning of main\n  1000      1  I t: one\n  1000      2  I t: two\n";
         std::fs::write(&logcat, head).unwrap();
-        merge_final_logd(&dir); // no dump: untouched
+        merge_final_logd(&dir).unwrap(); // no dump: untouched
         assert_eq!(std::fs::read_to_string(&logcat).unwrap(), head);
         std::fs::write(
             dir.join("art-frames/session-exit.json"),
@@ -1748,13 +1815,33 @@ mod final_logd_merge_tests {
             ),
         )
         .unwrap();
-        merge_final_logd(&dir);
-        merge_final_logd(&dir); // idempotent
+        merge_final_logd(&dir).unwrap();
+        merge_final_logd(&dir).unwrap(); // idempotent
         let text = std::fs::read_to_string(&logcat).unwrap();
         assert_eq!(text.matches("one").count(), 1);
         assert_eq!(text.matches("assertion failed: boom").count(), 1);
         assert!(text.contains("  1234      3  E x: assertion failed: boom"));
         assert!(text.contains("  9999      4  I x: unstamped tail"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_dump_is_an_error_not_a_silent_skip() {
+        let dir = std::env::temp_dir().join(format!("merge-logd-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("art-frames")).unwrap();
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        std::fs::write(
+            dir.join("art-frames/logd-final.jsonl"),
+            concat!(
+                "{\"seq\":1,\"prio\":4,\"tag\":\"t\",\"message\":\"one\"}\n",
+                "not json at all\n"
+            ),
+        )
+        .unwrap();
+        let error = merge_final_logd(&dir).err().expect("malformed dump must error");
+        assert_eq!(error.reason, "dump_invalid");
+        assert!(!dir.join("logs/logcat.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -744,6 +744,10 @@ pub trait SessionBackend {
         None
     }
 
+    fn observation_crash(&mut self) -> Option<acos_verify::backend::CrashRecord> {
+        self.last_crash()
+    }
+
     /// Log records newer than `since` (monotonic per-session sequence).
     ///
     /// A backend that reports `logs: true` must implement this; the default is
@@ -775,7 +779,7 @@ pub trait SessionBackend {
     }
 
     /// Reset app state (fresh Activity).
-    fn reset(&mut self) -> Result<(), BackendError>;
+    fn reset(&mut self, scope: ResetScope) -> Result<(), BackendError>;
 
     /// Stop the session and reap the process tree.
     fn close(&mut self) -> Result<(), BackendError>;
@@ -891,7 +895,7 @@ impl EngineBackend {
     /// a tree whose `frame_seq` differs from the capture's is a backend defect
     /// and is reported, never patched over.
     fn bind_observation(
-        &self,
+        &mut self,
         observed: ObservedFrame,
     ) -> Result<SessionObservation, BackendError> {
         let seq = observed.frame_seq();
@@ -931,7 +935,7 @@ impl EngineBackend {
         };
         let (crashed, settle) = match self {
             EngineBackend::Session { session, .. } => {
-                (session.last_crash(), session.bound_settle().cloned())
+                (session.observation_crash(), session.bound_settle().cloned())
             }
             EngineBackend::Native(_) => (None, None),
         };
@@ -1624,7 +1628,7 @@ impl Backend for EngineBackend {
                 if !session.capabilities().reset {
                     return Err(BackendError::unsupported("reset", "no reset command"));
                 }
-                session.reset()?;
+                session.reset(_scope)?;
                 if let Some(settle) = session.tree_settle_timeout() {
                     return Err(settle_timeout_error(
                         settle,
@@ -3083,7 +3087,7 @@ mod engine_tests {
             Ok(())
         }
 
-        fn reset(&mut self) -> Result<(), BackendError> {
+        fn reset(&mut self, _scope: ResetScope) -> Result<(), BackendError> {
             self.record("reset");
             self.publish(self.cached_top);
             Ok(())
