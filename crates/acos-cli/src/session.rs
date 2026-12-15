@@ -276,6 +276,25 @@ pub fn observe(args: ObserveArgs) -> ExitCode {
         if let Some(code) = call_running_daemon(tool, &daemon_args, args.json) {
             return code;
         }
+        if serve::daemon_enabled() {
+            let socket = acos_mcp::daemon::socket_path();
+            let envelope = fail(
+                &new_request_id(),
+                ErrorCode::SessionNotFound,
+                format!(
+                    "no session daemon is running on {}; `acos observe --session {}` needs a live \
+                     session",
+                    socket.display(),
+                    args.session
+                ),
+                json!({
+                    "reason": "daemon_not_running",
+                    "session_id": args.session,
+                    "socket": socket.display().to_string(),
+                }),
+            );
+            return emit(&envelope, args.json);
+        }
     }
     let request_id = new_request_id();
     let session = start_session(args.timeout);
@@ -526,7 +545,9 @@ pub struct KeyArgs {
     #[arg(long, default_value = "s_cli")]
     pub session: String,
 
-    /// Key code (`4` = BACK, `66` = ENTER) or a name (`back`, `home`, `enter`).
+    /// Key code (`4` = BACK, `66` = ENTER) or a name (`back`, `home`, `enter`,
+    /// `tab`, `delete`, `escape`, `menu`, `volume_up`, `volume_down`, `power`,
+    /// `dpad_up`, `dpad_down`, `dpad_left`, `dpad_right`).
     pub code: String,
 
     /// Launch this APK first, then send the key.
@@ -563,7 +584,9 @@ pub fn key(args: KeyArgs) -> ExitCode {
             &request_id,
             ErrorCode::InvalidArgument,
             format!(
-                "unknown key {:?}; use a key code or back/home/enter/tab/escape",
+                "unknown key {:?}; accepted names: back, home, enter, tab, delete, escape, \
+                 menu, volume_up, volume_down, power, dpad_up, dpad_down, dpad_left, \
+                 dpad_right (or a numeric Android keycode)",
                 args.code
             ),
             json!({"field": "code", "value": args.code}),
@@ -589,6 +612,10 @@ fn parse_key(value: &str) -> Option<i32> {
         "volume_up" => Some(24),
         "volume_down" => Some(25),
         "power" => Some(26),
+        "dpad_up" => Some(19),
+        "dpad_down" => Some(20),
+        "dpad_left" => Some(21),
+        "dpad_right" => Some(22),
         _ => None,
     }
 }
@@ -1026,6 +1053,12 @@ pub struct SessionTapArgs {
     /// Tap the React Native node with this `testID`.
     #[arg(long = "testID")]
     pub test_id: Option<String>,
+    /// Pick the Nth match of the other selector fields, document order.
+    #[arg(long)]
+    pub index: Option<u32>,
+    /// Tap the node with exactly these screen bounds (`[left,top][right,bottom]`).
+    #[arg(long, value_name = "BOUNDS")]
+    pub bounds: Option<String>,
     /// Settle rule for this input (`strict`, `fast` or `content`).
     #[arg(long, value_name = "MODE")]
     pub settle: Option<String>,
@@ -1111,13 +1144,44 @@ pub struct SessionSwipeArgs {
     pub json: bool,
 }
 
+/// Arguments for `acos session net`.
+#[derive(Debug, clap::Args)]
+pub struct SessionNetArgs {
+    /// Session id label (default `s_cli`).
+    #[arg(long, default_value = "s_cli")]
+    pub session: String,
+    /// `status`, `offline`, `online`, `delay` or `hostport`.
+    #[arg(default_value = "status", value_name = "ACTION")]
+    pub action: String,
+    /// Delay: one-way latency in milliseconds.
+    #[arg(long)]
+    pub ms: Option<u32>,
+    /// Delay: jitter in milliseconds.
+    #[arg(long = "jitter-ms")]
+    pub jitter_ms: Option<u32>,
+    /// Delay: packet loss percentage.
+    #[arg(long = "loss-pct")]
+    pub loss_pct: Option<u32>,
+    /// Host-port: the host port to open for this session.
+    #[arg(long)]
+    pub port: Option<u16>,
+    /// Host-port: open (`true`, default) or revoke (`false`).
+    #[arg(long)]
+    pub on: Option<bool>,
+    /// Emit the standard ACOS JSON envelope instead of a text summary.
+    #[arg(long)]
+    pub json: bool,
+}
+
 /// Arguments for `acos session key`.
 #[derive(Debug, clap::Args)]
 pub struct SessionKeyArgs {
     /// Session id label (default `s_cli`).
     #[arg(long, default_value = "s_cli")]
     pub session: String,
-    /// Key code (`4` = BACK, `66` = ENTER) or a name (`back`, `home`, `enter`).
+    /// Key code (`4` = BACK, `66` = ENTER) or a name (`back`, `home`, `enter`,
+    /// `tab`, `delete`, `escape`, `menu`, `volume_up`, `volume_down`, `power`,
+    /// `dpad_up`, `dpad_down`, `dpad_left`, `dpad_right`).
     pub code: String,
     /// Settle rule for this input (`strict`, `fast` or `content`).
     #[arg(long, value_name = "MODE")]
@@ -1141,6 +1205,12 @@ pub struct SessionTextArgs {
     /// Text to type into the focused editor (flag form, matching `acos tap --text`).
     #[arg(long = "text", value_name = "TEXT")]
     pub text_flag: Option<String>,
+    /// Clear the focused field (select all, then delete) before typing.
+    #[arg(long)]
+    pub clear: bool,
+    /// Read the text from this file under ACOS_ALLOWED_ROOTS; never echoed.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["text", "text_flag", "clear"])]
+    pub from_file: Option<PathBuf>,
     /// Settle rule for this input (`strict`, `fast` or `content`).
     #[arg(long, value_name = "MODE")]
     pub settle: Option<String>,
@@ -1178,8 +1248,12 @@ pub enum SessionCommand {
     LongPress(SessionLongPressArgs),
     /// Swipe between two points or in a direction.
     Swipe(SessionSwipeArgs),
+    /// Scroll the session (same gesture and flags as `swipe`).
+    Scroll(SessionSwipeArgs),
     /// Press a key code.
     Key(SessionKeyArgs),
+    /// Control the session's network (`offline`, `online`, `status`, `delay`, `hostport`).
+    Net(SessionNetArgs),
     /// Type text into the focused editor (real InputConnection.commitText path).
     Text(SessionTextArgs),
     /// Read the guest log buffer.
@@ -1215,7 +1289,9 @@ pub fn session(command: SessionCommand) -> ExitCode {
         SessionCommand::Tap(args) => session_tap(args),
         SessionCommand::LongPress(args) => session_long_press(args),
         SessionCommand::Swipe(args) => session_swipe(args),
+        SessionCommand::Scroll(args) => session_swipe(args),
         SessionCommand::Key(args) => session_key(args),
+        SessionCommand::Net(args) => session_net(args),
         SessionCommand::Text(args) => session_text(args),
         SessionCommand::Logs(args) => session_logs(args),
         SessionCommand::Files(args) => session_files(args),
@@ -1366,6 +1442,8 @@ fn session_tap(args: SessionTapArgs) -> ExitCode {
         "id": args.id,
         "content_desc": args.content_desc,
         "testID": args.test_id,
+        "index": args.index,
+        "bounds": args.bounds,
         "settle_timeout_ms": args.settle_timeout_ms,
     });
     if let Some(mode) = &args.settle {
@@ -1382,6 +1460,15 @@ fn session_tap(args: SessionTapArgs) -> ExitCode {
     }
     if let Some(code) = call_ensure_daemon("acos_tap", &daemon_args, args.json) {
         return code;
+    }
+    if args.index.is_some() || args.bounds.is_some() {
+        let envelope = fail(
+            &new_request_id(),
+            ErrorCode::UnsupportedBackend,
+            "`--index`/`--bounds` need the session daemon: the standalone tree has no selector candidates",
+            json!({"engine": "daemon"}),
+        );
+        return emit(&envelope, args.json);
     }
     tap(TapArgs {
         session: args.session,
@@ -1520,9 +1607,13 @@ fn session_swipe(args: SessionSwipeArgs) -> ExitCode {
 }
 
 fn session_key(args: SessionKeyArgs) -> ExitCode {
+    let code_value = match args.code.trim().parse::<i64>() {
+        Ok(numeric) => json!(numeric),
+        Err(_) => json!(args.code),
+    };
     let mut daemon_args = json!({
         "base": daemon_base(&args.session),
-        "code": args.code,
+        "code": code_value,
         "settle_timeout_ms": args.settle_timeout_ms,
     });
     if let Some(mode) = &args.settle {
@@ -1549,33 +1640,120 @@ fn session_key(args: SessionKeyArgs) -> ExitCode {
     })
 }
 
-fn session_text(args: SessionTextArgs) -> ExitCode {
-    let text = match args.resolve_text() {
-        Ok(text) => text,
-        Err(reason) => {
-            let envelope = fail(
-                &new_request_id(),
-                ErrorCode::InvalidArgument,
-                reason,
-                json!({"field": "text"}),
-            );
-            return emit(&envelope, args.json);
+fn cli_allowed_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(std::fs::canonicalize(&cwd).unwrap_or(cwd));
+    }
+    if let Some(extra) = std::env::var_os("ACOS_ALLOWED_ROOTS") {
+        for path in std::env::split_paths(&extra) {
+            if let Ok(canonical) = path.canonicalize() {
+                roots.push(canonical);
+            }
         }
-    };
-    if text.is_empty() {
+    }
+    roots
+}
+
+fn session_net(args: SessionNetArgs) -> ExitCode {
+    if !matches!(
+        args.action.as_str(),
+        "status" | "offline" | "online" | "delay" | "hostport"
+    ) {
         let envelope = fail(
             &new_request_id(),
             ErrorCode::InvalidArgument,
-            "`text` must not be empty",
-            json!({"field": "text", "reason": "must not be empty"}),
+            format!(
+                "unknown net action {:?}; use status, offline, online, delay or hostport",
+                args.action
+            ),
+            json!({"field": "action", "value": args.action}),
         );
         return emit(&envelope, args.json);
     }
     let mut daemon_args = json!({
         "base": daemon_base(&args.session),
-        "text": text.clone(),
+        "action": args.action,
+    });
+    if let Some(ms) = args.ms {
+        daemon_args["ms"] = json!(ms);
+    }
+    if let Some(jitter_ms) = args.jitter_ms {
+        daemon_args["jitter_ms"] = json!(jitter_ms);
+    }
+    if let Some(loss_pct) = args.loss_pct {
+        daemon_args["loss_pct"] = json!(loss_pct);
+    }
+    if let Some(port) = args.port {
+        daemon_args["port"] = json!(port);
+    }
+    if let Some(on) = args.on {
+        daemon_args["on"] = json!(on);
+    }
+    if let Some(code) =
+        call_ensure_daemon(acos_netd::net_ctl::NET_CTL_TOOL, &daemon_args, args.json)
+    {
+        return code;
+    }
+    let envelope = fail(
+        &new_request_id(),
+        ErrorCode::UnsupportedBackend,
+        "`acos session net` requires the session daemon; unset ACOS_NO_DAEMON to enable it",
+        json!({"tool": acos_netd::net_ctl::NET_CTL_TOOL}),
+    );
+    emit(&envelope, args.json)
+}
+
+fn session_text(args: SessionTextArgs) -> ExitCode {
+    let text = if args.from_file.is_none() {
+        match args.resolve_text() {
+            Ok(text) if text.is_empty() && !args.clear => {
+                let envelope = fail(
+                    &new_request_id(),
+                    ErrorCode::InvalidArgument,
+                    "`text` must not be empty",
+                    json!({"field": "text", "reason": "must not be empty"}),
+                );
+                return emit(&envelope, args.json);
+            }
+            Ok(text) => Some(text),
+            Err(_) if args.clear => None,
+            Err(reason) => {
+                let envelope = fail(
+                    &new_request_id(),
+                    ErrorCode::InvalidArgument,
+                    reason,
+                    json!({"field": "text"}),
+                );
+                return emit(&envelope, args.json);
+            }
+        }
+    } else {
+        None
+    };
+    let from_file = args.from_file.as_ref().map(|path| {
+        if path.is_relative() {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.clone())
+        } else {
+            path.clone()
+        }
+    });
+    let mut daemon_args = json!({
+        "base": daemon_base(&args.session),
         "settle_timeout_ms": args.settle_timeout_ms,
     });
+    if let Some(text) = &text {
+        daemon_args["text"] = json!(text);
+    }
+    if args.clear {
+        daemon_args["clear"] = json!(true);
+    }
+    if let Some(path) = &from_file {
+        daemon_args["from_file"] = json!(path.display().to_string());
+        daemon_args["mask"] = json!(true);
+    }
     if let Some(mode) = &args.settle {
         if !matches!(mode.as_str(), "strict" | "content" | "fast") {
             let envelope = fail(
@@ -1592,6 +1770,45 @@ fn session_text(args: SessionTextArgs) -> ExitCode {
         return code;
     }
     let request_id = new_request_id();
+    if args.clear {
+        let envelope = fail(
+            &request_id,
+            ErrorCode::UnsupportedBackend,
+            "`--clear` needs the session daemon: the standalone text path has no InputConnection",
+            json!({"field": "clear", "engine": "daemon"}),
+        );
+        return emit(&envelope, args.json);
+    }
+    let text = if let Some(path) = &from_file {
+        match acos_mcp::safety::read_text_file(&path.display().to_string(), &cli_allowed_roots()) {
+            Ok(text) => text,
+            Err(reason) => {
+                let code = if reason.contains("outside the allowed roots") {
+                    ErrorCode::UnsafePath
+                } else {
+                    ErrorCode::InvalidArgument
+                };
+                let envelope = fail(
+                    &request_id,
+                    code,
+                    format!("--from-file: {reason}"),
+                    json!({"field": "from_file"}),
+                );
+                return emit(&envelope, args.json);
+            }
+        }
+    } else {
+        text.unwrap_or_default()
+    };
+    if text.is_empty() {
+        let envelope = fail(
+            &request_id,
+            ErrorCode::InvalidArgument,
+            "`text` must not be empty",
+            json!({"field": "text", "reason": "must not be empty"}),
+        );
+        return emit(&envelope, args.json);
+    }
     let session = start_session(120);
     let result = session.text(text);
     finish_input(&session, &request_id, &args.session, args.json, result)

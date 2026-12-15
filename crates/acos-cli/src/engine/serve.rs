@@ -1791,7 +1791,7 @@ impl ServeEngine {
             "acos_observe_tree" => observe_tree(&mut session, &held.artifacts, allowed_roots, args),
             "acos_observe" => observe(&mut session, &held.artifacts, allowed_roots, args),
             "acos_tap" => tap(&mut session, args),
-            "acos_text" => type_text(&mut session, args),
+            "acos_text" => type_text(&mut session, args, allowed_roots),
             "acos_key" => key(&mut session, args),
             "acos_assert" => assert(&mut session, args, trust),
             "acos_logs" => logs(&mut session, &held.artifacts, args).map(|(reply, rn)| {
@@ -1874,7 +1874,8 @@ impl ServeEngine {
                 if matches!(
                     tool,
                     "acos_tap" | "acos_text" | "acos_key" | "acos_swipe" | "acos_action"
-                ) {
+                ) && !secret_file_input(args)
+                {
                     if let Err(error) =
                         attach_observation(&mut session, &held.artifacts, &mut result, args)
                     {
@@ -3916,7 +3917,7 @@ fn tap(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError> {
     // SE1: reject an unverifiable pass before the input is injected.
     reject_expect_change_without_pixel_evidence(args)?;
     reject_expect_change_for_settle(args, settle)?;
-    let result = if let Some((selector, describe)) = args_selector(args) {
+    let result = if let Some((selector, describe)) = args_selector(args)? {
         // Input resolution, not evidence resolution: a `text` selector reaches
         // the platform's accessible name (text, else content description among
         // nodes the user can see) -- see `UiTree::find_input_target`. An
@@ -4019,7 +4020,7 @@ fn long_press(session: &mut ArtSession, args: &Value) -> Result<Value, BackendEr
             let describe = args.get("selector").cloned().unwrap_or_else(|| json!({}));
             (selector, describe)
         })
-        .or_else(|| args_selector(args));
+        .or(args_selector(args)?);
     let result = if let Some((selector, describe)) = selected {
         let tree = session.ensure_bound_tree()?;
         let target = resolve_input_node_in(&tree, &selector, &describe)?;
@@ -4078,7 +4079,7 @@ fn swipe(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError> 
                 ),
             });
         }
-        let (selector, describe) = selector_of(until).ok_or_else(|| BackendError::Failed {
+        let (selector, describe) = selector_of(until)?.ok_or_else(|| BackendError::Failed {
             code: ErrorCode::InvalidArgument,
             detail: "`until` needs a selector (`id`, `content_desc` or `text`)".to_string(),
         })?;
@@ -4173,18 +4174,53 @@ fn fling_requested(args: &Value) -> bool {
 /// and `text` the accessible-name convenience). `index`, when given, is ANDed
 /// with whichever field was used, so `{"text": "Continue", "index": 1}` is the
 /// escape hatch for a legitimately repeated label.
-fn args_selector(args: &Value) -> Option<(Selector, Value)> {
+fn args_selector(args: &Value) -> Result<Option<(Selector, Value)>, BackendError> {
     selector_of(args)
 }
 
 /// Build a selector from an object's `id` / `content_desc` / `text` (+`index`)
 /// with the JSON that describes it. Shared by an input's own selector and a
 /// `until` search target, so both resolve the same way.
-fn selector_of(args: &Value) -> Option<(Selector, Value)> {
-    let index = args
-        .get("index")
-        .and_then(Value::as_u64)
-        .map(|i| i as usize);
+fn selector_of(args: &Value) -> Result<Option<(Selector, Value)>, BackendError> {
+    let index = match args.get("index") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(number)) => match number.as_u64() {
+            Some(value) => Some(value as usize),
+            None => {
+                return Err(BackendError::Failed {
+                    code: ErrorCode::InvalidArgument,
+                    detail: format!(
+                        "`index` must be a non-negative integer (got {number})"
+                    ),
+                })
+            }
+        },
+        Some(other) => {
+            return Err(BackendError::Failed {
+                code: ErrorCode::InvalidArgument,
+                detail: format!(
+                    "`index` must be a non-negative integer (got {other})"
+                ),
+            })
+        }
+    };
+    let bounds = match args.get("bounds") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.parse::<acos_protocol::ui::Bounds>().map_err(
+            |error| BackendError::Failed {
+                code: ErrorCode::InvalidArgument,
+                detail: format!("`bounds` {error}"),
+            },
+        )?),
+        Some(other) => {
+            return Err(BackendError::Failed {
+                code: ErrorCode::InvalidArgument,
+                detail: format!(
+                    "`bounds` must be the string `[left,top][right,bottom]` (got {other})"
+                ),
+            })
+        }
+    };
     let mut selector = if let Some(id) = args.get("id").and_then(Value::as_str) {
         Selector::by_id(id)
     } else if let Some(desc) = args.get("content_desc").and_then(Value::as_str) {
@@ -4192,11 +4228,15 @@ fn selector_of(args: &Value) -> Option<(Selector, Value)> {
             content_desc: Some(acos_protocol::ui::TextMatch::exact(desc)),
             ..Selector::default()
         }
-    } else {
-        let text = args.get("text").and_then(Value::as_str)?;
+    } else if let Some(text) = args.get("text").and_then(Value::as_str) {
         Selector::by_text(text)
+    } else if bounds.is_some() {
+        Selector::default()
+    } else {
+        return Ok(None);
     };
     selector.index = index;
+    selector.bounds = bounds;
     let mut describe = json!({});
     let map = describe.as_object_mut().expect("object");
     if let Some(id) = selector.id.clone() {
@@ -4208,10 +4248,13 @@ fn selector_of(args: &Value) -> Option<(Selector, Value)> {
     if let Some(desc) = selector.content_desc.as_ref().and_then(|t| t.exact.clone()) {
         map.insert("content_desc".into(), json!(desc));
     }
+    if let Some(bounds) = selector.bounds {
+        map.insert("bounds".into(), json!(bounds.to_string()));
+    }
     if let Some(index) = index {
         map.insert("index".into(), json!(index));
     }
-    Some((selector, describe))
+    Ok(Some((selector, describe)))
 }
 
 /// Resolve a selector to exactly one node the user can see.
@@ -4387,44 +4430,143 @@ fn input_target(text: &str, decision: &EchoDecision<'_>) -> Value {
     }
 }
 
-fn type_text(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError> {
+fn clear_requested(args: &Value) -> Result<bool, BackendError> {
+    match args.get("clear") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(other) => Err(BackendError::Protocol {
+            code: ErrorCode::InvalidArgument,
+            detail: format!("invalid argument `clear`: must be a boolean (got {other})"),
+            hint: None,
+            details: Some(json!({"field": "clear", "reason": "must be a boolean"})),
+        }),
+    }
+}
+
+fn secret_file_input(args: &Value) -> bool {
+    args.get("from_file").is_some_and(|value| !value.is_null())
+}
+
+fn type_text(
+    session: &mut ArtSession,
+    args: &Value,
+    allowed_roots: &[PathBuf],
+) -> Result<Value, BackendError> {
     let settle = requested_settle_or(args, session.default_verb_settle())?;
     session.set_diff_requested(diff_requested(args)?);
     reject_expect_change_for_settle(args, settle)?;
-    let Some(text) = args.get("text").and_then(Value::as_str) else {
-        return Err(BackendError::Protocol {
-            code: ErrorCode::InvalidArgument,
-            detail: "invalid argument `text`: acos_text needs a string `text`".to_string(),
-            hint: None,
-            details: Some(json!({"field": "text", "reason": "must be a string"})),
-        });
+    let clear = clear_requested(args)?;
+    let secret = secret_file_input(args);
+    let text = if let Some(raw) = args.get("from_file").filter(|value| !value.is_null()) {
+        if clear {
+            return Err(BackendError::Protocol {
+                code: ErrorCode::InvalidArgument,
+                detail: "invalid argument `from_file`: cannot be combined with `clear`".to_string(),
+                hint: None,
+                details: Some(json!({"field": "from_file", "reason": "cannot be combined with clear"})),
+            });
+        }
+        if args.get("text").is_some() {
+            return Err(BackendError::Protocol {
+                code: ErrorCode::InvalidArgument,
+                detail: "invalid argument `from_file`: cannot be combined with `text`".to_string(),
+                hint: None,
+                details: Some(json!({"field": "from_file", "reason": "cannot be combined with text"})),
+            });
+        }
+        let Some(raw) = raw.as_str() else {
+            return Err(BackendError::Protocol {
+                code: ErrorCode::InvalidArgument,
+                detail: "invalid argument `from_file`: must be a string".to_string(),
+                hint: None,
+                details: Some(json!({"field": "from_file", "reason": "must be a string"})),
+            });
+        };
+        let contents = acos_mcp::safety::read_text_file(raw, allowed_roots).map_err(|reason| {
+            let code = if reason.contains("outside the allowed roots") {
+                ErrorCode::UnsafePath
+            } else {
+                ErrorCode::InvalidArgument
+            };
+            BackendError::Protocol {
+                code,
+                detail: format!("invalid argument `from_file`: {reason}"),
+                hint: None,
+                details: Some(json!({"field": "from_file", "reason": reason})),
+            }
+        })?;
+        if contents.is_empty() {
+            return Err(BackendError::Protocol {
+                code: ErrorCode::InvalidArgument,
+                detail: "invalid argument `from_file`: the file is empty".to_string(),
+                hint: None,
+                details: Some(json!({"field": "from_file", "reason": "must not be empty"})),
+            });
+        }
+        Some(contents)
+    } else {
+        match args.get("text") {
+            None | Some(Value::Null) if clear => None,
+            Some(Value::String(value)) if value.is_empty() && clear => None,
+            Some(Value::String(value)) if value.is_empty() => {
+                return Err(BackendError::Protocol {
+                    code: ErrorCode::InvalidArgument,
+                    detail: "invalid argument `text`: must not be empty".to_string(),
+                    hint: Some("Pass at least one character to type; an empty text action is a caller error.".to_string()),
+                    details: Some(json!({"field": "text", "reason": "must not be empty"})),
+                })
+            }
+            Some(Value::String(value)) => Some(value.clone()),
+            Some(_) => {
+                return Err(BackendError::Protocol {
+                    code: ErrorCode::InvalidArgument,
+                    detail: "invalid argument `text`: must be a string".to_string(),
+                    hint: None,
+                    details: Some(json!({"field": "text", "reason": "must be a string"})),
+                })
+            }
+            None => {
+                return Err(BackendError::Protocol {
+                    code: ErrorCode::InvalidArgument,
+                    detail: "invalid argument `text`: acos_text needs `text`, `from_file`, or `clear: true`".to_string(),
+                    hint: None,
+                    details: Some(json!({"field": "text", "reason": "must be a string"})),
+                })
+            }
+        }
     };
-    if text.is_empty() {
-        return Err(BackendError::Protocol {
-            code: ErrorCode::InvalidArgument,
-            detail: "invalid argument `text`: must not be empty".to_string(),
-            hint: Some("Pass at least one character to type; an empty text action is a caller error.".to_string()),
-            details: Some(json!({"field": "text", "reason": "must not be empty"})),
-        });
-    }
-    // Typing is the *same* path the scenario `type` step takes: the guest's
-    // `type_text` command drives the focused editor through the real input
-    // connection (or its virtual-keyboard fallback), and the settle decides what
-    // changed. The live channel used to refuse before trying whenever no node
-    // ended in `EditText`, which is every React Native `TextInput` (obfuscated
-    // class, placeholder as its text), so an agent could launch RefApp, focus the
-    // search field and still be told `text.input` does not exist. Parity is the
-    // fix: inject, then judge the settled result.
-    //
-    // The tree still matters for one thing: a password field must not echo the
-    // typed characters anywhere.
     let tree = session.ensure_bound_tree()?;
-    let decision = echo_decision(&tree, mask_requested(args)?);
+    let forced_mask = mask_requested(args)? || secret;
+    let decision = echo_decision(&tree, forced_mask);
     session.set_settle_mode(settle);
     session.begin_input();
-    session.type_text(text)?;
-    let target = input_target(text, &decision);
-    let result = input_result(session, "text", target);
+    if clear {
+        session.clear_text()?;
+    }
+    if let Some(text) = text.as_deref() {
+        if forced_mask {
+            session.type_text_masked(text)?;
+        } else {
+            session.type_text(text)?;
+        }
+    }
+    let target = if secret {
+        let chars = text.as_deref().map_or(0, |text| text.chars().count());
+        json!({
+            "masked": true,
+            "text_masked": true,
+            "chars": chars,
+            "reason": "typed from `from_file`: the text is never echoed",
+        })
+    } else {
+        input_target(text.as_deref().unwrap_or(""), &decision)
+    };
+    let mut result = input_result(session, "text", target);
+    if secret {
+        if let Some(object) = result.as_object_mut() {
+            object.remove("changes");
+        }
+    }
     let post_tree = session.bound_tree();
     let focused_after = post_tree
         .as_ref()
@@ -4448,11 +4590,18 @@ fn key(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError> {
     reject_expect_change_for_settle(args, settle)?;
     let code = args.get("code").cloned().unwrap_or(Value::Null);
     let value = if let Some(name) = code.as_str() {
-        let name = name.to_ascii_lowercase();
-        session.set_settle_mode(settle);
-        session.begin_input();
-        session.key(&name)?;
-        json!({"key": name})
+        if let Ok(numeric) = name.trim().parse::<i32>() {
+            session.set_settle_mode(settle);
+            session.begin_input();
+            session.key_code_i32(numeric)?;
+            json!({"code": numeric})
+        } else {
+            let name = name.to_ascii_lowercase();
+            session.set_settle_mode(settle);
+            session.begin_input();
+            session.key(&name)?;
+            json!({"key": name})
+        }
     } else if let Some(code) = code.as_i64() {
         session.set_settle_mode(settle);
         session.begin_input();
@@ -4524,7 +4673,7 @@ fn action(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError>
                     });
                 }
             }
-            type_text(session, &action)
+            type_text(session, &action, &[])
         }
         // REL3S: the generic multi-action path reaches the same real gesture.
         "long_press" => long_press(session, &action),
@@ -4622,7 +4771,7 @@ fn assert(session: &mut ArtSession, args: &Value, trust: Trust) -> Result<Value,
             });
         }
     }
-    let (selector, describe) = args_selector(args).ok_or_else(|| BackendError::Failed {
+    let (selector, describe) = args_selector(args)?.ok_or_else(|| BackendError::Failed {
         code: ErrorCode::InvalidArgument,
         detail: "acos_assert needs `id`, `content_desc`, or `text` to select the node".to_string(),
     })?;
@@ -7272,12 +7421,14 @@ mod tests {
         let (selector, describe) = args_selector(&json!({
             "id": "search", "content_desc": "Search Japanese dictionary", "text": "kayou"
         }))
+        .unwrap()
         .expect("a selector");
         assert_eq!(selector.id.as_deref(), Some("search"));
         assert_eq!(describe, json!({"id": "search"}));
 
         let (selector, describe) =
             args_selector(&json!({"content_desc": "Search Japanese dictionary", "text": "x"}))
+                .unwrap()
                 .expect("a selector");
         assert!(selector.id.is_none() && selector.text.is_none());
         assert_eq!(
@@ -7290,7 +7441,7 @@ mod tests {
         );
 
         let (selector, describe) =
-            args_selector(&json!({"text": "kayou", "index": 1})).expect("a selector");
+            args_selector(&json!({"text": "kayou", "index": 1})).unwrap().expect("a selector");
         assert_eq!(
             selector.text.and_then(|t| t.exact).as_deref(),
             Some("kayou")
@@ -7298,8 +7449,40 @@ mod tests {
         assert_eq!(selector.index, Some(1), "index is ANDed with the field");
         assert_eq!(describe, json!({"text": "kayou", "index": 1}));
 
-        // A point-only tap is not a selector.
-        assert!(args_selector(&json!({"x": 10, "y": 20})).is_none());
+        let (selector, describe) = args_selector(&json!({
+            "text": "Continue", "bounds": "[0,60][100,120]"
+        }))
+        .unwrap()
+        .expect("a selector");
+        assert_eq!(
+            selector.bounds,
+            Some(acos_protocol::ui::Bounds::new(0, 60, 100, 120))
+        );
+        assert_eq!(
+            describe,
+            json!({"text": "Continue", "bounds": "[0,60][100,120]"})
+        );
+
+        let (selector, describe) = args_selector(&json!({"bounds": "[0,60][100,120]"}))
+            .unwrap()
+            .expect("bounds alone is a selector");
+        assert_eq!(
+            selector.bounds,
+            Some(acos_protocol::ui::Bounds::new(0, 60, 100, 120))
+        );
+        assert_eq!(describe, json!({"bounds": "[0,60][100,120]"}));
+
+        let (selector, _) = args_selector(&json!({
+            "bounds": "[0,60][100,120]", "index": 1
+        }))
+        .unwrap()
+        .expect("bounds and index alone are a selector");
+        assert_eq!(selector.index, Some(1));
+
+        assert!(args_selector(&json!({"x": 10, "y": 20})).unwrap().is_none());
+        assert!(args_selector(&json!({"bounds": "not-bounds"})).is_err());
+        assert!(args_selector(&json!({"bounds": "[1,2,3][4,5]", "index": -1})).is_err());
+        assert!(args_selector(&json!({"bounds": "[1,2][3,4]", "index": "one"})).is_err());
     }
 
     /// FB1: two visible nodes with the same label are refused with both
@@ -10254,14 +10437,14 @@ done\n",
         std::env::set_var("ACOS_ART_BIN", &script);
         let mut session = ArtSession::start(&apk, &dir).expect("fake session starts");
         session.frame().expect("bind focused pre-action tree");
-        let error = type_text(&mut session, &json!({"text": "abc"}))
+        let error = type_text(&mut session, &json!({"text": "abc"}), &[])
             .expect_err("focus lost after typing must not pass");
         assert_eq!(error.code(), ErrorCode::InputNotHandled);
         let details = error.to_protocol_error().details.expect("details");
         assert_eq!(details["focused_node"], Value::Null);
         assert_eq!(details["acks"][0]["handled"], json!(false));
 
-        let empty = type_text(&mut session, &json!({"text": ""}))
+        let empty = type_text(&mut session, &json!({"text": ""}), &[])
             .expect_err("empty text is a caller error");
         assert_eq!(empty.code(), ErrorCode::InvalidArgument);
         let details = empty.to_protocol_error().details.expect("details");
