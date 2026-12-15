@@ -476,6 +476,7 @@ impl SessionBackend for FakeSession {
             handled: None,
             published: 0,
             acks: Vec::new(),
+            no_focused_editor: false,
             window_removed: false,
             target: None,
             settle: Some(settle.clone()),

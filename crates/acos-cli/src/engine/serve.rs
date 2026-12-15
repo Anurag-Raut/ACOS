@@ -842,7 +842,10 @@ impl ServeEngine {
                 }
             },
         };
-        let settle_timeout_ms = settle_timeout_arg(args);
+        let settle_timeout_ms = match settle_timeout_arg(args) {
+            Ok(value) => value,
+            Err(error) => return art_error(request_id, Some(id), trust, &error),
+        };
         // W7: app-window inset model, launch-time like `animations`. Defaults
         // to the process's `ACOS_WM_INSETS` (and then the compile-time default)
         // so `acos verify` and a direct `acos-art launch` agree.
@@ -1563,7 +1566,11 @@ impl ServeEngine {
         let p3_t_call = m5_now_us();
         // P12b: one per-request settle deadline for whichever verb runs next;
         // the guest still answers a timeout with the latest tree/frame identity.
-        session.set_settle_timeout(settle_timeout_arg(args));
+        let settle_timeout_ms = match settle_timeout_arg(args) {
+            Ok(value) => value,
+            Err(error) => return art_error(request_id, Some(id), trust, &error),
+        };
+        session.set_settle_timeout(settle_timeout_ms);
         // The part of an `acos_logs` reply finished after the session is released.
         let mut rn_pending = None;
         let outcome = match tool {
@@ -3806,17 +3813,6 @@ fn ambiguous_selector(describe: &Value, candidates: &[&UiNode]) -> BackendError 
     }
 }
 
-/// The node the typed text lands in, by the tree's own evidence: the visible node
-/// that reports `focused`. `None` means the tree names no focused field, so the
-/// target is unknown. No other node is ever substituted: a screen can show an
-/// unfocused credential field next to the one being typed into, and reporting
-/// it as the target would be wrong evidence.
-fn focused_input_node(tree: &UiTree) -> Option<&UiNode> {
-    tree.all_nodes()
-        .into_iter()
-        .find(|node| node.visible && node.focused)
-}
-
 /// The reply's echo decision for `acos_text`: the node the input went to (as the
 /// tree shows it) and, when the typed characters must be withheld, why.
 struct EchoDecision<'a> {
@@ -3831,7 +3827,7 @@ struct EchoDecision<'a> {
 /// - no focused node at all (target unknown) masks, never a guess.
 /// Only a focused, non-password node is echoed.
 fn echo_decision(tree: &UiTree, forced: bool) -> EchoDecision<'_> {
-    let node = focused_input_node(tree);
+    let node = acos_protocol::ui::focused_input_node(tree);
     let mask_reason = if forced {
         Some("requested with mask: true")
     } else {
@@ -3894,11 +3890,21 @@ fn type_text(session: &mut ArtSession, args: &Value) -> Result<Value, BackendErr
     session.set_diff_requested(diff_requested(args)?);
     reject_expect_change_for_settle(args, settle)?;
     let Some(text) = args.get("text").and_then(Value::as_str) else {
-        return Err(BackendError::Failed {
+        return Err(BackendError::Protocol {
             code: ErrorCode::InvalidArgument,
-            detail: "acos_text needs a string `text`".to_string(),
+            detail: "invalid argument `text`: acos_text needs a string `text`".to_string(),
+            hint: None,
+            details: Some(json!({"field": "text", "reason": "must be a string"})),
         });
     };
+    if text.is_empty() {
+        return Err(BackendError::Protocol {
+            code: ErrorCode::InvalidArgument,
+            detail: "invalid argument `text`: must not be empty".to_string(),
+            hint: Some("Pass at least one character to type; an empty text action is a caller error.".to_string()),
+            details: Some(json!({"field": "text", "reason": "must not be empty"})),
+        });
+    }
     // Typing is the *same* path the scenario `type` step takes: the guest's
     // `type_text` command drives the focused editor through the real input
     // connection (or its virtual-keyboard fallback), and the settle decides what
@@ -3917,6 +3923,19 @@ fn type_text(session: &mut ArtSession, args: &Value) -> Result<Value, BackendErr
     session.type_text(text)?;
     let target = input_target(text, &decision);
     let result = input_result(session, "text", target);
+    let post_tree = session.bound_tree();
+    let focused_after = post_tree
+        .as_ref()
+        .and_then(acos_protocol::ui::focused_input_node);
+    if let Some(delivery) = session.last_input_delivery() {
+        if acos_verify::backend::unhandled_without_focus(&delivery, focused_after) {
+            return Err(acos_verify::backend::unhandled_without_focus_error(
+                "text",
+                &delivery,
+                focused_after,
+            ));
+        }
+    }
     check_expect_change(args, session, &result)?;
     Ok(result)
 }
@@ -3969,12 +3988,47 @@ fn action(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError>
     match kind {
         "tap" => tap(session, &action),
         "key" => key(session, &action),
-        "text" => type_text(session, &action),
+        "type" | "text" => {
+            if action.get("selector").is_some_and(|value| !value.is_null()) {
+                return Err(BackendError::Protocol {
+                    code: ErrorCode::InvalidArgument,
+                    detail: "invalid argument `action.selector`: acos_action type does not tap a selector; tap the field first with acos_tap or acos_action tap, then type".to_string(),
+                    hint: Some("Tap the field to focus it first, then send type without `selector`.".to_string()),
+                    details: Some(json!({
+                        "field": "action.selector",
+                        "reason": "not supported on acos_action type; tap the field first",
+                    })),
+                });
+            }
+            match action.get("clear") {
+                None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+                Some(Value::Bool(true)) => {
+                    return Err(BackendError::Protocol {
+                        code: ErrorCode::InvalidArgument,
+                        detail: "invalid argument `action.clear`: acos_action type does not clear the field".to_string(),
+                        hint: Some("Use acos_key delete to clear the field, or a scenario `type: {clear: true}` step.".to_string()),
+                        details: Some(json!({
+                            "field": "action.clear",
+                            "reason": "not supported on acos_action type",
+                        })),
+                    });
+                }
+                Some(other) => {
+                    return Err(BackendError::Protocol {
+                        code: ErrorCode::InvalidArgument,
+                        detail: format!("invalid argument `action.clear`: must be a boolean (got {other})"),
+                        hint: None,
+                        details: Some(json!({"field": "action.clear", "reason": "must be a boolean"})),
+                    });
+                }
+            }
+            type_text(session, &action)
+        }
         // REL3S: the generic multi-action path reaches the same real gesture.
         "swipe" | "scroll" => swipe(session, &action),
         other => Err(BackendError::unsupported(
             format!("input.{other}"),
-            "acos_action supports tap, key, text, swipe and scroll on the ART engine",
+            "acos_action supports tap, key, type, text, swipe and scroll on the ART engine",
         )),
     }
 }
@@ -5108,7 +5162,7 @@ where
     // quiet downgrade the rule must never allow. Refuse it instead.
     let (settle, pixels) = reset_bind(args)?;
     let before = session.last_frame_seq();
-    session.set_reset_bind(settle, pixels, settle_timeout_arg(args));
+    session.set_reset_bind(settle, pixels, settle_timeout_arg(args)?);
     session.reset()?;
     // Rotate `guest_token` and republish the live registry entry under the
     // held session lock as soon as the fresh guest process replaces the old
@@ -5297,10 +5351,28 @@ fn requested_settle_or(args: &Value, default: &'static str) -> Result<&'static s
 /// documented default. On timeout the guest still answers with the latest tree
 /// and frame identity and `settled:false`, so the agent can use what is on
 /// screen; assertions and `verify` never count that as a pass.
-fn settle_timeout_arg(args: &Value) -> Option<u64> {
-    args.get("settle_timeout_ms")
-        .and_then(Value::as_u64)
-        .map(|ms| ms.clamp(1, 600_000))
+fn settle_timeout_arg(args: &Value) -> Result<Option<u64>, BackendError> {
+    let invalid = |reason: String| BackendError::Protocol {
+        code: ErrorCode::InvalidArgument,
+        detail: format!("invalid argument `settle_timeout_ms`: {reason}"),
+        hint: Some("settle_timeout_ms is a positive integer in milliseconds (1..=600000); omit it for the engine default.".to_string()),
+        details: Some(json!({"field": "settle_timeout_ms", "reason": reason})),
+    };
+    match args.get("settle_timeout_ms") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => match number.as_u64() {
+            Some(0) => Err(invalid("must be > 0".to_string())),
+            Some(ms) if ms > 600_000 => Err(invalid("must be in 1..=600000".to_string())),
+            Some(ms) => Ok(Some(ms)),
+            None => Err(invalid(format!(
+                "must be a positive integer (got {})",
+                Value::Number(number.clone())
+            ))),
+        },
+        Some(other) => Err(invalid(format!(
+            "must be a positive integer (got {other})"
+        ))),
+    }
 }
 
 /// FB3: parse the per-action `diff` flag. Default **on**; a non-bool is an
@@ -8123,6 +8195,7 @@ mod tests {
         CallContext {
             cancel: acos_mcp::CancelToken::new(),
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
+            wall_budget_ms: 30_000,
             budget: acos_protocol::ResourceBudget::default(),
             allowed_roots: vec![dir.to_path_buf()],
             artifacts_dir: dir.to_path_buf(),
@@ -8591,4 +8664,97 @@ mod tests {
         );
         assert!(accepted.is_none(), "post-reset token must be accepted");
     }
+    #[test]
+    fn type_checks_focus_on_the_fresh_post_action_tree() {
+        use crate::engine::art::tests::art_bin_env_lock;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = fb2_scratch("serve-type-fresh-tree");
+        let png = dir.join("tiny.png");
+        std::fs::write(&png, crate::engine::fake::TINY_PNG).unwrap();
+        let script = dir.join("fake-type-art.sh");
+        let body = format!(
+            "#!/bin/sh\n\
+echo '{{\"ok\":true,\"cmd\":\"ready\",\"package\":\"dev.test\",\"activity\":\"dev.test/.Main\",\"width\":1080,\"height\":2400,\"density\":420}}'\n\
+while IFS= read -r line; do\n\
+  case \"$line\" in\n\
+    *'\"cmd\":\"tree\"'*)\n\
+      echo '{{\"ok\":true,\"cmd\":\"tree\",\"frame_seq\":1,\"md5\":\"m1\",\"png\":\"{png}\",\"tree\":{{\"nodes\":[{{\"id\":\"field\",\"class\":\"android.widget.EditText\",\"text\":\"\",\"bounds\":\"[0,0][100,100]\",\"visible\":true,\"focused\":true,\"window\":\"main\",\"children\":[]}}]}}}}'\n\
+      ;;\n\
+    *'\"cmd\":\"type_text\"'*)\n\
+      echo '{{\"ok\":true,\"cmd\":\"type_text\",\"frame_seq\":2,\"probe_seq\":2,\"md5\":\"m2\",\"png\":\"{png}\",\"tree\":{{\"nodes\":[{{\"id\":\"field\",\"class\":\"android.widget.EditText\",\"text\":\"\",\"bounds\":\"[0,0][100,100]\",\"visible\":true,\"focused\":false,\"window\":\"main\",\"children\":[]}}]}},\"gesture\":{{\"seqs\":[1],\"acks\":[{{\"seq\":1,\"handled\":false,\"latency_us\":10}}]}},\"settle\":{{\"mode\":\"strict\",\"settled\":true,\"bound\":\"event\",\"first_change_ms\":1}}}}'\n\
+      ;;\n\
+    *'\"cmd\":\"close\"'*)\n\
+      echo '{{\"ok\":true,\"cmd\":\"close\"}}'\n\
+      exit 0\n\
+      ;;\n\
+    *)\n\
+      echo '{{\"ok\":false,\"code\":\"UNSUPPORTED_ANDROID_API\",\"error\":\"unsupported\"}}'\n\
+      ;;\n\
+  esac\n\
+done\n",
+            png = png.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+
+        let _guard = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let mut session = ArtSession::start(&apk, &dir).expect("fake session starts");
+        session.frame().expect("bind focused pre-action tree");
+        let error = type_text(&mut session, &json!({"text": "abc"}))
+            .expect_err("focus lost after typing must not pass");
+        assert_eq!(error.code(), ErrorCode::InputNotHandled);
+        let details = error.to_protocol_error().details.expect("details");
+        assert_eq!(details["focused_node"], Value::Null);
+        assert_eq!(details["acks"][0]["handled"], json!(false));
+
+        let empty = type_text(&mut session, &json!({"text": ""}))
+            .expect_err("empty text is a caller error");
+        assert_eq!(empty.code(), ErrorCode::InvalidArgument);
+        let details = empty.to_protocol_error().details.expect("details");
+        assert_eq!(details["field"], json!("text"));
+
+        let _ = session.close();
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settle_timeout_ms_rejects_zero_negative_and_non_integer_values() {
+        for bad in [
+            json!({"settle_timeout_ms": 0}),
+            json!({"settle_timeout_ms": -5}),
+            json!({"settle_timeout_ms": 1.5}),
+            json!({"settle_timeout_ms": "10"}),
+        ] {
+            let error = settle_timeout_arg(&bad).expect_err(&format!("{bad} must be rejected"));
+            assert_eq!(error.code(), ErrorCode::InvalidArgument, "{bad}");
+            let details = error.to_protocol_error().details.expect("details");
+            assert_eq!(details["field"], json!("settle_timeout_ms"), "{bad}");
+            assert!(details["reason"].as_str().is_some(), "{bad}: {details}");
+        }
+        let too_large = settle_timeout_arg(&json!({"settle_timeout_ms": 900000}))
+            .expect_err("above the schema maximum must be rejected");
+        assert_eq!(too_large.code(), ErrorCode::InvalidArgument);
+        let details = too_large.to_protocol_error().details.expect("details");
+        assert_eq!(details["field"], json!("settle_timeout_ms"));
+        assert_eq!(
+            settle_timeout_arg(&json!({})).unwrap(),
+            None
+        );
+        assert_eq!(
+            settle_timeout_arg(&json!({"settle_timeout_ms": null})).unwrap(),
+            None
+        );
+        assert_eq!(
+            settle_timeout_arg(&json!({"settle_timeout_ms": 200})).unwrap(),
+            Some(200)
+        );
+    }
+
 }

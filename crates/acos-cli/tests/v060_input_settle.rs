@@ -119,6 +119,9 @@ def tree():
             "clickable": True,
             "window": "main",
         })
+    if os.path.exists(os.path.join(out, "no_focus")):
+        for node in nodes:
+            node["focused"] = False
     return {
         "nodes": nodes,
         "windows": [{"window": "main", "z": 0}],
@@ -194,7 +197,30 @@ for line in sys.stdin:
                 "error": "no focused view returned an InputConnection for commitText",
             }), flush=True)
         else:
-            print(json.dumps(frame("type_text", settle=settle, include_tree=True)), flush=True)
+            reply = frame("type_text", settle=settle, include_tree=True)
+            if os.path.exists(os.path.join(out, "partial_acks")):
+                seq = reply["frame_seq"]
+                reply["gesture"] = {
+                    "seqs": [seq, seq + 1],
+                    "token": "0x1",
+                    "acks": [
+                        {"seq": seq, "handled": False, "latency_us": 1000},
+                        {"seq": seq + 1, "handled": True, "latency_us": 1000},
+                    ],
+                }
+            elif os.path.exists(os.path.join(out, "all_unhandled")):
+                seq = reply["frame_seq"]
+                reply["gesture"] = {
+                    "seqs": [seq],
+                    "token": "0x1",
+                    "acks": [{"seq": seq, "handled": False, "latency_us": 1000}],
+                }
+            if os.path.exists(os.path.join(out, "no_focused_editor")):
+                reply["gesture"]["no_focused_editor"] = True
+            if os.path.exists(os.path.join(out, "lose_focus_after")):
+                for node in reply["tree"]["nodes"]:
+                    node["focused"] = False
+            print(json.dumps(reply), flush=True)
     elif cmd == "key":
         print(json.dumps(frame("key", settle=settle, include_tree=True)), flush=True)
     elif cmd == "logs":
@@ -705,6 +731,132 @@ fn unicode_text_dispatches_to_guest_and_surfaces_input_unavailable() {
             .is_some_and(|m| m.contains("InputConnection")),
         "expected InputConnection detail in error: {failed:#?}"
     );
+
+    let _ = conn.call("acos_destroy", json!({"base": b}));
+}
+
+#[test]
+fn unhandled_text_without_focus_is_input_not_handled() {
+    let daemon = Daemon::start_fake("typing-no-focus");
+    let mut conn = daemon.connect(120);
+    let b = base("s_typing");
+    std::fs::write(daemon.art_home.join("no_focus"), b"1").unwrap();
+    std::fs::write(daemon.art_home.join("all_unhandled"), b"1").unwrap();
+    let launch = conn.call("acos_launch", json!({"base": b, "apk": daemon.fake_apk()}));
+    assert_eq!(launch["ok"], json!(true), "{launch:#?}");
+
+    for (tool, args) in [
+        ("acos_text", json!({"base": b, "text": "abc"})),
+        (
+            "acos_action",
+            json!({"base": b, "action": {"kind": "type", "text": "abc"}}),
+        ),
+    ] {
+        let reply = conn.call(tool, args);
+        assert_eq!(reply["ok"], json!(false), "{tool}: {reply:#?}");
+        assert_eq!(reply["status"], json!("fail"), "{tool}: {reply:#?}");
+        assert_eq!(
+            reply["error"]["code"],
+            json!("INPUT_NOT_HANDLED"),
+            "{tool}: {reply:#?}"
+        );
+        assert_eq!(reply["error"]["class"], json!("assertion"), "{tool}: {reply:#?}");
+        let details = &reply["error"]["details"];
+        assert_eq!(details["reason"], json!("no_focused_field"), "{tool}: {reply:#?}");
+        assert_eq!(details["handled"], json!(false), "{tool}: {reply:#?}");
+        assert_eq!(details["published"], json!(1), "{tool}: {reply:#?}");
+        assert_eq!(details["acked"], json!(1), "{tool}: {reply:#?}");
+        assert_eq!(details["acks"][0]["handled"], json!(false), "{tool}: {reply:#?}");
+        assert_eq!(details["focused_node"], Value::Null, "{tool}: {reply:#?}");
+        assert!(
+            details["hint"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Tap the text field first"),
+            "{tool}: {reply:#?}"
+        );
+        assert!(
+            reply["error"]["hint"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Tap the text field first"),
+            "{tool}: {reply:#?}"
+        );
+    }
+
+    std::fs::remove_file(daemon.art_home.join("all_unhandled")).unwrap();
+    std::fs::write(daemon.art_home.join("partial_acks"), b"1").unwrap();
+    let partial = conn.call("acos_text", json!({"base": b, "text": "abc"}));
+    assert_eq!(partial["ok"], json!(true), "{partial:#?}");
+    assert_eq!(partial["result"]["handled"], json!(false), "{partial:#?}");
+    std::fs::remove_file(daemon.art_home.join("partial_acks")).unwrap();
+    std::fs::remove_file(daemon.art_home.join("no_focus")).unwrap();
+
+    std::fs::write(daemon.art_home.join("all_unhandled"), b"1").unwrap();
+    std::fs::write(daemon.art_home.join("lose_focus_after"), b"1").unwrap();
+    let stale = conn.call("acos_text", json!({"base": b, "text": "abc"}));
+    assert_eq!(stale["ok"], json!(false), "{stale:#?}");
+    assert_eq!(stale["error"]["code"], json!("INPUT_NOT_HANDLED"), "{stale:#?}");
+    assert_eq!(stale["error"]["details"]["focused_node"], Value::Null, "{stale:#?}");
+    std::fs::remove_file(daemon.art_home.join("lose_focus_after")).unwrap();
+
+    std::fs::write(daemon.art_home.join("no_focused_editor"), b"1").unwrap();
+    let non_editable = conn.call("acos_text", json!({"base": b, "text": "abc"}));
+    assert_eq!(non_editable["ok"], json!(false), "{non_editable:#?}");
+    assert_eq!(non_editable["error"]["code"], json!("INPUT_NOT_HANDLED"));
+    assert_eq!(
+        non_editable["error"]["details"]["no_focused_editor"],
+        json!(true),
+        "{non_editable:#?}"
+    );
+    assert_eq!(
+        non_editable["error"]["details"]["focused_node"]["resource_id"],
+        json!("search"),
+        "{non_editable:#?}"
+    );
+    std::fs::remove_file(daemon.art_home.join("no_focused_editor")).unwrap();
+    std::fs::remove_file(daemon.art_home.join("all_unhandled")).unwrap();
+
+    let before = daemon.guest_requests().len();
+    let rejected = conn.call(
+        "acos_text",
+        json!({"base": b, "text": "abc", "settle_timeout_ms": 0}),
+    );
+    assert_eq!(rejected["ok"], json!(false), "{rejected:#?}");
+    assert_eq!(rejected["error"]["code"], json!("INVALID_ARGUMENT"));
+    assert_eq!(
+        rejected["error"]["details"]["field"],
+        json!("settle_timeout_ms"),
+        "{rejected:#?}"
+    );
+    assert!(
+        rejected["error"]["details"]["reason"].as_str().is_some(),
+        "{rejected:#?}"
+    );
+    assert_eq!(daemon.guest_requests().len(), before);
+
+    let empty = conn.call("acos_text", json!({"base": b, "text": ""}));
+    assert_eq!(empty["ok"], json!(false), "{empty:#?}");
+    assert_eq!(empty["error"]["code"], json!("INVALID_ARGUMENT"));
+    assert_eq!(empty["error"]["details"]["field"], json!("text"));
+    assert_eq!(daemon.guest_requests().len(), before);
+
+    for (action, field) in [
+        (
+            json!({"kind": "type", "selector": {"id": "search"}, "text": "abc"}),
+            "action.selector",
+        ),
+        (
+            json!({"kind": "type", "text": "abc", "clear": true}),
+            "action.clear",
+        ),
+    ] {
+        let reply = conn.call("acos_action", json!({"base": b, "action": action}));
+        assert_eq!(reply["ok"], json!(false), "{reply:#?}");
+        assert_eq!(reply["error"]["code"], json!("INVALID_ARGUMENT"), "{reply:#?}");
+        assert_eq!(reply["error"]["details"]["field"], json!(field), "{reply:#?}");
+        assert_eq!(daemon.guest_requests().len(), before);
+    }
 
     let _ = conn.call("acos_destroy", json!({"base": b}));
 }
