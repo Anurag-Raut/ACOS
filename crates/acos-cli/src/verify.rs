@@ -635,6 +635,23 @@ pub fn run(args: VerifyArgs) -> ExitCode {
     } else {
         None
     };
+    let app_files = if engine == Engine::Art {
+        match resolve_launch_app_files(&scenario, &parsed_scenario) {
+            Ok(value) => value,
+            Err(error) => {
+                let envelope = Envelope::failure(
+                    request_id,
+                    ProtocolBackend::AcosNative,
+                    Fidelity::StaticAnalysis,
+                    error,
+                    Metrics::wall_ms(0),
+                );
+                return finish_run(&envelope, &args, &artifacts, Some(trust));
+            }
+        }
+    } else {
+        Vec::new()
+    };
     let launch_intent = if engine == Engine::Art {
         match resolve_launch_intent(&scenario, &parsed_scenario) {
             Ok(intent) => {
@@ -848,6 +865,7 @@ pub fn run(args: VerifyArgs) -> ExitCode {
                         session_id: None,
                         services: validated_services.clone(),
                         intent: launch_intent,
+                        app_files: app_files.clone(),
                         on_started: Some(on_started),
                         rn_debug_http_host: debug_http_host_of(&parsed_scenario),
                     },
@@ -871,6 +889,7 @@ pub fn run(args: VerifyArgs) -> ExitCode {
                     None,
                     &validated_services,
                     &launch_intent,
+                    &app_files,
                 ) {
                     Ok(session) => {
                         session_id = Some(session.session_id().to_string());
@@ -1825,6 +1844,92 @@ pub fn resolve_launch_intent(
         }
     }
     Ok(value)
+}
+
+pub fn resolve_launch_app_files(
+    scenario: &Path,
+    parsed: &acos_protocol::scenario::Scenario,
+) -> Result<Vec<acos_protocol::AppFile>, ProtocolError> {
+    let mut declared: Option<Vec<acos_protocol::AppFile>> = None;
+    for step in &parsed.steps {
+        let Some(launch) = &step.launch else { continue };
+        if launch.app_files.is_empty() {
+            continue;
+        }
+        if let Some(previous) = &declared {
+            if previous != &launch.app_files {
+                return Err(ProtocolError::new(
+                    ErrorCode::InvalidScenario,
+                    format!(
+                        "scenario {} declares two different launch.app_files lists; one session is \
+                         one guest whose app data is seeded once",
+                        scenario.display()
+                    ),
+                ));
+            }
+        } else {
+            declared = Some(launch.app_files.clone());
+        }
+    }
+    let Some(files) = declared else {
+        return Ok(Vec::new());
+    };
+    let cwd = std::env::current_dir()
+        .ok()
+        .and_then(|path| path.canonicalize().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut roots = vec![cwd];
+    if let Some(extra) = std::env::var_os("ACOS_ALLOWED_ROOTS") {
+        for path in std::env::split_paths(&extra) {
+            if let Ok(canonical) = path.canonicalize() {
+                roots.push(canonical);
+            }
+        }
+    }
+    let base = scenario
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf);
+    let mut out = Vec::with_capacity(files.len());
+    for (index, file) in files.iter().enumerate() {
+        if let Err(reason) = acos_protocol::AppDataPath::parse(&file.path) {
+            return Err(ProtocolError::new(
+                ErrorCode::InvalidScenario,
+                format!("scenario {} launch.app_files[{index}]: {reason}", scenario.display()),
+            ));
+        }
+        let raw = PathBuf::from(file.host_path.trim());
+        let candidate = if raw.is_absolute() {
+            raw
+        } else if let Some(base) = &base {
+            let sibling = base.join(&raw);
+            if sibling.exists() {
+                sibling
+            } else {
+                raw
+            }
+        } else {
+            raw
+        };
+        let candidate = candidate
+            .canonicalize()
+            .unwrap_or(candidate);
+        let raw_host = candidate.display().to_string();
+        match crate::engine::app_files::resolve_spec(&file.path, &raw_host, &roots) {
+            Ok(spec) => out.push(spec),
+            Err(reason) => {
+                return Err(ProtocolError::new(
+                    ErrorCode::UnsafePath,
+                    format!(
+                        "scenario {} launch.app_files[{index}] `{}`: {reason}",
+                        scenario.display(),
+                        file.path
+                    ),
+                ))
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub fn resolve_idle_kill_seconds(

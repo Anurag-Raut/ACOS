@@ -1,0 +1,27 @@
+version: 1
+name: negative-text-clear-selectall-false
+description: >-
+  An EditText whose InputConnection returns false from selectAll cannot be
+  cleared; the guest must verify the editor is empty and fail instead of
+  claiming a successful clear.
+app: fixtures/build/apps/text-input.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+expectation: fail
+expect_error: {code: INPUT_NOT_HANDLED}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.textinput/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: stubborn}
+      timeout_ms: 10000
+  - tap:
+      selector: {id: stubborn}
+  - type:
+      text: ""
+      clear: true

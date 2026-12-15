@@ -441,10 +441,12 @@ fn zero_negative_and_non_integer_budgets_are_invalid_arguments() {
         assert!(is_error(&response), "{timeout}: {response}");
         let envelope = envelope_of(&response);
         assert_eq!(envelope["status"], "error", "{timeout}: {envelope}");
-        assert_eq!(envelope["error"]["code"], "INVALID_ARGUMENT", "{timeout}: {envelope}");
         assert_eq!(
-            envelope["error"]["details"]["field"],
-            "settle_timeout_ms",
+            envelope["error"]["code"], "INVALID_ARGUMENT",
+            "{timeout}: {envelope}"
+        );
+        assert_eq!(
+            envelope["error"]["details"]["field"], "settle_timeout_ms",
             "{timeout}: {envelope}"
         );
         assert!(started.elapsed() < Duration::from_secs(2));
@@ -534,7 +536,7 @@ fn capabilities_tool_reports_available_commands() {
 }
 
 #[test]
-fn help_tool_returns_the_agent_workflow() {
+fn help_tool_returns_the_short_skeleton_and_topic_pointers() {
     let mut client = McpClient::with_real_acos();
     client.initialize("2025-03-26");
     let response = client.call_tool("acos_help", json!({}));
@@ -542,14 +544,13 @@ fn help_tool_returns_the_agent_workflow() {
     let envelope = envelope_of(&response);
     let result = &envelope["result"];
     assert!(result["loop"].as_str().unwrap().contains("inspect"));
-    assert!(result["workflow"].as_array().unwrap().len() >= 5);
-    assert!(result["error_playbook"].as_array().unwrap().len() >= 5);
-    assert!(result["markdown"]
-        .as_str()
-        .unwrap()
-        .contains("acos_inspect"));
-    let supported = result["supported"].as_array().unwrap();
-    assert!(supported.iter().any(|v| v == "acos_inspect"));
+    let guide = result["guide"].as_str().expect("guide skeleton");
+    assert!(guide.contains("The loop, in ten lines"));
+    assert!(guide.len() < 4096, "default help is {} bytes", guide.len());
+    assert!(result["workflow"].is_null());
+    assert!(result["error_playbook"].is_null());
+    let topics = result["guide_topics"].as_array().expect("guide_topics");
+    assert!(topics.iter().any(|topic| topic == "workflow"));
 }
 
 #[test]

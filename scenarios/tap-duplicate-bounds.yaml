@@ -1,0 +1,31 @@
+version: 1
+name: tap-duplicate-bounds
+description: >-
+  Two visible nodes share the label "Floating button". Exact bounds name the
+  clickable Switch rather than the non-clickable label, so the tap is handled
+  and flips the state.
+app: fixtures/build/apps/tap-targets.apk
+engine: art
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+animations: off
+expectation: pass
+steps:
+  - launch:
+      activity: dev.acos.fixtures.taptargets/.MainActivity
+  - wait_for:
+      selector: {text: {exact: Floating button}}
+      timeout_ms: 10000
+  - assert_text:
+      selector: {id: state}
+      text: {exact: off}
+  - tap:
+      selector: {text: {exact: Floating button}, bounds: [669, 338, 1038, 409]}
+      expect_handled: true
+  - assert_text:
+      selector: {id: state}
+      text: {exact: on}

@@ -103,20 +103,28 @@ impl std::str::FromStr for Bounds {
         let (first, second) = inner
             .split_once("][")
             .ok_or_else(|| BoundsParseError(s.to_string()))?;
-        let mut nums = Vec::with_capacity(4);
-        for part in [first, second] {
-            for n in part.split(',') {
-                nums.push(
-                    n.trim()
-                        .parse::<i32>()
-                        .map_err(|_| BoundsParseError(s.to_string()))?,
-                );
+        let pair = |part: &str| -> Result<(i32, i32), BoundsParseError> {
+            let mut nums = part.split(',');
+            let left = nums
+                .next()
+                .ok_or_else(|| BoundsParseError(s.to_string()))?
+                .trim()
+                .parse::<i32>()
+                .map_err(|_| BoundsParseError(s.to_string()))?;
+            let right = nums
+                .next()
+                .ok_or_else(|| BoundsParseError(s.to_string()))?
+                .trim()
+                .parse::<i32>()
+                .map_err(|_| BoundsParseError(s.to_string()))?;
+            if nums.next().is_some() {
+                return Err(BoundsParseError(s.to_string()));
             }
-        }
-        if nums.len() != 4 {
-            return Err(BoundsParseError(s.to_string()));
-        }
-        Ok(Bounds([nums[0], nums[1], nums[2], nums[3]]))
+            Ok((left, right))
+        };
+        let (left, top) = pair(first)?;
+        let (right, bottom) = pair(second)?;
+        Ok(Bounds([left, top, right, bottom]))
     }
 }
 
@@ -1367,6 +1375,10 @@ mod tests {
         assert!(b.is_valid());
         assert!(!Bounds::new(10, 0, 5, 1).is_valid());
         assert!("nope".parse::<Bounds>().is_err());
+        assert!("[1,2,3][4]".parse::<Bounds>().is_err());
+        assert!("[1][2,3,4]".parse::<Bounds>().is_err());
+        assert!("[1,2][3,4,5]".parse::<Bounds>().is_err());
+        assert!("[1,][2,3]".parse::<Bounds>().is_err());
     }
 
     #[test]
