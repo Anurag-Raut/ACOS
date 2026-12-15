@@ -72,3 +72,12 @@ tapped `n9_` at `(865,1510)`, modal dismissed (`changes.removed` 32 dialog nodes
 | `p11-dialog`, `w15-dialog-menu`, `w15-dialogs-menus`, `w27-dialog-window`, `w54-dialog-pixels` | pass |
 | `mproc3-two-process` | pass |
 | `tools/verify/check-layout.sh` | pass |
+
+## Running the live regression test
+
+`crates/acos-cli/tests/modal_forward.rs` is `#[ignore]` because it needs real ART:
+
+1. `ACOS_APP_ONLY=modal-forward tools/build/build-apps.sh` (builds `fixtures/build/apps/modal-forward.apk`).
+2. `cargo build -p acos-cli -p acos-art` (the test uses the `acos-art` next to `acos`, or `ACOS_ART_BIN`; it fails
+   loudly if neither exists).
+3. `env -u TMPDIR tools/art-runtime/run-exclusive.sh --task modal-forward -- tools/guard/guarded.sh --mem 12G --time 600 -- cargo test -p acos-cli --test modal_forward -- --ignored`
