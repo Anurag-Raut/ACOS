@@ -636,6 +636,7 @@ fn command_requests_and_responses_round_trip() {
             settle_timeout_ms: None,
             diff: None,
             expect_change: None,
+            verbose: None,
         }),
         CommandRequest::Assert(AssertRequest {
             base: base(),
@@ -652,6 +653,7 @@ fn command_requests_and_responses_round_trip() {
         CommandRequest::Reset(ResetRequest {
             base: base(),
             scope: ResetScope::App,
+            verbose: None,
         }),
         CommandRequest::Profile(ProfileRequest {
             base: base(),

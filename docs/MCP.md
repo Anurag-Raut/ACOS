@@ -662,6 +662,8 @@ alongside `capabilities.tools`; both are supported on `2025-03-26` and
 The server-local tools are served in-process (they never shell out):
 `acos_launch` boots an APK into a session that persists across calls and returns
 the stage ladder plus the **compact screen** by default (counts and visible texts;
+`{"theme": "light"|"dark"}` sets the launch-time Android UI theme before the first
+frame, changeable live with `acos_service_ctl {module: "ui", op: "set_theme"}`;
 `{"full": true}` returns the previous inline tree, and `tree_path` always names
 the full tree file); launching the same live session id with the same APK is
 idempotent (`reused_live_session:true`, `relaunch:false`) unless `replace:true`

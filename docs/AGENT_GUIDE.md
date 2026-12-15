@@ -470,7 +470,8 @@ search flow no longer has to become a scenario. In four calls:
   `chars`, and no tree diff, and an oversized or non-file path is
   `INVALID_ARGUMENT`/`UNSAFE_PATH`. One trailing newline is stripped (`\n` or
   `\r\n`), so a file written by `echo secret > file` types the line without the
-  newline.
+  newline. `acos_action` with `kind: "type"` accepts the same `clear` and
+  `from_file` arguments.
 
 ### Recipe: seed app data (SharedPreferences, databases, files)
 
@@ -1537,10 +1538,11 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
 * `acos_launch` lists only the **attached** `modules` (compact `id`/`profile`)
   plus `modules_off` and a pointer to `acos_services`. Pass `verbose: true` for
   the full module catalog.
-* `acos_tap`/`acos_key`/`acos_text`/`acos_swipe` return `changes` as a bounded
-  summary: true `counts`, `screen_replaced: true` when most of the screen
-  changed, and at most 20 entries per list. `diff: "full"` (or `diff: true`)
-  returns the complete pre-v0.8.0 diff; `diff: false` turns it off.
+* `acos_tap`/`acos_key`/`acos_text`/`acos_swipe`/`acos_action` return `changes`
+  as a bounded summary: true `counts`, `screen_replaced: true` when most of the
+  screen changed, and at most 20 entries per list. `diff: "full"` (or `diff: true`)
+  returns the complete pre-v0.8.0 diff; `diff: false` turns it off. `acos_action`
+  and `acos_reset` also accept `verbose: true`.
 * Input and observation replies keep a compact `target`, `settle` and `timing`.
   Pass `verbose: true` for the full hit-test and every settle/timing field.
 * `acos_inspect` keeps its scalar summary inline when the full result exceeds

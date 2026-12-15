@@ -1918,7 +1918,7 @@ impl SessionBackend {
                         return invalid_argument(
                             request_id,
                             "action.clear",
-                            "acos_action type does not clear the field",
+                            "`clear` needs the ART session daemon (an InputConnection)",
                         );
                     }
                     Some(_) => {

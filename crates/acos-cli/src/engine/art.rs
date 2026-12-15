@@ -6431,8 +6431,6 @@ impl SessionBackend for ArtSession {
             // manifest's `configChanges` decide relaunch vs
             // `onConfigurationChanged`). Proven end to end before the flag.
             rotate: true,
-            // Host-side: stop the guest, relaunch the same APK in a fresh
-            // process with session-owned app-data (task keeps it; clearing scopes replace it).
             reset: true,
             close: true,
             // The guest logd sink, snapshotted live (provenance guest-asserted).
@@ -6967,11 +6965,6 @@ impl SessionBackend for ArtSession {
     }
 
     fn reset(&mut self, scope: ResetScope) -> Result<(), BackendError> {
-        // Honest reset on this channel: stop the guest and launch the same APK
-        // in a fresh `acos-art` process with a fresh run directory. The
-        // session-owned app-data is preserved by `task` and cleared by the
-        // other scopes. The engine keeps its own frame sequence, so the frame
-        // after the reset is provably newer than the one before it.
         let clear_data = matches!(scope, ResetScope::App | ResetScope::Data | ResetScope::All);
         let offset = self.seen_seq;
         // Flush once so the absolute log ordinal of the old guest is exact
@@ -7114,6 +7107,7 @@ impl SessionBackend for ArtSession {
                             continue;
                         }
                     }
+                    self.session_data = Some(data);
                     self.invalidate_frame();
                     return Err(error);
                 }
@@ -7153,6 +7147,7 @@ impl SessionBackend for ArtSession {
             Ok((_tree, report)) => report,
             Err(error) => {
                 let _ = fresh.close();
+                self.session_data = Some(data);
                 self.invalidate_frame();
                 return Err(error);
             }
@@ -7163,6 +7158,7 @@ impl SessionBackend for ArtSession {
                 placeholder_evidence_detail(&report)
             );
             let _ = fresh.close();
+            self.session_data = Some(data);
             self.invalidate_frame();
             self.first_frame_report = None;
             return Err(BackendError::Error {

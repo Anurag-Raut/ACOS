@@ -1701,6 +1701,15 @@ impl ServeEngine {
         }
         if tool == "acos_record" {
             let started = std::time::Instant::now();
+            if args.get("action").and_then(Value::as_str) == Some("start") {
+                if let Some(exit) = session.liveness() {
+                    return guest_exit_envelope(request_id, id, held, &mut session, tool, &exit);
+                }
+            }
+            let verbose = match verbose_requested(args) {
+                Ok(value) => value,
+                Err(error) => return art_error(request_id, Some(id), trust, &error),
+            };
             return match session.record_action(args) {
                 Ok(mut result) => {
                     result["session_id"] = json!(id);
@@ -1715,11 +1724,12 @@ impl ServeEngine {
                         object.insert("extra_apks".into(), extra_apks_json(session.extra_apks()));
                     }
                     label_timing(&mut result, &session, tool, started);
+                    lean_art_result(&mut result, tool, verbose);
                     Envelope::pass(
                         request_id,
                         ProtocolBackend::AcosNative,
                         Fidelity::ArtReference,
-                        Metrics::wall_ms(0),
+                        Metrics::wall_ms(started.elapsed().as_millis() as u64),
                     )
                     .with_session_id(id.to_string())
                     .with_value_result(result)
@@ -1777,7 +1787,7 @@ impl ServeEngine {
                             request_id,
                             ProtocolBackend::AcosNative,
                             Fidelity::ArtReference,
-                            Metrics::wall_ms(0),
+                            Metrics::wall_ms(started.elapsed().as_millis() as u64),
                         )
                         .with_session_id(id.to_string())
                         .with_value_result(result)
@@ -1853,7 +1863,7 @@ impl ServeEngine {
             "acos_reset" => self.reset_guest(id, held, &mut session, args),
             "acos_files" => files_verb(&session, args, allowed_roots),
             "acos_swipe" => swipe(&mut session, args),
-            "acos_action" => action(&mut session, args),
+            "acos_action" => action(&mut session, args, allowed_roots),
             // NET2/NET4: the session's own network controls (the module wraps
             // this). Host-side only: the relay supervisor owns the rules, the
             // guest is never asked and nothing in it participates. The arm is
@@ -2749,7 +2759,7 @@ fn label_timing(result: &mut Value, session: &ArtSession, tool: &str, started: s
                  acos-art round trip and the host-side absorb",
     });
     match tool {
-        "acos_tap" | "acos_text" | "acos_key" | "acos_action" => {
+        "acos_tap" | "acos_text" | "acos_key" | "acos_swipe" | "acos_action" => {
             if let Some(input) = session.last_input_timing() {
                 let mut input_json = input.to_json();
                 // P1: copy the guest's settle block into `timing.input` as
@@ -4697,7 +4707,11 @@ fn key(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError> {
     Ok(result)
 }
 
-fn action(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError> {
+fn action(
+    session: &mut ArtSession,
+    args: &Value,
+    allowed_roots: &[PathBuf],
+) -> Result<Value, BackendError> {
     let mut action = args.get("action").cloned().unwrap_or(Value::Null);
     // A top-level `settle` applies to the inner input verb as well.
     if let (Some(settle), Some(object)) = (args.get("settle"), action.as_object_mut()) {
@@ -4729,33 +4743,7 @@ fn action(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError>
                     })),
                 });
             }
-            match action.get("clear") {
-                None | Some(Value::Null) | Some(Value::Bool(false)) => {}
-                Some(Value::Bool(true)) => {
-                    return Err(BackendError::Protocol {
-                        code: ErrorCode::InvalidArgument,
-                        detail: "invalid argument `action.clear`: acos_action type does not clear the field".to_string(),
-                        hint: Some("Use acos_key delete to clear the field, or a scenario `type: {clear: true}` step.".to_string()),
-                        details: Some(json!({
-                            "field": "action.clear",
-                            "reason": "not supported on acos_action type",
-                        })),
-                    });
-                }
-                Some(other) => {
-                    return Err(BackendError::Protocol {
-                        code: ErrorCode::InvalidArgument,
-                        detail: format!(
-                            "invalid argument `action.clear`: must be a boolean (got {other})"
-                        ),
-                        hint: None,
-                        details: Some(
-                            json!({"field": "action.clear", "reason": "must be a boolean"}),
-                        ),
-                    });
-                }
-            }
-            type_text(session, &action, &[])
+            type_text(session, &action, allowed_roots)
         }
         // REL3S: the generic multi-action path reaches the same real gesture.
         "long_press" => long_press(session, &action),
