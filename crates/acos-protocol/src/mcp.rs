@@ -152,7 +152,8 @@ pub fn mcp_tools() -> McpToolsList {
                     "`task` restarts the guest process and preserves app data (`data_cleared:false`); ",
                     "`app`, `data` and `all` clear app data (`data_cleared:true`). ",
                     "`state_reset:false` is possible for shared-task isolation (data is shared). ",
-                    "Common errors: SESSION_NOT_FOUND, INVALID_ARGUMENT (unknown/unsupported scope), ISOLATION_UNSATISFIED."
+                    "v0.8.0 migration: clean-state automation must use `all` (`--scope all`). ",
+                    "Common errors: SESSION_NOT_FOUND, INVALID_ARGUMENT (unknown/unsupported or explicit null scope), ISOLATION_UNSATISFIED."
                 ),
             ),
             McpToolDescriptor::new::<ProfileRequest>(

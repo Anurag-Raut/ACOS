@@ -183,7 +183,10 @@ own private** `acos serve --engine art` daemon on a socket under
 call to it, so the reply carries `engine: "art"`, `fidelity: "art-reference"`
 and the real launch ladder to `first_frame`; `acos_reset` honours its scope
 (`task` restarts the guest and preserves app data with `data_cleared:false`;
-`app`/`data`/`all` clear it with `data_cleared:true`).
+`app`/`data`/`all` clear it with `data_cleared:true`). MCP requires an explicit
+scope; the raw daemon treats an omitted scope as `all` (0.7 compatibility) but
+rejects explicit `null` with `INVALID_ARGUMENT`. v0.8.0 migration: clean-state
+automation must use `--scope all` / `scope:"all"`.
 
 That daemon is a child of the server: `PR_SET_PDEATHSIG(SIGTERM)` is set when it
 is spawned, and on MCP stdin EOF/exit the server destroys its sessions, sends

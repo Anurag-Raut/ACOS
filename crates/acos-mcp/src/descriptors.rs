@@ -546,7 +546,8 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              a live guest is idempotent: it returns the existing tree with \
              `reused_live_session:true` and `relaunch:false` without restarting anything. Pass \
              `replace:true` to restart the task on a live guest (via the reset task path); app \
-             data is preserved. Common errors: APK_*, WRONG_ABI, CONFINEMENT_UNAVAILABLE \
+             data is preserved. A launch after the task has finished restarts it with app data \
+             preserved and reports `restarted_finished_task:true`. Common errors: APK_*, WRONG_ABI, CONFINEMENT_UNAVAILABLE \
              (native), TIMEOUT, RESOURCE_LIMIT, UNSUPPORTED_JAVA_API/UNSUPPORTED_ANDROID_API (a \
              framework native the engine does not implement yet, naming `details.api`).",
             with_base(json!({

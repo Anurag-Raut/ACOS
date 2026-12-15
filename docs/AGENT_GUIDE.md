@@ -432,8 +432,8 @@ Notes that save a run:
 * `reset` and `destroy` are daemon verbs: `acos session reset|destroy`, or the
   MCP tools `acos_reset` / `acos_destroy`. There is no top-level `acos reset`.
   `acos session reset` defaults to `--scope task` (fresh guest process, app data
-  preserved); pass `--scope app|data|all` (or `--keep-data` for an explicit
-  task scope) to clear app data.
+  preserved); pass `--scope app|data|all` to clear app data (`--keep-data` is an
+  explicit alias for `--scope task`).
 * `acos run-dex <path> --main Main` executes a DEX `main` on the Rust
   interpreter: console-tier checks only, not UI evidence.
 * `acos guide [topic]` prints the agent guide from the same source as the MCP
@@ -1438,13 +1438,23 @@ Two session-specific hints worth memorising:
 * **`reset` is host-side**: it stops the guest and starts the same APK again in
   a fresh process. `scope: task` preserves app data (`data_cleared:false`);
   `scope: app`, `data` and `all` clear it (`data_cleared:true`). The scenario
-  `reset` step honours the same scopes, and an unsupported scope is
-  `INVALID_ARGUMENT` before anything is deleted. The app's own Reset button is
-  never tapped for you.
+  `reset` step honours the same scopes, and an unsupported or explicit `null`
+  scope is `INVALID_ARGUMENT` before anything is deleted. The app's own Reset
+  button is never tapped for you.
+* **v0.8.0 reset-scope migration**: `task` is now the CLI default and preserves
+  app data. Existing clean-state automation that relied on bare `acos session
+  reset` wiping data must pass `--scope all` (or `--scope app`). For 0.7
+  compatibility the raw daemon `acos_reset` still treats an *omitted* scope as
+  `all`, while an explicit `scope:null` is rejected; MCP `acos_reset` requires
+  an explicit scope. Legacy Flutter/RN sessions accept only `scope all`, and the
+  CLI default returns an error naming `--scope all` for them.
 * **Launching a live session id is idempotent**: `acos_launch` with the same APK
   returns the existing tree with `reused_live_session:true` and
   `relaunch:false`. Pass `replace:true` to restart the task through the reset
-  `task` path (app data preserved); the reply says `relaunch:true`.
+  `task` path (app data preserved); the reply says `relaunch:true`,
+  `data_preserved:true`. A launch after the task has finished (`launched:false`,
+  `reason:"task_finished"`) restarts the task with app data preserved and
+  reports `restarted_finished_task:true`.
 * **`acos_status` after the last activity finishes** reports `launched:false`
   with `reason:"task_finished"` instead of claiming a live task with no window.
 * **`type` needs focus.** Type goes to the focused editor through the real
