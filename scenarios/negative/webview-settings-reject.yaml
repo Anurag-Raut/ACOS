@@ -3,8 +3,8 @@ name: webview-settings-reject
 description: >-
   A WebSettings value ACOS cannot honour (setMixedContentMode(ALWAYS_ALLOW))
   must fail loudly: the setter throws UnsupportedOperationException naming the
-  setter and value and the app crashes (GUEST_EXITED carrying the fatal
-  exception), never a silent pass.
+  setter and value and the app crashes with APP_CRASHED carrying the fatal
+  exception, never a silent pass.
 app: fixtures/build/apps/webview-settings-probe.apk
 engine: native-preferred
 fallback: report-and-escalate
@@ -22,7 +22,7 @@ capabilities:
   - lifecycle
   - ui.offscreen
 expectation: fail
-expect_error: {code: GUEST_EXITED}
+expect_error: {code: APP_CRASHED}
 budgets:
   memory_mib: 768
   wall_ms: 120000

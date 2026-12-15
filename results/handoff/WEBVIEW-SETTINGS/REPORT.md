@@ -5,7 +5,7 @@
 | item | result |
 |---|---|
 | `WebSettings.setAllowFileAccess(false)` no longer crashes | **PASS** — hardening scenario 12/12 steps, page text and 19.2px text-zoom CSS verified |
-| Unsupported value still fails loudly | **PASS** — negative twin `GUEST_EXITED` carrying `UnsupportedOperationException: ... WebSettings.setMixedContentMode(0) cannot be honoured ...` |
+| Unsupported value still fails loudly | **PASS** — negative twin `APP_CRASHED` carrying `UnsupportedOperationException: ... WebSettings.setMixedContentMode(0) cannot be honoured ...` |
 | Forwarded settings via existing `view.settings` wire op | **PASS** — 5/5 new broker engine tests + existing WebView suite |
 | Store-only polarity + API-34 deprecated/no-op setters | **PASS** — provider source generated, hardening fixture asserts getter values |
 | Generator `--check` drift detection | **FIXED** — `ok &= write(...)` |
@@ -126,17 +126,17 @@ fails.
 | `tools/build/build-apps.sh` with `ACOS_APP_ONLY="webview-provider webview-settings-probe"` | pass (APKs built, provider dexed/signed) |
 | `cargo test -p acos-webview` with `ACOS_WEBVIEW_TEST=1` | **all pass** — 37 lib, broker_build 7, broker_scope 1, engine/gate/fair suites, `wv8_viewport` 2, new `wv_settings` 5 |
 | `scenarios/webview-settings.yaml` (ART, webview real) | **pass** — 12/12 steps; getters exact, page rendered `19.2px|acos settings page` |
-| `scenarios/negative/webview-settings-reject.yaml` (ART, webview real) | negative control **accepted**: `GUEST_EXITED` pinned; notes say `negative control failed exactly as declared (GUEST_EXITED / None)`; guest crash carries `UnsupportedOperationException: ... WebSettings.setMixedContentMode(0) cannot be honoured ...` |
+| `scenarios/negative/webview-settings-reject.yaml` (ART, webview real) | negative control **accepted**: `APP_CRASHED` pinned; guest crash carries `UnsupportedOperationException: ... WebSettings.setMixedContentMode(0) cannot be honoured ...` |
 | `scenarios/webview-probe.yaml` | **pass** — 20/20 steps |
 | `scenarios/webview-fair.yaml` | **pass** — 14/14 steps |
 | `cargo test -p acos-mcp --test docs --test guide --test documentation_args` | pass |
 | `cargo test -p acos-services --test modules_doc` | pass (2/2) |
 | `tools/verify/check-layout.sh` | pass (`check-layout: ok`) |
 
-Note: `acos verify` reports an uncaught post-launch guest exception as
-`GUEST_EXITED` (`error.details.session_exit.guest_crash` holds the
-`LOOPER_THREW` exception/message); the negative scenario pins that exact code
-rather than widening it to `APP_CRASHED`.
+The negative scenario was re-run after merging `origin/release/0.8.0`
+(`0d3176fd5`), which now classifies an uncaught post-launch guest exception as
+`APP_CRASHED` (before that merge the same crash surfaced as `GUEST_EXITED`);
+the pinned `expect_error` uses the current exact code `APP_CRASHED`.
 
 ## 4. Measurements from broker probes
 
