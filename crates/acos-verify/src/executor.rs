@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use acos_protocol::assertion::{
     AssertionDiff, AssertionResult, RegionAssertion, ScreenshotAssertion,
 };
-use acos_protocol::commands::{Point, ResetScope};
+use acos_protocol::commands::Point;
 use acos_protocol::events::{Event, EventBody};
 use acos_protocol::scenario::{
     Expectation, ExpectedError, Scenario, ServiceCtlStep, Step, StepRef, StepSettle, SwipeDirection,
@@ -2050,7 +2050,7 @@ fn execute_step(
                 return StepExec::unsupported(Capability::Reset, "the backend cannot reset state");
             }
             backend.set_settle_timeout(reset_step.settle_timeout_ms);
-            match backend.reset(ResetScope::App) {
+            match backend.reset(reset_step.scope) {
                 Ok(()) => {
                     // A reset leaves the app in its initial state, i.e. a new
                     // completed frame. Bind that frame as this step's
