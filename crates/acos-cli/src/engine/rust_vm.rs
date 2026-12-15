@@ -242,8 +242,8 @@ impl SessionBackend for RustVmSession {
         Ok(())
     }
 
-    fn reset(&mut self) -> Result<(), BackendError> {
-        self.backend.reset(ResetScope::App)
+    fn reset(&mut self, scope: ResetScope) -> Result<(), BackendError> {
+        self.backend.reset(scope)
     }
 
     fn close(&mut self) -> Result<(), BackendError> {

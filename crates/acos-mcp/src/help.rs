@@ -363,7 +363,7 @@ fn tool_returns(tool: &ToolInfo) -> &'static str {
             "`handled` (per-event `finishInputEvent` bit of a real DOWN/MOVE/UP stream), \n`accepted`, `state_changed`, `target`, the injected gesture seqs/acks, `modules_summary`, and `until` \n(`found`/`attempts`/`frame_seq`) when the call searched for a selector"
         }
         "acos_logs" => "`logs[]` (priority, tag, message, line, repeat_count), `total`/`count`, `filter`, `stage_reached`, `crash`, `modules_summary`",
-        "acos_status" => "`launched`, `stage_reached`, `published_frames`, `package`/`activity`, `capabilities`, `modules_summary`",
+        "acos_status" => "`launched`, `reason`, `stage_reached`, `published_frames`, `package`/`activity`, `modules_summary`",
         "acos_services" => "`attached[]` (`id`, `profile`) and full `modules[]` (`id`, `profile`, `attach`, `state`, `fidelity`, `reason`); attach/detach answer with the set they produced",
         "acos_service_ctl" => "`id`, `op`, `value` (the module's own answer) and `modules_summary` after the control (call `acos_services` for full module rows); a detached module is a structured refusal",
         "acos_annotations" => "`annotations[]` (or single `annotation` on `add`/`resolve`, `deleted_id` on `delete`, `cleared` on `clear`; an `add` repeating a `request_id` has `deduplicated`, plus `removed` and `id` instead of `annotation` once that item is gone) with `id`, `kind`, `status`, `comment`, `bounds`, `nodes`, `activity`, `package`, `display`, `screenshot_path`, `request_id`, and `open_count`/`resolved_count`/`total_count`",
@@ -375,7 +375,7 @@ fn tool_returns(tool: &ToolInfo) -> &'static str {
         "acos_run" => "`session_id`, package, effective isolation/display/fidelity and optionally the first frame (reference engine)",
         "acos_action" => "`accepted`, `state_changed`, the input-ack event seq and optionally a fresh frame",
         "acos_verify" => "`verdict` (pass/fail/unsupported per step), reached fidelity, `repro`, artifact paths and the wall time",
-        "acos_reset" => "the relaunched session's ladder and a fresh frame identity (app data is empty)",
+        "acos_reset" => "`scope: task` preserves app data; `app`/`data`/`all` clear it",
         "acos_destroy" => "`destroyed` and the session id; idempotent",
         "acos_run_dex" => "`exit_code`, `stdout`, `stderr` and any uncaught exception",
         // Not advertised in this build (hidden), so never rendered; a new tool
