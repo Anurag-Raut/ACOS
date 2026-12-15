@@ -257,6 +257,13 @@
         }
       ],
       "description": "What to reset."
+    },
+    "verbose": {
+      "description": "Return the pre-lean verbose blocks.",
+      "type": [
+        "boolean",
+        "null"
+      ]
     }
   },
   "required": [

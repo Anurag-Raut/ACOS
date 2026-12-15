@@ -276,6 +276,42 @@
         }
       ]
     },
+    "ActionDiff": {
+      "anyOf": [
+        {
+          "description": "Boolean form: false disables, true selects the full diff.",
+          "type": "boolean"
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ActionDiffMode"
+            }
+          ],
+          "description": "Named form: `\"summary\"` or `\"full\"`."
+        }
+      ],
+      "description": "`diff` argument for an input action: boolean or named mode."
+    },
+    "ActionDiffMode": {
+      "description": "Named diff mode for an input action.",
+      "oneOf": [
+        {
+          "description": "Bounded summary.",
+          "enum": [
+            "summary"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Complete diff.",
+          "enum": [
+            "full"
+          ],
+          "type": "string"
+        }
+      ]
+    },
     "Bounds": {
       "description": "Integer screen bounds `[left, top, right, bottom]` in pixels.\n\nSerialized as a four-element array. `right`/`bottom` are exclusive at the Android/UI-automator pixel-grid level.",
       "items": {
@@ -783,11 +819,15 @@
       "description": "Identity fields."
     },
     "diff": {
-      "description": "Include the settled tree diff (`changes`).",
-      "type": [
-        "boolean",
-        "null"
-      ]
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ActionDiff"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Include the settled tree diff (`changes`)."
     },
     "expect_change": {
       "description": "Fail when the settled frame did not change.",
@@ -813,6 +853,13 @@
       "minimum": 0.0,
       "type": [
         "integer",
+        "null"
+      ]
+    },
+    "verbose": {
+      "description": "Return the pre-lean verbose blocks.",
+      "type": [
+        "boolean",
         "null"
       ]
     }

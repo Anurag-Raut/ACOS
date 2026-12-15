@@ -1593,6 +1593,41 @@ mod tests {
     }
 
     #[test]
+    fn action_and_reset_schemas_publish_verbose_and_diff_modes() {
+        let caps = Capabilities::unprobed();
+        let infos = tool_infos(&caps);
+        let action = infos
+            .iter()
+            .find(|t| t.tool_name == "acos_action")
+            .expect("acos_action");
+        let reset = infos
+            .iter()
+            .find(|t| t.tool_name == "acos_reset")
+            .expect("acos_reset");
+        assert!(action.input_schema["properties"].get("verbose").is_some());
+        assert!(action.input_schema["properties"].get("diff").is_some());
+        assert!(reset.input_schema["properties"].get("verbose").is_some());
+        let text = serde_json::to_string(&action.input_schema).unwrap();
+        assert!(text.contains("boolean"), "{text}");
+        assert!(text.contains("summary") && text.contains("full"), "{text}");
+        let parsed: acos_protocol::commands::ActionRequest = serde_json::from_value(json!({
+            "base": {"request_id": "r", "session_id": "s"},
+            "action": {"kind": "tap", "x": 1, "y": 2},
+            "diff": "full",
+            "verbose": true
+        }))
+        .expect("diff union and verbose accepted");
+        assert!(parsed.verbose == Some(true));
+        let reset: acos_protocol::commands::ResetRequest = serde_json::from_value(json!({
+            "base": {"request_id": "r", "session_id": "s"},
+            "scope": "task",
+            "verbose": true
+        }))
+        .expect("reset verbose accepted");
+        assert!(reset.verbose == Some(true));
+    }
+
+    #[test]
     fn occluded_hidden_description_reports_raw_occluded_count() {
         let observe = session_tools()
             .into_iter()
