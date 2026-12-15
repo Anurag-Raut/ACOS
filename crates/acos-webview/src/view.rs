@@ -72,6 +72,55 @@ pub struct ViewportOptions {
     pub overview: bool,
 }
 
+#[derive(Debug, Clone)]
+struct EngineSettings {
+    cache_mode: i64,
+    loads_images: bool,
+    block_network_image: bool,
+    block_network_loads: bool,
+    text_zoom: i64,
+    font_families: HashMap<String, String>,
+    font_families_applied: bool,
+    font_sizes: HashMap<String, i64>,
+    text_zoom_script: Option<String>,
+}
+
+impl Default for EngineSettings {
+    fn default() -> Self {
+        Self {
+            cache_mode: -1,
+            loads_images: true,
+            block_network_image: false,
+            block_network_loads: false,
+            text_zoom: 100,
+            font_families: HashMap::new(),
+            font_families_applied: false,
+            font_sizes: HashMap::new(),
+            text_zoom_script: None,
+        }
+    }
+}
+
+impl EngineSettings {
+    fn blocked_urls(&self) -> Vec<String> {
+        let mut urls = Vec::new();
+        if !self.loads_images || self.block_network_image {
+            urls.extend(
+                [
+                    "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.svg", "*.avif",
+                ]
+                .iter()
+                .map(|s| (*s).to_string()),
+            );
+        }
+        if self.block_network_loads {
+            urls.push("http://*".to_string());
+            urls.push("https://*".to_string());
+        }
+        urls
+    }
+}
+
 /// The newest frame the engine handed over, kept so a `render` for an
 /// unchanged page answers with the surface's own pixels instead of asking the
 /// compositor for a frame it will not produce.
@@ -199,6 +248,11 @@ impl NavState {
         let mut g = self.inner.lock().expect("nav");
         g.failure = Some((code.to_string(), message.to_string()));
         self.cv.notify_all();
+    }
+
+    fn clear_failure(&self) {
+        let mut g = self.inner.lock().expect("nav");
+        g.failure = None;
     }
 
     /// Wait until a load that started after `after_started` finishes (or fails).
@@ -354,6 +408,8 @@ pub struct View {
     /// The `WebSettings` viewport switches (`useWideViewPort`,
     /// `loadWithOverviewMode`); both default to Android's `false`.
     pub viewport_options: Mutex<ViewportOptions>,
+    engine_settings: Mutex<EngineSettings>,
+    intercept_all: AtomicBool,
     pub nav: Arc<NavState>,
     pub seq: AtomicU64,
     pub bindings: Mutex<Vec<String>>,
@@ -422,6 +478,8 @@ impl View {
             events,
             viewport: Mutex::new(viewport),
             viewport_options: Mutex::new(ViewportOptions::default()),
+            engine_settings: Mutex::new(EngineSettings::default()),
+            intercept_all: AtomicBool::new(false),
             nav: Arc::new(NavState::default()),
             seq: AtomicU64::new(0),
             bindings: Mutex::new(Vec::new()),
@@ -446,16 +504,45 @@ impl View {
         // Pause asset/content schemes only: `file:///android_asset` and
         // `content://` are served by the guest over the wire (WIRE.md §4.3).
         // `http(s)` interception is opt-in per view (`set_intercept_all`).
-        view.call(
-            "Fetch.enable",
-            json!({"patterns": [
-                {"urlPattern": "file:///*", "requestStage": "Request"},
-                {"urlPattern": "content://*", "requestStage": "Request"}
-            ]}),
-            browser.call_timeout,
-        )?;
+        view.apply_fetch_patterns()?;
         view.set_viewport(viewport)?;
         Ok(view)
+    }
+
+    fn fetch_patterns(&self) -> Vec<Value> {
+        if self.intercept_all.load(Ordering::SeqCst) {
+            return vec![json!({"urlPattern": "*", "requestStage": "Request"})];
+        }
+        let mut patterns = vec![
+            json!({"urlPattern": "file:///*", "requestStage": "Request"}),
+            json!({"urlPattern": "content://*", "requestStage": "Request"}),
+        ];
+        if self
+            .engine_settings
+            .lock()
+            .expect("engine settings")
+            .block_network_loads
+        {
+            patterns.push(json!({"urlPattern": "http://*", "requestStage": "Request"}));
+            patterns.push(json!({"urlPattern": "https://*", "requestStage": "Request"}));
+        }
+        patterns
+    }
+
+    fn apply_fetch_patterns(&self) -> Result<()> {
+        self.call(
+            "Fetch.enable",
+            json!({"patterns": self.fetch_patterns()}),
+            self.browser.call_timeout,
+        )?;
+        Ok(())
+    }
+
+    pub fn blocks_network_loads(&self) -> bool {
+        self.engine_settings
+            .lock()
+            .expect("engine settings")
+            .block_network_loads
     }
 
     /// One CDP call in this view's session.
@@ -484,20 +571,8 @@ impl View {
 
     /// Opt in to pausing every request (`shouldInterceptRequest` fidelity).
     pub fn set_intercept_all(&self, enabled: bool) -> Result<()> {
-        let patterns = if enabled {
-            json!([{"urlPattern": "*", "requestStage": "Request"}])
-        } else {
-            json!([
-                {"urlPattern": "file:///*", "requestStage": "Request"},
-                {"urlPattern": "content://*", "requestStage": "Request"}
-            ])
-        };
-        self.call(
-            "Fetch.enable",
-            json!({"patterns": patterns}),
-            self.browser.call_timeout,
-        )?;
-        Ok(())
+        self.intercept_all.store(enabled, Ordering::SeqCst);
+        self.apply_fetch_patterns()
     }
 
     pub fn set_viewport(&self, vp: Viewport) -> Result<()> {
@@ -510,6 +585,11 @@ impl View {
         // and a tap by its bounds missed. Divide here, once.
         let css_width = (vp.width as f64 / vp.density).round().max(1.0) as u32;
         let css_height = (vp.height as f64 / vp.density).round().max(1.0) as u32;
+        let text_zoom = self
+            .engine_settings
+            .lock()
+            .expect("engine settings")
+            .text_zoom;
         self.call(
             "Emulation.setDeviceMetricsOverride",
             json!({
@@ -525,6 +605,7 @@ impl View {
                 // unconditionally). The default arm keeps `mobile: false`, i.e.
                 // CSS px = device px / density and `<meta viewport>` ignored.
                 "mobile": self.viewport_options().wide,
+                "textLayoutMode": if text_zoom != 100 { "mobile" } else { "default" },
                 "screenWidth": css_width,
                 "screenHeight": css_height,
             }),
@@ -610,6 +691,7 @@ impl View {
             )?;
         }
         let started_before = self.nav.inner.lock().expect("nav").started;
+        self.nav.clear_failure();
         let res = self.call(
             "Page.navigate",
             json!({"url": url}),
@@ -707,17 +789,23 @@ impl View {
                 "settings must be an object",
             ));
         };
-        let needs_network = map.contains_key("cacheMode")
-            || map.contains_key("loadsImagesAutomatically")
-            || map.contains_key("blockNetworkImage");
-        if needs_network {
-            // `Network.setCacheDisabled` / `setBlockedURLs` need the domain;
-            // enabling is idempotent.
-            self.call("Network.enable", json!({}), self.browser.call_timeout)?;
-        }
-        let vp = self.viewport();
+        let prev = self
+            .engine_settings
+            .lock()
+            .expect("engine settings")
+            .clone();
+        let mut next = prev.clone();
+        let mut viewport = self.viewport_options();
         let mut applied: Vec<String> = Vec::new();
         let mut rejected: Vec<String> = Vec::new();
+        let mut wide_changed = false;
+        let mut overview_changed = false;
+        let mut network_changed = false;
+        let mut cache_changed = false;
+        let mut text_zoom_changed = false;
+        let mut fonts_changed = false;
+        let mut sizes_changed = false;
+        let mut fetch_changed = false;
         for (key, value) in map {
             match key.as_str() {
                 "javascriptEnabled" => {
@@ -739,80 +827,214 @@ impl View {
                     applied.push(key.clone());
                 }
                 "cacheMode" => {
-                    // Android: LOAD_DEFAULT=-1, LOAD_CACHE_ELSE_NETWORK=1,
-                    // LOAD_NO_CACHE=2, LOAD_CACHE_ONLY=3. Only the
-                    // "no cache" case maps to a DevTools switch; the others
-                    // have no honest equivalent and are refused.
                     let mode = value.as_i64().unwrap_or(-1);
-                    if mode == 2 {
+                    if mode == -1 || mode == 2 {
+                        next.cache_mode = mode;
+                        cache_changed = true;
                         applied.push(key.clone());
                     } else {
                         rejected.push(key.clone());
                     }
                 }
-                // WV8 viewport decisions (see [`ViewportOptions`]).
                 "useWideViewPort" => {
                     let on = value.as_bool().ok_or_else(|| {
                         Error::proto(code::BAD_REQUEST, "useWideViewPort must be a boolean")
                     })?;
-                    self.viewport_options.lock().expect("viewport options").wide = on;
-                    // Re-send the device metrics: `mobile` is what makes the
-                    // engine honour `<meta viewport>` (and the 980 px default).
-                    self.set_viewport(vp)?;
+                    viewport.wide = on;
+                    wide_changed = true;
                     applied.push(key.clone());
                 }
                 "loadWithOverviewMode" => {
                     let on = value.as_bool().ok_or_else(|| {
                         Error::proto(code::BAD_REQUEST, "loadWithOverviewMode must be a boolean")
                     })?;
-                    self.viewport_options
-                        .lock()
-                        .expect("viewport options")
-                        .overview = on;
-                    let scale = self.apply_overview_scale()?;
-                    let _ = scale;
+                    viewport.overview = on;
+                    overview_changed = true;
                     applied.push(key.clone());
                 }
-                "loadsImagesAutomatically" | "blockNetworkImage" => {
+                "loadsImagesAutomatically" => {
+                    let on = value.as_bool().ok_or_else(|| {
+                        Error::proto(
+                            code::BAD_REQUEST,
+                            "loadsImagesAutomatically must be a boolean",
+                        )
+                    })?;
+                    next.loads_images = on;
+                    network_changed = true;
+                    applied.push(key.clone());
+                }
+                "blockNetworkImage" => {
                     let on = value.as_bool().ok_or_else(|| {
                         Error::proto(code::BAD_REQUEST, "blockNetworkImage must be a boolean")
                     })?;
-                    // Both map to blocking image URLs. `loadsImagesAutomatically:
-                    // false` is "do not load images"; `blockNetworkImage: true`
-                    // is the same engine action.
-                    let block = if key == "loadsImagesAutomatically" {
-                        !on
+                    next.block_network_image = on;
+                    network_changed = true;
+                    applied.push(key.clone());
+                }
+                "blockNetworkLoads" => {
+                    let on = value.as_bool().ok_or_else(|| {
+                        Error::proto(code::BAD_REQUEST, "blockNetworkLoads must be a boolean")
+                    })?;
+                    if next.block_network_loads != on {
+                        fetch_changed = true;
+                    }
+                    next.block_network_loads = on;
+                    network_changed = true;
+                    applied.push(key.clone());
+                }
+                "textZoom" => {
+                    let zoom = value.as_i64().ok_or_else(|| {
+                        Error::proto(code::BAD_REQUEST, "textZoom must be an integer")
+                    })?;
+                    if zoom > 0 {
+                        next.text_zoom = zoom;
+                        text_zoom_changed = true;
+                        applied.push(key.clone());
                     } else {
-                        on
+                        rejected.push(key.clone());
+                    }
+                }
+                "standardFontFamily"
+                | "fixedFontFamily"
+                | "sansSerifFontFamily"
+                | "serifFontFamily"
+                | "cursiveFontFamily"
+                | "fantasyFontFamily" => {
+                    let font = value.as_str().ok_or_else(|| {
+                        Error::proto(code::BAD_REQUEST, format!("{key} must be a string"))
+                    })?;
+                    let cdp_key = match key.as_str() {
+                        "standardFontFamily" => "standard",
+                        "fixedFontFamily" => "fixed",
+                        "sansSerifFontFamily" => "sansSerif",
+                        "serifFontFamily" => "serif",
+                        "cursiveFontFamily" => "cursive",
+                        _ => "fantasy",
                     };
-                    let patterns = if block {
-                        json!(["*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.svg", "*.avif"])
+                    if next.font_families.get(cdp_key).map(String::as_str) == Some(font) {
+                        applied.push(key.clone());
+                    } else if prev.font_families_applied {
+                        rejected.push(key.clone());
                     } else {
-                        json!([])
+                        next.font_families.insert(cdp_key.to_string(), font.to_string());
+                        fonts_changed = true;
+                        applied.push(key.clone());
+                    }
+                }
+                "defaultFontSize" | "defaultFixedFontSize" => {
+                    let size = value.as_i64().ok_or_else(|| {
+                        Error::proto(code::BAD_REQUEST, format!("{key} must be an integer"))
+                    })?;
+                    let clamped = size.clamp(1, 72);
+                    let cdp_key = if key == "defaultFontSize" {
+                        "standard"
+                    } else {
+                        "fixed"
                     };
-                    self.call(
-                        "Network.setBlockedURLs",
-                        json!({"urls": patterns}),
-                        self.browser.call_timeout,
-                    )?;
+                    next.font_sizes.insert(cdp_key.to_string(), clamped);
+                    sizes_changed = true;
                     applied.push(key.clone());
                 }
                 _ => rejected.push(key.clone()),
             }
         }
-        if map
-            .get("cacheMode")
-            .and_then(Value::as_i64)
-            .map(|mode| mode == 2)
-            .unwrap_or(false)
-        {
+        if cache_changed || network_changed {
+            self.call("Network.enable", json!({}), self.browser.call_timeout)?;
+        }
+        if cache_changed {
             self.call(
                 "Network.setCacheDisabled",
-                json!({"cacheDisabled": true}),
+                json!({"cacheDisabled": next.cache_mode == 2}),
                 self.browser.call_timeout,
             )?;
         }
+        if network_changed {
+            self.call(
+                "Network.setBlockedURLs",
+                json!({"urls": next.blocked_urls()}),
+                self.browser.call_timeout,
+            )?;
+        }
+        if fonts_changed {
+            let fonts: serde_json::Map<String, Value> = next
+                .font_families
+                .iter()
+                .map(|(k, v)| (k.clone(), json!(v)))
+                .collect();
+            self.call(
+                "Page.setFontFamilies",
+                json!({"fontFamilies": fonts}),
+                self.browser.call_timeout,
+            )?;
+            next.font_families_applied = true;
+        }
+        if sizes_changed {
+            let sizes: serde_json::Map<String, Value> = next
+                .font_sizes
+                .iter()
+                .map(|(k, v)| (k.clone(), json!(v)))
+                .collect();
+            self.call(
+                "Page.setFontSizes",
+                json!({"fontSizes": sizes}),
+                self.browser.call_timeout,
+            )?;
+        }
+        if text_zoom_changed {
+            next.text_zoom_script =
+                self.set_text_zoom_style(next.text_zoom, prev.text_zoom_script.as_deref())?;
+        }
+        if wide_changed || overview_changed {
+            *self.viewport_options.lock().expect("viewport options") = viewport;
+        }
+        *self.engine_settings.lock().expect("engine settings") = next;
+        if fetch_changed {
+            self.apply_fetch_patterns()?;
+        }
+        if wide_changed || text_zoom_changed {
+            self.set_viewport(self.viewport())?;
+        } else if overview_changed {
+            self.apply_overview_scale()?;
+        }
         Ok((applied, rejected))
+    }
+
+    fn set_text_zoom_style(&self, zoom: i64, prev_script: Option<&str>) -> Result<Option<String>> {
+        if let Some(id) = prev_script {
+            let _ = self.call(
+                "Page.removeScriptToEvaluateOnNewDocument",
+                json!({"identifier": id}),
+                self.browser.call_timeout,
+            );
+        }
+        if zoom == 100 {
+            let _ = self.call(
+                "Runtime.evaluate",
+                json!({"expression": "(function(){var s=document.getElementById('__acos_text_zoom');if(s)s.remove();})()"}),
+                self.browser.call_timeout,
+            );
+            return Ok(None);
+        }
+        let css = format!(
+            "html{{-webkit-text-size-adjust:{zoom}% !important;text-size-adjust:{zoom}% !important;}}"
+        );
+        let css_literal = serde_json::to_string(&css)
+            .map_err(|e| Error::proto(code::INTERNAL, e.to_string()))?;
+        let source = format!(
+            "(()=>{{const apply=()=>{{if(!document.documentElement)return false;let s=document.getElementById('__acos_text_zoom');if(!s){{s=document.createElement('style');s.id='__acos_text_zoom';document.documentElement.appendChild(s);}}s.textContent={css_literal};return true;}};if(!apply()){{const o=new MutationObserver(()=>{{if(apply())o.disconnect();}});o.observe(document,{{childList:true,subtree:true}});}}}})();"
+        );
+        let res = self.call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({"source": source}),
+            self.browser.call_timeout,
+        )?;
+        let id = res["identifier"].as_str().map(str::to_string);
+        let _ = self.call(
+            "Runtime.evaluate",
+            json!({"expression": source}),
+            self.browser.call_timeout,
+        )?;
+        Ok(id)
     }
 
     /// `view.scrollTo`: move the page, in device pixels, and answer with the
@@ -1598,14 +1820,47 @@ impl View {
     }
 
     pub fn fail_request(&self, request_id: &str, reason: &str) -> Result<()> {
-        let reason = if reason.starts_with("Failed") || reason.starts_with("Aborted") {
-            reason.to_string()
+        let normalized = match reason.trim_start_matches("net::") {
+            "ERR_ABORTED" => "Aborted",
+            "ERR_TIMED_OUT" => "TimedOut",
+            "ERR_ACCESS_DENIED" => "AccessDenied",
+            "ERR_CONNECTION_CLOSED" => "ConnectionClosed",
+            "ERR_CONNECTION_RESET" => "ConnectionReset",
+            "ERR_CONNECTION_REFUSED" => "ConnectionRefused",
+            "ERR_CONNECTION_ABORTED" => "ConnectionAborted",
+            "ERR_CONNECTION_FAILED" => "ConnectionFailed",
+            "ERR_NAME_NOT_RESOLVED" => "NameNotResolved",
+            "ERR_INTERNET_DISCONNECTED" => "InternetDisconnected",
+            "ERR_ADDRESS_UNREACHABLE" => "AddressUnreachable",
+            "ERR_BLOCKED_BY_CLIENT" => "BlockedByClient",
+            "ERR_BLOCKED_BY_RESPONSE" => "BlockedByResponse",
+            other => other,
+        };
+        let error_reason = if [
+            "Failed",
+            "Aborted",
+            "TimedOut",
+            "AccessDenied",
+            "ConnectionClosed",
+            "ConnectionReset",
+            "ConnectionRefused",
+            "ConnectionAborted",
+            "ConnectionFailed",
+            "NameNotResolved",
+            "InternetDisconnected",
+            "AddressUnreachable",
+            "BlockedByClient",
+            "BlockedByResponse",
+        ]
+        .contains(&normalized)
+        {
+            normalized
         } else {
-            format!("Failed: {reason}")
+            "Failed"
         };
         self.call(
             "Fetch.failRequest",
-            json!({"requestId": request_id, "errorReason": reason.replace("net::", "")}),
+            json!({"requestId": request_id, "errorReason": error_reason}),
             self.browser.call_timeout,
         )?;
         Ok(())
