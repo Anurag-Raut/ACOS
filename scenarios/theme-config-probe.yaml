@@ -1,0 +1,64 @@
+version: 1
+name: theme-config-probe
+description: >-
+  An Activity declaring configChanges="uiMode" receives onConfigurationChanged
+  instead of being recreated, updates its colors from -night resources, and
+  reports the new UiModeManager night mode.
+app: fixtures/build/apps/theme-config-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch: {activity: dev.acos.fixtures.themeconfigprobe/.MainActivity, clear_state: true}
+  - wait_for:
+      selector: {id: label}
+      timeout_ms: 10000
+  - assert_text:
+      selector: {id: label}
+      text: {contains: "night=false mode=1 cb=1 bg=ffffffff fg=ff000000"}
+  - assert_region:
+      x: 500
+      y: 1200
+      w: 100
+      h: 100
+      hash: "e2ce7238a89a97ffcf46b9a0b4af34fb4e189f0fb18bd15e2cfa527833f776bf"
+  - set_theme:
+      theme: dark
+  - wait_for:
+      selector: {id: label}
+      text: {contains: "night=true mode=2 cb=2 bg=ff101820 fg=ffffffff"}
+      timeout_ms: 10000
+  - assert_log:
+      tag: AcosThemeConfig
+      since_previous_step: false
+      patterns:
+        - "onConfigurationChanged night=true cb=2 bg=ff101820"
+  - assert_region:
+      x: 500
+      y: 1200
+      w: 100
+      h: 100
+      hash: "9459f15b5d61db6f95e1f6065771339085de96c76951b4da5c8ca560ca961084"
+  - set_theme:
+      theme: light
+  - wait_for:
+      selector: {id: label}
+      text: {contains: "night=false mode=1 cb=3 bg=ffffffff fg=ff000000"}
+      timeout_ms: 10000
+  - assert_log:
+      tag: AcosThemeConfig
+      since_previous_step: false
+      patterns:
+        - "onConfigurationChanged night=false cb=3 bg=ffffffff"
+  - assert_region:
+      x: 500
+      y: 1200
+      w: 100
+      h: 100
+      hash: "e2ce7238a89a97ffcf46b9a0b4af34fb4e189f0fb18bd15e2cfa527833f776bf"
+  - assert_no_crash:
+      allow_anr: false

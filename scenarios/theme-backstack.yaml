@@ -1,0 +1,53 @@
+version: 1
+name: theme-backstack
+description: >-
+  Open a second activity over a first, switch the live theme to dark, and assert
+  both non-finishing activities in the process are recreated with saved state
+  and the back stack returns to the first activity with its message restored.
+app: fixtures/build/apps/multi-activity.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 180000}
+steps:
+  - launch: {activity: dev.acos.fixtures.multiactivity/.MainActivity, clear_state: true}
+  - wait_for:
+      selector: {id: message}
+      timeout_ms: 15000
+  - tap:
+      selector: {id: message}
+  - type:
+      text: hello
+  - tap:
+      selector: {id: send}
+  - wait_for:
+      selector: {id: received}
+      text: {exact: "Received: hello"}
+      timeout_ms: 10000
+  - set_theme:
+      theme: dark
+  - wait_for:
+      selector: {id: received}
+      text: {exact: "Received: hello"}
+      timeout_ms: 10000
+  - assert_log:
+      tag: AcosMulti
+      since_previous_step: false
+      patterns:
+        - "Main.restored message=hello"
+        - "Second.onCreate"
+        - "Second.received=hello"
+  - tap:
+      selector: {id: finish}
+  - wait_for:
+      selector: {id: message}
+      text: {exact: "hello"}
+      timeout_ms: 10000
+  - assert_text:
+      selector: {id: message}
+      text: {exact: "hello"}
+  - assert_no_crash:
+      allow_anr: false

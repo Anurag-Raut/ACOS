@@ -1,0 +1,73 @@
+version: 1
+name: launcher-lifecycle
+description: >-
+  HOME backgrounds the primary app with onPause/onStop and shows the guest
+  launcher; returning through the launcher delivers onRestart/onResume and
+  keeps the task state.
+app: fixtures/build/apps/counter.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.text
+  - input
+services:
+  - id: system.launcher
+    profile: real
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.counter/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: inc}
+      timeout_ms: 20000
+  - tap:
+      selector: {id: inc}
+  - assert_text:
+      selector: {id: count}
+      text: {exact: "1"}
+
+  - key:
+      key: home
+  - assert_log:
+      tag: AcosCounter
+      since_previous_step: true
+      ordered: true
+      timeout_ms: 5000
+      patterns:
+        - '^onPause$'
+        - '^onStop$'
+  - wait_for:
+      selector: {id: launcher_title}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: app_row_0}
+      text: {exact: "Counter"}
+
+  - tap:
+      selector: {id: app_row_0}
+  - assert_log:
+      tag: AcosCounter
+      since_previous_step: true
+      ordered: true
+      timeout_ms: 5000
+      patterns:
+        - '^onRestart$'
+        - '^onResume$'
+  - wait_for:
+      selector: {id: inc}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: count}
+      text: {exact: "1"}

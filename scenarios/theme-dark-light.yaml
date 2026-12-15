@@ -1,0 +1,69 @@
+version: 1
+name: theme-dark-light
+description: >-
+  Launch theme-probe in dark mode, assert the dark background pixels and
+  resources, tap the counter, switch live to light, and assert the light pixels
+  and the recreated Activity with preserved state.
+app: fixtures/build/apps/theme-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+theme: dark
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch: {activity: dev.acos.fixtures.themeprobe/.MainActivity, clear_state: true}
+  - wait_for:
+      selector: {id: label}
+      timeout_ms: 10000
+  - assert_text:
+      selector: {id: label}
+      text: {contains: "night=true mode=2 bg=ff101820"}
+  - assert_region:
+      x: 500
+      y: 1200
+      w: 100
+      h: 100
+      hash: "9459f15b5d61db6f95e1f6065771339085de96c76951b4da5c8ca560ca961084"
+  - assert_log:
+      tag: AcosTheme
+      since_previous_step: false
+      patterns:
+        - "onCreate count=0 night=true"
+  - tap:
+      selector: {id: inc}
+  - assert_text:
+      selector: {id: count}
+      text: {exact: "1"}
+  - set_theme:
+      theme: light
+  - wait_for:
+      selector: {id: label}
+      text: {contains: "night=false mode=1 bg=ffffffff"}
+      timeout_ms: 10000
+  - assert_text:
+      selector: {id: label}
+      text: {contains: "night=false mode=1 bg=ffffffff"}
+  - assert_text:
+      selector: {id: count}
+      text: {exact: "1"}
+  - assert_region:
+      x: 500
+      y: 1200
+      w: 100
+      h: 100
+      hash: "e2ce7238a89a97ffcf46b9a0b4af34fb4e189f0fb18bd15e2cfa527833f776bf"
+  - assert_log:
+      tag: AcosTheme
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - "onCreate count=0 night=true"
+        - "increment value=1"
+        - "onSaveInstanceState count=1"
+        - "onDestroy"
+        - "onCreate count=1 night=false"
+  - assert_no_crash:
+      allow_anr: false

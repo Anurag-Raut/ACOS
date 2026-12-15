@@ -108,7 +108,7 @@ Consequences ACOS reproduces deliberately:
 | `NATIVE_INVALID_ARGUMENT` | A native-loader argument is invalid. | acos-native-loader | 70 / 1 |
 | `VM_INTERNAL` | A VM invariant or implementation bug (never user input). | acos-vm | 70 / 1 |
 | `JAVA_EXCEPTION` | A live Java exception escaped the entry point. | acos-vm | 70 / 1 |
-| `APP_CRASHED` | The app process crashed (uncaught exception / signal / abort). | acos-vm / acos-runtime | 1 |
+| `APP_CRASHED` | The app process crashed (uncaught exception / native signal / abort). On the ART path `session-exit.json` crash facts take precedence over the raw exit code: `guest_crash_detail` (`LOOPER_THREW`, `ART_CRASH`, `GUEST_ERROR`), `native_crash`, or a crash `guest_signal` (SIGSEGV/SIGABRT/SIGILL/SIGFPE/SIGBUS) classify as `APP_CRASHED` (class `app_crash`, status `crash`). `error.message` names the exception class, message and top stack lines inline; `error.details.crash` carries `exception`, `message`, `stack`, `root_cause` and the raw crash record, and `error.details.session_exit` carries the exit facts. A crash during `wait_for` fails fast as `APP_CRASHED`, not `TIMEOUT`. After death `acos_logs` serves the persisted `logs/logcat.txt` plus the crash record with `live: false` and `crash`. | acos-vm / acos-runtime / acos-art / acos-cli | 1 / crash |
 | `APP_NOT_RESPONDING` | The app is not responding (ANR / main-thread stall). | acos-runtime | 1 |
 | `ASSERTION_FAILED` (SE2 `content_settle_pixel`) | A pixel/frame assertion (`assert_screenshot`, `assert_region`) was bound to a frame settled only by `settle: content`. The step fails closed: details carry `reason: "content_settle_pixel"`, `pixel_evidence: false`, `step_kind` and the content `settle` record (`mode`, `window_ms`, `traversals`, `signature`). Content stability says nothing about pixels; a strict capture rebinds the frame. |
 | `ASSERTION_FAILED` (SE2b `content_settle_geometry`) | An assertion that names a rectangle — its own `bounds` or `selector.bounds`, for `assert_text`/`assert_visible`/`assert_not_visible`/`assert_state` — was bound to a frame settled only by `settle: content`. The content signature deliberately does not hash geometry (an animating view's rect drifts ~1 px per traversal), so a bounds claim fails closed: `details.reason: "content_settle_geometry"`, `geometry_evidence: false`, `bounds_claim.{assertion,selector}`, `step_kind`, the content `settle` record and `signature_geometry_fields`. Assert without a rectangle, or settle strictly. (Steps that *resolve* a target — `wait_for`/`tap`/`type` — are not refused: they match on a traversal they take themselves.) |
@@ -140,7 +140,7 @@ Consequences ACOS reproduces deliberately:
 | `INVALID_ARGUMENT` | A request argument is invalid. Resource budgets (`base.budget.wall_ms`, `memory_mib`, `cpu_ms`) and `settle_timeout_ms` must be positive integers: `0`, negative and non-integer values are rejected by name before any backend or guest starts (`details.field`, `details.reason`) instead of expiring immediately or being silently ignored. | acos-cli / MCP | 1 |
 | `UNSAFE_PATH` | An artifact path was rejected (escape, absolute path, symlink, ...). | acos-cli / acos-protocol | 1 |
 | `ZIP_SLIP` | A native-library entry name attempts to escape its target directory. | acos-apk | 1 |
-| `ARTIFACTS_INVALID` | The artifacts directory is incomplete or contradicts its verdict. | acos-verify | 1 |
+| `ARTIFACTS_INVALID` | The artifacts directory is incomplete or contradicts its verdict. A dead-guest `acos_logs` whose persisted `logs/logcat.txt` is missing, unreadable or invalid returns this structured diagnostic (`details.reason`: `logcat_missing` / `logcat_unreadable` / `logcat_invalid`) instead of claiming an empty log buffer. | acos-verify / acos-cli | 1 |
 | `RENDER_BAD_HANDLE` | A render handle is invalid or already released. | acos-render | 1 |
 | `RENDER_FONT_NOT_FOUND` | A required font could not be found. | acos-render | 1 |
 | `RENDER_INVALID_ARGUMENT` | A renderer argument is invalid. | acos-render | 1 |
@@ -149,11 +149,11 @@ Consequences ACOS reproduces deliberately:
 | `RENDER_IO` | Renderer I/O failed. | acos-render | 1 |
 | `RENDER_STRICT` | Strict rendering mode escalated an otherwise-recordable fidelity loss. | acos-render | 1 |
 | `HOST_DISK_FULL` | The host scratch filesystem refused a write (ENOSPC/EDQUOT) or has less free space than `ACOS_ART_MIN_DISK_MB`. Class `host_guard`, **retryable**: free space under `.cache/` (old frames/run data) or move `--artifacts`/`ACOS_ART_DATA`, then retry. | acos-art / acos-cli / acos-verify | 1 / 2 |
-| `HOST_PANIC` | An ACOS harness process panicked. Class `harness`, not retryable; `error.details.session_exit` carries the stage and panic message. The CLI catches the panic, emits this envelope on stderr and exits 1 (never 101 with empty stderr). | acos-art / acos-cli | 1 / 2 |
+| `HOST_PANIC` | An ACOS harness process panicked. Class `harness`, not retryable; `error.details.session_exit` carries the panic message and the stage when the producer recorded one. The CLI catches the panic, emits this envelope on stderr and exits 1 (never 101 with empty stderr). | acos-art / acos-cli | 1 / 2 |
 | `HOST_MEMORY_LIMIT` | A host memory ceiling was hit (launcher watchdog, cgroup limit, memcg OOM). Class `host_guard`, **retryable** after reducing N/concurrency or freeing memory. | acos-art / acos-cli | 1 / 2 |
 | `HOST_MEMORY_LOW` | No ART session was started: admitting it would leave `MemAvailable` below 10% of `MemTotal` (`MemAvailable` − the session's memory budget < 10% of `MemTotal`). Class `host_guard`, **retryable**; `error.details` carries `mem_available_mib`, `mem_total_mib`, `requested_mib`, `min_free_mib`, `min_free_percent`, `budget_env`. Nothing is queued and no guest, cgroup or artifact directory is created — free memory (destroy a session, clear scratch) and call again. `ACOS_MEMORY_GUARD=off` disables the admission check on a lab host; it never disables the per-session cgroup ceiling (`ACOS_ART_MEM_MAX`, default 2 GiB). Distinct from `HOST_MEMORY_LIMIT`, which is a ceiling hit *during* a run. | acos-cli / acos-mcp | 1 / blocked |
 | `SECCOMP_UNAVAILABLE` | The guest seccomp filter could not be built, installed or proven (`OK guard=active` absent). Class `unsupported`, not retryable; guest code is refused (fail closed). Distinct from `LANDLOCK_UNAVAILABLE`. | acos-art / acos-cli | 1 / 2 |
-| `GUEST_EXITED` | The guest process ended before the requested lifecycle stage. Class `harness` (needs triage), not retryable. `error.details.session_exit` carries `guest_exit`, `guest_signal`, `stage` and the guest's own `ACOSLAUNCH` crash line; a SIGSYS/exit-126 with a guard `ERR` re-classifies to `SECCOMP_UNAVAILABLE`, and a SIGSEGV/ABRT re-classifies to `APP_CRASHED`. | acos-art / acos-cli | 1 / 2 |
+| `GUEST_EXITED` | The guest process ended before the requested lifecycle stage and the record carries no app-crash or signal evidence. Class `harness` (needs triage), not retryable. `error.details.session_exit` carries `guest_exit`, `guest_signal`, `stage` and the guest's own `ACOSLAUNCH` crash line; a SIGSYS/exit-126 with a guard `ERR` re-classifies to `SECCOMP_UNAVAILABLE`, while a crash record (`guest_crash_detail`, `native_crash`) or crash signal re-classifies to `APP_CRASHED`. A clean or unexplained exit stays `GUEST_EXITED`. | acos-art / acos-cli | 1 / 2 |
 | `JS_ERROR` | METRO4: the React Native app reported a JS error (redbox / LogBox / `ExceptionsManager`). Class `app_crash`, status `fail`, not retryable. `error.details.js_error` carries `name`, `message`, `frames[{file,line,column,fn}]`, `component_stack`, `kind` (`fatal`/`soft`/`transform`), `source` (`log`/`ui`), `log_tail`, `symbolicated` and `symbolication_reason`. | acos-verify | 1 / fail |
 | `BUNDLE_UNREACHABLE` | METRO4: the React Native debug app could not fetch its JS bundle from the dev server (`Could not connect to development server`, `Unable to load script`, `catalyst_reload_error`, `ECONNREFUSED`). No JS ran, so it is never `JS_ERROR`. Class `host_guard`, status `blocked`, retryable once Metro answers `/status`. `error.details.bundle_unreachable` carries `url` and `error`. | acos-verify | 1 / blocked |
 | `DAEMON_VERSION_MISMATCH` | The `acos serve` daemon (or the MCP server's private daemon) was built from **different code** than the caller: crate version, build id (git sha + source digest) or the bytes at the same executable path differ. Class `harness`, not retryable *against that daemon*. The client never forwards a request to it: an idle auto-started daemon is stopped and replaced, a daemon holding sessions (or an operator-started one) is left alone and the client runs a build-private daemon on `$ACOS_RUNTIME_DIR/build-<build_id>/session.sock`. `error.details` (and the matching stderr warning) carries `code`, `rule` (`protocol`/`version`/`build`/`binary`), `client` and `daemon` identities (`version`, `git_sha`, `build_id`, `exe`, `exe_len`, `exe_hash`, `pid`, `auto_started`). `acos doctor` prints both. | acos-cli / acos-mcp | 1 / error |
@@ -192,12 +192,17 @@ owner. The one exception is `NO_FRESH_FRAME` with `details.task_finished: true`
 
 `acos-cli` maps every launch/reply code from `acos-art` and every fact in
 `<artifacts>/art-frames/session-exit.json` (`art_code`, `stage`, `guest_exit`,
-`guest_signal`, `guest_crash`, `cgroup`, `disk_free_bytes`, `panic`) through one
-table (`crates/acos-cli/src/failure.rs`). A lost session is classified from the
-record before the generic `INTERNAL: session exited` is used; an art code that
-is not in the table becomes `INTERNAL` **with a hint naming that code** (a named
-harness gap). `session-exit.json` is surfaced in `verdict.json` and
-`engine.json` (`session_exit`) and in failure `error.details.session_exit`.
+`guest_signal`, `guest_crash`, `guest_crash_detail`, `native_crash`, `cgroup`,
+`disk_free_bytes`, `panic`) through one table (`crates/acos-cli/src/failure.rs`).
+Crash and signal facts are inspected before the raw exit code: a guest crash
+record or crash signal is `APP_CRASHED` (class `app_crash`, status `crash`)
+with the exception class, message and top stack lines inline, while a clean or
+unexplained exit falls back to `GUEST_EXITED`. A lost session is classified
+from the record before the generic `INTERNAL: session exited` is used; an art
+code that is not in the table becomes `INTERNAL` **with a hint naming that
+code** (a named harness gap). `session-exit.json` is surfaced in `verdict.json`
+and `engine.json` (`session_exit`), and `error.details.session_exit` /
+`error.details.crash` are present on a classified crash/exit failure.
 
 ### Engine capability notes (W22)
 

@@ -1116,6 +1116,7 @@ fn scenario_all_steps_round_trip_json_and_yaml() {
         steps,
         output: OutputOptions::default(),
         animations: None,
+        theme: None,
         insets: None,
 
         services: Vec::new(),
