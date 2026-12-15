@@ -92,10 +92,6 @@ fn daemon_base(session: &str) -> Value {
     json!({"request_id": new_request_id(), "session_id": session})
 }
 
-fn emit_daemon_call(client: DaemonClient, tool: &str, args: &Value, json: bool) -> ExitCode {
-    emit_daemon_call_with(client, tool, args, json, None)
-}
-
 fn emit_daemon_call_with(
     mut client: DaemonClient,
     tool: &str,
@@ -119,8 +115,17 @@ fn emit_daemon_call_with(
 
 /// Use a daemon that is already running. Top-level commands never auto-start.
 fn call_running_daemon(tool: &str, args: &Value, json: bool) -> Option<ExitCode> {
+    call_running_daemon_with(tool, args, json, None)
+}
+
+fn call_running_daemon_with(
+    tool: &str,
+    args: &Value,
+    json: bool,
+    text: Option<ResultText>,
+) -> Option<ExitCode> {
     let client = serve::try_daemon()?;
-    Some(emit_daemon_call(client, tool, args, json))
+    Some(emit_daemon_call_with(client, tool, args, json, text))
 }
 
 /// Use the daemon, starting one detached if needed (`acos session …`).
@@ -195,6 +200,10 @@ pub struct ObserveArgs {
     #[arg(long, default_value_t = 0)]
     pub cursor: usize,
 
+    /// Maximum visible compact tree nodes (default 2000).
+    #[arg(long)]
+    pub max_nodes: Option<usize>,
+
     /// Explicitly request the frame (the default `observe` result). Mutually
     /// exclusive with `--tree`/`--text`; accepted so `observe --frame` works.
     #[arg(long)]
@@ -209,14 +218,34 @@ pub struct ObserveArgs {
     pub json: bool,
 }
 
+fn observe_flag_conflict(
+    frame: bool,
+    tree: bool,
+    text: bool,
+    full: bool,
+) -> Option<(&'static str, &'static str)> {
+    if frame && (tree || text) {
+        return Some(("`--frame` cannot be combined with `--tree`/`--text`", "frame"));
+    }
+    if full && text {
+        return Some((
+            "`--full` cannot be combined with `--text`; text renders the compact visible page",
+            "full",
+        ));
+    }
+    None
+}
+
 /// Run `acos observe`.
 pub fn observe(args: ObserveArgs) -> ExitCode {
-    if args.frame && (args.tree || args.text) {
+    if let Some((message, field)) =
+        observe_flag_conflict(args.frame, args.tree, args.text, args.full)
+    {
         let envelope = fail(
             &new_request_id(),
             ErrorCode::InvalidArgument,
-            "`--frame` cannot be combined with `--tree`/`--text`",
-            json!({"field": "frame"}),
+            message,
+            json!({"field": field}),
         );
         return emit(&envelope, args.json);
     }
@@ -232,7 +261,7 @@ pub fn observe(args: ObserveArgs) -> ExitCode {
             .screenshot
             .as_ref()
             .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
-        let daemon_args = json!({
+        let mut daemon_args = json!({
             "base": daemon_base(&args.session),
             "tree": args.tree,
             "text": args.text,
@@ -241,6 +270,9 @@ pub fn observe(args: ObserveArgs) -> ExitCode {
             "png": screenshot.is_some(),
             "screenshot": screenshot.as_ref().map(|p| p.display().to_string()),
         });
+        if let Some(max_nodes) = args.max_nodes {
+            daemon_args["max_nodes"] = json!(max_nodes);
+        }
         if let Some(code) = call_running_daemon(tool, &daemon_args, args.json) {
             return code;
         }
@@ -273,8 +305,30 @@ pub fn observe(args: ObserveArgs) -> ExitCode {
                     "full_tree": args.full,
                     "cursor": args.cursor,
                 });
+                if let Some(max_nodes) = args.max_nodes {
+                    result["max_nodes"] = json!(max_nodes);
+                }
                 if args.text {
-                    result["text"] = json!(crate::observe_tree::tree_text(&tree));
+                    let full_tree = crate::observe_tree::tree_to_json(&tree);
+                    let opts = acos_protocol::reply::TreeShapeOptions {
+                        cursor: args.cursor,
+                        page_size: acos_protocol::reply::DEFAULT_PAGE_SIZE,
+                        full: false,
+                        artifacts_dir: None,
+                        session: None,
+                        max_nodes: Some(args.max_nodes.unwrap_or(2000).max(1)),
+                    };
+                    let shaped = acos_protocol::reply::shape_tree(&full_tree, None, &opts);
+                    let page_nodes = shaped
+                        .view
+                        .get("nodes")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    result["text"] =
+                        json!(acos_protocol::reply::compact_page_text(page_nodes));
+                    result["text_node_count"] = json!(shaped.total);
+                    result["text_next_cursor"] = json!(shaped.next_cursor);
                 }
                 Envelope::pass(
                     &request_id,
@@ -742,7 +796,12 @@ pub fn logs(args: LogsArgs) -> ExitCode {
             "tag": args.tag,
             "min_priority": args.min_priority,
         });
-        if let Some(code) = call_running_daemon("acos_logs", &daemon_args, args.json) {
+        if let Some(code) = call_running_daemon_with(
+            "acos_logs",
+            &daemon_args,
+            args.json,
+            Some(session_logs_text),
+        ) {
             return code;
         }
     }
@@ -803,6 +862,7 @@ pub fn logs(args: LogsArgs) -> ExitCode {
                 "stage_reached": stage_reached,
                 "total": lines.len(),
                 "count": records.len(),
+                "matched": records.len(),
                 "collapsed": collapsed,
                 "filter": {
                     "min_priority": args.min_priority.clone().unwrap_or_else(|| "W".to_string()),
@@ -819,7 +879,30 @@ pub fn logs(args: LogsArgs) -> ExitCode {
         }
         Err(err) => session_error_envelope(&request_id, &err),
     };
-    emit(&envelope, args.json)
+    emit_with_text(&envelope, args.json, Some(session_logs_text))
+}
+
+fn session_logs_text(envelope: &Envelope) -> String {
+    let Some(result) = envelope.result() else {
+        return String::new();
+    };
+    let matched = result
+        .get("matched")
+        .and_then(Value::as_u64)
+        .or_else(|| result.get("count").and_then(Value::as_u64))
+        .unwrap_or(0);
+    let total = result.get("total").and_then(Value::as_u64).unwrap_or(0);
+    let mut out = String::new();
+    if let Some(logs) = result.get("logs").and_then(Value::as_array) {
+        for record in logs {
+            if let Some(line) = record.get("line").and_then(Value::as_str) {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    out.push_str(&format!("{matched} records matched (total {total})\n"));
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -853,6 +936,12 @@ pub struct SessionCmdArgs {
     /// Defaults to `W`; pass `V` for the whole buffer.
     #[arg(long = "min-priority")]
     pub min_priority: Option<String>,
+
+    #[arg(long, value_name = "task|app|data|all", help = "Reset scope (`task` keeps app data; `app`, `data` and `all` clear it).")]
+    pub scope: Option<String>,
+
+    #[arg(long, conflicts_with = "scope", help = "Keep app data (alias for `--scope task`).")]
+    pub keep_data: bool,
 
     /// Emit the standard ACOS JSON envelope instead of a text summary.
     #[arg(long)]
@@ -897,6 +986,9 @@ pub struct SessionObserveArgs {
     /// Compact-screen page cursor.
     #[arg(long, default_value_t = 0)]
     pub cursor: usize,
+    /// Maximum visible compact tree nodes (default 2000).
+    #[arg(long)]
+    pub max_nodes: Option<usize>,
     /// Explicitly request the frame (the default result).
     #[arg(long)]
     pub frame: bool,
@@ -904,7 +996,7 @@ pub struct SessionObserveArgs {
     #[arg(long)]
     pub screenshot: Option<PathBuf>,
     /// P12b: strict/fast settle deadline in milliseconds (default: engine).
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=600000))]
     pub settle_timeout_ms: Option<u64>,
     /// Emit the standard ACOS JSON envelope instead of a text summary.
     #[arg(long)]
@@ -935,7 +1027,7 @@ pub struct SessionTapArgs {
     #[arg(long = "testID")]
     pub test_id: Option<String>,
     /// P12b: strict/fast settle deadline in milliseconds (default: engine).
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=600000))]
     pub settle_timeout_ms: Option<u64>,
     /// Emit the standard ACOS JSON envelope instead of a text summary.
     #[arg(long)]
@@ -951,7 +1043,7 @@ pub struct SessionKeyArgs {
     /// Key code (`4` = BACK, `66` = ENTER) or a name (`back`, `home`, `enter`).
     pub code: String,
     /// P12b: strict/fast settle deadline in milliseconds (default: engine).
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=600000))]
     pub settle_timeout_ms: Option<u64>,
     /// Emit the standard ACOS JSON envelope instead of a text summary.
     #[arg(long)]
@@ -970,7 +1062,7 @@ pub struct SessionTextArgs {
     #[arg(long = "text", value_name = "TEXT")]
     pub text_flag: Option<String>,
     /// P12b: strict/fast settle deadline in milliseconds (default: engine).
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=600000))]
     pub settle_timeout_ms: Option<u64>,
     /// Emit the standard ACOS JSON envelope instead of a text summary.
     #[arg(long)]
@@ -1017,7 +1109,7 @@ pub enum SessionCommand {
     OpenUrl(SessionOpenUrlArgs),
     /// Fulfill (with a host file) or cancel a captured file/photo picker intent.
     PickFile(SessionPickFileArgs),
-    /// Recreate the session's task state (drop the VM).
+    #[command(about = "Reset session state; default scope `task` restarts the guest and keeps app data.")]
     Reset(SessionCmdArgs),
     /// Destroy the session (idempotent).
     Destroy(SessionCmdArgs),
@@ -1121,6 +1213,17 @@ fn session_status(args: SessionCmdArgs) -> ExitCode {
 }
 
 fn session_observe(args: SessionObserveArgs) -> ExitCode {
+    if let Some((message, field)) =
+        observe_flag_conflict(args.frame, args.tree, args.text, args.full)
+    {
+        let envelope = fail(
+            &new_request_id(),
+            ErrorCode::InvalidArgument,
+            message,
+            json!({"field": field}),
+        );
+        return emit(&envelope, args.json);
+    }
     let tool = if args.tree || args.text {
         "acos_observe_tree"
     } else {
@@ -1141,6 +1244,9 @@ fn session_observe(args: SessionObserveArgs) -> ExitCode {
     if tool == "acos_observe_tree" {
         daemon_args["settle_timeout_ms"] = json!(args.settle_timeout_ms);
     }
+    if let Some(max_nodes) = args.max_nodes {
+        daemon_args["max_nodes"] = json!(max_nodes);
+    }
     if let Some(code) = call_ensure_daemon(tool, &daemon_args, args.json) {
         return code;
     }
@@ -1152,6 +1258,7 @@ fn session_observe(args: SessionObserveArgs) -> ExitCode {
         text: args.text,
         full: args.full,
         cursor: args.cursor,
+        max_nodes: args.max_nodes,
         frame: args.frame,
         timeout: 120,
         json: args.json,
@@ -1217,6 +1324,15 @@ fn session_text(args: SessionTextArgs) -> ExitCode {
             return emit(&envelope, args.json);
         }
     };
+    if text.is_empty() {
+        let envelope = fail(
+            &new_request_id(),
+            ErrorCode::InvalidArgument,
+            "`text` must not be empty",
+            json!({"field": "text", "reason": "must not be empty"}),
+        );
+        return emit(&envelope, args.json);
+    }
     let daemon_args = json!({
         "base": daemon_base(&args.session),
         "text": text.clone(),
@@ -1238,7 +1354,12 @@ fn session_logs(args: SessionCmdArgs) -> ExitCode {
         "tag": args.tag,
         "min_priority": args.min_priority,
     });
-    if let Some(code) = call_ensure_daemon("acos_logs", &daemon_args, args.json) {
+    if let Some(code) = call_ensure_daemon_with(
+        "acos_logs",
+        &daemon_args,
+        args.json,
+        Some(session_logs_text),
+    ) {
         return code;
     }
     logs(LogsArgs {
@@ -1512,11 +1633,28 @@ fn session_pick_file(args: SessionPickFileArgs) -> ExitCode {
 }
 
 fn session_reset(args: SessionCmdArgs) -> ExitCode {
-    let daemon_args = json!({"base": daemon_base(&args.resolve_session())});
+    let scope = if args.keep_data {
+        "task".to_string()
+    } else {
+        args.scope.clone().unwrap_or_else(|| "task".to_string())
+    };
+    if !matches!(scope.as_str(), "task" | "app" | "data" | "all") {
+        let envelope = fail(
+            &new_request_id(),
+            ErrorCode::InvalidArgument,
+            format!("reset scope must be one of task, app, data or all (got {scope:?})"),
+            json!({"field": "scope", "value": scope}),
+        );
+        return emit(&envelope, args.json);
+    }
+    let daemon_args = json!({
+        "base": daemon_base(&args.resolve_session()),
+        "scope": scope,
+    });
     if let Some(code) = call_ensure_daemon("acos_reset", &daemon_args, args.json) {
         return code;
     }
-    run_reset(args)
+    run_reset(args, &scope)
 }
 
 fn session_destroy(args: SessionCmdArgs) -> ExitCode {
@@ -1556,7 +1694,7 @@ fn run_status(args: SessionCmdArgs) -> ExitCode {
     emit(&envelope, args.json)
 }
 
-fn run_reset(args: SessionCmdArgs) -> ExitCode {
+fn run_reset(args: SessionCmdArgs, scope: &str) -> ExitCode {
     let request_id = new_request_id();
     let session_id = args.resolve_session();
     let session = start_session(args.timeout);
@@ -1573,7 +1711,7 @@ fn run_reset(args: SessionCmdArgs) -> ExitCode {
         .with_session_id(session_id.clone())
         .with_value_result(json!({
             "session_id": session_id,
-            "scope": "all",
+            "scope": scope,
             "state_reset": true,
             "data_cleared": false,
             "note": "in-process session: the guest VFS and log sink are process-global, so app data is not cleared",
@@ -1769,5 +1907,27 @@ mod tests {
         assert_eq!(payload["mime_type"], "application/pdf");
         assert_eq!(payload["writable"], true);
         assert_eq!(payload["capture_seq"], 5);
+    }
+
+    #[test]
+    fn observe_rejects_full_with_text_and_frame_with_tree() {
+        let frame_tree = observe_flag_conflict(true, true, false, false).expect("frame/tree");
+        assert_eq!(frame_tree.1, "frame");
+        let full_text = observe_flag_conflict(false, true, true, true).expect("full/text");
+        assert_eq!(full_text.1, "full");
+        assert!(full_text.0.contains("--full"));
+        assert!(observe_flag_conflict(false, true, true, false).is_none());
+        assert!(observe_flag_conflict(false, true, false, true).is_none());
+    }
+
+    #[test]
+    fn logs_text_reports_zero_records_when_the_filter_matches_nothing() {
+        let envelope = pass_with(json!({
+            "total": 40,
+            "count": 0,
+            "matched": 0,
+            "logs": [],
+        }));
+        assert_eq!(session_logs_text(&envelope), "0 records matched (total 40)\n");
     }
 }

@@ -252,6 +252,13 @@ it.
 | `data` | clear app data/caches | `data_cleared:true` |
 | `all` | everything the session owns | destroy/recreate semantics |
 
+The CLI `acos session reset` defaults to `task`; the raw daemon `acos_reset`
+keeps the 0.7 compatibility default `all` only when `scope` is omitted. An
+explicit `scope: null` or any non-enum value is `INVALID_ARGUMENT` before token
+rotation or teardown. v0.8.0 migration: clean-state automation must pass
+`--scope all` (or `scope: "all"`). Legacy Flutter/RN sessions accept only `all`;
+the CLI default returns an error naming `--scope all`.
+
 `destroy` is idempotent: destroying an absent session returns
 `destroyed:false, already_absent:true` (or `SESSION_NOT_FOUND` if the engine
 cannot distinguish). After destroy, the session id is invalid everywhere.
@@ -446,7 +453,7 @@ One input action: `tap`, `long_press`, `swipe`, `type`, `key`, `back`, `rotate`,
 Other action shapes:
 
 ```json
-{"kind": "type", "selector": {"id": "input"}, "text": "World", "clear": false}
+{"kind": "type", "text": "World"}
 {"kind": "key", "key": "enter"}
 {"kind": "swipe", "from": {"x": 540, "y": 1800}, "to": {"x": 540, "y": 600}, "duration_ms": 300}
 {"kind": "rotate", "orientation": "landscape"}
@@ -981,8 +988,9 @@ Pass `next_seq` as `since_seq` on the next call. Common errors:
 `acos_launch` — see §8.6.3. The reply also carries the relaunched app's `tree`
 and the `settle` object.
 
-Common errors: `SESSION_NOT_FOUND`, `ISOLATION_UNSATISFIED` (asked to clear data
-on a shared task).
+Common errors: `SESSION_NOT_FOUND`, `INVALID_ARGUMENT` (unknown/unsupported or
+explicit `null` scope), `ISOLATION_UNSATISFIED` (asked to clear data on a shared
+task).
 
 ### 8.10 `profile`
 
@@ -1115,7 +1123,7 @@ A step is a **one-key map**. Valid keys:
 | `set_permission` | `permission`, `state: grant\|deny\|revoke\|reset` |
 | `set_locale` | `locale` (`en-US`, `pt_BR`) |
 | `set_density` | `density_dpi` (72..1000) |
-| `set_theme` | `theme: light\|dark\|system` |
+| `set_theme` | `theme: light\|dark` (ART; live uiMode change across non-finishing activities) or `system` (refused) |
 | `set_time` | `timestamp` (RFC 3339 UTC), optional `timezone` |
 | `call_activity_method` | optional — only debuggable/source-owned builds with an injected hook |
 
@@ -1691,7 +1699,7 @@ succeed. It never means the result is a pass.
 | `RESOURCE_LIMIT` | `yes` | A declared budget (memory/CPU/wall) was exhausted. Raise it explicitly or reduce the workload; report the measured value. |
 | `INVALID_SCENARIO` | `no` | Read every error path in the validation result and fix the YAML. Do not edit the runtime to accept an invalid scenario. |
 | `INVALID_ARGUMENT` | `no` | Fix the named request argument. Read error.details for the field and accepted values. |
-| `UNSAFE_PATH` | `no` | Use a path inside the workspace/artifacts directory. Absolute paths, `..` and symlink escapes are rejected. |
+| `UNSAFE_PATH` | `no` | Use a path inside one of the allowed roots named in `error.details.allowed_roots`. Absolute paths outside them, `..` and symlink escapes are rejected. |
 | `ARTIFACTS_INVALID` | `no` | The artifacts directory contradicts its verdict. Re-run verify; never accept a pass without frame/tree/step evidence. |
 | `RENDER_BAD_HANDLE` | `no` | Do not reuse released render handles; re-observe and retry. |
 | `RENDER_FONT_NOT_FOUND` | `no` | Install/point at a font that supports the required script; rerun rendering. |
@@ -1980,6 +1988,8 @@ time and checks that the matching **capability** is switched on first:
 | `reset` | `reset` | `reset` |
 | `environment` | `set_network`, `set_permission`, `set_locale`, `set_density`, `set_theme`, `set_time` | `configure` |
 
+On the ART backend `environment` is enabled for `set_theme` (`light`/`dark`); the other `EnvironmentChange` steps still return `UNSUPPORTED_BACKEND`. Live theme changes update every non-finishing activity in the process: `android:configChanges="uiMode"` activities receive `onConfigurationChanged`, others are relaunched with state restored. `UiModeManager.setNightMode()` through Binder updates manager and WMS state but does not push a configuration change to already-running activities; drive live delivery through `service_ctl: {module: ui, op: set_theme}` / `acos_service_ctl` or `set_theme`. When `webview` is attached and dark is requested, the verdict carries `webview_css_color_scheme: "unchanged"` and a `fidelity_note` because Chromium `prefers-color-scheme` is not changed.
+
 A method that is not implemented returns `BackendError::Unsupported`; the
 executor turns that into `status: unsupported`, code `UNSUPPORTED_BACKEND`, with
 the exact capability in `error.details.capability` and the backend/step in
@@ -2182,7 +2192,10 @@ thing that makes `observe` a pass:
   written PNG path and byte count. The pixels come from the frame the guest
   actually produced; the CLI does not paint a placeholder.
 * `--tree`/`--text` walk the live framework `View` hierarchy of the session VM
-  (`WindowManagerGlobal` → `ViewRootImpl`/`mViews` → `ViewGroup.getChildAt`) and
+  (`WindowManagerGlobal` → `ViewRootImpl`/`mViews` → `ViewGroup.getChildAt`,
+  skipping a `getChildAt` result whose parent chain does not include that view
+  group, such as a React Native `ReactModalHostView` forwarding its dialog
+  content from another window) and
   return `result.tree` with `nodes` (`id`, `class`, `resource_id`, `text`,
   `content_desc`, `bounds`, `visible_bounds`, `visible`, `enabled`, `focused`,
   `clickable`, `scrollable`, `checked`, `package`, `children`), `result.windows`
@@ -2241,9 +2254,13 @@ lifecycle order is visible). An empty buffer is a valid `pass` with
 ### 18.5 `acos session status|reset|close [--json]`
 
 * `status` → `pass`, `result.{launched,package,apk,stage_reached,published_frames,live}`.
-* `reset` → `pass`, recreates the task state (`state_reset: true`). The
-  in-process guest VFS and log sink are process-global, so `data_cleared` is
-  honestly `false` until the per-session VFS lands.
+* `reset` → `pass`, recreates the task state (`state_reset: true`).
+  `acos session reset` defaults to `--scope task` (app data preserved,
+  `data_cleared:false`); pass `--scope app|data|all` for clean state (v0.8.0
+  migration: existing clean-state automation must use `--scope all`).
+  `--keep-data` is an alias for `--scope task`. The in-process guest VFS and
+  log sink are process-global, so `data_cleared` is honestly `false` until the
+  per-session VFS lands.
 * `close` → `pass`, idempotent (`destroyed: true`, `already_absent: false`).
   The CLI's session is process-local; closing it ends the command.
 

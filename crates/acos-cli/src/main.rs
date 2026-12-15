@@ -813,6 +813,13 @@ fn prepare_reply<T: Serialize>(envelope: &T) -> Value {
         .pointer("/result/cursor")
         .and_then(Value::as_u64)
         .unwrap_or(0) as usize;
+    let max_nodes = Some(
+        value
+            .pointer("/result/max_nodes")
+            .and_then(Value::as_u64)
+            .map(|max| max.max(1) as usize)
+            .unwrap_or(2000),
+    );
     let opts = acos_protocol::reply::TreeShapeOptions {
         cursor,
         full,
@@ -822,10 +829,12 @@ fn prepare_reply<T: Serialize>(envelope: &T) -> Value {
             safe
         })),
         session: Some(session.to_string()),
+        max_nodes,
         ..acos_protocol::reply::TreeShapeOptions::default()
     };
     acos_protocol::reply::shape_result_tree(&mut value, None, &opts);
     acos_protocol::reply::enforce_cap_pretty(&mut value, acos_protocol::reply::MAX_REPLY_BYTES);
+    acos_protocol::reply::strip_internal_reply_markers(&mut value);
     value
 }
 
@@ -998,5 +1007,30 @@ fn print_text(result: &Value) {
         } else {
             println!("  resources: none");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_reply_strips_internal_tree_markers() {
+        let envelope = json!({
+            "ok": true,
+            "status": "pass",
+            "result": {
+                "session_id": "s_cli",
+                "tree_shaped": true,
+                "tree_compact": true,
+                "tree_cursor": 0,
+                "tree_complete": true
+            }
+        });
+        let value = prepare_reply(&envelope);
+        assert!(value.pointer("/result/tree_shaped").is_none());
+        assert!(value.pointer("/result/tree_compact").is_none());
+        assert!(value.pointer("/result/tree_cursor").is_none());
+        assert_eq!(value.pointer("/result/tree_complete"), Some(&json!(true)));
     }
 }

@@ -3,6 +3,7 @@ package dev.acos.fixtures.procb;
 import android.app.Activity;
 import android.app.PendingIntent;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.os.Bundle;
 import android.util.Log;
 import android.view.View;
@@ -75,6 +76,12 @@ public class ProcBActivity extends Activity {
                 + " pid=" + android.os.Process.myPid();
         Log.i(TAG, line);
         status.setText("B\n" + line);
+
+        SharedPreferences prefs = getSharedPreferences("mproc_reset", MODE_PRIVATE);
+        int visits = prefs.getInt("visits", 0) + 1;
+        prefs.edit().putInt("visits", visits).commit();
+        ((TextView) findViewById(R.id.persist)).setText("persist=" + visits);
+        Log.i(TAG, "ACOSPROBE b persist visits=" + visits);
 
         // PROCUID README §7 item 2: this process is the **second** app of the
         // session (its uid is not the primary package's), so a pending intent

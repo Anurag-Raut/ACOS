@@ -271,6 +271,7 @@ pub struct WindowManager {
     pub active_task: Option<i32>,
     pub task_activity: BTreeMap<i32, String>,
     pub focused_task: Option<i32>,
+    pub ui_mode: i32,
 }
 
 impl WindowManager {
@@ -294,6 +295,7 @@ impl WindowManager {
             active_task: None,
             task_activity: BTreeMap::new(),
             focused_task: None,
+            ui_mode: 0x11,
         }
     }
 
@@ -548,7 +550,8 @@ impl WindowManager {
     ) -> Result<RelayoutResult> {
         let display = self.display;
         let task = self.task_for_window(window);
-        let merged = merged_configuration_for_task(&display, task.as_ref());
+        let merged =
+            merged_configuration_for_task_with_ui_mode(&display, task.as_ref(), self.ui_mode);
         let record = self
             .windows
             .get_mut(&window)
@@ -1049,7 +1052,11 @@ impl WindowManager {
     /// `overrideConfig` line.
     #[must_use]
     pub fn merged_configuration(&self) -> MergedConfiguration {
-        reference_merged_configuration(&self.display)
+        reference_merged_configuration_with_ui_mode(&self.display, self.ui_mode)
+    }
+
+    pub fn set_ui_mode(&mut self, ui_mode: i32) {
+        self.ui_mode = ui_mode;
     }
 
     /// `WindowManagerService.addWindowToken(token, TYPE_ACCESSIBILITY_OVERLAY,
@@ -1856,6 +1863,14 @@ pub const REFERENCE_SCREEN_LAYOUT: i32 = screen_layout_for_dp(842, 411);
 /// The `MergedConfiguration` matching the measured `overrideConfig`.
 #[must_use]
 pub fn reference_merged_configuration(display: &DisplaySpec) -> MergedConfiguration {
+    reference_merged_configuration_with_ui_mode(display, 0x11)
+}
+
+#[must_use]
+pub fn reference_merged_configuration_with_ui_mode(
+    display: &DisplaySpec,
+    ui_mode: i32,
+) -> MergedConfiguration {
     let cfg = Configuration {
         font_scale: 1.0,
         mcc: 310,
@@ -1871,7 +1886,7 @@ pub fn reference_merged_configuration(display: &DisplaySpec) -> MergedConfigurat
         orientation: if display.is_landscape() { 2 } else { 1 },
         screen_layout: REFERENCE_SCREEN_LAYOUT, // ldltr nrml long (measured `display.txt`)
         color_mode: 0,                          // HDR_UNDEFINED / sRGB
-        ui_mode: 0x11,                          // UI_MODE_TYPE_NORMAL | NIGHT_NO
+        ui_mode,
         // W7: under `report` the configuration describes the full display,
         // exactly like the device (`sw432dp w432dp h960dp` on the Moto G35 at
         // 400 dpi). `carve` keeps the measured API-34 application-area values
@@ -1944,7 +1959,16 @@ pub fn merged_configuration_for_task(
     display: &DisplaySpec,
     task: Option<&TaskRecord>,
 ) -> MergedConfiguration {
-    let base = reference_merged_configuration(display);
+    merged_configuration_for_task_with_ui_mode(display, task, 0x11)
+}
+
+#[must_use]
+pub fn merged_configuration_for_task_with_ui_mode(
+    display: &DisplaySpec,
+    task: Option<&TaskRecord>,
+    ui_mode: i32,
+) -> MergedConfiguration {
+    let base = reference_merged_configuration_with_ui_mode(display, ui_mode);
     let Some(task) = task.filter(|t| t.is_multi_window()) else {
         return base;
     };
@@ -2027,6 +2051,23 @@ mod tests {
         let half = reference_merged_configuration(&portrait.rotated(2));
         assert_eq!(half.global.orientation, 1);
         assert_eq!(half.global.window_configuration.rotation, 2);
+    }
+
+    #[test]
+    fn dark_ui_mode_reaches_every_merged_configuration_copy() {
+        let display = DisplaySpec::reference_with_insets(InsetsMode::Report);
+        let light = reference_merged_configuration(&display);
+        assert_eq!(light.global.ui_mode, 0x11);
+        let dark = reference_merged_configuration_with_ui_mode(&display, 0x21);
+        assert_eq!(dark.global.ui_mode, 0x21);
+        assert_eq!(dark.override_config.ui_mode, 0x21);
+        assert_eq!(dark.merged.ui_mode, 0x21);
+        let task_dark = merged_configuration_for_task_with_ui_mode(&display, None, 0x21);
+        assert_eq!(task_dark.merged.ui_mode, 0x21);
+        let mut wm = WindowManager::new(display);
+        assert_eq!(wm.merged_configuration().global.ui_mode, 0x11);
+        wm.set_ui_mode(0x21);
+        assert_eq!(wm.merged_configuration().global.ui_mode, 0x21);
     }
 
     #[test]

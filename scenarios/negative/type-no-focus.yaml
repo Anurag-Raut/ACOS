@@ -1,0 +1,22 @@
+# NEGATIVE: typing when no field is focused must fail INPUT_NOT_HANDLED.
+version: 1
+name: negative-type-no-focus
+description: >-
+  Type text on the hello-jni TextView screen, where no view holds focus;
+  every key ack is unhandled, so the step fails INPUT_NOT_HANDLED.
+app: fixtures/build/apps/hello-jni.apk
+engine: art
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+expectation: fail
+expect_error: {code: INPUT_NOT_HANDLED}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.hellojni/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {class: android.widget.TextView}
+      timeout_ms: 5000
+  - type:
+      text: abc

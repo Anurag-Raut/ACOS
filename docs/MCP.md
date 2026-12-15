@@ -181,8 +181,12 @@ Rust VM any more. On the first session tool call the server lazily spawns **its
 own private** `acos serve --engine art` daemon on a socket under
 `$XDG_RUNTIME_DIR/acos/mcp-<pid>-<rand>/session.sock` and forwards every session
 call to it, so the reply carries `engine: "art"`, `fidelity: "art-reference"`
-and the real launch ladder to `first_frame`, and `acos_reset` really restarts
-the guest in a fresh app-data directory (`data_cleared: true`).
+and the real launch ladder to `first_frame`; `acos_reset` honours its scope
+(`task` restarts the guest and preserves app data with `data_cleared:false`;
+`app`/`data`/`all` clear it with `data_cleared:true`). MCP requires an explicit
+scope; the raw daemon treats an omitted scope as `all` (0.7 compatibility) but
+rejects explicit `null` with `INVALID_ARGUMENT`. v0.8.0 migration: clean-state
+automation must use `--scope all` / `scope:"all"`.
 
 That daemon is a child of the server: `PR_SET_PDEATHSIG(SIGTERM)` is set when it
 is spawned, and on MCP stdin EOF/exit the server destroys its sessions, sends
@@ -247,7 +251,11 @@ that daemon is not listening the server falls back to its own private ART
 daemon.
 
 Default session ids are unique per server process (`mcp-<pid>`), so two agents
-sharing one external daemon never address each other's session.
+sharing one external daemon never address each other's session. When a session
+tool omits `session_id` it resolves to the only live session; with two or more
+live sessions it returns `SESSION_NOT_FOUND` (`details.reason=ambiguous_session`)
+listing the live ids, and with none it returns `SESSION_NOT_FOUND`
+(`details.reason=no_live_session`).
 
 ### The `engine` argument
 
@@ -515,7 +523,6 @@ the `docs_tool_table_matches_descriptors` test fails if the docs drift from the
 server.
 
 <!-- ACOS_TOOLS_BEGIN -->
-
 | tool | kind | command | fidelity | required args |
 |---|---|---|---|---|
 | `acos_inspect` | protocol | `inspect` | `static-analysis` | `apk`, `base` |
@@ -546,7 +553,6 @@ server.
 | `acos_services` | server | - | `native-runtime` | `op` |
 | `acos_service_ctl` | server | - | `native-runtime` | `module`, `op` |
 | `acos_annotations` | server | - | `native-runtime` | - |
-
 <!-- ACOS_TOOLS_END -->
 
 Regenerate the block with `cargo run -p acos-mcp --example gen-tools-docs`.
@@ -612,7 +618,11 @@ The server-local tools are served in-process (they never shell out):
 `acos_launch` boots an APK into a session that persists across calls and returns
 the stage ladder plus the **compact screen** by default (counts and visible texts;
 `{"full": true}` returns the previous inline tree, and `tree_path` always names
-the full tree file); `acos_observe_tree`/`acos_tap`/`acos_key`/`acos_text`/`acos_swipe`/`acos_logs`/`acos_status`
+the full tree file); launching the same live session id with the same APK is
+idempotent (`reused_live_session:true`, `relaunch:false`) unless `replace:true`
+restarts the task (`relaunch:true`); `acos_status` reports `launched:false` +
+`reason:"task_finished"` once the last activity is gone;
+`acos_observe_tree`/`acos_tap`/`acos_key`/`acos_text`/`acos_swipe`/`acos_logs`/`acos_status`
 drive it; and `acos_doctor` runs the `acos doctor --json` host preflight (Android
 SDK/build-tools, `android.jar`, JDK, workspace helper, debug keystore,
 boot-classpath cache, host memory) and returns each failing check's `fix`.
@@ -672,6 +682,15 @@ tree-bearing reply is **not** a dump of the hierarchy:
   out-of-range `cursor` keeps the caller's `cursor`, sets
   `cursor_out_of_range: true` and `returned: 0` (`next_cursor` absent), and still
   preserves `tree_path`;
+* `max_nodes` caps the **visible compact nodes after filtering** (so
+  `max_nodes: 1` returns the first visible text/content_desc node, not zero
+  because of structural wrappers), then the result is paged with `cursor`. The
+  reply carries `tree.complete` (`true` only when neither `max_nodes` nor the
+  guest probe omitted nodes) and `tree.truncated_by` (`"max_nodes"`, `"guest"`,
+  or `null`), with the same facts at `result.tree_complete` /
+  `result.tree_truncated_by` and the legacy `truncated` / `tree_truncated`
+  booleans. An incomplete or truncated-to-zero compact tree never proves a node
+  is absent; a complete empty compact tree is a valid canvas/icon-only screen;
 * the **full untruncated tree** is always written to the session's
   `tree/<frame_seq>.json` (even when `max_nodes` caps the inline reply), and the
   reply names the absolute `tree_path` (each fresh `acos_launch` gets its own
@@ -705,12 +724,15 @@ artifacts. `{"all": true}` returns the whole in-memory view (subject to the
   appending `-1`, `-2`, … instead of overwriting if that file already exists on
   the same `frame_seq` (`false` / `"false"` disables capture); a
   **relative** path resolves against the session's artifacts directory (never the
-  daemon's cwd) and an **absolute** path must stay inside it. `..` components, a
-  symlink that leaves the directory and a destination that is the frame artifact
-  itself are refused with `INVALID_ARGUMENT` before anything is created or
-  written — a screenshot can never create directories or overwrite files outside
-  the session. Anything that is not a boolean/boolean-string or such a path (`7`,
-  `""`) is `INVALID_ARGUMENT` — never a silent no-op.
+  daemon's cwd) and an **absolute** path must stay inside that directory, an
+  allowed workspace root (`ACOS_ALLOWED_ROOTS`), or the OS temp directory. A path
+  string writes the PNG there and returns no inline image preview; one level of
+  surrounding literal quotes is stripped (unbalanced quotes are refused). `..`
+  components, a symlink that leaves the allowed roots and a destination that is
+  the frame artifact itself are refused with `INVALID_ARGUMENT` before anything
+  is created or written — a screenshot can never create directories or overwrite
+  files outside the allowed roots. Anything that is not a boolean/boolean-string
+  or such a path (`7`, `""`) is `INVALID_ARGUMENT` — never a silent no-op.
 * The screenshot is always bound to the frame of the tree in the same reply: a
   request that asks for a screenshot makes the tree traversal capture pixels
   itself, so the reply's `screenshot.frame_seq` equals the tree's. A bound tree
@@ -963,9 +985,13 @@ snapshot is in [`results/mcp/tools.md`](../results/mcp/tools.md) and
   `requestId`. The worker kills the child process **and its whole process group**
   and replies with an `INTERNAL` envelope carrying `details.cancelled: true`.
 * **Timeouts and limits.** A request budget (`base.budget.wall_ms`) is a hard
-  wall-clock limit → `TIMEOUT`. The captured-output cap, queue wait and memory
-  budget map to `RESOURCE_LIMIT`. Exceeding `base.budget.memory_mib` when the
-  backend reports peak RSS converts the result to `RESOURCE_LIMIT`.
+  wall-clock limit → `TIMEOUT`. Budget fields (`wall_ms`, `memory_mib`, `cpu_ms`)
+  and `settle_timeout_ms` must be positive integers > 0; `0`, negative and
+  non-integer values are rejected with `INVALID_ARGUMENT` naming the field
+  (`details.field`) before anything launches. The captured-output cap, queue
+  wait and memory budget map to `RESOURCE_LIMIT`. Exceeding
+  `base.budget.memory_mib` when the backend reports peak RSS converts the result
+  to `RESOURCE_LIMIT`.
 * **Concurrency.** At most `ACOS_MCP_MAX_CONCURRENCY` calls run at once;
   additional calls queue up to `ACOS_MCP_QUEUE_TIMEOUT_MS`, then return a
   structured `RESOURCE_LIMIT`.
