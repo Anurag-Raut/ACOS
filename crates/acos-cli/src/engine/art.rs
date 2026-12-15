@@ -3852,8 +3852,10 @@ impl ArtSession {
                 // from the pre-action tree (or explicitly fell back without a
                 // change). That verdict wins so a mid-animation frame is never
                 // reported as a state change the tree did not show.
-                if let Some(changed) = settle_state_changed(&reply) {
-                    visual_change = changed;
+                if self.settle_mode == "fast" {
+                    if let Some(changed) = settle_state_changed(&reply) {
+                        visual_change = changed;
+                    }
                 }
                 let mut input_delivery = delivery(&reply, visual_change);
                 if refreshed_via_followup {
@@ -3899,8 +3901,10 @@ impl ArtSession {
                     let report = self.content_settle_after_input()?;
                     self.last_input_settle = Some(report.clone());
                     self.bound_settle = Some(report.clone());
+                    let changed = state_changed(baseline.as_ref(), self.cached.as_ref());
                     if let Some(input) = self.last_input.as_mut() {
                         input.settle = Some(report);
+                        input.visual_change = changed;
                     }
                 }
                 Ok(())
@@ -6269,10 +6273,13 @@ impl SessionBackend for ArtSession {
     /// case (a caller that asked for content and then captured): a content
     /// record says the *tree* was stable while the pixels may still animate.
     fn capture(&mut self) -> Result<ObservedFrame, BackendError> {
+        let content_requested = self.observation_settle == "content";
         let previous = self.last_frame_seq();
         let observed = self.frame()?;
-        if let Some(error) = content_capture_refusal(self.bound_settle.as_ref()) {
-            return Err(error);
+        if !content_requested {
+            if let Some(error) = content_capture_refusal(self.bound_settle.as_ref()) {
+                return Err(error);
+            }
         }
         if observed.frame_seq() <= previous {
             return Err(stale_frame(previous, observed.frame_seq(), "capture"));
@@ -6417,6 +6424,18 @@ impl SessionBackend for ArtSession {
         // point the policy sends to another window is a real disagreement, not
         // something this layer hides).
         self.tap(x, y)
+    }
+
+    fn long_press(&mut self, x: i32, y: i32, duration_ms: u64) -> Result<(), BackendError> {
+        self.input_command(
+            serde_json::json!({
+                "cmd": "long_press",
+                "x": x,
+                "y": y,
+                "duration_ms": duration_ms.clamp(1, 30_000),
+            }),
+            "input.long_press",
+        )
     }
 
     /// REL3S: one real swipe/scroll gesture through the guest's live input
@@ -7126,6 +7145,10 @@ impl SessionBackend for DeferredArtSession {
 
     fn tap_in_window(&mut self, window: &str, x: i32, y: i32) -> Result<(), BackendError> {
         self.ensure_started()?.tap_in_window(window, x, y)
+    }
+
+    fn long_press(&mut self, x: i32, y: i32, duration_ms: u64) -> Result<(), BackendError> {
+        self.ensure_started()?.long_press(x, y, duration_ms)
     }
 
     fn swipe(
@@ -9048,6 +9071,76 @@ pub(crate) mod tests {
         session.close().expect("clean close");
         std::env::remove_var("ACOS_ART_BIN");
         std::env::remove_var("ACOS_ART_SETTLE_MS");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn noop_content_swipe_compares_before_and_after_frames() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("noop-swipe");
+        let png = dir.join("tiny.png");
+        std::fs::write(&png, super::super::fake::TINY_PNG).unwrap();
+        let script = dir.join("fake-acos-art-swipe.sh");
+        let tree = r#"{"nodes":[{"class":"android.widget.TextView","text":"Counter","bounds":"[0,0][100,100]","visible":true,"window":"main"}]}"#;
+        let mut body = String::new();
+        body.push_str("#!/bin/sh\n");
+        body.push_str("echo '{\"ok\":true,\"cmd\":\"ready\",\"package\":\"dev.test\",\"activity\":\"dev.test/.Main\",\"width\":1080,\"height\":2400,\"density\":420}'\n");
+        body.push_str("seq=0\n");
+        body.push_str("while IFS= read -r line; do\n");
+        body.push_str("  case \"$line\" in\n");
+        body.push_str("    *'\"cmd\":\"tree\"'*)\n");
+        body.push_str("      seq=$((seq+1))\n");
+        body.push_str(&format!(
+            "      printf '{{\"ok\":true,\"cmd\":\"tree\",\"frame_seq\":%s,\"probe_seq\":%s,\"md5\":\"m1\",\"png\":\"{}\",\"settle\":{{\"mode\":\"fast\",\"settled\":true,\"bound\":\"content\"}},\"tree\":{tree}}}\\n' \"$seq\" \"$seq\"\n",
+            png.display()
+        ));
+        body.push_str("      ;;\n");
+        body.push_str("    *'\"cmd\":\"swipe\"'*)\n");
+        body.push_str("      seq=$((seq+1))\n");
+        body.push_str(&format!(
+            "      printf '{{\"ok\":true,\"cmd\":\"swipe\",\"frame_seq\":%s,\"probe_seq\":%s,\"md5\":\"m1\",\"png\":\"{}\",\"gesture\":{{\"seqs\":[1],\"acks\":[{{\"seq\":1,\"handled\":true,\"latency_us\":100}}]}},\"settle\":{{\"mode\":\"fast\",\"settled\":true,\"bound\":\"fast\",\"state_changed\":true}},\"tree\":{tree}}}\\n' \"$seq\" \"$seq\"\n",
+            png.display()
+        ));
+        body.push_str("      ;;\n");
+        body.push_str("    *'\"cmd\":\"close\"'*)\n");
+        body.push_str("      echo '{\"ok\":true,\"cmd\":\"close\"}'\n");
+        body.push_str("      exit 0\n");
+        body.push_str("      ;;\n");
+        body.push_str("    *)\n");
+        body.push_str("      echo '{\"ok\":false,\"code\":\"UNSUPPORTED_ANDROID_API\",\"error\":\"unsupported\"}'\n");
+        body.push_str("      ;;\n");
+        body.push_str("  esac\n");
+        body.push_str("done\n");
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        let _guard = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let mut session = ArtSession::start(&apk, &dir).expect("fake session starts");
+        let _ = session.frame().expect("baseline frame");
+        session.set_settle_mode("content");
+        session.begin_input();
+        session
+            .swipe((100.0, 100.0), (100.0, 200.0), 100, false)
+            .expect("no-op swipe settles");
+        let delivery = session.last_input_delivery().expect("delivery");
+        assert!(delivery.delivered);
+        assert!(
+            !delivery.visual_change,
+            "an unchanged frame and tree is not a state change: {delivery:?}"
+        );
+        assert_eq!(
+            session
+                .last_input_settle()
+                .and_then(|settle| settle.get("mode"))
+                .and_then(serde_json::Value::as_str),
+            Some("content")
+        );
+        let _ = session.close();
+        std::env::remove_var("ACOS_ART_BIN");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

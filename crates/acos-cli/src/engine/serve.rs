@@ -3474,6 +3474,81 @@ fn tap(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError> {
     Ok(result)
 }
 
+fn long_press(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError> {
+    let settle = requested_settle_or(args, session.default_verb_settle())?;
+    session.set_diff_requested(diff_requested(args)?);
+    reject_expect_change_without_pixel_evidence(args)?;
+    reject_expect_change_for_settle(args, settle)?;
+    let duration_ms = match args.get("duration_ms") {
+        None | Some(Value::Null) => 600,
+        Some(Value::Number(number)) => match number.as_u64() {
+            Some(0) | None => {
+                return Err(BackendError::Protocol {
+                    code: ErrorCode::InvalidArgument,
+                    detail: "invalid argument `duration_ms`: must be an integer in 1..=30000"
+                        .to_string(),
+                    hint: Some("Pass a positive hold duration in milliseconds (1..=30000).".to_string()),
+                    details: Some(json!({"field": "duration_ms", "reason": "must be in 1..=30000"})),
+                })
+            }
+            Some(ms) => ms.clamp(1, 30_000),
+        },
+        Some(other) => {
+            return Err(BackendError::Protocol {
+                code: ErrorCode::InvalidArgument,
+                detail: format!("invalid argument `duration_ms`: must be an integer (got {other})"),
+                hint: None,
+                details: Some(json!({"field": "duration_ms", "reason": "must be a positive integer"})),
+            })
+        }
+    };
+    let nested_selector = match args.get("selector") {
+        Some(value) if !value.is_null() => Some(
+            serde_json::from_value::<Selector>(value.clone()).map_err(|error| BackendError::Protocol {
+                code: ErrorCode::InvalidArgument,
+                detail: format!("invalid argument `selector`: {error}"),
+                hint: Some("Pass a selector object with `id`, `text` or `content_desc`.".to_string()),
+                details: Some(json!({"field": "selector", "reason": error.to_string()})),
+            })?,
+        ),
+        _ => None,
+    };
+    let selected = nested_selector
+        .map(|selector| {
+            let describe = args.get("selector").cloned().unwrap_or_else(|| json!({}));
+            (selector, describe)
+        })
+        .or_else(|| args_selector(args));
+    let result = if let Some((selector, describe)) = selected {
+        let tree = session.ensure_bound_tree()?;
+        let target = resolve_input_node_in(&tree, &selector, &describe)?;
+        session.set_settle_mode(settle);
+        session.begin_input();
+        let (x, y) = target.tap_point();
+        session.long_press(x, y, duration_ms)?;
+        let target = acos_protocol::ui::tap_target_json(Some(&describe), Some(&target), Some(&tree), x, y);
+        input_result(session, "long_press", target)
+    } else {
+        let (Some(x), Some(y)) = (
+            args.get("x").and_then(Value::as_i64),
+            args.get("y").and_then(Value::as_i64),
+        ) else {
+            return Err(BackendError::Failed {
+                code: ErrorCode::InvalidArgument,
+                detail: "acos_action long_press needs a selector (`id`, `text`, `content_desc`) or both `x` and `y`".to_string(),
+            });
+        };
+        let tree = session.bound_tree();
+        session.set_settle_mode(settle);
+        session.begin_input();
+        session.long_press(x as i32, y as i32, duration_ms)?;
+        let target = acos_protocol::ui::tap_target_json(None, None, tree.as_ref(), x as i32, y as i32);
+        input_result(session, "long_press", target)
+    };
+    check_expect_change(args, session, &result)?;
+    Ok(result)
+}
+
 /// REL3S: `acos_swipe` / CLI `acos swipe` / `acos scroll` on the ART engine.
 ///
 /// One swipe is a real interpolated `MotionEvent` stream on the live input
@@ -3951,10 +4026,11 @@ fn action(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError>
             type_text(session, &action)
         }
         // REL3S: the generic multi-action path reaches the same real gesture.
+        "long_press" => long_press(session, &action),
         "swipe" | "scroll" => swipe(session, &action),
         other => Err(BackendError::unsupported(
             format!("input.{other}"),
-            "acos_action supports tap, key, type, text, swipe and scroll on the ART engine",
+            "acos_action supports tap, long_press, key, type, text, swipe and scroll on the ART engine",
         )),
     }
 }
@@ -5752,17 +5828,34 @@ fn settle_timeout_envelope(
              is the latest observed state, not a settled one"
         ),
         hint: Some(
-            "Not a pass: `status: timeout` means the action landed but the screen did not settle \
-             within the deadline. Read `settle.reason`; for a screen that animates forever use \
-             `settle: \"content\"` (content-stable) instead of waiting for the pixels to stop, or \
-             raise `settle_timeout_ms`. The delivered facts are kept in `details.delivery`."
+            "The input landed in the app; only the settle wait timed out, so this is not a pass. \
+             Read `details.delivery` (handled, state_changed, first_change_ms, acks) to see what \
+             the input did, call `acos_observe_tree` to re-observe the current screen, or use \
+             `settle: \"content\"` for a screen that animates forever and raise `settle_timeout_ms` \
+             for a slow app."
                 .to_string(),
         ),
-        details: Some(json!({
-            "reason": "settle_timeout",
-            "settle": record,
-            "delivery": delivered,
-        })),
+        details: Some({
+            let first_change_ms = settle
+                .get("first_change_ms")
+                .cloned()
+                .or_else(|| {
+                    delivered
+                        .get("settle")
+                        .and_then(|value| value.get("first_change_ms"))
+                        .cloned()
+                })
+                .unwrap_or(Value::Null);
+            json!({
+                "reason": "settle_timeout",
+                "settle": record,
+                "delivery": delivered,
+                "handled": delivered.get("handled").cloned().unwrap_or(Value::Null),
+                "state_changed": delivered.get("state_changed").cloned().unwrap_or(Value::Null),
+                "first_change_ms": first_change_ms,
+                "acks": delivered.get("acks").cloned().unwrap_or_else(|| json!([])),
+            })
+        }),
     };
     let envelope = art_error(request_id, Some(id), trust, &error);
     envelope.with_value_result(delivered)
@@ -6543,6 +6636,48 @@ mod tests {
             err.to_string().contains("`diff` must be a boolean"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn settle_timeout_envelope_carries_delivery_evidence_and_hint() {
+        let settle = json!({
+            "mode": "strict",
+            "settled": false,
+            "bound": "timeout",
+            "reason": "newer-store",
+            "first_change_ms": 442,
+            "pixels_changed": true
+        });
+        let delivered = json!({
+            "action": "tap",
+            "accepted": true,
+            "handled": true,
+            "state_changed": true,
+            "acks": [{"seq": 1, "handled": true, "latency_us": 5}],
+            "settle": settle
+        });
+        let envelope = settle_timeout_envelope(
+            "req_timeout",
+            "s_timeout",
+            Trust::Trusted,
+            &settle,
+            delivered.clone(),
+        );
+        assert!(!envelope.ok());
+        let error = envelope.error().expect("error");
+        assert_eq!(error.code, ErrorCode::Timeout);
+        let details = error.details.as_ref().expect("details");
+        assert_eq!(details["reason"], "settle_timeout");
+        assert_eq!(details["delivery"]["handled"], true);
+        assert_eq!(details["handled"], true);
+        assert_eq!(details["state_changed"], true);
+        assert_eq!(details["first_change_ms"], 442);
+        assert_eq!(details["acks"][0]["seq"], 1);
+        assert_eq!(envelope.result(), Some(&delivered));
+        let hint = error.hint.as_str();
+        assert!(hint.contains("input landed"), "{hint}");
+        assert!(hint.contains("settle: \"content\""), "{hint}");
+        assert!(hint.contains("acos_observe_tree"), "{hint}");
     }
 
     #[test]
