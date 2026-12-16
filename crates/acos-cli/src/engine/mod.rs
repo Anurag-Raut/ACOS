@@ -1044,7 +1044,15 @@ impl EngineBackend {
     /// a fresh fast traversal of the current tree.
     fn point_for(&mut self, selector: &Selector) -> Result<(String, i32, i32), BackendError> {
         let tree = match self {
-            EngineBackend::Session { session, .. } => session.fresh_input_tree()?,
+            EngineBackend::Session { session, .. } => match session.fresh_input_tree() {
+                Ok(tree) => tree,
+                Err(error)
+                    if session.input_settle_mode() != "content" && is_no_fresh_tree(&error) =>
+                {
+                    session.tree()?
+                }
+                Err(error) => return Err(error),
+            },
             EngineBackend::Native(_) => unreachable!("native path forwards input"),
         };
         let node = match if selector.index.is_some() {
@@ -1761,6 +1769,16 @@ impl Backend for EngineBackend {
 /// The MCP/session path answers a timeout with the latest tree and
 /// `settled:false` so an agent can still see the screen; `verify` must not
 /// assert on that transient state. Keep the guest's settle reason, the
+/// True when a fresh input traversal found no guest sample newer than the last
+/// one: the screen has not changed since that sample, so the bound tree is current.
+fn is_no_fresh_tree(error: &BackendError) -> bool {
+    matches!(
+        error,
+        BackendError::Protocol { details: Some(details), .. }
+            if details.get("art_code").and_then(serde_json::Value::as_str) == Some("NO_FRESH_TREE")
+    )
+}
+
 /// animating flag and the latest frame sequence in the step evidence.
 fn settle_timeout_error(settle: serde_json::Value, context: &str, frame_seq: u64) -> BackendError {
     let reason = settle
