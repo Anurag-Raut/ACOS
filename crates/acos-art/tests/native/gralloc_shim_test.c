@@ -366,6 +366,27 @@ static void case_gralloc0_hw_module(void) {
     uint32_t stride = 0;
     CHECK(alloc9(NULL, 64, 32, 1, 1, 0x933ULL, &nh, &stride, 1ULL, NULL) == 0, "allocate RGBA");
     CHECK(stride == 64, "stride=%u expected 64", stride);
+    int real_fd = handle_fd(nh);
+    CHECK(real_fd >= 0, "handle fd");
+    nh_t *bad_stride = make_handle(64, 32, (uint32_t)-1, 1, 0x933ULL, 1, 0, real_fd);
+    CHECK(bad_stride != NULL, "forged negative-stride handle");
+    CHECK(gralloc0_valid_handle(bad_stride) == 0, "negative stride rejected");
+    CHECK(mod->registerBuffer(mod, bad_stride) == -22, "negative stride register rejected");
+    void *forged_base = NULL;
+    CHECK(mod->lock(mod, bad_stride, 0, 0, 0, 64, 32, &forged_base) == -22,
+          "negative stride lock rejected");
+    free(bad_stride);
+    nh_t *bad_size = make_handle(64, 1024, 64, 1, 0x933ULL, 1, 0, real_fd);
+    CHECK(bad_size != NULL, "forged oversized handle");
+    CHECK(gralloc0_valid_handle(bad_size) == 0, "oversized handle rejected");
+    CHECK(mod->registerBuffer(mod, bad_size) == -22, "oversized register rejected");
+    CHECK(mod->lock(mod, bad_size, 0, 0, 0, 64, 1024, &forged_base) == -22,
+          "oversized lock rejected");
+    free(bad_size);
+    nh_t *overflow = make_handle(INT_MAX, INT_MAX, INT_MAX, 1, 0x933ULL, 1, 0, real_fd);
+    CHECK(overflow != NULL, "forged overflow handle");
+    CHECK(gralloc0_valid_handle(overflow) == 0, "overflow handle rejected");
+    free(overflow);
     CHECK(mod->registerBuffer(mod, nh) == 0, "registerBuffer");
     CHECK(mod->validateBufferSize(mod, nh, 64, 32, 1, 0x933ULL, 64) == 0, "validateBufferSize");
     CHECK(mod->validateBufferSize(mod, nh, 63, 32, 1, 0x933ULL, 64) == -22,
