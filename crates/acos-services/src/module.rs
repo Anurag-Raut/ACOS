@@ -1171,6 +1171,14 @@ pub const TOMBSTONES: &[Tombstone] = &[
         evidence: "SystemServiceRegistry.java:1426-1436 getServiceOrThrow; null already throws at getSystemService",
     },
     Tombstone {
+        name: "batteryproperties",
+        descriptor: "android.os.IBatteryPropertiesRegistrar",
+        module: "system.battery",
+        reason: "no battery hardware",
+        reaction: AospReaction::OffNode,
+        evidence: "SystemServiceRegistry resolves batteryproperties and BatteryManager queries the BatteryPropertiesRegistrar; a device without a battery HAL publishes batteryproperties and reports unsupported properties (status -22, BatteryManager getIntProperty/getLongProperty MIN_VALUE); system.battery off node serves that no-hardware state",
+    },
+    Tombstone {
         name: "fingerprint",
         descriptor: "android.hardware.fingerprint.IFingerprintService",
         module: "hw.biometric",
@@ -1709,8 +1717,12 @@ impl ModuleRegistry {
                         // A feature the module promises but cannot publish would
                         // make `hasSystemFeature` disagree with the attached
                         // set; roll the attach back rather than lie.
-                        self.entries[index].module.detach(host)?;
+                        let detach_result = self.entries[index].module.detach(host);
                         host.end_scope(scope);
+                        self.install_tombstones(host);
+                        if let Err(detach_error) = detach_result {
+                            return Err(detach_error);
+                        }
                         return Err(error);
                     }
                 }
@@ -1723,6 +1735,7 @@ impl ModuleRegistry {
             }
             Err(error) => {
                 host.end_scope(scope);
+                self.install_tombstones(host);
                 Err(error)
             }
         }
@@ -2247,9 +2260,11 @@ impl ModuleRegistry {
         );
         out.push_str(
             "At launch the session also auto-attaches `system.permissions` (`real`) when \
-             the APK manifest declares a dangerous permission and `webview` (`real`) when \
+             the APK manifest declares a dangerous permission, `webview` (`real`) when \
              the manifest declares `android.software.webview` or its DEX references \
-             `android.webkit.WebView`; an explicit `services` spec for that module \
+             `android.webkit.WebView`, and `accessibility` (`real`, `config: \
+             {introspection: true}`) when the APK bundles `lib/x86_64/libflutter.so` \
+             (Flutter semantics); an explicit `services` spec for that module \
              (including `off`) always wins. The launch reply's `modules[]` row carries \
              `auto` with the reason (for example `manifest declares \
              android.permission.CAMERA`), and `off` hardware modules answer Android's \
@@ -2389,10 +2404,12 @@ impl ModuleRegistry {
              \"missing\" path and every reply says so. `stub` and `scripted` answers are \
              never a real implementation and a verdict that relies on them says so. \
              Launch auto-attaches `system.permissions` (`real`) for an APK manifest that \
-             declares a dangerous permission and `webview` (`real`) for a manifest feature \
-             `android.software.webview` or DEX reference to `android.webkit.WebView`; an \
-             explicit `services` spec (including `off`) always wins, and the launch reply's \
-             `modules[]` row reports `auto` with the reason.\n\n",
+             declares a dangerous permission, `webview` (`real`) for a manifest feature \
+             `android.software.webview` or DEX reference to `android.webkit.WebView`, and \
+             `accessibility` (`real`, `config: {introspection: true}`) for an APK bundling \
+             `lib/x86_64/libflutter.so`; an explicit `services` spec (including `off`) \
+             always wins, and the launch reply's `modules[]` row reports `auto` with the \
+             reason.\n\n",
         );
         out.push_str("| module | profiles | attach | RAM | what it provides |\n");
         out.push_str("|---|---|---|---|---|\n");

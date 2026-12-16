@@ -1203,15 +1203,19 @@ frame), so a `bounds` claim — an assertion's own `bounds` **or**
   does not stop app-driven loops (RN `Animated`, custom update-listener
   animators); those still need `settle: content`. Do not use it when the test is
   about animation/transition/ripple behaviour.
-* **Target resolution is always fresh.** For every settle mode, a selector tap,
-  `long_press`, `type` or `key` resolves its point on one fresh fast traversal
-  of the current tree before acting (never the previous step's cached bounds),
-  then applies the post-action settle rule you requested. The reply's
-  `timing.input` (or input timing) records `resolve_kind` (`fresh-fast` in
-  verify and scenario steps, `bound-cache` on the MCP session selector path),
-  `resolve_ms` and `resolve_age_ms` (age of the resolved tree sample when the
-  input began), alongside `guest_command_ms`, `absorb_ms`, `input_ack_ms` and
-  `settle_estimate_ms`.
+* **Target resolution is fresh for selector-based inputs.** Selector taps
+  (including exact-text `tap: {text: ...}`) and `long_press` resolve their point
+  on one fresh fast traversal of the current tree before acting (never the
+  previous step's cached bounds), then apply the post-action settle rule you
+  requested. If that traversal returns `NO_FRESH_TREE` under `settle: strict`
+  or `settle: fast`, the target falls back to the session's bound tree
+  (`resolve_kind: "bound-cache"`); under `settle: content` the error is returned.
+  `type` and `key` inputs have no point selector (keys go to the focused window,
+  text goes through the IME), and a plain `swipe` uses explicit points. The
+  reply's `timing.input` (or input timing) records `resolve_kind`
+  (`fresh-fast` or `bound-cache`), `resolve_ms` and `resolve_age_ms` (age of the
+  resolved tree sample when the input began), alongside `guest_command_ms`,
+  `absorb_ms`, `input_ack_ms` and `settle_estimate_ms`.
 
 **Assertions and `timeout_ms`.** `assert_text`, `assert_visible`,
 `assert_not_visible` and `assert_state` honour `timeout_ms`: with it they poll
@@ -1826,26 +1830,33 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
 * **Service modules are opt-in and honest.** A session attaches `core` (the
   service table every app needs) plus whatever `services:`/`--service` names.
   Launch auto-attaches `system.permissions` (`real`) when the APK manifest
-  declares a dangerous permission and `webview` (`real`) when the manifest
-  declares `android.software.webview` or its DEX references WebView; an
-  explicit `services` entry for that module (including `off`) always wins, and
-  the launch reply's `modules[]` row carries `auto` with the reason. Off
+  declares a dangerous permission, `webview` (`real`) when the manifest
+  declares `android.software.webview` or its DEX references WebView, and
+  `accessibility` (`real`, `config: {introspection: true}`) when the APK
+  bundles `lib/x86_64/libflutter.so` (Flutter semantics); an explicit
+  `services` entry for that module (including `off`) always wins, and the
+  launch reply's `modules[]` row carries `auto` with the reason. Off
   hardware modules answer like a stock phone without the hardware (off nodes:
   no biometric hardware, empty USB/MIDI device lists, no camera); other names
   a module does not serve are either a tombstone that answers
   `UNSUPPORTED_ANDROID_API` naming the module and the attach call, or Android's
   real missing path (`null`) where AOSP builds working behaviour out of it — see
-  With the `network` module off the session is an airplane-mode device: apps
-  holding `INTERNET` get a private netns with only `lo` up (127.0.0.1/::1,
-  `localhost` and `InetAddress.getLocalHost` work; non-loopback connects fail
-  with `ENETUNREACH` and DNS with `UnknownHostException`; the host's loopback is
-  unreachable), while apps without `INTERNET` get seccomp `EACCES`. With
-  `system.battery` off, `batteryproperties` is an off node answering AOSP's
-  unsupported-property status `-22` (`BatteryManager.getIntProperty`/
-  `getLongProperty` return `MIN_VALUE`) and no sticky `ACTION_BATTERY_CHANGED`
-  is published. WebView zoom: `setSupportZoom`/`setBuiltInZoomControls` are
-  honoured via CDP page-scale pinch; `setDisplayZoomControls(true)` is refused
-  with `UnsupportedOperationException` (no on-screen zoom controls).
+  [`../MODULES.md`](../MODULES.md). With the `network` module off the session is
+  an airplane-mode device: apps holding `INTERNET` get a private netns with only
+  `lo` up (127.0.0.1/::1, `localhost` and `InetAddress.getLocalHost` work;
+  non-loopback connects fail with `ENETUNREACH` and DNS with
+  `UnknownHostException`; the host's loopback is unreachable), while apps
+  without `INTERNET` get seccomp `EACCES`. Under the opt-in persistent Host
+  Zygote (`zygote_app`), the shared mount namespace cannot apply a per-app
+  seccomp override, so the default deny blob stays mounted: an offline-session
+  app holding `INTERNET` gets `EACCES` instead of the private netns (the
+  pre-W8 behaviour). With `system.battery` off, `batteryproperties` is an off
+  node answering AOSP's unsupported-property status `-22`
+  (`BatteryManager.getIntProperty`/`getLongProperty` return `MIN_VALUE`) and no
+  sticky `ACTION_BATTERY_CHANGED` is published. WebView zoom:
+  `setSupportZoom`/`setBuiltInZoomControls` are honoured via CDP page-scale
+  pinch; `setDisplayZoomControls(true)` is refused with
+  `UnsupportedOperationException` (no on-screen zoom controls).
   A `real` module's declared system APK missing from
   the host refuses launch with `SYSTEM_APK_MISSING` naming the module, package,
   file and staging command. A module at `stub`/`scripted` is a documented
