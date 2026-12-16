@@ -110,11 +110,11 @@ def host_ok(h):
 
 
 # ---------------------------------------------------------------- /proc helpers
-def anon_shmem_mib(pid):
+def anon_shmem_mib(pid, proc_root="/proc"):
     """RssAnon + RssShmem of one process in MiB (same type as the cgroup column)."""
     try:
         anon = shmem = None
-        for line in Path("/proc/%d/status" % int(pid)).read_text().splitlines():
+        for line in (Path(proc_root) / str(int(pid)) / "status").read_text().splitlines():
             if line.startswith("RssAnon:"):
                 anon = int(line.split()[1]) / 1024.0
             elif line.startswith("RssShmem:"):
@@ -184,37 +184,37 @@ def _environ_has(pid, needle):
 
 
 
-def ppid_map():
+def ppid_map(proc_root="/proc"):
     """parent -> [child pid] (for descendant walks)."""
     out = {}
-    for name in os.listdir("/proc"):
+    for name in os.listdir(proc_root):
         if not name.isdigit():
             continue
         try:
-            stat = Path("/proc/%s/stat" % name).read_text()
+            stat = (Path(proc_root) / name / "stat").read_text()
             out.setdefault(int(stat.rsplit(")", 1)[1].split()[1]), []).append(int(name))
         except (OSError, ValueError, IndexError):
             continue
     return out
 
 
-def parent_map():
+def parent_map(proc_root="/proc"):
     """child pid -> parent pid, the shape benchlib.descendant_cgroups expects."""
     out = {}
-    for name in os.listdir("/proc"):
+    for name in os.listdir(proc_root):
         if not name.isdigit():
             continue
         try:
-            stat = Path("/proc/%s/stat" % name).read_text()
+            stat = (Path(proc_root) / name / "stat").read_text()
             out[int(name)] = int(stat.rsplit(")", 1)[1].split()[1])
         except (OSError, ValueError, IndexError):
             continue
     return out
 
 
-def descendants(root_pid):
+def descendants(root_pid, proc_root="/proc"):
     out, stack = set(), [int(root_pid)]
-    pm = ppid_map()
+    pm = ppid_map(proc_root)
     while stack:
         pid = stack.pop()
         if pid in out:
@@ -243,25 +243,64 @@ class WarmSampler(threading.Thread):
     at settle time by the caller from the pid sets it recorded at launch.
     """
 
-    def __init__(self, job, sampler_pid, interval=0.1):
+    def __init__(self, job, sampler_pid, interval=0.1, exclude_root=None,
+                 proc_root="/proc", cgroup_root="/sys/fs/cgroup"):
         super().__init__(daemon=True)
         self.job = Path(job)
         self.sampler_pid = int(sampler_pid)
         self.interval = float(interval)
+        self.exclude_root = int(exclude_root) if exclude_root is not None else None
+        self.proc_root = Path(proc_root)
+        self.cgroup_root = Path(cgroup_root)
         self.stop_event = threading.Event()
         self.samples = []
         self.extras = []
+        self.harness_pids = [self.sampler_pid]
         self.errors = []
         self.ticks = 0
 
+    def _product_pids(self):
+        if self.exclude_root is None:
+            return set()
+        return descendants(self.exclude_root, self.proc_root)
+
+    def discover_harness(self):
+        if self.exclude_root is None:
+            self.harness_pids = [self.sampler_pid]
+            return
+        product = self._product_pids()
+        found = []
+        for name in os.listdir(self.proc_root):
+            if not name.isdigit():
+                continue
+            pid = int(name)
+            if pid in product:
+                continue
+            try:
+                cg = benchlib.cgroup_path(pid, proc_root=self.proc_root,
+                                          cgroup_root=self.cgroup_root)
+            except (OSError, ValueError):
+                continue
+            if cg is not None and Path(cg) == self.job:
+                found.append(pid)
+        if self.sampler_pid not in found:
+            found.append(self.sampler_pid)
+        self.harness_pids = sorted(set(found))
+
     def discover(self):
         try:
-            found = benchlib.descendant_cgroups(os.getpid(), self.job,
-                                                ppid_map=parent_map())
+            found = benchlib.descendant_cgroups(
+                os.getpid(), self.job, proc_root=self.proc_root,
+                cgroup_root=self.cgroup_root,
+                ppid_map=parent_map(self.proc_root))
         except (OSError, ValueError) as exc:
             self.errors.append(str(exc))
             found = set()
         self.extras = sorted(str(c) for c in found)
+        try:
+            self.discover_harness()
+        except (OSError, ValueError) as exc:
+            self.errors.append(str(exc))
 
     def sample_once(self):
         self.ticks += 1
@@ -273,7 +312,9 @@ class WarmSampler(threading.Thread):
             m, _c = cgroup_anon_shmem(cg)
             if m is not None:
                 extra[cg] = m
-        sampler = anon_shmem_mib(self.sampler_pid) or 0.0
+        sampler = anon_shmem_mib(self.sampler_pid, self.proc_root) or 0.0
+        harness = sum(anon_shmem_mib(pid, self.proc_root) or 0.0
+                      for pid in self.harness_pids)
         gross = (job_mib or 0.0) + sum(extra.values())
         self.samples.append({
             "t": time.time(),
@@ -282,7 +323,9 @@ class WarmSampler(threading.Thread):
             "job_memory_current_mib": job_cur,
             "extra_cgroups": extra,
             "sampler_mib": sampler,
-            "net_anon_shmem_mib": round(gross - sampler, 3),
+            "harness_mib": round(harness, 3),
+            "harness_pids": list(self.harness_pids),
+            "net_anon_shmem_mib": round(gross - harness, 3),
         })
         return self.samples[-1]
 
