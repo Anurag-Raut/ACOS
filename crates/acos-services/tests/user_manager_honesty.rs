@@ -41,4 +41,13 @@ fn unknown_user_is_not_reported_unlocked() {
         .call(IFACE, &method("isUserUnlocked"), &[Value::Int(0)])
         .expect("isUserUnlocked must answer");
     assert_eq!(out0.reply.first(), Some(&Value::Bool(true)));
+
+    let profile = svc
+        .call(IFACE, &method("getProfileType"), &[Value::Int(0)])
+        .expect("getProfileType must answer");
+    assert_eq!(profile.reply.first(), Some(&Value::Str(Some(String::new()))));
+    let unknown = svc
+        .call(IFACE, &method("getProfileType"), &[Value::Int(99)])
+        .expect("getProfileType must answer");
+    assert_eq!(unknown.reply.first(), Some(&Value::Str(None)));
 }

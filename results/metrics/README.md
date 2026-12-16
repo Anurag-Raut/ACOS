@@ -20,7 +20,7 @@ Per-release snapshots: [`v0.3.0`](v0.3.0.md) · [`v0.4.0`](v0.4.0.md) · [`v0.4.
 
 | # | Metric | Stock emulator (measured, 2026-12-09) | ACOS (measured, `main` `c5baf3c9d`) |
 |---:|---|---:|---:|
-| 1 | Cold boot → first app frame | 13880.7 ms (`REPORT.md` §5.1) | 4132.80 ms (`m3_cold_start_ms`, noisy cold phase; `REPORT.md` §3.2) |
+| 1 | First start on a host (boot image built) → first app frame | 13880.7 ms (`REPORT.md` §5.1) | 4132.80 ms (`m3_cold_start_ms`, noisy cold phase; `REPORT.md` §3.2) |
 | 2 | Warm launch → settled tree (strict) / fast settle | 4736.7 ms / no fast-settle route (`REPORT.md` §5.1) | 301.19 ms / 157.24 ms (`REPORT.md` §3.1–3.2) |
 | 3 | Install → APK ready | 1158.2 ms (`adb install`, first install; `REPORT.md` §5.1) | 10.0 ms (`m9_apk_ready_ms`, 10 ms granularity, `n=5`; cold scratch 3640 ms; `REPORT.md` §3.2) |
 | 4 | Tap → settled, counter (strict / fast) | 1931.7 ms / — (`REPORT.md` §5.1) | 477.80 ms / 25.22 ms (`REPORT.md` §3.1–3.2) |
@@ -45,7 +45,8 @@ verified).
 
 | Metric | [v0.3.0](v0.3.0.md) | [v0.4.0](v0.4.0.md) | [v0.4.1](v0.4.1.md) | [v0.6.3](v0.6.3.md) | [v0.6.4](v0.6.4.md) | [v0.7.0](v0.7.0.md)¹¹ | [v0.8.0](v0.8.0.md)¹⁵ | main `c5baf3c9d` (2026-12-09, unreleased)⁵ | [v0.8.1](v0.8.1.md) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Cold start `m3` (ms) | 4148.25 | 4087.76 | 4079.06 | inh. | inh. | inh.¹¹ | inh.¹⁵ | 4132.80 | 4011.3 |
+| Cold start first host `m3` (ms) | 4148.25 | 4087.76 | 4079.06 | inh. | inh. | inh.¹¹ | inh.¹⁵ | 4132.80 | 4011.3 |
+| Cold start cached boot `m3_cached` (ms) | not measured | not measured | not measured | not measured | not measured | not measured | not measured | not measured | not measured |
 | Warm launch strict / fast (ms) | 288.4¹ / 143.59 | 287.33 / 148.50 | 300.61 / 147.48 | inh. | inh. | inh.¹¹ | inh.¹⁵ | 301.19 / 157.24 | 302.81 / 149.28 |
 | Install → APK ready (ms) | 10.0 | 0.0 | 10.0 | inh. | inh. | inh.¹¹ | inh.¹⁵ | 10.0 | 10.00 |
 | Tap counter strict / fast (ms) | 949.2¹ / 24.93 | 953.78 / 24.76 | 947.50 / 24.80 | inh. | inh. | inh.¹¹ | inh.¹⁵ | 477.80¹⁰ / 25.22 | 484.01 / 49.77 |
@@ -86,6 +87,12 @@ verified).
 19. `v0.8.1` (`release/0.8.1` off `fbf4ae705`, [`v0.8.1.md`](v0.8.1.md), baseline [`tools/bench/baselines/v0.8.1.json`](../../tools/bench/baselines/v0.8.1.json)): **all 73 metrics freshly measured** by `tools/bench/metrics.sh --tier release` on an idle host (`loadavg1=0.69`, `54.86 GiB` free RAM; **zero `inh.` cells**). First frozen, **`gate_eligible=true`** M11 measurement (`run-suite.sh --frozen --rounds 3 --concurrency 10`): `281.26` median / `282.19` mean tasks/GiB-min (`round_spread_pct: 1.74%`, `66/66` distinct scopes, `0` false pass, `workload_sha256: 0972d152...`). Self-comparison via `tools/bench/metrics_compare.py` returned `PASS` (`73/73` PASS, exit 0). Emulator gate not re-run.
 20. `git ls-tree -r --name-only HEAD scenarios | grep -c '\.yaml$'` = 376 at `v0.8.1` (`fbf4ae705`).
 21. Workability Tier 1 (`tools/verify/workability.sh --tier 1 --profile release --no-build`): **46/46 items PASS** (`28` passed including 18 curated positive scenarios, `mcp:full` 25-tool sweep, `smoke:system-apps`, protocol/doc/layout/silent-skip/status checks + `18` pinned negative twins `FAIL(pinned)`, `0` failed, `0` false pass, `0` expectation mismatches); Tier 0 **7/7 PASS**. Local evidence in `.cache/verify/`.
+
+Cold start metrics: `m3_cold_start_ms` is the first start on a host (boot image built): fresh session
+scratch including boot-image `dex2oat`, page cache evicted per rep. `m3_cold_start_cached_boot_ms`
+is a fresh session scratch with an already-built persistent boot-image cache
+(`ACOS_BOOT_IMAGE_CACHE`), page cache evicted per rep. Older releases did not measure the cached-boot
+variant and are labelled `not measured`.
 
 ## Release checklist
 
