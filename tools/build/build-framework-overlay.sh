@@ -44,7 +44,7 @@ if jar_dex_has "$OVERLAY_VERSION"; then
     ALREADY_APPLIED=1
 elif jar_dex_has 'Landroid/graphics/HardwareBitmapOverlay;'; then
     echo "build-framework-overlay: $IN_JAR carries an older framework overlay; restore the stock framework.jar (tools/fetch/art-sysroot.sh) and run again" >&2
-    exit 1
+    exit 3
 fi
 OUT_DIR="$(dirname "$OUT_JAR")"
 if [ "$ALREADY_APPLIED" = 1 ]; then

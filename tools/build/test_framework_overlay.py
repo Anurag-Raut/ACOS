@@ -69,7 +69,7 @@ class FrameworkOverlayTest(unittest.TestCase):
                 text=True,
                 capture_output=True,
             )
-            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.returncode, 3)
             self.assertIn("older framework overlay", result.stderr)
             self.assertFalse(dst.exists())
 
