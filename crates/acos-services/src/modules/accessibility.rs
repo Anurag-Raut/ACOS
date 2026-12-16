@@ -180,6 +180,9 @@ impl Module for AccessibilityModule {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.enable_services(&services)?;
+            if let Some(introspection) = config.get("introspection").and_then(Value::as_bool) {
+                state.introspection = introspection;
+            }
             if let Some(touch) = config.get("touch_exploration").and_then(Value::as_bool) {
                 if let Some(settings) = &state.settings {
                     settings
@@ -200,10 +203,11 @@ impl Module for AccessibilityModule {
 
     fn detach(&mut self, _host: &mut ServiceHost) -> Result<()> {
         if let Some(state) = &self.state {
-            state
+            let mut state = state
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .disable();
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.disable();
+            state.introspection = false;
         }
         self.state = None;
         self.profile = Profile::Off;
@@ -505,6 +509,30 @@ mod tests {
         let details = report.details.expect("details");
         assert_eq!(details["enabled"], false);
         assert_eq!(details["service_bound"], false);
+    }
+
+    #[test]
+    fn config_introspection_enables_flags_without_a_service() {
+        let mut host = host_with_a11y();
+        let mut registry = ModuleRegistry::standard();
+        registry.attach_session(&mut host, &[]).expect("core");
+        let flags = a11y_state(&mut host)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .flags();
+        assert_eq!(flags, 0);
+        registry
+            .attach_session(
+                &mut host,
+                &[ModuleSpec::parse("accessibility:real,{\"introspection\":true}").expect("spec")],
+            )
+            .expect("attach");
+        let state = a11y_state(&mut host);
+        let state = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(!state.enabled);
+        assert_eq!(state.flags(), 1);
     }
 
     #[test]

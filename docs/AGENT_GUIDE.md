@@ -1286,14 +1286,25 @@ On a placeholder frame (window exists, app content never mounted) the answer is
 ### Accessibility services and overlays (`accessibility`)
 
 The `accessibility` module is `off` by default and costs nothing then: the app's
-`AccessibilityManager.isEnabled()` is false, so apps send no accessibility events
-and register no interaction connection. Attach it (`real`, `hot`) and **enable**
-a service, which is what the Settings switch does (a `Settings.Secure` write, not
-the consent screen), and the module binds it like `AccessibilityManagerService`:
-the service's `onServiceConnected` runs in the app, and it may live in **any
-installed package**. A service whose package has no process gets one from the
-bind alone (a service process, no activity), so a service in an `extra_apks`
-package reading the app under test is the normal two-package case.
+`AccessibilityManager.isEnabled()` is false (enabled bit 0 of
+`IAccessibilityManager.addClient`'s state word), so apps send no accessibility
+events and register no interaction connection. It is true exactly when an
+accessibility service is enabled (service enabled below or an `accessibility`
+spec with a non-empty `enable` list), when a session explicitly attaches it
+with `config: {introspection: true}`, or on a Flutter app: an APK that bundles
+`lib/x86_64/libflutter.so` auto-attaches `accessibility` (`real`,
+`config: {introspection: true}`) at launch so Flutter's `AccessibilityBridge`
+publishes semantics under UiAutomation-style introspection; the launch reply's
+`modules[]` row carries `auto: "APK bundles lib/x86_64/libflutter.so"` and
+`details` with `enabled: false` (no service is bound). That bit does not change
+`Settings.Secure.ACCESSIBILITY_ENABLED` (still `"0"` by default). Attach the
+module (`real`, `hot`) and **enable** a service, which is what the Settings
+switch does (a `Settings.Secure` write, not the consent screen), and the module
+binds it like `AccessibilityManagerService`: the service's `onServiceConnected`
+runs in the app, and it may live in **any installed package**. A service whose
+package has no process gets one from the bind alone (a service process, no
+activity), so a service in an `extra_apks` package reading the app under test is
+the normal two-package case.
 
 ```
 services: [{id: accessibility, profile: real, config: {enable: []}}]
@@ -1721,7 +1732,7 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   |---|---|---|---|
   | Framework Views (Java/Kotlin native) | supported | supported | The reference path: real ART, real `View` tree, real frames. |
   | React Native | **supported** (real ART via the MCP session tools, since v0.2.0) | **supported** (real ART, since v0.2.0) | Verified end-to-end on a React Native release APK: launch ladder, tree, taps and `acos_verify` pass with `fidelity: art-reference`. The tree is the framework `View` hierarchy the RN host creates, not a JS component tree. |
-  | Flutter | **supported** (real ART via the MCP session tools, since v0.9.0) | **supported** (real ART, since v0.9.0) | Real Flutter apps render pixels on ART through the legacy gralloc0 shim and AIDL display replies. Flutter semantics text appears in the tree when the app's `AccessibilityBridge` is active (the session enables introspection); widgets the app does not expose as semantics remain absent from the tree. |
+  | Flutter | **supported** (real ART via the MCP session tools, since v0.9.0) | **supported** (real ART, since v0.9.0) | Real Flutter apps render pixels on ART through the legacy gralloc0 shim and AIDL display replies. Flutter semantics text appears in the tree when the app's `AccessibilityBridge` is active (an APK bundling `lib/x86_64/libflutter.so` auto-attaches `accessibility` with `introspection: true`, making `AccessibilityManager.isEnabled()` true); widgets the app does not expose as semantics remain absent from the tree. |
 
 * **`reset` is host-side**: it stops the guest and starts the same APK again in
   a fresh process. `scope: task` preserves app data (`data_cleared:false`);
