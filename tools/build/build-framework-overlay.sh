@@ -80,25 +80,39 @@ javac --release 11 -encoding UTF-8 -cp "$ANDROID_JAR" -d "$HELPER_CLASSES" \
 javac --release 11 -encoding UTF-8 -cp "$PATCP" -d "$PATCHER_CLASSES" \
     "$ROOT/tools/build/framework-overlay/PatchFramework.java"
 
-unzip -q -p "$IN_JAR" classes.dex > "$EXTRACT/classes.dex"
-PATCHED_DEX="$WORK/classes.dex"
+PATCHED_DIR="$WORK/patched"
 TMP_JAR="$(mktemp "$OUT_DIR/.framework-overlay.XXXXXX")"
-rm -f "$PATCHED_DEX"
+rm -rf "$PATCHED_DIR"
+mkdir -p "$PATCHED_DIR"
 cleanup() {
-    rm -f "$PATCHED_DEX" "$TMP_JAR"
+    rm -rf "$PATCHED_DIR" "$TMP_JAR"
 }
 trap cleanup EXIT
 
-java -cp "$PATCHER_CLASSES:$PATCP" \
-    PatchFramework "$EXTRACT/classes.dex" "$HELPER_DEX/classes.dex" "$PATCHED_DEX"
+for dex_name in $(python3 - "$IN_JAR" <<'PY'
+import re, sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "r") as z:
+    for name in z.namelist():
+        if re.fullmatch(r"classes\d*\.dex", name):
+            print(name)
+PY
+); do
+    unzip -q -p "$IN_JAR" "$dex_name" > "$EXTRACT/$dex_name"
+    if [ "$dex_name" = "classes.dex" ] \
+        || grep -aq "Landroid/view/ViewRootImpl;" "$EXTRACT/$dex_name" \
+        || grep -aq "Landroid/graphics/Bitmap;" "$EXTRACT/$dex_name"; then
+        java -cp "$PATCHER_CLASSES:$PATCP" \
+            PatchFramework "$EXTRACT/$dex_name" "$HELPER_DEX/classes.dex" "$PATCHED_DIR/$dex_name"
+    fi
+done
 
-python3 - "$IN_JAR" "$PATCHED_DEX" "$TMP_JAR" <<'PY'
-import sys, zipfile
-src_jar, new_dex, out_jar = sys.argv[1:4]
-new_dex_bytes = open(new_dex, "rb").read()
+python3 - "$IN_JAR" "$PATCHED_DIR" "$TMP_JAR" <<'PY'
+import os, sys, zipfile
+src_jar, patched_dir, out_jar = sys.argv[1:4]
 with zipfile.ZipFile(src_jar, "r") as zin:
     entries = {info.filename: (zin.read(info.filename), info.compress_type) for info in zin.infolist()}
-entries["classes.dex"] = (new_dex_bytes, zipfile.ZIP_DEFLATED)
+for name in os.listdir(patched_dir):
+    entries[name] = (open(os.path.join(patched_dir, name), "rb").read(), zipfile.ZIP_DEFLATED)
 with zipfile.ZipFile(out_jar, "w") as zout:
     for name in sorted(entries):
         data, ctype = entries[name]
