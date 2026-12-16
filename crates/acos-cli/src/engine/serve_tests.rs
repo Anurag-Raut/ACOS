@@ -822,6 +822,50 @@
         assert!(hint.contains("acos_observe_tree"), "{hint}");
     }
 
+    #[test]
+    fn settle_timeout_envelope_surfaces_guest_animation_diagnostics() {
+        let settle = json!({
+            "mode": "strict",
+            "settled": false,
+            "reason": "animating",
+            "infinite_animators": [{"kind": "value-animator", "label": "ShimmerView"}],
+            "active_view_animations": [{"kind": "view-animation", "label": "Blink"}],
+            "changing_regions": ["[0,0][1080,100]"]
+        });
+        let delivered = json!({"action": "tap", "handled": true, "settle": settle});
+        let envelope =
+            settle_timeout_envelope("req_diag", "s_diag", Trust::Trusted, &settle, delivered);
+        let error = envelope.error().expect("error");
+        assert_eq!(error.code, ErrorCode::Timeout);
+        let details = error.details.as_ref().expect("details");
+        assert_eq!(details["infinite_animators"], settle["infinite_animators"]);
+        assert_eq!(details["active_view_animations"], settle["active_view_animations"]);
+        assert_eq!(details["changing_regions"], settle["changing_regions"]);
+        let hint = error.hint.as_str();
+        assert!(hint.contains("settle: \"content\""), "{hint}");
+        assert!(hint.contains("animations: off"), "{hint}");
+        assert_eq!(compact_timing(&json!({"total_ms": 5})).get("resolve_kind"), None);
+    }
+
+    #[test]
+    fn compact_timing_keeps_resolve_fields() {
+        let timing = json!({
+            "total_ms": 12,
+            "input": {
+                "resolve_kind": "fresh-fast",
+                "resolve_ms": 9,
+                "resolve_age_ms": 4,
+                "guest_command_ms": 3
+            }
+        });
+        let compact = compact_timing(&timing);
+        assert_eq!(compact["resolve_kind"], "fresh-fast");
+        assert_eq!(compact["resolve_ms"], 9);
+        assert_eq!(compact["resolve_age_ms"], 4);
+        assert_eq!(compact["total_ms"], 12);
+        assert!(compact.get("guest_command_ms").is_none());
+    }
+
     fn budget_tree() -> Value {
         let nodes: Vec<Value> = (0..4)
             .map(|i| {

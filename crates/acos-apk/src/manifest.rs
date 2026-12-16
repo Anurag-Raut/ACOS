@@ -364,6 +364,35 @@ impl Manifest {
     }
 
     #[must_use]
+    pub fn has_component_string_reference(doc: &XmlDocument) -> bool {
+        let is_ref = |node: &XmlNode, name: &str| {
+            matches!(
+                node.attribute(name).map(|a| &a.value),
+                Some(TypedValue::Reference(id)) if *id != 0
+            )
+        };
+        doc.root.children_named("application").any(|app| {
+            is_ref(app, "name")
+                || is_ref(app, "process")
+                || app.children.iter().any(|child| {
+                    matches!(
+                        child.name.as_str(),
+                        "activity" | "activity-alias" | "service" | "receiver" | "provider"
+                    ) && [
+                        "name",
+                        "authorities",
+                        "launchMode",
+                        "process",
+                        "permission",
+                        "targetActivity",
+                    ]
+                    .iter()
+                    .any(|name| is_ref(child, name))
+                })
+        })
+    }
+
+    #[must_use]
     pub fn has_resizeable_activity_reference(doc: &XmlDocument) -> bool {
         let is_ref = |node: &XmlNode| {
             matches!(
@@ -662,7 +691,7 @@ impl Manifest {
 fn parse_application(app: &XmlNode, package: &str, res: Option<&ResourceTable>) -> ApplicationInfo {
     let (label, label_ref) = label_of(app);
     ApplicationInfo {
-        name: attr_string(app, "name").map(|n| fq_name(package, &n)),
+        name: attr_string_resolved(app, "name", res).map(|n| fq_name(package, &n)),
         label,
         label_ref,
         debuggable: attr_bool(app, "debuggable"),
@@ -683,7 +712,7 @@ fn parse_application(app: &XmlNode, package: &str, res: Option<&ResourceTable>) 
         multi_arch: attr_bool(app, "multiArch"),
         supports_screens: SupportsScreens::default(),
         theme: attr_ref(app, "theme"),
-        process: attr_string(app, "process"),
+        process: attr_string_resolved(app, "process", res),
         meta_data: parse_meta_data(app, res),
     }
 }
@@ -791,7 +820,7 @@ fn parse_component(
     package: &str,
     res: Option<&ResourceTable>,
 ) -> Option<Component> {
-    let raw_name = attr_string(node, "name").unwrap_or_default();
+    let raw_name = attr_string_resolved(node, "name", res).unwrap_or_default();
     if raw_name.is_empty() {
         return None;
     }
@@ -800,7 +829,7 @@ fn parse_component(
     for f in node.children_named("intent-filter") {
         intent_filters.push(parse_intent_filter(f));
     }
-    let authorities = attr_string(node, "authorities")
+    let authorities = attr_string_resolved(node, "authorities", res)
         .map(|value| {
             value
                 .split(';')
@@ -815,9 +844,9 @@ fn parse_component(
         name: fq_name(package, &raw_name),
         authorities,
         exported: attr_bool(node, "exported"),
-        launch_mode: attr_string(node, "launchMode"),
-        process: attr_string(node, "process"),
-        permission: attr_string(node, "permission"),
+        launch_mode: attr_string_resolved(node, "launchMode", res),
+        process: attr_string_resolved(node, "process", res),
+        permission: attr_string_resolved(node, "permission", res),
         foreground_service_type: (kind == ComponentKind::Service)
             .then(|| attr_i32(node, "foregroundServiceType"))
             .flatten(),
@@ -826,7 +855,8 @@ fn parse_component(
         label,
         label_ref,
         intent_filters,
-        target_activity: attr_string(node, "targetActivity").map(|t| fq_name(package, &t)),
+        target_activity: attr_string_resolved(node, "targetActivity", res)
+            .map(|t| fq_name(package, &t)),
         enabled: attr_bool(node, "enabled"),
         meta_data: parse_meta_data(node, res),
         resizeable_activity: bool_attr_resolved(node, "resizeableActivity", res),
@@ -938,6 +968,17 @@ pub fn fq_name(package: &str, name: &str) -> String {
 
 fn attribute<'a>(node: &'a XmlNode, name: &str) -> Option<&'a XmlAttribute> {
     node.attribute(name)
+}
+
+fn attr_string_resolved(
+    node: &XmlNode,
+    name: &str,
+    res: Option<&ResourceTable>,
+) -> Option<String> {
+    match &attribute(node, name)?.value {
+        TypedValue::Reference(id) => res?.resolve_string(*id),
+        _ => attr_string(node, name),
+    }
 }
 
 fn attr_string(node: &XmlNode, name: &str) -> Option<String> {
@@ -1819,6 +1860,54 @@ mod launcher_tests {
         ordered.sort_by(|a, b| b.init_order.unwrap_or(0).cmp(&a.init_order.unwrap_or(0)));
         assert_eq!(ordered[0].name, "pkg.Referenced");
         assert_eq!(ordered[1].name, "pkg.Literal");
+    }
+
+    #[test]
+    fn provider_authorities_references_resolve_against_resource_table() {
+        use crate::arsc::{Config, ResourceEntry, ResourcePackage};
+
+        let table = ResourceTable {
+            global_strings: Vec::new(),
+            packages: vec![ResourcePackage {
+                id: 0x7f,
+                name: "pkg".into(),
+                type_names: vec!["string".into()],
+                key_names: Vec::new(),
+                type_specs: Vec::new(),
+                entries: vec![ResourceEntry {
+                    id: 0x7f03_0001,
+                    type_id: 3,
+                    entry_id: 1,
+                    type_name: "string".into(),
+                    key: "authorities".into(),
+                    config: Config::default(),
+                    value: ResValue::String("pkg.first;pkg.second".into()),
+                }],
+            }],
+        };
+        let dom = document(vec![
+            node(
+                "provider",
+                vec![
+                    attr("name", TypedValue::String(".Referenced".into())),
+                    attr("authorities", TypedValue::Reference(0x7f03_0001)),
+                    attr("permission", TypedValue::Reference(0x7f03_0001)),
+                ],
+                Vec::new(),
+            ),
+        ]);
+        assert!(Manifest::has_component_string_reference(&dom));
+        let unresolved = Manifest::parse(&dom).expect("manifest");
+        assert!(unresolved.providers[0].authorities.is_empty());
+        let manifest = Manifest::parse_with_resources(&dom, Some(&table)).expect("manifest");
+        assert_eq!(
+            manifest.providers[0].authorities,
+            vec!["pkg.first".to_string(), "pkg.second".to_string()]
+        );
+        assert_eq!(
+            manifest.providers[0].permission.as_deref(),
+            Some("pkg.first;pkg.second")
+        );
     }
 
     #[test]

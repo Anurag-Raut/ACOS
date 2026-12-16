@@ -990,7 +990,7 @@ pub static SPECS: &[ParcelableSpec] = &[
         class: "android.app.ActivityManager$TaskDescription",
         fields: &[
             FieldOp::Cond(&[FieldOp::Str16]), // label
-            FieldOp::Cond(&[FieldOp::Unsupported("android.graphics.drawable.Icon")]), // icon
+            FieldOp::Cond(&[FieldOp::Icon]),  // icon
             FieldOp::Int,                     // colorPrimary
             FieldOp::Int,                     // colorBackground
             FieldOp::Int,                     // statusBarColor
@@ -1744,6 +1744,11 @@ pub static SPECS: &[ParcelableSpec] = &[
     },
     // `RoundedCorners.writeToParcel`: an int marker, then (only when not
     // `NO_ROUNDED_CORNERS`) a `writeTypedArray` of corners.
+    ParcelableSpec {
+        class: "android.view.RoundedCorner",
+        fields: &[FieldOp::Int, FieldOp::Int, FieldOp::Int, FieldOp::Int],
+        verification: Verification::Full,
+    },
     ParcelableSpec {
         class: "android.view.RoundedCorners",
         fields: &[FieldOp::Cond(&[FieldOp::TypedArray(
@@ -2761,6 +2766,16 @@ pub fn read_payload(class: &str, parcel: &mut Parcel) -> Result<Parcelable> {
     if class == crate::modules::location::LOCATION_CLASS {
         return crate::modules::location::read_location_value(parcel);
     }
+    if class == RECENT_TASK_INFO_CLASS {
+        let mut values = Vec::with_capacity(RECENT_TASK_INFO_FIELDS.len());
+        for field in RECENT_TASK_INFO_FIELDS {
+            values.push(read_field(*field, parcel)?);
+        }
+        return Ok(Parcelable::Ordered {
+            class: class.to_string(),
+            values,
+        });
+    }
     let spec = spec_for(class).ok_or_else(|| unsupported(class))?;
     let mut values = Vec::with_capacity(spec.fields.len());
     let trace = std::env::var_os("ACOS_PARCEL_TRACE").is_some();
@@ -2798,6 +2813,23 @@ pub fn write_payload(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
     }
     if class == ICON_CLASS {
         return write_icon(parcel, value);
+    }
+    if class == RECENT_TASK_INFO_CLASS {
+        if values.len() != RECENT_TASK_INFO_FIELDS.len() {
+            return Err(ServiceError::BadReply {
+                interface: "parcelable".into(),
+                method: class.clone(),
+                detail: format!(
+                    "expected {} fields, got {}",
+                    RECENT_TASK_INFO_FIELDS.len(),
+                    values.len()
+                ),
+            });
+        }
+        for (field, value) in RECENT_TASK_INFO_FIELDS.iter().zip(values) {
+            write_field(*field, parcel, value)?;
+        }
+        return Ok(());
     }
     if class == AUDIO_ATTRIBUTES_CLASS {
         return write_audio_attributes(parcel, value);
@@ -5208,6 +5240,62 @@ fn write_icon(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
 }
 
 pub const ICON_CLASS: &str = "android.graphics.drawable.Icon";
+
+pub const RECENT_TASK_INFO_CLASS: &str = "android.app.ActivityManager$RecentTaskInfo";
+
+const RECENT_TASK_INFO_FIELDS: &[FieldOp] = &[
+    FieldOp::Int,
+    FieldOp::Int,
+    FieldOp::ValueList,
+    FieldOp::Typed("android.graphics.Point"),
+    FieldOp::Typed("android.graphics.Rect"),
+    FieldOp::Typed("android.graphics.Point"),
+    FieldOp::Int,
+    FieldOp::Int,
+    FieldOp::Int,
+    FieldOp::Bool,
+    FieldOp::Typed("android.content.Intent"),
+    FieldOp::StaticComponentName,
+    FieldOp::StaticComponentName,
+    FieldOp::StaticComponentName,
+    FieldOp::StaticComponentName,
+    FieldOp::Int,
+    FieldOp::Long,
+    FieldOp::Typed("android.app.ActivityManager$TaskDescription"),
+    FieldOp::Bool,
+    FieldOp::Int,
+    FieldOp::Nested("android.content.res.Configuration"),
+    FieldOp::Binder,
+    FieldOp::Int,
+    FieldOp::Typed("android.app.PictureInPictureParams"),
+    FieldOp::Bool,
+    FieldOp::Int,
+    FieldOp::Int,
+    FieldOp::Typed("android.graphics.Rect"),
+    FieldOp::Typed("android.content.pm.ActivityInfo"),
+    FieldOp::Bool,
+    FieldOp::Int,
+    FieldOp::Int,
+    FieldOp::Int,
+    FieldOp::ValueList,
+    FieldOp::Typed("android.graphics.Point"),
+    FieldOp::Int,
+    FieldOp::Bool,
+    FieldOp::Bool,
+    FieldOp::Bool,
+    FieldOp::Bool,
+    FieldOp::Bool,
+    FieldOp::Bool,
+    FieldOp::Typed("android.content.LocusId"),
+    FieldOp::Int,
+    FieldOp::Int,
+    FieldOp::Bool,
+    FieldOp::Bool,
+    FieldOp::Int,
+    FieldOp::Int,
+    FieldOp::Int,
+    FieldOp::Int,
+];
 
 fn read_cutout(parcel: &mut Parcel) -> Result<Value> {
     let variant = parcel.read_int32()?;
