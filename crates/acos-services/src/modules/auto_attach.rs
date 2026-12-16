@@ -1,8 +1,8 @@
 use acos_apk::manifest::Manifest;
 use acos_apk::Apk;
 
-use crate::module::{ModuleSpec, Profile};
-use crate::modules::{permissions, webview};
+use crate::module::{ModuleConfig, ModuleSpec, Profile};
+use crate::modules::{accessibility, permissions, webview};
 use crate::permissions::{protection_bits, PermissionStore};
 
 pub fn dangerous_permission_reason(manifest: &Manifest) -> Option<String> {
@@ -78,6 +78,32 @@ pub fn choose_auto_specs(
     out
 }
 
+pub fn flutter_engine_reason(apk: &Apk) -> Option<String> {
+    apk.find_native_lib("x86_64", "libflutter.so")
+        .map(|_| "APK bundles lib/x86_64/libflutter.so".to_string())
+}
+
+fn choose_flutter_introspection_spec(
+    reason: Option<String>,
+    existing: &[ModuleSpec],
+) -> Option<ModuleSpec> {
+    let reason = reason?;
+    if existing
+        .iter()
+        .any(|spec| spec.id == accessibility::MODULE_ID)
+    {
+        return None;
+    }
+    let mut spec = ModuleSpec::new(accessibility::MODULE_ID, Profile::Real);
+    spec.config = ModuleConfig::from_json(
+        accessibility::MODULE_ID,
+        &serde_json::json!({"introspection": true}),
+    )
+    .ok()?;
+    spec.auto = Some(reason);
+    Some(spec)
+}
+
 pub fn auto_attach_specs(apk: &Apk, specs: &mut Vec<ModuleSpec>) {
     let Ok(manifest) = apk.manifest() else {
         return;
@@ -88,6 +114,11 @@ pub fn auto_attach_specs(apk: &Apk, specs: &mut Vec<ModuleSpec>) {
         .any(|dex| dex_bytes_reference_webview(&dex.bytes));
     let additions = choose_auto_specs(&manifest, has_dex_webview, specs);
     specs.extend(additions);
+    if let Some(spec) =
+        choose_flutter_introspection_spec(flutter_engine_reason(apk), specs)
+    {
+        specs.push(spec);
+    }
 }
 
 #[cfg(test)]
@@ -200,6 +231,48 @@ mod tests {
         assert!(dex_bytes_reference_webview(b"\x01Landroid/webkit/WebViewClient;\x02"));
         assert!(!dex_bytes_reference_webview(b"android.webkit.WebView"));
         assert!(!dex_bytes_reference_webview(b"android.webkit.WebViewClient"));
+    }
+
+    #[test]
+    fn flutter_engine_auto_attaches_introspection() {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default();
+            writer.start_file("lib/x86_64/libflutter.so", opts).unwrap();
+            std::io::Write::write_all(&mut writer, b"engine").unwrap();
+            writer.finish().unwrap();
+        }
+        let apk = Apk::from_bytes(cursor.into_inner()).expect("apk");
+        let reason = flutter_engine_reason(&apk);
+        assert_eq!(reason.as_deref(), Some("APK bundles lib/x86_64/libflutter.so"));
+        let spec = choose_flutter_introspection_spec(reason, &[]).expect("spec");
+        assert_eq!(spec.id, accessibility::MODULE_ID);
+        assert_eq!(spec.profile, Profile::Real);
+        assert_eq!(spec.auto.as_deref(), Some("APK bundles lib/x86_64/libflutter.so"));
+        assert_eq!(
+            spec.config.get("introspection").and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        let explicit_off = vec![ModuleSpec::new(accessibility::MODULE_ID, Profile::Off)];
+        assert!(choose_flutter_introspection_spec(
+            Some("APK bundles lib/x86_64/libflutter.so".into()),
+            &explicit_off
+        )
+        .is_none());
+        let plain = Apk::from_bytes({
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            {
+                let mut writer = zip::ZipWriter::new(&mut cursor);
+                let opts = zip::write::SimpleFileOptions::default();
+                writer.start_file("classes.dex", opts).unwrap();
+                std::io::Write::write_all(&mut writer, b"dex").unwrap();
+                writer.finish().unwrap();
+            }
+            cursor.into_inner()
+        })
+        .expect("apk");
+        assert_eq!(flutter_engine_reason(&plain), None);
     }
 
     #[test]
