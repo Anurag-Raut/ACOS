@@ -176,7 +176,7 @@ fn sticky_store_replaces_by_filter_equals_matches_and_removes() {
 }
 
 #[test]
-fn off_by_default_has_no_sticky_battery_intent_and_no_battery_state() {
+fn off_by_default_publishes_missing_battery_sticky_intent() {
     let mut session = SessionModules::new();
     session.attach(&[]).expect("attach core");
     let (mut host, mut registry) = session.into_parts();
