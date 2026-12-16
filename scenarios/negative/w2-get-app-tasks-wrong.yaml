@@ -1,0 +1,18 @@
+version: 1
+name: w2-get-app-tasks-wrong
+description: "NEGATIVE: wrong expected app-tasks report must fail with ASSERTION_FAILED."
+app: fixtures/build/apps/compat-calls-probe.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch: {activity: dev.acos.fixtures.compatcalls/.MainActivity, clear_state: true}
+  - wait_for: {selector: {id: tasks_report}, timeout_ms: 20000}
+  - assert_text:
+      selector: {id: tasks_report}
+      text: {exact: "tasks ok count=0 info=missing running=false top=null base=null"}

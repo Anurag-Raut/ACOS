@@ -1,0 +1,18 @@
+version: 1
+name: w2-get-profile-type-wrong
+description: "NEGATIVE: wrong expected profile report must fail with ASSERTION_FAILED."
+app: fixtures/build/apps/compat-calls-probe.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch: {activity: dev.acos.fixtures.compatcalls/.MainActivity, clear_state: true}
+  - wait_for: {selector: {id: profile_report}, timeout_ms: 20000}
+  - assert_text:
+      selector: {id: profile_report}
+      text: {exact: "profile ok isProfile=true own_empty=false unknown=present"}

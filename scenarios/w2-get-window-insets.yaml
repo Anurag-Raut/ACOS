@@ -1,0 +1,22 @@
+version: 1
+name: w2-get-window-insets
+description: IWindowManager.getWindowInsets returns the display InsetsState.
+app: fixtures/build/apps/compat-calls-probe.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch: {activity: dev.acos.fixtures.compatcalls/.MainActivity, clear_state: true}
+  - wait_for: {selector: {id: insets_report}, timeout_ms: 20000}
+  - assert_text:
+      selector: {id: insets_report}
+      text: {exact: "insets ok frame=1080x2400 sources=present consumed=true"}
+  - assert_log:
+      tag: W2Probe
+      patterns:
+        - '^insets ok consumed=true frame=1080x2400 sources=[1-9][0-9]*$'
+  - assert_no_crash: {}
