@@ -158,6 +158,7 @@ pub struct A11yState {
     pub enabled_services: Vec<String>,
     /// `Settings.Secure.ACCESSIBILITY_ENABLED`.
     pub enabled: bool,
+    pub introspection: bool,
     /// The `Settings.Secure` generation this state was last reconciled
     /// against (`a11y_bind::sync_enabled_services`): a write moves the
     /// generation, which is the settings observer's trigger.
@@ -375,6 +376,7 @@ impl A11yState {
             settings: None,
             enabled_services: Vec::new(),
             enabled: false,
+            introspection: false,
             observed_secure_generation: None,
             notified_flags: 0,
             notified_services: Vec::new(),
@@ -413,10 +415,11 @@ impl A11yState {
     /// New disabled state that writes through to `settings`.
     #[must_use]
     pub fn with_settings(settings: Arc<Mutex<crate::provider::SettingsState>>) -> Self {
-        let state = Self {
+        let mut state = Self {
             settings: Some(settings),
             ..Self::new()
         };
+        state.introspection = true;
         // Take the initial value from the settings table: the launch config is
         // the equivalent of switching the service on in Settings, and a host
         // that was seeded with the value must boot in the same state.
@@ -638,7 +641,7 @@ impl A11yState {
     #[must_use]
     pub fn flags(&self) -> i32 {
         let mut bits = 0;
-        if self.enabled {
+        if self.enabled || self.introspection {
             bits |= 1;
         }
         if self.settings.as_ref().is_some_and(|settings| {
@@ -2773,6 +2776,15 @@ mod tests {
 
     fn state_codes(deliveries: &[crate::host::PendingDelivery]) -> Vec<u32> {
         deliveries.iter().map(|d| d.code).collect()
+    }
+
+    #[test]
+    fn probe_introspection_enables_accessibility_state_without_settings() {
+        let settings = Arc::new(Mutex::new(crate::provider::SettingsState::new()));
+        let state = A11yState::with_settings(Arc::clone(&settings));
+        assert_eq!(state.flags(), 1);
+        let bare = A11yState::new();
+        assert_eq!(bare.flags(), 0);
     }
 
     #[test]

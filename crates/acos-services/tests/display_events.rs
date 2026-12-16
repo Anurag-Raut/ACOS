@@ -150,6 +150,11 @@ fn surfaceflinger_resolves_and_answers_the_display_queries_the_image_makes() {
     data.set_data_position(0);
     let mut reply = transact(&mut host, sf, GET_DISPLAY_STATS, 0, &mut data).expect("transact");
     no_exception(&mut reply);
+    assert_eq!(
+        reply.read_int32().expect("present flag"),
+        display_events::NON_NULL_PARCELABLE_FLAG
+    );
+    assert_eq!(reply.read_int32().expect("body size"), 20);
     let vsync_time = reply.read_int64().expect("vsyncTime");
     let vsync_period = reply.read_int64().expect("vsyncPeriod");
     assert_eq!(vsync_period, PERIOD_NS_60HZ);
@@ -170,8 +175,18 @@ fn surfaceflinger_resolves_and_answers_the_display_queries_the_image_makes() {
     data.set_data_position(0);
     let mut reply = transact(&mut host, sf, GET_DISPLAY_STATE, 0, &mut data).expect("transact");
     no_exception(&mut reply);
+    assert_eq!(
+        reply.read_int32().expect("present flag"),
+        display_events::NON_NULL_PARCELABLE_FLAG
+    );
+    assert_eq!(reply.read_int32().expect("body size"), 28);
     assert_eq!(reply.read_int32().expect("layerStack"), 0);
     assert_eq!(reply.read_int32().expect("orientation"), 0);
+    assert_eq!(
+        reply.read_int32().expect("Size present flag"),
+        display_events::NON_NULL_PARCELABLE_FLAG
+    );
+    assert_eq!(reply.read_int32().expect("Size body size"), 12);
     assert_eq!(reply.read_int32().expect("width"), 1080);
     assert_eq!(reply.read_int32().expect("height"), 2400);
     assert_eq!(reply.data_avail(), 0);
