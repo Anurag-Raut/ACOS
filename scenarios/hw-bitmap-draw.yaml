@@ -80,7 +80,7 @@ steps:
 
   - tap: {selector: {id: btn_decoder}}
   - wait_for:
-      selector: {id: status, text: {contains: "decoder config="}}
+      selector: {id: status, text: {exact: "decoder config=HARDWARE"}}
       timeout_ms: 10000
   - capture:
       name: decoder-hw

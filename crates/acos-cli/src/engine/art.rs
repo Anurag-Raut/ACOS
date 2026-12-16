@@ -1790,6 +1790,24 @@ pub fn insets_mode_from_env() -> &'static str {
     }
 }
 
+fn services_request_network_real(services: &[serde_json::Value]) -> bool {
+    let mut specs = acos_services::module::ModuleSpec::parse_list(
+        &serde_json::Value::Array(services.to_vec()),
+    )
+    .unwrap_or_default();
+    if specs.is_empty() {
+        if let Ok(raw) = std::env::var("ACOS_ART_SERVICES") {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
+                specs = acos_services::module::ModuleSpec::parse_list(&value).unwrap_or_default();
+            }
+        }
+    }
+    specs.iter().any(|spec| {
+        spec.id == acos_services::modules::network::MODULE_ID
+            && spec.profile == acos_services::module::Profile::Real
+    })
+}
+
 impl ArtSession {
     /// Spawn `acos-art launch --apk <apk> --until activity-resumed` in its
     /// interactive mode (`ACOSLAUNCH_INTERACTIVE=1`) and wait for its ready
@@ -2036,6 +2054,21 @@ impl ArtSession {
             Some(id) if !id.is_empty() => id.to_string(),
             _ => format!("verify-{}", std::process::id()),
         };
+        if acos_art::launch::zygote_network_refusal(
+            zygote.as_ref().is_some_and(|start| start.host.enabled()),
+            services_request_network_real(services),
+        ) {
+            return Err(BackendError::Protocol {
+                code: ErrorCode::UnsupportedConfiguration,
+                detail: acos_art::launch::ZYGOTE_NETWORK_REFUSAL_MESSAGE.to_string(),
+                hint: Some(ErrorCode::UnsupportedConfiguration.hint().to_string()),
+                details: Some(serde_json::json!({
+                    "zygote": true,
+                    "network": "real",
+                    "fallback": "run without ACOS_ART_ZYGOTE=on",
+                })),
+            });
+        }
         let insets: &'static str = match acos_services::wms::parse_insets_mode(insets) {
             Some(acos_services::wms::InsetsMode::Carve) => "carve",
             Some(acos_services::wms::InsetsMode::Report) => "report",
