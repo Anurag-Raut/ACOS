@@ -64,6 +64,7 @@ pub fn map_art_code(code: &str) -> ErrorCode {
         // never a pass; `details.apk_abis`/`host_abi`/`libs_sample` say why.
         "UNSUPPORTED_ABI" => ErrorCode::UnsupportedAbi,
         "SYSTEM_APK_MISSING" => ErrorCode::SystemApkMissing,
+        "UNSUPPORTED_CONFIGURATION" => ErrorCode::UnsupportedConfiguration,
         "NO_TEXT" => ErrorCode::NoText,
         "INPUT_UNAVAILABLE" => ErrorCode::UnsupportedBackend,
         "INPUT_NOT_HANDLED" => ErrorCode::InputNotHandled,
@@ -1084,6 +1085,7 @@ mod tests {
             // guest death.
             ("UNSUPPORTED_ABI", ErrorCode::UnsupportedAbi),
             ("SYSTEM_APK_MISSING", ErrorCode::SystemApkMissing),
+            ("UNSUPPORTED_CONFIGURATION", ErrorCode::UnsupportedConfiguration),
         ] {
             assert_eq!(map_art_code(code), expected, "{code}");
             assert!(is_known_art_code(code), "{code} must be registered");
