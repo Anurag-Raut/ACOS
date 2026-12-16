@@ -55,6 +55,31 @@ class WarmSamplerHarness(unittest.TestCase):
             self.assertNotIn(105, sampler.harness_pids)
 
 
+class WarmSamplerReparentedProduct(unittest.TestCase):
+    def test_reparented_product_process_is_never_subtracted(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            proc = root / "proc"
+            cg_root = root / "cgroup"
+            job = cg_root / "job.scope"
+            job.mkdir(parents=True)
+            (job / "memory.stat").write_text(
+                "anon %d\nshmem %d\n" % (30 * 1024 * 1024, 10 * 1024 * 1024))
+            (job / "memory.current").write_text(str(40 * 1024 * 1024))
+            write_proc(proc, 100, 1, 20.0, 2.0, "/job.scope")
+            write_proc(proc, 101, 100, 9.0, 0.5, "/job.scope")
+            write_proc(proc, 102, 101, 2.75, 0.0, "/job.scope")
+            write_proc(proc, 106, 1, 6.0, 0.0, "/job.scope")
+            status = proc / "106" / "status"
+            status.write_text(status.read_text().replace("Name:\tproc106", "Name:\tacos-netd"))
+            sampler = d2_warm.WarmSampler(
+                job, 101, exclude_root=102, proc_root=proc,
+                cgroup_root=cg_root)
+            sampler.sample_once()
+            self.assertNotIn(106, sampler.harness_pids)
+            self.assertIn(100, sampler.harness_pids)
+
+
 class ColdMetricParsing(unittest.TestCase):
     def test_both_cold_metrics_parse_from_payloads(self):
         original = {"rows": [{"rep": 0, "m3_ms": 4011.3, "ok": True}]}
