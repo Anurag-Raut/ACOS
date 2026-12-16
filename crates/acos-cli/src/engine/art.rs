@@ -6454,6 +6454,10 @@ impl SessionBackend for ArtSession {
         ArtSession::bound_tree(self)
     }
 
+    fn record_bound_resolution(&mut self, resolve_ms: u64) {
+        ArtSession::record_bound_resolution(self, resolve_ms);
+    }
+
     fn attach_input_target(&mut self, target: serde_json::Value) {
         ArtSession::attach_input_target(self, target);
     }
@@ -7517,6 +7521,12 @@ impl SessionBackend for DeferredArtSession {
 
     fn bound_tree(&self) -> Option<UiTree> {
         self.session.as_ref().and_then(SessionBackend::bound_tree)
+    }
+
+    fn record_bound_resolution(&mut self, resolve_ms: u64) {
+        if let Some(session) = self.session.as_mut() {
+            SessionBackend::record_bound_resolution(session, resolve_ms);
+        }
     }
 
     fn attach_input_target(&mut self, target: serde_json::Value) {

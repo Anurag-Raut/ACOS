@@ -14748,7 +14748,11 @@ fn bind_guest_seccomp(
     zygote_app: Option<&Path>,
 ) {
     sb.ro_bind(&root.data.join("seccomp"), "/data/seccomp");
-    if primary_internet && zygote_app.is_none() {
+    let allow_inet = match zygote_app {
+        Some(_) => crate::spike_net::enabled(),
+        None => primary_internet,
+    };
+    if allow_inet {
         sb.ro_bind(
             &root.data.join("seccomp").join(crate::seccomp::GUEST_BLOB_INET_HOST),
             crate::seccomp::GUEST_BLOB,

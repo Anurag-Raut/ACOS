@@ -104,7 +104,29 @@ fn choose_flutter_introspection_spec(
     Some(spec)
 }
 
-pub fn auto_attach_specs(apk: &Apk, specs: &mut Vec<ModuleSpec>) {
+fn skip_if_system_apk_missing(
+    spec: &mut ModuleSpec,
+    missing: impl Fn(&ModuleSpec) -> Option<crate::module::MissingSystemApk>,
+) {
+    let Some(missing) = missing(spec) else {
+        return;
+    };
+    let reason = spec.auto.take().unwrap_or_default();
+    spec.profile = Profile::Off;
+    spec.auto = Some(format!(
+        "{reason}; auto-attach skipped: system APK {} for {} is missing at {} ({})",
+        missing.app,
+        missing.module,
+        missing.path.display(),
+        missing.staging
+    ));
+}
+
+fn auto_attach_specs_with(
+    apk: &Apk,
+    specs: &mut Vec<ModuleSpec>,
+    missing: impl Fn(&ModuleSpec) -> Option<crate::module::MissingSystemApk>,
+) {
     let Ok(manifest) = apk.manifest() else {
         return;
     };
@@ -112,13 +134,23 @@ pub fn auto_attach_specs(apk: &Apk, specs: &mut Vec<ModuleSpec>) {
         .dex_files
         .iter()
         .any(|dex| dex_bytes_reference_webview(&dex.bytes));
-    let additions = choose_auto_specs(&manifest, has_dex_webview, specs);
+    let mut additions = choose_auto_specs(&manifest, has_dex_webview, specs);
+    for spec in &mut additions {
+        skip_if_system_apk_missing(spec, &missing);
+    }
     specs.extend(additions);
-    if let Some(spec) =
+    if let Some(mut spec) =
         choose_flutter_introspection_spec(flutter_engine_reason(apk), specs)
     {
+        skip_if_system_apk_missing(&mut spec, &missing);
         specs.push(spec);
     }
+}
+
+pub fn auto_attach_specs(apk: &Apk, specs: &mut Vec<ModuleSpec>) {
+    auto_attach_specs_with(apk, specs, |spec| {
+        crate::module::missing_system_apk(std::slice::from_ref(spec))
+    })
 }
 
 #[cfg(test)]
@@ -292,5 +324,33 @@ mod tests {
             ModuleSpec::new("webview", Profile::Stub),
         ];
         assert!(choose_auto_specs(&m, true, &both).is_empty());
+    }
+
+    #[test]
+    fn auto_attached_webview_with_missing_provider_is_skipped_and_reported() {
+        let mut m = manifest();
+        m.uses_features.push(UsesFeature {
+            name: "android.software.webview".into(),
+            required: Some(true),
+            version: None,
+        });
+        let mut specs = choose_auto_specs(&m, false, &[]);
+        assert_eq!(specs.len(), 1);
+        for spec in &mut specs {
+            skip_if_system_apk_missing(spec, |spec| {
+                (spec.id == "webview").then(|| crate::module::MissingSystemApk {
+                    module: "webview",
+                    app: "com.android.webview",
+                    path: std::path::PathBuf::from("/nonexistent/webview-provider.apk"),
+                    staging: "stage it".into(),
+                })
+            });
+        }
+        assert_eq!(specs[0].profile, Profile::Off);
+        let reason = specs[0].auto.as_deref().expect("reason");
+        assert!(reason.starts_with("manifest declares android.software.webview; "));
+        assert!(reason.contains("auto-attach skipped: system APK com.android.webview"));
+        assert!(reason.contains("/nonexistent/webview-provider.apk"));
+        assert!(crate::module::missing_system_apk(&specs).is_none());
     }
 }
