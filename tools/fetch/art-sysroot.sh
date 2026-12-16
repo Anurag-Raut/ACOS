@@ -200,8 +200,19 @@ fi
 [ -d "$OUT/system/usr/keychars" ] || log "warning: the image has no /system/usr/keychars (guest text input will stay unavailable)"
 [ -f "$OUT/system/framework/framework.jar" ] || die "no framework.jar: /system extraction failed"
 log "applying HARDWARE bitmap software-draw framework overlay"
+overlay_rc=0
 "$ROOT/tools/build/build-framework-overlay.sh" --sysroot "$OUT" --work "$WORK/framework-overlay" \
-    || die "framework overlay build failed"
+    || overlay_rc=$?
+if [ "$overlay_rc" = 3 ]; then
+    log "restoring the stock framework.jar from the image (older overlay found)"
+    debugfs -R "dump -p /system/framework/framework.jar $OUT/system/framework/framework.jar.stock" "$SYSIMG" \
+        >"$WORK/debugfs-framework.log" 2>&1 || die "framework.jar restore failed (see $WORK/debugfs-framework.log)"
+    mv -f "$OUT/system/framework/framework.jar.stock" "$OUT/system/framework/framework.jar"
+    overlay_rc=0
+    "$ROOT/tools/build/build-framework-overlay.sh" --sysroot "$OUT" --work "$WORK/framework-overlay" \
+        || overlay_rc=$?
+fi
+[ "$overlay_rc" = 0 ] || die "framework overlay build failed"
 
 # ---------------------------------------------------------------------------
 # 2b. the other read-only partitions' font sets (/product, /system_ext,
