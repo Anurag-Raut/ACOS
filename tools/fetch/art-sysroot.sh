@@ -199,6 +199,9 @@ if [ ! -d "$OUT/system/framework" ] || [ -z "$(ls -A "$OUT/system/framework" 2>/
 fi
 [ -d "$OUT/system/usr/keychars" ] || log "warning: the image has no /system/usr/keychars (guest text input will stay unavailable)"
 [ -f "$OUT/system/framework/framework.jar" ] || die "no framework.jar: /system extraction failed"
+log "applying HARDWARE bitmap software-draw framework overlay"
+"$ROOT/tools/build/build-framework-overlay.sh" --sysroot "$OUT" --work "$WORK/framework-overlay" \
+    || die "framework overlay build failed"
 
 # ---------------------------------------------------------------------------
 # 2b. the other read-only partitions' font sets (/product, /system_ext,
@@ -433,7 +436,8 @@ build_boot_image() {
 }
 
 if [ "$BOOT_IMAGE" -eq 1 ]; then
-    if [ -f "$OUT/bootimg/x86_64/boot.art" ]; then
+    if [ -f "$OUT/bootimg/x86_64/boot.art" ] \
+        && [ ! "$OUT/system/framework/framework.jar" -nt "$OUT/bootimg/x86_64/boot.art" ]; then
         log "boot image present: $OUT/bootimg/x86_64/boot.art"
     else
         build_boot_image
