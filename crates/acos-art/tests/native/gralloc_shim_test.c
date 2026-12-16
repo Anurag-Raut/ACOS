@@ -346,6 +346,65 @@ static void case_yv12_and_raw_handle(void) {
     CHECK(count_live_maps() == 0, "no leaked maps at end");
 }
 
+
+static void case_gralloc0_hw_module(void) {
+    const acos_hw_module_t *common = NULL;
+    CHECK(hw_get_module("gralloc", &common) == 0 && common != NULL, "hw_get_module(gralloc)");
+    CHECK(common->tag == 0x544d5748u, "tag=0x%x", common->tag);
+    CHECK(common->module_api_version == 0x0001u, "module api version=0x%x",
+          (unsigned)common->module_api_version);
+    CHECK(common->hal_api_version == 0, "hal api version=%u", (unsigned)common->hal_api_version);
+    CHECK(strcmp(common->id, "gralloc") == 0, "id=%s", common->id);
+    CHECK(hw_get_module("other", &common) == -2, "unknown module id must fail");
+    CHECK(hw_get_module("gralloc", NULL) == -22, "null module out must fail");
+
+    const acos_gralloc_module_t *mod = (const acos_gralloc_module_t *)common;
+    CHECK(mod->registerBuffer && mod->unregisterBuffer && mod->lock && mod->unlock,
+          "gralloc0 method table");
+    const nh_t *nh = NULL;
+    uint32_t stride = 0;
+    CHECK(alloc9(NULL, 64, 32, 1, 1, 0x933ULL, &nh, &stride, 1ULL, NULL) == 0, "allocate RGBA");
+    CHECK(stride == 64, "stride=%u expected 64", stride);
+    CHECK(mod->registerBuffer(mod, nh) == 0, "registerBuffer");
+    CHECK(mod->validateBufferSize(mod, nh, 64, 32, 1, 0x933ULL, 64) == 0, "validateBufferSize");
+    CHECK(mod->validateBufferSize(mod, nh, 63, 32, 1, 0x933ULL, 64) == -22,
+          "validateBufferSize wrong width");
+
+    uint32_t fds = 0, ints = 0;
+    CHECK(mod->getTransportSize(mod, nh, &fds, &ints) == 0 && fds == 1 && ints == NH_NINTS,
+          "getTransportSize (%u,%u)", fds, ints);
+
+    void *base = NULL;
+    CHECK(mod->lock(mod, nh, 0, 0, 0, 64, 32, &base) == 0 && base != NULL, "lock");
+    void *offset = NULL;
+    CHECK(mod->lock(mod, nh, 0, 4, 2, 8, 4, &offset) == 0, "lock offset rect");
+    CHECK(offset == (uint8_t *)base + (2 * 64 + 4) * 4,
+          "offset=%p expected=%p", offset, (uint8_t *)base + (2 * 64 + 4) * 4);
+    CHECK(mod->lock(mod, nh, 0, 60, 0, 8, 1, &offset) == -22, "lock out of bounds");
+    memset(base, 0x5a, 64 * 32 * 4);
+    CHECK(((uint8_t *)offset)[0] == 0x5a, "offset pointer is mapped");
+    CHECK(mod->unlock(mod, nh) == 0, "unlock 1");
+    CHECK(mod->unlock(mod, nh) == 0, "unlock 2");
+    CHECK(count_live_maps() == 0, "no live maps after unlocks");
+    CHECK(mod->unregisterBuffer(mod, nh) == 0, "unregisterBuffer");
+    CHECK(alloc_free(NULL, nh) == 0, "free handle");
+    CHECK(count_live_handles() == 0, "no leaked handles");
+}
+
+static void case_gralloc0_ycbcr(void) {
+    const nh_t *nh = NULL;
+    uint32_t stride = 0;
+    CHECK(alloc8(NULL, 20, 12, HAL_PIXEL_FORMAT_YCBCR_420_888, 1, 0x3ULL, &nh, &stride, NULL) == 0,
+          "allocate I420");
+    const acos_gralloc_module_t *mod = &g_gralloc0_module;
+    acos_android_ycbcr_t yc;
+    CHECK(mod->lock_ycbcr(mod, nh, 0, 0, 0, 20, 12, &yc) == 0, "lock_ycbcr");
+    CHECK(yc.y != NULL && yc.cb != NULL && yc.cr != NULL && yc.chroma_step == 1, "ycbcr layout");
+    CHECK(mod->lock_ycbcr(mod, nh, 0, 4, 0, 16, 12, &yc) == -22, "lock_ycbcr rect rejected");
+    CHECK(mod->unlock(mod, nh) == 0, "unlock ycbcr");
+    CHECK(alloc_free(NULL, nh) == 0, "free I420");
+}
+
 int main(int argc, char **argv) {
     alarm(15);
     if (argc < 2) {
@@ -361,6 +420,10 @@ int main(int argc, char **argv) {
         case_multithreaded_lock_unlock_stress();
     } else if (!strcmp(c, "yv12_and_raw_handle")) {
         case_yv12_and_raw_handle();
+    } else if (!strcmp(c, "gralloc0_hw_module")) {
+        case_gralloc0_hw_module();
+    } else if (!strcmp(c, "gralloc0_ycbcr")) {
+        case_gralloc0_ycbcr();
     } else {
         dprintf(2, "unknown case: %s\n", c);
         return 2;

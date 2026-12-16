@@ -310,7 +310,10 @@ def run_app(acos, entry, apk, env, timeout, pids):
     targets = clickable_targets(nodes)
     taps = 0
     try:
-        for selector in targets:
+        for _ in range(2):
+            if not targets:
+                break
+            selector = targets[0]
             rc, tap_env, tap_err, tap_to = run_cli(
                 acos, ["session", "tap", "--session", "s_cli", *selector,
                        "--settle", "content", "--json"], env, min(timeout, 120))
@@ -319,6 +322,17 @@ def run_app(acos, entry, apk, env, timeout, pids):
                 result = "hang" if classify(code, message, "degraded") == "hang" else "degraded"
                 return result, code, one_line(message or tap_err)
             taps += 1
+            if taps == 2:
+                break
+            rc, obs_env, obs_err, obs_to = run_cli(
+                acos, ["session", "observe", "--session", "s_cli", "--tree", "--full",
+                       "--json"], env, min(timeout, 120))
+            ok, code, message = env_status(obs_env, obs_to)
+            if not ok:
+                result = classify(code, message, "degraded")
+                return result, code, one_line(message or obs_err)
+            nodes = tree_nodes(obs_env)
+            targets = clickable_targets(nodes)
     finally:
         try:
             run_cli(acos, ["session", "destroy", "--session", "s_cli", "--json"],
