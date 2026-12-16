@@ -1041,40 +1041,10 @@ impl EngineBackend {
     }
 
     /// Resolve a selector to a screen point and the window it belongs to, from
-    /// the current tree.
-    /// SE2b: is the input rule in force the content-stable one?
-    fn input_settle_is_content(&self) -> bool {
-        match self {
-            EngineBackend::Session { session, .. } => session.input_settle_mode() == "content",
-            EngineBackend::Native(_) => false,
-        }
-    }
-
+    /// a fresh fast traversal of the current tree.
     fn point_for(&mut self, selector: &Selector) -> Result<(String, i32, i32), BackendError> {
-        // SE2b: a `settle: content` input never resolves its target with a new
-        // **strict** traversal: on a screen that never goes quiet that waits the
-        // step's whole `settle_timeout_ms` (20 s on the reference screen) before
-        // the input is even injected - a strict wait that can never succeed.
-        //
-        // SE2c: it must not read the cached tree either. The content signature
-        // does not hash `bounds` (a translated view's rect drifts ~1 px per
-        // traversal), so the previous step's tree is not position evidence for
-        // this action: a layout shift between the two steps would aim at a
-        // neighbour. One fresh fast traversal, floored above every sample
-        // already consumed and with no quiet window, is the cheapest honest
-        // answer.
-        let content = match self {
-            EngineBackend::Session { .. } => self.input_settle_is_content(),
-            EngineBackend::Native(_) => false,
-        };
         let tree = match self {
-            EngineBackend::Session { session, .. } => {
-                if content {
-                    session.fresh_input_tree()?
-                } else {
-                    session.tree()?
-                }
-            }
+            EngineBackend::Session { session, .. } => session.fresh_input_tree()?,
             EngineBackend::Native(_) => unreachable!("native path forwards input"),
         };
         let node = match if selector.index.is_some() {
@@ -1801,6 +1771,18 @@ fn settle_timeout_error(settle: serde_json::Value, context: &str, frame_seq: u64
         .get("animating")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
+    let infinite_animators = settle
+        .get("infinite_animators")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!([]));
+    let active_view_animations = settle
+        .get("active_view_animations")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!([]));
+    let changing_regions = settle
+        .get("changing_regions")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!([]));
     BackendError::Protocol {
         code: ErrorCode::Timeout,
         detail: format!(
@@ -1809,18 +1791,23 @@ fn settle_timeout_error(settle: serde_json::Value, context: &str, frame_seq: u64
         ),
         hint: Some(
             "settle_timeout_ms changes only the deadline. In verify, a timed-out settle is a \
-             TIMEOUT failure and never a pass. For a screen that animates forever in pixels \
-             (React Native `Animated`, a custom `ValueAnimator`), `animations:off` does not \
-             help: use `settle: content` on the step (content-stable: the UI tree's text, \
-             nodes and state stop changing even while the pixels keep moving). Tree/text \
+             TIMEOUT failure and never a pass. A screen whose pixels keep moving can be read \
+             on its content-stable tree with `settle: content` on the step (the UI tree's \
+             text, nodes and state stop changing even while the pixels keep moving); tree/text \
              assertions and `wait_for` accept it too, and `wait_for`/`assert_*` fall back to it \
-             by default. The latest tree/frame is kept in the step evidence."
+             by default. For framework animations `animations: off` stops the animator scale; it \
+             does not stop app-driven loops (React Native `Animated`, custom update-listener \
+             animators), where `settle: content` is the honest rule. The latest tree/frame is \
+             kept in the step evidence."
                 .to_string(),
         ),
         details: Some(serde_json::json!({
             "settle": settle,
             "reason": reason,
             "animating": animating,
+            "infinite_animators": infinite_animators,
+            "active_view_animations": active_view_animations,
+            "changing_regions": changing_regions,
             "frame_seq": frame_seq,
             "context": context,
         })),
@@ -3100,6 +3087,12 @@ mod engine_tests {
             Ok(())
         }
 
+        fn long_press(&mut self, x: i32, y: i32, duration_ms: u64) -> Result<(), BackendError> {
+            self.record(format!("long_press({x},{y},{duration_ms})"));
+            self.publish(self.fresh_top);
+            Ok(())
+        }
+
         fn tap(&mut self, x: i32, y: i32) -> Result<(), BackendError> {
             self.tap_in_window("", x, y)
         }
@@ -3134,56 +3127,69 @@ mod engine_tests {
         }
     }
 
-    /// SE2c: a `settle: content` input resolves its target on ONE fresh
-    /// traversal, never on the previous step's cached tree.
-    ///
-    /// The content signature does not hash `bounds` (a translated view's rect
-    /// drifts ~1 px per traversal), so the cached tree is not position evidence
-    /// for the next action: here it says the Increment button is at y 368-494
-    /// while every fresh traversal says 568-694. Before the fix the content path
-    /// read the cached tree and tapped (157, 431), a neighbour 200 px up.
     #[test]
-    fn a_content_input_resolves_its_target_on_a_fresh_traversal() {
-        let session = ContentResolutionSession::new("content");
-        let calls = session.calls();
-        let mut backend = EngineBackend::session(Box::new(session));
+    fn every_input_settle_mode_resolves_its_target_on_a_fresh_traversal() {
         let tap = InputAction::Tap {
             selector: Some(Selector::by_id("inc")),
             x: None,
             y: None,
         };
-        backend.input(&tap).expect("content tap");
-        let log = calls.lock().unwrap().clone();
-        assert!(
-            log.contains(&"fresh_input_tree".to_string()),
-            "a content input must resolve on a fresh traversal: {log:?}"
-        );
-        assert!(
-            log.iter()
-                .filter(|call| *call == "fresh_input_tree" || *call == "tree")
-                .count()
-                == 1,
-            "a content input resolves on exactly one fresh traversal: {log:?}"
-        );
-        assert!(
-            log.iter().any(|call| call == "tap_in_window(,157,631)"),
-            "the tap must land on the fresh bounds (157,631), not the cached (157,431): {log:?}"
-        );
+        let long_press = InputAction::LongPress {
+            selector: Some(Selector::by_id("inc")),
+            x: None,
+            y: None,
+            duration_ms: 600,
+        };
+        for mode in ["content", "strict", "fast"] {
+            for action in [&tap, &long_press] {
+                let session = ContentResolutionSession::new(mode);
+                let calls = session.calls();
+                let mut backend = EngineBackend::session(Box::new(session));
+                backend.input(action).expect("input");
+                let log = calls.lock().unwrap().clone();
+                assert!(
+                    log.contains(&"fresh_input_tree".to_string()),
+                    "{mode} input must resolve on a fresh traversal: {log:?}"
+                );
+                assert_eq!(
+                    log.iter().filter(|call| *call == "fresh_input_tree").count(),
+                    1,
+                    "{mode} input resolves on exactly one fresh traversal: {log:?}"
+                );
+                let expected = if matches!(action, InputAction::LongPress { .. }) {
+                    "long_press(157,631,600)"
+                } else {
+                    "tap_in_window(,157,631)"
+                };
+                assert!(
+                    log.iter().any(|call| call == expected),
+                    "{mode} input must land on the fresh bounds (157,631), not the cached (157,431): {log:?}"
+                );
+            }
+        }
+    }
 
-        // A strict input is unchanged: it keeps its own strict traversal.
-        let session = ContentResolutionSession::new("strict");
-        let calls = session.calls();
-        let mut backend = EngineBackend::session(Box::new(session));
-        backend.input(&tap).expect("strict tap");
-        let log = calls.lock().unwrap().clone();
-        assert!(
-            !log.iter().any(|call| call == "fresh_input_tree"),
-            "a strict input has no fresh-resolution path: {log:?}"
-        );
-        assert!(
-            log.iter().any(|call| call == "tree"),
-            "a strict input resolves on a strict traversal: {log:?}"
-        );
+    #[test]
+    fn strict_timeout_diagnostics_name_animators_views_and_regions() {
+        let settle = serde_json::json!({
+            "mode": "strict",
+            "settled": false,
+            "reason": "animating",
+            "animating": true,
+            "infinite_animators": [{"kind": "value-animator", "label": "ShimmerView"}],
+            "active_view_animations": [{"kind": "view-animation", "label": "Blink"}],
+            "changing_regions": ["[0,0][1080,100]"],
+        });
+        let protocol = settle_timeout_error(settle.clone(), "tap", 42).to_protocol_error();
+        assert_eq!(protocol.code, ErrorCode::Timeout);
+        let details = protocol.details.expect("details");
+        assert_eq!(details["infinite_animators"], settle["infinite_animators"]);
+        assert_eq!(details["active_view_animations"], settle["active_view_animations"]);
+        assert_eq!(details["changing_regions"], settle["changing_regions"]);
+        assert_eq!(details["frame_seq"], 42);
+        let hint = protocol.hint;
+        assert!(hint.contains("settle: content"), "{hint}");
+        assert!(hint.contains("animations: off"), "{hint}");
     }
 
     #[test]
