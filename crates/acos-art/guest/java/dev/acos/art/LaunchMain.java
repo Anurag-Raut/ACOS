@@ -4069,10 +4069,11 @@ public final class LaunchMain {
             StringBuilder one = new StringBuilder(4096);
             try {
                 int[] origin = rootOrigin(root);
-                OcclusionWalk walk = new OcclusionWalk();
+                OcclusionWalk walk = probeOcclusionWalk();
+                walk.reset();
                 collectLayoutSizes(root, walk.layout);
-                walk.occluded = new boolean[walk.layout.size()];
-                markOcclusionTree(root, 0, origin, new java.util.ArrayList<int[]>(),
+                walk.prepareOccluded(walk.layout.size());
+                markOcclusionTree(root, 0, origin, java.util.Collections.<int[]>emptyList(),
                         true, walk);
                 appendViewJson(root, one, budget, truncated, label, origin, walk);
             } catch (Throwable t) {
@@ -4093,10 +4094,11 @@ public final class LaunchMain {
             StringBuilder one = new StringBuilder(4096);
             try {
                 int[] origin = rootOrigin((View) decor);
-                OcclusionWalk walk = new OcclusionWalk();
+                OcclusionWalk walk = probeOcclusionWalk();
+                walk.reset();
                 collectLayoutSizes((View) decor, walk.layout);
-                walk.occluded = new boolean[walk.layout.size()];
-                markOcclusionTree((View) decor, 0, origin, new java.util.ArrayList<int[]>(),
+                walk.prepareOccluded(walk.layout.size());
+                markOcclusionTree((View) decor, 0, origin, java.util.Collections.<int[]>emptyList(),
                         true, walk);
                 appendViewJson((View) decor, one, budget, truncated, "main", origin, walk);
             } catch (Throwable t) {
@@ -4459,25 +4461,42 @@ public final class LaunchMain {
      * screen origin is added and the result is clipped to the display: a view
      * outside the window/display is not visible to the user either.
      */
-    static int[] visibleRectOnScreen(View v, int[] rootOrigin) {
+    static boolean visibleRectOnScreen(View v, int[] rootOrigin, OcclusionWalk walk, int[] out) {
         try {
-            android.graphics.Rect r = new android.graphics.Rect();
-            if (!v.getGlobalVisibleRect(r) || r.isEmpty()) return null;
+            android.graphics.Rect r = walk.rectScratch;
+            if (!v.getGlobalVisibleRect(r) || r.isEmpty()) return false;
             int left = rootOrigin[0] + r.left;
             int top = rootOrigin[1] + r.top;
             int right = rootOrigin[0] + r.right;
             int bottom = rootOrigin[1] + r.bottom;
-            int[] d = displayBounds(v);
-            if (d[2] > d[0] && d[3] > d[1]) {
-                if (left < d[0]) left = d[0];
-                if (top < d[1]) top = d[1];
-                if (right > d[2]) right = d[2];
-                if (bottom > d[3]) bottom = d[3];
+            int w = PANEL_W;
+            int h = PANEL_H;
+            if (w <= 0 || h <= 0) {
+                w = 0;
+                h = 0;
+                try {
+                    android.util.DisplayMetrics m = v.getResources().getDisplayMetrics();
+                    if (m != null && m.widthPixels > 0 && m.heightPixels > 0) {
+                        w = m.widthPixels;
+                        h = m.heightPixels;
+                    }
+                } catch (Throwable ignored) {
+                }
             }
-            if (right <= left || bottom <= top) return null;
-            return new int[]{left, top, right, bottom};
+            if (w > 0 && h > 0) {
+                if (left < 0) left = 0;
+                if (top < 0) top = 0;
+                if (right > w) right = w;
+                if (bottom > h) bottom = h;
+            }
+            if (right <= left || bottom <= top) return false;
+            out[0] = left;
+            out[1] = top;
+            out[2] = right;
+            out[3] = bottom;
+            return true;
         } catch (Throwable ignored) {
-            return null;
+            return false;
         }
     }
 
@@ -4498,7 +4517,7 @@ public final class LaunchMain {
      * (`isShown`, `getAlpha`, `getGlobalVisibleRect`), so the answer never
      * silently degrades to "visible".
      */
-    static boolean visibleToUser(View v) {
+    static boolean visibleToUser(View v, OcclusionWalk walk) {
         if (!sVisibleToUserProbed) {
             sVisibleToUserProbed = true;
             try {
@@ -4510,16 +4529,15 @@ public final class LaunchMain {
         }
         if (sVisibleToUser != null) {
             try {
-                Object r = sVisibleToUser.invoke(v);
+                Object r = sVisibleToUser.invoke(v, sEmptyCallArgs);
                 if (r instanceof Boolean) return ((Boolean) r).booleanValue();
             } catch (Throwable ignored) {
-                // One honest fallback below; do not retry the lookup per node.
                 sVisibleToUser = null;
             }
         }
         try {
             if (!v.isShown() || v.getAlpha() <= 0f) return false;
-            android.graphics.Rect r = new android.graphics.Rect();
+            android.graphics.Rect r = walk.rectScratch3;
             return v.getGlobalVisibleRect(r) && !r.isEmpty();
         } catch (Throwable ignored) {
             return false;
@@ -4530,8 +4548,14 @@ public final class LaunchMain {
         private int[] sizes = new int[64];
         private int size;
 
+        void reset() {
+            size = 0;
+        }
+
         int addSlot() {
-            if (size == sizes.length) sizes = java.util.Arrays.copyOf(sizes, size * 2);
+            if (size == sizes.length) {
+                sizes = java.util.Arrays.copyOf(sizes, Math.max(64, size * 2));
+            }
             int slot = size++;
             sizes[slot] = 0;
             return slot;
@@ -4550,15 +4574,91 @@ public final class LaunchMain {
         }
     }
 
+    static final class CoverLists {
+        final java.util.ArrayList<int[]> subtree = new java.util.ArrayList<int[]>();
+        final java.util.ArrayList<int[]> later = new java.util.ArrayList<int[]>();
+        final java.util.ArrayList<int[]> merged = new java.util.ArrayList<int[]>();
+    }
+
     static final class OcclusionWalk {
         final LayoutIndex layout = new LayoutIndex();
-        boolean[] occluded;
+        boolean[] occluded = new boolean[0];
         int appendIndex;
+        private int occludedSize;
+        private int[] scratch = new int[64];
+        private CoverLists[] coverPool = new CoverLists[8];
+        private int[][] rectPool = new int[64][];
+        private int rectCount;
+        final android.graphics.Rect rectScratch = new android.graphics.Rect();
+        final android.graphics.Rect rectScratch2 = new android.graphics.Rect();
+        final android.graphics.Rect rectScratch3 = new android.graphics.Rect();
+        final android.graphics.Outline outlineScratch = new android.graphics.Outline();
+        final int[] tmpRect = new int[4];
+        final int[] tmpLoc = new int[2];
+        final int[] tmpScreen = new int[2];
+        final int[] tmpClip = new int[4];
+
+        void reset() {
+            layout.reset();
+            appendIndex = 0;
+            rectCount = 0;
+            occludedSize = 0;
+        }
+
+        void prepareOccluded(int n) {
+            occludedSize = n;
+            if (occluded.length < n) {
+                occluded = new boolean[Math.max(n, occluded.length * 2)];
+            }
+            java.util.Arrays.fill(occluded, 0, n, false);
+        }
 
         boolean consume() {
-            return occluded != null && appendIndex < occluded.length && occluded[appendIndex++];
+            return occluded != null && appendIndex < occludedSize && occluded[appendIndex++];
+        }
+
+        void ensureScratch(int n) {
+            if (n > scratch.length) {
+                scratch = java.util.Arrays.copyOf(scratch, Math.max(n, scratch.length * 2));
+            }
+        }
+
+        CoverLists covers(int depth) {
+            if (depth >= coverPool.length) {
+                coverPool = java.util.Arrays.copyOf(coverPool, depth * 2);
+            }
+            CoverLists c = coverPool[depth];
+            if (c == null) {
+                c = new CoverLists();
+                coverPool[depth] = c;
+            }
+            return c;
+        }
+
+        int[] newRect() {
+            if (rectCount == rectPool.length) {
+                rectPool = java.util.Arrays.copyOf(rectPool, rectPool.length * 2);
+            }
+            int[] r = rectPool[rectCount];
+            if (r == null) {
+                r = new int[4];
+                rectPool[rectCount] = r;
+            }
+            rectCount++;
+            return r;
         }
     }
+
+    static OcclusionWalk sOcclusionWalk;
+
+    static OcclusionWalk probeOcclusionWalk() {
+        if (sOcclusionWalk == null) {
+            sOcclusionWalk = new OcclusionWalk();
+        }
+        return sOcclusionWalk;
+    }
+    static final Object[] sEmptyCallArgs = new Object[0];
+    static final Object[] sOneCallArg = new Object[1];
 
     static int collectLayoutSizes(View v, LayoutIndex layout) {
         int slot = layout.addSlot();
@@ -4647,7 +4747,7 @@ public final class LaunchMain {
         return true;
     }
 
-    static boolean hasOpaqueBackground(View v) {
+    static boolean hasOpaqueBackground(View v, OcclusionWalk walk) {
         if (v instanceof android.view.SurfaceView) return false;
         try {
             int width = v.getWidth();
@@ -4656,9 +4756,10 @@ public final class LaunchMain {
             android.graphics.drawable.Drawable bg = v.getBackground();
             if (bg == null) return false;
             if (!ownAlphaIsOne(v)) return false;
-            android.graphics.Rect bounds = new android.graphics.Rect(0, 0, width, height);
+            android.graphics.Rect bounds = walk.rectScratch;
+            bounds.set(0, 0, width, height);
             if (!bounds.equals(bg.getBounds())) return false;
-            return isOpaqueDrawable(bg, bounds);
+            return isOpaqueDrawable(bg, bounds, walk);
         } catch (Throwable t) {
             return false;
         }
@@ -4732,7 +4833,7 @@ public final class LaunchMain {
         java.lang.reflect.Method m = rnMethod(style.getClass(), "hasRoundedBorders");
         if (m == null) return true;
         try {
-            Object value = m.invoke(style);
+            Object value = m.invoke(style, sEmptyCallArgs);
             if (!(value instanceof Boolean)) return true;
             return ((Boolean) value).booleanValue();
         } catch (Throwable t) {
@@ -4797,7 +4898,7 @@ public final class LaunchMain {
     }
 
     static boolean isOpaqueRnCompositeBackground(android.graphics.drawable.Drawable bg,
-            android.graphics.Rect bounds) {
+            android.graphics.Rect bounds, OcclusionWalk walk) {
         Object background = rnGet(bg, "background");
         if (background == RN_MISSING) return false;
         if (!rnBorderRadiusUnrounded(rnGet(bg, "borderRadius"))) return false;
@@ -4838,13 +4939,13 @@ public final class LaunchMain {
             android.graphics.drawable.Drawable original =
                     (android.graphics.drawable.Drawable) originalBackground;
             if (!bounds.equals(original.getBounds())) return false;
-            return isOpaqueDrawable(original, bounds);
+            return isOpaqueDrawable(original, bounds, walk);
         }
         return false;
     }
 
     static boolean isOpaqueDrawable(android.graphics.drawable.Drawable bg,
-            android.graphics.Rect bounds) {
+            android.graphics.Rect bounds, OcclusionWalk walk) {
         if (bg == null) return false;
         try {
             if (bg.getAlpha() != 255) return false;
@@ -4856,26 +4957,29 @@ public final class LaunchMain {
             }
             if (bg instanceof android.graphics.drawable.GradientDrawable) {
                 if (bg.getOpacity() != android.graphics.PixelFormat.OPAQUE) return false;
-                android.graphics.Outline outline = new android.graphics.Outline();
+                android.graphics.Outline outline = walk.outlineScratch;
+                outline.setEmpty();
                 bg.getOutline(outline);
-                android.graphics.Rect r = new android.graphics.Rect();
+                android.graphics.Rect r = walk.rectScratch2;
                 return outline.getRadius() <= 0f && outline.getRect(r) && r.equals(bounds);
             }
             if (bg.getClass().getName().equals(RN_BACKGROUND)) {
                 return isOpaqueRnBackground(bg, bounds);
             }
             if (bg.getClass().getName().equals(RN_COMPOSITE_BACKGROUND)) {
-                android.graphics.Outline outline = new android.graphics.Outline();
+                android.graphics.Outline outline = walk.outlineScratch;
+                outline.setEmpty();
                 bg.getOutline(outline);
-                android.graphics.Rect r = new android.graphics.Rect();
+                android.graphics.Rect r = walk.rectScratch2;
                 if (outline.isEmpty() || outline.getRadius() > 0f || !outline.getRect(r)
                         || !r.equals(bounds)) return false;
-                return isOpaqueRnCompositeBackground(bg, bounds);
+                return isOpaqueRnCompositeBackground(bg, bounds, walk);
             }
             if (bg instanceof android.graphics.drawable.LayerDrawable) {
-                android.graphics.Outline outline = new android.graphics.Outline();
+                android.graphics.Outline outline = walk.outlineScratch;
+                outline.setEmpty();
                 bg.getOutline(outline);
-                android.graphics.Rect r = new android.graphics.Rect();
+                android.graphics.Rect r = walk.rectScratch2;
                 if (outline.isEmpty() || outline.getRadius() > 0f || !outline.getRect(r)
                         || !r.equals(bounds)) return false;
                 android.graphics.drawable.LayerDrawable layers =
@@ -4885,7 +4989,7 @@ public final class LaunchMain {
                     android.graphics.drawable.Drawable layer = layers.getDrawable(i);
                     if (layer == null) continue;
                     if (!bounds.equals(layer.getBounds())) continue;
-                    if (isOpaqueDrawable(layer, bounds)) return true;
+                    if (isOpaqueDrawable(layer, bounds, walk)) return true;
                 }
                 return false;
             }
@@ -4919,7 +5023,7 @@ public final class LaunchMain {
         try {
             java.lang.reflect.Method m = groupDrawingOrderEnabledMethod();
             if (m != null) {
-                Object value = m.invoke(g);
+                Object value = m.invoke(g, sEmptyCallArgs);
                 custom = Boolean.TRUE.equals(value);
             } else {
                 Object flags = get(g, "mGroupFlags");
@@ -4948,7 +5052,8 @@ public final class LaunchMain {
                 order = new int[count];
                 boolean[] seen = new boolean[count];
                 for (int i = 0; i < count; i++) {
-                    Object value = m.invoke(g, i);
+                    sOneCallArg[0] = Integer.valueOf(i);
+                    Object value = m.invoke(g, sOneCallArg);
                     if (!(value instanceof Integer)) return null;
                     int idx = ((Integer) value).intValue();
                     if (idx < 0 || idx >= count || seen[idx]) return null;
@@ -5015,14 +5120,15 @@ public final class LaunchMain {
         for (int i = 0; i < source.size(); i++) addCover(target, source.get(i));
     }
 
-    static boolean hasNonRectangularOutlineClip(View v) {
+    static boolean hasNonRectangularOutlineClip(View v, OcclusionWalk walk) {
         try {
             if (!v.getClipToOutline()) return false;
             android.graphics.drawable.Drawable bg = v.getBackground();
             if (bg == null) return true;
-            android.graphics.Outline outline = new android.graphics.Outline();
+            android.graphics.Outline outline = walk.outlineScratch;
+            outline.setEmpty();
             bg.getOutline(outline);
-            android.graphics.Rect r = new android.graphics.Rect();
+            android.graphics.Rect r = walk.rectScratch2;
             if (outline.isEmpty() || outline.getRadius() > 0f || !outline.getRect(r)) {
                 return true;
             }
@@ -5033,34 +5139,37 @@ public final class LaunchMain {
         }
     }
 
-    static int[] coverRectOnScreen(View v, int[] rootOrigin) {
+    static int[] coverRectOnScreen(View v, int[] rootOrigin, OcclusionWalk walk) {
         try {
             if (v.getAnimation() != null) return null;
             if (!v.getMatrix().isIdentity()) return null;
-            if (hasNonRectangularOutlineClip(v)) return null;
+            if (hasNonRectangularOutlineClip(v, walk)) return null;
             android.view.ViewParent p = v.getParent();
             int guard = 0;
             while (p instanceof View && guard++ < 256) {
                 View ancestor = (View) p;
                 if (ancestor.getAnimation() != null) return null;
                 if (!ancestor.getMatrix().isIdentity()) return null;
-                if (hasNonRectangularOutlineClip(ancestor)) return null;
+                if (hasNonRectangularOutlineClip(ancestor, walk)) return null;
                 if (ancestor instanceof android.view.SurfaceView) return null;
                 p = ancestor.getParent();
             }
         } catch (Throwable t) {
             return null;
         }
-        int[] rect = visibleRectOnScreen(v, rootOrigin);
-        if (rect == null) return null;
+        int[] rect = walk.newRect();
+        if (!visibleRectOnScreen(v, rootOrigin, walk, rect)) return null;
         try {
-            android.graphics.Rect clip = new android.graphics.Rect();
-            if (v.getClipBounds(clip)) {
+            if (v.getClipBounds(walk.rectScratch2)) {
+                android.graphics.Rect clip = walk.rectScratch2;
                 if (clip.isEmpty()) return null;
-                int[] loc = new int[2];
+                int[] loc = walk.tmpLoc;
                 v.getLocationOnScreen(loc);
-                if (!intersectRect(rect, new int[]{loc[0] + clip.left, loc[1] + clip.top,
-                        loc[0] + clip.right, loc[1] + clip.bottom})) return null;
+                walk.tmpClip[0] = loc[0] + clip.left;
+                walk.tmpClip[1] = loc[1] + clip.top;
+                walk.tmpClip[2] = loc[0] + clip.right;
+                walk.tmpClip[3] = loc[1] + clip.bottom;
+                if (!intersectRect(rect, walk.tmpClip)) return null;
             }
         } catch (Throwable ignored) {
         }
@@ -5075,7 +5184,7 @@ public final class LaunchMain {
                 } catch (Throwable ignored) {
                 }
                 if (clipChildren) {
-                    int[] loc = new int[2];
+                    int[] loc = walk.tmpLoc;
                     g.getLocationOnScreen(loc);
                     int left = loc[0];
                     int top = loc[1];
@@ -5090,7 +5199,11 @@ public final class LaunchMain {
                         }
                     } catch (Throwable ignored) {
                     }
-                    if (!intersectRect(rect, new int[]{left, top, right, bottom})) return null;
+                    walk.tmpClip[0] = left;
+                    walk.tmpClip[1] = top;
+                    walk.tmpClip[2] = right;
+                    walk.tmpClip[3] = bottom;
+                    if (!intersectRect(rect, walk.tmpClip)) return null;
                 }
                 p = g.getParent();
             }
@@ -5102,6 +5215,12 @@ public final class LaunchMain {
 
     static java.util.List<int[]> markOcclusionTree(View v, int layoutStart, int[] rootOrigin,
             java.util.List<int[]> inherited, boolean ancestorsAlphaOne, OcclusionWalk walk) {
+        return markOcclusionTree(v, layoutStart, rootOrigin, inherited, ancestorsAlphaOne, walk, 0, 0);
+    }
+
+    static java.util.List<int[]> markOcclusionTree(View v, int layoutStart, int[] rootOrigin,
+            java.util.List<int[]> inherited, boolean ancestorsAlphaOne, OcclusionWalk walk,
+            int depth, int scratchBase) {
         boolean shown;
         try {
             shown = v.isShown() && v.getVisibility() == View.VISIBLE;
@@ -5109,97 +5228,97 @@ public final class LaunchMain {
             return java.util.Collections.emptyList();
         }
         if (!shown) return java.util.Collections.emptyList();
-        if (!inherited.isEmpty() && visibleToUser(v)) {
-            int[] rect = visibleRectOnScreen(v, rootOrigin);
-            if (rect != null) {
-                for (int i = 0; i < inherited.size(); i++) {
-                    if (rectContains(inherited.get(i), rect)) {
-                        walk.occluded[layoutStart] = true;
-                        break;
-                    }
+        CoverLists covers = walk.covers(depth);
+        covers.subtree.clear();
+        covers.later.clear();
+        covers.merged.clear();
+        if (!inherited.isEmpty() && visibleToUser(v, walk)
+                && visibleRectOnScreen(v, rootOrigin, walk, walk.tmpRect)) {
+            for (int i = 0; i < inherited.size(); i++) {
+                if (rectContains(inherited.get(i), walk.tmpRect)) {
+                    walk.occluded[layoutStart] = true;
+                    break;
                 }
             }
         }
         boolean selfAlphaOne = ancestorsAlphaOne && viewAlphaIsOne(v);
-        java.util.List<int[]> subtreeCovers = null;
-        if (selfAlphaOne && hasOpaqueBackground(v) && visibleToUser(v)) {
-            int[] rect = coverRectOnScreen(v, rootOrigin);
+        if (selfAlphaOne && hasOpaqueBackground(v, walk) && visibleToUser(v, walk)) {
+            int[] rect = coverRectOnScreen(v, rootOrigin, walk);
             if (rect != null) {
-                subtreeCovers = new java.util.ArrayList<>();
-                addCover(subtreeCovers, rect);
+                addCover(covers.subtree, rect);
             }
         }
         if (!(v instanceof ViewGroup)) {
-            return subtreeCovers == null ? java.util.Collections.emptyList() : subtreeCovers;
+            return covers.subtree.isEmpty()
+                    ? java.util.Collections.<int[]>emptyList() : covers.subtree;
         }
         ViewGroup g = (ViewGroup) v;
         int rawCount = g.getChildCount();
-        int[] childStart = new int[rawCount];
-        java.util.Arrays.fill(childStart, -1);
+        walk.ensureScratch(scratchBase + rawCount);
         int cursor = layoutStart + 1;
         for (int i = 0; i < rawCount; i++) {
+            walk.scratch[scratchBase + i] = -1;
             View child = ViewChildren.childAt(g, i);
             if (child == null) continue;
-            childStart[i] = cursor;
+            walk.scratch[scratchBase + i] = cursor;
             cursor += walk.layout.get(cursor);
         }
         int[] order = childDrawingOrder(g, rawCount);
         if (order == null) {
             for (int i = 0; i < rawCount; i++) {
                 View child = ViewChildren.childAt(g, i);
-                if (child == null || childStart[i] < 0) continue;
-                java.util.List<int[]> childCovers = markOcclusionTree(child, childStart[i],
-                        rootOrigin, inherited, selfAlphaOne, walk);
+                if (child == null || walk.scratch[scratchBase + i] < 0) continue;
+                java.util.List<int[]> childCovers = markOcclusionTree(child,
+                        walk.scratch[scratchBase + i], rootOrigin, inherited, selfAlphaOne, walk,
+                        depth + 1, scratchBase + rawCount);
                 if (!childCovers.isEmpty()) {
-                    if (subtreeCovers == null) subtreeCovers = new java.util.ArrayList<>();
-                    mergeCovers(subtreeCovers, childCovers);
+                    mergeCovers(covers.subtree, childCovers);
                 }
             }
-            return subtreeCovers == null ? java.util.Collections.emptyList() : subtreeCovers;
+            return covers.subtree.isEmpty()
+                    ? java.util.Collections.<int[]>emptyList() : covers.subtree;
         }
-        java.util.List<int[]> later = null;
         for (int pos = order.length - 1; pos >= 0; pos--) {
             int idx = order[pos];
             if (idx < 0 || idx >= rawCount) continue;
             View child = ViewChildren.childAt(g, idx);
             if (child == null) continue;
             if (child.getParent() != g) continue;
-            int start = childStart[idx];
+            int start = walk.scratch[scratchBase + idx];
             if (start < 0) continue;
             java.util.List<int[]> coversForChild = inherited;
-            if (later != null && !later.isEmpty()) {
+            if (!covers.later.isEmpty()) {
                 if (inherited.isEmpty()) {
-                    coversForChild = later;
+                    coversForChild = covers.later;
                 } else {
-                    coversForChild = new java.util.ArrayList<>(inherited.size() + later.size());
-                    coversForChild.addAll(inherited);
-                    coversForChild.addAll(later);
+                    covers.merged.clear();
+                    covers.merged.addAll(inherited);
+                    covers.merged.addAll(covers.later);
+                    coversForChild = covers.merged;
                 }
             }
             java.util.List<int[]> childCovers = markOcclusionTree(child, start, rootOrigin,
-                    coversForChild, selfAlphaOne, walk);
+                    coversForChild, selfAlphaOne, walk, depth + 1, scratchBase + rawCount);
             if (!childCovers.isEmpty()) {
-                if (subtreeCovers == null) subtreeCovers = new java.util.ArrayList<>();
-                mergeCovers(subtreeCovers, childCovers);
+                mergeCovers(covers.subtree, childCovers);
                 if (pos > 0) {
-                    if (later == null) later = new java.util.ArrayList<>();
-                    mergeCovers(later, childCovers);
+                    mergeCovers(covers.later, childCovers);
                 }
             }
         }
         for (int i = 0; i < rawCount; i++) {
             View child = ViewChildren.childAt(g, i);
             if (child == null || child.getParent() == g) continue;
-            int start = childStart[i];
+            int start = walk.scratch[scratchBase + i];
             if (start < 0) continue;
             java.util.List<int[]> childCovers = markOcclusionTree(child, start, rootOrigin,
-                    inherited, selfAlphaOne, walk);
+                    inherited, selfAlphaOne, walk, depth + 1, scratchBase + rawCount);
             if (!childCovers.isEmpty()) {
-                if (subtreeCovers == null) subtreeCovers = new java.util.ArrayList<>();
-                mergeCovers(subtreeCovers, childCovers);
+                mergeCovers(covers.subtree, childCovers);
             }
         }
-        return subtreeCovers == null ? java.util.Collections.emptyList() : subtreeCovers;
+        return covers.subtree.isEmpty()
+                ? java.util.Collections.<int[]>emptyList() : covers.subtree;
     }
 
     static void appendViewJson(View v, StringBuilder out, int[] budget, boolean[] truncated,
@@ -5210,7 +5329,9 @@ public final class LaunchMain {
         }
         boolean isOccluded = occluded != null && occluded.consume();
         quietViewRipples(v);
-        int[] loc = new int[2];
+        int[] loc = occluded.tmpLoc;
+        loc[0] = 0;
+        loc[1] = 0;
         try {
             v.getLocationInWindow(loc);
         } catch (Throwable ignored) {
@@ -5315,7 +5436,9 @@ public final class LaunchMain {
             } catch (Throwable ignored) {
             }
         }
-        int[] screen = new int[2];
+        int[] screen = occluded.tmpScreen;
+        screen[0] = 0;
+        screen[1] = 0;
         try {
             v.getLocationOnScreen(screen);
         } catch (Throwable ignored) {
@@ -5366,8 +5489,9 @@ public final class LaunchMain {
         // User-visible means "on screen", not "VISIBLE flag set": a warm-mounted
         // pager page at x=+displayWidth reports VISIBLE but the user cannot see
         // it. The rect is the framework's clipped global rect in display space.
-        int[] visibleRect = visibleRectOnScreen(v, rootOrigin);
-        boolean visible = visibleRect != null && visibleToUser(v);
+        int[] visibleRect = occluded.tmpRect;
+        boolean hasVisibleRect = visibleRectOnScreen(v, rootOrigin, occluded, visibleRect);
+        boolean visible = hasVisibleRect && visibleToUser(v, occluded);
         out.append("{\"class\":\"").append(jesc(cls)).append('"')
                 .append(",\"id\":\"").append(jesc(idName)).append('"')
                 .append(",\"text\":\"").append(jesc(text)).append('"')
@@ -5383,9 +5507,8 @@ public final class LaunchMain {
                 .append(screen[1]).append("][").append(screen[0] + v.getWidth())
                 .append(',').append(screen[1] + v.getHeight()).append("]\"")
                 .append(",\"visible_bounds\":\"")
-                .append(visibleRect == null ? ""
-                        : "[" + visibleRect[0] + "," + visibleRect[1] + "]["
-                                + visibleRect[2] + "," + visibleRect[3] + "]")
+                .append(hasVisibleRect ? "[" + visibleRect[0] + "," + visibleRect[1] + "]["
+                                + visibleRect[2] + "," + visibleRect[3] + "]" : "")
                 .append('"')
                 .append(",\"visible\":").append(visible)
                 .append(isOccluded ? ",\"occluded\":true" : "")
