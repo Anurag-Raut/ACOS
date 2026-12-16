@@ -1,9 +1,9 @@
 version: 1
 name: negative-system-battery-off-wrong
 description: >-
-  With system.battery off there is no sticky battery intent; asserting a
-  present battery report must fail with ASSERTION_FAILED instead of passing.
-app: fixtures/build/apps/jobs-probe.apk
+  With system.battery off the sticky battery intent has present=false; asserting
+  a present battery report must fail with ASSERTION_FAILED instead of passing.
+app: fixtures/build/apps/battery-off-probe.apk
 engine: art
 fallback: forbid
 api_level: 34
@@ -14,16 +14,11 @@ expect_error: {code: ASSERTION_FAILED}
 budgets: {memory_mib: 512, wall_ms: 120000}
 steps:
   - launch:
-      activity: dev.acos.fixtures.jobsprobe/.MainActivity
+      activity: dev.acos.fixtures.batteryoff/.MainActivity
       clear_state: true
   - wait_for:
-      selector: {id: report}
+      selector: {id: status, text: {exact: done}}
       timeout_ms: 20000
-  - tap:
-      selector: {id: check_battery}
-  - wait_for:
-      selector: {id: report, text: {contains: "battery_sticky=null"}}
-      timeout_ms: 10000
   - assert_text:
       selector: {id: report}
-      text: {contains: "battery_sticky=present level=80"}
+      text: {contains: "sticky=present present=true"}

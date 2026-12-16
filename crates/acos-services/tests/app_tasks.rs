@@ -2,7 +2,9 @@ use std::sync::{Arc, Mutex};
 
 use acos_aidl::MethodInfo;
 use acos_parcel::{BinderId, Parcel};
-use acos_services::atms::{AppTaskService, AtmsInterface, AtmsService, AtmsState};
+use acos_services::atms::{
+    ActivityLifecycle, AppTaskService, AtmsInterface, AtmsService, AtmsState, ClientTransactionItem,
+};
 use acos_services::exception::{
     read_exception, EX_ILLEGAL_ARGUMENT, EX_UNSUPPORTED_OPERATION, NO_EXCEPTION,
 };
@@ -139,6 +141,34 @@ fn app_task_finish_and_remove_task_and_missing_task_errors() {
     let mut task = AppTaskService::new(Arc::clone(&shared), task_id);
     let (exception, _) = call_app_task(&mut task, 1);
     assert_eq!(exception, NO_EXCEPTION);
+    {
+        let state = shared.lock().unwrap();
+        assert!(state.pending_lifecycle_calls.iter().any(|call| {
+            call.token == TOKEN
+                && call.method == "scheduleTransaction"
+                && call.item == (ClientTransactionItem::DestroyActivity { finished: true })
+        }));
+    }
+    let mut service = AtmsService::new(
+        AtmsInterface::ClientController,
+        Arc::clone(&shared),
+        Wiring::default(),
+    );
+    let deliveries = service.take_lifecycle_deliveries();
+    assert!(
+        deliveries.iter().any(|d| d.method == "scheduleTransaction"
+            && d.interface == "android.app.IApplicationThread"),
+        "the destroy transaction is queued for the guest app thread"
+    );
+    shared
+        .lock()
+        .unwrap()
+        .activity_destroyed(TOKEN)
+        .expect("guest acknowledges destroy");
+    assert_eq!(
+        shared.lock().unwrap().lifecycle_of(TOKEN),
+        Some(ActivityLifecycle::Destroyed)
+    );
     assert!(app_tasks(&shared, PKG).is_empty());
     let (exception, _) = call_app_task(&mut task, 1);
     assert_eq!(exception, EX_ILLEGAL_ARGUMENT);
