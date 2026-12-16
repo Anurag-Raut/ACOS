@@ -81,10 +81,13 @@ def render_metric_table(report, keys):
             delta_text = "%+.3g" % float(delta)
         label = (block.get("label") or block.get("metric") or key).replace("|", "/")
         state = block.get("state") or block.get("metric_type") or "-"
+        verdict_text = (row.get("verdict") or "-")
+        if row.get("missing_baseline") and (row.get("baseline") or {}).get("value") is None:
+            verdict_text = "no baseline"
         lines.append("| `%s` | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
             key, label, p50_text, fmt(block.get("p95")), fmt(block.get("n")),
             fmt(block.get("spread_pct"), 1), block.get("unit") or "-",
-            state, delta_text, row.get("verdict") or "-"))
+            state, delta_text, verdict_text))
     lines.append("")
     return lines
 
@@ -147,11 +150,14 @@ def render_markdown(report, version):
             pct = row.get("delta_pct")
             reason = "; ".join(row.get("reasons") or row.get("warnings") or [])
             reason = reason.replace("|", "/")
+            verdict_text = (row.get("verdict") or "-")
+            if row.get("missing_baseline") and base_val is None:
+                verdict_text = "no baseline"
             lines.append("| `%s` | %s | %s | %s | %s | %s | %s |" % (
                 key, fmt(base_val), fmt(cand_val),
                 "-" if delta is None else "%+.4g" % delta,
                 "-" if pct is None else "%+.2f%%" % pct,
-                row.get("verdict") or "-", reason))
+                verdict_text, reason))
         lines.append("")
     groups = {}
     for key, block in metrics.items():
@@ -253,7 +259,8 @@ def trend_cells(report):
                   fmt(get("cpu_idle_n1_pct"))]
         return values
     cells = {
-        "Cold start": metric_pair(report, "m3_cold_start_ms"),
+        "Cold start first host": metric_pair(report, "m3_cold_start_ms"),
+        "Cold start cached boot": metric_pair(report, "m3_cold_start_cached_boot_ms"),
         "Warm launch": "%s / %s" % (metric_pair(report, "m4_launch_strict_ms"),
                                    metric_lattice_or_p50(report, "m4_launch_fast_ms")),
         "Install": metric_pair(report, "m9_apk_ready_ms"),

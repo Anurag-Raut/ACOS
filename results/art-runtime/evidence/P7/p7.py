@@ -192,7 +192,7 @@ def screen(tree, where):
     return bench_reply.full_tree(tree, where)
 
 
-def start_daemon(scratch, tag):
+def start_daemon(scratch, tag, boot_cache=None):
     """Spawn `acos serve` and return (proc, socket_path, ms_to_socket)."""
     sock = scratch / ("s-%s.sock" % tag)
     if sock.exists():
@@ -200,6 +200,8 @@ def start_daemon(scratch, tag):
     env = dict(os.environ)
     env["ACOS_RUNTIME_DIR"] = str(scratch / ("rt-%s" % tag))
     env["ACOS_CACHE_DIR"] = str(scratch / ("cache-%s" % tag))
+    if boot_cache is not None:
+        env["ACOS_BOOT_IMAGE_CACHE"] = str(boot_cache)
     t0 = time.perf_counter()
     proc = subprocess.Popen(
         [str(BIN), "serve", "--socket", str(sock), "--idle-timeout", "600",
@@ -226,9 +228,9 @@ def stop_daemon(proc):
         proc.wait(10)
 
 
-def make_reference(scratch):
+def make_reference(scratch, boot_cache=None):
     """One warm launch -> the verified count-0 reference frame (P6 rule)."""
-    proc, sock, sock_ms = start_daemon(scratch, "ref")
+    proc, sock, sock_ms = start_daemon(scratch, "ref", boot_cache=boot_cache)
     try:
         d = Daemon(sock)
         base = {"session_id": "s_ref"}
@@ -380,7 +382,7 @@ def phase_m4(scratch, reps, ref, out):
     return payload
 
 
-def phase_m3(scratch, reps, ref, out, drop):
+def phase_m3(scratch, reps, ref, out, drop, boot_cache=None):
     rows = []
     for i in range(reps):
         tag = "m3c%d" % i if drop else "m3%d" % i
@@ -389,7 +391,7 @@ def phase_m3(scratch, reps, ref, out, drop):
         if drop:
             row["fadvise"] = fadv_drop(cold_files())
         t0, t0_utc = time.perf_counter(), utc()
-        proc, sock, sock_ms = start_daemon(scratch, tag)
+        proc, sock, sock_ms = start_daemon(scratch, tag, boot_cache=boot_cache)
         row["daemon_start_ms"] = sock_ms
         try:
             d = Daemon(sock)

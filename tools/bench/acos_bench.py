@@ -94,7 +94,8 @@ METRICS = {
         "metric": "M1", "label": "M1 idle memory, 1 app",
         "unit": "MiB", "category": "memory", "direction": "lower",
         "method": "cgroup v2 memory.stat anon+shmem (job scope + guest scopes, "
-                  "sampler's own anon+shmem charged back), 60 s after first frame, N=1",
+                  "every harness process in the job scope charged back by pid), "
+                  "60 s after first frame, N=1",
     },
     "m1_idle_pss_mib": {
         "metric": "M1", "label": "M1 idle memory, 1 app (Pss)",
@@ -135,11 +136,21 @@ METRICS = {
         "method": "(sum Pss of sessions - bare daemon Pss) / 10; see M2 Pss N=1",
     },
     "m3_cold_start_ms": {
-        "metric": "M3", "label": "M3 cold start -> first correct screen",
+        "metric": "M3", "label": "M3 first start on a host (boot image built) -> first correct screen",
         "unit": "ms", "category": "latency", "direction": "lower",
-        "method": "nothing running, page cache evicted per rep (posix_fadvise, "
-                  "fincore-proved) -> spawn acos serve -> acos_launch -> reply tree "
-                  "is count=0 and a following strict tree still reads 0",
+        "method": "nothing running, fresh session scratch incl. boot-image dex2oat, "
+                  "page cache evicted per rep (posix_fadvise, fincore-proved) -> "
+                  "spawn acos serve -> acos_launch -> reply tree is count=0 and a "
+                  "following strict tree still reads 0",
+    },
+    "m3_cold_start_cached_boot_ms": {
+        "metric": "M3", "label": "M3 cold start, cached persistent boot image -> first correct screen",
+        "unit": "ms", "category": "latency", "direction": "lower",
+        "method": "fresh session scratch with an already-built persistent boot-image "
+                  "cache (ACOS_BOOT_IMAGE_CACHE), page cache evicted per rep "
+                  "(posix_fadvise, fincore-proved) -> spawn acos serve -> "
+                  "acos_launch -> reply tree is count=0 and a following strict "
+                  "tree still reads 0",
     },
     "m4_launch_strict_ms": {
         "metric": "M4", "label": "M4 warm launch (strict)",
@@ -1862,7 +1873,8 @@ def phase_memory(args):
         if job is None:
             raise RuntimeError("serve is not in a cgroup; cannot measure M1/M2")
         checks["job_cgroup"] = str(job)
-        sampler = d2_warm.WarmSampler(job, os.getpid(), interval=0.1)
+        sampler = d2_warm.WarmSampler(job, os.getpid(), interval=0.1,
+                                      exclude_root=serve.proc.pid)
         sampler.start()
         time.sleep(3.0)
         bare = memory_snapshot(serve.proc.pid, sampler)
@@ -2171,6 +2183,23 @@ def phase_loop(args):
 # --------------------------------------------------------------------------- #
 # Phase: M3 cold start (reuses P7's fadvise eviction and M3 cohort)
 # --------------------------------------------------------------------------- #
+def cold_metric_rows(original_payload, cached_payload):
+    rows = []
+    for key, payload in (("m3_cold_start_ms", original_payload),
+                         ("m3_cold_start_cached_boot_ms", cached_payload)):
+        for row in (payload or {}).get("rows") or []:
+            rows.append((key, row))
+    return rows
+
+
+def sample_spread(samples, key):
+    cold_stats = ((samples.get(key) or {}).get("stats") or {})
+    spread = cold_stats.get("spread")
+    if spread is None and cold_stats.get("spread_pct") is not None:
+        spread = float(cold_stats["spread_pct"]) / 100.0
+    return spread
+
+
 def phase_cold(args):
     set_arm(getattr(args, "animations", "on"))
     scratch = Path(args.scratch)
@@ -2198,34 +2227,55 @@ def phase_cold(args):
                 return super().call(tool, args)
 
         p7.Daemon = PixelDaemon
-        ref = p7.make_reference(scratch)
+        orig_scratch = scratch / "orig"
+        cached_scratch = scratch / "cached"
+        orig_scratch.mkdir(parents=True, exist_ok=True)
+        cached_scratch.mkdir(parents=True, exist_ok=True)
+        boot_cache = scratch / "boot-cache"
+        ref = p7.make_reference(orig_scratch)
+        p7.make_reference(cached_scratch, boot_cache=boot_cache)
         checks["reference_md5"] = ref.get("md5")
-        out_json = scratch / "m3-cold.json"
+        out_json = orig_scratch / "m3-cold.json"
+        out_json_cached = cached_scratch / "m3-cold-cached-boot.json"
         checks["cooldown"] = wait_host_load(3.5, 120.0)
         host_before = host_now()
-        payload = p7.phase_m3(scratch, args.reps, ref, out_json, drop=True)
-        rows = payload.get("rows") or []
-        checks["page_cache_dropped"] = payload.get("page_cache_dropped")
-        resident_before = []
-        resident_after = []
-        for row in rows:
+        payload = p7.phase_m3(orig_scratch, args.reps, ref, out_json, drop=True)
+        cached_payload = p7.phase_m3(cached_scratch, args.reps, ref,
+                                     out_json_cached, drop=True,
+                                     boot_cache=boot_cache)
+        checks["page_cache_dropped"] = bool(payload.get("page_cache_dropped")
+                                            and cached_payload.get("page_cache_dropped"))
+        evict = {}
+        for key, row in cold_metric_rows(payload, cached_payload):
+            before, after = evict.setdefault(key, ([], []))
             for path, ev in (row.get("fadvise") or {}).items():
                 if isinstance(ev, dict) and ev.get("before") is not None:
-                    resident_before.append(ev["before"])
-                    resident_after.append(ev["after"])
-            add(samples, "m3_cold_start_ms", row.get("m3_ms"),
-                bool(row.get("ok")), {"daemon_start_ms": row.get("daemon_start_ms")})
-        checks["cache_bytes_before"] = sum(resident_before)
-        checks["cache_bytes_after"] = sum(resident_after)
-        checks["cache_evicted"] = (sum(resident_after) < 0.1 * max(
-            1, sum(resident_before))) if resident_before else None
-        checks["verified"] = sum(1 for row in rows if row.get("ok"))
+                    before.append(ev["before"])
+                    after.append(ev["after"])
+            add(samples, key, row.get("m3_ms"), bool(row.get("ok")),
+                {"daemon_start_ms": row.get("daemon_start_ms")})
+        for key, (before, after) in evict.items():
+            checks["%s_cache_bytes_before" % key] = sum(before)
+            checks["%s_cache_bytes_after" % key] = sum(after)
+            checks["%s_cache_evicted" % key] = (
+                sum(after) < 0.1 * max(1, sum(before))) if before else None
+        before0, after0 = evict.get("m3_cold_start_ms", ([], []))
+        checks["cache_bytes_before"] = sum(before0)
+        checks["cache_bytes_after"] = sum(after0)
+        checks["cache_evicted"] = (
+            sum(after0) < 0.1 * max(1, sum(before0))) if before0 else None
+        before1, after1 = evict.get("m3_cold_start_cached_boot_ms", ([], []))
+        checks["cached_boot_cache_evicted"] = (
+            sum(after1) < 0.1 * max(1, sum(before1))) if before1 else None
+        checks["verified"] = sum(
+            1 for row in ((payload.get("rows") or [])
+                          + (cached_payload.get("rows") or []))
+            if row.get("ok"))
         finish_samples(samples)
         host_after = host_now()
-        cold_stats = ((samples.get("m3_cold_start_ms") or {}).get("stats") or {})
-        cold_spread = cold_stats.get("spread")
-        if cold_spread is None and cold_stats.get("spread_pct") is not None:
-            cold_spread = float(cold_stats["spread_pct"]) / 100.0
+        cold_spread = sample_spread(samples, "m3_cold_start_ms")
+        cached_boot_spread = sample_spread(
+            samples, "m3_cold_start_cached_boot_ms")
         after_low_mem = (
             host_after.get("mem_available_gib") is not None
             and host_after.get("mem_available_gib") < benchlib.DEFAULT_MIN_AVAIL_GIB
@@ -2237,10 +2287,14 @@ def phase_cold(args):
             or after_low_mem
             or cold_spread is None
             or cold_spread > benchlib.MAX_SPREAD
+            or cached_boot_spread is None
+            or cached_boot_spread > benchlib.MAX_SPREAD
+            or checks.get("cached_boot_cache_evicted") is False
         )
         checks["gate_eligible"] = bool(
             checks["cooldown"].get("ok") and not checks["noisy"] and not errors
-            and checks.get("cache_evicted") is not False)
+            and checks.get("cache_evicted") is not False
+            and checks.get("cached_boot_cache_evicted") is not False)
     except Exception as exc:  # noqa: BLE001
         errors.append("%s: %s" % (type(exc).__name__, exc))
     finally:
@@ -2588,11 +2642,15 @@ def merge(args):
             host_after = phase.get("host_after") or {}
             if name == "cold":
                 cold_checks = phase.get("checks") or {}
-                cold_stats = (((phase.get("samples") or {}).get("m3_cold_start_ms") or {})
-                              .get("stats") or {})
-                cold_spread = cold_stats.get("spread")
-                if cold_spread is None and cold_stats.get("spread_pct") is not None:
-                    cold_spread = float(cold_stats["spread_pct"]) / 100.0
+                cold_spreads = []
+                for cold_key in ("m3_cold_start_ms",
+                                 "m3_cold_start_cached_boot_ms"):
+                    cold_stats = (((phase.get("samples") or {}).get(cold_key) or {})
+                                  .get("stats") or {})
+                    cold_spread = cold_stats.get("spread")
+                    if cold_spread is None and cold_stats.get("spread_pct") is not None:
+                        cold_spread = float(cold_stats["spread_pct"]) / 100.0
+                    cold_spreads.append(cold_spread)
                 cooldown = cold_checks.get("cooldown") or {}
                 after_low_mem = (
                     host_after.get("mem_available_gib") is not None
@@ -2605,10 +2663,11 @@ def merge(args):
                     or other_before
                     or other_after
                     or after_low_mem
-                    or cold_spread is None
-                    or cold_spread > benchlib.MAX_SPREAD
+                    or any(s is None or s > benchlib.MAX_SPREAD
+                           for s in cold_spreads)
                     or cooldown.get("ok") is False
                     or cold_checks.get("cache_evicted") is False
+                    or cold_checks.get("cached_boot_cache_evicted") is False
                 )
             else:
                 noisy_flag = bool(host_before.get("noisy")
@@ -2660,8 +2719,9 @@ def merge(args):
             "absolute threshold to be called a regression.",
             "memory rows are label-matched (cgroup anon+shmem vs Pss); they are "
             "never mixed.",
-            "M3 is measured with the launch working set evicted per rep; the "
-            "warm-cache variant is M4 + daemon spawn (P7).",
+            "M3 first start on a host builds the boot image in a fresh scratch; "
+            "M3 cached boot reuses an already-built persistent boot-image cache "
+            "in a fresh scratch; both evict the launch working set per rep.",
             "PERF-REL3: every metric now carries its raw `samples`; the "
             "fast-settle metrics (M4 launch fast, M6 reset fast, M8 tap fast) "
             "also carry `lattice`: a 5 %-trimmed mean, the frame period measured "
