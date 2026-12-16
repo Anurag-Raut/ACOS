@@ -2,6 +2,7 @@
 import importlib.util
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parent / "run-app-set.py"
 spec = importlib.util.spec_from_file_location("run_app_set", SCRIPT)
@@ -36,6 +37,25 @@ class CompatClassificationTest(unittest.TestCase):
         result = mod.final_outcome(6, False, 2)
         self.assertEqual(result[0], "works")
         self.assertIn("tree 6 nodes, 2 tap(s) OK", result[2])
+
+    def test_early_bad_outcome_destroys_kept_session(self):
+        calls = []
+
+        def fake_run_cli(acos, args, env, timeout):
+            calls.append(list(args))
+            if args[0] == "inspect":
+                return 0, {"ok": True, "status": "pass", "result": {}}, "", False
+            if args[0] == "launch":
+                return 0, {"ok": True, "status": "pass", "result": {}}, "", False
+            if args[0] == "session" and args[1] == "observe":
+                return 0, {"ok": True, "status": "pass", "result": {"tree": []}}, "", False
+            return 0, {"ok": True, "status": "pass", "result": {}}, "", False
+
+        entry = {"name": "x", "framework": "androidx"}
+        with mock.patch.object(mod, "run_cli", side_effect=fake_run_cli):
+            result, code, _ = mod.run_app("acos", entry, Path("x.apk"), {}, 30, set())
+        self.assertEqual((result, code), ("degraded", "EMPTY_TREE"))
+        self.assertIn(["session", "destroy", "--session", "s_cli", "--json"], calls)
 
 
 if __name__ == "__main__":

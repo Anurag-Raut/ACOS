@@ -2425,6 +2425,35 @@ impl AtmsState {
         if !exists {
             return false;
         }
+        let mut tokens = self.task_tokens(task_id);
+        for activity in &self.activities {
+            if activity.task_id == task_id
+                && !activity.finished
+                && activity.lifecycle != ActivityLifecycle::Destroyed
+                && !tokens.contains(&activity.token)
+            {
+                tokens.push(activity.token);
+            }
+        }
+        let live: Vec<u64> = tokens
+            .into_iter()
+            .filter(|token| {
+                self.activities.iter().any(|a| {
+                    a.token == *token
+                        && !a.finished
+                        && a.lifecycle != ActivityLifecycle::Destroyed
+                })
+            })
+            .collect();
+        for token in live {
+            let _ = self.finish_activity(token, 0, None);
+            let tag = self.activity_tag(token);
+            self.queue_lifecycle(
+                tag,
+                token,
+                ClientTransactionItem::DestroyActivity { finished: true },
+            );
+        }
         self.ams.tasks.retain(|t| t.id != task_id);
         self.ams.activities.retain(|a| a.task_id != task_id);
         for activity in self

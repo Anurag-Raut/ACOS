@@ -209,7 +209,7 @@ fn detached_usb_and_midi_serve_the_no_hardware_manager_state() {
         .expect("bundle parse")
         .expect("non-null bundle");
     assert!(bundle.is_empty(), "empty device list");
-    for code in [2u32, 3, 4, 36, 38, 13, 14, 15, 16, 21, 23, 33, 43, 27, 28, 35, 37] {
+    for code in [2u32, 3, 4, 36, 38, 13, 14, 15, 16, 21, 23, 33, 27, 28, 35, 37, 39, 44] {
         let data = empty_request(&mut host, "usb");
         let mut reply = transact(&mut host, "usb", code, data);
         assert_eq!(reply.read_int32().unwrap(), 0, "zero answer at usb code {code}");
@@ -219,7 +219,7 @@ fn detached_usb_and_midi_serve_the_no_hardware_manager_state() {
         let mut reply = transact(&mut host, "usb", code, data);
         assert_eq!(reply.read_int64().unwrap(), 0, "zero long at usb code {code}");
     }
-    for code in [5u32, 6, 7, 8, 9, 10, 11, 12, 17, 18, 19, 20, 22, 24, 25, 29, 31, 32, 34, 39, 40, 41, 42, 44] {
+    for code in [5u32, 6, 7, 8, 9, 10, 11, 12, 17, 18, 19, 20, 22, 24, 25, 29, 31, 32, 34, 40, 41, 42, 43] {
         let data = empty_request(&mut host, "usb");
         let mut reply = transact(&mut host, "usb", code, data);
         assert!(reply.read_int32().is_err(), "usb code {code} is a void no-op");
@@ -344,4 +344,55 @@ fn auto_attach_reason_is_reported_in_launch_rows_and_status() {
         .unwrap();
     assert!(row["auto"].is_null());
     assert_eq!(row["state"], "off");
+}
+
+#[test]
+fn skipped_auto_attach_reports_reason_on_off_row() {
+    let reason = "dex references android.webkit.WebView; auto-attach skipped: system APK \
+                  com.android.webview is missing";
+    let mut host = ServiceHost::new();
+    let mut registry = ModuleRegistry::standard();
+    let mut spec = ModuleSpec::new("webview", Profile::Off);
+    spec.auto = Some(reason.to_string());
+    registry
+        .attach_session(&mut host, &[spec])
+        .expect("attach session");
+    let rows = registry.verdict_modules();
+    let row = rows
+        .iter()
+        .find(|row| row["id"] == "webview")
+        .expect("webview row");
+    assert_eq!(row["profile"], "off");
+    assert_eq!(row["state"], "off");
+    assert_eq!(row["auto"], reason);
+    let status = registry.status_json();
+    let module = status["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "webview")
+        .unwrap();
+    assert_eq!(module["profile"], "off");
+    assert_eq!(module["attached"], false);
+    assert_eq!(module["auto"], reason);
+}
+
+#[test]
+fn detached_usb_off_node_answers_boolean_and_void_codes_with_the_right_wire_shape() {
+    let mut host = host_with_off_nodes();
+    for code in [39u32, 44] {
+        let data = empty_request(&mut host, "usb");
+        let mut reply = transact(&mut host, "usb", code, data);
+        assert_eq!(reply.read_int32().unwrap(), 0, "boolean false for code {code}");
+        assert!(
+            reply.read_int32().is_err(),
+            "boolean code {code} must write exactly one int32"
+        );
+    }
+    let data = empty_request(&mut host, "usb");
+    let mut reply = transact(&mut host, "usb", 43, data);
+    assert!(
+        reply.read_int32().is_err(),
+        "void setUsbDeviceConnectionHandler writes no int32"
+    );
 }

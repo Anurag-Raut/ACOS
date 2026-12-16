@@ -544,6 +544,16 @@ def run_ab_tier(args, acos, baseline_acos, binaries, artifacts):
     }
 
 
+def report_phases(args, tier):
+    selected = ([p.strip() for p in (args.phases or "").split(",") if p.strip()]
+                if getattr(args, "phases", None) else [])
+    if selected:
+        return selected
+    if tier == "ab":
+        return ["ab"]
+    return list(tier_config(args, tier)["phases"])
+
+
 def make_report(args, tier, binaries, acoses, metrics, host_gate, provenance,
                 workload, errors, extra):
     report = {
@@ -553,6 +563,7 @@ def make_report(args, tier, binaries, acoses, metrics, host_gate, provenance,
         "branch": git_value("rev-parse", "--abbrev-ref", "HEAD"),
         "utc": benchlib.utc_now(),
         "tier": tier,
+        "phases": report_phases(args, tier),
         "host_gate": host_gate,
         "provenance": provenance,
         "workload_sha256": workload,
@@ -656,6 +667,11 @@ def publication_refusal(report, args, kind):
     if kind == "accept-baseline":
         if report.get("tier") != "release" and not args.allow_partial_baseline:
             return "accept-baseline refused: tier %s is not release" % report.get("tier")
+        if getattr(args, "phases", None) and not getattr(
+                args, "allow_partial_baseline", False):
+            return ("accept-baseline refused: --phases selects a partial run "
+                    "(phases=%s); pass --allow-partial-baseline to accept it"
+                    % ",".join(report.get("phases") or []))
     if kind == "emit-release":
         if report.get("tier") != "release":
             return "emit-release refused: tier %s is not release" % report.get("tier")

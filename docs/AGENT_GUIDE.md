@@ -957,7 +957,10 @@ acos_service_ctl {"module": "system.jobs", "op": "stop", "args": {"job_id": 6, "
 transition broadcasts: `status`, `set {charging?, level?, idle?, storage_low?}`,
 `reset`. When off, `batteryproperties` is an off node answering AOSP's
 unsupported-property status `-22` (so `BatteryManager` returns `MIN_VALUE`),
-`batterystats` is a tombstone and no sticky battery intent is published. Example:
+`batterystats` is a tombstone, and AOSP's no-battery sticky
+`ACTION_BATTERY_CHANGED` is published with `present=false` (status/health
+unknown, level 0, scale 100, plugged 0, voltage/temp 0, empty technology,
+`seq=1`). Example:
 `acos_service_ctl {"module": "system.battery", "op": "set", "args": {"charging": true, "level": 80}}`.
 
 **Constraint labels, `force` honesty, and backoff bookkeeping.**
@@ -1837,8 +1840,10 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   declares `android.software.webview` or its DEX references WebView, and
   `accessibility` (`real`, `config: {introspection: true}`) when the APK
   bundles `lib/x86_64/libflutter.so` (Flutter semantics); an explicit
-  `services` entry for that module (including `off`) always wins, and the
-  launch reply's `modules[]` row carries `auto` with the reason. Off
+  `services` entry for that module (including `off`) always wins, and an
+  auto-attached module whose system APK is missing is skipped as `off` with
+  the reason added to `auto` in the launch reply's `modules[]` row (an
+  explicit `real` spec still refuses with `SYSTEM_APK_MISSING`). Off
   hardware modules answer like a stock phone without the hardware (off nodes:
   no biometric hardware, empty USB/MIDI device lists, no camera); other names
   a module does not serve are either a tombstone that answers
@@ -1850,13 +1855,17 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   non-loopback connects fail with `ENETUNREACH` and DNS with
   `UnknownHostException`; the host's loopback is unreachable), while apps
   without `INTERNET` get seccomp `EACCES`. Under the opt-in persistent Host
-  Zygote (`zygote_app`), the shared mount namespace cannot apply a per-app
-  seccomp override, so the default deny blob stays mounted: an offline-session
-  app holding `INTERNET` gets `EACCES` instead of the private netns (the
-  pre-W8 behaviour). With `system.battery` off, `batteryproperties` is an off
+  Zygote (`zygote_app`), the mounted seccomp blob follows the session's network
+  profile rather than a per-app choice: an online session (`network: real`)
+  mounts the inet blob so `INTERNET` apps get real network, while an offline
+  session keeps the default deny blob, so an offline-session app holding
+  `INTERNET` gets `EACCES` instead of the private netns (the pre-W8 behaviour). With `system.battery` off, `batteryproperties` is an off
   node answering AOSP's unsupported-property status `-22`
-  (`BatteryManager.getIntProperty`/`getLongProperty` return `MIN_VALUE`) and no
-  sticky `ACTION_BATTERY_CHANGED` is published. WebView zoom:
+  (`BatteryManager.getIntProperty`/`getLongProperty` return `MIN_VALUE`),
+  AOSP's no-battery sticky `ACTION_BATTERY_CHANGED` is published with
+  `present=false` (health/status unknown, level 0, scale 100, plugged 0,
+  voltage/temp 0, empty technology, sequence 1), and `batterystats` is a
+  tombstone. WebView zoom:
   `setSupportZoom`/`setBuiltInZoomControls` are honoured via CDP page-scale
   pinch; `setDisplayZoomControls(true)` is refused with
   `UnsupportedOperationException` (no on-screen zoom controls).

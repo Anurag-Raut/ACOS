@@ -186,7 +186,7 @@ public final class WebViewChromiumCore {
     private volatile boolean mDomStorageSet;
     private volatile boolean mSupportZoom = true;
     private volatile boolean mBuiltInZoomControls;
-    private volatile boolean mDisplayZoomControls;
+    private volatile boolean mDisplayZoomControls = true;
     private volatile int mTextZoom = 100;
     private volatile String mStandardFontFamily;
     private volatile String mFixedFontFamily;
