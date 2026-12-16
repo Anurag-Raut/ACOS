@@ -67,14 +67,26 @@ pub fn enabled() -> bool {
 /// have.
 #[must_use]
 pub fn sandbox_flags() -> Vec<&'static str> {
-    if !enabled() {
-        return crate::SANDBOX_FLAGS.to_vec();
-    }
-    crate::SANDBOX_FLAGS
-        .iter()
-        .copied()
-        .filter(|f| *f != "--unshare-net")
-        .collect()
+    crate::SANDBOX_FLAGS.to_vec()
+}
+
+pub fn offline_wrap(bwrap_argv: &[std::ffi::OsString]) -> Command {
+    offline_wrap_program("bwrap", bwrap_argv)
+}
+
+pub fn offline_wrap_program(program: &str, argv: &[std::ffi::OsString]) -> Command {
+    let mut c = Command::new("unshare");
+    c.args([
+        "-Urn",
+        "--",
+        "/bin/sh",
+        "-c",
+        "ip link set lo up || exit 111; exec \"$@\"",
+        "sh",
+        program,
+    ]);
+    c.args(argv);
+    c
 }
 
 /// The hardened `pasta` argument list, up to and including `--`.

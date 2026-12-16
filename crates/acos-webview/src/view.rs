@@ -80,6 +80,9 @@ struct EngineSettings {
     block_network_loads: bool,
     dom_storage_enabled: bool,
     dom_storage_script: Option<String>,
+    support_zoom: bool,
+    built_in_zoom_controls: bool,
+    display_zoom_controls: bool,
     text_zoom: i64,
     font_families: HashMap<String, String>,
     font_families_applied: bool,
@@ -98,6 +101,9 @@ impl Default for EngineSettings {
             block_network_loads: false,
             dom_storage_enabled: true,
             dom_storage_script: None,
+            support_zoom: true,
+            built_in_zoom_controls: false,
+            display_zoom_controls: false,
             text_zoom: 100,
             font_families: HashMap::new(),
             font_families_applied: false,
@@ -415,6 +421,8 @@ pub struct View {
     /// `loadWithOverviewMode`); both default to Android's `false`.
     pub viewport_options: Mutex<ViewportOptions>,
     engine_settings: Mutex<EngineSettings>,
+    page_scale: Mutex<f64>,
+    pinch_last: Mutex<Option<f64>>,
     intercept_all: AtomicBool,
     pub nav: Arc<NavState>,
     pub seq: AtomicU64,
@@ -485,6 +493,8 @@ impl View {
             viewport: Mutex::new(viewport),
             viewport_options: Mutex::new(ViewportOptions::default()),
             engine_settings: Mutex::new(EngineSettings::default()),
+            page_scale: Mutex::new(1.0),
+            pinch_last: Mutex::new(None),
             intercept_all: AtomicBool::new(false),
             nav: Arc::new(NavState::default()),
             seq: AtomicU64::new(0),
@@ -677,6 +687,7 @@ impl View {
             json!({"pageScaleFactor": scale}),
             self.browser.call_timeout,
         )?;
+        *self.page_scale.lock().expect("page scale") = scale;
         Ok(scale)
     }
 
@@ -695,6 +706,7 @@ impl View {
                 json!({"pageScaleFactor": 1.0}),
                 self.browser.call_timeout,
             )?;
+            *self.page_scale.lock().expect("page scale") = 1.0;
         }
         let started_before = self.nav.inner.lock().expect("nav").started;
         self.nav.clear_failure();
@@ -809,6 +821,7 @@ impl View {
         let mut network_changed = false;
         let mut cache_changed = false;
         let mut text_zoom_changed = false;
+        let mut support_zoom_changed = false;
         let mut fonts_changed = false;
         let mut sizes_changed = false;
         let mut fetch_changed = false;
@@ -896,6 +909,34 @@ impl View {
                     })?;
                     next.dom_storage_enabled = on;
                     applied.push(key.clone());
+                }
+                "supportZoom" => {
+                    let on = value.as_bool().ok_or_else(|| {
+                        Error::proto(code::BAD_REQUEST, "supportZoom must be a boolean")
+                    })?;
+                    if next.support_zoom != on {
+                        support_zoom_changed = true;
+                    }
+                    next.support_zoom = on;
+                    applied.push(key.clone());
+                }
+                "builtInZoomControls" => {
+                    let on = value.as_bool().ok_or_else(|| {
+                        Error::proto(code::BAD_REQUEST, "builtInZoomControls must be a boolean")
+                    })?;
+                    next.built_in_zoom_controls = on;
+                    applied.push(key.clone());
+                }
+                "displayZoomControls" => {
+                    let on = value.as_bool().ok_or_else(|| {
+                        Error::proto(code::BAD_REQUEST, "displayZoomControls must be a boolean")
+                    })?;
+                    if on {
+                        rejected.push(key.clone());
+                    } else {
+                        next.display_zoom_controls = false;
+                        applied.push(key.clone());
+                    }
                 }
                 "textZoom" => {
                     let zoom = value.as_i64().ok_or_else(|| {
@@ -1024,13 +1065,17 @@ impl View {
         if wide_changed || overview_changed {
             *self.viewport_options.lock().expect("viewport options") = viewport;
         }
+        let reset_zoom = support_zoom_changed && !next.support_zoom;
         *self.engine_settings.lock().expect("engine settings") = next;
         if fetch_changed {
             self.apply_fetch_patterns()?;
         }
-        if wide_changed || text_zoom_changed {
+        if wide_changed {
             self.set_viewport(self.viewport())?;
-        } else if overview_changed {
+        } else if text_zoom_changed {
+            self.set_viewport(self.viewport())?;
+        }
+        if !(wide_changed || text_zoom_changed) && (overview_changed || reset_zoom) {
             self.apply_overview_scale()?;
         }
         Ok((applied, rejected))
@@ -1700,6 +1745,47 @@ impl View {
                 }
             }
         }
+        let pinch_distance = if kind != "touchEnd" && kind != "touchCancel" {
+            points.as_array().and_then(|list| {
+                if list.len() != 2 {
+                    return None;
+                }
+                let x0 = list[0].get("x").and_then(Value::as_f64)?;
+                let y0 = list[0].get("y").and_then(Value::as_f64)?;
+                let x1 = list[1].get("x").and_then(Value::as_f64)?;
+                let y1 = list[1].get("y").and_then(Value::as_f64)?;
+                Some(((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt())
+            })
+        } else {
+            None
+        };
+        if pinch_distance.is_none() {
+            *self.pinch_last.lock().expect("pinch") = None;
+        } else {
+            let enabled = {
+                let s = self.engine_settings.lock().expect("engine settings");
+                s.support_zoom && s.built_in_zoom_controls
+            };
+            if !enabled {
+                *self.pinch_last.lock().expect("pinch") = None;
+            } else if kind == "touchMove" {
+                let distance = pinch_distance.unwrap_or(0.0);
+                let prev = self.pinch_last.lock().expect("pinch").replace(distance);
+                if let Some(old) = prev {
+                    let current = *self.page_scale.lock().expect("page scale");
+                    if let Some(next) = zoomed_page_scale(current, old, distance) {
+                        self.call(
+                            "Emulation.setPageScaleFactor",
+                            json!({"pageScaleFactor": next}),
+                            self.browser.call_timeout,
+                        )?;
+                        *self.page_scale.lock().expect("page scale") = next;
+                    }
+                }
+            } else {
+                *self.pinch_last.lock().expect("pinch") = pinch_distance;
+            }
+        }
         let reply = self.touch_event(kind, points)?;
         // The event's own frame is what routes the touch into the page.
         let frame_started = Instant::now();
@@ -2105,6 +2191,23 @@ pub(crate) fn truncate(s: &str, max: usize) -> String {
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
+fn zoomed_page_scale(current: f64, old_distance: f64, new_distance: f64) -> Option<f64> {
+    if !(current.is_finite()
+        && old_distance.is_finite()
+        && new_distance.is_finite()
+        && old_distance > 0.0
+        && new_distance > 0.0)
+    {
+        return None;
+    }
+    let next = (current * new_distance / old_distance).clamp(0.25, 5.0);
+    if (next - current).abs() > 0.0001 {
+        Some(next)
+    } else {
+        None
+    }
+}
+
 pub fn base64_encode(input: &[u8]) -> String {
     let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
     for chunk in input.chunks(3) {
@@ -2218,6 +2321,17 @@ mod tests {
         }
         assert!(base64_decode("!!!!").is_none());
         assert!(base64_decode("abc").is_none());
+    }
+
+    #[test]
+    fn pinch_scale_zooms_in_out_clamps_and_rejects_bad_distances() {
+        assert_eq!(zoomed_page_scale(1.0, 100.0, 200.0), Some(2.0));
+        assert_eq!(zoomed_page_scale(2.0, 200.0, 100.0), Some(1.0));
+        assert_eq!(zoomed_page_scale(1.0, 100.0, 1000.0), Some(5.0));
+        assert_eq!(zoomed_page_scale(1.0, 1000.0, 100.0), Some(0.25));
+        assert_eq!(zoomed_page_scale(1.0, 100.0, 100.0), None);
+        assert_eq!(zoomed_page_scale(1.0, 0.0, 100.0), None);
+        assert_eq!(zoomed_page_scale(f64::NAN, 100.0, 200.0), None);
     }
 
     #[test]

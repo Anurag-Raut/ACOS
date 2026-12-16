@@ -1,0 +1,35 @@
+version: 1
+name: battery-off-unsupported
+description: >-
+  With system.battery off, batteryproperties is a present off node answering
+  AOSP's unsupported-property status so BatteryManager returns MIN_VALUE, and
+  no fake sticky ACTION_BATTERY_CHANGED is published.
+app: fixtures/build/apps/battery-off-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 512
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.batteryoff/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: status, text: {exact: done}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: report}
+      text: {exact: "battery int=-2147483648 long=-9223372036854775808 status=-2147483648 sticky=null"}
+  - assert_no_crash: {}
