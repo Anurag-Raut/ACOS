@@ -1671,9 +1671,6 @@ impl ModuleRegistry {
             // registrations are always covered by exactly one scope.
             self.detach(host, id)?;
         }
-        // A tombstone or off node for a name this module provides must go
-        // before the module registers its own node: two nodes with the same
-        // descriptor would make `checkService` answer the stale one.
         let off_services: Vec<&'static str> = self.entries[index]
             .module
             .off_nodes()
@@ -1773,12 +1770,6 @@ impl ModuleRegistry {
         let id = self.entries[index].module.manifest().id;
         self.attached_order.retain(|attached| *attached != id);
 
-        // The name is now unserved again: restore its off node (when the
-        // module declares a no-hardware answer) or its tombstone, so a detached
-        // module never falls back to a silent null. Only the module that *owns*
-        // a name restores it; `core` provides names other modules take over
-        // (`location`), and detaching `core` must not restore a name whose
-        // owner is a different, detached module.
         let off_nodes = self.entries[index].module.off_nodes();
         let off_names: Vec<&'static str> = off_nodes.iter().map(|node| node.service).collect();
         for node in off_nodes {
@@ -2111,11 +2102,6 @@ impl ModuleRegistry {
             self.tombstoned.push(tombstone.name);
             installed.push(tombstone.name);
         }
-        // The other half of "off is honest": a name that a real device always
-        // publishes has a documented disabled node instead of a tombstone
-        // ([`Module::off_nodes`]). It is installed here so every launch path
-        // gets the device's disabled answer before the guest boots, and so the
-        // conformance kit's baseline is the same state a detach restores.
         self.install_off_nodes(host);
         installed
     }
