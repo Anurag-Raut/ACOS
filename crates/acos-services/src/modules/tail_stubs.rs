@@ -553,9 +553,19 @@ impl Module for TailStubModule {
     fn report(&self) -> ModuleReport {
         let mut report = ModuleReport::of(self.manifest, self.profile);
         if !self.profile.is_attached() {
-            report.reason = Some(match self.off_reason {
-                Some(reason) => format!("off: {reason}"),
-                None => format!(
+            report.reason = Some(match (self.answer, self.off_reason) {
+                (Some(StubAnswer::Usb) | Some(StubAnswer::UsbOff), _) => {
+                    "off node: no USB hardware; getDeviceList answers an empty Bundle, \
+                     open/accessory null, permissions false; attach hw.usb:stub for the \
+                     stub device list"
+                        .to_string()
+                }
+                (Some(StubAnswer::Midi), _) => {
+                    "off node: no MIDI hardware; getDevices answers [], device info/status null"
+                        .to_string()
+                }
+                (_, Some(reason)) => format!("off: {reason}"),
+                _ => format!(
                     "module is off; attach it: {}",
                     crate::module::attach_call(self.manifest.id, Profile::Stub)
                 ),

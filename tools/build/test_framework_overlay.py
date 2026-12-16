@@ -1,0 +1,144 @@
+import os
+import stat
+import subprocess
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().with_name("build-framework-overlay.sh")
+MARKER = b"Landroid/graphics/HardwareBitmapOverlay;"
+
+
+def write_jar(path, entries):
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, data in entries.items():
+            archive.writestr(name, data)
+
+
+def read_jar(path):
+    with zipfile.ZipFile(path, "r") as archive:
+        return {name: archive.read(name) for name in archive.namelist()}
+
+
+def executable(path, body):
+    path.write_text("#!/bin/sh\n" + body)
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+class FrameworkOverlayTest(unittest.TestCase):
+    def test_already_patched_input_is_copied_without_repatching(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "patched.jar"
+            dst = root / "copy.jar"
+            original = {"classes.dex": b"dex\n" + MARKER + b"\n", "res/a.txt": b"keep"}
+            write_jar(src, original)
+            result = subprocess.run(
+                [str(SCRIPT), "--in", str(src), "--out", str(dst)],
+                cwd=root,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("already-applied", result.stdout)
+            self.assertEqual(src.read_bytes(), dst.read_bytes())
+            self.assertEqual(read_jar(dst), original)
+            self.assertEqual(list(root.glob("*.tmp.*")), [])
+
+            in_place = subprocess.run(
+                [str(SCRIPT), "--in", str(src), "--out", str(src)],
+                cwd=root,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(in_place.returncode, 0, in_place.stderr)
+            self.assertIn("already applied", in_place.stdout)
+            self.assertEqual(read_jar(src), original)
+
+    def _fake_sdk(self, root, fail_patch=False):
+        sdk = root / "sdk"
+        build_tools = sdk / "build-tools" / "34.0.0"
+        build_tools.mkdir(parents=True)
+        platforms = sdk / "platforms" / "android-34"
+        platforms.mkdir(parents=True)
+        (platforms / "android.jar").write_bytes(b"jar")
+        dexlib = sdk / "cmdline-tools" / "x" / "smali-dexlib2" / "y"
+        dexlib.mkdir(parents=True)
+        (dexlib / "smali-dexlib2-2.jar").write_bytes(b"dexlib")
+        guava = sdk / "cmdline-tools" / "x" / "com" / "google" / "guava" / "guava" / "1"
+        guava.mkdir(parents=True)
+        (guava / "guava-1.jar").write_bytes(b"guava")
+        d8 = build_tools / "d8"
+        executable(
+            d8,
+            'prev=""; for a in "$@"; do if [ "$prev" = "--output" ]; then out="$a"; fi; prev="$a"; done; '
+            'printf helper > "$out/classes.dex"\n',
+        )
+        fake_bin = root / "bin"
+        fake_bin.mkdir()
+        executable(fake_bin / "javac", "exit 0\n")
+        body = 'for last; do :; done; printf patched > "$last"\n'
+        if fail_patch:
+            body = "exit 7\n"
+        executable(fake_bin / "java", body)
+        env = dict(os.environ)
+        env["ANDROID_HOME"] = str(sdk)
+        env["PATH"] = str(fake_bin) + os.pathsep + env["PATH"]
+        return env
+
+    def test_unpatched_jar_is_staged_next_to_output_and_moved_atomically(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "in.jar"
+            out_dir = root / "out"
+            out_dir.mkdir()
+            dst = out_dir / "framework.jar"
+            write_jar(src, {"classes.dex": b"orig", "res/a.txt": b"hello"})
+            env = self._fake_sdk(root)
+            result = subprocess.run(
+                [
+                    str(SCRIPT),
+                    "--in",
+                    str(src),
+                    "--out",
+                    str(dst),
+                    "--work",
+                    str(root / "work"),
+                ],
+                cwd=root,
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(read_jar(dst), {"classes.dex": b"patched", "res/a.txt": b"hello"})
+            leftovers = [p.name for p in out_dir.iterdir() if p.name != dst.name]
+            self.assertEqual(leftovers, [])
+
+            dst.write_bytes(b"previous")
+            failing = self._fake_sdk(root / "fail", fail_patch=True)
+            failed = subprocess.run(
+                [
+                    str(SCRIPT),
+                    "--in",
+                    str(src),
+                    "--out",
+                    str(dst),
+                    "--work",
+                    str(root / "work2"),
+                ],
+                cwd=root,
+                env=failing,
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertEqual(dst.read_bytes(), b"previous")
+            self.assertEqual(
+                [p.name for p in out_dir.iterdir() if p.name != dst.name], []
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

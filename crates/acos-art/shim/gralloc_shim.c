@@ -58,6 +58,7 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -322,6 +323,52 @@ static size_t handle_bytes(const nh_t *nh) {
     }
     int bpp = in[NH_BPP] > 0 ? in[NH_BPP] : 4;
     return (size_t)in[NH_STRIDE] * (size_t)in[NH_H] * (size_t)bpp * layers;
+}
+
+static int mul_within(uint64_t a, uint64_t b, uint64_t limit, uint64_t *out) {
+    if (a != 0 && b > limit / a) return 0;
+    *out = a * b;
+    return 1;
+}
+
+static int lock_rect_ok(const nh_t *nh, int l, int t, int w, int h) {
+    const int *in = handle_ints(nh);
+    if (in[NH_W] <= 0 || in[NH_H] <= 0) return 0;
+    if (l < 0 || t < 0 || w < 0 || h < 0) return 0;
+    uint64_t W = (uint64_t)in[NH_W];
+    uint64_t H = (uint64_t)in[NH_H];
+    uint64_t ul = (uint64_t)l;
+    uint64_t ut = (uint64_t)t;
+    if (ul >= W || ut >= H) return 0;
+    uint64_t rw = w == 0 ? W - ul : (uint64_t)w;
+    uint64_t rh = h == 0 ? H - ut : (uint64_t)h;
+    if (rw > W - ul || rh > H - ut) return 0;
+    int64_t signed_bytes = (int64_t)handle_bytes(nh);
+    if (signed_bytes <= 0) return 0;
+    uint64_t limit = (uint64_t)signed_bytes;
+    uint64_t stride = in[NH_STRIDE] > 0 ? (uint64_t)in[NH_STRIDE] : W;
+    if (is_yuv420(in[NH_FORMAT])) {
+        uint64_t row, last;
+        if (!mul_within(ut, stride, limit, &row)) return 0;
+        if (!mul_within(rh - 1, stride, limit, &last)) return 0;
+        if (row > limit || last > limit - row) return 0;
+        uint64_t end = row + last;
+        if (ul > limit - end) return 0;
+        return rw <= limit - end - ul;
+    }
+    uint64_t bpp = in[NH_BPP] > 0 ? (uint64_t)in[NH_BPP] : 4;
+    uint64_t row_px, last_px;
+    if (!mul_within(ut, stride, limit, &row_px)) return 0;
+    if (row_px > limit || ul > limit - row_px) return 0;
+    row_px += ul;
+    if (!mul_within(rh - 1, stride, limit, &last_px)) return 0;
+    if (last_px > limit - row_px || rw > limit - row_px - last_px) return 0;
+    uint64_t end_px = row_px + last_px + rw;
+    uint64_t offset_bytes, end_bytes;
+    if (!mul_within(row_px, bpp, limit, &offset_bytes)) return 0;
+    if (!mul_within(end_px, bpp, limit, &end_bytes)) return 0;
+    if (offset_bytes > limit || end_bytes > limit) return 0;
+    return 1;
 }
 
 /* --------------------------------------------------------------- ctors -----
@@ -1086,9 +1133,7 @@ static int gralloc0_lock(const acos_gralloc_module_t *m, const nh_t *nh, int usa
     (void)m; (void)usage;
     if (!gralloc0_valid_handle(nh) || !vaddr) return -22;
     const int *in = handle_ints(nh);
-    if (l < 0 || t < 0) return -22;
-    if (w > 0 && l + w > in[NH_W]) return -22;
-    if (h > 0 && t + h > in[NH_H]) return -22;
+    if (!lock_rect_ok(nh, l, t, w, h)) return -22;
     void *base = NULL;
     int32_t rc = do_lock(nh, &base, NULL, NULL);
     if (rc != 0) return rc;
@@ -1117,6 +1162,7 @@ static int gralloc0_lock_ycbcr(const acos_gralloc_module_t *m, const nh_t *nh,
                                acos_android_ycbcr_t *ycbcr) {
     (void)m; (void)usage; (void)w; (void)h;
     if (!gralloc0_valid_handle(nh) || !ycbcr) return -22;
+    if (!lock_rect_ok(nh, l, t, w, h)) return -22;
     if (l != 0 || t != 0) return -22;
     return do_lock_ycbcr(nh, ycbcr);
 }

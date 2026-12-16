@@ -3045,29 +3045,10 @@ pub(crate) fn launch_session(
         }
     }
     if session_dir.is_some() || zygote_app.is_some() {
-        // ZS/Z4: forward the research security-probe switch into the child.
         if std::env::var_os("ACOS_ZYGOTE_PROBE").is_some() {
             sb.env("ACOS_ZYGOTE_PROBE", "1");
         }
-        // The child loads the production guard itself; it must see the blob.
-        // ZPROD1: a zygote host keeps no session of its own, but its forked
-        // children still need the blob and the loadable `.so`.
-        sb.ro_bind(&root.data.join("seccomp"), "/data/seccomp");
-        if primary_internet {
-            sb.ro_bind(
-                &root.data.join("seccomp").join(crate::seccomp::GUEST_BLOB_INET_HOST),
-                crate::seccomp::GUEST_BLOB,
-            );
-        }
-        if let Some(dir) = &zygote_app {
-            // Z4: same source, same blob, but loadable via System.load from a
-            // classloader namespace (no __stack_chk_fail reference). Pushed
-            // after the directory bind so it wins.
-            sb.ro_bind(
-                &dir.join("lib/libacos_seccomp_guest.so"),
-                "/data/seccomp/libacos_seccomp_guest.so",
-            );
-        }
+        bind_guest_seccomp(&mut sb, &root, primary_internet, zygote_app.as_deref());
     }
     if let Some(ref media_shim) = media_shim {
         sb.ro_bind(media_shim, "/data/shim/libacos_media.so");
@@ -7781,7 +7762,7 @@ fn wait_for_event_settled(
                 .unwrap_or_default()
         ),
     );
-    let entry_wake = request_guest_probe(guest_stdin, probe_state);
+    let entry_wake = request_guest_probe_reset(guest_stdin, probe_state);
     trace_host(
         probe_state,
         &format!(
@@ -9008,19 +8989,17 @@ fn open_guest_probe_fifo(dir: &Path) -> Result<std::fs::File> {
 /// be written (a closed guest stdin, a dead reader) must not be silent — the
 /// caller traces it, and the demand-probe channel's health is part of the
 /// timeout evidence instead of a guess.
-fn request_guest_probe(
+fn write_guest_probe(
     stdin: &mut Option<GuestProbeChannel>,
     state: &Arc<std::sync::Mutex<ProbeState>>,
+    line: &[u8],
 ) -> bool {
     let Some(writer) = stdin.as_mut() else {
         return true;
     };
     let written = writer
-        .write_line_until(b"PROBE\n", Instant::now() + Duration::from_millis(100))
+        .write_line_until(line, Instant::now() + Duration::from_millis(100))
         .is_ok();
-    // SETTLE5: the channel's health is evidence, and a wake the pipe refuses is
-    // counted rather than silently swallowed. Only the counters change; the
-    // demand probe's behaviour is unchanged.
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
     if written {
         guard.wakes_sent = guard.wakes_sent.saturating_add(1);
@@ -9029,6 +9008,20 @@ fn request_guest_probe(
     }
     drop(guard);
     written
+}
+
+fn request_guest_probe(
+    stdin: &mut Option<GuestProbeChannel>,
+    state: &Arc<std::sync::Mutex<ProbeState>>,
+) -> bool {
+    write_guest_probe(stdin, state, b"PROBE\n")
+}
+
+fn request_guest_probe_reset(
+    stdin: &mut Option<GuestProbeChannel>,
+    state: &Arc<std::sync::Mutex<ProbeState>>,
+) -> bool {
+    write_guest_probe(stdin, state, b"PROBE RESET\n")
 }
 
 fn parse_commit_text_line(trimmed: &str) -> Option<(u64, CommitTextOutcome)> {
@@ -9469,7 +9462,7 @@ fn wait_for_fast_tree(
         }
         if !requested {
             requested = true;
-            request_guest_probe(guest_stdin, probe_state);
+            request_guest_probe_reset(guest_stdin, probe_state);
             trace_host(probe_state, "fast-tree requested an immediate guest probe");
         }
         if Instant::now() >= deadline {
@@ -14748,6 +14741,27 @@ fn resumed_marker_draw_skip(marker: &str) -> Option<String> {
     Some(value.to_string())
 }
 
+fn bind_guest_seccomp(
+    sb: &mut crate::Sandbox<'_>,
+    root: &ArtRoot,
+    primary_internet: bool,
+    zygote_app: Option<&Path>,
+) {
+    sb.ro_bind(&root.data.join("seccomp"), "/data/seccomp");
+    if primary_internet && zygote_app.is_none() {
+        sb.ro_bind(
+            &root.data.join("seccomp").join(crate::seccomp::GUEST_BLOB_INET_HOST),
+            crate::seccomp::GUEST_BLOB,
+        );
+    }
+    if let Some(dir) = zygote_app {
+        sb.ro_bind(
+            &dir.join("lib/libacos_seccomp_guest.so"),
+            "/data/seccomp/libacos_seccomp_guest.so",
+        );
+    }
+}
+
 fn tail(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
@@ -14888,3 +14902,7 @@ mod wait_for_alarm_completion_tests;
 #[cfg(test)]
 #[path = "network_join_tests.rs"]
 mod network_join_tests;
+
+#[cfg(test)]
+#[path = "seccomp_bind_tests.rs"]
+mod seccomp_bind_tests;

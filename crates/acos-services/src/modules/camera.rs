@@ -2730,6 +2730,14 @@ impl Module for CameraModule {
 
     fn report(&self) -> ModuleReport {
         let mut report = ModuleReport::of(manifest_ref(), self.profile);
+        if self.profile == Profile::Off {
+            report.reason = Some(
+                "module is off; no camera hardware: media.camera off node reports no cameras \
+                 (getCameraIdList is empty, openCamera answers no camera); attach hw.camera:stub \
+                 for deterministic pattern frames or hw.camera:scripted for host frames"
+                    .to_string(),
+            );
+        }
         if self.profile.is_attached() {
             let (calls, unsupported, listeners, opened, frames, pattern, active_frame) = self
                 .state
