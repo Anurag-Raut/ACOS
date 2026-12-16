@@ -286,6 +286,11 @@ def run_app(acos, entry, apk, env, timeout, pids):
     ok, code, message = env_status(launch_env, launch_to)
     if not ok:
         result = classify(code, message, "crash")
+        try:
+            run_cli(acos, ["session", "destroy", "--session", "s_cli", "--json"],
+                    env, 60)
+        except Exception:
+            pass
         return result, code, one_line(message or launch_err)
 
     rc, obs_env, obs_err, obs_to = run_cli(
