@@ -74,3 +74,13 @@ fn multithreaded_lock_unlock_churn_keeps_reader_pages_mapped() {
 fn yv12_layout_and_allocate_raw_handle() {
     run_case("yv12_and_raw_handle");
 }
+
+#[test]
+fn gralloc0_hw_module_interposer_locks_and_unlocks_memfd_buffers() {
+    run_case("gralloc0_hw_module");
+}
+
+#[test]
+fn gralloc0_lock_ycbcr_returns_planar_layout() {
+    run_case("gralloc0_ycbcr");
+}
