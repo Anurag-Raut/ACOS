@@ -14,7 +14,10 @@ import com.android.tools.smali.dexlib2.iface.Field;
 import com.android.tools.smali.dexlib2.iface.Method;
 import com.android.tools.smali.dexlib2.iface.MethodImplementation;
 import com.android.tools.smali.dexlib2.iface.MethodParameter;
+import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction;
 import com.android.tools.smali.dexlib2.iface.instruction.Instruction;
+import com.android.tools.smali.dexlib2.iface.instruction.NarrowLiteralInstruction;
+import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction;
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction;
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference;
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference;
@@ -32,7 +35,9 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 public final class PatchFramework {
@@ -81,12 +86,45 @@ public final class PatchFramework {
             MethodReference mr = (MethodReference) ref;
             if (mr.getDefiningClass().equals("Landroid/graphics/Canvas;")
                     && mr.getName().equals("setDensity")) {
+                int canvas = ((FiveRegisterInstruction) ins).getRegisterC();
+                int enabled = constTrueRegister(instructions, i);
                 impl.addInstruction(i + 1, new BuilderInstruction35c(
-                        Opcode.INVOKE_VIRTUAL, 2, 3, 1, 0, 0, 0, ENABLE_HW_IN_SW_MODE));
+                        Opcode.INVOKE_VIRTUAL, 2, canvas, enabled, 0, 0, 0, ENABLE_HW_IN_SW_MODE));
                 return impl;
             }
         }
         throw new IllegalStateException("drawSoftware setDensity not found");
+    }
+
+    /**
+     * The register that holds the literal 1 at instruction {@code end}: set by a
+     * {@code const/4 vN, 1} in the straight-line prefix of {@code drawSoftware}
+     * and not written again before {@code end}. Fails closed when the prefix has
+     * a branch or no such register, so a different framework build is refused
+     * rather than patched with a guessed register.
+     */
+    private static int constTrueRegister(List<? extends Instruction> instructions, int end) {
+        Map<Integer, Boolean> isTrue = new HashMap<>();
+        for (int i = 0; i < end; i++) {
+            Instruction ins = instructions.get(i);
+            Opcode op = ins.getOpcode();
+            String name = op.name();
+            if (!op.canContinue() || name.startsWith("IF_") || name.startsWith("GOTO")
+                    || name.endsWith("_SWITCH")) {
+                throw new IllegalStateException("drawSoftware prefix is not straight-line at " + i);
+            }
+            if (op.setsRegister() && ins instanceof OneRegisterInstruction) {
+                int reg = ((OneRegisterInstruction) ins).getRegisterA();
+                boolean one = op == Opcode.CONST_4 && ins instanceof NarrowLiteralInstruction
+                        && ((NarrowLiteralInstruction) ins).getNarrowLiteral() == 1;
+                isTrue.put(reg, one);
+                if (op.setsWideRegister()) isTrue.put(reg + 1, false);
+            }
+        }
+        for (Map.Entry<Integer, Boolean> e : isTrue.entrySet()) {
+            if (e.getValue()) return e.getKey();
+        }
+        throw new IllegalStateException("drawSoftware has no const/4 1 register before setDensity");
     }
 
     private static boolean matches(Method m, String name, List<String> params, String ret) {
@@ -248,6 +286,12 @@ public final class PatchFramework {
             }
             if (helperCount != 1) throw new IllegalStateException("helper class not in helper dex");
         }
+        if (!replacedBitmap && !replacedViewRoot) {
+            System.out.println("unchanged");
+            return;
+        }
+        if (replacedBitmap) System.out.println("patched:bitmap");
+        if (replacedViewRoot) System.out.println("patched:viewroot");
         File out = new File(args[2]);
         FileDataStore store = new FileDataStore(out);
         try {
