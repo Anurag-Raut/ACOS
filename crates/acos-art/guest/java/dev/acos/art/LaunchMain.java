@@ -1374,10 +1374,15 @@ public final class LaunchMain {
                 Object dur = get(cb, "mDuration");
                 if (dur instanceof Number) d.append(" dur=").append(((Number) dur).longValue());
                 Object repeat = get(cb, "mRepeatCount");
+                boolean infinite = false;
                 if (repeat instanceof Number) {
                     int count = ((Number) repeat).intValue();
-                    if (count < 0) d.append(" repeat=INFINITE");
-                    else if (count > 0) d.append(" repeat=").append(count);
+                    if (count < 0) {
+                        d.append(" repeat=INFINITE");
+                        infinite = true;
+                    } else if (count > 0) {
+                        d.append(" repeat=").append(count);
+                    }
                 }
                 Object target = get(cb, "mTarget");
                 if (target instanceof java.lang.ref.Reference) {
@@ -1389,7 +1394,7 @@ public final class LaunchMain {
                         d.append(" target=").append(view.getClass().getSimpleName());
                     }
                 }
-                addDiag(s.infiniteAnimators, d.toString(), 8);
+                if (infinite) addDiag(s.infiniteAnimators, d.toString(), 8);
             }
         } catch (Throwable ignored) {
         }
@@ -3501,8 +3506,12 @@ public final class LaunchMain {
                     String line;
                     while ((line = reader.readLine()) != null) {
                         String word = line.trim();
-                        if (word.equalsIgnoreCase("PROBE")) {
+                        if (word.equalsIgnoreCase("PROBE")
+                                || word.equalsIgnoreCase("PROBE RESET")) {
                             synchronized (sProbeWake) {
+                                if (word.equalsIgnoreCase("PROBE RESET")) {
+                                    sDirtyWindowReset = true;
+                                }
                                 sProbeRequested = true;
                                 sProbeWake.notifyAll();
                             }
@@ -4003,6 +4012,10 @@ public final class LaunchMain {
 
     static void emitProbe(Object activity, long seq, String cause) throws Throwable {
         long probeStart = System.nanoTime();
+        if (sDirtyWindowReset) {
+            sDirtyWindowReset = false;
+            sRecentDirtyRegions.clear();
+        }
         // CR1FIX #20: snapshot before the tree walk, so a sample that reports
         // `done >= N` was walked after WINDOW command N had been applied.
         final long windowCmdDone = sWindowCmdDone.get();
@@ -4404,6 +4417,7 @@ public final class LaunchMain {
     /** H15: probe-diagnostic flag, set only by P10_PROBE_ANIM_TRACE=1. */
     static final boolean sAnimTrace = envLong("P10_PROBE_ANIM_TRACE", 0) != 0;
     static final ArrayList<String> sRecentDirtyRegions = new ArrayList<String>();
+    static volatile boolean sDirtyWindowReset = false;
 
     /** The window root's screen origin (`getGlobalVisibleRect` is root-local). */
     static int[] rootOrigin(View root) {
@@ -5327,7 +5341,8 @@ public final class LaunchMain {
             truncated[0] = true;
             return;
         }
-        boolean isOccluded = occluded != null && occluded.consume();
+        if (occluded == null) occluded = new OcclusionWalk();
+        boolean isOccluded = occluded.consume();
         quietViewRipples(v);
         int[] loc = occluded.tmpLoc;
         loc[0] = 0;

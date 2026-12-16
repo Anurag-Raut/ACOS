@@ -96,10 +96,35 @@ fn detached_biometric_serves_no_hardware_for_auth_and_fingerprint() {
         let mut reply = transact(&mut host, "fingerprint", code, data);
         assert_eq!(reply.read_int32().unwrap(), 0, "empty typed list at {code}");
     }
-    for code in [4u32, 5, 6, 12, 26] {
+    let fp_receiver = (1u64 << 32) | 93;
+    let mut data = empty_request(&mut host, "fingerprint");
+    data.write_strong_binder(BinderId((1u64 << 32) | 94));
+    data.write_int64(9);
+    data.write_strong_binder(BinderId(fp_receiver));
+    data.write_int32(0);
+    let mut reply = transact(&mut host, "fingerprint", 5, data);
+    assert_eq!(reply.read_int64().unwrap(), 0, "authenticate request id");
+    let deliveries = host.take_deliveries();
+    let delivery = deliveries
+        .iter()
+        .find(|delivery| delivery.target.0 == fp_receiver)
+        .expect("fingerprint authenticate delivers onError to its receiver");
+    assert_eq!(
+        delivery.interface,
+        "android.hardware.fingerprint.IFingerprintServiceReceiver"
+    );
+    assert_eq!(delivery.code, 6, "onError");
+    let mut payload = delivery.data.clone();
+    payload.set_data_position(0);
+    payload
+        .enforce_interface("android.hardware.fingerprint.IFingerprintServiceReceiver")
+        .unwrap();
+    assert_eq!(payload.read_int32().unwrap(), 12, "FINGERPRINT_ERROR_HW_NOT_PRESENT");
+    assert_eq!(payload.read_int32().unwrap(), 0, "vendor code");
+    for code in [4u32, 6, 12, 26] {
         let data = empty_request(&mut host, "fingerprint");
         let mut reply = transact(&mut host, "fingerprint", code, data);
-        if matches!(code, 5 | 6 | 12 | 26) {
+        if matches!(code, 6 | 12 | 26) {
             assert_eq!(reply.read_int64().unwrap(), 0, "long answer at {code}");
         } else {
             assert_eq!(reply.read_int32().unwrap(), 0, "null sensor at {code}");
@@ -117,6 +142,62 @@ fn detached_biometric_serves_no_hardware_for_auth_and_fingerprint() {
             assert!(reply.read_int32().is_err(), "code {code} is a void no-op");
         }
     }
+}
+
+#[test]
+fn failed_hot_attach_restores_the_off_node_and_off_modules_report_hardware_reasons() {
+    let mut host = ServiceHost::new();
+    let mut registry = module::install_standard(&mut host);
+    let reports = registry.reports();
+    for (id, needle) in [
+        ("hw.biometric", "no fingerprint/biometric hardware"),
+        ("hw.camera", "no camera hardware"),
+        ("hw.usb", "no USB hardware"),
+    ] {
+        let report = reports
+            .iter()
+            .find(|report| report.id == id)
+            .expect("module report");
+        assert!(!report.attached);
+        let reason = report.reason.as_deref().unwrap_or_default();
+        assert!(
+            reason.contains(needle),
+            "{id} off report must name the missing hardware: {reason}"
+        );
+    }
+
+    let bad_config = ModuleConfig::from_json(
+        "hw.biometric",
+        &serde_json::json!({"can_authenticate": "bogus"}),
+    )
+    .expect("config object parses");
+    let error = registry
+        .attach(&mut host, "hw.biometric", Profile::Scripted, &bad_config)
+        .expect_err("invalid biometric config fails attach");
+    assert!(matches!(error, ServiceError::ModuleRejected { .. }));
+
+    let data = empty_request(&mut host, "auth");
+    let mut reply = transact(&mut host, "auth", 6, data);
+    assert_eq!(reply.read_int32().unwrap(), 12, "auth off node restored");
+
+    let data = empty_request(&mut host, "fingerprint");
+    let mut reply = transact(&mut host, "fingerprint", 18, data);
+    assert_eq!(reply.read_int32().unwrap(), 0, "fingerprint off node restored");
+
+    let receiver = (1u64 << 32) | 95;
+    let mut data = empty_request(&mut host, "fingerprint");
+    data.write_strong_binder(BinderId((1u64 << 32) | 96));
+    data.write_int64(1);
+    data.write_strong_binder(BinderId(receiver));
+    data.write_int32(0);
+    let mut reply = transact(&mut host, "fingerprint", 5, data);
+    assert_eq!(reply.read_int64().unwrap(), 0);
+    let deliveries = host.take_deliveries();
+    assert!(deliveries.iter().any(|delivery| {
+        delivery.target.0 == receiver
+            && delivery.code == 6
+            && delivery.interface == "android.hardware.fingerprint.IFingerprintServiceReceiver"
+    }));
 }
 
 #[test]
