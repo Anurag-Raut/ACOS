@@ -1,0 +1,43 @@
+version: 1
+name: webview-zoom-controls-reject
+description: >-
+  On-screen zoom controls cannot be honoured, so setDisplayZoomControls(true)
+  must fail loudly with APP_CRASHED instead of silently accepting a no-op.
+app: fixtures/build/apps/webview-settings-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+expectation: fail
+expect_error: {code: APP_CRASHED}
+budgets:
+  memory_mib: 768
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewsettings/.MainActivity
+      extras:
+        reject: true
+        reject_zoom: true
+      clear_state: true
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "reject armed"}
+      timeout_ms: 5000
+  - tap:
+      selector: {text: {exact: "run rejected setter"}}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "never reached"}
+      timeout_ms: 8000

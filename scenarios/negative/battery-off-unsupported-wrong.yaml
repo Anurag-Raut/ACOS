@@ -1,0 +1,24 @@
+version: 1
+name: negative-battery-off-unsupported-wrong
+description: >-
+  With system.battery off no scripted level is invented; asserting a charge
+  level fails with ASSERTION_FAILED.
+app: fixtures/build/apps/battery-off-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 512, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.batteryoff/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: status, text: {exact: done}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "battery int=80"}

@@ -955,7 +955,9 @@ acos_service_ctl {"module": "system.jobs", "op": "stop", "args": {"job_id": 6, "
 **`system.battery` (`off` / `scripted`, `hot` attach).** Owns `batteryproperties`,
 `batterystats`, and sticky `ACTION_BATTERY_CHANGED` plus power/battery/storage
 transition broadcasts: `status`, `set {charging?, level?, idle?, storage_low?}`,
-`reset`. Example:
+`reset`. When off, `batteryproperties` is an off node answering AOSP's
+unsupported-property status `-22` (so `BatteryManager` returns `MIN_VALUE`),
+`batterystats` is a tombstone and no sticky battery intent is published. Example:
 `acos_service_ctl {"module": "system.battery", "op": "set", "args": {"charging": true, "level": 80}}`.
 
 **Constraint labels, `force` honesty, and backoff bookkeeping.**
@@ -1822,7 +1824,18 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   a module does not serve are either a tombstone that answers
   `UNSUPPORTED_ANDROID_API` naming the module and the attach call, or Android's
   real missing path (`null`) where AOSP builds working behaviour out of it — see
-  the generated table below. A `real` module's declared system APK missing from
+  With the `network` module off the session is an airplane-mode device: apps
+  holding `INTERNET` get a private netns with only `lo` up (127.0.0.1/::1,
+  `localhost` and `InetAddress.getLocalHost` work; non-loopback connects fail
+  with `ENETUNREACH` and DNS with `UnknownHostException`; the host's loopback is
+  unreachable), while apps without `INTERNET` get seccomp `EACCES`. With
+  `system.battery` off, `batteryproperties` is an off node answering AOSP's
+  unsupported-property status `-22` (`BatteryManager.getIntProperty`/
+  `getLongProperty` return `MIN_VALUE`) and no sticky `ACTION_BATTERY_CHANGED`
+  is published. WebView zoom: `setSupportZoom`/`setBuiltInZoomControls` are
+  honoured via CDP page-scale pinch; `setDisplayZoomControls(true)` is refused
+  with `UnsupportedOperationException` (no on-screen zoom controls).
+  A `real` module's declared system APK missing from
   the host refuses launch with `SYSTEM_APK_MISSING` naming the module, package,
   file and staging command. A module at `stub`/`scripted` is a documented
   stand-in, never a real implementation: `acos_launch` lists the attached

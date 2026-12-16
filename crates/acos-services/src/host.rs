@@ -3225,6 +3225,25 @@ impl ServiceHost {
         state.lookup(Some(package)).map(|record| record.app.uid)
     }
 
+    pub fn package_permission_granted(&mut self, package: &str, permission: &str) -> Option<bool> {
+        if package.is_empty() {
+            return None;
+        }
+        let object = self.ensure("android.content.pm.IPackageManager").ok()?;
+        let service = object
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<crate::pms::PmsService>())?;
+        let state = service.shared_state();
+        let state = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.lookup(Some(package))?;
+        Some(
+            state.check_permission_for(Some(package), permission)
+                == crate::permissions::PERMISSION_GRANTED,
+        )
+    }
+
     fn pms_mut(&mut self) -> Result<&mut crate::pms::PmsService> {
         let object = self.ensure("android.content.pm.IPackageManager")?;
         object
