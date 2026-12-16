@@ -55,7 +55,7 @@ steps:
       # `java.lang.SecurityException: Permission denied (missing INTERNET
       # permission?)` before any name is resolved. UnknownHostException is the
       # other possible honest outcome (resolver proxy with no responder).
-      text: {regex: '^(java\.net\.|java\.lang\.)?(UnknownHostException|SocketException|ConnectException|SecurityException)$'}
+      text: {regex: '^(java\.net\.|java\.lang\.)?(UnknownHostException|SocketException|ConnectException)$'}
       timeout_ms: 60000
 
   # Item 5, flag off: no validated internet network and nothing to describe.

@@ -627,6 +627,7 @@ struct SecondarySpec {
     guest_lib_dir: String,
     /// `ApplicationInfo.uid` the package manager assigned.
     uid: Option<i32>,
+    internet: bool,
     /// MPROC8: what this process was started for (activity vs service-only).
     kind: SpawnKind,
     /// The service class the spawn request named (empty when the request was an
@@ -822,6 +823,7 @@ impl SecondaryShared {
         };
         sb.app_uid(uid as u32);
         sb.seccomp_guest(true);
+        sb.inet_allowed(spec.internet);
         sb.with_shim(false);
         sb.ro_bind(&self.art_shim, "/data/shim/libartshim.so");
         sb.ro_bind(
@@ -1139,6 +1141,10 @@ fn build_secondary_spec(
         guest_lib_root: extra.guest_lib_root.clone(),
         guest_lib_dir: extra.guest_lib_dir.clone(),
         uid: extra.uid,
+        internet: facts.as_ref().is_some_and(|state| {
+            state.check_permission_for(Some(&extra.package), "android.permission.INTERNET")
+                == acos_services::permissions::PERMISSION_GRANTED
+        }),
         kind: SpawnKind::Activity,
         service: String::new(),
         activity: launcher
@@ -2415,10 +2421,14 @@ pub(crate) fn launch_session(
         // guest that asks for its own `ApplicationInfo` fails loudly on its
         // own).
         let primary_uid = host.package_uid(&package).map(|uid| uid as u32);
+        let primary_internet = host
+            .package_permission_granted(&package, "android.permission.INTERNET")
+            .unwrap_or(false);
         let has_home = host.has_home_activity();
-        (host, handles, registry, primary_uid, has_home)
+        (host, handles, registry, primary_uid, primary_internet, has_home)
     };
-    let (peer_host, live, peer_registry, primary_uid, session_has_home) = live_handles;
+    let (peer_host, live, peer_registry, primary_uid, primary_internet, session_has_home) =
+        live_handles;
     live.wms
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2978,6 +2988,7 @@ pub(crate) fn launch_session(
     // its own contract directory (`/sessions/<tag>`, measured: EACCES). With
     // the zygote seam unset this expression is exactly `session_dir.is_none()`.
     sb.seccomp_guest(session_dir.is_none() && zygote_app.is_none());
+    sb.inet_allowed(primary_internet);
     sb.with_shim(false);
     sb.ro_bind(&shims.art_shim, "/data/shim/libartshim.so");
     // The per-run extracted native libraries (installd's `nativeLibraryDir`).
@@ -3042,6 +3053,12 @@ pub(crate) fn launch_session(
         // ZPROD1: a zygote host keeps no session of its own, but its forked
         // children still need the blob and the loadable `.so`.
         sb.ro_bind(&root.data.join("seccomp"), "/data/seccomp");
+        if primary_internet {
+            sb.ro_bind(
+                &root.data.join("seccomp").join(crate::seccomp::GUEST_BLOB_INET_HOST),
+                crate::seccomp::GUEST_BLOB,
+            );
+        }
         if let Some(dir) = &zygote_app {
             // Z4: same source, same blob, but loadable via System.load from a
             // classloader namespace (no __stack_chk_fail reference). Pushed

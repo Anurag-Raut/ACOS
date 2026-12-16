@@ -92,6 +92,7 @@ pub const GUEST_SOURCE: &str = include_str!("seccomp_guest.c");
 /// Guest paths of the two artefacts (bound read-only into every filtered run).
 pub const GUEST_SO: &str = "/data/seccomp/libacos_seccomp_guest.so";
 pub const GUEST_BLOB: &str = "/data/seccomp/seccomp.bpf";
+pub const GUEST_BLOB_INET_HOST: &str = "seccomp-inet.bpf";
 
 // Classic-BPF opcodes.
 const LD_ABS_W: u16 = 0x20;
@@ -492,7 +493,11 @@ pub fn build_blob() -> Vec<u8> {
 
 /// The blob for an explicit deny action (the audit uses [`DenyAction::Kill`]).
 pub fn build_blob_with(action: &DenyAction) -> Vec<u8> {
-    let prog = build_program_with(action, crate::spike_net::enabled());
+    build_blob_for(action, crate::spike_net::enabled())
+}
+
+pub fn build_blob_for(action: &DenyAction, allow_inet: bool) -> Vec<u8> {
+    let prog = build_program_with(action, allow_inet);
     let mut out = Vec::with_capacity(prog.len() * 8);
     for i in &prog {
         out.extend_from_slice(&i.code.to_le_bytes());
@@ -544,12 +549,14 @@ pub fn build_guest(dest_dir: &Path) -> Result<(PathBuf, PathBuf)> {
     // compiled artefact) and removed when this kernel has no Landlock, so a
     // run never ships a plan the kernel cannot enforce.
     let landlock = crate::landlock::write_plan(dest_dir)?;
-    let blob_bytes = build_blob_with(&action);
+    let blob_bytes = build_blob_for(&action, false);
+    let blob_inet = build_blob_for(&action, true);
     let cc = std::env::var("CC").unwrap_or_else(|_| "clang".to_string());
     let mut parts: Vec<Vec<u8>> = vec![
-        b"acos-art/seccomp-guest/v2".to_vec(),
+        b"acos-art/seccomp-guest/v3".to_vec(),
         GUEST_SOURCE.as_bytes().to_vec(),
         blob_bytes.clone(),
+        blob_inet.clone(),
         format!("action={}", action.to_u64()).into_bytes(),
         format!("landlock={landlock}").into_bytes(),
         crate::build_cache::file_id(Path::new(&cc)).into_bytes(),
@@ -558,11 +565,12 @@ pub fn build_guest(dest_dir: &Path) -> Result<(PathBuf, PathBuf)> {
     let key = crate::build_cache::digest_owned(&parts);
     let built = crate::build_cache::ensure(
         &key,
-        &["libacos_seccomp_guest.so", "seccomp.bpf"],
+        &["libacos_seccomp_guest.so", "seccomp.bpf", GUEST_BLOB_INET_HOST],
         |stage| {
             let src = stage.join("seccomp_guest.c");
             std::fs::write(&src, GUEST_SOURCE)?;
             std::fs::write(stage.join("seccomp.bpf"), &blob_bytes)?;
+            std::fs::write(stage.join(GUEST_BLOB_INET_HOST), &blob_inet)?;
             let st = Command::new(&cc)
                 .args([
                     "-nostdlib",
@@ -590,7 +598,7 @@ pub fn build_guest(dest_dir: &Path) -> Result<(PathBuf, PathBuf)> {
     )?;
     let installed = crate::build_cache::install(
         &built,
-        &["libacos_seccomp_guest.so", "seccomp.bpf"],
+        &["libacos_seccomp_guest.so", "seccomp.bpf", GUEST_BLOB_INET_HOST],
         dest_dir,
     )?;
     Ok((installed[0].clone(), installed[1].clone()))
@@ -602,6 +610,16 @@ mod tests {
 
     fn compiled() -> Vec<Insn> {
         build_program_with(&DenyAction::Errno, false)
+    }
+
+    #[test]
+    fn inet_blob_is_distinct_and_allows_inet_only_in_its_program() {
+        let deny = build_blob_for(&DenyAction::Errno, false);
+        let inet = build_blob_for(&DenyAction::Errno, true);
+        assert_ne!(deny, inet);
+        assert_eq!(deny.len() % 8, 0);
+        assert_eq!(inet.len() % 8, 0);
+        assert_eq!(build_blob_for(&DenyAction::Errno, true), inet);
     }
 
     /// A tiny cBPF interpreter for the op set `Builder` emits (Ld/And/Jeq/Ja/
