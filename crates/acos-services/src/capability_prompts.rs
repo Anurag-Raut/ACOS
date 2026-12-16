@@ -2,15 +2,19 @@
 //! and agents (MCP / CLI).
 //!
 //! ACOS keeps optional modules `off` by default (ADR-0029) so idle memory and
-//! boot latency stay unaffected. When an app hits a missing capability — an
+//! boot latency stay unaffected, except launch auto-attach of
+//! `system.permissions` and `webview` when the APK needs them (ADR-0029
+//! amendment 2026-12-16). When an app hits a missing capability — an
 //! unhandled `android.settings.*` intent, an unattached binder service
 //! tombstone, or a captured external intent (such as a Google Play Store link)
 //! — this broker records a structured, bounded [`CapabilityPrompt`] describing
 //! what the app asked for and the exact explicit options to turn it on (or why
 //! it is intentionally outside ACOS's scope).
 //!
-//! Modules are **never** auto-attached: every enable action is an explicit user
-//! click or agent tool call, preserving zero-false-pass guarantees.
+//! Apart from that launch auto-attach, modules are never auto-attached by
+//! prompts: every enable action is an explicit user click or agent tool call,
+//! preserving zero-false-pass guarantees. An explicit `off` spec always wins
+//! over auto-attach.
 
 use std::collections::{BTreeMap, VecDeque};
 

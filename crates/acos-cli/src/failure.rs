@@ -63,6 +63,7 @@ pub fn map_art_code(code: &str) -> ErrorCode {
         // any guest exists, so this is not a guest death (`GUEST_EXITED`) and
         // never a pass; `details.apk_abis`/`host_abi`/`libs_sample` say why.
         "UNSUPPORTED_ABI" => ErrorCode::UnsupportedAbi,
+        "SYSTEM_APK_MISSING" => ErrorCode::SystemApkMissing,
         "NO_TEXT" => ErrorCode::NoText,
         "INPUT_UNAVAILABLE" => ErrorCode::UnsupportedBackend,
         "INPUT_NOT_HANDLED" => ErrorCode::InputNotHandled,
@@ -813,8 +814,20 @@ pub fn art_error_with_reply(
         details["session_exit"] =
             session_exit_facts_value.clone().unwrap_or(Value::Null);
         attach_abi_facts(&mut details, doc);
+        attach_system_apk_facts(&mut details, doc);
     } else {
         details["session_exit"] = Value::Null;
+    }
+    if let Some(reply) = reply {
+        if let Some(object) = details.as_object_mut() {
+            for key in ["module", "package", "missing_apk", "staging"] {
+                if let Some(value) = reply.get(key).filter(|value| !value.is_null()) {
+                    object
+                        .entry(key.to_string())
+                        .or_insert_with(|| value.clone());
+                }
+            }
+        }
     }
     if let Some(crash) = crash {
         details["crash"] = crash;
@@ -836,6 +849,18 @@ fn attach_abi_facts(details: &mut Value, doc: &Value) {
         return;
     };
     for (key, value) in abi {
+        object.insert(key.clone(), value.clone());
+    }
+}
+
+fn attach_system_apk_facts(details: &mut Value, doc: &Value) {
+    let Some(apk) = doc.get("system_apk").and_then(Value::as_object) else {
+        return;
+    };
+    let Some(object) = details.as_object_mut() else {
+        return;
+    };
+    for (key, value) in apk {
         object.insert(key.clone(), value.clone());
     }
 }
@@ -1058,6 +1083,7 @@ mod tests {
             // ABIGATE: the launcher's pre-guest ABI gate is its own code, not a
             // guest death.
             ("UNSUPPORTED_ABI", ErrorCode::UnsupportedAbi),
+            ("SYSTEM_APK_MISSING", ErrorCode::SystemApkMissing),
         ] {
             assert_eq!(map_art_code(code), expected, "{code}");
             assert!(is_known_art_code(code), "{code} must be registered");

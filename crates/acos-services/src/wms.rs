@@ -1183,6 +1183,42 @@ impl ServiceObject for WmsService {
             // while connecting, before it adds its overlay window.
             "isKeyguardLocked" => vec![Value::Bool(state.is_keyguard_locked())],
             "isKeyguardSecure" => vec![Value::Bool(state.is_keyguard_secure())],
+            "getWindowInsets" => {
+                let display = args.first().and_then(Value::as_int).unwrap_or(0);
+                if display != state.wm.display.id {
+                    return Err(crate::error::ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: method.name.clone(),
+                        detail: format!("Display#{display} could not be found!"),
+                    });
+                }
+                let insets = state
+                    .wm
+                    .focused_window()
+                    .map(|w| w.insets_state.clone())
+                    .unwrap_or_else(|| {
+                        acos_wm::wms::reference_insets_state(&state.wm.display, false)
+                    });
+                let mut parcel = acos_parcel::Parcel::new();
+                {
+                    use acos_wm::codec::ParcelCodec;
+                    insets.write_to_parcel(&mut parcel).map_err(|e| {
+                        crate::error::ServiceError::Internal(format!(
+                            "InsetsState.writeToParcel: {e}"
+                        ))
+                    })?;
+                }
+                parcel.set_data_position(0);
+                let payload =
+                    crate::parcelable::read_payload("android.view.InsetsState", &mut parcel)?;
+                vec![
+                    Value::Bool(true),
+                    Value::Cond {
+                        present: true,
+                        values: vec![Value::Parcelable(payload)],
+                    },
+                ]
+            }
             // `IWindowManager.openSession(IWindowSessionCallback)` creates a
             // **new** session and answers **that session's** `IWindowSession`
             // binder, exactly like stock `WindowManagerService.openSession`
@@ -1349,6 +1385,68 @@ mod tests {
         );
         st.note_buffer_submitted();
         assert_eq!(st.frames_published, 1);
+    }
+
+    #[test]
+    fn get_window_insets_returns_the_display_insets_state() {
+        let state = Arc::new(Mutex::new(WmsState::new_with_insets(InsetsMode::Report)));
+        let mut svc = WmsService::new(
+            Arc::clone(&state),
+            Wiring::default(),
+            Arc::new(Mutex::new(None)),
+        );
+        let method = MethodInfo {
+            name: "getWindowInsets".to_string(),
+            signature: "(ILandroid/os/IBinder;Landroid/view/InsetsState;)Z".to_string(),
+            return_type: "Z".to_string(),
+            code: 113,
+            oneway: false,
+            args: Vec::new(),
+            reply: Vec::new(),
+            incomplete: None,
+        };
+        let out = svc
+            .call(
+                "android.view.IWindowManager",
+                &method,
+                &[Value::Int(0), Value::Binder(Some(BinderId(0x21)))],
+            )
+            .expect("getWindowInsets must answer");
+        assert_eq!(out.reply[0], Value::Bool(true));
+        let Value::Cond { present, values } = &out.reply[1] else {
+            panic!("expected conditional InsetsState reply");
+        };
+        assert!(present);
+        let Value::Parcelable(payload) = &values[0] else {
+            panic!("expected parcelable InsetsState");
+        };
+        assert_eq!(payload.class(), Some("android.view.InsetsState"));
+        let fields = payload.fields().expect("ordered InsetsState fields");
+        assert_eq!(fields.len(), 7);
+        let Value::Parcelable(display_frame) = &fields[0] else {
+            panic!("expected display frame Rect");
+        };
+        assert_eq!(
+            display_frame.fields(),
+            Some(&[
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(1080),
+                Value::Int(2400)
+            ][..])
+        );
+
+        let err = svc
+            .call(
+                "android.view.IWindowManager",
+                &method,
+                &[Value::Int(7), Value::Binder(None)],
+            )
+            .expect_err("unknown display must not report success");
+        assert!(matches!(
+            err,
+            crate::error::ServiceError::BadRequest { .. }
+        ));
     }
 
     #[test]

@@ -1,0 +1,22 @@
+version: 1
+name: w2-provider-string-authority
+description: A provider authority given as @string resolves in the manifest and PackageManager.
+app: fixtures/build/apps/compat-calls-probe.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch: {activity: dev.acos.fixtures.compatcalls/.MainActivity, clear_state: true}
+  - wait_for: {selector: {id: provider_report}, timeout_ms: 20000}
+  - assert_text:
+      selector: {id: provider_report}
+      text: {exact: "provider ok authority=resolved name=ProbeProvider missing=null"}
+  - assert_log:
+      tag: W2Probe
+      patterns:
+        - '^provider ok authority=dev\.acos\.fixtures\.compatcalls\.provider name=dev\.acos\.fixtures\.compatcalls\.ProbeProvider missing=null$'
+  - assert_no_crash: {}
