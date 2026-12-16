@@ -1,0 +1,44 @@
+version: 1
+name: w2-compat-probe
+description: >-
+  W2 compatibility probe: getWindowInsets, getProfileType, getAppTasks with
+  TaskInfo, TaskDescription icon and @string provider authority.
+app: fixtures/build/apps/compat-calls-probe.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch: {activity: dev.acos.fixtures.compatcalls/.MainActivity, clear_state: true}
+  - wait_for: {selector: {id: insets_report}, timeout_ms: 20000}
+  - wait_for: {selector: {id: profile_report}, timeout_ms: 20000}
+  - wait_for: {selector: {id: tasks_report}, timeout_ms: 20000}
+  - wait_for: {selector: {id: taskdesc_report}, timeout_ms: 20000}
+  - wait_for: {selector: {id: provider_report}, timeout_ms: 20000}
+  - assert_text:
+      selector: {id: insets_report}
+      text: {exact: "insets ok frame=1080x2400 sources=present consumed=true"}
+  - assert_text:
+      selector: {id: profile_report}
+      text: {exact: "profile ok isProfile=false own_empty=true unknown=null"}
+  - assert_text:
+      selector: {id: tasks_report}
+      text: {exact: "tasks ok count>=1 info=decoded running=true top=own base=own"}
+  - assert_text:
+      selector: {id: taskdesc_report}
+      text: {exact: "taskdesc ok label=Compat Probe"}
+  - assert_text:
+      selector: {id: provider_report}
+      text: {exact: "provider ok authority=resolved name=ProbeProvider missing=null"}
+  - assert_log:
+      tag: W2Probe
+      patterns:
+        - '^insets ok consumed=true frame=1080x2400 sources=[1-9][0-9]*$'
+        - '^profile ok isProfile=false isManaged=false own=\[\] unknown=null$'
+        - '^tasks ok count=[1-9][0-9]* taskId=[1-9][0-9]* id=[1-9][0-9]* running=true num=[1-9][0-9]* top=dev\.acos\.fixtures\.compatcalls/dev\.acos\.fixtures\.compatcalls\.MainActivity base=dev\.acos\.fixtures\.compatcalls/dev\.acos\.fixtures\.compatcalls\.MainActivity$'
+        - '^taskdesc ok label=Compat Probe$'
+        - '^provider ok authority=dev\.acos\.fixtures\.compatcalls\.provider name=dev\.acos\.fixtures\.compatcalls\.ProbeProvider missing=null$'
+  - assert_no_crash: {}
