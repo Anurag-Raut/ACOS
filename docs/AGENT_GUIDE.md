@@ -1558,6 +1558,7 @@ Rules and lifecycle guarantees:
 | `APK_*`, `AXML_MALFORMED`, `ARSC_MALFORMED`, `DEX_*`, `ELF_MALFORMED`, `NATIVE_*` | the build artifact is broken | rebuild/re-sign/repackage, then `acos inspect` again. Not an app verdict |
 | `UNSUPPORTED_ABI` | the APK ships native code but no `lib/x86_64/` | rebuild with the x86_64 ABI, or run the pure-Java path |
 | `SYSTEM_APK_MISSING` | a `real` service module's declared system app APK (`com.android.permissioncontroller`, `com.android.webview`) is not staged | read `details.module`/`package`/`missing_apk`/`staging`, stage that APK or point the module config/env at a built APK, then relaunch. Refused before any guest starts, never a fake success |
+| `UNSUPPORTED_CONFIGURATION` | `network: real` was requested under the persistent Host Zygote (`ACOS_ART_ZYGOTE=on`) | run without the zygote (unset `ACOS_ART_ZYGOTE` and relaunch): the keeper has no session network profile, so the launch is refused before any guest starts, never run silently offline |
 | `SESSION_NOT_FOUND`, `SESSION_BUSY`, `STALE_REF` | session misuse — or the session **expired**: `details.reason=idle_ttl_expired` means the server destroyed it after `details.idle_ttl_s` seconds of idleness. On the CLI, `details.reason=daemon_not_running` means no `acos serve` is listening at `details.socket` | create/relaunch the session (`acos_launch`, or `acos serve --detach` once and then `acos launch --keep`), serialise mutations on one session, re-observe before using a node; pass a longer `idle_ttl_s` if you intend to park it |
 | `TIMEOUT`, `NO_FRESH_FRAME`, `RESOURCE_LIMIT`, `RAM_GUARD`, `RAM_ABORT` | a deadline or budget was hit | raise the explicit budget, wait for the next frame, reduce concurrency. A timeout is never a pass |
 | `NO_FRESH_FRAME` with `error.class: assertion`, `error.retryable: false` and `error.details.task_finished: true` | the input just delivered removed the app's last window (`input.handled_evidence.source: host_window_removed`); nothing is drawn after that, so the frame-bound read (a `settle: content` input, for example `key: back`) has no frame to bind | do not retry: the app closed itself. Use a `back: {}` step (it binds on the empty window forest, `window-gone`) for the input that finishes the task, or assert that the app finished. The step still fails; only the class, the retry flag and the hint differ from the plain `NO_FRESH_FRAME` row above |
@@ -1855,11 +1856,12 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   non-loopback connects fail with `ENETUNREACH` and DNS with
   `UnknownHostException`; the host's loopback is unreachable), while apps
   without `INTERNET` get seccomp `EACCES`. Under the opt-in persistent Host
-  Zygote (`zygote_app`), the mounted seccomp blob follows the session's network
-  profile rather than a per-app choice: an online session (`network: real`)
-  mounts the inet blob so `INTERNET` apps get real network, while an offline
-  session keeps the default deny blob, so an offline-session app holding
-  `INTERNET` gets `EACCES` instead of the private netns (the pre-W8 behaviour). With `system.battery` off, `batteryproperties` is an off
+  Zygote (`ACOS_ART_ZYGOTE=on`), a session requesting `network: real` is refused
+  before any guest starts with `UNSUPPORTED_CONFIGURATION`: `network: real` is
+  not supported under the persistent Host Zygote (`ACOS_ART_ZYGOTE=on`); run
+  without the zygote. An offline session under the `ACOS_ZYGOTE_APP` seam keeps
+  the default deny blob, so an app holding `INTERNET` gets `EACCES` instead of
+  the private netns (the pre-W8 behaviour). With `system.battery` off, `batteryproperties` is an off
   node answering AOSP's unsupported-property status `-22`
   (`BatteryManager.getIntProperty`/`getLongProperty` return `MIN_VALUE`),
   AOSP's no-battery sticky `ACTION_BATTERY_CHANGED` is published with
