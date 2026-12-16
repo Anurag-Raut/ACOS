@@ -1,0 +1,27 @@
+version: 1
+name: negative-compact-tree-interactive-wrong
+description: >-
+  After tapping the labelled clickable container by its label, asserting the
+  state is still unchanged fails: the label tap reached the clickable parent.
+app: fixtures/build/apps/tap-targets.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.taptargets/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {exact: Wrapper action}}
+      timeout_ms: 10000
+  - tap:
+      selector: {text: {exact: Wrapper action}}
+      expect_handled: true
+  - assert_text:
+      selector: {id: wrapper_state}
+      text: {exact: wrapper off}

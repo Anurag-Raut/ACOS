@@ -65,6 +65,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 /* memfd_create: bionic 34 has the libc wrapper; keep the syscall fallback so
@@ -1119,8 +1120,53 @@ typedef struct acos_gralloc_module {
     int (*validateBufferSize)(const struct acos_gralloc_module *, const nh_t *, uint32_t, uint32_t, int, uint32_t, uint32_t);
 } acos_gralloc_module_t;
 
+static int gralloc_bytes_within(const nh_t *nh, uint64_t limit, uint64_t *out) {
+    const int *in = handle_ints(nh);
+    uint64_t w = in[NH_W] > 0 ? (uint64_t)in[NH_W] : 0;
+    uint64_t h = in[NH_H] > 0 ? (uint64_t)in[NH_H] : 0;
+    uint64_t stride = in[NH_STRIDE] > 0 ? (uint64_t)in[NH_STRIDE] : 0;
+    uint64_t layers = in[NH_LAYERS] > 0 ? (uint64_t)in[NH_LAYERS] : 1;
+    if (w == 0 || h == 0 || stride == 0 || stride < w) return 0;
+    uint64_t total = 0;
+    if (is_yuv420(in[NH_FORMAT])) {
+        uint64_t row_y = 0, y = 0, cstride = 0, ch = 0, c = 0;
+        if (!mul_within(stride, h, limit, &y)) return 0;
+        if (in[NH_FORMAT] == HAL_PIXEL_FORMAT_YV12) {
+            cstride = ((stride / 2) + 15) & ~(uint64_t)15;
+            ch = h / 2;
+        } else {
+            cstride = (((w + 1) / 2) + 15) & ~(uint64_t)15;
+            ch = (h + 1) / 2;
+        }
+        if (!mul_within(cstride, ch, limit, &c)) return 0;
+        if (!mul_within(c, 2, limit, &row_y)) return 0;
+        if (limit - y < row_y) return 0;
+        total = y + row_y;
+    } else {
+        uint64_t bpp = in[NH_BPP] > 0 ? (uint64_t)in[NH_BPP] : 4;
+        uint64_t row = 0, plane = 0;
+        if (!mul_within(stride, bpp, limit, &row)) return 0;
+        if (!mul_within(row, h, limit, &plane)) return 0;
+        total = plane;
+    }
+    if (!mul_within(total, layers, limit, &total)) return 0;
+    *out = total;
+    return 1;
+}
+
 static int gralloc0_valid_handle(const nh_t *nh) {
-    return nh && nh->numFds >= 1 && nh->numInts >= NH_NINTS && handle_fd(nh) >= 0;
+    if (!nh || nh->numFds < 1 || nh->numInts < NH_NINTS) return 0;
+    int fd = handle_fd(nh);
+    if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) return 0;
+    const int *in = handle_ints(nh);
+    if (in[NH_STRIDE] <= 0) return 0;
+    uint64_t bytes = 0;
+    uint64_t limit = (uint64_t)st.st_size;
+    if (limit > (uint64_t)SIZE_MAX) limit = (uint64_t)SIZE_MAX;
+    if (!gralloc_bytes_within(nh, limit, &bytes) || bytes == 0) return 0;
+    return bytes <= (uint64_t)st.st_size;
 }
 
 static int gralloc0_register(const acos_gralloc_module_t *m, const nh_t *nh) {
