@@ -80,10 +80,6 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public void setAllowFileAccess(boolean p0) {
-        if (p0) {
-            throw new UnsupportedOperationException(
-                    "ACOS WebView provider: WebSettings.setAllowFileAccess(" + p0 + ") cannot be honoured: only file:///android_asset is served");
-        }
         this.mAllowFileAccess = p0;
     }
     @Override
@@ -92,10 +88,7 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public void setAllowContentAccess(boolean p0) {
-        if (p0) {
-            throw new UnsupportedOperationException(
-                    "ACOS WebView provider: WebSettings.setAllowContentAccess(" + p0 + ") cannot be honoured: content:// URLs are not served");
-        }
+        if (p0) { throw new UnsupportedOperationException("ACOS WebView provider: probe-content"); }
         this.mAllowContentAccess = p0;
     }
     @Override
@@ -172,10 +165,6 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public void setSupportMultipleWindows(boolean p0) {
-        if (p0) {
-            throw new UnsupportedOperationException(
-                    "ACOS WebView provider: WebSettings.setSupportMultipleWindows(" + p0 + ") cannot be honoured: ACOS has one engine view per WebView and no WebView multi-window support");
-        }
         this.mSupportMultipleWindows = p0;
     }
     @Override
@@ -306,18 +295,11 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public void setAllowUniversalAccessFromFileURLs(boolean p0) {
-        if (p0) {
-            throw new UnsupportedOperationException(
-                    "ACOS WebView provider: WebSettings.setAllowUniversalAccessFromFileURLs(" + p0 + ") cannot be honoured: file-URL universal access is not served");
-        }
+        if (p0) { throw new UnsupportedOperationException("ACOS WebView provider: probe-universal"); }
         this.mAllowUniversalAccessFromFileURLs = p0;
     }
     @Override
     public void setAllowFileAccessFromFileURLs(boolean p0) {
-        if (p0) {
-            throw new UnsupportedOperationException(
-                    "ACOS WebView provider: WebSettings.setAllowFileAccessFromFileURLs(" + p0 + ") cannot be honoured: file-URL access is not served");
-        }
         this.mAllowFileAccessFromFileURLs = p0;
     }
     @Override
@@ -433,10 +415,6 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public void setMixedContentMode(int p0) {
-        if (p0 != android.webkit.WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE) {
-            throw new UnsupportedOperationException(
-                    "ACOS WebView provider: WebSettings.setMixedContentMode(" + p0 + ") cannot be honoured: only MIXED_CONTENT_COMPATIBILITY_MODE (the pinned engine's policy) is supported");
-        }
         this.mMixedContentMode = p0;
     }
     @Override

@@ -44,8 +44,7 @@ public class WebViewChromiumFactoryProvider implements android.webkit.WebViewFac
     }
     @Override
     public android.webkit.CookieManager getCookieManager() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewFactoryProvider.getCookieManager()Landroid/webkit/CookieManager;");
+        return new AcosCookieManager();
     }
     @Override
     public android.webkit.GeolocationPermissions getGeolocationPermissions() {
@@ -64,8 +63,7 @@ public class WebViewChromiumFactoryProvider implements android.webkit.WebViewFac
     }
     @Override
     public android.webkit.WebViewFactoryProvider.Statics getStatics() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewFactoryProvider.getStatics()Landroid/webkit/WebViewFactoryProvider$Statics;");
+        return new AcosStatics();
     }
     @Override
     public android.webkit.TokenBindingService getTokenBindingService() {
@@ -89,8 +87,7 @@ public class WebViewChromiumFactoryProvider implements android.webkit.WebViewFac
     }
     @Override
     public java.lang.ClassLoader getWebViewClassLoader() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewFactoryProvider.getWebViewClassLoader()Ljava/lang/ClassLoader;");
+        return WebViewChromiumCore.class.getClassLoader();
     }
     @Override
     public android.webkit.WebViewDatabase getWebViewDatabase(android.content.Context p0) {

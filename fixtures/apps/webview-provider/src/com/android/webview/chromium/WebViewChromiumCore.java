@@ -90,6 +90,7 @@ public final class WebViewChromiumCore {
     private volatile WebView mWebView;
     private volatile WebViewClient mClient;
     private volatile WebChromeClient mChromeClient;
+    private volatile android.webkit.DownloadListener mDownloadListener;
     private volatile WebSettingsChromium mSettings;
     private volatile Bitmap mFrame;
     private volatile long mFrameSeq;
@@ -877,6 +878,10 @@ public final class WebViewChromiumCore {
         } catch (Exception e) {
             Log.w(TAG, "view.setNetworkAvailable failed: " + e);
         }
+    }
+
+    void setDownloadListener(android.webkit.DownloadListener listener) {
+        mDownloadListener = listener;
     }
 
     void reload() {
