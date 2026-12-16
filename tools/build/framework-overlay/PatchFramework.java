@@ -14,6 +14,8 @@ import com.android.tools.smali.dexlib2.iface.Field;
 import com.android.tools.smali.dexlib2.iface.Method;
 import com.android.tools.smali.dexlib2.iface.MethodImplementation;
 import com.android.tools.smali.dexlib2.iface.MethodParameter;
+import com.android.tools.smali.dexlib2.iface.instruction.Instruction;
+import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction;
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference;
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference;
 import com.android.tools.smali.dexlib2.iface.reference.Reference;
@@ -35,11 +37,19 @@ import java.util.Set;
 
 public final class PatchFramework {
     private static final String HELPER = "Landroid/graphics/HardwareBitmapOverlay;";
+    private static final String VIEW_ROOT = "Landroid/view/ViewRootImpl;";
+    private static final String BITMAP = "Landroid/graphics/Bitmap;";
+    private static final List<String> DRAW_SOFTWARE_PARAMS = Arrays.asList(
+            "Landroid/view/Surface;", "Landroid/view/View$AttachInfo;", "I", "I", "Z",
+            "Landroid/graphics/Rect;", "Landroid/graphics/Rect;");
     private static final ImmutableMethodReference SOFTWARE_COPY = new ImmutableMethodReference(
             HELPER, "softwareCopy",
             Arrays.asList("Landroid/graphics/Bitmap;"), "Landroid/graphics/Bitmap;");
     private static final ImmutableMethodReference ON_RECYCLE = new ImmutableMethodReference(
             HELPER, "onRecycle", Arrays.asList("Landroid/graphics/Bitmap;"), "V");
+    private static final ImmutableMethodReference ENABLE_HW_IN_SW_MODE =
+            new ImmutableMethodReference("Landroid/graphics/Canvas;", "setHwFeaturesInSwModeEnabled",
+                    Collections.singletonList("Z"), "V");
 
     private static MethodImplementation replaceGetNativeInstance() {
         MethodImplementationBuilder b = new MethodImplementationBuilder(4);
@@ -60,10 +70,23 @@ public final class PatchFramework {
         return impl;
     }
 
-    private static MethodImplementation noOpThrow() {
-        MethodImplementationBuilder b = new MethodImplementationBuilder(2);
-        b.addInstruction(new BuilderInstruction10x(Opcode.RETURN_VOID));
-        return b.getMethodImplementation();
+    private static MethodImplementation enableHwInDrawSoftware(MethodImplementation original) {
+        MutableMethodImplementation impl = new MutableMethodImplementation(original);
+        List<? extends Instruction> instructions = impl.getInstructions();
+        for (int i = 0; i < instructions.size(); i++) {
+            Instruction ins = instructions.get(i);
+            if (ins.getOpcode() != Opcode.INVOKE_VIRTUAL) continue;
+            Reference ref = ((ReferenceInstruction) ins).getReference();
+            if (!(ref instanceof MethodReference)) continue;
+            MethodReference mr = (MethodReference) ref;
+            if (mr.getDefiningClass().equals("Landroid/graphics/Canvas;")
+                    && mr.getName().equals("setDensity")) {
+                impl.addInstruction(i + 1, new BuilderInstruction35c(
+                        Opcode.INVOKE_VIRTUAL, 2, 3, 1, 0, 0, 0, ENABLE_HW_IN_SW_MODE));
+                return impl;
+            }
+        }
+        throw new IllegalStateException("drawSoftware setDensity not found");
     }
 
     private static boolean matches(Method m, String name, List<String> params, String ret) {
@@ -77,49 +100,53 @@ public final class PatchFramework {
     }
 
     private static ClassDef patchClass(ClassDef cls) {
-        if (!cls.getType().equals("Landroid/graphics/Bitmap;")
-                && !cls.getType().equals("Landroid/graphics/BaseCanvas;")) {
-            return cls;
-        }
-        boolean bitmap = cls.getType().equals("Landroid/graphics/Bitmap;");
-        List<Integer> hits = new ArrayList<>();
-        for (Method m : cls.getMethods()) {
-            if (bitmap && matches(m, "getNativeInstance", Collections.emptyList(), "J")) {
-                hits.add(1);
-            } else if (bitmap && matches(m, "recycle", Collections.emptyList(), "V")) {
-                hits.add(2);
-            } else if (!bitmap && matches(m, "throwIfHwBitmapInSwMode",
-                    Collections.singletonList("Landroid/graphics/Bitmap;"), "V")) {
-                hits.add(3);
+        if (cls.getType().equals(BITMAP)) {
+            boolean nativeInstance = false;
+            boolean recycle = false;
+            for (Method m : cls.getMethods()) {
+                if (matches(m, "getNativeInstance", Collections.emptyList(), "J")) nativeInstance = true;
+                if (matches(m, "recycle", Collections.emptyList(), "V")) recycle = true;
             }
+            if (!nativeInstance || !recycle) {
+                throw new IllegalStateException("target method missing in " + cls.getType());
+            }
+            return new PatchedClass(cls, "bitmap");
         }
-        if (bitmap ? (!hits.contains(1) || !hits.contains(2)) : !hits.contains(3)) {
-            throw new IllegalStateException("target method missing in " + cls.getType() + " hits=" + hits);
+        if (cls.getType().equals(VIEW_ROOT)) {
+            boolean drawSoftware = false;
+            for (Method m : cls.getMethods()) {
+                if (matches(m, "drawSoftware", DRAW_SOFTWARE_PARAMS, "Z")) drawSoftware = true;
+            }
+            if (!drawSoftware) {
+                throw new IllegalStateException("target method missing in " + cls.getType());
+            }
+            return new PatchedClass(cls, "viewroot");
         }
-        return new PatchedClass(cls, bitmap);
+        return cls;
     }
 
     private static final class PatchedClass implements ClassDef {
         final ClassDef d;
-        final boolean bitmap;
+        final String kind;
 
-        PatchedClass(ClassDef d, boolean bitmap) {
+        PatchedClass(ClassDef d, String kind) {
             this.d = d;
-            this.bitmap = bitmap;
+            this.kind = kind;
         }
 
         private Method wrap(Method m) {
-            if (bitmap && matches(m, "getNativeInstance", Collections.emptyList(), "J")) {
+            if (kind.equals("bitmap") && matches(m, "getNativeInstance", Collections.emptyList(), "J")) {
                 return new PatchedMethod(m, replaceGetNativeInstance());
             }
-            if (bitmap && matches(m, "recycle", Collections.emptyList(), "V")) {
+            if (kind.equals("bitmap") && matches(m, "recycle", Collections.emptyList(), "V")) {
                 MethodImplementation orig = m.getImplementation();
                 if (orig == null) throw new IllegalStateException("recycle has no code");
                 return new PatchedMethod(m, prependRecycle(orig));
             }
-            if (!bitmap && matches(m, "throwIfHwBitmapInSwMode",
-                    Collections.singletonList("Landroid/graphics/Bitmap;"), "V")) {
-                return new PatchedMethod(m, noOpThrow());
+            if (kind.equals("viewroot") && matches(m, "drawSoftware", DRAW_SOFTWARE_PARAMS, "Z")) {
+                MethodImplementation orig = m.getImplementation();
+                if (orig == null) throw new IllegalStateException("drawSoftware has no code");
+                return new PatchedMethod(m, enableHwInDrawSoftware(orig));
             }
             return m;
         }
@@ -204,24 +231,23 @@ public final class PatchFramework {
         DexBackedDexFile helperDex =
                 new DexBackedDexFile(opcodes, Files.readAllBytes(Paths.get(args[1])));
         DexPool pool = new DexPool(dex.getOpcodes());
-        boolean replacedBaseCanvas = false;
         boolean replacedBitmap = false;
+        boolean replacedViewRoot = false;
         for (ClassDef cls : dex.getClasses()) {
-            if (cls.getType().equals("Landroid/graphics/Bitmap;")) replacedBitmap = true;
-            if (cls.getType().equals("Landroid/graphics/BaseCanvas;")) replacedBaseCanvas = true;
+            if (cls.getType().equals(BITMAP)) replacedBitmap = true;
+            if (cls.getType().equals(VIEW_ROOT)) replacedViewRoot = true;
             pool.internClass(patchClass(cls));
         }
-        if (!replacedBitmap || !replacedBaseCanvas) {
-            throw new IllegalStateException("expected classes not in input dex");
-        }
-        int helperCount = 0;
-        for (ClassDef cls : helperDex.getClasses()) {
-            if (cls.getType().equals(HELPER)) {
-                pool.internClass(cls);
-                helperCount++;
+        if (replacedBitmap) {
+            int helperCount = 0;
+            for (ClassDef cls : helperDex.getClasses()) {
+                if (cls.getType().equals(HELPER)) {
+                    pool.internClass(cls);
+                    helperCount++;
+                }
             }
+            if (helperCount != 1) throw new IllegalStateException("helper class not in helper dex");
         }
-        if (helperCount != 1) throw new IllegalStateException("helper class not in helper dex");
         File out = new File(args[2]);
         FileDataStore store = new FileDataStore(out);
         try {
