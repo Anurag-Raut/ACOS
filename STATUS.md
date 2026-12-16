@@ -1,6 +1,6 @@
 # ACOS — Status
 
-**As of 2026-12-15, HEAD `fbf4ae705`**
+**As of 2026-12-16, HEAD `f0e5627d5`**
 
 ## Current direction (ART)
 
