@@ -1,0 +1,29 @@
+version: 1
+name: auto-attach-webview
+description: >-
+  Launch webview-settings-probe with no services block: its DEX references
+  WebView, so the webview module auto-attaches as real, its provider package is
+  installed, and the page reports the default WebSettings state.
+app: fixtures/build/apps/webview-settings-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets: {memory_mib: 768, wall_ms: 180000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewsettings/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "defaults: fixed=13 encoding=windows-1252 minFont=0 minLogical=0 layout=NORMAL domStorage=true"}
+      timeout_ms: 12000

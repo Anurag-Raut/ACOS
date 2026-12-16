@@ -148,6 +148,13 @@
           "type": "string"
         },
         {
+          "description": "A real module's declared system app APK is not staged on the host.",
+          "enum": [
+            "SYSTEM_APK_MISSING"
+          ],
+          "type": "string"
+        },
+        {
           "description": "Capture/observe was requested on a headless session.",
           "enum": [
             "NO_DISPLAY"

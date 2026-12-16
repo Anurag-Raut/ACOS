@@ -478,6 +478,7 @@
             id: MODULE_ID.to_string(),
             profile: Profile::Real,
             config: ModuleConfig::default(),
+            auto: None,
         }];
         assert_eq!(resolve_keystore_env(&real, None).as_deref(), Some("on"));
         assert_eq!(
@@ -489,6 +490,7 @@
             id: MODULE_ID.to_string(),
             profile: Profile::Off,
             config: ModuleConfig::default(),
+            auto: None,
         }];
         assert_eq!(resolve_keystore_env(&off, Some("on")), None);
         assert_eq!(resolve_keystore_env(&off, None), None);

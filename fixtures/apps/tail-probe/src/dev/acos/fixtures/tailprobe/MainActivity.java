@@ -9,6 +9,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.hardware.biometrics.BiometricManager;
+import android.hardware.fingerprint.FingerprintManager;
 import android.hardware.biometrics.BiometricPrompt;
 import android.os.Bundle;
 import android.os.Looper;
@@ -505,6 +506,17 @@ public final class MainActivity extends Activity {
         if (manager == null) {
             log("BIOMETRIC none (no BiometricManager)");
             return;
+        }
+        FingerprintManager fingerprint = getSystemService(FingerprintManager.class);
+        if (fingerprint == null) {
+            log("FINGERPRINT none (no FingerprintManager)");
+        } else {
+            try {
+                log("FINGERPRINT isHardwareDetected=" + fingerprint.isHardwareDetected()
+                        + " hasEnrolledFingerprints=" + fingerprint.hasEnrolledFingerprints());
+            } catch (Throwable missing) {
+                log("FINGERPRINT unavailable=" + missing.getClass().getSimpleName());
+            }
         }
         final int allowed = BiometricManager.Authenticators.BIOMETRIC_STRONG;
         try {

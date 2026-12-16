@@ -17,6 +17,8 @@ capabilities:
   - ui.text
   - input
 services:
+  - id: system.permissions
+    profile: off
   - id: hw.usb
     profile: off
   - id: system.dropbox
@@ -54,7 +56,7 @@ steps:
   - tap:
       selector: {text: {exact: "Biometric"}}
   - wait_for:
-      selector: {text: {contains: "BIOMETRIC unavailable=UnsupportedOperationException"}}
+      selector: {text: {contains: "BIOMETRIC canAuthenticate=NO_HARDWARE"}}
       timeout_ms: 20000
   - tap:
       selector: {text: {exact: "Vibrator"}}
