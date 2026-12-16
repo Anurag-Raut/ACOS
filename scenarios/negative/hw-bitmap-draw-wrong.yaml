@@ -2,7 +2,8 @@ version: 1
 name: hw-bitmap-draw-wrong
 description: >-
   Negative twin of hw-bitmap-draw: expecting the swapped colours for the
-  HARDWARE bitmap regions must fail with ASSERTION_FAILED, never a false pass.
+  window-drawn HARDWARE bitmap regions must fail with ASSERTION_FAILED, never a
+  false pass.
 app: fixtures/build/apps/hw-bitmap-probe.apk
 engine: art
 fallback: forbid
