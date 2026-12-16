@@ -1216,6 +1216,9 @@ public final class LaunchMain {
         int frameCallbacks;
         /** H15: ANIMATION-queue callback class names (P10_PROBE_ANIM_TRACE only). */
         final ArrayList<String> animCallbacks = new ArrayList<String>();
+        final ArrayList<String> infiniteAnimators = new ArrayList<String>();
+        final ArrayList<String> activeViewAnimations = new ArrayList<String>();
+        final ArrayList<String> changingRegions = new ArrayList<String>();
         long queueDueMs = -1;
         long horizonMs;
         long windowStableMs;
@@ -1294,6 +1297,102 @@ public final class LaunchMain {
             b.append('"').append(jesc(s.animCallbacks.get(i))).append('"');
         }
         return b.toString();
+    }
+
+    static String diagListJson(ArrayList<String> list) {
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < list.size(); i++) {
+            if (i > 0) b.append(',');
+            b.append('"').append(jesc(list.get(i))).append('"');
+        }
+        return b.toString();
+    }
+
+    static void addDiag(ArrayList<String> list, String value, int cap) {
+        if (value == null || value.isEmpty() || list.contains(value)) return;
+        if (list.size() < cap) list.add(value);
+    }
+
+    static String viewDiagLabel(View v) {
+        String cls = v.getClass().getSimpleName();
+        try {
+            int id = v.getId();
+            if (isResourceId(id)) {
+                cls = cls + "#" + v.getResources().getResourceEntryName(id);
+            }
+        } catch (Throwable ignored) {
+        }
+        return cls;
+    }
+
+    static void addViewRegion(SettleSignals s, View v) {
+        try {
+            int[] loc = new int[2];
+            v.getLocationOnScreen(loc);
+            int w = v.getWidth();
+            int h = v.getHeight();
+            if (w <= 0 || h <= 0) return;
+            addDiag(
+                    s.changingRegions,
+                    "[" + loc[0] + "," + loc[1] + "][" + (loc[0] + w) + "," + (loc[1] + h)
+                            + "]=" + viewDiagLabel(v),
+                    8);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    static void collectAnimatorDiagnostics(SettleSignals s) {
+        try {
+            Class<?> ah = Class.forName("android.animation.AnimationHandler");
+            Object inst = ah.getMethod("getInstance").invoke(null);
+            Object local = staticField(ah, "mAnimationCallbacks");
+            Object callbacks = local instanceof ThreadLocal
+                    ? ((ThreadLocal<?>) local).get() : get(inst, "mAnimationCallbacks");
+            if (!(callbacks instanceof java.util.List)) return;
+            java.util.List<?> list = (java.util.List<?>) callbacks;
+            for (int i = 0; i < list.size() && i < 8; i++) {
+                Object cb = list.get(i);
+                if (cb == null) continue;
+                StringBuilder d = new StringBuilder();
+                d.append(cb.getClass().getSimpleName());
+                Object prop = get(cb, "mPropertyName");
+                if (prop != null && String.valueOf(prop).length() > 0) {
+                    d.append(" prop=").append(prop);
+                } else {
+                    Object values = get(cb, "mValues");
+                    if (values instanceof Object[]) {
+                        Object[] holders = (Object[]) values;
+                        for (int k = 0; k < holders.length && k < 2; k++) {
+                            if (holders[k] == null) continue;
+                            Object p = get(holders[k], "mPropertyName");
+                            if (p != null && String.valueOf(p).length() > 0) {
+                                d.append(k == 0 ? " prop=" : ",").append(p);
+                            }
+                        }
+                    }
+                }
+                Object dur = get(cb, "mDuration");
+                if (dur instanceof Number) d.append(" dur=").append(((Number) dur).longValue());
+                Object repeat = get(cb, "mRepeatCount");
+                if (repeat instanceof Number) {
+                    int count = ((Number) repeat).intValue();
+                    if (count < 0) d.append(" repeat=INFINITE");
+                    else if (count > 0) d.append(" repeat=").append(count);
+                }
+                Object target = get(cb, "mTarget");
+                if (target instanceof java.lang.ref.Reference) {
+                    Object view = ((java.lang.ref.Reference<?>) target).get();
+                    if (view instanceof View) {
+                        d.append(" target=").append(viewDiagLabel((View) view));
+                        addViewRegion(s, (View) view);
+                    } else if (view != null) {
+                        d.append(" target=").append(view.getClass().getSimpleName());
+                    }
+                }
+                addDiag(s.infiniteAnimators, d.toString(), 8);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     static void addPending(SettleSignals s, String reason) {
@@ -1483,7 +1582,13 @@ public final class LaunchMain {
         quietViewRipples(v);
         try {
             android.view.animation.Animation a = v.getAnimation();
-            if (a != null && !a.hasEnded()) addPending(s, "anim");
+            if (a != null && !a.hasEnded()) {
+                addPending(s, "anim");
+                addDiag(s.activeViewAnimations,
+                        viewDiagLabel(v) + " animation=" + a.getClass().getSimpleName()
+                                + " dur=" + a.getDuration(), 8);
+                addViewRegion(s, v);
+            }
         } catch (Throwable ignored) {
         }
         try {
@@ -1491,6 +1596,8 @@ public final class LaunchMain {
             Object map = get(vpa, "mAnimatorMap");
             if (map instanceof java.util.Map && !((java.util.Map<?, ?>) map).isEmpty()) {
                 addPending(s, "anim");
+                addDiag(s.activeViewAnimations, viewDiagLabel(v) + " animator=ViewPropertyAnimator", 8);
+                addViewRegion(s, v);
             }
         } catch (Throwable ignored) {
         }
@@ -1498,7 +1605,11 @@ public final class LaunchMain {
             try {
                 android.animation.LayoutTransition lt =
                         ((ViewGroup) v).getLayoutTransition();
-                if (lt != null && lt.isRunning()) addPending(s, "anim");
+                if (lt != null && lt.isRunning()) {
+                    addPending(s, "anim");
+                    addDiag(s.activeViewAnimations, viewDiagLabel(v) + " layoutTransition=running", 8);
+                    addViewRegion(s, v);
+                }
             } catch (Throwable ignored) {
             }
             ViewGroup g = (ViewGroup) v;
@@ -1552,6 +1663,16 @@ public final class LaunchMain {
                 if (dirty instanceof android.graphics.Rect
                         && !((android.graphics.Rect) dirty).isEmpty()) {
                     addPending(s, "dirty");
+                    android.graphics.Rect dr = (android.graphics.Rect) dirty;
+                    int[] origin = rootOrigin(root);
+                    addDiag(s.changingRegions,
+                            "[" + (origin[0] + dr.left) + "," + (origin[1] + dr.top) + "]["
+                                    + (origin[0] + dr.right) + "," + (origin[1] + dr.bottom) + "]",
+                            8);
+                    addDiag(sRecentDirtyRegions,
+                            "[" + (origin[0] + dr.left) + "," + (origin[1] + dr.top) + "]["
+                                    + (origin[0] + dr.right) + "," + (origin[1] + dr.bottom) + "]",
+                            8);
                 }
                 Object transitions = get(vr, "mPendingTransitions");
                 if (collectionSize(transitions) > 0) addPending(s, "transition");
@@ -1636,6 +1757,10 @@ public final class LaunchMain {
         }
         if (s.windowStableMs < 16) addPending(s, "window-unstable");
 
+        collectAnimatorDiagnostics(s);
+        for (int i = 0; i < sRecentDirtyRegions.size(); i++) {
+            addDiag(s.changingRegions, sRecentDirtyRegions.get(i), 8);
+        }
         s.settled = s.pending.isEmpty();
         return s;
     }
@@ -4023,6 +4148,15 @@ public final class LaunchMain {
                     .append(",\"anim_callbacks\":[")
                     .append(animCallbacksJson(settle))
                     .append(']')
+                    .append(",\"infinite_animators\":[")
+                    .append(diagListJson(settle.infiniteAnimators))
+                    .append(']')
+                    .append(",\"active_view_animations\":[")
+                    .append(diagListJson(settle.activeViewAnimations))
+                    .append(']')
+                    .append(",\"changing_regions\":[")
+                    .append(diagListJson(settle.changingRegions))
+                    .append(']')
                     .append(",\"draw_ms\":").append(sLastDrawMs)
                     .append(",\"draw_seq\":").append(sDrawSeq)
                     .append(",\"window_stable_ms\":").append(settle.windowStableMs)
@@ -4267,6 +4401,7 @@ public final class LaunchMain {
 
     /** H15: probe-diagnostic flag, set only by P10_PROBE_ANIM_TRACE=1. */
     static final boolean sAnimTrace = envLong("P10_PROBE_ANIM_TRACE", 0) != 0;
+    static final ArrayList<String> sRecentDirtyRegions = new ArrayList<String>();
 
     /** The window root's screen origin (`getGlobalVisibleRect` is root-local). */
     static int[] rootOrigin(View root) {

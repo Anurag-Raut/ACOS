@@ -1562,6 +1562,20 @@
     }
 
     #[test]
+    fn input_timing_reports_resolve_kind_ms_and_age() {
+        let timing = InputTiming {
+            resolve_kind: Some("fresh-fast"),
+            resolve_ms: Some(7),
+            resolve_age_ms: Some(133),
+            ..InputTiming::default()
+        };
+        let json = timing.to_json();
+        assert_eq!(json["resolve_kind"], "fresh-fast");
+        assert_eq!(json["resolve_ms"], 7);
+        assert_eq!(json["resolve_age_ms"], 133);
+    }
+
+    #[test]
     fn strict_tree_request_clears_a_previous_content_bound_settle() {
         let dir = scratch_dir("strict-clears-bound-settle");
         let script = fake_art_binary(&dir);

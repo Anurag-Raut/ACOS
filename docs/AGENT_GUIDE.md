@@ -1179,6 +1179,38 @@ frame), so a `bounds` claim — an assertion's own `bounds` **or**
   (RN `Animated`, a custom `ValueAnimator`, a spinner). It only zeroes Android's
   three framework animation scales. Use `settle: content` for those screens.
 
+**Animated screens: the recipe.**
+
+* **Strict** is the default for every action and the only rule that proves a
+  pixel/full-tree observation. On a screen that animates forever it ends as
+  `TIMEOUT`; the failing step's error `details` name what kept the screen
+  changing — `infinite_animators` (running animator callbacks),
+  `active_view_animations` (views with an active animation) and
+  `changing_regions` (draw regions/views still moving) — and the hint suggests
+  `settle: content` or `animations: off`.
+* **`settle: content`** is the honest rule for a screen whose pixels keep moving
+  while its UI tree is stable (a React Native `Animated` timeline, a shimmer or
+  an indefinite `ProgressBar`). Put it on the action or `launch`/`capture` that
+  needs the stable tree; `wait_for` and `assert_*` accept it explicitly and fall
+  back to it by default. It never backs pixel or `bounds` claims.
+* **`settle: fast`** is for probing only: one fresh sample, immediately. It
+  never backs an assertion and is rejected on `wait_for`/`assert_*`/`capture`.
+* **`animations: off`** zeroes Android's framework animation scales at launch,
+  so framework ripples, `ValueAnimator`/`ObjectAnimator`/`StateListAnimator`
+  and `RenderNodeAnimator` press animations do not delay a functional check. It
+  does not stop app-driven loops (RN `Animated`, custom update-listener
+  animators); those still need `settle: content`. Do not use it when the test is
+  about animation/transition/ripple behaviour.
+* **Target resolution is always fresh.** For every settle mode, a selector tap,
+  `long_press`, `type` or `key` resolves its point on one fresh fast traversal
+  of the current tree before acting (never the previous step's cached bounds),
+  then applies the post-action settle rule you requested. The reply's
+  `timing.input` (or input timing) records `resolve_kind` (`fresh-fast` in
+  verify and scenario steps, `bound-cache` on the MCP session selector path),
+  `resolve_ms` and `resolve_age_ms` (age of the resolved tree sample when the
+  input began), alongside `guest_command_ms`, `absorb_ms`, `input_ack_ms` and
+  `settle_estimate_ms`.
+
 **Assertions and `timeout_ms`.** `assert_text`, `assert_visible`,
 `assert_not_visible` and `assert_state` honour `timeout_ms`: with it they poll
 fresh settled observations until the condition holds or the deadline passes;

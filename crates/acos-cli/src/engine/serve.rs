@@ -4035,10 +4035,13 @@ fn tap(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError> {
         // explicit `content_desc` selector names that field exactly instead.
         // Either way several user-visible matches are refused, never silently
         // picked.
+        let resolve_started = std::time::Instant::now();
         let tree = session.ensure_bound_tree()?;
         let target = resolve_input_node_in(&tree, &selector, &describe)?;
+        let resolve_ms = resolve_started.elapsed().as_millis() as u64;
         session.set_settle_mode(settle);
         session.begin_input();
+        session.record_bound_resolution(resolve_ms);
         let (x, y) = target.tap_point();
         session.tap_in_window(&target.window, x, y)?;
         // REL3E: the hit-test uses the tree the selector resolved against, i.e.
@@ -4134,10 +4137,13 @@ fn long_press(session: &mut ArtSession, args: &Value) -> Result<Value, BackendEr
         })
         .or(args_selector(args)?);
     let result = if let Some((selector, describe)) = selected {
+        let resolve_started = std::time::Instant::now();
         let tree = session.ensure_bound_tree()?;
         let target = resolve_input_node_in(&tree, &selector, &describe)?;
+        let resolve_ms = resolve_started.elapsed().as_millis() as u64;
         session.set_settle_mode(settle);
         session.begin_input();
+        session.record_bound_resolution(resolve_ms);
         let (x, y) = target.tap_point();
         session.long_press(x, y, duration_ms)?;
         let target = acos_protocol::ui::tap_target_json(Some(&describe), Some(&target), Some(&tree), x, y);
@@ -6583,7 +6589,19 @@ fn compact_settle(settle: &Value) -> Value {
 
 fn compact_timing(timing: &Value) -> Value {
     match timing.get("total_ms") {
-        Some(total) => json!({"total_ms": total}),
+        Some(total) => {
+            let mut compact = json!({"total_ms": total});
+            if let Some(input) = timing.get("input") {
+                for key in ["resolve_kind", "resolve_ms", "resolve_age_ms"] {
+                    if let Some(value) = input.get(key) {
+                        if !value.is_null() {
+                            compact[key] = value.clone();
+                        }
+                    }
+                }
+            }
+            compact
+        }
         None => timing.clone(),
     }
 }
@@ -7413,9 +7431,9 @@ fn settle_timeout_envelope(
         hint: Some(
             "The input landed in the app; only the settle wait timed out, so this is not a pass. \
              Read `details.delivery` (handled, state_changed, first_change_ms, acks) to see what \
-             the input did, call `acos_observe_tree` to re-observe the current screen, or use \
-             `settle: \"content\"` for a screen that animates forever and raise `settle_timeout_ms` \
-             for a slow app."
+             the input did, call `acos_observe_tree` to re-observe the current screen, use \
+             `settle: \"content\"` for a screen whose content is stable while pixels animate, or \
+             `animations: off` for framework animations; raise `settle_timeout_ms` for a slow app."
                 .to_string(),
         ),
         details: Some({
@@ -7437,6 +7455,9 @@ fn settle_timeout_envelope(
                 "state_changed": delivered.get("state_changed").cloned().unwrap_or(Value::Null),
                 "first_change_ms": first_change_ms,
                 "acks": delivered.get("acks").cloned().unwrap_or_else(|| json!([])),
+                "infinite_animators": settle.get("infinite_animators").cloned().unwrap_or_else(|| json!([])),
+                "active_view_animations": settle.get("active_view_animations").cloned().unwrap_or_else(|| json!([])),
+                "changing_regions": settle.get("changing_regions").cloned().unwrap_or_else(|| json!([])),
             })
         }),
     };
