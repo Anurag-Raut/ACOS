@@ -1,0 +1,47 @@
+version: 1
+name: auto-attach-permissions
+description: >-
+  Launch perm-probe with no services block: the manifest declares dangerous
+  permissions, so system.permissions is auto-attached as real, the permission
+  controller dialog opens, Allow grants both, and the probe's result and state
+  show the grants.
+app: fixtures/build/apps/perm-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 240000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.permprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: state}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: state}
+      text: {exact: "state before: CAMERA=-1 LOCATION=-1"}
+  - tap:
+      selector: {id: request}
+  - wait_for:
+      selector: {id: allow_button}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: title}
+      text: {exact: "Allow dev.acos.fixtures.permprobe to access?"}
+  - tap:
+      selector: {id: allow_button}
+  - wait_for:
+      selector: {text: {contains: "result request=7 n=2 m=2 CAMERA=0 LOCATION=0"}}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: result}
+      text: {exact: "result request=7 n=2 m=2 CAMERA=0 LOCATION=0"}
+  - assert_text:
+      selector: {id: state}
+      text: {exact: "state after: CAMERA=0 LOCATION=0"}

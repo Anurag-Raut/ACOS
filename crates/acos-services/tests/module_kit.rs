@@ -349,6 +349,7 @@ fn every_gap_name_is_reported_with_its_decision() {
             match tombstone.reaction {
                 AospReaction::Tombstone => "tombstone",
                 AospReaction::Null => "off",
+                AospReaction::OffNode => "off_node",
             },
             "{} has the wrong reported state",
             tombstone.name
@@ -531,8 +532,8 @@ fn every_registered_module_passes_the_conformance_kit() {
     let ids = registry.ids();
     assert_eq!(
         ids.len(),
-        32,
-        "the standard registry must keep all 32 modules: {ids:?}"
+        33,
+        "the standard registry must keep all 33 modules: {ids:?}"
     );
     for id in ids {
         run_in_quiet_process(id);
