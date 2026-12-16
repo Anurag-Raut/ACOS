@@ -41,6 +41,7 @@ fn module_spec_helpers_resolve_real_off_and_last_wins() {
         id: MODULE_ID.to_string(),
         profile: Profile::Real,
         config: ModuleConfig::default(),
+        auto: None,
     }];
     assert_eq!(requested_profile(&real_only), Some(Profile::Real));
     assert!(keystore_requested(&real_only));
@@ -50,6 +51,7 @@ fn module_spec_helpers_resolve_real_off_and_last_wins() {
         id: MODULE_ID.to_string(),
         profile: Profile::Off,
         config: ModuleConfig::default(),
+        auto: None,
     }];
     assert_eq!(requested_profile(&off_only), Some(Profile::Off));
     assert!(!keystore_requested(&off_only));
@@ -60,11 +62,13 @@ fn module_spec_helpers_resolve_real_off_and_last_wins() {
             id: MODULE_ID.to_string(),
             profile: Profile::Real,
             config: ModuleConfig::default(),
+            auto: None,
         },
         ModuleSpec {
             id: MODULE_ID.to_string(),
             profile: Profile::Off,
             config: ModuleConfig::default(),
+            auto: None,
         },
     ];
     assert_eq!(requested_profile(&overridden_off), Some(Profile::Off));

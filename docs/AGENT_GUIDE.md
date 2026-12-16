@@ -1537,6 +1537,7 @@ Rules and lifecycle guarantees:
 | `APP_CRASHED`, `APP_NOT_RESPONDING`, `JAVA_EXCEPTION` | the app crashed or hung | read `error.message` (exception class, message and top stack lines inline), `details.crash` (`exception`, `message`, `stack`, `root_cause`) and `acos_logs` (`live: false` with the persisted logcat and `crash` after death); fix the app. A crash during `wait_for` fails fast as `APP_CRASHED`, never as a timeout |
 | `APK_*`, `AXML_MALFORMED`, `ARSC_MALFORMED`, `DEX_*`, `ELF_MALFORMED`, `NATIVE_*` | the build artifact is broken | rebuild/re-sign/repackage, then `acos inspect` again. Not an app verdict |
 | `UNSUPPORTED_ABI` | the APK ships native code but no `lib/x86_64/` | rebuild with the x86_64 ABI, or run the pure-Java path |
+| `SYSTEM_APK_MISSING` | a `real` service module's declared system app APK (`com.android.permissioncontroller`, `com.android.webview`) is not staged | read `details.module`/`package`/`missing_apk`/`staging`, stage that APK or point the module config/env at a built APK, then relaunch. Refused before any guest starts, never a fake success |
 | `SESSION_NOT_FOUND`, `SESSION_BUSY`, `STALE_REF` | session misuse — or the session **expired**: `details.reason=idle_ttl_expired` means the server destroyed it after `details.idle_ttl_s` seconds of idleness. On the CLI, `details.reason=daemon_not_running` means no `acos serve` is listening at `details.socket` | create/relaunch the session (`acos_launch`, or `acos serve --detach` once and then `acos launch --keep`), serialise mutations on one session, re-observe before using a node; pass a longer `idle_ttl_s` if you intend to park it |
 | `TIMEOUT`, `NO_FRESH_FRAME`, `RESOURCE_LIMIT`, `RAM_GUARD`, `RAM_ABORT` | a deadline or budget was hit | raise the explicit budget, wait for the next frame, reduce concurrency. A timeout is never a pass |
 | `NO_FRESH_FRAME` with `error.class: assertion`, `error.retryable: false` and `error.details.task_finished: true` | the input just delivered removed the app's last window (`input.handled_evidence.source: host_window_removed`); nothing is drawn after that, so the frame-bound read (a `settle: content` input, for example `key: back`) has no frame to bind | do not retry: the app closed itself. Use a `back: {}` step (it binds on the empty window forest, `window-gone`) for the input that finishes the task, or assert that the app finished. The step still fails; only the class, the retry flag and the hint differ from the plain `NO_FRESH_FRAME` row above |
@@ -1811,10 +1812,19 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
 
 * **Service modules are opt-in and honest.** A session attaches `core` (the
   service table every app needs) plus whatever `services:`/`--service` names.
-  Any name a module does not serve is either a tombstone that answers
+  Launch auto-attaches `system.permissions` (`real`) when the APK manifest
+  declares a dangerous permission and `webview` (`real`) when the manifest
+  declares `android.software.webview` or its DEX references WebView; an
+  explicit `services` entry for that module (including `off`) always wins, and
+  the launch reply's `modules[]` row carries `auto` with the reason. Off
+  hardware modules answer like a stock phone without the hardware (off nodes:
+  no biometric hardware, empty USB/MIDI device lists, no camera); other names
+  a module does not serve are either a tombstone that answers
   `UNSUPPORTED_ANDROID_API` naming the module and the attach call, or Android's
   real missing path (`null`) where AOSP builds working behaviour out of it — see
-  the generated table below. A module at `stub`/`scripted` is a documented
+  the generated table below. A `real` module's declared system APK missing from
+  the host refuses launch with `SYSTEM_APK_MISSING` naming the module, package,
+  file and staging command. A module at `stub`/`scripted` is a documented
   stand-in, never a real implementation: `acos_launch` lists the attached
   modules only (`verbose: true` keeps the full catalog), `acos_services` and
   `verdict.json` carry the full `modules` rows with profile and fidelity, while

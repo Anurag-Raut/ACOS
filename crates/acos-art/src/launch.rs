@@ -261,6 +261,8 @@ pub struct LaunchResult {
     /// every launch that reached the guest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abi: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_apk: Option<serde_json::Value>,
     pub marker: Option<String>,
 }
 
@@ -940,6 +942,7 @@ fn reconcile_inherited_keystore_module(
             id: acos_services::modules::keystore::MODULE_ID.to_string(),
             profile: Profile::Real,
             config: ModuleConfig::default(),
+            auto: None,
         });
     }
 }
@@ -1820,6 +1823,9 @@ pub(crate) fn launch_session(
     }
     let inherited_keystore = std::env::var(acos_services::modules::keystore::KEYSTORE_ENV).ok();
     reconcile_inherited_keystore_module(&mut module_specs, inherited_keystore.as_deref());
+    let source_apk = acos_services::apk_facts::open_shared(&opts.apk)
+        .map_err(|e| Error::Layout(format!("app APK: open {}: {e}", opts.apk.display())))?;
+    acos_services::modules::auto_attach::auto_attach_specs(&source_apk, &mut module_specs);
     // WV8: the `webview` module owns the session's WebView socket and the
     // provider package. With it `off` (the default) neither exists, which is
     // Android's own "no WebView provider" path: no `com.android.webview` in the
@@ -1873,6 +1879,27 @@ pub(crate) fn launch_session(
     let guest_apk = format!("/data/app/{apk_name}");
     let package = crate::app::apk_package(&opts.apk)?;
     crate::stage("apk-stage");
+    if let Some(missing) = acos_services::module::missing_system_apk(&module_specs) {
+        let result = system_apk_missing_result(opts, &package, &missing);
+        let message = result.notes.last().cloned().unwrap_or_else(|| {
+            "a real module's system APK is missing from the host".to_string()
+        });
+        write_session_exit(&out, &result, None, None, None, None);
+        if std::env::var_os("ACOSLAUNCH_INTERACTIVE").is_some() {
+            protocol_write(&serde_json::json!({
+                "ok": false,
+                "cmd": "ready",
+                "code": "SYSTEM_APK_MISSING",
+                "retryable": false,
+                "error": message,
+                "module": missing.module,
+                "package": missing.app,
+                "missing_apk": missing.path.display().to_string(),
+                "staging": missing.staging,
+            }));
+        }
+        return Ok(result);
+    }
 
     // MPROC1: extra APKs (`--extra-apk`, repeatable) are installed into this
     // session beside the launched one. Each gets the same treatment the primary
@@ -1965,8 +1992,7 @@ pub(crate) fn launch_session(
     // (`prime_from`) and the open is dropped at the end of this block, so only the
     // small facts outlive it.
     let (native_libs, installed) = {
-        let source = acos_services::apk_facts::open_shared(&opts.apk)
-            .map_err(|e| Error::Layout(format!("native libs: open {}: {e}", opts.apk.display())))?;
+        let source = Arc::clone(&source_apk);
         let native_libs =
             acos_services::native_libs::install_from(&source, &opts.apk, &native_lib_root)
                 .map_err(|e| Error::Layout(format!("native libs: {e}")))?;
@@ -1974,6 +2000,7 @@ pub(crate) fn launch_session(
         let installed = acos_services::pms::PmsState::from_opened(&opts.apk, &source).ok();
         (native_libs, installed)
     };
+    drop(source_apk);
     match &native_libs {
         acos_services::native_libs::NativeLibInstall::Installed { libs, .. } => {
             eprintln!(
@@ -3885,6 +3912,7 @@ pub(crate) fn launch_session(
         // ABI gate: `None` on every launch that reached the guest (the gate
         // returns before this builder).
         abi: None,
+        system_apk: None,
         apk: opts.apk.display().to_string(),
         package,
         until: opts.until.clone(),
@@ -4830,6 +4858,7 @@ fn write_session_exit(
         // put `apk_abis`/`host_abi`/`libs_sample` in the error's `details`
         // without re-reading the APK.
         "abi": result.abi,
+        "system_apk": result.system_apk,
         "cgroup": result.notes.iter().find(|n| n.starts_with("cgroup:")),
         "logd": result.notes.iter().find(|n| n.starts_with("logd:")),
         // H17: a guest that exits 126 before its first frame is the guard
@@ -5210,6 +5239,7 @@ fn abi_gate_result(
             "host_abi": host_abi,
             "libs_sample": libs_sample,
         })),
+        system_apk: None,
         marker: None,
     }
 }
@@ -5255,6 +5285,62 @@ fn disk_full_result(opts: &LaunchOpts, package: &str, free: u64, min: u64) -> La
             min / 1024 / 1024
         )],
         abi: None,
+        system_apk: None,
+        marker: None,
+    }
+}
+
+fn system_apk_missing_result(
+    opts: &LaunchOpts,
+    package: &str,
+    missing: &acos_services::module::MissingSystemApk,
+) -> LaunchResult {
+    LaunchResult {
+        outcome: Outcome::Unsupported,
+        code: Some("SYSTEM_APK_MISSING".to_string()),
+        boot_image: None,
+        apk: opts.apk.display().to_string(),
+        package: package.to_string(),
+        until: opts.until.clone(),
+        application_created: false,
+        activity_launched: false,
+        guest_exit: None,
+        guest_signal: None,
+        wall_ms: 0,
+        activity: None,
+        activity_target: None,
+        timeout_ms: None,
+        application_marker: None,
+        activity_marker: None,
+        looper_trace: Vec::new(),
+        bind_application: BindDelivery {
+            request_bytes: None,
+            delivered: false,
+            app_thread_wire: None,
+            code: acos_binder_peer::peer::BIND_APPLICATION_CODE,
+        },
+        service_calls: Vec::new(),
+        unsupported: Vec::new(),
+        stdout: String::new(),
+        stderr: String::new(),
+        logs: Vec::new(),
+        heap: Some(crate::props::effective_heap_json()),
+        extra_packages: None,
+        processes: None,
+        notes: vec![format!(
+            "SYSTEM_APK_MISSING: module {} needs system app {} at {}: {}",
+            missing.module,
+            missing.app,
+            missing.path.display(),
+            missing.staging
+        )],
+        abi: None,
+        system_apk: Some(serde_json::json!({
+            "module": missing.module,
+            "package": missing.app,
+            "missing_apk": missing.path.display().to_string(),
+            "staging": missing.staging,
+        })),
         marker: None,
     }
 }

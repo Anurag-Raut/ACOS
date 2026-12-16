@@ -1,0 +1,44 @@
+version: 1
+name: hw-biometric-off
+description: >-
+  With hw.biometric off the hardware-off nodes answer like a stock phone
+  without biometric hardware: canAuthenticate is NO_HARDWARE, FingerprintManager
+  reports no hardware and no enrolment, and BiometricPrompt authenticate gets
+  BIOMETRIC_ERROR_NO_HARDWARE.
+app: fixtures/build/apps/tail-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: hw.biometric
+    profile: off
+  - id: system.permissions
+    profile: off
+expectation: pass
+budgets: {memory_mib: 512, wall_ms: 180000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.tailprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "READY"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Biometric"}}
+  - wait_for:
+      selector: {text: {contains: "BIOMETRIC canAuthenticate=NO_HARDWARE"}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "FINGERPRINT isHardwareDetected=false hasEnrolledFingerprints=false"}
+  - tap:
+      selector: {text: {exact: "Authenticate"}}
+  - wait_for:
+      selector: {text: {contains: "AUTH:ERROR code=12"}}
+      timeout_ms: 20000

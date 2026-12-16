@@ -264,6 +264,18 @@ class WarmSampler(threading.Thread):
             return set()
         return descendants(self.exclude_root, self.proc_root)
 
+    PRODUCT_NAME_PREFIXES = ("acos", "dalvikvm", "bwrap", "pasta", "chrome", "app_process")
+
+    def _is_product_process(self, pid):
+        """True when the process is an ACOS, sandbox or guest binary, even if it left the serve tree."""
+        try:
+            for line in (self.proc_root / str(pid) / "status").read_text().splitlines():
+                if line.startswith("Name:"):
+                    return line.split(None, 1)[1].strip().startswith(self.PRODUCT_NAME_PREFIXES)
+        except (OSError, IndexError):
+            return False
+        return False
+
     def discover_harness(self):
         if self.exclude_root is None:
             self.harness_pids = [self.sampler_pid]
@@ -274,7 +286,7 @@ class WarmSampler(threading.Thread):
             if not name.isdigit():
                 continue
             pid = int(name)
-            if pid in product:
+            if pid in product or self._is_product_process(pid):
                 continue
             try:
                 cg = benchlib.cgroup_path(pid, proc_root=self.proc_root,
