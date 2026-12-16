@@ -7,7 +7,8 @@ import zipfile
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().with_name("build-framework-overlay.sh")
-MARKER = b"Landroid/graphics/HardwareBitmapOverlay;"
+MARKER = b"acos-framework-overlay/v2"
+OLD_MARKER = b"Landroid/graphics/HardwareBitmapOverlay;"
 
 
 def write_jar(path, entries):
@@ -56,6 +57,43 @@ class FrameworkOverlayTest(unittest.TestCase):
             self.assertIn("already applied", in_place.stdout)
             self.assertEqual(read_jar(src), original)
 
+    def test_older_overlay_is_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "old.jar"
+            dst = root / "out.jar"
+            write_jar(src, {"classes.dex": b"dex\n" + OLD_MARKER + b"\n"})
+            result = subprocess.run(
+                [str(SCRIPT), "--in", str(src), "--out", str(dst)],
+                cwd=root,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(result.returncode, 3)
+            self.assertIn("older framework overlay", result.stderr)
+            self.assertFalse(dst.exists())
+
+    def test_stored_dex_entries_stay_stored(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "in.jar"
+            dst = root / "framework.jar"
+            with zipfile.ZipFile(src, "w", zipfile.ZIP_STORED) as archive:
+                archive.writestr("classes.dex", b"orig")
+                archive.writestr("classes2.dex", b"orig2")
+            env = self._fake_sdk(root)
+            result = subprocess.run(
+                [str(SCRIPT), "--in", str(src), "--out", str(dst), "--work", str(root / "work")],
+                cwd=root,
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with zipfile.ZipFile(dst, "r") as archive:
+                for info in archive.infolist():
+                    self.assertEqual(info.compress_type, zipfile.ZIP_STORED, info.filename)
+
     def _fake_sdk(self, root, fail_patch=False):
         sdk = root / "sdk"
         build_tools = sdk / "build-tools" / "34.0.0"
@@ -75,10 +113,14 @@ class FrameworkOverlayTest(unittest.TestCase):
             'prev=""; for a in "$@"; do if [ "$prev" = "--output" ]; then out="$a"; fi; prev="$a"; done; '
             'printf helper > "$out/classes.dex"\n',
         )
+        executable(build_tools / "zipalign", 'cp "$3" "$4"\n')
         fake_bin = root / "bin"
         fake_bin.mkdir()
         executable(fake_bin / "javac", "exit 0\n")
-        body = 'for last; do :; done; printf patched > "$last"\n'
+        body = (
+            'for last; do :; done; printf patched > "$last"; '
+            'echo patched:bitmap; echo patched:viewroot\n'
+        )
         if fail_patch:
             body = "exit 7\n"
         executable(fake_bin / "java", body)
