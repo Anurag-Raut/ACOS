@@ -669,12 +669,19 @@
             json!({"id": "core", "profile": "real", "state": "attached", "fidelity": "real",
                    "reason": "x".repeat(400)}),
             json!({"id": "network", "profile": "real", "state": "attached"}),
+            json!({"id": "system.permissions", "profile": "real", "state": "attached",
+                   "auto": "manifest declares android.permission.CAMERA"}),
             json!({"id": "hw.camera", "profile": "off", "state": "off"}),
         ];
         let (attached, off) = attached_modules(&modules);
-        assert_eq!(attached.len(), 2);
+        assert_eq!(attached.len(), 3);
         assert_eq!(off, 1);
         assert_eq!(attached[0], json!({"id": "core", "profile": "real"}));
+        assert_eq!(
+            attached[2],
+            json!({"id": "system.permissions", "profile": "real",
+                   "auto": "manifest declares android.permission.CAMERA"})
+        );
 
         let mut result = json!({
             "modules": modules,
@@ -692,9 +699,9 @@
             "boot_image": {"boot_image": "x".repeat(200)},
         });
         lean_launch_result(&mut result, false);
-        assert_eq!(result["modules"].as_array().unwrap().len(), 2);
+        assert_eq!(result["modules"].as_array().unwrap().len(), 3);
         assert_eq!(result["modules_off"], json!(1));
-        assert_eq!(result["modules_total"], json!(3));
+        assert_eq!(result["modules_total"], json!(4));
         assert!(result.get("boot_image").is_none());
         assert!(result["settle"].get("meaning").is_none());
         assert!(result["timing"].get("input").is_none());
@@ -707,7 +714,7 @@
 
         let mut verbose_result = json!({"modules": modules, "boot_image": {"x": 1}});
         lean_launch_result(&mut verbose_result, true);
-        assert_eq!(verbose_result["modules"].as_array().unwrap().len(), 3);
+        assert_eq!(verbose_result["modules"].as_array().unwrap().len(), 4);
         assert!(verbose_result.get("boot_image").is_some());
     }
 

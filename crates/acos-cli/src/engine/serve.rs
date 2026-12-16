@@ -6702,10 +6702,14 @@ fn attached_modules(modules: &[Value]) -> (Vec<Value>, usize) {
         .iter()
         .filter(|row| is_attached_module(row))
         .map(|row| {
-            json!({
+            let mut entry = json!({
                 "id": row.get("id").and_then(Value::as_str).unwrap_or(""),
                 "profile": row.get("profile").and_then(Value::as_str).unwrap_or(""),
-            })
+            });
+            if let Some(auto) = row.get("auto").and_then(Value::as_str) {
+                entry["auto"] = json!(auto);
+            }
+            entry
         })
         .collect();
     let off = modules.len().saturating_sub(attached.len());
