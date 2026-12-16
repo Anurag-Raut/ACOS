@@ -1049,7 +1049,10 @@ impl EngineBackend {
                 Err(error)
                     if session.input_settle_mode() != "content" && is_no_fresh_tree(&error) =>
                 {
-                    session.tree()?
+                    match session.bound_tree() {
+                        Some(tree) => tree,
+                        None => session.tree()?,
+                    }
                 }
                 Err(error) => return Err(error),
             },
@@ -1764,11 +1767,6 @@ impl Backend for EngineBackend {
     }
 }
 
-/// P12b: a strict settle deadline elapsed during a verifier step.
-///
-/// The MCP/session path answers a timeout with the latest tree and
-/// `settled:false` so an agent can still see the screen; `verify` must not
-/// assert on that transient state. Keep the guest's settle reason, the
 /// True when a fresh input traversal found no guest sample newer than the last
 /// one: the screen has not changed since that sample, so the bound tree is current.
 fn is_no_fresh_tree(error: &BackendError) -> bool {
@@ -1779,6 +1777,11 @@ fn is_no_fresh_tree(error: &BackendError) -> bool {
     )
 }
 
+/// P12b: a strict settle deadline elapsed during a verifier step.
+///
+/// The MCP/session path answers a timeout with the latest tree and
+/// `settled:false` so an agent can still see the screen; `verify` must not
+/// assert on that transient state. Keep the guest's settle reason, the
 /// animating flag and the latest frame sequence in the step evidence.
 fn settle_timeout_error(settle: serde_json::Value, context: &str, frame_seq: u64) -> BackendError {
     let reason = settle
