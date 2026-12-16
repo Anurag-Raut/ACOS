@@ -153,12 +153,9 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
         .get_args()
         .map(|a| a.to_string_lossy().to_string())
         .collect();
-    assert_eq!(program, "unshare");
-    assert!(args.iter().any(|a| a == "-Urn"));
-    assert!(args.iter().any(|a| a.contains("ip link set lo up")));
-    assert!(args.iter().any(|a| a == "bwrap"));
+    assert_eq!(program, "bwrap");
     assert_ne!(args.first().map(String::as_str), Some("join"));
-    assert!(!args.iter().any(|a| a == "--unshare-net"));
+    assert!(args.iter().any(|a| a == "--unshare-net"));
 
     if saved_profile == Profile::Off {
         acos_services::network::clear();
@@ -172,31 +169,23 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
 }
 
 #[test]
-fn offline_wrap_isolates_host_loopback_and_brings_lo_up() {
-    use std::io::{Read, Write};
+fn offline_netns_isolates_host_loopback_and_keeps_its_own_loopback() {
     use std::net::TcpListener;
+    use std::process::Command;
 
+    assert!(crate::SANDBOX_FLAGS.contains(&"--unshare-net"));
     let listener = TcpListener::bind("127.0.0.1:0").expect("host listener");
     let port = listener.local_addr().expect("addr").port();
-    let script = format!(
-        "import socket; s=socket.socket(); s.settimeout(1.0); rc=s.connect_ex(('127.0.0.1', {port})); print(rc); raise SystemExit(0 if rc != 0 else 1)"
+    let probe = format!(
+        "import socket\ns=socket.socket(); s.settimeout(1.0)\nrc=s.connect_ex(('127.0.0.1', {port}))\nl=socket.socket(); l.bind(('127.0.0.1',0)); l.listen(1)\nc=socket.create_connection(('127.0.0.1', l.getsockname()[1]), timeout=1.0)\nprint(rc)"
     );
-    let argv: Vec<std::ffi::OsString> = vec![
-        "-c".into(),
-        script.into(),
-    ];
-    let out = crate::spike_net::offline_wrap_program("/usr/bin/python3", &argv)
+    let out = Command::new("bwrap")
+        .args(["--dev-bind", "/", "/", "--unshare-user", "--unshare-net", "--"])
+        .args(["/usr/bin/python3", "-c", &probe])
         .output()
-        .expect("run offline wrapper");
-    assert!(out.status.success(), "guest reached host loopback: {:?}", out);
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "111");
-
-    let inner = "import socket; l=socket.socket(); l.bind(('127.0.0.1',0)); l.listen(1); p=l.getsockname()[1]; c=socket.socket(); c.connect(('127.0.0.1',p)); a,_=l.accept(); c.sendall(b'pong'); print(a.recv(4).decode())";
-    let argv: Vec<std::ffi::OsString> = vec!["-c".into(), inner.into()];
-    let out = crate::spike_net::offline_wrap_program("/usr/bin/python3", &argv)
-        .output()
-        .expect("run offline wrapper loopback");
+        .expect("run bwrap probe");
     assert!(out.status.success(), "{out:?}");
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "pong");
+    let rc: i32 = String::from_utf8_lossy(&out.stdout).trim().parse().expect("rc");
+    assert_ne!(rc, 0, "the offline guest reached a Host loopback listener");
     drop(listener);
 }

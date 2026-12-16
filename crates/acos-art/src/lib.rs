@@ -1455,6 +1455,7 @@ fn run_dir_is_live(path: &Path) -> bool {
 /// see S2).
 const SANDBOX_FLAGS: &[&str] = &[
     "--unshare-pid",
+    "--unshare-net",
     "--unshare-ipc",
     "--unshare-uts",
     "--hostname",
@@ -2182,7 +2183,8 @@ impl<'a> Sandbox<'a> {
                 Err(e) => return Err(Error::Layout(format!("{e}"))),
             }
         }
-        Ok(spike_net::offline_wrap(&a))
+        b.args(a);
+        Ok(b)
     }
 }
 
@@ -3404,15 +3406,10 @@ mod tests {
         let cmd = sb
             .command("/system/bin/prog", &["one".into(), "two".into()])
             .expect("argv");
-        let raw: Vec<String> = cmd
+        let argv: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().to_string())
             .collect();
-        let bwrap_at = raw
-            .iter()
-            .position(|a| a == "bwrap")
-            .unwrap_or_else(|| panic!("no bwrap in {raw:?}"));
-        let argv: Vec<String> = raw[bwrap_at + 1..].to_vec();
 
         // 1. The exact flag prefix, in order, before anything else.
         assert_eq!(
@@ -3429,6 +3426,7 @@ mod tests {
         );
         for flag in [
             "--unshare-pid",
+            "--unshare-net",
             "--die-with-parent",
             "--clearenv",
         ] {
