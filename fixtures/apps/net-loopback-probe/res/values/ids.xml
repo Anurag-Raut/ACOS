@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="status" type="id" />
+    <item name="echo" type="id" />
+    <item name="ipv6" type="id" />
+    <item name="localhost" type="id" />
+    <item name="localip" type="id" />
+    <item name="external" type="id" />
+    <item name="dns" type="id" />
+</resources>

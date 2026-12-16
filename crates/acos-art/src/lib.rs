@@ -1455,9 +1455,10 @@ fn run_dir_is_live(path: &Path) -> bool {
 /// see S2).
 const SANDBOX_FLAGS: &[&str] = &[
     "--unshare-pid",
-    "--unshare-net",
     "--unshare-ipc",
     "--unshare-uts",
+    "--hostname",
+    "localhost",
     "--unshare-cgroup-try",
     "--die-with-parent",
     "--clearenv",
@@ -1548,6 +1549,7 @@ pub struct Sandbox<'a> {
     /// Guest-side seccomp filter (S5): preload the freestanding stub, which
     /// installs the filter and logs SIGSYS denials.
     seccomp_guest: bool,
+    inet_allowed: bool,
     /// The application uid **this** guest carries (a package's uid, per process).
     /// `None` = the historical session-wide default ([`guest_uid_override`],
     /// else the PMS fixture uid).
@@ -1623,6 +1625,7 @@ impl<'a> Sandbox<'a> {
             run_root: None,
             app_data: None,
             seccomp_guest: false,
+            inet_allowed: spike_net::enabled(),
             app_uid: None,
             staging: false,
             net_session: None,
@@ -1653,6 +1656,11 @@ impl<'a> Sandbox<'a> {
     /// `/data/seccomp/seccomp.bpf` in its constructor and logs denials).
     pub fn seccomp_guest(&mut self, on: bool) -> &mut Self {
         self.seccomp_guest = on;
+        self
+    }
+
+    pub fn inet_allowed(&mut self, on: bool) -> &mut Self {
+        self.inet_allowed = on;
         self
     }
 
@@ -1974,13 +1982,16 @@ impl<'a> Sandbox<'a> {
                 a.push(node.into());
             }
         }
-        let (synth_passwd, synth_group) = ensure_synthetic_etc(&r.data)?;
+        let (synth_passwd, synth_group, synth_hosts) = ensure_synthetic_etc(&r.data)?;
         a.push("--ro-bind".into());
         a.push(synth_passwd.into());
         a.push("/etc/passwd".into());
         a.push("--ro-bind".into());
         a.push(synth_group.into());
         a.push("/etc/group".into());
+        a.push("--ro-bind".into());
+        a.push(synth_hosts.into());
+        a.push("/etc/hosts".into());
         for d in &self.dirs {
             a.push("--dir".into());
             a.push(d.into());
@@ -1998,7 +2009,9 @@ impl<'a> Sandbox<'a> {
         if self.seccomp_guest {
             // The filter blob and the freestanding installer: read-only inputs.
             let dir = r.data.join("seccomp");
-            if !dir.join("seccomp.bpf").is_file() || !dir.join("libacos_seccomp_guest.so").is_file()
+            if !dir.join("seccomp.bpf").is_file()
+                || !dir.join("libacos_seccomp_guest.so").is_file()
+                || (self.inet_allowed && !dir.join(seccomp::GUEST_BLOB_INET_HOST).is_file())
             {
                 return Err(Error::SeccompUnavailable(format!(
                     "guest guard not built in {} (run `acos-art build-shim`)",
@@ -2006,8 +2019,13 @@ impl<'a> Sandbox<'a> {
                 )));
             }
             a.push("--ro-bind".into());
-            a.push(dir.into());
+            a.push(dir.clone().into());
             a.push("/data/seccomp".into());
+            if self.inet_allowed {
+                a.push("--ro-bind".into());
+                a.push(dir.join(seccomp::GUEST_BLOB_INET_HOST).into());
+                a.push(seccomp::GUEST_BLOB.into());
+            }
             if let Some(plan) = gpu_landlock_plan.take() {
                 a.push("--ro-bind".into());
                 a.push(plan.into());
@@ -2164,8 +2182,7 @@ impl<'a> Sandbox<'a> {
                 Err(e) => return Err(Error::Layout(format!("{e}"))),
             }
         }
-        b.args(a);
-        Ok(b)
+        Ok(spike_net::offline_wrap(&a))
     }
 }
 
@@ -2180,7 +2197,7 @@ impl<'a> Sandbox<'a> {
 /// (which includes all host Linux accounts and even standard Android names).
 /// Binding empty files prevents host username disclosure and eliminates all
 /// bionic `Found user/group name` logcat spam.
-fn ensure_synthetic_etc(data: &Path) -> Result<(PathBuf, PathBuf)> {
+fn ensure_synthetic_etc(data: &Path) -> Result<(PathBuf, PathBuf, PathBuf)> {
     match write_synthetic_etc_pair(&data.join("etc")) {
         Ok(pair) => Ok(pair),
         Err(_) => {
@@ -2194,12 +2211,15 @@ fn ensure_synthetic_etc(data: &Path) -> Result<(PathBuf, PathBuf)> {
 
 const SYNTHETIC_PASSWD: &[u8] = b"";
 const SYNTHETIC_GROUP: &[u8] = b"";
+const SYNTHETIC_HOSTS: &[u8] =
+    b"127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n";
 
-fn write_synthetic_etc_pair(dir: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
+fn write_synthetic_etc_pair(dir: &Path) -> std::io::Result<(PathBuf, PathBuf, PathBuf)> {
     fs::create_dir_all(dir)?;
     let passwd = write_etc_file(dir, "passwd", SYNTHETIC_PASSWD)?;
     let group = write_etc_file(dir, "group", SYNTHETIC_GROUP)?;
-    Ok((passwd, group))
+    let hosts = write_etc_file(dir, "hosts", SYNTHETIC_HOSTS)?;
+    Ok((passwd, group, hosts))
 }
 
 /// Create (mode 0700) or validate a private directory in a shared location
@@ -2687,7 +2707,7 @@ mod tests {
         fs::write(&empty, b"").unwrap();
         symlink(&empty, dir.join("group")).unwrap();
 
-        let (passwd, group) = write_synthetic_etc_pair(&dir).expect("write pair");
+        let (passwd, group, hosts) = write_synthetic_etc_pair(&dir).expect("write pair");
         assert_eq!(fs::read(&victim).unwrap(), b"precious", "victim untouched");
         for path in [&passwd, &group] {
             let meta = fs::symlink_metadata(path).unwrap();
@@ -2698,6 +2718,7 @@ mod tests {
             );
             assert_eq!(fs::read(path).unwrap(), b"");
         }
+        assert_eq!(fs::read(&hosts).unwrap(), SYNTHETIC_HOSTS);
         // The planted symlink is still a symlink (never opened through).
         assert!(
             fs::symlink_metadata(dir.join(format!(".passwd.tmp.{pid}.0")))
@@ -3383,10 +3404,15 @@ mod tests {
         let cmd = sb
             .command("/system/bin/prog", &["one".into(), "two".into()])
             .expect("argv");
-        let argv: Vec<String> = cmd
+        let raw: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().to_string())
             .collect();
+        let bwrap_at = raw
+            .iter()
+            .position(|a| a == "bwrap")
+            .unwrap_or_else(|| panic!("no bwrap in {raw:?}"));
+        let argv: Vec<String> = raw[bwrap_at + 1..].to_vec();
 
         // 1. The exact flag prefix, in order, before anything else.
         assert_eq!(
@@ -3403,7 +3429,6 @@ mod tests {
         );
         for flag in [
             "--unshare-pid",
-            "--unshare-net",
             "--die-with-parent",
             "--clearenv",
         ] {

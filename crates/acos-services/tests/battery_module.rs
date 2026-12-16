@@ -190,11 +190,15 @@ fn off_by_default_has_no_sticky_battery_intent_and_no_battery_state() {
         host.receiver_registrations().is_empty(),
         "null receiver must not record a ReceiverRegistration"
     );
-    assert!(
-        host.check_service(BATTERY_PROPERTIES_SERVICE)
-            .expect("lookup")
-            .is_none()
+    assert_eq!(
+        query_battery_property(&mut host, BATTERY_PROPERTY_CAPACITY),
+        (-22, None)
     );
+    assert_eq!(
+        query_battery_property(&mut host, BATTERY_PROPERTY_CHARGE_COUNTER),
+        (-22, None)
+    );
+    assert_eq!(query_battery_property(&mut host, 999), (-22, None));
     let err = query_battery_stats_is_charging(&mut host).expect_err("batterystats is tombstoned");
     assert_eq!(err.code(), "UNSUPPORTED_ANDROID_API");
     let ctl_err = registry
@@ -439,10 +443,9 @@ fn scripted_battery_publishes_sticky_intent_properties_and_transitions() {
         call_register_receiver(&mut host, None, &[ACTION_BATTERY_CHANGED]).is_none(),
         "detach clears sticky ACTION_BATTERY_CHANGED"
     );
-    assert!(
-        host.check_service(BATTERY_PROPERTIES_SERVICE)
-            .expect("lookup")
-            .is_none()
+    assert_eq!(
+        query_battery_property(&mut host, BATTERY_PROPERTY_CAPACITY),
+        (-22, None)
     );
     let err = query_battery_stats_is_charging(&mut host).expect_err("batterystats tombstone back");
     assert_eq!(err.code(), "UNSUPPORTED_ANDROID_API");
