@@ -1805,7 +1805,7 @@ fn services_request_network_real(services: &[serde_json::Value]) -> bool {
     specs.iter().any(|spec| {
         spec.id == acos_services::modules::network::MODULE_ID
             && spec.profile == acos_services::module::Profile::Real
-    })
+    }) || acos_services::network::spike_override()
 }
 
 impl ArtSession {
