@@ -1,13 +1,16 @@
 version: 1
 name: negative-hw-biometric-off-wrong
 description: >-
-  With hw.biometric off the biometric manager reports the missing service;
-  asserting SUCCESS must fail with ASSERTION_FAILED instead of passing.
+  With hw.biometric off the biometric manager reports no hardware through its
+  off node; asserting SUCCESS must fail with ASSERTION_FAILED instead of passing.
 app: fixtures/build/apps/tail-probe.apk
 engine: art
 fallback: forbid
 api_level: 34
 isolation: process
+services:
+  - id: system.permissions
+    profile: off
 display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
 expectation: fail
 expect_error: {code: ASSERTION_FAILED}
@@ -22,7 +25,7 @@ steps:
   - tap:
       selector: {text: {exact: "Biometric"}}
   - wait_for:
-      selector: {text: {contains: "BIOMETRIC unavailable=UnsupportedOperationException"}}
+      selector: {text: {contains: "BIOMETRIC canAuthenticate=NO_HARDWARE"}}
       timeout_ms: 20000
   - assert_text:
       selector: {id: status}

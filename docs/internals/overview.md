@@ -124,7 +124,7 @@ The rule across ACOS is: **keep the hot path lock-free and parallel; serialize o
 
 Every Android system service outside the always-on `core` bundle is an **attachable module** registered in `ModuleRegistry::standard()` (`crates/acos-services/src/module.rs`):
 
-- **Profiles:** `off` (default for optional modules), `stub`, `scripted`, `real`.
+- **Profiles:** `off` (default for optional modules; `system.permissions` and `webview` also auto-attach as `real` at launch when the APK needs them and no explicit spec overrides that), `stub`, `scripted`, `real`.
 - **Attach timing:** `at-launch` (declared at `acos_launch`, e.g., `core`, `network`, `webview`, `net.telephony`) or `hot` (attached/detached live via `acos_services`, e.g., `accessibility`, `system.permissions`, `system.notifications`, `sensors`, `location`, `net.wifi`, `hw.bluetooth`, `hw.biometric`, `media.session`, `feedback.vibrator`).
 - **Clean teardown:** Detaching a module leaves zero lingering registrations, threads, fds, or sockets.
 - **No silent fakes:** Looking up an unattached service returns either a structured `UNSUPPORTED_ANDROID_API` tombstone naming the module and attach call, or Android's honest missing-service path (`null`) where AOSP handles it natively. Every verdict lists attached modules and profiles; any pass relying on `stub`/`scripted` is labeled explicitly.
