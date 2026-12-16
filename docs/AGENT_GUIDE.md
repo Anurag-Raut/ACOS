@@ -34,8 +34,8 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> ver
 3. `acos_launch {"apk": ...}` — boot it (**absolute** paths only), read
    `reached_stage`; the first non-ok rung carries the blocker. The launch reply
    is compact (`tree_path` = full tree). Idle sessions expire after 600 s.
-4. `acos_observe_tree` — visible text/desc nodes with `id`/`bounds`/`clickable`;
-   long lists page with `cursor`.
+4. `acos_observe_tree` — visible text/desc nodes plus interactive targets with
+   `id`/`bounds`/`clickable`; long lists page with `cursor`.
 5. `acos_tap` / `acos_text` / `acos_key` / `acos_swipe` — then re-observe.
 6. `acos_logs` — the app's own words; `launched`/`stage_reached` included.
 7. `acos_verify {"apk","scenario"}` — the verdict and its artifacts are the
@@ -213,8 +213,11 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> fil
    with a longer timeout; it is the packaging.
 4. **Observe before acting.** `acos_observe_tree` returns nodes with
    `resource_id`, `text`, `content_desc`, `class`, `bounds`,
-   `clickable/enabled/focused/scrollable`. Use those bounds and ids for the
-   next step. `max_nodes` caps the visible compact nodes after filtering (so
+   `clickable/enabled/focused/scrollable`. Interactive nodes (`clickable`,
+   `long_clickable`, `scrollable`) stay in the compact tree even with no text
+   of their own; an unlabeled clickable container takes the label of its first
+   labelled descendant and that label does not appear twice. Use those bounds
+   and ids for the next step. `max_nodes` caps the visible compact nodes after filtering (so
    `max_nodes: 1` returns the first visible node, never zero because of
    structural wrappers); `tree.complete` is `false` and `tree.truncated_by` is
    `"max_nodes"` when the cap omitted visible nodes, or `"guest"` when the guest

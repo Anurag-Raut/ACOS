@@ -26,6 +26,7 @@ public class MainActivity extends Activity {
 
     private TextView stateView;
     private TextView countView;
+    private TextView wrapperStateView;
     private int count = 0;
 
     @Override
@@ -35,6 +36,7 @@ public class MainActivity extends Activity {
         setContentView(R.layout.main);
         stateView = (TextView) findViewById(R.id.state);
         countView = (TextView) findViewById(R.id.count);
+        wrapperStateView = (TextView) findViewById(R.id.wrapper_state);
         ((Switch) findViewById(R.id.toggle))
                 .setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
                     @Override
@@ -49,6 +51,13 @@ public class MainActivity extends Activity {
                 count++;
                 countView.setText(String.valueOf(count));
                 Log.i(TAG, "increment value=" + count);
+            }
+        });
+        findViewById(R.id.wrapper_action).setOnClickListener(new android.view.View.OnClickListener() {
+            @Override
+            public void onClick(android.view.View v) {
+                wrapperStateView.setText(R.string.wrapper_on);
+                Log.i(TAG, "wrapper action clicked");
             }
         });
     }
