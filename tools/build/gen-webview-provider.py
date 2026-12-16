@@ -491,51 +491,24 @@ def websettings_spec() -> tuple[dict[str, str], str]:
         + "\n        }\n        mCore.setDisplayZoomControls(p0);"
     )
     impl["getDisplayZoomControls()"] = "        return mCore.displayZoomControls();"
-    polarity(
-        "setAllowFileAccess(boolean)",
-        "setAllowFileAccess",
-        "getAllowFileAccess()",
-        "getAllowFileAccess",
-        "mAllowFileAccess",
-        False,
-        "only file:///android_asset is served",
-    )
-    polarity(
-        "setAllowContentAccess(boolean)",
-        "setAllowContentAccess",
-        "getAllowContentAccess()",
-        "getAllowContentAccess",
-        "mAllowContentAccess",
-        False,
-        "content:// URLs are not served",
-    )
-    polarity(
-        "setSupportMultipleWindows(boolean)",
-        "setSupportMultipleWindows",
-        "supportMultipleWindows()",
-        "supportMultipleWindows",
-        "mSupportMultipleWindows",
-        False,
-        "ACOS has one engine view per WebView and no WebView multi-window support",
-    )
-    polarity(
-        "setAllowUniversalAccessFromFileURLs(boolean)",
-        "setAllowUniversalAccessFromFileURLs",
-        "getAllowUniversalAccessFromFileURLs()",
-        "getAllowUniversalAccessFromFileURLs",
-        "mAllowUniversalAccessFromFileURLs",
-        False,
-        "file-URL universal access is not served",
-    )
-    polarity(
-        "setAllowFileAccessFromFileURLs(boolean)",
-        "setAllowFileAccessFromFileURLs",
-        "getAllowFileAccessFromFileURLs()",
-        "getAllowFileAccessFromFileURLs",
-        "mAllowFileAccessFromFileURLs",
-        False,
-        "file-URL access is not served",
-    )
+    # v091/A-probe: accept file/content flags to find downstream gaps.
+    fields.append("    private volatile boolean mAllowFileAccess = false;")
+    fields.append("    private volatile boolean mAllowContentAccess = false;")
+    impl["setAllowFileAccess(boolean)"] = "        this.mAllowFileAccess = p0;"
+    impl["getAllowFileAccess()"] = "        return this.mAllowFileAccess;"
+    impl["setAllowContentAccess(boolean)"] = "        if (p0) { throw new UnsupportedOperationException(\"ACOS WebView provider: probe-content\"); }\n        this.mAllowContentAccess = p0;"
+    impl["getAllowContentAccess()"] = "        return this.mAllowContentAccess;"
+    # v091/A-probe: accept setSupportMultipleWindows to find downstream gaps.
+    fields.append("    private volatile boolean mSupportMultipleWindows = false;")
+    impl["setSupportMultipleWindows(boolean)"] = "        this.mSupportMultipleWindows = p0;"
+    impl["supportMultipleWindows()"] = "        return this.mSupportMultipleWindows;"
+    # v091/A-probe: accept file-URL flags to find downstream gaps.
+    fields.append("    private volatile boolean mAllowUniversalAccessFromFileURLs = false;")
+    fields.append("    private volatile boolean mAllowFileAccessFromFileURLs = false;")
+    impl["setAllowUniversalAccessFromFileURLs(boolean)"] = "        if (p0) { throw new UnsupportedOperationException(\"ACOS WebView provider: probe-universal\"); }\n        this.mAllowUniversalAccessFromFileURLs = p0;"
+    impl["getAllowUniversalAccessFromFileURLs()"] = "        return this.mAllowUniversalAccessFromFileURLs;"
+    impl["setAllowFileAccessFromFileURLs(boolean)"] = "        this.mAllowFileAccessFromFileURLs = p0;"
+    impl["getAllowFileAccessFromFileURLs()"] = "        return this.mAllowFileAccessFromFileURLs;"
     polarity(
         "setDatabaseEnabled(boolean)",
         "setDatabaseEnabled",
@@ -599,15 +572,8 @@ def websettings_spec() -> tuple[dict[str, str], str]:
         )
         + "\n        }\n        this.mLayoutAlgorithm = p0;"
     )
-    impl["setMixedContentMode(int)"] = (
-        "        if (p0 != android.webkit.WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE) {\n"
-        + ws_reject(
-            "setMixedContentMode",
-            "only MIXED_CONTENT_COMPATIBILITY_MODE (the pinned engine's policy) is supported",
-            "            ",
-        )
-        + "\n        }\n        this.mMixedContentMode = p0;"
-    )
+    # v091/A-probe: accept all mixed content modes to find downstream gaps.
+    impl["setMixedContentMode(int)"] = "        this.mMixedContentMode = p0;"
     fields.extend(
         [
             "    private volatile boolean mEnableSmoothTransition = false;",
@@ -915,6 +881,10 @@ def main() -> int:
             "getWebViewClient()": "        return mCore.client();",
             "getUrl()": "        return mCore.currentUrl();",
             "setNetworkAvailable(Z)": "        mCore.setNetworkAvailable(p0);",
+            "setDownloadListener(Landroid/webkit/DownloadListener;)":
+                "        mCore.setDownloadListener(p0);",
+            "canGoBack()": "        return false;",
+            "canGoForward()": "        return false;",
         },
         members=(
             "    private final WebViewChromiumViewDelegate mViewDelegate =\n"
@@ -936,6 +906,9 @@ def main() -> int:
                 "        WebViewChromiumCore core = new WebViewChromiumCore(transport(p0));\n"
                 "        core.attach(p0, p1);\n"
                 "        return new WebViewChromium(core);",
+            "getCookieManager()": "        return new AcosCookieManager();",
+            "getWebViewClassLoader()": "        return WebViewChromiumCore.class.getClassLoader();",
+            "getStatics()": "        return new AcosStatics();",
         },
         members=(
             "    static final String TAG = \"ACOSWvProvider\";\n"

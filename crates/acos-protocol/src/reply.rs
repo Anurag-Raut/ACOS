@@ -377,7 +377,10 @@ fn walk_compact(node: &Value, include_occluded: bool, out: &mut Vec<Value>) {
         .or_else(|| map.get("content_description"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    if visible && (!occluded || include_occluded) && (!text.is_empty() || !content_desc.is_empty())
+    let interactive = map.get("clickable").and_then(Value::as_bool).unwrap_or(false)
+        || map.get("scrollable").and_then(Value::as_bool).unwrap_or(false);
+    if visible && (!occluded || include_occluded)
+        && (!text.is_empty() || !content_desc.is_empty() || interactive)
     {
         let mut compact = Map::new();
         compact.insert("id".into(), node_id(map));
