@@ -645,7 +645,7 @@ def run_mem_phase(args, outdir):
         if not probe.get("verdict_eligible"):
             raise RuntimeError("refusing a non-release binary: %s"
                                % probe.get("not_eligible_reason"))
-        serve = Serve(args.acos, scratch)
+        serve = Serve(args.acos, scratch, max_sessions=max(8, args.n))
         job = benchlib.cgroup_path(serve.proc.pid)
         if job is None:
             raise RuntimeError("cannot resolve the job cgroup of acos serve pid %d"
