@@ -24,6 +24,7 @@ SLOT_SHIFT_MIN_N = 30
 
 LATENCY_POLICIES = {
     "m3_cold_start_ms": {"warn_rel": 0.05, "warn_abs": 50.0, "fail_rel": 0.10, "fail_abs": 150.0},
+    "m3_cold_start_cached_boot_ms": {"warn_rel": 0.05, "warn_abs": 20.0, "fail_rel": 0.10, "fail_abs": 60.0},
     "m4_launch_strict_ms": {"warn_rel": 0.05, "warn_abs": 10.0, "fail_rel": 0.10, "fail_abs": 25.0},
     "m8_tap_counter_strict_ms": {"warn_rel": 0.05, "warn_abs": 15.0, "fail_rel": 0.10, "fail_abs": 30.0},
     "m8_tap_form_strict_ms": {"warn_rel": 0.05, "warn_abs": 15.0, "fail_rel": 0.10, "fail_abs": 30.0},
@@ -744,11 +745,14 @@ def format_table(result):
         pct = row.get("delta_pct")
         fmt = lambda v: "-" if v is None else ("%.4g" % v if isinstance(v, float) else str(v))
         reason = "; ".join(row.get("reasons") or row.get("warnings") or [])
+        verdict_text = row["verdict"]
+        if row.get("missing_baseline") and base_val is None:
+            verdict_text = "no baseline"
         lines.append("| %s | %s | %s | %s | %s | %s | %s |" % (
             key, fmt(base_val), fmt(cand_val),
             "-" if delta is None else "%+.4g" % delta,
             "-" if pct is None else "%+.2f%%" % pct,
-            row["verdict"], reason))
+            verdict_text, reason))
     lines.append("")
     lines.append("overall: %s (exit %d)" % (result["overall_verdict"], result["exit_code"]))
     return "\n".join(lines)
