@@ -1,13 +1,13 @@
-# V090-W6 — HARDWARE bitmaps drawn on software canvases
+# V090-W6 — HARDWARE bitmaps drawn by views while app canvases keep the stock throw
 
 ## Summary
 
 | Item | Result | Evidence |
 |---|---|---|
 | Framework overlay | Pass — reproducible `framework.jar` DEX overlay applied during sysroot extraction (`build-framework-overlay.sh`, idempotent; fresh build + second-run skip verified) | `tools/build/build-framework-overlay.sh`, `tools/build/framework-overlay/*`, `tools/fetch/art-sysroot.sh` |
-| HARDWARE bitmap pixel rendering | Pass — `Bitmap.copy(HARDWARE)`, `BitmapFactory(Options.inPreferredConfig=HARDWARE)` and `ImageDecoder` default allocation all render real red/blue pixels in an `ImageView`; `BitmapShader` on a HARDWARE bitmap also draws red/blue | `scenarios/hw-bitmap-draw.yaml`: **pass**, 22 steps |
+| HARDWARE bitmap pixel rendering | Pass — `Bitmap.copy(HARDWARE)`, `BitmapFactory(Options.inPreferredConfig=HARDWARE)` and `ImageDecoder` default allocation all render real red/blue pixels in an `ImageView`; a window-path `View.onDraw` with `BitmapShader(HARDWARE)` also draws real red/blue; `new Canvas(bitmap)` and `BitmapShader(HARDWARE)` on an app-owned canvas throw the stock `IllegalArgumentException` | `scenarios/hw-bitmap-draw.yaml`: **pass**, 26 steps |
 | Negative twin | Pass (expected fail) — swapped expected colours fail closed with `ASSERTION_FAILED` hash mismatch, no false pass | `scenarios/negative/hw-bitmap-draw-wrong.yaml`: `ASSERTION_FAILED: hash 869ed904… != 32555f5b…` |
-| Memory / leak check | Pass — 50 repeated draws of a cached HARDWARE bitmap: `before_kb=289192 after_kb=289256 delta_kb=64 iterations=50` (limit ±2048 KiB) | logged by fixture tag `AcosHwBitmap`, asserted in positive scenario |
+| Memory / leak check | Pass — 50 repeated window draws through a `BitmapShader(HARDWARE)` paint: `before_kb=328500 after_kb=328800 delta_kb=300 iterations=50` (limit ±2048 KiB) | logged by fixture tag `AcosHwBitmap`, asserted in positive scenario |
 | Regression scenarios | Pass — pixel/screenshot set, counter, record-counter, theme-backstack, and RefApp scenarios (see table below) | scenario runs against patched local sysroot |
 | Real app re-test | Fossify Gallery 1.14.3: **works** at launch + 2 taps (`tree 7 nodes, 2 taps OK`), reaches its gallery UI and the real permission dialog; no launch crash | `tools/compat/run-app-set.py --only fossify`, W5-merged binary + patched sysroot |
 | Unit/doc checks | Pass — `acos-mcp` docs/guide/documentation_args (1+4+14 tests) and `acos-services` modules_doc (2 tests) | `cargo test --offline` results |
@@ -16,7 +16,7 @@
 
 ## Why a `framework.jar` overlay
 
-HARDWARE bitmaps in AOSP are backed by `Bitmap.getNativeInstance()` (the native `Bitmap` object) and deliberately rejected on software canvases by `BaseCanvas.throwIfHwBitmapInSwMode()`. Patching native `libhwui` source would require rebuilding AOSP native graphics libraries and keeping a custom binary stack, while the failure is at two Java/DEX seams already present in the stock `framework.jar`.
+HARDWARE bitmaps in AOSP are backed by `Bitmap.getNativeInstance()` (the native `Bitmap` object) and deliberately rejected on software canvases by `BaseCanvas.throwIfHwBitmapInSwMode()`. Patching native `libhwui` source would require rebuilding AOSP native graphics libraries and keeping a custom binary stack, while the failure is at Java/DEX seams already present in the stock `framework.jar`. The stock guard stays: only the window canvas returned by `ViewRootImpl.drawSoftware` gets `setHwFeaturesInSwModeEnabled(true)`, so `new Canvas(bitmap)`, SurfaceView/TextureView surfaces and `Picture`/`View.draw(new Canvas(bmp))` still throw on ACOS exactly as on a stock phone.
 
 The chosen design is therefore a tiny, reproducible DEX overlay applied by the existing sysroot fetch path (`tools/fetch/art-sysroot.sh`):
 
@@ -27,7 +27,7 @@ The chosen design is therefore a tiny, reproducible DEX overlay applied by the e
 |---|---|---|
 | `Bitmap.getNativeInstance()` | Call `HardwareBitmapOverlay.softwareCopy(this)`, then read the returned bitmap's private `mNativePtr` | On software draw paths, `Bitmap.Config.HARDWARE` resolves to a cached `ARGB_8888` CPU copy (created via the already-working `bitmap.copy(ARGB_8888, false)` path); non-HARDWARE bitmaps pass through unchanged |
 | `Bitmap.recycle()` | Prepend `HardwareBitmapOverlay.onRecycle(this)` | Removes the cached copy and recycles it when the source bitmap is recycled |
-| `BaseCanvas.throwIfHwBitmapInSwMode(Bitmap)` | `return-void` | Stops the software-canvas rejection; drawing proceeds through the CPU copy above (never blank) |
+| `ViewRootImpl.drawSoftware(Surface, ...)` | Call `canvas.setHwFeaturesInSwModeEnabled(true)` right after `mSurface.lockCanvas(...)`/`setDensity` | Only the window canvas for activities, dialogs, popups and app-added windows accepts HARDWARE bitmaps; `BaseCanvas.throwIfHwBitmapInSwMode()` stays stock so app-owned canvases throw |
 
 The cache is a synchronized `WeakHashMap<Bitmap, Bitmap>` keyed by the source bitmap. This means a bitmap drawn many times pays one copy allocation, recycled bitmaps release their CPU copies, and GC can still collect unreachable entries. Hidden-API restrictions are preserved by dexlib2. The overlay build is host-private and idempotent (`already applied` skip); `art-sysroot.sh` also rebuilds the boot image when `framework.jar` is newer than `boot.art`.
 
@@ -35,10 +35,10 @@ No Rust runtime crates, `libhwui`, JNI, or ABI contracts were changed.
 
 ## Acceptance evidence
 
-- **Fixture:** `fixtures/apps/hw-bitmap-probe/` (`dev.acos.fixtures.hwbitmapprobe`) with buttons for copy, `BitmapFactory` decode, `ImageDecoder`, `BitmapShader`, and 50-draw leak check. Built via `tools/build/build-apps.sh` (added to fixture list; merged union also retains `anim-hw-probe`).
-- **Positive scenario:** `scenarios/hw-bitmap-draw.yaml` — all three HARDWARE allocation paths log `config=HARDWARE 64x64`; region hashes at `(100,500,100,100)` and `(780,500,100,100)` match red `869ed904c16375f570ddac4b544936b94dca27dda7f31eaaab814c09606a2e34` and blue `32555f5b80e6905a85aa6dd9e5f8676b10efc619bd47939547ed78f7c1375b53`; shader logs `shader ok left=ffff0000 right=ff0000ff`; leak logs `leak ok ... delta_kb=64 iterations=50`.
+- **Fixture:** `fixtures/apps/hw-bitmap-probe/` (`dev.acos.fixtures.hwbitmapprobe`) with buttons for copy, `BitmapFactory` decode, `ImageDecoder`, app-owned canvas IAE checks (`drawBitmap` and `BitmapShader`), a window-path `ShaderView` using `BitmapShader(HARDWARE)`, and a 50-frame invalidation leak check. Built via `tools/build/build-apps.sh` (added to fixture list; merged union also retains `anim-hw-probe`).
+- **Positive scenario:** `scenarios/hw-bitmap-draw.yaml` — all three HARDWARE allocation paths log `config=HARDWARE 64x64`; region hashes at `(100,500,100,100)` and `(780,500,100,100)` match red `869ed904c16375f570ddac4b544936b94dca27dda7f31eaaab814c09606a2e34` and blue `32555f5b80e6905a85aa6dd9e5f8676b10efc619bd47939547ed78f7c1375b53`; app-owned canvas draws log `appcanvas iae Software rendering doesn't support hardware bitmaps` and `shader iae Software rendering doesn't support hardware bitmaps`; the window shader logs `window-shader ok` and renders the same red/blue regions; leak logs `leak ok ... delta_kb=300 iterations=50`.
 - **Negative twin:** `scenarios/negative/hw-bitmap-draw-wrong.yaml` — `expectation: fail`, `expect_error: {code: ASSERTION_FAILED}`; observed `ASSERTION_FAILED` on the red hash vs expected blue hash, proving wrong pixels cannot pass.
-- **Precision/limits:** software draws use an `ARGB_8888` (sRGB/8-bit) copy, which is the compatible CPU representation accepted for this workstream; HDR/wide-gamut HARDWARE bitmap precision is not preserved. The leak test verifies cache reuse and per-draw RSS stability for 50 repeated draws of one bitmap; it does not measure repeated create/recycle allocation churn of base HARDWARE bitmaps (pre-existing behavior outside this overlay). `Bitmap` config remains `HARDWARE` in app logs/APIs.
+- **Precision/limits:** window draws use an `ARGB_8888` (sRGB/8-bit) copy, which is the compatible CPU representation accepted for this workstream; HDR/wide-gamut HARDWARE bitmap precision is not preserved. The leak test verifies cache reuse and per-draw RSS stability for 50 repeated window shader draws of one bitmap; it does not measure repeated create/recycle allocation churn of base HARDWARE bitmaps (pre-existing behavior outside this overlay). `Bitmap` config remains `HARDWARE` in app logs/APIs.
 
 ## Regression runs
 
@@ -46,7 +46,7 @@ All runs used `.cache/target/debug/acos verify --engine art` under `run-exclusiv
 
 | Scenario | Result |
 |---|---|
-| `scenarios/hw-bitmap-draw.yaml` | Pass (22 steps) |
+| `scenarios/hw-bitmap-draw.yaml` | Pass (26 steps) |
 | `scenarios/negative/hw-bitmap-draw-wrong.yaml` | Expected `ASSERTION_FAILED` |
 | `scenarios/a11y-overlay-screenshot.yaml` | Pass |
 | `scenarios/a11y-screenshot-wrap.yaml` | Pass |

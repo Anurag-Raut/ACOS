@@ -29,9 +29,22 @@ fi
 [ -n "$OUT_JAR" ] || OUT_JAR="$IN_JAR"
 [ -f "$IN_JAR" ] || { echo "build-framework-overlay: missing jar: $IN_JAR" >&2; exit 1; }
 
+OVERLAY_VERSION="acos-framework-overlay/v2"
+jar_dex_has() {
+    local name
+    for name in $(unzip -Z1 "$IN_JAR" | grep -E '^classes[0-9]*\.dex$'); do
+        if unzip -p "$IN_JAR" "$name" | grep -aF "$1" >/dev/null; then
+            return 0
+        fi
+    done
+    return 1
+}
 ALREADY_APPLIED=0
-if unzip -p "$IN_JAR" classes.dex | grep -a 'Landroid/graphics/HardwareBitmapOverlay;' >/dev/null; then
+if jar_dex_has "$OVERLAY_VERSION"; then
     ALREADY_APPLIED=1
+elif jar_dex_has 'Landroid/graphics/HardwareBitmapOverlay;'; then
+    echo "build-framework-overlay: $IN_JAR carries an older framework overlay; restore the stock framework.jar (tools/fetch/art-sysroot.sh) and run again" >&2
+    exit 3
 fi
 OUT_DIR="$(dirname "$OUT_JAR")"
 if [ "$ALREADY_APPLIED" = 1 ]; then
@@ -80,25 +93,40 @@ javac --release 11 -encoding UTF-8 -cp "$ANDROID_JAR" -d "$HELPER_CLASSES" \
 javac --release 11 -encoding UTF-8 -cp "$PATCP" -d "$PATCHER_CLASSES" \
     "$ROOT/tools/build/framework-overlay/PatchFramework.java"
 
-unzip -q -p "$IN_JAR" classes.dex > "$EXTRACT/classes.dex"
-PATCHED_DEX="$WORK/classes.dex"
+PATCHED_DIR="$WORK/patched"
 TMP_JAR="$(mktemp "$OUT_DIR/.framework-overlay.XXXXXX")"
-rm -f "$PATCHED_DEX"
+rm -rf "$PATCHED_DIR"
+mkdir -p "$PATCHED_DIR"
 cleanup() {
-    rm -f "$PATCHED_DEX" "$TMP_JAR"
+    rm -rf "$PATCHED_DIR" "$TMP_JAR"
 }
 trap cleanup EXIT
 
-java -cp "$PATCHER_CLASSES:$PATCP" \
-    PatchFramework "$EXTRACT/classes.dex" "$HELPER_DEX/classes.dex" "$PATCHED_DEX"
+ZIPALIGN="$BUILD_TOOLS/zipalign"
+[ -x "$ZIPALIGN" ] || { echo "build-framework-overlay: missing zipalign: $ZIPALIGN" >&2; exit 1; }
+KINDS=""
+for dex_name in $(unzip -Z1 "$IN_JAR" | grep -E '^classes[0-9]*\.dex$'); do
+    unzip -q -p "$IN_JAR" "$dex_name" > "$EXTRACT/$dex_name"
+    KINDS="$KINDS $(java -cp "$PATCHER_CLASSES:$PATCP" \
+        PatchFramework "$EXTRACT/$dex_name" "$HELPER_DEX/classes.dex" "$PATCHED_DIR/$dex_name" | tr '\n' ' ')"
+done
+for kind in patched:bitmap patched:viewroot; do
+    case " $KINDS " in
+        *" $kind "*) ;;
+        *) echo "build-framework-overlay: $kind was not applied to any dex in $IN_JAR" >&2; exit 1 ;;
+    esac
+done
 
-python3 - "$IN_JAR" "$PATCHED_DEX" "$TMP_JAR" <<'PY'
-import sys, zipfile
-src_jar, new_dex, out_jar = sys.argv[1:4]
-new_dex_bytes = open(new_dex, "rb").read()
+UNALIGNED="$PATCHED_DIR/unaligned.jar"
+python3 - "$IN_JAR" "$PATCHED_DIR" "$UNALIGNED" <<'PY'
+import os, re, sys, zipfile
+src_jar, patched_dir, out_jar = sys.argv[1:4]
 with zipfile.ZipFile(src_jar, "r") as zin:
     entries = {info.filename: (zin.read(info.filename), info.compress_type) for info in zin.infolist()}
-entries["classes.dex"] = (new_dex_bytes, zipfile.ZIP_DEFLATED)
+for name in os.listdir(patched_dir):
+    if re.fullmatch(r"classes\d*\.dex", name):
+        ctype = entries[name][1]
+        entries[name] = (open(os.path.join(patched_dir, name), "rb").read(), ctype)
 with zipfile.ZipFile(out_jar, "w") as zout:
     for name in sorted(entries):
         data, ctype = entries[name]
@@ -109,6 +137,7 @@ with zipfile.ZipFile(out_jar, "w") as zout:
         info.external_attr = 0o100644 << 16
         zout.writestr(info, data, compress_type=ctype)
 PY
+"$ZIPALIGN" -f 4 "$UNALIGNED" "$TMP_JAR"
 
 mv -f "$TMP_JAR" "$OUT_JAR"
 echo "framework-overlay: patched $OUT_JAR"
