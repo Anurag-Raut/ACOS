@@ -4268,6 +4268,9 @@ struct ProbeSample {
     /// P11: the guest's framework-signal verdict for this sample.
     settled: bool,
     pending: Vec<String>,
+    infinite_animators: Vec<String>,
+    active_view_animations: Vec<String>,
+    changing_regions: Vec<String>,
     /// ROT8: the guest reports the app's task finished: its last Activity is
     /// destroyed and no window root is attached (`settle.window_gone`). The
     /// tree of such a sample is an empty window forest.
@@ -4576,6 +4579,23 @@ fn host_ms() -> u64 {
 /// * `guest_stall_pending_ms` is the guest's own `probe-stalled` mark: a sample
 ///   posted to its main looper that has not run for this long (its main thread
 ///   is busy or blocked; the probe is starved, not silent).
+fn insert_settle_diagnostics(settle: &mut serde_json::Value, sample: &ProbeSample) {
+    if let Some(map) = settle.as_object_mut() {
+        map.insert(
+            "infinite_animators".into(),
+            serde_json::json!(sample.infinite_animators),
+        );
+        map.insert(
+            "active_view_animations".into(),
+            serde_json::json!(sample.active_view_animations),
+        );
+        map.insert(
+            "changing_regions".into(),
+            serde_json::json!(sample.changing_regions),
+        );
+    }
+}
+
 fn probe_health_json(state: &Arc<std::sync::Mutex<ProbeState>>) -> serde_json::Value {
     let state = state.lock().unwrap_or_else(|e| e.into_inner());
     let age = state
@@ -5595,6 +5615,21 @@ fn drain_tee_lines<R: std::io::Read>(
                                 .collect::<Vec<_>>()
                         })
                         .unwrap_or_default();
+                    let string_list = |key: &str| {
+                        event
+                            .and_then(|v| v.get(key))
+                            .and_then(|v| v.as_array())
+                            .map(|values| {
+                                values
+                                    .iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default()
+                    };
+                    let infinite_animators = string_list("infinite_animators");
+                    let active_view_animations = string_list("active_view_animations");
+                    let changing_regions = string_list("changing_regions");
                     let window_gone = event
                         .and_then(|v| v.get("window_gone"))
                         .and_then(|v| v.as_bool())
@@ -5661,6 +5696,9 @@ fn drain_tee_lines<R: std::io::Read>(
                             draw_seq,
                             settled,
                             pending,
+                            infinite_animators,
+                            active_view_animations,
+                            changing_regions,
                             window_gone,
                             animations_on,
                             window_cmd,
@@ -10761,6 +10799,7 @@ fn interactive_serve(
                 if tree_timeout.is_some() {
                     // SETTLE5: a timed-out tree request carries the probe
                     // channel's health, so `probe-floor` names its cause.
+                    insert_settle_diagnostics(&mut settle_json, &probe);
                     if let Some(map) = settle_json.as_object_mut() {
                         map.insert("probe".into(), probe_health_json(probe_state));
                     }
@@ -12796,6 +12835,7 @@ fn interactive_serve(
                     );
                     let mut settle_json = settle_timing.to_json(false, ack_ms);
                     let health = probe_health_json(probe_state);
+                    insert_settle_diagnostics(&mut settle_json, &latest);
                     if let Some(set) = settle_json.as_object_mut() {
                         set.insert("probe".into(), health.clone());
                     }

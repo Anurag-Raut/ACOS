@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:padding="8dp">
+
+    <TextView android:id="@+id/anim_status" android:layout_width="wrap_content"
+        android:layout_height="wrap_content" android:text="anim-idle" />
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="horizontal">
+        <Button android:id="@+id/start_shimmer" android:layout_width="140dp"
+            android:layout_height="44dp" android:text="Shimmer" />
+        <Button android:id="@+id/start_blink" android:layout_width="140dp"
+            android:layout_height="44dp" android:text="Blink" />
+    </LinearLayout>
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="horizontal">
+        <Button android:id="@+id/start_progress" android:layout_width="140dp"
+            android:layout_height="44dp" android:text="Progress" />
+        <Button android:id="@+id/start_ticks" android:layout_width="140dp"
+            android:layout_height="44dp" android:text="Ticks" />
+    </LinearLayout>
+    <FrameLayout android:layout_width="match_parent" android:layout_height="60dp">
+        <TextView android:id="@+id/shimmer_bar" android:layout_width="60dp"
+            android:layout_height="40dp" android:background="#FF4488FF" android:text="s" />
+        <TextView android:id="@+id/blink_box" android:layout_width="60dp"
+            android:layout_height="40dp" android:layout_marginLeft="200dp"
+            android:background="#FF22AA44" android:text="b" />
+    </FrameLayout>
+    <ProgressBar android:id="@+id/anim_progress" style="?android:attr/progressBarStyleHorizontal"
+        android:layout_width="match_parent" android:layout_height="20dp"
+        android:indeterminate="true" android:visibility="gone" />
+    <TextView android:id="@+id/tick_text" android:layout_width="wrap_content"
+        android:layout_height="wrap_content" android:text="ticks: 0" />
+
+    <Button android:id="@+id/tap_target" android:layout_width="200dp"
+        android:layout_height="44dp" android:text="Tap Target" />
+    <TextView android:id="@+id/tap_result" android:layout_width="wrap_content"
+        android:layout_height="wrap_content" android:text="taps: 0" />
+</LinearLayout>
