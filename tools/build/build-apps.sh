@@ -323,6 +323,7 @@ build_apk intent-probe
 # framework decoded from the ACOS PMS reply. It is the app-visible check that
 # `PackageInfo.writeToParcel`'s String8 arrays are encoded as String8.
 build_apk pms-parcel
+build_apk compat-calls-probe
 # a11y-probe is the ADR-0029 accessibility-module fixture: reads the real
 # AccessibilityManager state (enabled + installed/enabled lists) and sends a
 # real event through IAccessibilityManager.sendAccessibilityEvent.
