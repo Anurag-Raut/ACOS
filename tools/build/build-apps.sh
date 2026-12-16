@@ -412,6 +412,9 @@ build_apk touch-probe
 # https://example.com; the status code (or the exception class) goes into a
 # TextView, plus the ConnectivityManager report.
 build_apk net-check
+build_apk net-loopback-probe
+build_apk net-no-internet-probe
+build_apk battery-off-probe
 
 # --- keystore-probe ----------------------------------------------------------
 build_apk keystore-probe

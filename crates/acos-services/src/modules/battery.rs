@@ -513,6 +513,50 @@ impl ServiceObject for BatteryPropertiesService {
     }
 }
 
+struct BatteryPropertiesOffService;
+
+impl ServiceObject for BatteryPropertiesOffService {
+    fn call(
+        &mut self,
+        interface: &str,
+        method: &MethodInfo,
+        _args: &[WireValue],
+    ) -> Result<CallResult> {
+        Err(ServiceError::UnsupportedAndroidApi {
+            interface: interface.to_string(),
+            code: method.code,
+            method: format!("{MODULE_ID}: {} is handled via raw_transact", method.name),
+        })
+    }
+
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        code: u32,
+        data: &mut Parcel,
+        reply: &mut Parcel,
+    ) -> Result<bool> {
+        if interface != BATTERY_PROPERTIES_DESCRIPTOR {
+            return Ok(false);
+        }
+        match code {
+            TX_GET_PROPERTY => {
+                let _id = data.read_int32().map_err(|error| ServiceError::BadRequest {
+                    interface: BATTERY_PROPERTIES_DESCRIPTOR.to_string(),
+                    method: "getProperty".to_string(),
+                    detail: error.to_string(),
+                })?;
+                write_no_exception(reply);
+                reply.write_int32(-22);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            TX_SCHEDULE_UPDATE => Ok(true),
+            _ => Ok(false),
+        }
+    }
+}
+
 struct BatteryStatsService {
     state: Arc<Mutex<BatteryState>>,
 }
@@ -712,8 +756,25 @@ impl Module for BatteryModule {
         }
     }
 
+    fn off_nodes(&self) -> Vec<crate::module::OffNode> {
+        vec![crate::module::OffNode {
+            service: BATTERY_PROPERTIES_SERVICE,
+            descriptor: BATTERY_PROPERTIES_DESCRIPTOR,
+            node: Box::new(BatteryPropertiesOffService),
+        }]
+    }
+
     fn report(&self) -> ModuleReport {
         let mut report = ModuleReport::of(manifest_ref(), self.profile);
+        if self.profile == Profile::Off {
+            report.reason = Some(
+                "module is off; no battery hardware: batteryproperties answers AOSP unsupported \
+                 properties (status -22, BatteryManager getIntProperty/getLongProperty return \
+                 MIN_VALUE) and no sticky ACTION_BATTERY_CHANGED is published; attach \
+                 `system.battery:scripted` for scripted battery state"
+                    .to_string(),
+            );
+        }
         if self.profile == Profile::Scripted {
             let details = self.state.as_ref().map(|s| state_of(s).to_json());
             report.reason = Some(

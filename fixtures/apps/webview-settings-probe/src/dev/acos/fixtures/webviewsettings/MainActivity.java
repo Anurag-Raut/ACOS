@@ -78,8 +78,40 @@ public class MainActivity extends Activity {
             bad.setId(R.id.webview);
             root.addView(bad, new LinearLayout.LayoutParams(900, 560));
             setContentView(root);
-            trigger.setOnClickListener(v -> bad.getSettings().setMixedContentMode(
-                    WebSettings.MIXED_CONTENT_ALWAYS_ALLOW));
+            final boolean rejectZoom = getIntent().getBooleanExtra("reject_zoom", false);
+            trigger.setOnClickListener(v -> {
+                if (rejectZoom) {
+                    bad.getSettings().setDisplayZoomControls(true);
+                } else {
+                    bad.getSettings().setMixedContentMode(
+                            WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+                }
+            });
+            return;
+        }
+        if (getIntent() != null && getIntent().getBooleanExtra("zoom", false)) {
+            LinearLayout root = new LinearLayout(this);
+            root.setOrientation(LinearLayout.VERTICAL);
+            status = new TextView(this);
+            status.setId(R.id.status);
+            status.setTextSize(11f);
+            root.addView(status, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 400));
+            WebView wv = new WebView(this);
+            wv.setId(R.id.webview);
+            root.addView(wv, new LinearLayout.LayoutParams(900, 560));
+            setContentView(root);
+            try {
+                WebSettings s = wv.getSettings();
+                s.setSupportZoom(true);
+                s.setBuiltInZoomControls(true);
+                s.setDisplayZoomControls(false);
+                append("zoom= supportZoom=" + s.supportZoom()
+                        + " builtInZoomControls=" + s.getBuiltInZoomControls()
+                        + " displayZoomControls=" + s.getDisplayZoomControls());
+            } catch (Throwable t) {
+                append("zoom error=" + t.getClass().getName() + ": " + t.getMessage());
+            }
             return;
         }
         LinearLayout root = new LinearLayout(this);

@@ -460,14 +460,11 @@ def websettings_spec() -> tuple[dict[str, str], str]:
     impl["setDefaultFixedFontSize(int)"] = "        mCore.setDefaultFixedFontSize(p0);"
     impl["getDefaultFixedFontSize()"] = "        return mCore.defaultFixedFontSize();"
 
-    polarity(
+    fwd(
         "setSupportZoom(boolean)",
         "setSupportZoom",
         "supportZoom()",
         "supportZoom",
-        "mSupportZoom",
-        False,
-        "the engine has no WebView pinch/zoom controls",
     )
     polarity(
         "setMediaPlaybackRequiresUserGesture(boolean)",
@@ -478,24 +475,22 @@ def websettings_spec() -> tuple[dict[str, str], str]:
         True,
         "the pinned engine has no per-view autoplay policy and always requires a user gesture",
     )
-    polarity(
+    fwd(
         "setBuiltInZoomControls(boolean)",
         "setBuiltInZoomControls",
         "getBuiltInZoomControls()",
-        "getBuiltInZoomControls",
-        "mBuiltInZoomControls",
-        False,
-        "the engine has no built-in zoom controls",
+        "builtInZoomControls",
     )
-    polarity(
-        "setDisplayZoomControls(boolean)",
-        "setDisplayZoomControls",
-        "getDisplayZoomControls()",
-        "getDisplayZoomControls",
-        "mDisplayZoomControls",
-        False,
-        "the engine has no on-screen zoom controls",
+    impl["setDisplayZoomControls(boolean)"] = (
+        "        if (p0) {\n"
+        + ws_reject(
+            "setDisplayZoomControls",
+            "the engine has no on-screen zoom controls",
+            "            ",
+        )
+        + "\n        }\n        mCore.setDisplayZoomControls(p0);"
     )
+    impl["getDisplayZoomControls()"] = "        return mCore.displayZoomControls();"
     polarity(
         "setAllowFileAccess(boolean)",
         "setAllowFileAccess",
