@@ -415,11 +415,10 @@ impl A11yState {
     /// New disabled state that writes through to `settings`.
     #[must_use]
     pub fn with_settings(settings: Arc<Mutex<crate::provider::SettingsState>>) -> Self {
-        let mut state = Self {
+        let state = Self {
             settings: Some(settings),
             ..Self::new()
         };
-        state.introspection = true;
         // Take the initial value from the settings table: the launch config is
         // the equivalent of switching the service on in Settings, and a host
         // that was seeded with the value must boot in the same state.
@@ -2779,9 +2778,11 @@ mod tests {
     }
 
     #[test]
-    fn probe_introspection_enables_accessibility_state_without_settings() {
+    fn introspection_flag_enables_accessibility_state_without_settings() {
         let settings = Arc::new(Mutex::new(crate::provider::SettingsState::new()));
-        let state = A11yState::with_settings(Arc::clone(&settings));
+        let mut state = A11yState::with_settings(Arc::clone(&settings));
+        assert_eq!(state.flags(), 0);
+        state.introspection = true;
         assert_eq!(state.flags(), 1);
         let bare = A11yState::new();
         assert_eq!(bare.flags(), 0);
