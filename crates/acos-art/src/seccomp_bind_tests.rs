@@ -1,4 +1,4 @@
-use super::bind_guest_seccomp;
+use super::{bind_guest_seccomp, zygote_network_refusal};
 use crate::ArtRoot;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -132,17 +132,25 @@ fn seccomp_inet_blob_matrix() {
     assert!(has_inet(&root, &pairs));
 
     let pairs = binds_inet(&root, true, true);
-    assert!(has_inet(&root, &pairs));
+    assert!(!has_inet(&root, &pairs));
 
     let pairs = binds_inet(&root, false, false);
     assert!(!has_inet(&root, &pairs));
 }
 
 #[test]
-fn zygote_online_without_internet_keeps_session_blob_only() {
+fn zygote_online_keeps_deny_blob() {
     use acos_services::module::Profile;
     let (_guard, root) = test_root();
     let _real = NetProfile::new(Profile::Real);
     let pairs = binds_inet(&root, false, true);
-    assert!(has_inet(&root, &pairs));
+    assert!(!has_inet(&root, &pairs));
+}
+
+#[test]
+fn zygote_network_refusal_matrix() {
+    assert!(!zygote_network_refusal(false, false));
+    assert!(!zygote_network_refusal(false, true));
+    assert!(!zygote_network_refusal(true, false));
+    assert!(zygote_network_refusal(true, true));
 }
