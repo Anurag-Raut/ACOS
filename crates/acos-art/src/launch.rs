@@ -489,6 +489,15 @@ pub fn zygote_network_refusal(zygote_seam: bool, network_enabled: bool) -> bool 
     zygote_seam && network_enabled
 }
 
+/// True when the session asks for a real network: the `network` module is
+/// attached `real`, or the standalone spike override is set.
+fn network_real_requested(specs: &[acos_services::module::ModuleSpec]) -> bool {
+    specs.iter().any(|spec| {
+        spec.id == acos_services::modules::network::MODULE_ID
+            && spec.profile == acos_services::module::Profile::Real
+    }) || acos_services::network::spike_override()
+}
+
 /// Run the real `ActivityThread.main`-style startup until `Application.onCreate`.
 pub fn launch(root: &ArtRoot, opts: &LaunchOpts) -> Result<LaunchResult> {
     // W7: the in-process peer's `WmsState` is built from this process's env, so
@@ -1914,6 +1923,25 @@ pub(crate) fn launch_session(
         }
         return Ok(result);
     }
+    if zygote_network_refusal(
+        session_dir.is_some() || zygote_app.is_some(),
+        network_real_requested(&module_specs),
+    ) {
+        let result = unsupported_configuration_result(opts, &package);
+        write_session_exit(&out, &result, None, None, None, None);
+        if std::env::var_os("ACOSLAUNCH_INTERACTIVE").is_some() {
+            protocol_write(&serde_json::json!({
+                "ok": false,
+                "cmd": "ready",
+                "code": "UNSUPPORTED_CONFIGURATION",
+                "retryable": false,
+                "error": ZYGOTE_NETWORK_REFUSAL_MESSAGE,
+                "network": "real",
+                "zygote": true,
+            }));
+        }
+        return Ok(result);
+    }
 
     // MPROC1: extra APKs (`--extra-apk`, repeatable) are installed into this
     // session beside the launched one. Each gets the same treatment the primary
@@ -2283,25 +2311,6 @@ pub(crate) fn launch_session(
     session_modules
         .attach(&module_specs)
         .map_err(|error| Error::Layout(format!("services: {error}")))?;
-    if zygote_network_refusal(
-        session_dir.is_some() || zygote_app.is_some(),
-        crate::spike_net::enabled(),
-    ) {
-        let result = unsupported_configuration_result(opts, &package);
-        write_session_exit(&out, &result, None, None, None, None);
-        if std::env::var_os("ACOSLAUNCH_INTERACTIVE").is_some() {
-            protocol_write(&serde_json::json!({
-                "ok": false,
-                "cmd": "ready",
-                "code": "UNSUPPORTED_CONFIGURATION",
-                "retryable": false,
-                "error": ZYGOTE_NETWORK_REFUSAL_MESSAGE,
-                "network": "real",
-                "zygote": true,
-            }));
-        }
-        return Ok(result);
-    }
     // WV8: publish the endpoints the launcher bound for the `webview` module.
     // The module's `status` control op answers from these instead of recomputing
     // a path the launcher already decided, so the two cannot name different
