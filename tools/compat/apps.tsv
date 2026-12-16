@@ -1,0 +1,11 @@
+name	framework	url	sha256
+Gaten dev-f52df4f (control)	React Native	.cache/gaten/gaten-dev-f52df4f-x86_64-debug.apk	649bbc2a10ef9bf5fc94aa14e059f0f1ff067ec35a72bc37ee48e34e20b71d4b
+Jerboa 0.0.88	Jetpack Compose	https://f-droid.org/repo/com.jerboa_88.apk	70c18bd6cc9eafdfbdad3973cb3f728eadaead5548318002c13929c58aaa5824
+Joplin 3.7.14	React Native	https://f-droid.org/repo/net.cozic.joplin_2097823.apk	e5139520d9d7d735389f2c85fc0f527ac2b9f2c7e9abfa59a66b1021cccb8e1f
+Breezy Weather 6.2.2	Jetpack Compose	https://f-droid.org/repo/org.breezyweather_60202.apk	1369d817d426498715f8ccb6750baff19dadd78e85f707088e9bca43977570c0
+Material Files 1.7.5	Classic XML/Kotlin	https://f-droid.org/repo/me.zhanghai.android.files_40.apk	2fe900bf43d725b655008d438f5ca46d0da0f301e3784403b5b96c3fc2df6e8a
+Tusky 33.1	Classic XML/Kotlin	https://f-droid.org/repo/com.keylesspalace.tusky_145.apk	8154cabe67374f2e1f477fc4de8a44bbefe3cafdfa1b05495a6a9f762c6efd7d
+Fossify Gallery 1.14.3	Classic XML/Kotlin (Glide)	https://f-droid.org/repo/org.fossify.gallery_50.apk	2d330eda61579d2ae499bc2accab6e4d6bb77de96d2877ff90e481fac96e1b76
+NewPipe 0.29.3	Classic XML/Kotlin	https://f-droid.org/repo/org.schabi.newpipe_1017.apk	576228432fd261ab3d34b30ea9d5a23b3d53022e18c98f5b5e2e18b885988f05
+Aves 1.15.14	Flutter	https://f-droid.org/repo/deckers.thibault.aves.libre_18804.apk	033b632b0a8fe024f36fd099681a1cce9ae05131b9d3c6f1a04bd058ef933b3d
+FluffyChat 2.11.6	Flutter	https://f-droid.org/repo/chat.fluffy.fluffychat_3580.apk	d784396550127c1acaf7813aacc2b96f15cd7af5fbb4d7edc2f709da5e669b3d
