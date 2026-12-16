@@ -1,10 +1,11 @@
 version: 1
 name: hw-bitmap-draw
 description: >-
-  HARDWARE bitmaps drawn into an ImageView through Bitmap.copy(HARDWARE),
-  BitmapFactory.inPreferredConfig=HARDWARE and ImageDecoder default allocation
-  render their real red/blue pixels on the software canvas; BitmapShader uses
-  the same cached CPU copy, and 50 repeated draws keep RSS stable.
+  HARDWARE bitmaps drawn by views through Bitmap.copy(HARDWARE),
+  BitmapFactory.inPreferredConfig=HARDWARE, ImageDecoder default allocation and
+  a window-path BitmapShader render their real red/blue pixels; drawing a
+  HARDWARE bitmap or BitmapShader on an app-owned Canvas still throws the stock
+  IllegalArgumentException, and 50 repeated window shader draws keep RSS stable.
 app: fixtures/build/apps/hw-bitmap-probe.apk
 engine: art
 fallback: forbid
@@ -99,11 +100,32 @@ steps:
       hash: "32555f5b80e6905a85aa6dd9e5f8676b10efc619bd47939547ed78f7c1375b53"
 
   - tap: {selector: {id: btn_shader}}
+  - wait_for:
+      selector: {id: status, text: {exact: "shader-iae window-ok"}}
+      timeout_ms: 10000
   - assert_log:
       tag: AcosHwBitmap
       patterns:
-        - '^shader ok left=ffff0000 right=ff0000ff$'
+        - "^appcanvas iae Software rendering doesn't support hardware bitmaps$"
+        - "^shader iae Software rendering doesn't support hardware bitmaps$"
+        - '^window-shader ok$'
       timeout_ms: 10000
+  - capture:
+      name: shader-window
+      format: png
+      fresh: true
+  - assert_region:
+      x: 100
+      y: 500
+      w: 100
+      h: 100
+      hash: "869ed904c16375f570ddac4b544936b94dca27dda7f31eaaab814c09606a2e34"
+  - assert_region:
+      x: 780
+      y: 500
+      w: 100
+      h: 100
+      hash: "32555f5b80e6905a85aa6dd9e5f8676b10efc619bd47939547ed78f7c1375b53"
 
   - tap: {selector: {id: btn_leak}}
   - assert_log:
