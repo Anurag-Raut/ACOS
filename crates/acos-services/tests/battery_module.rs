@@ -182,10 +182,20 @@ fn off_by_default_has_no_sticky_battery_intent_and_no_battery_state() {
     let (mut host, mut registry) = session.into_parts();
 
     assert!(host.battery_state().is_none());
-    assert!(
-        call_register_receiver(&mut host, None, &[ACTION_BATTERY_CHANGED]).is_none(),
-        "no synthetic ACTION_BATTERY_CHANGED when system.battery is off"
+    let sticky = call_register_receiver(&mut host, None, &[ACTION_BATTERY_CHANGED])
+        .expect("AOSP no-battery sticky ACTION_BATTERY_CHANGED when system.battery is off");
+    assert_eq!(sticky.action.as_deref(), Some(ACTION_BATTERY_CHANGED));
+    assert_eq!(sticky.extras.get(EXTRA_PRESENT), Some(&Extra::Bool(false)));
+    assert_eq!(
+        sticky.extras.get(EXTRA_STATUS),
+        Some(&Extra::Int(acos_services::modules::battery::BATTERY_STATUS_UNKNOWN))
     );
+    assert_eq!(
+        sticky.extras.get(EXTRA_HEALTH),
+        Some(&Extra::Int(acos_services::modules::battery::BATTERY_HEALTH_UNKNOWN))
+    );
+    assert_eq!(sticky.extras.get(EXTRA_LEVEL), Some(&Extra::Int(0)));
+    assert_eq!(sticky.extras.get(EXTRA_SCALE), Some(&Extra::Int(100)));
     assert!(
         host.receiver_registrations().is_empty(),
         "null receiver must not record a ReceiverRegistration"
@@ -439,9 +449,15 @@ fn scripted_battery_publishes_sticky_intent_properties_and_transitions() {
         .detach_live(&mut host, MODULE_ID)
         .expect("detach system.battery");
     assert!(host.battery_state().is_none());
-    assert!(
-        call_register_receiver(&mut host, None, &[ACTION_BATTERY_CHANGED]).is_none(),
-        "detach clears sticky ACTION_BATTERY_CHANGED"
+    let sticky_after_detach = call_register_receiver(&mut host, None, &[ACTION_BATTERY_CHANGED])
+        .expect("detach restores AOSP no-battery sticky ACTION_BATTERY_CHANGED");
+    assert_eq!(
+        sticky_after_detach.extras.get(EXTRA_PRESENT),
+        Some(&Extra::Bool(false))
+    );
+    assert_eq!(
+        sticky_after_detach.extras.get(EXTRA_LEVEL),
+        Some(&Extra::Int(0))
     );
     assert_eq!(
         query_battery_property(&mut host, BATTERY_PROPERTY_CAPACITY),

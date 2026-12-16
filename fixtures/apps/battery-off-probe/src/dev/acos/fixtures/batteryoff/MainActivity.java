@@ -29,7 +29,8 @@ public class MainActivity extends Activity {
         long charge = bm != null ? bm.getLongProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER) : -7L;
         int statusProp = bm != null ? bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_STATUS) : -7;
         Intent sticky = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
-        String stickyText = sticky == null ? "null" : "present";
+        String stickyText = sticky == null ? "null"
+                : "present present=" + sticky.getBooleanExtra(BatteryManager.EXTRA_PRESENT, true);
         report.setText("battery int=" + cap + " long=" + charge
                 + " status=" + statusProp + " sticky=" + stickyText);
         status.setText("done");

@@ -46,6 +46,8 @@ pub const BATTERY_STATUS_DISCHARGING: i32 = 3;
 pub const BATTERY_STATUS_FULL: i32 = 5;
 
 pub const BATTERY_HEALTH_GOOD: i32 = 2;
+pub const BATTERY_HEALTH_UNKNOWN: i32 = 1;
+pub const BATTERY_STATUS_UNKNOWN: i32 = 1;
 
 pub const BATTERY_PLUGGED_NONE: i32 = 0;
 pub const BATTERY_PLUGGED_AC: i32 = 1;
@@ -256,6 +258,62 @@ impl BatteryState {
         intent.extras.insert(
             EXTRA_TECHNOLOGY.to_string(),
             Extra::String("Li-ion".to_string()),
+        );
+        intent
+    }
+
+    #[must_use]
+    pub fn missing() -> Self {
+        Self {
+            charging: false,
+            level: 0,
+            idle: false,
+            storage_low: false,
+            sticky_published: false,
+            sequence: 1,
+        }
+    }
+
+    #[must_use]
+    pub fn to_missing_battery_intent(&self) -> IntentFacts {
+        let mut intent = IntentFacts::action(ACTION_BATTERY_CHANGED);
+        intent.flags = FLAG_RECEIVER_REGISTERED_ONLY | FLAG_RECEIVER_REPLACE_PENDING;
+        intent
+            .extras
+            .insert(EXTRA_SEQUENCE.to_string(), Extra::Int(self.sequence));
+        intent
+            .extras
+            .insert(EXTRA_STATUS.to_string(), Extra::Int(BATTERY_STATUS_UNKNOWN));
+        intent
+            .extras
+            .insert(EXTRA_HEALTH.to_string(), Extra::Int(BATTERY_HEALTH_UNKNOWN));
+        intent
+            .extras
+            .insert(EXTRA_PRESENT.to_string(), Extra::Bool(false));
+        intent
+            .extras
+            .insert(EXTRA_LEVEL.to_string(), Extra::Int(0));
+        intent
+            .extras
+            .insert(EXTRA_BATTERY_LOW.to_string(), Extra::Bool(false));
+        intent
+            .extras
+            .insert(EXTRA_SCALE.to_string(), Extra::Int(100));
+        intent
+            .extras
+            .insert(EXTRA_ICON_SMALL.to_string(), Extra::Int(0));
+        intent
+            .extras
+            .insert(EXTRA_PLUGGED.to_string(), Extra::Int(BATTERY_PLUGGED_NONE));
+        intent
+            .extras
+            .insert(EXTRA_VOLTAGE.to_string(), Extra::Int(0));
+        intent
+            .extras
+            .insert(EXTRA_TEMPERATURE.to_string(), Extra::Int(0));
+        intent.extras.insert(
+            EXTRA_TECHNOLOGY.to_string(),
+            Extra::String(String::new()),
         );
         intent
     }
@@ -764,13 +822,21 @@ impl Module for BatteryModule {
         }]
     }
 
+    fn on_off(&mut self, host: &mut ServiceHost) {
+        if host.has_activity_manager() {
+            let state = BatteryState::missing();
+            let _ = host.set_sticky_broadcast(state.to_missing_battery_intent());
+        }
+    }
+
     fn report(&self) -> ModuleReport {
         let mut report = ModuleReport::of(manifest_ref(), self.profile);
         if self.profile == Profile::Off {
             report.reason = Some(
                 "module is off; no battery hardware: batteryproperties answers AOSP unsupported \
                  properties (status -22, BatteryManager getIntProperty/getLongProperty return \
-                 MIN_VALUE) and no sticky ACTION_BATTERY_CHANGED is published; attach \
+                 MIN_VALUE), AOSP's no-battery sticky ACTION_BATTERY_CHANGED is published with \
+                 present=false, and batterystats is a tombstone; attach \
                  `system.battery:scripted` for scripted battery state"
                     .to_string(),
             );

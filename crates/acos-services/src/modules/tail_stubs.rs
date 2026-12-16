@@ -380,7 +380,16 @@ impl ServiceObject for StubService {
                 reply.write_int32(0);
                 Ok(true)
             }
-            (StubAnswer::UsbOff, 13 | 14 | 15 | 16 | 21 | 23 | 33 | 43) => {
+            (StubAnswer::UsbOff, 13 | 14 | 15 | 16 | 21 | 23 | 33) => {
+                write_no_exception(reply);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            (StubAnswer::UsbOff, 43) => {
+                write_no_exception(reply);
+                Ok(true)
+            }
+            (StubAnswer::UsbOff, 39 | 44) => {
                 write_no_exception(reply);
                 reply.write_int32(0);
                 Ok(true)
@@ -403,7 +412,7 @@ impl ServiceObject for StubService {
             (StubAnswer::UsbOff, c) => {
                 if matches!(
                     c,
-                    5..=12 | 17..=20 | 22 | 24 | 25 | 29 | 31 | 32 | 34 | 39..=42 | 44
+                    5..=12 | 17..=20 | 22 | 24 | 25 | 29 | 31 | 32 | 34 | 40..=42
                 ) {
                     write_no_exception(reply);
                     Ok(true)

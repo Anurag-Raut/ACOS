@@ -471,6 +471,8 @@ pub trait SessionBackend {
         None
     }
 
+    fn record_bound_resolution(&mut self, _resolve_ms: u64) {}
+
     /// REL3E: attach the action's resolved-target/hit-test block to its delivery
     /// record, so a scenario step publishes the same `input.target` an MCP reply
     /// carries.
@@ -1050,8 +1052,14 @@ impl EngineBackend {
                 Err(error)
                     if session.input_settle_mode() != "content" && is_no_fresh_tree(&error) =>
                 {
+                    let started = std::time::Instant::now();
                     match session.bound_tree() {
-                        Some(tree) => Ok(tree),
+                        Some(tree) => {
+                            session.record_bound_resolution(
+                                started.elapsed().as_millis() as u64,
+                            );
+                            Ok(tree)
+                        }
                         None => session.tree(),
                     }
                 }
@@ -3111,6 +3119,10 @@ mod engine_tests {
             self.cached.as_ref().map(|frame| frame.tree.clone())
         }
 
+        fn record_bound_resolution(&mut self, _resolve_ms: u64) {
+            self.record("record_bound_resolution");
+        }
+
         fn input_settle_mode(&self) -> &'static str {
             self.settle_mode
         }
@@ -3256,6 +3268,10 @@ mod engine_tests {
                     log.iter().any(|call| call == "tap_in_window(,157,431)"),
                     "{mode} fallback taps the bound-tree bounds (157,431): {log:?}"
                 );
+                assert!(
+                    log.iter().any(|call| call == "record_bound_resolution"),
+                    "{mode} fallback records bound-cache resolution evidence: {log:?}"
+                );
             }
         }
         for action in [&tap, &text_tap] {
@@ -3268,6 +3284,7 @@ mod engine_tests {
             assert_eq!(log.iter().filter(|call| *call == "fresh_input_tree").count(), 1);
             assert!(!log.contains(&"tree".to_string()), "content must not re-traverse: {log:?}");
             assert!(!log.iter().any(|call| call.starts_with("tap_in_window")));
+            assert!(!log.iter().any(|call| call == "record_bound_resolution"));
         }
     }
 

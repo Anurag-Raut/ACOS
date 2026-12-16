@@ -1033,6 +1033,8 @@ pub trait Module: Send {
     fn off_nodes(&self) -> Vec<OffNode> {
         Vec::new()
     }
+
+    fn on_off(&mut self, _host: &mut ServiceHost) {}
 }
 
 /// The AOSP behaviour a tombstone name is decided by.
@@ -1792,6 +1794,7 @@ impl ModuleRegistry {
             host.register_dynamic_named(node.service, node.descriptor, node.node);
             self.off_nodes_installed.push(node.service);
         }
+        self.entries[index].module.on_off(host);
         let restore: Vec<&'static Tombstone> = TOMBSTONES
             .iter()
             .filter(|tombstone| tombstone.module == id)
@@ -1904,11 +1907,7 @@ impl ModuleRegistry {
                 .iter_mut()
                 .find(|entry| entry.module.manifest().id == spec.id)
             {
-                entry.auto = if spec.profile.is_attached() {
-                    spec.auto.clone()
-                } else {
-                    None
-                };
+                entry.auto = spec.auto.clone();
             }
         }
         Ok(self.attached())
@@ -2125,11 +2124,11 @@ impl ModuleRegistry {
     /// Idempotent: an already installed off node stays in place.
     pub fn install_off_nodes(&mut self, host: &mut ServiceHost) -> Vec<&'static str> {
         let mut installed = Vec::new();
-        for entry in &self.entries {
-            if entry.profile.is_attached() {
+        for index in 0..self.entries.len() {
+            if self.entries[index].profile.is_attached() {
                 continue;
             }
-            for node in entry.module.off_nodes() {
+            for node in self.entries[index].module.off_nodes() {
                 if self.off_nodes_installed.contains(&node.service)
                     || self.tombstoned.contains(&node.service)
                 {
@@ -2139,6 +2138,7 @@ impl ModuleRegistry {
                 self.off_nodes_installed.push(node.service);
                 installed.push(node.service);
             }
+            self.entries[index].module.on_off(host);
         }
         installed
     }
@@ -2224,9 +2224,9 @@ impl ModuleRegistry {
             "modules": modules,
             "gaps": gaps,
             "auto_attach": {
-                "system.permissions": "auto-attached at launch as real when the APK manifest declares a dangerous permission (including an app-declared dangerous permission) and no services spec names system.permissions; an explicit spec (including off) always wins",
-                "webview": "auto-attached at launch as real when the APK manifest declares feature android.software.webview or its DEX references android.webkit.WebView/WebViewClient/WebChromeClient/WebSettings and no services spec names webview; an explicit spec (including off) always wins",
-                "accessibility": "auto-attached at launch as real with config introspection:true when the APK bundles lib/x86_64/libflutter.so (Flutter semantics) and no services spec names accessibility; an explicit spec (including off) always wins",
+                "system.permissions": "auto-attached at launch as real when the APK manifest declares a dangerous permission (including an app-declared dangerous permission) and no services spec names system.permissions; an explicit spec (including off) always wins; an auto-attached spec whose system APK is missing is skipped as off and reported via auto",
+                "webview": "auto-attached at launch as real when the APK manifest declares feature android.software.webview or its DEX references android.webkit.WebView/WebViewClient/WebChromeClient/WebSettings and no services spec names webview; an explicit spec (including off) always wins; an auto-attached spec whose system APK is missing is skipped as off and reported via auto (an explicit real spec still refuses with SYSTEM_APK_MISSING)",
+                "accessibility": "auto-attached at launch as real with config introspection:true when the APK bundles lib/x86_64/libflutter.so (Flutter semantics) and no services spec names accessibility; an explicit spec (including off) always wins; an auto-attached spec whose system APK is missing is skipped as off and reported via auto",
             },
         })
     }
@@ -2265,10 +2265,14 @@ impl ModuleRegistry {
              `android.webkit.WebView`, and `accessibility` (`real`, `config: \
              {introspection: true}`) when the APK bundles `lib/x86_64/libflutter.so` \
              (Flutter semantics); an explicit `services` spec for that module \
-             (including `off`) always wins. The launch reply's `modules[]` row carries \
-             `auto` with the reason (for example `manifest declares \
-             android.permission.CAMERA`), and `off` hardware modules answer Android's \
-             no-hardware path through their off nodes.\n\n",
+             (including `off`) always wins, and an auto-attached module whose \
+             declared system APK is missing is skipped as `off` with the reason \
+             added to `auto` so launch still succeeds; an explicit `real` spec \
+             with a missing system APK still refuses with `SYSTEM_APK_MISSING`. \
+             The launch reply's `modules[]` row carries `auto` with the reason \
+             (for example `manifest declares android.permission.CAMERA`), and \
+             `off` hardware modules answer Android's no-hardware path through \
+             their off nodes.\n\n",
         );
         out.push_str("## Modules\n\n");
         out.push_str(
@@ -2408,8 +2412,10 @@ impl ModuleRegistry {
              `android.software.webview` or DEX reference to `android.webkit.WebView`, and \
              `accessibility` (`real`, `config: {introspection: true}`) for an APK bundling \
              `lib/x86_64/libflutter.so`; an explicit `services` spec (including `off`) \
-             always wins, and the launch reply's `modules[]` row reports `auto` with the \
-             reason.\n\n",
+             always wins, and an auto-attached module whose system APK is missing is \
+             skipped as `off` with the reason added to `auto` in the launch reply's \
+             `modules[]` row (an explicit `real` spec still refuses with \
+             `SYSTEM_APK_MISSING`).\n\n",
         );
         out.push_str("| module | profiles | attach | RAM | what it provides |\n");
         out.push_str("|---|---|---|---|---|\n");

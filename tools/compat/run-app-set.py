@@ -323,28 +323,22 @@ def run_app(acos, entry, apk, env, timeout, pids):
         return result, code, one_line(message or launch_err)
 
     launch_placeholder = has_placeholder_frame(launch_env.get("result", launch_env))
-
-    rc, obs_env, obs_err, obs_to = run_cli(
-        acos, ["session", "observe", "--session", "s_cli", "--tree", "--full",
-               "--json"], env, min(timeout, 120))
-    ok, code, message = env_status(obs_env, obs_to)
-    if not ok:
-        result = classify(code, message, "degraded")
-        try:
-            run_cli(acos, ["session", "destroy", "--session", "s_cli", "--json"],
-                    env, 60)
-        except Exception:
-            pass
-        return result, code, one_line(message or obs_err)
-
-    placeholder = launch_placeholder or has_placeholder_frame(obs_env.get("result", obs_env))
-    nodes = tree_nodes(obs_env)
-    bad = initial_outcome(len(nodes), placeholder)
-    if bad is not None:
-        return bad
-    targets = clickable_targets(nodes)
-    taps = 0
     try:
+        rc, obs_env, obs_err, obs_to = run_cli(
+            acos, ["session", "observe", "--session", "s_cli", "--tree", "--full",
+                   "--json"], env, min(timeout, 120))
+        ok, code, message = env_status(obs_env, obs_to)
+        if not ok:
+            result = classify(code, message, "degraded")
+            return result, code, one_line(message or obs_err)
+
+        placeholder = launch_placeholder or has_placeholder_frame(obs_env.get("result", obs_env))
+        nodes = tree_nodes(obs_env)
+        bad = initial_outcome(len(nodes), placeholder)
+        if bad is not None:
+            return bad
+        targets = clickable_targets(nodes)
+        taps = 0
         for _ in range(2):
             if not targets:
                 break
@@ -373,13 +367,13 @@ def run_app(acos, entry, apk, env, timeout, pids):
             if bad is not None:
                 return bad
             targets = clickable_targets(nodes)
+        return final_outcome(len(nodes), placeholder, taps)
     finally:
         try:
             run_cli(acos, ["session", "destroy", "--session", "s_cli", "--json"],
                     env, 60)
         except Exception:
             pass
-    return final_outcome(len(nodes), placeholder, taps)
 
 
 def main(argv=None):

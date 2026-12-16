@@ -66,55 +66,83 @@ fn has(pairs: &[(String, String)], src: &Path, dst: &str) -> bool {
         .any(|(s, d)| Path::new(s) == src && d == dst)
 }
 
-#[test]
-fn primary_session_gets_seccomp_dir_and_inet_override_only() {
-    let (_guard, root) = test_root();
+struct NetProfile(acos_services::module::Profile);
+
+impl NetProfile {
+    fn new(profile: acos_services::module::Profile) -> Self {
+        let prev = acos_services::network::profile();
+        acos_services::network::set_profile(profile);
+        Self(prev)
+    }
+}
+
+impl Drop for NetProfile {
+    fn drop(&mut self) {
+        acos_services::network::set_profile(self.0);
+    }
+}
+
+fn zygote_dir(root: &ArtRoot) -> PathBuf {
+    let dir = root.data.join("zygote");
+    fs::create_dir_all(dir.join("lib")).unwrap();
+    fs::write(dir.join("lib/libacos_seccomp_guest.so"), b"x").unwrap();
+    dir
+}
+
+fn binds_inet(root: &ArtRoot, primary_internet: bool, zygote: bool) -> Vec<(String, String)> {
     let mut sb = root.sandbox();
-    bind_guest_seccomp(&mut sb, &root, true, None);
-    let pairs = ro_pairs(&sb);
-    assert!(has(&pairs, &root.data.join("seccomp"), "/data/seccomp"));
-    assert!(has(
-        &pairs,
+    let dir = zygote.then(|| zygote_dir(root));
+    bind_guest_seccomp(&mut sb, root, primary_internet, dir.as_deref());
+    ro_pairs(&sb)
+}
+
+fn has_inet(root: &ArtRoot, pairs: &[(String, String)]) -> bool {
+    has(
+        pairs,
         &root.data.join("seccomp").join(crate::seccomp::GUEST_BLOB_INET_HOST),
         crate::seccomp::GUEST_BLOB,
-    ));
+    )
+}
+
+#[test]
+fn seccomp_inet_blob_matrix() {
+    use acos_services::module::Profile;
+    let (_guard, root) = test_root();
+
+    let _off = NetProfile::new(Profile::Off);
+    let pairs = binds_inet(&root, true, false);
+    assert!(has(&pairs, &root.data.join("seccomp"), "/data/seccomp"));
+    assert!(has_inet(&root, &pairs));
     assert!(!pairs
         .iter()
         .any(|(_, d)| d == "/data/seccomp/libacos_seccomp_guest.so"));
-}
 
-#[test]
-fn primary_without_internet_skips_inet_override() {
-    let (_guard, root) = test_root();
-    let mut sb = root.sandbox();
-    bind_guest_seccomp(&mut sb, &root, false, None);
-    let pairs = ro_pairs(&sb);
-    assert!(has(&pairs, &root.data.join("seccomp"), "/data/seccomp"));
-    assert!(!has(
-        &pairs,
-        &root.data.join("seccomp").join(crate::seccomp::GUEST_BLOB_INET_HOST),
-        crate::seccomp::GUEST_BLOB,
-    ));
-}
-
-#[test]
-fn zygote_gets_seccomp_dir_and_loadable_so_without_inet_override() {
-    let (_guard, root) = test_root();
-    let zygote_dir = root.data.join("zygote");
-    fs::create_dir_all(zygote_dir.join("lib")).unwrap();
-    fs::write(zygote_dir.join("lib/libacos_seccomp_guest.so"), b"x").unwrap();
-    let mut sb = root.sandbox();
-    bind_guest_seccomp(&mut sb, &root, true, Some(&zygote_dir));
-    let pairs = ro_pairs(&sb);
+    let pairs = binds_inet(&root, true, true);
     assert!(has(&pairs, &root.data.join("seccomp"), "/data/seccomp"));
     assert!(has(
         &pairs,
-        &zygote_dir.join("lib/libacos_seccomp_guest.so"),
+        &zygote_dir(&root).join("lib/libacos_seccomp_guest.so"),
         "/data/seccomp/libacos_seccomp_guest.so",
     ));
-    assert!(!has(
-        &pairs,
-        &root.data.join("seccomp").join(crate::seccomp::GUEST_BLOB_INET_HOST),
-        crate::seccomp::GUEST_BLOB,
-    ));
+    assert!(!has_inet(&root, &pairs));
+
+    drop(_off);
+    let _real = NetProfile::new(Profile::Real);
+    let pairs = binds_inet(&root, true, false);
+    assert!(has_inet(&root, &pairs));
+
+    let pairs = binds_inet(&root, true, true);
+    assert!(has_inet(&root, &pairs));
+
+    let pairs = binds_inet(&root, false, false);
+    assert!(!has_inet(&root, &pairs));
+}
+
+#[test]
+fn zygote_online_without_internet_keeps_session_blob_only() {
+    use acos_services::module::Profile;
+    let (_guard, root) = test_root();
+    let _real = NetProfile::new(Profile::Real);
+    let pairs = binds_inet(&root, false, true);
+    assert!(has_inet(&root, &pairs));
 }
