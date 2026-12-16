@@ -5,7 +5,7 @@ Generated from `ModuleRegistry::standard()` (ADR-0029). Do not edit this block b
 
 A module is a set of Android system pieces attached to a session. `off` is always available and is not listed under `profiles`; a profile that is listed is an implementation, and a verdict that relies on `stub` or `scripted` says so. `attach` is `at-launch` (only in `acos_launch {services: [...]}`) or `hot` (also on a live session with `acos_services`).
 
-At launch the session also auto-attaches `system.permissions` (`real`) when the APK manifest declares a dangerous permission and `webview` (`real`) when the manifest declares `android.software.webview` or its DEX references `android.webkit.WebView`; an explicit `services` spec for that module (including `off`) always wins. The launch reply's `modules[]` row carries `auto` with the reason (for example `manifest declares android.permission.CAMERA`), and `off` hardware modules answer Android's no-hardware path through their off nodes.
+At launch the session also auto-attaches `system.permissions` (`real`) when the APK manifest declares a dangerous permission, `webview` (`real`) when the manifest declares `android.software.webview` or its DEX references `android.webkit.WebView`, and `accessibility` (`real`, `config: {introspection: true}`) when the APK bundles `lib/x86_64/libflutter.so` (Flutter semantics); an explicit `services` spec for that module (including `off`) always wins. The launch reply's `modules[]` row carries `auto` with the reason (for example `manifest declares android.permission.CAMERA`), and `off` hardware modules answer Android's no-hardware path through their off nodes.
 
 ## Modules
 
@@ -181,6 +181,7 @@ A name a phone publishes that this build does not. Each row says what the app ob
 | `dropbox` | `system.dropbox` | structured `UNSUPPORTED_ANDROID_API` | no DropBox service |
 | `device_policy` | `system.dpm` | structured `UNSUPPORTED_ANDROID_API` | no device-policy manager (no managed device/profile) |
 | `batterystats` | `system.battery` | structured `UNSUPPORTED_ANDROID_API` | no battery-stats service |
+| `batteryproperties` | `system.battery` | Android's no-hardware answer (off node: manager reports no hardware) | no battery hardware |
 | `fingerprint` | `hw.biometric` | Android's no-hardware answer (off node: manager reports no hardware) | no fingerprint/biometric HAL |
 | `auth` | `hw.biometric` | Android's no-hardware answer (off node: manager reports no hardware) | no biometric authentication service |
 | `print` | `system.print` | structured `UNSUPPORTED_ANDROID_API` | no print service |

@@ -562,14 +562,19 @@ The reply's `timing.input` records the pre-action target resolution:
 
 | field | meaning |
 |---|---|
-| `resolve_kind` | how the target selector was resolved: `fresh-fast` (one fresh fast traversal for every settle mode in `acos verify` and scenario steps) or `bound-cache` (MCP session selector path resolving against the bound tree) |
+| `resolve_kind` | how the target selector was resolved: `fresh-fast` (one fresh fast traversal for selector taps/long-press in `acos verify` and scenario steps) or `bound-cache` (the bound-tree fallback on `NO_FRESH_TREE` under `settle: strict` or `fast`, and the MCP session selector path resolving against the bound tree) |
 | `resolve_ms` | host time spent resolving the selector to its target point |
 | `resolve_age_ms` | age of the resolution tree sample when the input command began (`null` when unknown) |
 
 These three fields are also copied into the compact reply's `timing` when
-present. Resolution is always a fresh traversal before the action; the
-post-action settle still follows the requested mode (`strict`, `content` or
-`fast`).
+present. Selector taps (including exact-text `tap: {text: ...}`) and
+`long_press` resolve their target on one fresh fast traversal before acting; if
+that traversal returns `NO_FRESH_TREE` under `settle: strict` or `fast` they
+fall back to the session's bound tree (`resolve_kind: "bound-cache"`), while
+under `settle: content` the `NO_FRESH_TREE` error is returned. `type` and `key`
+inputs have no point selector (keys go to the focused window; text goes through
+the IME), and a plain `swipe` uses explicit points. The post-action settle
+still follows the requested mode (`strict`, `content` or `fast`).
 
 An input verb can also return the tree in the same round trip:
 

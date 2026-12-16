@@ -14,6 +14,7 @@
 #include "../../shim/gralloc_shim.c"
 
 #include <sched.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -381,10 +382,27 @@ static void case_gralloc0_hw_module(void) {
     CHECK(offset == (uint8_t *)base + (2 * 64 + 4) * 4,
           "offset=%p expected=%p", offset, (uint8_t *)base + (2 * 64 + 4) * 4);
     CHECK(mod->lock(mod, nh, 0, 60, 0, 8, 1, &offset) == -22, "lock out of bounds");
+    CHECK(mod->lock(mod, nh, 0, 64, 0, 1, 1, &offset) == -22, "lock l at width");
+    CHECK(mod->lock(mod, nh, 0, 0, 32, 1, 1, &offset) == -22, "lock t at height");
+    CHECK(mod->lock(mod, nh, 0, -1, 0, 1, 1, &offset) == -22, "lock negative l");
+    CHECK(mod->lock(mod, nh, 0, 0, -1, 1, 1, &offset) == -22, "lock negative t");
+    CHECK(mod->lock(mod, nh, 0, 0, 0, -1, 1, &offset) == -22, "lock negative w");
+    CHECK(mod->lock(mod, nh, 0, 0, 0, 1, -1, &offset) == -22, "lock negative h");
+    CHECK(mod->lock(mod, nh, 0, 1, 0, INT_MAX, 1, &offset) == -22, "lock l+w overflow");
+    CHECK(mod->lock(mod, nh, 0, 0, 1, 1, INT_MAX, &offset) == -22, "lock t+h overflow");
+    CHECK(mod->lock(mod, nh, 0, 0, 0, INT_MAX, 32, &offset) == -22, "lock w INT_MAX");
+    CHECK(mod->lock(mod, nh, 0, 0, 0, 64, INT_MAX, &offset) == -22, "lock h INT_MAX");
+    CHECK(mod->lock(mod, nh, 0, 0, 0, 0, 0, &offset) == 0 && offset == base,
+          "lock zero w/h covers handle");
+    CHECK(mod->lock(mod, nh, 0, 4, 2, 0, 0, &offset) == 0 &&
+              offset == (uint8_t *)base + (2 * 64 + 4) * 4,
+          "lock zero w/h anchors at l/t");
     memset(base, 0x5a, 64 * 32 * 4);
     CHECK(((uint8_t *)offset)[0] == 0x5a, "offset pointer is mapped");
     CHECK(mod->unlock(mod, nh) == 0, "unlock 1");
     CHECK(mod->unlock(mod, nh) == 0, "unlock 2");
+    CHECK(mod->unlock(mod, nh) == 0, "unlock 3");
+    CHECK(mod->unlock(mod, nh) == 0, "unlock 4");
     CHECK(count_live_maps() == 0, "no live maps after unlocks");
     CHECK(mod->unregisterBuffer(mod, nh) == 0, "unregisterBuffer");
     CHECK(alloc_free(NULL, nh) == 0, "free handle");
@@ -401,6 +419,15 @@ static void case_gralloc0_ycbcr(void) {
     CHECK(mod->lock_ycbcr(mod, nh, 0, 0, 0, 20, 12, &yc) == 0, "lock_ycbcr");
     CHECK(yc.y != NULL && yc.cb != NULL && yc.cr != NULL && yc.chroma_step == 1, "ycbcr layout");
     CHECK(mod->lock_ycbcr(mod, nh, 0, 4, 0, 16, 12, &yc) == -22, "lock_ycbcr rect rejected");
+    CHECK(mod->lock_ycbcr(mod, nh, 0, -1, 0, 1, 1, &yc) == -22, "lock_ycbcr negative l");
+    CHECK(mod->lock_ycbcr(mod, nh, 0, 0, -1, 1, 1, &yc) == -22, "lock_ycbcr negative t");
+    CHECK(mod->lock_ycbcr(mod, nh, 0, 0, 0, -1, 1, &yc) == -22, "lock_ycbcr negative w");
+    CHECK(mod->lock_ycbcr(mod, nh, 0, 0, 0, 1, -1, &yc) == -22, "lock_ycbcr negative h");
+    CHECK(mod->lock_ycbcr(mod, nh, 0, 0, 0, 21, 12, &yc) == -22, "lock_ycbcr too wide");
+    CHECK(mod->lock_ycbcr(mod, nh, 0, 0, 0, 20, 13, &yc) == -22, "lock_ycbcr too tall");
+    CHECK(mod->lock_ycbcr(mod, nh, 0, 1, 0, INT_MAX, 12, &yc) == -22, "lock_ycbcr overflow");
+    CHECK(mod->lock_ycbcr(mod, nh, 0, 0, 0, 0, 0, &yc) == 0, "lock_ycbcr zero w/h");
+    CHECK(mod->unlock(mod, nh) == 0, "unlock ycbcr zeros");
     CHECK(mod->unlock(mod, nh) == 0, "unlock ycbcr");
     CHECK(alloc_free(NULL, nh) == 0, "free I420");
 }

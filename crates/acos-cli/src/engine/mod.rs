@@ -1042,22 +1042,26 @@ impl EngineBackend {
 
     /// Resolve a selector to a screen point and the window it belongs to, from
     /// a fresh fast traversal of the current tree.
-    fn point_for(&mut self, selector: &Selector) -> Result<(String, i32, i32), BackendError> {
-        let tree = match self {
+    fn resolve_input_tree(&mut self) -> Result<UiTree, BackendError> {
+        match self {
+            EngineBackend::Native(_) => unreachable!("native path forwards input"),
             EngineBackend::Session { session, .. } => match session.fresh_input_tree() {
-                Ok(tree) => tree,
+                Ok(tree) => Ok(tree),
                 Err(error)
                     if session.input_settle_mode() != "content" && is_no_fresh_tree(&error) =>
                 {
                     match session.bound_tree() {
-                        Some(tree) => tree,
-                        None => session.tree()?,
+                        Some(tree) => Ok(tree),
+                        None => session.tree(),
                     }
                 }
-                Err(error) => return Err(error),
+                Err(error) => Err(error),
             },
-            EngineBackend::Native(_) => unreachable!("native path forwards input"),
-        };
+        }
+    }
+
+    fn point_for(&mut self, selector: &Selector) -> Result<(String, i32, i32), BackendError> {
+        let tree = self.resolve_input_tree()?;
         let node = match if selector.index.is_some() {
             tree.find_input_candidates(selector).into_iter().next()
         } else {
@@ -1101,15 +1105,6 @@ impl EngineBackend {
         Ok((node.window.clone(), x, y))
     }
 
-    fn tap_node(&mut self, text: &str) -> Result<(), BackendError> {
-        match self {
-            EngineBackend::Native(_) => Err(BackendError::unsupported(
-                "input.tap_text",
-                "the native forwarding path takes selectors, not text",
-            )),
-            EngineBackend::Session { session, .. } => session.tap_text(text),
-        }
-    }
 }
 
 /// LAUNCHEXTRAS: the launch `Intent` a [`LaunchRequest`] declares.
@@ -1335,13 +1330,9 @@ impl Backend for EngineBackend {
                 // Resolve the target first: a selector traversal is not the
                 // action's frame and must not count as the action's progress.
                 enum Target {
-                    Text(String),
+                    Text { tree: UiTree, node: UiNode },
                     Point(String, i32, i32),
                 }
-                // REL3E: the tap's target/hit-test block, built from the tree the
-                // point was resolved against and attached to the action's own
-                // delivery so a verify step publishes the same evidence an MCP
-                // reply carries (`input.target`).
                 let mut tap_target: Option<serde_json::Value> = None;
                 match action {
                     InputAction::Tap { selector, x, y } => {
@@ -1362,12 +1353,35 @@ impl Backend for EngineBackend {
                                 .and_then(|text| text.exact.clone()),
                             caps.tap_text,
                         ) {
-                            Target::Text(text)
+                            let tree = self.resolve_input_tree()?;
+                            let text_selector = Selector::by_text(text.clone());
+                            let node = match tree.find_input_target(&text_selector) {
+                                Some(node) => node.clone(),
+                                None => {
+                                    if let Some(offscreen) =
+                                        tree.find_invisible(&text_selector)
+                                    {
+                                        return Err(BackendError::Failed {
+                                            code: acos_protocol::ErrorCode::ElementOffscreen,
+                                            detail: format!(
+                                                "text {text:?} matches only a node that is not visible to the user (bounds {}, visible_bounds {}); scroll it into view first",
+                                                offscreen.bounds,
+                                                offscreen.visible_bounds
+                                                    .map_or_else(|| "<none>".to_string(), |b| b.to_string())
+                                            ),
+                                        });
+                                    }
+                                    return Err(BackendError::Failed {
+                                        code: acos_protocol::ErrorCode::ElementNotFound,
+                                        detail: format!(
+                                            "no node with text {text:?} in the live ART tree"
+                                        ),
+                                    });
+                                }
+                            };
+                            Target::Text { tree, node }
                         } else {
                             let point = match (x, y) {
-                                // An explicit screen point carries no window
-                                // label: the backend falls back to the first
-                                // window's measured origin.
                                 (Some(x), Some(y)) => (String::new(), *x, *y),
                                 _ => {
                                     let selector = selector.as_ref().ok_or_else(|| {
@@ -1381,45 +1395,40 @@ impl Backend for EngineBackend {
                             };
                             Target::Point(point.0, point.1, point.2)
                         };
-                        // The action starts here; `previous` is the frame before it.
                         let previous = self.current_frame_seq();
                         let selector_json = selector
                             .as_ref()
                             .map(|selector| serde_json::json!({"selector": selector.human()}));
                         tap_target = match (&target, &*self) {
-                            (_, EngineBackend::Session { session, .. }) => {
+                            (Target::Text { tree, node }, EngineBackend::Session { .. }) => {
+                                let (cx, cy) = node.tap_point();
+                                Some(acos_protocol::ui::tap_target_json(
+                                    selector_json.as_ref(),
+                                    Some(node),
+                                    Some(tree),
+                                    cx,
+                                    cy,
+                                ))
+                            }
+                            (Target::Point(_, x, y), EngineBackend::Session { session, .. }) => {
                                 let tree = session.bound_tree();
-                                match &target {
-                                    Target::Text(text) => {
-                                        let node = tree.as_ref().and_then(|tree| {
-                                            tree.find_input_target(&Selector::by_text(text)).cloned()
-                                        });
-                                        node.map(|node| {
-                                            let (cx, cy) = node.tap_point();
-                                            acos_protocol::ui::tap_target_json(
-                                                selector_json.as_ref(),
-                                                Some(&node),
-                                                tree.as_ref(),
-                                                cx,
-                                                cy,
-                                            )
-                                        })
-                                    }
-                                    Target::Point(_window, x, y) => {
-                                        Some(acos_protocol::ui::tap_target_json(
-                                            selector_json.as_ref(),
-                                            None,
-                                            tree.as_ref(),
-                                            *x,
-                                            *y,
-                                        ))
-                                    }
-                                }
+                                Some(acos_protocol::ui::tap_target_json(
+                                    selector_json.as_ref(),
+                                    None,
+                                    tree.as_ref(),
+                                    *x,
+                                    *y,
+                                ))
                             }
                             (_, EngineBackend::Native(_)) => None,
                         };
                         match target {
-                            Target::Text(text) => self.tap_node(&text)?,
+                            Target::Text { node, .. } => {
+                                let (x, y) = node.tap_point();
+                                if let EngineBackend::Session { session, .. } = self {
+                                    session.tap_in_window(&node.window, x, y)?;
+                                }
+                            }
                             Target::Point(window, x, y) => {
                                 if let EngineBackend::Session { session, .. } = self {
                                     session.tap_in_window(&window, x, y)?;
@@ -2962,6 +2971,7 @@ mod engine_tests {
         fresh_top: i32,
         seq: u64,
         settle_mode: &'static str,
+        no_fresh: bool,
         cached: Option<ObservedFrame>,
         calls: Arc<std::sync::Mutex<Vec<String>>>,
     }
@@ -2999,11 +3009,16 @@ mod engine_tests {
 
     impl ContentResolutionSession {
         fn new(settle_mode: &'static str) -> Self {
+            Self::with_no_fresh(settle_mode, false)
+        }
+
+        fn with_no_fresh(settle_mode: &'static str, no_fresh: bool) -> Self {
             let mut session = ContentResolutionSession {
                 cached_top: 368,
                 fresh_top: 568,
                 seq: 0,
                 settle_mode,
+                no_fresh,
                 cached: None,
                 calls: Arc::new(std::sync::Mutex::new(Vec::new())),
             };
@@ -3081,7 +3096,19 @@ mod engine_tests {
 
         fn fresh_input_tree(&mut self) -> Result<UiTree, BackendError> {
             self.record("fresh_input_tree");
+            if self.no_fresh {
+                return Err(BackendError::Protocol {
+                    code: ErrorCode::NoFreshFrame,
+                    detail: "no fresh tree".to_string(),
+                    hint: None,
+                    details: Some(serde_json::json!({"art_code": "NO_FRESH_TREE"})),
+                });
+            }
             Ok(self.publish(self.fresh_top))
+        }
+
+        fn bound_tree(&self) -> Option<UiTree> {
+            self.cached.as_ref().map(|frame| frame.tree.clone())
         }
 
         fn input_settle_mode(&self) -> &'static str {
@@ -3155,6 +3182,11 @@ mod engine_tests {
             x: None,
             y: None,
         };
+        let text_tap = InputAction::Tap {
+            selector: Some(Selector::by_text("Increment")),
+            x: None,
+            y: None,
+        };
         let long_press = InputAction::LongPress {
             selector: Some(Selector::by_id("inc")),
             x: None,
@@ -3162,7 +3194,7 @@ mod engine_tests {
             duration_ms: 600,
         };
         for mode in ["content", "strict", "fast"] {
-            for action in [&tap, &long_press] {
+            for action in [&tap, &long_press, &text_tap] {
                 let session = ContentResolutionSession::new(mode);
                 let calls = session.calls();
                 let mut backend = EngineBackend::session(Box::new(session));
@@ -3177,16 +3209,65 @@ mod engine_tests {
                     1,
                     "{mode} input resolves on exactly one fresh traversal: {log:?}"
                 );
-                let expected = if matches!(action, InputAction::LongPress { .. }) {
-                    "long_press(157,631,600)"
-                } else {
-                    "tap_in_window(,157,631)"
+                assert!(
+                    !log.iter().any(|call| call == "tap_text"),
+                    "{mode} input must not fall back to cached tap_text: {log:?}"
+                );
+                let expected = match action {
+                    InputAction::LongPress { .. } => "long_press(157,631,600)",
+                    _ => "tap_in_window(,157,631)",
                 };
                 assert!(
                     log.iter().any(|call| call == expected),
                     "{mode} input must land on the fresh bounds (157,631), not the cached (157,431): {log:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn no_fresh_tree_uses_bound_tree_for_strict_and_fast_and_errors_for_content() {
+        let tap = InputAction::Tap {
+            selector: Some(Selector::by_id("inc")),
+            x: None,
+            y: None,
+        };
+        let text_tap = InputAction::Tap {
+            selector: Some(Selector::by_text("Increment")),
+            x: None,
+            y: None,
+        };
+        for mode in ["strict", "fast"] {
+            for action in [&tap, &text_tap] {
+                let session = ContentResolutionSession::with_no_fresh(mode, true);
+                let calls = session.calls();
+                let mut backend = EngineBackend::session(Box::new(session));
+                backend.input(action).expect("bound-tree fallback input");
+                let log = calls.lock().unwrap().clone();
+                assert!(
+                    log.iter().filter(|call| *call == "fresh_input_tree").count() == 1,
+                    "{mode} input tries fresh resolution once: {log:?}"
+                );
+                assert!(
+                    !log.contains(&"tree".to_string()),
+                    "{mode} NO_FRESH_TREE fallback must use the bound tree, not a strict re-traversal: {log:?}"
+                );
+                assert!(
+                    log.iter().any(|call| call == "tap_in_window(,157,431)"),
+                    "{mode} fallback taps the bound-tree bounds (157,431): {log:?}"
+                );
+            }
+        }
+        for action in [&tap, &text_tap] {
+            let session = ContentResolutionSession::with_no_fresh("content", true);
+            let calls = session.calls();
+            let mut backend = EngineBackend::session(Box::new(session));
+            let error = backend.input(action).expect_err("content must not use bound fallback");
+            assert!(is_no_fresh_tree(&error), "content error must stay NO_FRESH_TREE: {error:?}");
+            let log = calls.lock().unwrap().clone();
+            assert_eq!(log.iter().filter(|call| *call == "fresh_input_tree").count(), 1);
+            assert!(!log.contains(&"tree".to_string()), "content must not re-traverse: {log:?}");
+            assert!(!log.iter().any(|call| call.starts_with("tap_in_window")));
         }
     }
 

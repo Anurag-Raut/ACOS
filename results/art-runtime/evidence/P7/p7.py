@@ -104,7 +104,7 @@ def fincore_cached(path):
     return None
 
 
-def cold_files():
+def cold_files(boot_cache=None):
     """The files a launch must read before ART draws anything."""
     pats = [
         SYSROOT / "system/framework/x86_64/boot.art",
@@ -123,6 +123,12 @@ def cold_files():
         pats.append(p)
     for p in sorted(SYSROOT.glob("system/framework/*.jar")):
         pats.append(p)
+    if boot_cache is not None:
+        root = Path(boot_cache)
+        if root.is_dir():
+            for p in sorted(root.rglob("*")):
+                if p.is_file():
+                    pats.append(p)
     return pats
 
 
@@ -389,7 +395,7 @@ def phase_m3(scratch, reps, ref, out, drop, boot_cache=None):
         row = {"rep": i, "phase": "M3-cold-cache" if drop else "M3", "utc": utc(),
                "host": host_now()}
         if drop:
-            row["fadvise"] = fadv_drop(cold_files())
+            row["fadvise"] = fadv_drop(cold_files(boot_cache))
         t0, t0_utc = time.perf_counter(), utc()
         proc, sock, sock_ms = start_daemon(scratch, tag, boot_cache=boot_cache)
         row["daemon_start_ms"] = sock_ms

@@ -197,6 +197,35 @@ def tree_nodes(envelope):
     return []
 
 
+def has_placeholder_frame(value):
+    if isinstance(value, dict):
+        if value.get("placeholder") is True or value.get("placeholder_suspect") is True:
+            return True
+        if value.get("meaningful") is False:
+            return True
+        return any(has_placeholder_frame(v) for v in value.values())
+    if isinstance(value, list):
+        return any(has_placeholder_frame(v) for v in value)
+    return False
+
+
+def initial_outcome(node_count, placeholder):
+    if placeholder:
+        return "degraded", "PLACEHOLDER_CONTENT", "placeholder frame"
+    if node_count == 0:
+        return "degraded", "EMPTY_TREE", "empty tree (0 nodes)"
+    return None
+
+
+def final_outcome(node_count, placeholder, taps):
+    bad = initial_outcome(node_count, placeholder)
+    if bad is not None:
+        return bad
+    if taps == 0:
+        return "launched", "-", "no tappable targets"
+    return "works", "-", "launched, tree %d nodes, %d tap(s) OK" % (node_count, taps)
+
+
 def clickable_targets(nodes):
     candidates = []
     for order, node in enumerate(nodes):
@@ -293,6 +322,8 @@ def run_app(acos, entry, apk, env, timeout, pids):
             pass
         return result, code, one_line(message or launch_err)
 
+    launch_placeholder = has_placeholder_frame(launch_env.get("result", launch_env))
+
     rc, obs_env, obs_err, obs_to = run_cli(
         acos, ["session", "observe", "--session", "s_cli", "--tree", "--full",
                "--json"], env, min(timeout, 120))
@@ -306,7 +337,11 @@ def run_app(acos, entry, apk, env, timeout, pids):
             pass
         return result, code, one_line(message or obs_err)
 
+    placeholder = launch_placeholder or has_placeholder_frame(obs_env.get("result", obs_env))
     nodes = tree_nodes(obs_env)
+    bad = initial_outcome(len(nodes), placeholder)
+    if bad is not None:
+        return bad
     targets = clickable_targets(nodes)
     taps = 0
     try:
@@ -331,7 +366,12 @@ def run_app(acos, entry, apk, env, timeout, pids):
             if not ok:
                 result = classify(code, message, "degraded")
                 return result, code, one_line(message or obs_err)
+            placeholder = placeholder or has_placeholder_frame(
+                obs_env.get("result", obs_env))
             nodes = tree_nodes(obs_env)
+            bad = initial_outcome(len(nodes), placeholder)
+            if bad is not None:
+                return bad
             targets = clickable_targets(nodes)
     finally:
         try:
@@ -339,7 +379,7 @@ def run_app(acos, entry, apk, env, timeout, pids):
                     env, 60)
         except Exception:
             pass
-    return "works", "-", "launched, tree %d nodes, %d tap(s) OK" % (len(nodes), taps)
+    return final_outcome(len(nodes), placeholder, taps)
 
 
 def main(argv=None):

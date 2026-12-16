@@ -29,8 +29,25 @@ fi
 [ -n "$OUT_JAR" ] || OUT_JAR="$IN_JAR"
 [ -f "$IN_JAR" ] || { echo "build-framework-overlay: missing jar: $IN_JAR" >&2; exit 1; }
 
-if [ "$IN_JAR" = "$OUT_JAR" ] && unzip -p "$IN_JAR" classes.dex | grep -a 'Landroid/graphics/HardwareBitmapOverlay;' >/dev/null; then
-    echo "framework-overlay: already applied to $IN_JAR"
+ALREADY_APPLIED=0
+if unzip -p "$IN_JAR" classes.dex | grep -a 'Landroid/graphics/HardwareBitmapOverlay;' >/dev/null; then
+    ALREADY_APPLIED=1
+fi
+OUT_DIR="$(dirname "$OUT_JAR")"
+if [ "$ALREADY_APPLIED" = 1 ]; then
+    if [ "$IN_JAR" = "$OUT_JAR" ]; then
+        echo "framework-overlay: already applied to $IN_JAR"
+        exit 0
+    fi
+    mkdir -p "$OUT_DIR"
+    TMP_JAR="$(mktemp "$OUT_JAR.tmp.XXXXXX")"
+    cleanup_copy() {
+        rm -f "$TMP_JAR"
+    }
+    trap cleanup_copy EXIT
+    cp "$IN_JAR" "$TMP_JAR"
+    mv -f "$TMP_JAR" "$OUT_JAR"
+    echo "framework-overlay: copied already-applied $IN_JAR to $OUT_JAR"
     exit 0
 fi
 
@@ -47,7 +64,7 @@ GUAVA="$(find "$SDK/cmdline-tools" -path '*/com/google/guava/guava/*/guava-*.jar
 [ -n "$GUAVA" ] || { echo "build-framework-overlay: missing guava jar under $SDK/cmdline-tools" >&2; exit 1; }
 PATCP="$DEXLIB2:$GUAVA"
 
-mkdir -p "$WORK"
+mkdir -p "$WORK" "$OUT_DIR"
 HELPER_CLASSES="$WORK/helper-classes"
 HELPER_DEX="$WORK/helper-dex"
 PATCHER_CLASSES="$WORK/patcher-classes"
@@ -65,8 +82,8 @@ javac --release 11 -encoding UTF-8 -cp "$PATCP" -d "$PATCHER_CLASSES" \
 
 unzip -q -p "$IN_JAR" classes.dex > "$EXTRACT/classes.dex"
 PATCHED_DEX="$WORK/classes.dex"
-TMP_JAR="$WORK/framework.jar.tmp"
-rm -f "$PATCHED_DEX" "$TMP_JAR"
+TMP_JAR="$(mktemp "$OUT_DIR/.framework-overlay.XXXXXX")"
+rm -f "$PATCHED_DEX"
 cleanup() {
     rm -f "$PATCHED_DEX" "$TMP_JAR"
 }
@@ -93,9 +110,5 @@ with zipfile.ZipFile(out_jar, "w") as zout:
         zout.writestr(info, data, compress_type=ctype)
 PY
 
-if [ "$IN_JAR" = "$OUT_JAR" ]; then
-    mv "$TMP_JAR" "$OUT_JAR"
-else
-    cp "$TMP_JAR" "$OUT_JAR"
-fi
+mv -f "$TMP_JAR" "$OUT_JAR"
 echo "framework-overlay: patched $OUT_JAR"

@@ -17,7 +17,7 @@ ACOS keeps **everything inside the app process stock AOSP** and replaces **every
 | Kernel & virtualization | Separate QEMU VM + guest Android kernel per device | Shared Linux **Host** kernel + unprivileged `bwrap` namespaces (user/mount/pid/net), seccomp, Landlock |
 | App execution | Stock `dalvikvm64` (ART), `framework.jar`, `libandroid_runtime`, `libhwui` (Skia), Bionic `libc`, app `.so` | **Stock AOSP binaries** extracted from API-34 system image (`tools/fetch/extract-bootclasspath.sh`); `framework.jar` gets a reproducible DEX overlay for `Bitmap.Config.HARDWARE` software draws (`tools/build/build-framework-overlay.sh`) |
 | Binder IPC | Kernel `/dev/binder` driver | **Userspace `/dev/binder` shim** (`crates/acos-art/shim/artshim.c`, `LD_PRELOAD`) translating `open/ioctl/mmap` over a Unix socket (`acos-binder-peer`) |
-| System services (`system_server`, `servicemanager`) | Heavy Java `system_server` + ~100 services per VM | Per-session Rust **Session Controller** (`acos-services`): `core` services + 31 attachable modules (`off` by default) |
+| System services (`system_server`, `servicemanager`) | Heavy Java `system_server` + ~100 services per VM | Per-session Rust **Session Controller** (`acos-services`): `core` services + 32 attachable modules (`off` by default) |
 | Window compositor (`SurfaceFlinger`) | Full `SurfaceFlinger` + GPU pipeline per VM | C1 software compositor in Rust (`acos-wm`) + `acos-sfgeom` AOSP geometry, CPU Skia (`libhwui`) |
 | Network (`netd`, Wi-Fi/radio stack) | Full guest network stack + QEMU SLIRP per VM | **One Host-shared `acos-netd`** (`pasta` + relay netns) multiplexing isolated per-session netns + `veth` |
 | WebView (`com.android.webview`) | Heavy per-device Android System WebView renderer (~150–250 MiB/VM) | **One Host-shared `acos-webview`** (`chrome-headless-shell`) serving isolated per-session `BrowserContext`s |
@@ -124,7 +124,7 @@ The rule across ACOS is: **keep the hot path lock-free and parallel; serialize o
 
 Every Android system service outside the always-on `core` bundle is an **attachable module** registered in `ModuleRegistry::standard()` (`crates/acos-services/src/module.rs`):
 
-- **Profiles:** `off` (default for optional modules; `system.permissions` and `webview` also auto-attach as `real` at launch when the APK needs them and no explicit spec overrides that), `stub`, `scripted`, `real`.
+- **Profiles:** `off` (default for optional modules; `system.permissions` and `webview` auto-attach as `real` at launch when the APK needs them, and `accessibility` auto-attaches as `real` with `config: {introspection: true}` for Flutter apps whose APK bundles `lib/x86_64/libflutter.so`; no explicit spec overrides that), `stub`, `scripted`, `real`.
 - **Attach timing:** `at-launch` (declared at `acos_launch`, e.g., `core`, `network`, `webview`, `net.telephony`) or `hot` (attached/detached live via `acos_services`, e.g., `accessibility`, `system.permissions`, `system.notifications`, `sensors`, `location`, `net.wifi`, `hw.bluetooth`, `hw.biometric`, `media.session`, `feedback.vibrator`).
 - **Clean teardown:** Detaching a module leaves zero lingering registrations, threads, fds, or sockets.
 - **No silent fakes:** Looking up an unattached service returns either a structured `UNSUPPORTED_ANDROID_API` tombstone naming the module and attach call, or Android's honest missing-service path (`null`) where AOSP handles it natively. Every verdict lists attached modules and profiles; any pass relying on `stub`/`scripted` is labeled explicitly.

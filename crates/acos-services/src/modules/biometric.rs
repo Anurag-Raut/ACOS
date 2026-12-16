@@ -46,6 +46,8 @@ pub const MODULE_ID: &str = "hw.biometric";
 pub const AUTH_DESCRIPTOR: &str = "android.hardware.biometrics.IAuthService";
 /// `IFingerprintService` descriptor.
 pub const FINGERPRINT_DESCRIPTOR: &str = "android.hardware.fingerprint.IFingerprintService";
+pub const FINGERPRINT_RECEIVER_DESCRIPTOR: &str =
+    "android.hardware.fingerprint.IFingerprintServiceReceiver";
 /// `IBiometricServiceReceiver` descriptor (the client's callback).
 pub const RECEIVER_DESCRIPTOR: &str = "android.hardware.biometrics.IBiometricServiceReceiver";
 
@@ -68,6 +70,7 @@ pub const BIOMETRIC_ERROR_CANCELED: i32 = 5;
 pub const BIOMETRIC_ERROR_LOCKOUT: i32 = 7;
 /// `BiometricConstants.BIOMETRIC_ERROR_USER_CANCELED`.
 pub const BIOMETRIC_ERROR_USER_CANCELED: i32 = 10;
+pub const FINGERPRINT_ERROR_HW_NOT_PRESENT: i32 = 12;
 
 /// `IAuthService.authenticate(...)`.
 const AUTH_AUTHENTICATE: u32 = 4;
@@ -505,7 +508,9 @@ impl ServiceObject for AuthOffService {
     }
 }
 
-struct FingerprintOffService;
+struct FingerprintOffService {
+    queued: Vec<PendingDelivery>,
+}
 
 impl ServiceObject for FingerprintOffService {
     fn call(
@@ -525,7 +530,7 @@ impl ServiceObject for FingerprintOffService {
         &mut self,
         interface: &str,
         code: u32,
-        _data: &mut acos_parcel::Parcel,
+        data: &mut acos_parcel::Parcel,
         reply: &mut acos_parcel::Parcel,
     ) -> Result<bool> {
         if interface != FINGERPRINT_DESCRIPTOR {
@@ -554,7 +559,27 @@ impl ServiceObject for FingerprintOffService {
                 reply.write_int32(0);
                 Ok(true)
             }
-            5 | 6 | 12 | 26 => {
+            5 => {
+                let _token = data.read_strong_binder().map_err(ServiceError::Parcel)?;
+                let _operation_id = data.read_int64().map_err(ServiceError::Parcel)?;
+                let receiver = data
+                    .read_strong_binder()
+                    .map_err(ServiceError::Parcel)?
+                    .map(|id| id.0)
+                    .ok_or_else(|| ServiceError::BadRequest {
+                        interface: FINGERPRINT_DESCRIPTOR.to_string(),
+                        method: "authenticate".to_string(),
+                        detail: "no IFingerprintServiceReceiver binder in the request".into(),
+                    })?;
+                self.queued.push(fingerprint_error_delivery(
+                    receiver,
+                    FINGERPRINT_ERROR_HW_NOT_PRESENT,
+                ));
+                write_no_exception(reply);
+                reply.write_int64(0);
+                Ok(true)
+            }
+            6 | 12 | 26 => {
                 write_no_exception(reply);
                 reply.write_int64(0);
                 Ok(true)
@@ -571,6 +596,24 @@ impl ServiceObject for FingerprintOffService {
             }
             _ => Ok(false),
         }
+    }
+
+    fn drain_raw_deliveries(&mut self) -> Vec<PendingDelivery> {
+        std::mem::take(&mut self.queued)
+    }
+}
+
+fn fingerprint_error_delivery(target: u64, error: i32) -> PendingDelivery {
+    let mut data = acos_parcel::Parcel::new();
+    data.write_interface_token(FINGERPRINT_RECEIVER_DESCRIPTOR).ok();
+    data.write_int32(error);
+    data.write_int32(0);
+    PendingDelivery {
+        target: acos_parcel::BinderId(target),
+        interface: FINGERPRINT_RECEIVER_DESCRIPTOR.to_string(),
+        code: 6,
+        method: "onError".to_string(),
+        data,
     }
 }
 
@@ -681,7 +724,7 @@ impl Module for BiometricModule {
             OffNode {
                 service: "fingerprint",
                 descriptor: FINGERPRINT_DESCRIPTOR,
-                node: Box::new(FingerprintOffService),
+                node: Box::new(FingerprintOffService { queued: Vec::new() }),
             },
         ]
     }
@@ -866,6 +909,15 @@ impl Module for BiometricModule {
 
     fn report(&self) -> ModuleReport {
         let mut report = ModuleReport::of(manifest_ref(), self.profile);
+        if self.profile == Profile::Off {
+            report.reason = Some(
+                "module is off; no fingerprint/biometric hardware: auth and fingerprint off nodes \
+                 answer the AOSP no-hardware state (canAuthenticate BIOMETRIC_ERROR_NO_HARDWARE, \
+                 authenticate onError BIOMETRIC_ERROR_NO_HARDWARE, fingerprint authenticate \
+                 onError FINGERPRINT_ERROR_HW_NOT_PRESENT); attach hw.biometric:stub for scripted results"
+                    .to_string(),
+            );
+        }
         if self.profile.is_attached() {
             let answered = self
                 .state
