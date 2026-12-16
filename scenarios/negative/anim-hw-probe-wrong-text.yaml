@@ -1,0 +1,42 @@
+version: 1
+name: negative-anim-hw-probe-wrong-text
+description: >-
+  W3 negative twin: after the fast tap on the shimmering screen, asserting a
+  wrong post-tap result text fails with ASSERTION_FAILED.
+app: fixtures/build/apps/anim-hw-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+animations: on
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 512
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.animhwprobe/.MainActivity
+      clear_state: true
+  - tap:
+      selector: {id: start_shimmer}
+      settle: content
+      settle_timeout_ms: 8000
+  - wait_for:
+      selector: {id: tap_target}
+      settle: content
+      timeout_ms: 5000
+  - tap:
+      selector: {id: tap_target}
+      settle: fast
+  - wait_for:
+      selector: {id: tap_result}
+      timeout_ms: 5000
+  - assert_text:
+      selector: {id: tap_result}
+      text: {exact: "taps: 99"}
