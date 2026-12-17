@@ -1,9 +1,10 @@
 version: 1
 name: webview-history
 description: >-
-  canGoBack/canGoForward and goBack/goForward come from the engine navigation
-  history: first page cannot go back, second can go back, going back makes
-  forward available.
+  canGoBack/canGoForward, goBack/goForward and copyBackForwardList come from
+  the engine navigation history: first page cannot go back, second can go
+  back, going back makes forward available, and the copied list tracks size,
+  index, current item equality, item identity and null out-of-range bounds.
 app: fixtures/build/apps/webview-settings-probe.apk
 engine: native-preferred
 fallback: report-and-escalate
@@ -35,13 +36,13 @@ steps:
       timeout_ms: 8000
   - assert_text:
       selector: {id: status}
-      text: {contains: "history first canBack=false"}
+      text: {contains: "history first canBack=false list size=1 index=0 current=data:text/html currentEq=true boundsNull=true"}
       timeout_ms: 15000
   - assert_text:
       selector: {id: status}
-      text: {contains: "history second canBack=true canForward=false"}
+      text: {contains: "history second canBack=true canForward=false list size=2 index=1 current=data:text/html prevDiff=true boundsNull=true"}
       timeout_ms: 15000
   - assert_text:
       selector: {id: status}
-      text: {contains: "history back canBack=false canForward=true"}
+      text: {contains: "history back canBack=false canForward=true list size=2 index=0 current=data:text/html forwardDiff=true boundsNull=true"}
       timeout_ms: 15000
