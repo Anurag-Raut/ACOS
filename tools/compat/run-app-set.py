@@ -283,6 +283,8 @@ def _png_rows(path):
 WEBVIEW_MIN_DISTINCT_COLORS = 3
 TEXT_MIN_DISTINCT_COLORS = 2
 MIN_NON_DOMINANT_FRACTION = 0.01
+WEBVIEW_LARGE_MIN_NON_DOMINANT_FRACTION = 0.005
+WEBVIEW_SMALL_MAX_SIDE = 200
 WEBVIEW_MIN_INK_PIXELS = 400
 TEXT_MIN_INK_PIXELS = 32
 
@@ -319,23 +321,67 @@ def region_distinct_colors(path, rect, limit=2):
     return len(seen)
 
 
-def pixel_region_stats(image, rect):
+def _rects_intersect(a, b):
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+def _merge_intervals(intervals):
+    merged = []
+    for start, end in sorted(intervals):
+        if merged and start <= merged[-1][1]:
+            if end > merged[-1][1]:
+                merged[-1] = (merged[-1][0], end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _row_spans(x1, x2, excluded):
+    if not excluded:
+        return [(x1, x2)]
+    spans = []
+    cursor = x1
+    for start, end in _merge_intervals(excluded):
+        start = max(x1, start)
+        end = min(x2, end)
+        if end <= start:
+            continue
+        if start > cursor:
+            spans.append((cursor, start))
+        cursor = max(cursor, end)
+    if cursor < x2:
+        spans.append((cursor, x2))
+    return spans
+
+
+def pixel_region_stats(image, rect, masks=None):
     width, height, bpp, rows = image
     clipped = _clip_rect(rect, width, height)
     if clipped is None:
         return None
     x1, y1, x2, y2 = clipped
+    excluded_rows = {}
+    for mask in masks or ():
+        clipped_mask = _clip_rect(mask, width, height)
+        if clipped_mask is None or not _rects_intersect(clipped, clipped_mask):
+            continue
+        mx1, my1, mx2, my2 = clipped_mask
+        for y in range(my1, my2):
+            excluded_rows.setdefault(y, []).append((mx1, mx2))
     counts = {}
     total = 0
     for y in range(y1, y2):
         row = rows[y]
-        for off in range(x1 * bpp, x2 * bpp, bpp):
-            if bpp == 4:
-                px = (row[off] << 24) | (row[off + 1] << 16) | (row[off + 2] << 8) | row[off + 3]
-            else:
-                px = (row[off] << 16) | (row[off + 1] << 8) | row[off + 2]
-            counts[px] = counts.get(px, 0) + 1
-            total += 1
+        for start, end in _row_spans(x1, x2, excluded_rows.get(y)):
+            for off in range(start * bpp, end * bpp, bpp):
+                if bpp == 4:
+                    px = (row[off] << 24) | (row[off + 1] << 16) | (row[off + 2] << 8) | row[off + 3]
+                else:
+                    px = (row[off] << 16) | (row[off + 1] << 8) | row[off + 2]
+                counts[px] = counts.get(px, 0) + 1
+                total += 1
+    if total == 0:
+        return None
     dominant = max(counts.values())
     ink = total - dominant
     return total, len(counts), ink / total, ink
@@ -360,7 +406,7 @@ def uniform_regions(nodes, shot_path):
     width, height = image[0], image[1]
     webviews_present = 0
     webviews_checked = 0
-    for node in nodes:
+    for index, node in enumerate(nodes):
         if node.get("visible") is False or node.get("occluded") is True:
             continue
         is_webview = is_webview_node(node)
@@ -378,17 +424,36 @@ def uniform_regions(nodes, shot_path):
         clipped = _clip_rect(rect, width, height)
         if clipped is None:
             continue
-        stats = pixel_region_stats(image, clipped)
+        masks = []
+        if is_webview:
+            for other in nodes[index + 1:]:
+                if (not isinstance(other, dict) or is_webview_node(other)
+                        or other.get("visible") is False
+                        or other.get("occluded") is True):
+                    continue
+                other_rect = node_bounds(other)
+                if other_rect is not None and _rects_intersect(clipped, other_rect):
+                    masks.append(other_rect)
+        stats = pixel_region_stats(image, clipped, masks)
         if stats is None:
             continue
         _total, distinct, fraction, ink = stats
-        min_distinct = WEBVIEW_MIN_DISTINCT_COLORS if is_webview else TEXT_MIN_DISTINCT_COLORS
-        min_ink = WEBVIEW_MIN_INK_PIXELS if is_webview else TEXT_MIN_INK_PIXELS
         if is_webview:
             webviews_checked += 1
-        if distinct < min_distinct or (fraction < MIN_NON_DOMINANT_FRACTION and ink < min_ink):
-            return "%s rect %s is uniform (%d colours, %.2f%% non-dominant, %d ink px)" % (
-                label, node.get("bounds"), distinct, fraction * 100.0, ink)
+            small = (clipped[2] - clipped[0] < WEBVIEW_SMALL_MAX_SIDE
+                     or clipped[3] - clipped[1] < WEBVIEW_SMALL_MAX_SIDE)
+            if small:
+                uniform = fraction < MIN_NON_DOMINANT_FRACTION and ink < WEBVIEW_MIN_INK_PIXELS
+            else:
+                uniform = fraction < WEBVIEW_LARGE_MIN_NON_DOMINANT_FRACTION
+            if distinct < WEBVIEW_MIN_DISTINCT_COLORS or uniform:
+                return "%s rect %s is uniform (%d colours, %.2f%% non-dominant, %d ink px)" % (
+                    label, node.get("bounds"), distinct, fraction * 100.0, ink)
+        else:
+            if distinct < TEXT_MIN_DISTINCT_COLORS or (
+                    fraction < MIN_NON_DOMINANT_FRACTION and ink < TEXT_MIN_INK_PIXELS):
+                return "%s rect %s is uniform (%d colours, %.2f%% non-dominant, %d ink px)" % (
+                    label, node.get("bounds"), distinct, fraction * 100.0, ink)
     if webviews_present > 0 and webviews_checked == 0:
         return "WebView present but no unoccluded on-screen region was checked"
     return None

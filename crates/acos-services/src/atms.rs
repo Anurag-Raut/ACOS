@@ -2473,12 +2473,20 @@ impl AtmsState {
         {
             activity.finished = true;
         }
+        let live_callers: Vec<u64> = self
+            .activities
+            .iter()
+            .filter(|a| !a.finished && a.lifecycle != ActivityLifecycle::Destroyed)
+            .map(|a| a.token)
+            .collect();
         let mut cross_task_results = Vec::new();
         for activity in &mut self.activities {
             if activity.result_to == 0 {
                 continue;
             }
-            if removed_tokens.contains(&activity.result_to) {
+            if removed_tokens.contains(&activity.result_to)
+                || !live_callers.contains(&activity.result_to)
+            {
                 activity.result_to = 0;
             } else if activity.task_id == task_id
                 && activity.result_to != activity.token
@@ -2486,7 +2494,7 @@ impl AtmsState {
             {
                 activity.result_code = 0;
                 activity.result_data = None;
-                cross_task_results.push(activity.token);
+                cross_task_results.push((activity.token, activity.result_to));
             }
         }
         self.tops
@@ -2557,11 +2565,27 @@ impl AtmsState {
             }
             if let Some(next) = next {
                 let next_tag = process_tag_of(next);
-                self.withdraw_pending_pause_stop(next_tag, next);
-                self.queue_lifecycle(next_tag, next, ClientTransactionItem::ResumeActivity);
-                self.tops.insert(next_tag, next);
-                self.publish_top(next_tag);
-                self.mark_process_active(next_tag);
+                let next_attached = self
+                    .processes
+                    .iter()
+                    .any(|p| p.tag == next_tag && p.attached);
+                let folded = if next_attached {
+                    cross_task_results
+                        .iter()
+                        .position(|(_, caller)| *caller == next)
+                } else {
+                    None
+                };
+                if let Some(position) = folded {
+                    let (token, _) = cross_task_results.remove(position);
+                    self.deliver_result(token);
+                } else {
+                    self.withdraw_pending_pause_stop(next_tag, next);
+                    self.queue_lifecycle(next_tag, next, ClientTransactionItem::ResumeActivity);
+                    self.tops.insert(next_tag, next);
+                    self.publish_top(next_tag);
+                    self.mark_process_active(next_tag);
+                }
             }
             let top_tag = process_tag_of(top);
             self.mark_process_active(top_tag);
@@ -2571,8 +2595,10 @@ impl AtmsState {
                 ClientTransactionItem::DestroyActivity { finished: true },
             );
         }
-        for token in cross_task_results {
-            self.deliver_result(token);
+        for (token, _) in cross_task_results {
+            if let Some(record) = self.activities.iter_mut().find(|a| a.token == token) {
+                record.result_to = 0;
+            }
         }
         true
     }

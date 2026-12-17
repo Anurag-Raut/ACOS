@@ -471,12 +471,83 @@ public final class WebViewChromiumCore {
 
     // -- view lifecycle -----------------------------------------------------
 
+    private JSONObject pendingSettings() {
+        JSONObject settings = params();
+        try {
+            settings.put("supportMultipleWindows", Boolean.TRUE);
+            settings.put("mixedContentMode", Integer.valueOf(mMixedContentMode));
+            settings.put("allowFileAccess", Boolean.valueOf(mAllowFileAccess));
+            settings.put("allowFileAccessFromFileURLs", Boolean.valueOf(mAllowFileAccessFromFileURLs));
+            settings.put("acceptThirdPartyCookies", Boolean.valueOf(acceptThirdPartyCookies()));
+            if (mUseWideViewPort) {
+                settings.put("useWideViewPort", Boolean.TRUE);
+            }
+            if (mLoadWithOverviewMode) {
+                settings.put("loadWithOverviewMode", Boolean.TRUE);
+            }
+            if (mCacheMode != -1) {
+                settings.put("cacheMode", Integer.valueOf(mCacheMode));
+            }
+            if (!mLoadsImages) {
+                settings.put("loadsImagesAutomatically", Boolean.FALSE);
+            }
+            if (mBlockNetworkImage) {
+                settings.put("blockNetworkImage", Boolean.TRUE);
+            }
+            if (mBlockNetworkLoads) {
+                settings.put("blockNetworkLoads", Boolean.TRUE);
+            }
+            if (mDomStorageSet && !mDomStorageEnabled) {
+                settings.put("domStorageEnabled", Boolean.FALSE);
+            }
+            if (!mSupportZoom) {
+                settings.put("supportZoom", Boolean.FALSE);
+            }
+            if (!(mBuiltInZoomControls && mDisplayZoomControls)) {
+                settings.put("displayZoomControls", Boolean.valueOf(mDisplayZoomControls));
+                settings.put("builtInZoomControls", Boolean.valueOf(mBuiltInZoomControls));
+            }
+            if (mTextZoom != 100) {
+                settings.put("textZoom", Integer.valueOf(mTextZoom));
+            }
+            if (mStandardFontFamily != null) {
+                settings.put("standardFontFamily", mStandardFontFamily);
+            }
+            if (mFixedFontFamily != null) {
+                settings.put("fixedFontFamily", mFixedFontFamily);
+            }
+            if (mSansSerifFontFamily != null) {
+                settings.put("sansSerifFontFamily", mSansSerifFontFamily);
+            }
+            if (mSerifFontFamily != null) {
+                settings.put("serifFontFamily", mSerifFontFamily);
+            }
+            if (mCursiveFontFamily != null) {
+                settings.put("cursiveFontFamily", mCursiveFontFamily);
+            }
+            if (mFantasyFontFamily != null) {
+                settings.put("fantasyFontFamily", mFantasyFontFamily);
+            }
+            if (mDefaultFontSize != null) {
+                settings.put("defaultFontSize", mDefaultFontSize);
+            }
+            if (mDefaultFixedFontSize != null) {
+                settings.put("defaultFixedFontSize", mDefaultFixedFontSize);
+            }
+        } catch (Exception e) {
+            throw failure("view.create", e);
+        }
+        return settings;
+    }
+
     private void ensureCreated() {
         if (mCreated || mWidth <= 0 || mHeight <= 0) {
             return;
         }
         mCreated = true;
+        boolean adopted = mAdoptTargetId != null;
         JSONObject params = params();
+        sCores.put(mView, this);
         try {
             params.put("view", mView);
             params.put("width", mWidth);
@@ -486,15 +557,16 @@ public final class WebViewChromiumCore {
             if (mUserAgent != null) {
                 params.put("userAgent", mUserAgent);
             }
-            if (mAdoptTargetId != null) {
+            if (adopted) {
                 params.put("targetId", mAdoptTargetId);
                 mAdoptTargetId = null;
+                params.put("settings", pendingSettings());
             }
             mTransport.call("view.create", params);
-            sCores.put(mView, this);
             Log.i(TAG, "view.create view=" + mView + " " + mWidth + "x" + mHeight
                     + " density=" + mDensity + " js=" + mJavascriptEnabled);
         } catch (Exception e) {
+            sCores.remove(mView, this);
             throw failure("view.create", e);
         }
         // v1.1: the engine must know a View that was already hidden when its
@@ -533,10 +605,7 @@ public final class WebViewChromiumCore {
         applySetting("allowFileAccess", Boolean.valueOf(mAllowFileAccess));
         applySetting("allowFileAccessFromFileURLs", Boolean.valueOf(mAllowFileAccessFromFileURLs));
         applySetting("acceptThirdPartyCookies", Boolean.valueOf(acceptThirdPartyCookies()));
-        if (!(mBuiltInZoomControls && mDisplayZoomControls)) {
-            applySetting("displayZoomControls", Boolean.valueOf(mDisplayZoomControls));
-            applySetting("builtInZoomControls", Boolean.valueOf(mBuiltInZoomControls));
-        }
+        applyZoomSettings();
         if (mTextZoom != 100) {
             applySetting("textZoom", Integer.valueOf(mTextZoom));
         }
@@ -1189,8 +1258,14 @@ public final class WebViewChromiumCore {
         if (!mCreated || (mBuiltInZoomControls && mDisplayZoomControls)) {
             return;
         }
-        applySetting("displayZoomControls", Boolean.valueOf(mDisplayZoomControls));
-        applySetting("builtInZoomControls", Boolean.valueOf(mBuiltInZoomControls));
+        JSONObject zoom = params();
+        try {
+            zoom.put("displayZoomControls", Boolean.valueOf(mDisplayZoomControls));
+            zoom.put("builtInZoomControls", Boolean.valueOf(mBuiltInZoomControls));
+        } catch (Exception e) {
+            throw failure("view.settings", e);
+        }
+        applySettings(zoom);
     }
 
     private void requireHonourableZoom() {

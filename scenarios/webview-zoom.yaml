@@ -60,4 +60,8 @@ steps:
       selector: {id: status}
       text: {contains: "zoom load=ok"}
       timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "zoom reverse= builtInZoomControls=false displayZoomControls=true"}
+      timeout_ms: 12000
   - assert_no_crash: {}

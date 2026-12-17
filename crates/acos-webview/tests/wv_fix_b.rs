@@ -866,6 +866,57 @@ fn popup_toggle_restores_window_open_and_visibility_reply_is_honest() {
 }
 
 #[test]
+fn about_blank_popup_adopts_without_the_fixed_wait() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "about_blank_popup_adopts_without_the_fixed_wait",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("popup-about-blank");
+    guest
+        .call(
+            "view.settings",
+            json!({"view": 1, "settings": {
+                "supportMultipleWindows": true,
+                "javascriptEnabled": true
+            }}),
+        )
+        .expect("windows on");
+    guest
+        .call(
+            "view.loadData",
+            json!({"view": 1, "mime": "text/html", "encoding": "utf8",
+                   "data": "<!doctype html><html><body>host</body></html>"}),
+        )
+        .expect("load host");
+    assert_eq!(
+        eval_view(&guest, 1, "String(window.open('about:blank'))"),
+        "[object Window]"
+    );
+    let event = guest
+        .wait_event("newWindow", Duration::from_secs(5))
+        .expect("newWindow for about:blank popup");
+    let target = event["targetId"].as_str().expect("targetId").to_string();
+    let started = Instant::now();
+    guest
+        .call(
+            "view.create",
+            json!({"view": 2, "width": 900, "height": 420, "density": 2.625, "targetId": target}),
+        )
+        .expect("adopt about:blank popup");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "about:blank adoption waited {elapsed:?}"
+    );
+    teardown(root, guest, g);
+}
+
+#[test]
 fn loopback_http_page_is_not_mixed_content_blocked() {
     if acos_test_support::require_prereq(
         engine_test_enabled(),
@@ -910,3 +961,160 @@ fn loopback_http_page_is_not_mixed_content_blocked() {
     teardown(root, guest, g);
 }
 
+
+#[test]
+fn adopted_popup_applies_child_settings_before_first_navigation() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "adopted_popup_applies_child_settings_before_first_navigation",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("popup-settings");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind popup server");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let port = listener.local_addr().expect("addr").port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let thread_stop = Arc::clone(&stop);
+    let thread_seen = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        while !thread_stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match stream.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                raw.extend_from_slice(&buf[..n]);
+                                let text = String::from_utf8_lossy(&raw);
+                                if let Some(split) = text.find("\r\n\r\n") {
+                                    let headers = &text[..split];
+                                    let len = headers
+                                        .lines()
+                                        .find_map(|line| {
+                                            let (k, v) = line.split_once(':')?;
+                                            if k.eq_ignore_ascii_case("content-length") {
+                                                v.trim().parse::<usize>().ok()
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .unwrap_or(0);
+                                    if raw.len() >= split + 4 + len {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                if raw.is_empty()
+                                    || String::from_utf8_lossy(&raw).contains("\r\n\r\n")
+                                {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let request = String::from_utf8_lossy(&raw).to_string();
+                    let path = request
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_string();
+                    thread_seen.lock().unwrap().push(request);
+                    let body = if path == "/opener" {
+                        format!(
+                            "<!doctype html><html><body><a id=link href='http://127.0.0.1:{port}/popup'>open</a></body></html>"
+                        )
+                    } else if path == "/popup" {
+                        "<!doctype html><html><head><title>popup-title</title></head><body><h1 id=h>popup page</h1><script>document.title='ran'</script></body></html>".to_string()
+                    } else {
+                        "<!doctype html><html><body>other</body></html>".to_string()
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    guest
+        .call(
+            "view.settings",
+            json!({"view": 1, "settings": {
+                "supportMultipleWindows": true,
+                "javascriptEnabled": true
+            }}),
+        )
+        .expect("opener settings");
+    guest
+        .call("view.loadUrl", json!({"view": 1, "url": format!("http://127.0.0.1:{port}/opener")}))
+        .expect("load opener");
+    wait_eval_contains(&guest, 1, "document.getElementById('link') ? document.getElementById('link').textContent : ''", "open");
+    eval_view(
+        &guest,
+        1,
+        &format!("String(window.open('http://127.0.0.1:{port}/popup'))"),
+    );
+    let event = guest
+        .wait_event("newWindow", Duration::from_secs(5))
+        .expect("newWindow for popup");
+    let target = event["targetId"].as_str().expect("targetId").to_string();
+    guest
+        .call(
+            "view.create",
+            json!({
+                "view": 2,
+                "width": 900,
+                "height": 420,
+                "density": 2.625,
+                "targetId": target,
+                "userAgent": "ChildUA/1.0",
+                "javascriptEnabled": false,
+                "settings": {"loadsImagesAutomatically": false}
+            }),
+        )
+        .expect("adopt popup with child settings");
+    wait_eval_contains(&guest, 2, "document.getElementById('h') ? document.getElementById('h').textContent : ''", "popup page");
+    assert_eq!(eval_view(&guest, 2, "document.title"), "popup-title");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let popup_request = loop {
+        let found = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|raw| raw.starts_with("GET /popup"))
+            .cloned();
+        if found.is_some() || Instant::now() >= deadline {
+            break found;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let popup_request = popup_request.unwrap_or_else(|| {
+        panic!("no GET /popup request: {:?}", seen.lock().unwrap());
+    });
+    assert!(
+        popup_request
+            .to_ascii_lowercase()
+            .contains("user-agent: childua/1.0"),
+        "child UA must apply before first popup navigation: {popup_request}"
+    );
+    stop.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(("127.0.0.1", port));
+    teardown(root, guest, g);
+}

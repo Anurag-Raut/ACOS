@@ -315,6 +315,8 @@ pub enum ViewMiss {
 #[derive(Clone)]
 pub struct PopupState {
     pub session: String,
+    pub opener: String,
+    pub url: String,
     pub settings: Option<crate::view::EngineSettings>,
     pub preinitialized: bool,
 }
@@ -534,6 +536,8 @@ fn spawn_root_router(
                                 target_id.to_string(),
                                 PopupState {
                                     session: child_session.to_string(),
+                                    opener: view.target_id.clone(),
+                                    url: info["url"].as_str().unwrap_or("").to_string(),
                                     settings: Some(settings),
                                     preinitialized: true,
                                 },
@@ -566,11 +570,20 @@ fn spawn_root_router(
                     if let Some(target_id) = p["targetId"].as_str() {
                         let guard = sessions.lock().expect("sessions");
                         for session in guard.values() {
-                            session
+                            if let Some(popup) = session
                                 .popups
                                 .lock()
                                 .expect("popups")
-                                .remove(target_id);
+                                .remove(target_id)
+                            {
+                                let views = session.views.lock().expect("views");
+                                if let Some(opener) = views
+                                    .values()
+                                    .find(|view| view.target_id == popup.opener)
+                                {
+                                    opener.forget_popup_opened_url(target_id);
+                                }
+                            }
                         }
                     }
                 }
@@ -954,36 +967,51 @@ impl Broker {
         } else {
             pending.session.clone()
         };
+        let opened_url = session
+            .views
+            .lock()
+            .expect("views")
+            .values()
+            .find(|view| view.target_id == pending.opener)
+            .and_then(|view| view.take_popup_opened_url(target_id));
         let deferred = pending.preinitialized && !pending.session.is_empty();
         let deferred_url = if deferred {
             let queue = browser.cdp.queue(&child_session);
-            queue
-                .wait_for(
-                    |ev| {
-                        ev.get("method").and_then(Value::as_str) == Some("Fetch.requestPaused")
-                            && ev.pointer("/params/resourceType").and_then(Value::as_str)
-                                == Some("Document")
-                    },
-                    Duration::from_millis(1000),
-                )
-                .and_then(|ev| {
-                    let request_id = ev.pointer("/params/requestId")?.as_str()?.to_string();
-                    let url = ev.pointer("/params/request/url")?.as_str()?.to_string();
-                    let _ = browser.cdp.call(
-                        "Fetch.fulfillRequest",
-                        json!({
-                            "requestId": request_id,
-                            "responseCode": 200,
-                            "responseHeaders": [{"name": "Content-Type", "value": "text/html"}],
-                            "body": crate::view::base64_encode(
-                                b"<!doctype html><html><body></body></html>"
-                            ),
-                        }),
-                        Some(&child_session),
-                        Duration::from_secs(5),
-                    );
-                    Some(url)
-                })
+            let is_document_pause = |ev: &Value| {
+                ev.get("method").and_then(Value::as_str) == Some("Fetch.requestPaused")
+                    && ev.pointer("/params/resourceType").and_then(Value::as_str)
+                        == Some("Document")
+            };
+            let blank_popup = match opened_url.as_deref() {
+                Some(url) => url.is_empty() || url == "about:blank",
+                None => pending.url == "about:blank",
+            };
+            let paused = queue
+                .wait_for(is_document_pause, Duration::ZERO)
+                .or_else(|| {
+                    if blank_popup {
+                        return None;
+                    }
+                    queue.wait_for(is_document_pause, Duration::from_millis(1000))
+                });
+            paused.and_then(|ev| {
+                let request_id = ev.pointer("/params/requestId")?.as_str()?.to_string();
+                let url = ev.pointer("/params/request/url")?.as_str()?.to_string();
+                let _ = browser.cdp.call(
+                    "Fetch.fulfillRequest",
+                    json!({
+                        "requestId": request_id,
+                        "responseCode": 200,
+                        "responseHeaders": [{"name": "Content-Type", "value": "text/html"}],
+                        "body": crate::view::base64_encode(
+                            b"<!doctype html><html><body></body></html>"
+                        ),
+                    }),
+                    Some(&child_session),
+                    Duration::from_secs(5),
+                );
+                Some(url)
+            })
         } else {
             None
         };

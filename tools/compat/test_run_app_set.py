@@ -265,6 +265,79 @@ class WebViewPixelHonestyTest(unittest.TestCase):
         self.assertEqual((result[0], result[1]), ("degraded", "BLANK_WEBVIEW"))
         self.assertIn("no unoccluded", result[2])
 
+    def test_spinner_over_blank_webview_is_degraded(self):
+        nodes = [
+            {"class": "android.webkit.WebView", "bounds": "[0,0][1080,2400]",
+             "visible": True, "text": ""},
+            {"class": "android.widget.ProgressBar", "bounds": "[492,1152][588,1248]",
+             "visible": True, "clickable": False},
+        ]
+        def pixel(x, y):
+            dx = x - 540
+            dy = y - 1200
+            d2 = dx * dx + dy * dy
+            if 1600 <= d2 < 2304:
+                if d2 < 1800:
+                    return (40, 120, 220, 255)
+                if d2 < 2050:
+                    return (80, 160, 240, 255)
+                return (200, 220, 255, 255)
+            return (255, 255, 255, 255)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "spinner.png"
+            write_pixels_png(path, 1080, 2400, pixel)
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertEqual((result[0], result[1]), ("degraded", "BLANK_WEBVIEW"))
+
+    def test_painted_webview_with_native_overlay_passes(self):
+        nodes = [
+            {"class": "android.webkit.WebView", "bounds": "[0,0][300,400]",
+             "visible": True, "text": ""},
+            {"class": "android.widget.ProgressBar", "bounds": "[220,20][280,80]",
+             "visible": True, "clickable": False},
+        ]
+        def pixel(x, y):
+            if 220 <= x < 280 and 20 <= y < 80:
+                return (40, 120, 220, 255)
+            if 20 <= x < 80:
+                return (220, 40, 40, 255)
+            if 80 <= x < 140:
+                return (40, 180, 40, 255)
+            if 140 <= x < 200:
+                return (40, 40, 220, 255)
+            return (255, 255, 255, 255)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "overlay-painted.png"
+            write_pixels_png(path, 300, 400, pixel)
+            self.assertIsNone(mod.blank_webview_outcome(nodes, path))
+
+    def test_fully_masked_webview_is_degraded(self):
+        nodes = [
+            {"class": "android.webkit.WebView", "bounds": "[0,0][300,400]",
+             "visible": True, "text": ""},
+            {"class": "android.widget.FrameLayout", "bounds": "[0,0][300,400]",
+             "visible": True, "clickable": False},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "covered.png"
+            write_three_band_png(path, 300, 400, rect=(0, 0, 300, 400))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertEqual((result[0], result[1]), ("degraded", "BLANK_WEBVIEW"))
+        self.assertIn("no unoccluded", result[2])
+
+    def test_native_overlay_does_not_make_blank_webview_painted(self):
+        nodes = [
+            {"class": "android.webkit.WebView", "bounds": "[0,0][300,400]",
+             "visible": True, "text": ""},
+            {"class": "android.widget.ProgressBar", "bounds": "[100,100][180,180]",
+             "visible": True, "clickable": False},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "overlay-blank.png"
+            write_three_band_png(path, 300, 400, rect=(100, 100, 180, 180))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertEqual((result[0], result[1]), ("degraded", "BLANK_WEBVIEW"))
+
     def _two_tap_flow(self, final_result):
         calls = []
         node = {"class": "android.widget.Button", "text": "Start",

@@ -205,3 +205,69 @@ Full compat set (`python3 tools/compat/run-app-set.py --acos .cache/target/debug
 | NewPipe 0.29.3 | Classic XML/Kotlin | works | - | launched, tree 6 nodes, 2 tap(s) OK |
 | Aves 1.15.14 | Flutter | works | - | launched, tree 13 nodes, 2 tap(s) OK |
 | FluffyChat 2.11.6 | Flutter | works | - | launched, tree 7 nodes, 2 tap(s) OK |
+
+## Review fix round 3
+
+| Item | Result |
+|---|---|
+| Opus N1 compat spinner false pass | Fixed in `tools/compat/run-app-set.py`: `uniform_regions` now subtracts visible, non-occluded non-WebView nodes (descendants, later siblings, overlays) that appear after the WebView in flattened preorder; `pixel_region_stats` subtracts row intervals, `None` stats are skipped, and masked-out regions contribute no sample. New tests cover spinner negative (`BLANK_WEBVIEW`), masking positive and negative. Threshold distinct colours: WebView >= 3, text >= 2. |
+| Opus N2 / Neon SF-1 `remove_task` cross-task `RESULT_CANCELED` | Fixed in `crates/acos-services/src/atms.rs`: cross-task caller links are filtered to live (`!finished`, lifecycle != Destroyed); the canceled result is folded into `deliver_result` only when `next == caller` and the caller's process is attached, otherwise dropped with `result_to` cleared; `tops` is never touched for background callers and destroyed callers are never resumed. Unit tests in `app_tasks.rs` cover background removal not touching tops/resumes and foreground removal giving exactly one resume with result before `onResume`. |
+| Neon SF-2 / Opus N3 popup pump stall + fixed `about:blank` delay | Fixed in `crates/acos-webview/src/view.rs`, `broker.rs`, `server.rs`: `PopupCorrelator` pairs `__acos_popup__` (from `Page.windowOpen`) and pending popup intent via non-blocking `VecDeque`s with a 500 ms deadline in `pump_once`, preserving user-gesture; resolved `opened_url` is passed to broker adoption. `view.create` adoption first does non-blocking `wait_for(is_document_pause, ZERO)` and only waits up to 1000 ms when the popup URL is not blank/empty; `about:blank` popups adopt without the fixed wait. Heavy tests: `about_blank_popup_adopts_without_the_fixed_wait` (< 500 ms) and adopted-popup navigation. |
+| Neon SF-3 zoom setters | Fixed in `view.rs` (server `apply_settings` collects a tentative zoom pair and validates the final combined state via `resolve_zoom_settings`) and `WebViewChromiumCore.java` (`applyZoomSettings()` sends both keys in one `applySettings(JSONObject)` call). Scenario `webview-zoom.yaml` now asserts the reverse setter order; heavy test `zoom_pair_is_validated_by_final_state_regardless_of_key_order`; unit tests in `view.rs`. |
+| Neon SF-4 / Opus N4 adopted popup settings | Fixed in `WebViewChromiumCore.java` and `server.rs`: provider sends `pendingSettings()` JSON only when `mAdoptTargetId != null`; `sCores.put` moved before `view.create` (rolled back with `sCores.remove` on failure); server `apply_create_settings` runs before `finish_deferred_init`, pump and navigation. POST body and `Referer` loss on adoption are documented as a limitation in `docs/AGENT_GUIDE.md`. Heavy test `adopted_popup_applies_child_settings_before_first_navigation`. |
+
+### Threshold choice (N1)
+
+The sparse full-screen WebView note case has 600 non-dominant pixels in a 120000 px viewport (0.5%). The 1% WebView threshold conflicts with keeping that case non-blank, so the thresholds are:
+
+- **Large WebView** (both width and height >= 200): non-dominant fraction >= 0.005 (0.5%) is required (no ink floor); a single-colour WebView with a thin border stays blank.
+- **Small WebView** (either side < 200): non-dominant fraction >= 0.01 or >= 400 ink pixels.
+- **Text nodes**: non-dominant fraction >= 0.01 or >= 32 ink pixels.
+- Masked/occluded/WebView-overlapping regions are excluded from stats; a WebView with no measurable masked region is skipped, and `checked` counts only unoccluded measured WebViews.
+
+### Verification
+
+| Command | Result |
+|---|---|
+| `python3 tools/compat/test_run_app_set.py` | **32 tests OK** |
+| `cargo test -p acos-services --no-fail-fast` | **1159 passed, 1 failed, 2 ignored**; only failure is the known `apk_facts_cache` `cache_matches_fresh_reads_and_invalidates_on_change` (missing local file); `app_tasks` 11 tests pass |
+| `ACOS_WEBVIEW_TEST=1 cargo test -p acos-webview` (isolated broker, all targets) | **99 passed, 0 failed** across targets (`broker` build filtered line included in totals) |
+| `ACOS_ALLOW_ART_SKIP=1 cargo test -p acos-cli` | **574 passed, 0 failed, 30 ignored** across 38 targets |
+| `python3 tools/build/gen-webview-provider.py --check` | exit 0 |
+| `cargo test -p acos-mcp --test docs --test guide --test documentation_args` | **19 passed, 0 failed** (docs 1, documentation_args 4, guide 14) |
+| `cargo test -p acos-services --test modules_doc` | **2 passed, 0 failed** |
+| `tools/verify/check-layout.sh` | `check-layout: ok` |
+
+ART scenarios (under `tools/art-runtime/run-exclusive.sh --task fix3-webview-scenarios -- tools/guard/guarded.sh --mem 12G --time 580 -- ...`, isolated sockets):
+
+| Set | Result |
+|---|---|
+| `scenarios/webview*.yaml` (17) | all pass (`rc=0`, `verify: pass`) |
+| `scenarios/negative/webview*.yaml` (16) | all fail as expected (`rc=1`): `settings-reject`, `zoom-builtin-reject`, `zoom-controls-reject` = `verify: crash` (`APP_CRASHED`), remaining 13 = `verify: fail` |
+| `scenarios/w3-remove-task-second-task.yaml` | pass, 5 steps |
+| `scenarios/negative/w3-remove-task-second-task-lower.yaml` | fail as expected, `ASSERTION_FAILED` |
+| `scenarios/w2-compat-probe.yaml` | pass, 13 steps |
+
+Joplin lead repro under ART (`.cache/joplin-lead-fix3/`, isolated broker):
+
+- Visually inspected `b.png`: rendered note body ("Welcome to Joplin" / "Joplin is a free, open source note taking ...") is present.
+- PNG 1080x2400, `frame_seq` 62; body rect `y=390..2400` has **740,821 non-white pixels** (any channel != 255) and **596,815 ink pixels** (min channel < 245); accessibility tree contains body text.
+
+Full 10-app compat set (command below, under `tools/art-runtime/run-exclusive.sh --task fix3-compat-full3 -- tools/guard/guarded.sh --mem 12G --time 580 -- ...`; no `--only`):
+
+`python3 tools/compat/run-app-set.py --acos .cache/target/debug/acos --apk-dir /home/Qui/Projects/acos/.cache/compat-apks`
+
+| App | Framework | Result | First failure code | Cause |
+|---|---|---|---|---|
+| Gaten dev-f52df4f (control) | React Native | works | - | launched, tree 29 nodes, 2 tap(s) OK |
+| Jerboa 0.0.88 | Jetpack Compose | works | - | launched, tree 18 nodes, 2 tap(s) OK |
+| Joplin 3.7.14 | React Native | works | - | launched, tree 31 nodes, 2 tap(s) OK |
+| Breezy Weather 6.2.2 | Jetpack Compose | works | - | launched, tree 20 nodes, 2 tap(s) OK |
+| Material Files 1.7.5 | Classic XML/Kotlin | works | - | launched, tree 6 nodes, 2 tap(s) OK |
+| Tusky 33.1 | Classic XML/Kotlin | works | - | launched, tree 6 nodes, 2 tap(s) OK |
+| Fossify Gallery 1.14.3 | Classic XML/Kotlin (Glide) | works | - | launched, tree 7 nodes, 2 tap(s) OK |
+| NewPipe 0.29.3 | Classic XML/Kotlin | works | - | launched, tree 6 nodes, 2 tap(s) OK |
+| Aves 1.15.14 | Flutter | works | - | launched, tree 13 nodes, 2 tap(s) OK |
+| FluffyChat 2.11.6 | Flutter | works | - | launched, tree 7 nodes, 2 tap(s) OK |
+
+An earlier full run (`fix3-compat-full`) transiently reported Joplin `crash` with `PLACEHOLDER_CONTENT`; isolated `--only Joplin` and subsequent full runs (`fix3-compat-full2`, `fix3-compat-full3`) all returned `works`, matching the Joplin pixel/tree evidence above.
