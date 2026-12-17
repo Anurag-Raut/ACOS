@@ -264,17 +264,32 @@ class WarmSampler(threading.Thread):
             return set()
         return descendants(self.exclude_root, self.proc_root)
 
-    PRODUCT_NAME_PREFIXES = ("acos", "dalvikvm", "bwrap", "pasta", "chrome", "app_process")
+    PRODUCT_EXE_PREFIXES = ("acos", "dalvikvm", "bwrap", "pasta", "chrome", "app_process")
+
+    def _process_exe(self, pid):
+        try:
+            exe = os.readlink(self.proc_root / str(pid) / "exe")
+        except OSError:
+            return ""
+        if exe.endswith(" (deleted)"):
+            exe = exe[: -len(" (deleted)")]
+        return exe
 
     def _is_product_process(self, pid):
-        """True when the process is an ACOS, sandbox or guest binary, even if it left the serve tree."""
+        exe = self._process_exe(pid)
+        if exe and Path(exe).name.startswith(self.PRODUCT_EXE_PREFIXES):
+            return True
         try:
-            for line in (self.proc_root / str(pid) / "status").read_text().splitlines():
-                if line.startswith("Name:"):
-                    return line.split(None, 1)[1].strip().startswith(self.PRODUCT_NAME_PREFIXES)
-        except (OSError, IndexError):
+            cg = benchlib.cgroup_path(pid, proc_root=self.proc_root,
+                                      cgroup_root=self.cgroup_root)
+        except (OSError, ValueError):
             return False
-        return False
+        if cg is None:
+            return False
+        try:
+            return Path(cg) != self.job and Path(cg) not in set(self.extras)
+        except (TypeError, ValueError):
+            return False
 
     def discover_harness(self):
         if self.exclude_root is None:

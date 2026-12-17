@@ -1047,24 +1047,27 @@ impl EngineBackend {
     fn resolve_input_tree(&mut self) -> Result<UiTree, BackendError> {
         match self {
             EngineBackend::Native(_) => unreachable!("native path forwards input"),
-            EngineBackend::Session { session, .. } => match session.fresh_input_tree() {
-                Ok(tree) => Ok(tree),
-                Err(error)
-                    if session.input_settle_mode() != "content" && is_no_fresh_tree(&error) =>
-                {
-                    let started = std::time::Instant::now();
-                    match session.bound_tree() {
-                        Some(tree) => {
-                            session.record_bound_resolution(
-                                started.elapsed().as_millis() as u64,
-                            );
-                            Ok(tree)
+            EngineBackend::Session { session, .. } => {
+                let started = std::time::Instant::now();
+                match session.fresh_input_tree() {
+                    Ok(tree) => Ok(tree),
+                    Err(error)
+                        if session.input_settle_mode() != "content"
+                            && is_no_fresh_tree(&error) =>
+                    {
+                        match session.bound_tree() {
+                            Some(tree) => {
+                                session.record_bound_resolution(
+                                    started.elapsed().as_millis() as u64,
+                                );
+                                Ok(tree)
+                            }
+                            None => session.tree(),
                         }
-                        None => session.tree(),
                     }
+                    Err(error) => Err(error),
                 }
-                Err(error) => Err(error),
-            },
+            }
         }
     }
 

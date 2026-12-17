@@ -482,6 +482,22 @@ fn apply_malloc_controls() {
     }
 }
 
+pub const ZYGOTE_NETWORK_REFUSAL_MESSAGE: &str =
+    "`network: real` is not supported under the persistent Host Zygote (`ACOS_ART_ZYGOTE=on`); run without the zygote";
+
+pub fn zygote_network_refusal(zygote_seam: bool, network_enabled: bool) -> bool {
+    zygote_seam && network_enabled
+}
+
+/// True when the session asks for a real network: the `network` module is
+/// attached `real`, or the standalone spike override is set.
+fn network_real_requested(specs: &[acos_services::module::ModuleSpec]) -> bool {
+    specs.iter().any(|spec| {
+        spec.id == acos_services::modules::network::MODULE_ID
+            && spec.profile == acos_services::module::Profile::Real
+    }) || acos_services::network::spike_override()
+}
+
 /// Run the real `ActivityThread.main`-style startup until `Application.onCreate`.
 pub fn launch(root: &ArtRoot, opts: &LaunchOpts) -> Result<LaunchResult> {
     // W7: the in-process peer's `WmsState` is built from this process's env, so
@@ -1773,6 +1789,7 @@ pub(crate) fn launch_session(
     };
     let ui_mode = acos_services::declared::ui_mode_for_night_mode(night_mode);
     let session_dir: Option<PathBuf> = std::env::var_os("ACOS_ZYGOTE_SESSION").map(PathBuf::from);
+    let zygote_app: Option<PathBuf> = std::env::var_os("ACOS_ZYGOTE_APP").map(PathBuf::from);
     // ZPROD3b: the demand-probe channel of a zygote child. The keeper's stdin
     // is `/dev/null` (`PersistentZygote::start`), so a `PROBE` wake written to
     // this launcher's stub stdin could never reach the forked app: measured as
@@ -1902,6 +1919,25 @@ pub(crate) fn launch_session(
                 "package": missing.app,
                 "missing_apk": missing.path.display().to_string(),
                 "staging": missing.staging,
+            }));
+        }
+        return Ok(result);
+    }
+    if zygote_network_refusal(
+        session_dir.is_some() || zygote_app.is_some(),
+        network_real_requested(&module_specs),
+    ) {
+        let result = unsupported_configuration_result(opts, &package);
+        write_session_exit(&out, &result, None, None, None, None);
+        if std::env::var_os("ACOSLAUNCH_INTERACTIVE").is_some() {
+            protocol_write(&serde_json::json!({
+                "ok": false,
+                "cmd": "ready",
+                "code": "UNSUPPORTED_CONFIGURATION",
+                "retryable": false,
+                "error": ZYGOTE_NETWORK_REFUSAL_MESSAGE,
+                "network": "real",
+                "zygote": true,
             }));
         }
         return Ok(result);
@@ -2785,7 +2821,6 @@ pub(crate) fn launch_session(
     // `LaunchMain.main` with the argv built here. Unset => this function's argv,
     // class path and sandbox are exactly what they were before this seam.
     // See results/art-runtime/Z3.md.
-    let zygote_app: Option<PathBuf> = std::env::var_os("ACOS_ZYGOTE_APP").map(PathBuf::from);
     // H13/B3: the boot-image source is resolved before the sandbox is wired so
     // a bad knob fails the launch instead of silently running another image.
     // H13b: the default (`shared-fixed`) is served from a content-addressed
@@ -5339,6 +5374,48 @@ fn system_apk_missing_result(
             "missing_apk": missing.path.display().to_string(),
             "staging": missing.staging,
         })),
+        marker: None,
+    }
+}
+
+fn unsupported_configuration_result(opts: &LaunchOpts, package: &str) -> LaunchResult {
+    LaunchResult {
+        outcome: Outcome::Unsupported,
+        code: Some("UNSUPPORTED_CONFIGURATION".to_string()),
+        boot_image: None,
+        apk: opts.apk.display().to_string(),
+        package: package.to_string(),
+        until: opts.until.clone(),
+        application_created: false,
+        activity_launched: false,
+        guest_exit: None,
+        guest_signal: None,
+        wall_ms: 0,
+        activity: None,
+        activity_target: None,
+        timeout_ms: None,
+        application_marker: None,
+        activity_marker: None,
+        looper_trace: Vec::new(),
+        bind_application: BindDelivery {
+            request_bytes: None,
+            delivered: false,
+            app_thread_wire: None,
+            code: acos_binder_peer::peer::BIND_APPLICATION_CODE,
+        },
+        service_calls: Vec::new(),
+        unsupported: Vec::new(),
+        stdout: String::new(),
+        stderr: String::new(),
+        logs: Vec::new(),
+        heap: Some(crate::props::effective_heap_json()),
+        extra_packages: None,
+        processes: None,
+        notes: vec![format!(
+            "UNSUPPORTED_CONFIGURATION: {ZYGOTE_NETWORK_REFUSAL_MESSAGE}"
+        )],
+        abi: None,
+        system_apk: None,
         marker: None,
     }
 }
@@ -14748,10 +14825,7 @@ fn bind_guest_seccomp(
     zygote_app: Option<&Path>,
 ) {
     sb.ro_bind(&root.data.join("seccomp"), "/data/seccomp");
-    let allow_inet = match zygote_app {
-        Some(_) => crate::spike_net::enabled(),
-        None => primary_internet,
-    };
+    let allow_inet = zygote_app.is_none() && primary_internet;
     if allow_inet {
         sb.ro_bind(
             &root.data.join("seccomp").join(crate::seccomp::GUEST_BLOB_INET_HOST),

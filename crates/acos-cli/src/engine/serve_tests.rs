@@ -903,7 +903,7 @@
             "next_cursor": null,
             "windows": [],
             "nodes": nodes,
-            "note": "compact view: visible text/content_desc nodes in reading order; full tree: /run/user/1000/acos/art-sessions/s_budget-0123456789abcdef/tree/1.json"
+            "note": "compact view: visible text/content_desc and interactive nodes in reading order; full tree: /run/user/1000/acos/art-sessions/s_budget-0123456789abcdef/tree/1.json"
         })
     }
 

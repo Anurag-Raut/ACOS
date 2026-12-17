@@ -38,7 +38,17 @@ marker = os.environ.get("FAKE_ART_MARKER")
 if marker:
     with open(marker, "w") as f:
         f.write("started")
-state = {"count": 0, "seq": 0}
+state = {"count": 0, "seq": 0, "probe": 0}
+
+def advance_probe(request):
+    floor = 0
+    if request:
+        try:
+            floor = int(request.get("min_probe_seq") or 0)
+        except (TypeError, ValueError):
+            floor = 0
+    state["probe"] = max(state["probe"] + 1, floor + 1)
+    return state["probe"]
 
 def png_for_frame():
     path = os.path.join(out, "frame_%d.png" % state["seq"])
@@ -60,10 +70,11 @@ def tree():
         ],
     }]}
 
-def frame(cmd, with_tree):
+def frame(cmd, with_tree, request=None):
     state["seq"] += 1
+    probe = advance_probe(request)
     path, md5 = png_for_frame()
-    reply = {"ok": True, "cmd": cmd, "frame_seq": state["seq"], "png": path, "md5": md5}
+    reply = {"ok": True, "cmd": cmd, "frame_seq": state["seq"], "probe_seq": probe, "png": path, "md5": md5}
     if with_tree:
         reply["tree"] = tree()
     return reply
@@ -101,6 +112,7 @@ for line in sys.stdin:
         if fault == "stale_tap":
             print(json.dumps({
                 "ok": True, "cmd": cmd, "frame_seq": state["seq"],
+                "probe_seq": advance_probe(request),
                 "png": os.path.join(out, "frame_%d.png" % state["seq"]),
                 "md5": hashlib.md5(PNG).hexdigest(), "tree": tree(),
                 "gesture": {"acks": [{"seq": 1, "handled": True}]},
@@ -108,12 +120,12 @@ for line in sys.stdin:
             continue
         if cmd == "tap":
             state["count"] += 1
-        reply = frame(cmd, True)
+        reply = frame(cmd, True, request)
         reply["gesture"] = {"acks": [{"seq": 1, "handled": True, "latency_us": 10}]}
     elif cmd == "tree":
-        reply = frame("tree", True)
+        reply = frame("tree", True, request)
     elif cmd == "screenshot":
-        reply = frame("screenshot", False)
+        reply = frame("screenshot", False, request)
     else:
         reply = {"ok": False, "cmd": cmd, "code": "BAD_CMD", "error": "unknown command"}
     print(json.dumps(reply), flush=True)
