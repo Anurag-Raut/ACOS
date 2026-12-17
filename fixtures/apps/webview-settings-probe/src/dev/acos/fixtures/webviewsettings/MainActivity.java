@@ -168,6 +168,11 @@ public class MainActivity extends Activity {
                 s.setBuiltInZoomControls(true);
                 append("zoom both: builtIn=" + s.getBuiltInZoomControls()
                         + " display=" + s.getDisplayZoomControls());
+                wv.measure(
+                        android.view.View.MeasureSpec.makeMeasureSpec(900, android.view.View.MeasureSpec.EXACTLY),
+                        android.view.View.MeasureSpec.makeMeasureSpec(560, android.view.View.MeasureSpec.EXACTLY));
+                wv.layout(0, 0, 900, 560);
+                append("zoom layout between setters=ok");
                 boolean refused = false;
                 String refusal = "";
                 try {

@@ -406,10 +406,10 @@ fn intercept_urls(guest: &WireGuest) -> Vec<String> {
 }
 
 #[test]
-fn file_iframe_img_and_android_res_are_refused_and_continue_fails_closed() {
+fn file_iframe_img_load_and_script_reads_are_denied() {
     if acos_test_support::require_prereq(
         engine_test_enabled(),
-        "file_iframe_img_and_android_res_are_refused_and_continue_fails_closed",
+        "file_iframe_img_load_and_script_reads_are_denied",
         "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
     )
     .is_none()
@@ -428,7 +428,7 @@ fn file_iframe_img_and_android_res_are_refused_and_continue_fails_closed() {
         page,
         "text/html",
         &format!(
-            "<!doctype html><html><body><h1 id=h>file page</h1><iframe id=f src='{secret}'></iframe><img id=i src='{img}'><script src='{script}'></script><script>window.__f='pending';fetch('{img}').then(r=>r.text()).then(t=>window.__f='ok:'+t).catch(e=>window.__f='err');window.__x='pending';var x=new XMLHttpRequest();x.open('GET','{img}');x.onload=function(){{window.__x='ok:'+x.responseText}};x.onerror=function(){{window.__x='err'}};x.send();</script></body></html>"
+            "<!doctype html><html><body><h1 id=h>file page</h1><iframe id=f src='{secret}' onload=\"window.__fl='loaded'\"></iframe><img id=i src='{img}'><script src='{script}'></script><script>window.__f='pending';fetch('{img}').then(r=>r.text()).then(t=>window.__f='ok:'+t).catch(e=>window.__f='err');window.__x='pending';var x=new XMLHttpRequest();x.open('GET','{img}');x.onload=function(){{window.__x='ok:'+x.responseText}};x.onerror=function(){{window.__x='err'}};x.send();</script></body></html>"
         ),
         json!({}),
     );
@@ -475,11 +475,18 @@ fn file_iframe_img_and_android_res_are_refused_and_continue_fails_closed() {
     wait_eval_contains(&guest, 1, "String(window.__ran === true)", "true");
     wait_eval_contains(&guest, 1, "String(window.__f)", "err");
     wait_eval_contains(&guest, 1, "String(window.__x)", "err");
+    wait_eval_contains(&guest, 1, "String(window.__fl)", "loaded");
+    wait_eval_contains(
+        &guest,
+        1,
+        "String((function(){var f=document.getElementById('f');return f&&f.contentWindow?String(f.contentDocument===null):'missing'})())",
+        "true",
+    );
     let seen = intercept_urls(&guest);
     assert!(seen.contains(&page.to_string()), "{seen:?}");
     assert!(seen.contains(&script.to_string()), "{seen:?}");
-    assert!(!seen.contains(&secret.to_string()), "file iframe reached guest: {seen:?}");
-    assert!(!seen.contains(&img.to_string()), "file image reached guest: {seen:?}");
+    assert!(seen.contains(&secret.to_string()), "file iframe must load: {seen:?}");
+    assert!(seen.contains(&img.to_string()), "file image must load: {seen:?}");
 
     let reply = guest
         .call(
@@ -539,6 +546,154 @@ fn file_iframe_img_and_android_res_are_refused_and_continue_fails_closed() {
     assert!(err.to_string().contains("ERR_ACCESS_DENIED"), "{err}");
     assert!(!intercept_urls(&guest).contains(&res.to_string()));
 
+    teardown(root, guest, g);
+}
+
+#[test]
+fn file_fetch_shim_uses_native_xhr_and_keeps_request_body() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "file_fetch_shim_uses_native_xhr_and_keeps_request_body",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("file-shim");
+    let page = "file:///data/user/0/app/files/shim.html";
+    let data = "file:///data/user/0/app/files/shim.txt";
+    fulfill_file(
+        &guest,
+        page,
+        "text/html",
+        "<!doctype html><html><body><div id=r>pending</div><script>window.__res='pending';var seen=null;var os=XMLHttpRequest.prototype.send;XMLHttpRequest.prototype.send=function(b){seen=b;return os.call(this,b);};window.XMLHttpRequest=function(){throw new Error('wrapped');};window.__keys=Object.keys(window).indexOf('__acos_file_fetch');fetch(new Request('shim.txt',{method:'POST',body:'payload'})).then(function(r){return r.text();}).then(function(t){var n=seen&&typeof seen==='object'?(seen.byteLength!==undefined?seen.byteLength:seen.length):(seen?seen.length:-1);window.__res='ok:'+t+':len='+n+':keys='+window.__keys;}).catch(function(e){window.__res='err:'+e;});</script></body></html>",
+        json!({}),
+    );
+    fulfill_file(
+        &guest,
+        data,
+        "text/plain",
+        "allowed data",
+        json!({}),
+    );
+    guest
+        .call(
+            "view.settings",
+            json!({"view": 1, "settings": {
+                "allowFileAccess": true,
+                "allowFileAccessFromFileURLs": true,
+                "javascriptEnabled": true
+            }}),
+        )
+        .expect("allow file settings");
+    guest
+        .call("view.loadUrl", json!({"view": 1, "url": page}))
+        .expect("load shim page");
+    wait_eval_contains(&guest, 1, "String(window.__res)", "ok:allowed data:len=7:keys=-1");
+    teardown(root, guest, g);
+}
+
+#[test]
+fn file_popup_cannot_read_host_file_when_adopted_or_closed() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "file_popup_cannot_read_host_file_when_adopted_or_closed",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("file-popup");
+    let opener = "file:///data/user/0/app/files/popup-opener.html";
+    fulfill_file(
+        &guest,
+        opener,
+        "text/html",
+        "<!doctype html><html><body><h1 id=h>popup opener</h1></body></html>",
+        json!({}),
+    );
+    guest
+        .call(
+            "view.settings",
+            json!({"view": 1, "settings": {
+                "supportMultipleWindows": true,
+                "allowFileAccess": true,
+                "allowFileAccessFromFileURLs": false,
+                "javascriptEnabled": true
+            }}),
+        )
+        .expect("settings");
+    guest
+        .call("view.loadUrl", json!({"view": 1, "url": opener}))
+        .expect("load opener");
+    wait_eval_contains(
+        &guest,
+        1,
+        "document.getElementById('h') ? document.getElementById('h').textContent : ''",
+        "popup opener",
+    );
+    eval_view(&guest, 1, "String(window.open('file:///etc/hosts'))");
+    let event = guest
+        .wait_event("newWindow", Duration::from_secs(5))
+        .expect("newWindow for file popup");
+    let target = event["targetId"].as_str().expect("targetId").to_string();
+    let seen_before = intercept_urls(&guest);
+    assert!(
+        !seen_before.contains(&"file:///etc/hosts".to_string()),
+        "paused popup must not load before adoption: {seen_before:?}"
+    );
+    guest
+        .call(
+            "view.create",
+            json!({"view": 2, "width": 900, "height": 420, "density": 2.625, "targetId": target}),
+        )
+        .expect("adopt popup target");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let body = eval_view(&guest, 2, "document.body ? document.body.textContent : ''");
+        assert!(
+            !body.contains("localhost") && !body.contains("127.0.0.1"),
+            "popup leaked host /etc/hosts: {body:?}"
+        );
+        if intercept_urls(&guest).contains(&"file:///etc/hosts".to_string()) || Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        intercept_urls(&guest).contains(&"file:///etc/hosts".to_string()),
+        "adopted file popup request must be intercepted, not read from the host: {:?}",
+        intercept_urls(&guest)
+    );
+    let body = eval_view(&guest, 2, "document.body ? document.body.textContent : ''");
+    assert!(
+        !body.contains("localhost") && !body.contains("127.0.0.1"),
+        "popup leaked host /etc/hosts: {body:?}"
+    );
+
+    eval_view(&guest, 1, "String(window.open('file:///etc/hostname'))");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let second = loop {
+        if let Some(ev) = guest.events().into_iter().find(|e| {
+            e["event"] == json!("newWindow") && e["targetId"].as_str() != Some(target.as_str())
+        }) {
+            break ev;
+        }
+        assert!(Instant::now() < deadline, "newWindow for closed file popup");
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let second_target = second["targetId"].as_str().expect("targetId").to_string();
+    guest
+        .call("view.closeWindow", json!({"view": 1, "targetId": second_target}))
+        .expect("close file popup");
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(
+        !intercept_urls(&guest).contains(&"file:///etc/hostname".to_string()),
+        "closed paused popup must never load: {:?}",
+        intercept_urls(&guest)
+    );
     teardown(root, guest, g);
 }
 
