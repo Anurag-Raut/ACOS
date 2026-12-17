@@ -204,7 +204,6 @@ public final class WebViewChromiumCore {
     private volatile boolean mSupportZoom = true;
     private volatile boolean mBuiltInZoomControls;
     private volatile boolean mDisplayZoomControls = true;
-    private volatile boolean mDisplayZoomControlsExplicit;
     private volatile int mTextZoom = 100;
     private volatile String mStandardFontFamily;
     private volatile String mFixedFontFamily;
@@ -529,12 +528,11 @@ public final class WebViewChromiumCore {
         if (!mSupportZoom) {
             applySetting("supportZoom", Boolean.FALSE);
         }
-        applySetting("supportMultipleWindows", Boolean.valueOf(mSupportMultipleWindows));
+        applySetting("supportMultipleWindows", Boolean.TRUE);
         applySetting("mixedContentMode", Integer.valueOf(mMixedContentMode));
         applySetting("acceptThirdPartyCookies", Boolean.valueOf(acceptThirdPartyCookies()));
-        if (mBuiltInZoomControls) {
-            applySetting("builtInZoomControls", Boolean.TRUE);
-        }
+        applySetting("displayZoomControls", Boolean.valueOf(mDisplayZoomControls));
+        applySetting("builtInZoomControls", Boolean.valueOf(mBuiltInZoomControls));
         if (mTextZoom != 100) {
             applySetting("textZoom", Integer.valueOf(mTextZoom));
         }
@@ -834,6 +832,7 @@ public final class WebViewChromiumCore {
      * page's load waited out both timeouts and no frame ever reached C1).
      */
     void loadUrl(String url) {
+        requireHonourableZoom();
         if (!mCreated) {
             ensureCreated();
             if (!mCreated) {
@@ -875,6 +874,7 @@ public final class WebViewChromiumCore {
     }
 
     void loadData(String data, String mime, String encoding) {
+        requireHonourableZoom();
         if (!mCreated) {
             ensureCreated();
             if (!mCreated) {
@@ -916,6 +916,7 @@ public final class WebViewChromiumCore {
     }
 
     void loadDataWithBaseUrl(String baseUrl, String data, String mime, String encoding, String historyUrl) {
+        requireHonourableZoom();
         if (!mCreated) {
             ensureCreated();
             if (!mCreated) {
@@ -978,6 +979,7 @@ public final class WebViewChromiumCore {
     }
 
     void reload() {
+        requireHonourableZoom();
         call("view.reload");
     }
 
@@ -1163,17 +1165,7 @@ public final class WebViewChromiumCore {
 
     void setBuiltInZoomControls(boolean enable) {
         mBuiltInZoomControls = enable;
-        if (enable && mDisplayZoomControls) {
-            mUi.post(() -> {
-                if (mBuiltInZoomControls && mDisplayZoomControls) {
-                    throw new UnsupportedOperationException(
-                            "ACOS WebView provider: WebSettings.setBuiltInZoomControls(true) cannot be honoured: the engine has no on-screen zoom controls");
-                }
-            });
-        }
-        if (mCreated) {
-            applySetting("builtInZoomControls", Boolean.valueOf(enable));
-        }
+        applyZoomSettings();
     }
 
     boolean builtInZoomControls() {
@@ -1182,18 +1174,26 @@ public final class WebViewChromiumCore {
 
     void setDisplayZoomControls(boolean display) {
         mDisplayZoomControls = display;
-        mDisplayZoomControlsExplicit = display;
-        if (mCreated) {
-            applySetting("displayZoomControls", Boolean.valueOf(display));
-        }
+        applyZoomSettings();
     }
 
     boolean displayZoomControls() {
         return mDisplayZoomControls;
     }
 
-    boolean displayZoomControlsExplicit() {
-        return mDisplayZoomControlsExplicit;
+    private void applyZoomSettings() {
+        if (!mCreated || (mBuiltInZoomControls && mDisplayZoomControls)) {
+            return;
+        }
+        applySetting("displayZoomControls", Boolean.valueOf(mDisplayZoomControls));
+        applySetting("builtInZoomControls", Boolean.valueOf(mBuiltInZoomControls));
+    }
+
+    private void requireHonourableZoom() {
+        if (mBuiltInZoomControls && mDisplayZoomControls) {
+            throw new UnsupportedOperationException(
+                    "ACOS WebView provider: WebSettings.setBuiltInZoomControls(true) with setDisplayZoomControls(true) cannot be honoured: the engine has no on-screen zoom controls");
+        }
     }
 
     void setTextZoom(int zoom) {
@@ -1303,9 +1303,6 @@ public final class WebViewChromiumCore {
 
     void setSupportMultipleWindows(boolean enable) {
         mSupportMultipleWindows = enable;
-        if (mCreated) {
-            applySetting("supportMultipleWindows", Boolean.valueOf(enable));
-        }
     }
 
     boolean supportMultipleWindows() {
@@ -1407,11 +1404,59 @@ public final class WebViewChromiumCore {
         historyMove("forward");
     }
 
+    android.webkit.WebBackForwardList copyBackForwardList() {
+        if (!mCreated) {
+            return new AcosWebBackForwardList(Collections.emptyList(), -1);
+        }
+        JSONObject state = historyState();
+        if (state == null) {
+            throw new IllegalStateException(
+                    "ACOS WebView provider: copyBackForwardList could not read engine history");
+        }
+        JSONArray entries = state.optJSONArray("entries");
+        java.util.List<android.webkit.WebHistoryItem> items = new java.util.ArrayList<>();
+        if (entries != null) {
+            for (int i = 0; i < entries.length(); i++) {
+                JSONObject entry = entries.optJSONObject(i);
+                if (entry == null) {
+                    continue;
+                }
+                String entryUrl = entry.optString("url", "");
+                String entryTitle = entry.optString("title", "");
+                int entryId = entry.optInt("id", i);
+                items.add(new AcosWebBackForwardList.AcosWebHistoryItem(
+                        entryId, entryUrl, entryTitle));
+            }
+        }
+        int index = state.optInt("index", items.isEmpty() ? -1 : items.size() - 1);
+        if (index < -1 || index >= items.size()) {
+            index = items.isEmpty() ? -1 : items.size() - 1;
+        }
+        return new AcosWebBackForwardList(items, index);
+    }
+
     private void handleNewWindow(
             String targetId, String url, boolean isDialog, boolean isUserGesture) {
         WebView source = mWebView;
+        if (targetId == null || targetId.isEmpty() || !isUserGesture) {
+            closeWindow(targetId);
+            return;
+        }
+        if (!mSupportMultipleWindows) {
+            closeWindow(targetId);
+            if (url == null || url.isEmpty() || "about:blank".equals(url)) {
+                return;
+            }
+            WebViewClient webClient = mClient;
+            if (source != null && webClient != null
+                    && webClient.shouldOverrideUrlLoading(source, url)) {
+                return;
+            }
+            loadUrl(url);
+            return;
+        }
         WebChromeClient client = mChromeClient;
-        if (source == null || client == null || targetId == null || targetId.isEmpty()) {
+        if (source == null || client == null) {
             closeWindow(targetId);
             return;
         }

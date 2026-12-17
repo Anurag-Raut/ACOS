@@ -155,3 +155,45 @@ numeric pixel evidence.
   `scenarios/negative/webview-late-load-wrong.yaml`,
   `tools/compat/run-app-set.py`, `tools/compat/test_run_app_set.py`, and this
   report section.
+
+## Review fix C
+
+Branch `v091/fix-c` from `origin/release/0.9.1` (`b4577c649`). All checks below ran with the isolated broker env (`ACOS_SESSION_SOCKET=/run/user/1000/acos/fix-c-session.sock`, `ACOS_WEBVIEW_BROKER_SOCKET=/run/user/1000/acos-wv/fix-c.sock`, debug `acos-webview`/`acos-art`, provider APK `fixtures/build/apps/webview-provider.apk`, `ACOS_HOME=$PWD`) and the own broker PID `1188311` (killed when done).
+
+| Item | Change | Evidence |
+|---|---|---|
+| 1 | `setSupportMultipleWindows(false)` loads `window.open(url)` / `target=_blank` in the same WebView via `shouldOverrideUrlLoading` + `loadUrl`; `onCreateWindow` not called | `webview-windows-off` pass; negative `windows-off-wrong` fails `ASSERTION_FAILED` ("onCreateWindow call=1" not present; same view text + `overrides=1`) |
+| 2 | Zoom setters never throw (store values); single refusal point `requireHonourableZoom()` in `loadUrl`/`loadData`/`loadDataWithBaseURL`/`reload` throws synchronous `UnsupportedOperationException` when `builtIn && display`; provider computes/sends effective zoom state (display then builtIn) and forces broker `supportMultipleWindows=true` | `webview-zoom` pass; both negative twins fail expected `APP_CRASHED` via `loadUrl` -> `requireHonourableZoom`; Joplin works |
+| 3 | Implemented `copyBackForwardList()` with new `AcosWebBackForwardList`/`AcosWebHistoryItem` from engine `view.history` entries | `webview-history` pass (size/index/current identity/null bounds) |
+| 4 | Pinch fixture samples scale 10x/1s, reports `scale`, `max`, `increased`, `clamped`; positive requires 1.50..2.00 + `increased=true clamped=true`, negative requires `clamped=false` | positive 5/5 pass; negative fails `ASSERTION_FAILED` (`scale=2.00 max=2.00 increased=true clamped=true`) |
+| 5 | Documented `setAllowFileAccess` default (false for all targetSdk) and external/shared/OBB/outside-private-root refusals vs stock, plus `android_res` refusal and whole-file read limits | `docs/AGENT_GUIDE.md` WebView table |
+| 6 | No provider-injected `window.open` override exists; provider never sends broker `supportMultipleWindows=false` (always `true` at create), so broker's `POPUP_BLOCK_SOURCE` is not injected | code inspection; Fix B note below |
+
+### Fix B handoff notes
+
+- **Wire `supportMultipleWindows`:** provider always sends `supportMultipleWindows=true` in `view.create` and does not re-send on `setSupportMultipleWindows`; provider gates the resulting `newWindow` event (non-gesture closes target; `false` closes target, calls `shouldOverrideUrlLoading(source, url)`, else `loadUrl(url)`; `true` calls `onCreateWindow`). No broker wire change was needed. Raw broker wire `supportMultipleWindows=false` still injects `POPUP_BLOCK_SOURCE` in `crates/acos-webview/src/view.rs`; if direct wire `false` should behave like stock (emit `newWindow` instead of blocking `window.open`), broker should stop injecting that script and let target discovery emit the event. Since no override is provider-injected, item 6 needs no provider restore.
+- **Zoom default mismatch:** `EngineSettings::default().display_zoom_controls` in `crates/acos-webview/src/view.rs` is `false` while stock/provider default is `true`. The provider now fixes the effective state provider-side by explicitly sending `displayZoomControls` then `builtInZoomControls` at create and on valid changes; for direct wire calls Fix B should change the broker default to `true`.
+
+### Commands and results
+
+- Fixture build: `source tools/dev/agent-env.sh; export CARGO_TARGET_DIR=$PWD/.cache/target; unset TMPDIR; ACOS_APP_ONLY="webview-provider webview-probe webview-settings-probe" bash tools/build/build-apps.sh` -> provider 57747 B, webview-probe 21016 B, webview-settings-probe 24979 B.
+- Generator check: `python3 tools/build/gen-webview-provider.py --check` -> pass (no output).
+- All WebView scenarios (16 positive + 15 negative):
+  - 16/16 positive passed; 15/15 negative failed with expected code (12 `ASSERTION_FAILED`, 3 `APP_CRASHED`).
+  - `scenarios/webview-fair.yaml` timed out once on `tap: strict settle timed out (traversal)` during the sweep; reran twice, both `pass` (14 steps each).
+  - Targeted fixed scenarios: `webview-windows-off` pass (11 steps), `negative/webview-windows-off-wrong` fail `ASSERTION_FAILED`; `webview-windows` pass (11 steps); `webview-history` pass (5 steps); `webview-zoom` pass (9 steps); `negative/webview-zoom-builtin-reject` and `negative/webview-zoom-controls-reject` crash `APP_CRASHED` in `WebViewChromiumCore.requireHonourableZoom` via `WebViewChromium.loadUrl`; `webview-pinch-clamp` pass 5/5 runs (6 steps each); `negative/webview-pinch-clamp-over` fail `ASSERTION_FAILED` with `pinch result scale=2.00 max=2.00 increased=true clamped=true`.
+  - All runs via `tools/art-runtime/run-exclusive.sh --task fix-c -- tools/guard/guarded.sh --mem 12G --time 580 -- .cache/target/debug/acos verify <scenario> --artifacts /tmp/opencode/fix-c-... --overwrite`.
+- `ACOS_WEBVIEW_TEST=1 cargo test -p acos-webview` with isolated broker: pass, 0 failed (76 tests across binaries: lib 39, broker_build 1 + 6 env-filtered, broker 7, broker_scope 1, engine_bare 1, engine_gate 1, engine_session_end 1, engine_thread_independence 1, fair_pulls 2, gate_cost 1, gate_engine 1, gate_lazy 3, wv8_viewport 2, wv_provider 7, wv_settings 8).
+- Joplin repro (`.cache/fix-c-joplin/run.sh`, launch `net.cozic.joplin_2097823.apk`, tap `1. Welcome to Joplin!`, tap `No` on dialog, observe after 8 s): screenshot `.cache/fix-c-joplin/b.png` 1080x2400 inspected by eye shows `Welcome!`, `5. Joplin Privacy Policy`, heading `Joplin Privacy Policy`, body `The Joplin applications ...` and the feature table. Non-white pixels: whole image `1127923 / 2592000`; body area y=390..2400 `836414 / 2170800`; body text rect `[42,587][992,968]` `116768 / 361950`. Tree contains the same body text and `NoteBodyViewer.html` file load; guest log shows no zoom/window error.
+- Doc tests: `cargo test -p acos-mcp --test docs --test guide --test documentation_args` -> docs 1, documentation_args 4, guide 14 all pass; `cargo test -p acos-services --test modules_doc` -> 2 pass.
+- `tools/verify/check-layout.sh` -> `check-layout: ok`.
+
+### Changed files
+
+- `fixtures/apps/webview-provider/src/com/android/webview/chromium/WebViewChromiumCore.java`, `WebSettingsChromium.java` (generated), `WebViewChromium.java` (generated), new `AcosWebBackForwardList.java`
+- `tools/build/gen-webview-provider.py`
+- `fixtures/apps/webview-settings-probe/src/dev/acos/fixtures/webviewsettings/MainActivity.java`
+- `fixtures/apps/webview-probe/src/dev/acos/fixtures/webview/MainActivity.java`
+- `scenarios/webview-{windows-off,zoom,history,pinch-clamp}.yaml`
+- `scenarios/negative/webview-{windows-off-wrong,zoom-builtin-reject,zoom-controls-reject,pinch-clamp-over}.yaml`
+- `docs/AGENT_GUIDE.md`, `docs/internals/decisions.md`, and this report.

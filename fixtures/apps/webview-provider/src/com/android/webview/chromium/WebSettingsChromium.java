@@ -55,10 +55,6 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public void setBuiltInZoomControls(boolean p0) {
-        if (p0 && mCore.displayZoomControls() && mCore.displayZoomControlsExplicit()) {
-            throw new UnsupportedOperationException(
-                    "ACOS WebView provider: WebSettings.setBuiltInZoomControls(" + p0 + ") cannot be honoured: the engine has no on-screen zoom controls");
-        }
         mCore.setBuiltInZoomControls(p0);
     }
     @Override
@@ -67,10 +63,6 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public void setDisplayZoomControls(boolean p0) {
-        if (p0 && mCore.builtInZoomControls()) {
-            throw new UnsupportedOperationException(
-                    "ACOS WebView provider: WebSettings.setDisplayZoomControls(" + p0 + ") cannot be honoured: the engine has no on-screen zoom controls");
-        }
         mCore.setDisplayZoomControls(p0);
     }
     @Override

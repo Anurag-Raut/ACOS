@@ -86,8 +86,7 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public android.webkit.WebBackForwardList copyBackForwardList() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.copyBackForwardList()Landroid/webkit/WebBackForwardList;");
+        return mCore.copyBackForwardList();
     }
     @Override
     public android.print.PrintDocumentAdapter createPrintDocumentAdapter(java.lang.String p0) {

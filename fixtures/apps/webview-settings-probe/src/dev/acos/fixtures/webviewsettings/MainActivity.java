@@ -13,7 +13,9 @@ import android.view.ViewGroup;
 import android.webkit.CookieManager;
 import android.webkit.DownloadListener;
 import android.webkit.ValueCallback;
+import android.webkit.WebBackForwardList;
 import android.webkit.WebChromeClient;
+import android.webkit.WebHistoryItem;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -105,12 +107,15 @@ public class MainActivity extends Activity {
                     getIntent().getBooleanExtra("reject_zoom_builtin", false);
             trigger.setOnClickListener(v -> {
                 if (rejectZoomBuiltin) {
-                    bad.getSettings().setBuiltInZoomControls(true);
+                    WebSettings s = bad.getSettings();
+                    s.setBuiltInZoomControls(true);
+                    bad.loadUrl("data:text/html,<h1>refused</h1>");
                 } else if (rejectZoom) {
                     WebSettings s = bad.getSettings();
                     s.setDisplayZoomControls(false);
                     s.setBuiltInZoomControls(true);
                     s.setDisplayZoomControls(true);
+                    bad.loadUrl("data:text/html,<h1>refused</h1>");
                 } else {
                     bad.getSettings().setAllowContentAccess(true);
                 }
@@ -156,34 +161,30 @@ public class MainActivity extends Activity {
                 WebSettings s = wv.getSettings();
                 append("zoom defaults: builtIn=" + s.getBuiltInZoomControls()
                         + " display=" + s.getDisplayZoomControls());
+                s.setDisplayZoomControls(true);
+                append("zoom accepted displayWithBuiltInOff: builtIn="
+                        + s.getBuiltInZoomControls()
+                        + " display=" + s.getDisplayZoomControls());
+                s.setBuiltInZoomControls(true);
+                append("zoom both: builtIn=" + s.getBuiltInZoomControls()
+                        + " display=" + s.getDisplayZoomControls());
+                boolean refused = false;
+                String refusal = "";
                 try {
-                    s.setDisplayZoomControls(true);
-                    append("zoom accepted displayWithBuiltInOff: builtIn="
-                            + s.getBuiltInZoomControls()
-                            + " display=" + s.getDisplayZoomControls());
-                } catch (Throwable t) {
-                    append("zoom accept FAILED=" + t);
-                }
-                try {
-                    s.setBuiltInZoomControls(true);
-                    append("reject zoom builtin FAILED");
+                    wv.loadUrl("data:text/html,<h1>refused</h1>");
                 } catch (UnsupportedOperationException e) {
-                    append("reject zoom builtin=" + e.getMessage());
+                    refused = true;
+                    refusal = e.getMessage();
                 }
-                try {
-                    s.setDisplayZoomControls(false);
-                    s.setBuiltInZoomControls(true);
-                    s.setDisplayZoomControls(true);
-                    append("reject zoom display FAILED");
-                } catch (UnsupportedOperationException e) {
-                    append("reject zoom display=" + e.getMessage());
-                }
+                append("zoom refuse load=" + refused + " message=" + refusal);
                 s.setSupportZoom(true);
                 s.setDisplayZoomControls(false);
                 s.setBuiltInZoomControls(true);
                 append("zoom= supportZoom=" + s.supportZoom()
                         + " builtInZoomControls=" + s.getBuiltInZoomControls()
                         + " displayZoomControls=" + s.getDisplayZoomControls());
+                wv.loadUrl("data:text/html,<h1>zoom ok</h1>");
+                append("zoom load=ok");
             } catch (Throwable t) {
                 append("zoom error=" + t.getClass().getName() + ": " + t.getMessage());
             }
@@ -359,6 +360,11 @@ public class MainActivity extends Activity {
         return root;
     }
 
+    private static String dataUrl(String html) {
+        return "data:text/html;base64,"
+                + Base64.encodeToString(html.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+    }
+
     private void runWindows(boolean support, boolean rejectFirst) {
         LinearLayout root = armRoot();
         final SettingsWebView wv = new SettingsWebView(this);
@@ -367,10 +373,49 @@ public class MainActivity extends Activity {
         s.setJavaScriptEnabled(true);
         s.setSupportMultipleWindows(support);
         final int[] calls = {0};
+        final int[] overrides = {0};
+        final String page3 = dataUrl(
+                "<html><body style='font-size:20px'><h1 id=p>blank same view</h1></body></html>");
+        final String page2 = dataUrl(
+                "<html><body style='font-size:20px'><h1 id=p>same view page</h1>"
+                        + "<a id='b2' target='_blank' href='" + page3
+                        + "' style='display:block;font-size:20px'>open blank same</a>"
+                        + "</body></html>");
         append("windows ready support=" + support);
         if (!support) {
-            wv.setWebViewClient(new WebViewClient());
-        } else {
+            wv.setWebChromeClient(new WebChromeClient() {
+                @Override
+                public boolean onCreateWindow(
+                        WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
+                    calls[0]++;
+                    append("onCreateWindow call=" + calls[0]);
+                    return false;
+                }
+            });
+            wv.setWebViewClient(new WebViewClient() {
+                @Override
+                public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                    overrides[0]++;
+                    return false;
+                }
+
+                @Override
+                public void onPageFinished(WebView view, String url) {
+                    view.evaluateJavascript(
+                            "(function(){var p=document.getElementById('p');return p?p.textContent:'';})()",
+                            value -> append("same view text=" + value + " calls=" + calls[0]
+                                    + " overrides=" + overrides[0]));
+                }
+            });
+            String html = "<html><body style='font-size:20px'>"
+                    + "<button id='b1' onclick=\"window.open('" + page2
+                    + "')\">open js same</button>"
+                    + "<div id='r'>result</div></body></html>";
+            wv.runWhenSized(() -> wv.loadDataWithBaseURL(
+                    "https://example.test/", html, "text/html", "utf-8", "https://example.test/"));
+            return;
+        }
+        {
             wv.setWebChromeClient(new WebChromeClient() {
                 @Override
                 public boolean onCreateWindow(
@@ -698,6 +743,17 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static String historyUrlPrefix(WebHistoryItem item) {
+        if (item == null) {
+            return "null";
+        }
+        String url = item.getUrl();
+        if (url == null) {
+            return "null";
+        }
+        return url.startsWith("data:text/html") ? "data:text/html" : url;
+    }
+
     private void runHistory() {
         LinearLayout root = armRoot();
         final SettingsWebView wv = new SettingsWebView(this);
@@ -708,18 +764,36 @@ public class MainActivity extends Activity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 int n = ++loads[0];
+                WebBackForwardList list = view.copyBackForwardList();
+                boolean boundsNull = list.getItemAtIndex(-1) == null
+                        && list.getItemAtIndex(list.getSize()) == null;
                 if (n == 1) {
-                    append("history first canBack=" + view.canGoBack());
+                    append("history first canBack=" + view.canGoBack()
+                            + " list size=" + list.getSize()
+                            + " index=" + list.getCurrentIndex()
+                            + " current=" + historyUrlPrefix(list.getCurrentItem())
+                            + " currentEq=" + (list.getCurrentItem() == list.getItemAtIndex(0))
+                            + " boundsNull=" + boundsNull);
                     view.loadDataWithBaseURL("http://example.test/two",
                             "<html><body>second page</body></html>",
                             "text/html", "utf-8", "http://example.test/two");
                 } else if (n == 2) {
                     append("history second canBack=" + view.canGoBack()
-                            + " canForward=" + view.canGoForward());
+                            + " canForward=" + view.canGoForward()
+                            + " list size=" + list.getSize()
+                            + " index=" + list.getCurrentIndex()
+                            + " current=" + historyUrlPrefix(list.getCurrentItem())
+                            + " prevDiff=" + (list.getCurrentItem() != list.getItemAtIndex(0))
+                            + " boundsNull=" + boundsNull);
                     view.goBack();
                 } else {
                     append("history back canBack=" + view.canGoBack()
-                            + " canForward=" + view.canGoForward());
+                            + " canForward=" + view.canGoForward()
+                            + " list size=" + list.getSize()
+                            + " index=" + list.getCurrentIndex()
+                            + " current=" + historyUrlPrefix(list.getCurrentItem())
+                            + " forwardDiff=" + (list.getCurrentItem() != list.getItemAtIndex(1))
+                            + " boundsNull=" + boundsNull);
                 }
             }
         });

@@ -1,8 +1,9 @@
 version: 1
 name: webview-windows-off
 description: >-
-  With setSupportMultipleWindows(false), window.open creates no window and
-  returns null, and WebChromeClient.onCreateWindow is never called.
+  With setSupportMultipleWindows(false) (the stock default), window.open(url)
+  and target=_blank links navigate the same WebView in place through
+  shouldOverrideUrlLoading, and WebChromeClient.onCreateWindow is never called.
 app: fixtures/build/apps/webview-settings-probe.apk
 engine: native-preferred
 fallback: report-and-escalate
@@ -37,10 +38,26 @@ steps:
       text: {contains: "windows ready support=false"}
       timeout_ms: 12000
   - wait_for:
-      selector: {text: {exact: "open blocked"}}
+      selector: {text: {exact: "open js same"}}
       timeout_ms: 12000
-  - tap: {selector: {text: {exact: "open blocked"}}, settle: content, settle_timeout_ms: 8000, expect_change: false}
+  - tap: {selector: {text: {exact: "open js same"}}, settle: content, settle_timeout_ms: 12000}
   - assert_text:
-      selector: {text: {exact: "opened=no"}}
-      text: {contains: "opened=no"}
+      selector: {id: status}
+      text: {contains: 'same view text="same view page" calls=0 overrides=1'}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {text: {exact: "same view page"}}
+      text: {contains: "same view page"}
+      timeout_ms: 12000
+  - wait_for:
+      selector: {text: {exact: "open blank same"}}
+      timeout_ms: 12000
+  - tap: {selector: {text: {exact: "open blank same"}}, settle: content, settle_timeout_ms: 12000}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: 'same view text="blank same view" calls=0 overrides=2'}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {text: {exact: "blank same view"}}
+      text: {contains: "blank same view"}
       timeout_ms: 12000

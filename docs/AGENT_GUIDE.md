@@ -1873,15 +1873,16 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   `batterystats` is a tombstone. WebView zoom:
   `setSupportZoom`/`setBuiltInZoomControls` are honoured via CDP page-scale
   pinch clamped to the page's `minimum-scale`/`maximum-scale` and
-  `user-scalable=no`; the effective state
-  `builtInZoomControls && displayZoomControls` is refused with
-  `UnsupportedOperationException` (no on-screen zoom controls). `setDisplayZoomControls(true)`
-  with built-in controls off is accepted. `setBuiltInZoomControls(true)` while the default
-  `displayZoomControls=true` is accepted until the end of the current main-loop turn so the
-  stock sequence `setBuiltInZoomControls(true); setDisplayZoomControls(false)` succeeds; if both
-  remain on, it throws on that turn. An explicit `setDisplayZoomControls(true)` with built-in
-  controls on, or `setBuiltInZoomControls(true)` after an explicit `setDisplayZoomControls(true)`,
-  throws immediately.
+  `user-scalable=no`. `setBuiltInZoomControls` and `setDisplayZoomControls` store
+  their values and never throw, like stock. The effective state
+  `builtInZoomControls && displayZoomControls` is refused with a synchronous
+  `UnsupportedOperationException` from the page-load entry points
+  (`WebView.loadUrl`, `loadData`, `loadDataWithBaseURL`, `reload`), so the stock/React
+  Native sequence `setBuiltInZoomControls(true); setDisplayZoomControls(false)`
+  before a load works, and a caller's `try/catch` around the load sees the refusal.
+  `setDisplayZoomControls(true)` with built-in controls off is accepted (nothing can
+  show); changing settings to the conflicting state on an already-loaded WebView is
+  refused on the next load.
   A `real` module's declared system APK missing from
   the host refuses launch with `SYSTEM_APK_MISSING` naming the module, package,
   file and staging command. A module at `stub`/`scripted` is a documented
@@ -1942,13 +1943,13 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   | `setStandardFontFamily`, `setFixedFontFamily`, `setSansSerifFontFamily`, `setSerifFontFamily`, `setCursiveFontFamily`, `setFantasyFontFamily` | any string, once per WebView | `Page.setFontFamilies` (CDP permits one call per target; a later different value is rejected, the same value is accepted) |
   | `setDefaultFontSize`, `setDefaultFixedFontSize` | clamped 1..72 | `Page.setFontSizes` |
   | `setDomStorageEnabled` | any bool | per-view `Page.addScriptToEvaluateOnNewDocument` (`runImmediately: true`) overriding `localStorage`/`sessionStorage` getters to `null`; re-enabling removes the script (takes effect on the next navigation) |
-  | `setSupportMultipleWindows` | any bool | `view.settings` `supportMultipleWindows`: root CDP target discovery; with `true`, `window.open` / `target=_blank` reaches the provider as a popup target and the provider calls `WebChromeClient.onCreateWindow(view, isDialog, isUserGesture, resultMsg)` with a `WebViewTransport`. Returning `false` or setting no WebView closes the target (`NO_VIEW`); setting a WebView adopts the target into that view. With `false`, popups are closed before any event |
+  | `setSupportMultipleWindows` | any bool | `view.settings` `supportMultipleWindows`: with `true`, `window.open` / `target=_blank` reaches the provider as a popup target and the provider calls `WebChromeClient.onCreateWindow(view, isDialog, isUserGesture, resultMsg)` with a `WebViewTransport`. Returning `false` or setting no WebView closes the target (`NO_VIEW`); setting a WebView adopts the target into that view. With `false` (stock default), `window.open(url)` and `target=_blank` navigate the same WebView in place through `WebViewClient.shouldOverrideUrlLoading` and `onCreateWindow` is never called. Non-gesture popups are closed without navigation or callback (`setJavaScriptCanOpenWindowsAutomatically(true)` stays refused) |
   | `setMixedContentMode` | `ALWAYS_ALLOW` (0), `NEVER_ALLOW` (1), `COMPATIBILITY_MODE` (2) | default is `NEVER_ALLOW` (matching stock target >= 21). `0` allows insecure subresources; `1` blocks every insecure subresource of an `https`/loopback document in the Fetch intercept; `2` blocks active mixed content (everything except `Image`/`Media`). Top-level `http(s)` navigation is not a mixed-content subresource |
-  | `setAllowFileAccess` | any bool | default `false`. `true` serves canonical files under the app's own `data`/`files`/`cache` dirs through the provider intercept with the right MIME type and status 200; paths with `..` or NUL and symlink/canonical escapes are denied. `false` denies all non-asset `file://` (including `file://localhost/...`); `file:///android_asset/` is always served |
+  | `setAllowFileAccess` | any bool | default `false` for every app regardless of its `targetSdkVersion`; stock defaults to `true` when the app targets API 29 (Q) or below and `false` for API 30+ (R+). With `true`, ACOS serves canonical regular files only under the app's own `getDataDir()`, `getFilesDir()` and `getCacheDir()` through the provider intercept with the right MIME type and status 200; paths with `..` or NUL and symlink/canonical escapes are denied. It refuses with `net::ERR_ACCESS_DENIED` (the same error as `false`): `getExternalFilesDir()`/`getExternalCacheDir()`, `getObbDir()`, shared/external storage (`/sdcard`, `/storage`, `/mnt/...`) and every other path outside those three private roots — stock with `allowFileAccess=true` serves any file the app can read. `false` denies all non-asset `file://` (including `file://localhost/...`); `file:///android_asset/` is always served, while `file:///android_res/` is refused. Files are read whole without a size cap or `Range` support (a large file can hit the wire/frame limit) |
   | `setAllowFileAccessFromFileURLs` | any bool | default `false`. Controls `XHR`/`Fetch` from served file pages to `file://`: `false` denies them, `true` allows served app files and returns `access-control-allow-origin: *`. `<script src="file://...">` loads when `setAllowFileAccess(true)`, matching stock; universal file-origin access stays refused |
   | `setDownloadListener` | any listener | provider stores the `DownloadListener`; CDP `Browser.setDownloadBehavior` (`deny`) + `downloadWillBegin` send the broker's download event to the provider, which calls `onDownloadStart(url, userAgent, contentDisposition, mimeType, contentLength)` |
   | `CookieManager` (singleton) | `setAcceptCookie(true)`, `setAcceptThirdPartyCookies(view, bool)`, `setCookie`, `getCookie`, `removeAllCookies`, `removeAllCookie`, `removeSessionCookies`, `removeSessionCookie`, `removeExpiredCookie`, `hasCookies`, `flush` | mapped to the session's Chromium `BrowserContext` through `Storage.*Cookies` with the context id. `setAcceptThirdPartyCookies` defaults to `false` and is applied per view. `setAcceptCookie(false)` is refused (no global cookie-disable control). The context is ephemeral, so `flush()` is a no-op that reports `persisted: false, ephemeral: true` |
-  | `canGoBack`, `canGoForward`, `goBack`, `goForward`, `copyBackForwardList` | — | `view.history` wire op over CDP `Page.getNavigationHistory` / `navigateToHistoryEntry`; the initial `about:blank` entry is hidden when real history exists |
+  | `canGoBack`, `canGoForward`, `goBack`, `goForward`, `copyBackForwardList` | — | `view.history` wire op over CDP `Page.getNavigationHistory` / `navigateToHistoryEntry`; the initial `about:blank` entry is hidden when real history exists. `copyBackForwardList()` returns a read-only `WebBackForwardList` of the engine entries (URL, title, current index and item; out-of-range `getItemAtIndex` returns `null`; `getOriginalUrl` returns the entry URL and `getFavicon` returns `null`) |
   | `getProgress` | — | progress is `0` while loading and `100` after the engine reports `navigation.finished`; `loadUrl`/`loadData` before layout are queued until `view.create` (never `NO_VIEW`) |
   | `WebViewFactoryProvider.Statics` | — | `getDefaultUserAgent` returns the shared engine UA; `findAddress` returns `null`; `setWebContentsDebuggingEnabled` accepted; `clearClientCertPreferences` runs its callback; `parseFileChooserResult` uses stock intent parsing; safe-browsing `initSafeBrowsing`/`setSafeBrowsingWhitelist` answer `false`; `getSafeBrowsingPrivacyPolicyUrl` returns a non-null policy URL. `getWebViewClassLoader` returns the provider class loader, so `WebViewFeature.isFeatureSupported` answers `false` honestly |
 

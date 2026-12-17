@@ -2,7 +2,8 @@ version: 1
 name: webview-windows-off-wrong
 description: >-
   Negative twin for webview-windows-off: with supportMultipleWindows=false
-  there must be no onCreateWindow callback; expecting one fails the assertion.
+  the same-view navigation must not call onCreateWindow; expecting one fails
+  the assertion.
 app: fixtures/build/apps/webview-settings-probe.apk
 engine: native-preferred
 fallback: report-and-escalate
@@ -33,9 +34,9 @@ steps:
       selector: {id: status}
       timeout_ms: 8000
   - wait_for:
-      selector: {text: {exact: "open blocked"}}
+      selector: {text: {exact: "open js same"}}
       timeout_ms: 12000
-  - tap: {selector: {text: {exact: "open blocked"}}, settle: content, settle_timeout_ms: 8000, expect_change: false}
+  - tap: {selector: {text: {exact: "open js same"}}, settle: content, settle_timeout_ms: 12000}
   - assert_text:
       selector: {id: status}
       text: {contains: "onCreateWindow call=1"}
