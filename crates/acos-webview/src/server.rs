@@ -902,6 +902,9 @@ impl Conn {
                     .ok_or_else(|| {
                         Error::proto(crate::wire::code::INTERNAL, "no session; send hello first")
                     })?;
+                if op.starts_with("cookie.") {
+                    return self.handle_cookie_op(op, req, &session);
+                }
                 self.handle_view_op(op, req, &session)
             }
         }
@@ -924,7 +927,13 @@ impl Conn {
                     req["density"].as_f64().unwrap_or(0.0),
                 )?;
                 let url = req["url"].as_str().unwrap_or("about:blank").to_string();
-                let view = self.broker.create_view(session, view_id, vp, &url)?;
+                let adopted_target = req["targetId"].as_str().map(str::to_string);
+                let view = if let Some(target_id) = adopted_target.as_deref() {
+                    self.broker
+                        .create_view_from_target(session, view_id, vp, target_id)?
+                } else {
+                    self.broker.create_view(session, view_id, vp, &url)?
+                };
                 if let Some(ua) = req["userAgent"].as_str() {
                     view.set_user_agent(ua)?;
                 }
@@ -932,6 +941,9 @@ impl Conn {
                     view.apply_settings(&json!({"javascriptEnabled": enabled}))?;
                 }
                 self.spawn_pump(&view);
+                if adopted_target.is_some() {
+                    self.nudge_render(&view, "load");
+                }
                 Ok(Outcome::Value(json!({
                     "view": view_id,
                     "width": vp.width,
@@ -946,6 +958,18 @@ impl Conn {
             _ => {
                 let view = self.view(session, view_id)?;
                 match op {
+                    "view.closeWindow" => {
+                        let target_id = req["targetId"].as_str().ok_or_else(|| {
+                            Error::proto(code::BAD_REQUEST, "view.closeWindow needs targetId")
+                        })?;
+                        session.popups.lock().expect("popups").remove(target_id);
+                        self.broker.close_target(target_id)?;
+                        Ok(Outcome::Value(json!({
+                            "view": view_id,
+                            "targetId": target_id,
+                            "closed": true
+                        })))
+                    }
                     "view.setViewport" => {
                         let vp = Viewport::new(
                             req["width"].as_u64().unwrap_or(0) as u32,
@@ -1338,6 +1362,44 @@ impl Conn {
                                 .ok();
                         }
                     }
+                    crate::view::ViewEvent::NewWindow {
+                        target_id,
+                        url,
+                        is_dialog,
+                        is_user_gesture,
+                    } => {
+                        self.send_event(
+                            "newWindow",
+                            json!({
+                                "view": view.id,
+                                "targetId": target_id,
+                                "url": url,
+                                "isDialog": is_dialog,
+                                "isUserGesture": is_user_gesture
+                            }),
+                        );
+                    }
+                    crate::view::ViewEvent::DownloadBegin {
+                        url,
+                        suggested_filename,
+                    } => {
+                        let disposition = if suggested_filename.is_empty() {
+                            String::new()
+                        } else {
+                            format!("attachment; filename=\"{}\"", suggested_filename.replace('"', "\\\""))
+                        };
+                        self.send_event(
+                            "download.start",
+                            json!({
+                                "view": view.id,
+                                "url": url,
+                                "userAgent": view.user_agent_string(),
+                                "contentDisposition": disposition,
+                                "mimeType": mime_from_filename(&suggested_filename),
+                                "contentLength": -1
+                            }),
+                        );
+                    }
                     crate::view::ViewEvent::RequestPaused {
                         request_id,
                         url,
@@ -1346,6 +1408,10 @@ impl Conn {
                         headers,
                         is_asset,
                     } => {
+                        if view.mixed_content_blocked(&url) {
+                            let _ = view.fail_request(&request_id, "ERR_BLOCKED_BY_CLIENT");
+                            continue;
+                        }
                         if (url.starts_with("http://") || url.starts_with("https://"))
                             && view.blocks_network_loads()
                         {
@@ -1430,6 +1496,208 @@ impl Conn {
         }
     }
 
+    fn handle_cookie_op(
+        &self,
+        op: &str,
+        req: &Value,
+        session: &Arc<Session>,
+    ) -> Result<Outcome> {
+        use crate::wire::code;
+        let browser = self.broker.browser()?;
+        let ctx = session.context_id.clone();
+        match op {
+            "cookie.get" => {
+                let url = req["url"].as_str().ok_or_else(|| {
+                    Error::proto(code::BAD_REQUEST, "cookie.get needs url")
+                })?;
+                let Some((scheme, host, req_path)) = parse_cookie_url(url) else {
+                    return Ok(Outcome::Value(json!({"value": Value::Null})));
+                };
+                let res = browser.cdp.call(
+                    "Storage.getCookies",
+                    json!({"browserContextId": ctx}),
+                    None,
+                    browser.call_timeout,
+                )?;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0);
+                let mut parts = Vec::new();
+                for cookie in res["cookies"].as_array().cloned().unwrap_or_default() {
+                    if let Some(exp) = cookie["expires"].as_f64() {
+                        if exp >= 0.0 && exp < now {
+                            continue;
+                        }
+                    }
+                    if cookie["secure"].as_bool().unwrap_or(false) && scheme != "https" {
+                        continue;
+                    }
+                    let domain = cookie["domain"].as_str().unwrap_or("");
+                    if !cookie_domain_matches(&host, domain) {
+                        continue;
+                    }
+                    let cpath = cookie["path"].as_str().unwrap_or("/");
+                    if !cookie_path_matches(&req_path, cpath) {
+                        continue;
+                    }
+                    if let (Some(name), Some(value)) =
+                        (cookie["name"].as_str(), cookie["value"].as_str())
+                    {
+                        parts.push(format!("{name}={value}"));
+                    }
+                }
+                let value = if parts.is_empty() {
+                    Value::Null
+                } else {
+                    Value::String(parts.join("; "))
+                };
+                Ok(Outcome::Value(json!({"value": value})))
+            }
+            "cookie.set" => {
+                let url = req["url"].as_str().ok_or_else(|| {
+                    Error::proto(code::BAD_REQUEST, "cookie.set needs url")
+                })?;
+                let value = req["value"].as_str().ok_or_else(|| {
+                    Error::proto(code::BAD_REQUEST, "cookie.set needs value")
+                })?;
+                let cookie = parse_set_cookie(url, value)?;
+                browser.cdp.call(
+                    "Storage.setCookies",
+                    json!({"cookies": [cookie], "browserContextId": ctx}),
+                    None,
+                    browser.call_timeout,
+                )?;
+                Ok(Outcome::Value(json!({"ok": true})))
+            }
+            "cookie.removeAll" => {
+                browser.cdp.call(
+                    "Storage.clearCookies",
+                    json!({"browserContextId": ctx}),
+                    None,
+                    browser.call_timeout,
+                )?;
+                Ok(Outcome::Value(json!({"ok": true})))
+            }
+            "cookie.removeSession" | "cookie.removeExpired" => {
+                let res = browser.cdp.call(
+                    "Storage.getCookies",
+                    json!({"browserContextId": ctx}),
+                    None,
+                    browser.call_timeout,
+                )?;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0);
+                let cookies = res["cookies"].as_array().cloned().unwrap_or_default();
+                let remove_session = op == "cookie.removeSession";
+                let mut removed = 0usize;
+                for cookie in cookies {
+                    let session_cookie = cookie["session"].as_bool().unwrap_or(false)
+                        || !cookie["expires"].as_f64().map(|e| e >= 0.0).unwrap_or(false);
+                    let expired = cookie["expires"]
+                        .as_f64()
+                        .map(|e| e >= 0.0 && e < now)
+                        .unwrap_or(false);
+                    let matches = if remove_session { session_cookie } else { expired };
+                    if !matches {
+                        continue;
+                    }
+                    self.delete_cookie(&browser, session, &cookie)?;
+                    removed += 1;
+                }
+                Ok(Outcome::Value(json!({"ok": true, "removed": removed})))
+            }
+            "cookie.has" => {
+                let res = browser.cdp.call(
+                    "Storage.getCookies",
+                    json!({"browserContextId": ctx}),
+                    None,
+                    browser.call_timeout,
+                )?;
+                let count = res["cookies"]
+                    .as_array()
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                Ok(Outcome::Value(json!({"has": count > 0})))
+            }
+            "cookie.flush" => Ok(Outcome::Value(json!({
+                "persisted": false,
+                "ephemeral": true
+            }))),
+            _ => Err(Error::proto(
+                code::BAD_REQUEST,
+                format!("unknown cookie op {op}"),
+            )),
+        }
+    }
+
+    fn delete_cookie(
+        &self,
+        browser: &Arc<crate::broker::Browser>,
+        session: &Arc<Session>,
+        cookie: &Value,
+    ) -> Result<()> {
+        let existing_session = session
+            .views
+            .lock()
+            .expect("views")
+            .values()
+            .next()
+            .map(|v| v.cdp_session.clone());
+        let (cdp_session, temp_target) = match existing_session {
+            Some(s) => (s, None),
+            None => {
+                let target = browser.cdp.call(
+                    "Target.createTarget",
+                    json!({"url": "about:blank", "browserContextId": session.context_id}),
+                    None,
+                    browser.call_timeout,
+                )?;
+                let target_id = target["targetId"]
+                    .as_str()
+                    .ok_or_else(|| {
+                        Error::proto(crate::wire::code::INTERNAL, "deleteCookie: no targetId")
+                    })?
+                    .to_string();
+                let attached = browser.cdp.call(
+                    "Target.attachToTarget",
+                    json!({"targetId": target_id, "flatten": true}),
+                    None,
+                    browser.call_timeout,
+                )?;
+                let sid = attached["sessionId"]
+                    .as_str()
+                    .ok_or_else(|| {
+                        Error::proto(crate::wire::code::INTERNAL, "deleteCookie: no sessionId")
+                    })?
+                    .to_string();
+                (sid, Some(target_id))
+            }
+        };
+        let result = browser.cdp.call(
+            "Network.deleteCookies",
+            json!({
+                "name": cookie["name"],
+                "domain": cookie["domain"],
+                "path": cookie["path"]
+            }),
+            Some(&cdp_session),
+            browser.call_timeout,
+        );
+        if let Some(target_id) = temp_target {
+            let _ = browser.cdp.call(
+                "Target.closeTarget",
+                json!({"targetId": target_id}),
+                None,
+                Duration::from_secs(5),
+            );
+        }
+        result?;
+        Ok(())
+    }
+
     /// A request paused by `Fetch`: the guest serves `file:///android_asset` and
     /// `content://` (and `*` when interception is opted in), or lets it through.
     fn handle_intercept(
@@ -1483,6 +1751,139 @@ impl Conn {
                 let _ = view.continue_request(&request_id);
             }
         }
+    }
+}
+
+fn parse_cookie_url(url: &str) -> Option<(String, String, String)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let host = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let host = if host.starts_with('[') {
+        host.to_string()
+    } else {
+        host.split(':').next().unwrap_or(host).to_ascii_lowercase()
+    };
+    let path = path.split(['?', '#']).next().unwrap_or("/").to_string();
+    if host.is_empty() {
+        return None;
+    }
+    Some((scheme, host, path))
+}
+
+fn cookie_domain_matches(host: &str, domain: &str) -> bool {
+    let d = domain.trim_start_matches('.');
+    if d.is_empty() {
+        return false;
+    }
+    if host == d {
+        return true;
+    }
+    domain.starts_with('.') && host.ends_with(&format!(".{d}"))
+}
+
+fn cookie_path_matches(req_path: &str, cookie_path: &str) -> bool {
+    if req_path == cookie_path {
+        return true;
+    }
+    if !req_path.starts_with(cookie_path) {
+        return false;
+    }
+    cookie_path.ends_with('/')
+        || req_path.as_bytes().get(cookie_path.len()) == Some(&b'/')
+}
+
+fn parse_set_cookie(url: &str, value: &str) -> Result<Value> {
+    use crate::wire::code;
+    let mut parts = value.split(';');
+    let first = parts.next().unwrap_or("").trim();
+    let Some((name, val)) = first.split_once('=') else {
+        return Err(Error::proto(
+            code::BAD_REQUEST,
+            "cookie value must be name=value",
+        ));
+    };
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(Error::proto(code::BAD_REQUEST, "cookie name is empty"));
+    }
+    let mut cookie = json!({
+        "name": name,
+        "value": val.trim(),
+        "url": url
+    });
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    for part in parts {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (attr, v) = part.split_once('=').unwrap_or((part, ""));
+        let attr = attr.trim().to_ascii_lowercase();
+        let v = v.trim();
+        match attr.as_str() {
+            "path" if !v.is_empty() => {
+                cookie["path"] = json!(v);
+            }
+            "domain" if !v.is_empty() => {
+                cookie["domain"] = json!(v);
+            }
+            "secure" => {
+                cookie["secure"] = json!(true);
+            }
+            "httponly" => {
+                cookie["httpOnly"] = json!(true);
+            }
+            "max-age" => {
+                if let Ok(secs) = v.parse::<f64>() {
+                    cookie["expires"] = json!(now + secs);
+                }
+            }
+            "expires" => {
+                if let Ok(secs) = v.parse::<f64>() {
+                    cookie["expires"] = json!(secs);
+                }
+            }
+            "samesite" => {
+                let s = match v.to_ascii_lowercase().as_str() {
+                    "strict" => "Strict",
+                    "lax" => "Lax",
+                    "none" => "None",
+                    _ => continue,
+                };
+                cookie["sameSite"] = json!(s);
+            }
+            _ => {}
+        }
+    }
+    Ok(cookie)
+}
+
+fn mime_from_filename(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    let ext = lower.rsplit('.').next().unwrap_or("");
+    match ext {
+        "html" | "htm" => "text/html",
+        "txt" => "text/plain",
+        "json" => "application/json",
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
     }
 }
 

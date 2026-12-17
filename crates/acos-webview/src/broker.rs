@@ -316,6 +316,7 @@ pub struct Session {
     pub id: String,
     pub context_id: String,
     pub views: Mutex<HashMap<i64, Arc<View>>>,
+    pub popups: Mutex<HashMap<String, String>>,
     pub generation: u64,
     /// The broker generation in which the engine restarted under this session
     /// (0: never). Set by [`Session::drop_views`], read by [`Session::miss`].
@@ -383,6 +384,112 @@ impl Session {
     }
 }
 
+fn spawn_root_router(
+    browser: Arc<Browser>,
+    sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
+) {
+    std::thread::Builder::new()
+        .name("wv-root-events".into())
+        .spawn(move || loop {
+            if !browser.alive() {
+                break;
+            }
+            let queue = browser.cdp.queue("");
+            let Some(ev) = queue.wait_for(|_| true, Duration::from_millis(200)) else {
+                continue;
+            };
+            let method = ev.get("method").and_then(Value::as_str).unwrap_or("");
+            let p = ev.get("params").cloned().unwrap_or(Value::Null);
+            match method {
+                "Target.attachedToTarget" => {
+                    let info = &p["targetInfo"];
+                    if info["type"].as_str() != Some("page") {
+                        continue;
+                    }
+                    let Some(opener) = info["openerId"].as_str() else {
+                        continue;
+                    };
+                    let Some(target_id) = info["targetId"].as_str() else {
+                        continue;
+                    };
+                    let Some(child_session) = p["sessionId"].as_str() else {
+                        continue;
+                    };
+                    let action = {
+                        let guard = sessions.lock().expect("sessions");
+                        let mut found = None;
+                        for session in guard.values() {
+                            let views = session.views.lock().expect("views");
+                            if let Some(view) = views.values().find(|v| v.target_id == opener) {
+                                found = Some((Arc::clone(session), Arc::clone(view)));
+                                break;
+                            }
+                        }
+                        found
+                    };
+                    if let Some((session, view)) = action {
+                        if view.support_multiple_windows() {
+                            session
+                                .popups
+                                .lock()
+                                .expect("popups")
+                                .insert(target_id.to_string(), child_session.to_string());
+                            view.events.push(json!({
+                                "method": "__acos_popup__",
+                                "params": {
+                                    "targetId": target_id,
+                                    "url": info["url"].as_str().unwrap_or("")
+                                }
+                            }));
+                        } else {
+                            let _ = browser.cdp.call(
+                                "Target.closeTarget",
+                                json!({"targetId": target_id}),
+                                None,
+                                Duration::from_secs(5),
+                            );
+                            let _ = browser.cdp.call(
+                                "Target.detachFromTarget",
+                                json!({"sessionId": child_session}),
+                                None,
+                                Duration::from_secs(5),
+                            );
+                        }
+                    }
+                }
+                "Browser.downloadWillBegin" => {
+                    let frame_id = p["frameId"].as_str().unwrap_or("");
+                    let target_view = {
+                        let guard = sessions.lock().expect("sessions");
+                        let mut found = None;
+                        'search: for session in guard.values() {
+                            let views = session.views.lock().expect("views");
+                            for view in views.values() {
+                                if view.owns_frame(frame_id) {
+                                    found = Some(Arc::clone(view));
+                                    break 'search;
+                                }
+                            }
+                        }
+                        found
+                    };
+                    if let Some(view) = target_view {
+                        view.events.push(json!({
+                            "method": "__acos_download__",
+                            "params": {
+                                "url": p["url"].clone(),
+                                "suggestedFilename": p["suggestedFilename"].clone(),
+                                "guid": p["guid"].clone()
+                            }
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        })
+        .ok();
+}
+
 struct Inner {
     browser: Option<Arc<Browser>>,
     generation: u64,
@@ -402,7 +509,7 @@ pub enum Tick {
 pub struct Broker {
     cfg: BrokerConfig,
     inner: Mutex<Inner>,
-    sessions: Mutex<HashMap<String, Arc<Session>>>,
+    sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
     restarts: AtomicU32,
     open_views: AtomicUsize,
     stop: AtomicBool,
@@ -417,7 +524,7 @@ impl Broker {
                 generation: 0,
                 last_activity: Instant::now(),
             }),
-            sessions: Mutex::new(HashMap::new()),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
             restarts: AtomicU32::new(0),
             open_views: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
@@ -485,6 +592,8 @@ impl Broker {
         inner.generation = gen;
         inner.browser = Some(Arc::clone(&browser));
         inner.last_activity = Instant::now();
+        drop(inner);
+        spawn_root_router(Arc::clone(&browser), Arc::clone(&self.sessions));
         Ok(browser)
     }
 
@@ -558,8 +667,11 @@ impl Broker {
         }
         inner.generation += 1;
         let gen = inner.generation;
-        inner.browser = Some(Browser::spawn(&self.cfg, gen)?);
+        let browser = Browser::spawn(&self.cfg, gen)?;
+        inner.browser = Some(Arc::clone(&browser));
         inner.last_activity = Instant::now();
+        drop(inner);
+        spawn_root_router(browser, Arc::clone(&self.sessions));
         Ok(gen)
     }
 
@@ -581,10 +693,21 @@ impl Broker {
             return Ok(Arc::clone(s));
         }
         let context_id = browser.create_context()?;
+        let _ = browser.cdp.call(
+            "Browser.setDownloadBehavior",
+            json!({
+                "behavior": "deny",
+                "browserContextId": context_id,
+                "eventsEnabled": true
+            }),
+            None,
+            browser.call_timeout,
+        );
         let session = Arc::new(Session {
             id: id.to_string(),
             context_id,
             views: Mutex::new(HashMap::new()),
+            popups: Mutex::new(HashMap::new()),
             generation: browser.generation,
             restarted_generation: AtomicU64::new(0),
             created: Instant::now(),
@@ -647,6 +770,77 @@ impl Broker {
         self.sync_gate_views(&browser);
         self.touch();
         Ok(view)
+    }
+
+    pub fn create_view_from_target(
+        &self,
+        session: &Arc<Session>,
+        id: i64,
+        viewport: Viewport,
+        target_id: &str,
+    ) -> Result<Arc<View>> {
+        let browser = self.browser()?;
+        if browser.generation != session.generation {
+            return Err(Error::proto(
+                code::NO_VIEW,
+                "the engine restarted; the session's context is gone and the provider must \
+                 re-create its views",
+            ));
+        }
+        let child_session = session
+            .popups
+            .lock()
+            .expect("popups")
+            .remove(target_id)
+            .ok_or_else(|| {
+                Error::proto(
+                    code::NO_VIEW,
+                    format!("no pending window target {target_id}"),
+                )
+            })?;
+        let replaced = session.remove(id);
+        let existing = replaced.is_some();
+        if !existing && self.open_views() >= self.cfg.max_views {
+            session
+                .popups
+                .lock()
+                .expect("popups")
+                .insert(target_id.to_string(), child_session);
+            return Err(Error::proto(
+                code::INTERNAL,
+                format!("host view limit reached ({})", self.cfg.max_views),
+            ));
+        }
+        let view = View::create_from_target(
+            Arc::clone(&browser),
+            &session.context_id,
+            id,
+            viewport,
+            target_id,
+            &child_session,
+        )?;
+        if let Some(old) = replaced {
+            old.closed.store(true, Ordering::SeqCst);
+            old.close();
+        }
+        session.insert(Arc::clone(&view))?;
+        if !existing {
+            self.open_views.fetch_add(1, Ordering::SeqCst);
+        }
+        self.sync_gate_views(&browser);
+        self.touch();
+        Ok(view)
+    }
+
+    pub fn close_target(&self, target_id: &str) -> Result<()> {
+        let browser = self.browser()?;
+        browser.cdp.call(
+            "Target.closeTarget",
+            json!({"targetId": target_id}),
+            None,
+            Duration::from_secs(10),
+        )?;
+        Ok(())
     }
 
     pub fn destroy_view(&self, session: &Arc<Session>, id: i64) -> Result<()> {
@@ -777,6 +971,7 @@ mod tests {
             id: "wv".to_string(),
             context_id: "ctx".to_string(),
             views: Mutex::new(HashMap::new()),
+            popups: Mutex::new(HashMap::new()),
             generation,
             restarted_generation: AtomicU64::new(0),
             created: Instant::now(),

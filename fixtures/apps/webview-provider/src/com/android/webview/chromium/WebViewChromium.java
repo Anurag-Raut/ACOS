@@ -28,8 +28,7 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public boolean canGoBack() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.canGoBack()Z");
+        return mCore.canGoBack();
     }
     @Override
     public boolean canGoBackOrForward(int p0) {
@@ -38,8 +37,7 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public boolean canGoForward() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.canGoForward()Z");
+        return mCore.canGoForward();
     }
     @Override
     public boolean canZoomIn() {
@@ -264,8 +262,7 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public void goBack() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.goBack()V");
+        mCore.goBack();
     }
     @Override
     public void goBackOrForward(int p0) {
@@ -274,8 +271,7 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public void goForward() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.goForward()V");
+        mCore.goForward();
     }
     @Override
     public void init(java.util.Map p0, boolean p1) {
@@ -432,8 +428,7 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public void setDownloadListener(android.webkit.DownloadListener p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.setDownloadListener(Landroid/webkit/DownloadListener;)V");
+        mCore.setDownloadListener(p0);
     }
     @Override
     public void setFindListener(android.webkit.WebView.FindListener p0) {
