@@ -48,7 +48,7 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> ver
 
 `acos_help {"topic": "<name>"}` returns one section; `"all"` names `guide_path`.
 
-* `overview` — this page: the three rules, the loop in ten lines, the topic list.
+* `overview` — this page: the rules, the loop, the topic list.
 * `mcp` — every MCP tool: arguments, an example call, what it returns.
 * `workflow` — the loop step by step, plus screenshot / type / find / prove-a-
   flow recipes.
@@ -59,7 +59,7 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> ver
 * `all` — the complete guide in one reply (largest; ask for a section when you
   can).
 
-Call `acos_help {"topic": "workflow"}` next if you are about to run an app.
+Call `acos_help {"topic": "workflow"}` next before running an app.
 
 <!-- /topic:overview -->
 
@@ -963,7 +963,7 @@ unsupported-property status `-22` (so `BatteryManager` returns `MIN_VALUE`),
 `batterystats` is a tombstone, and AOSP's no-battery sticky
 `ACTION_BATTERY_CHANGED` is published with `present=false` (status/health
 unknown, level 0, scale 100, plugged 0, voltage/temp 0, empty technology,
-`seq=1`). Example:
+the six stock zero extras, `seq=1`). Example:
 `acos_service_ctl {"module": "system.battery", "op": "set", "args": {"charging": true, "level": 80}}`.
 
 **Constraint labels, `force` honesty, and backoff bookkeeping.**
@@ -1869,11 +1869,14 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   (`BatteryManager.getIntProperty`/`getLongProperty` return `MIN_VALUE`),
   AOSP's no-battery sticky `ACTION_BATTERY_CHANGED` is published with
   `present=false` (health/status unknown, level 0, scale 100, plugged 0,
-  voltage/temp 0, empty technology, sequence 1), and `batterystats` is a
-  tombstone. WebView zoom:
+  voltage/temp 0, empty technology, the six stock zero extras, sequence 1), and
+  `batterystats` is a tombstone. WebView zoom:
   `setSupportZoom`/`setBuiltInZoomControls` are honoured via CDP page-scale
-  pinch; `setDisplayZoomControls(true)` is refused with
-  `UnsupportedOperationException` (no on-screen zoom controls).
+  pinch clamped to the page's `minimum-scale`/`maximum-scale` and
+  `user-scalable=no`; the effective state
+  `builtInZoomControls && displayZoomControls` is refused with
+  `UnsupportedOperationException` (no on-screen zoom controls) in both setters,
+  while `setDisplayZoomControls(true)` with built-in controls off is accepted.
   A `real` module's declared system APK missing from
   the host refuses launch with `SYSTEM_APK_MISSING` naming the module, package,
   file and staging command. A module at `stub`/`scripted` is a documented

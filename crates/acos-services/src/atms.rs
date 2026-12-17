@@ -2435,6 +2435,12 @@ impl AtmsState {
                 tokens.push(activity.token);
             }
         }
+        let removed_tokens: Vec<u64> = self
+            .activities
+            .iter()
+            .filter(|a| a.task_id == task_id)
+            .map(|a| a.token)
+            .collect();
         let live: Vec<u64> = tokens
             .into_iter()
             .filter(|token| {
@@ -2445,15 +2451,6 @@ impl AtmsState {
                 })
             })
             .collect();
-        for token in live {
-            let _ = self.finish_activity(token, 0, None);
-            let tag = self.activity_tag(token);
-            self.queue_lifecycle(
-                tag,
-                token,
-                ClientTransactionItem::DestroyActivity { finished: true },
-            );
-        }
         self.ams.tasks.retain(|t| t.id != task_id);
         self.ams.activities.retain(|a| a.task_id != task_id);
         for activity in self
@@ -2462,6 +2459,48 @@ impl AtmsState {
             .filter(|a| a.task_id == task_id)
         {
             activity.finished = true;
+        }
+        for activity in &mut self.activities {
+            if activity.result_to != 0 && removed_tokens.contains(&activity.result_to) {
+                activity.result_to = 0;
+            }
+        }
+        self.tops
+            .retain(|_, token| !removed_tokens.contains(token));
+        for token in live.iter().rev() {
+            let tag = process_tag_of(*token);
+            self.mark_process_active(tag);
+            self.queue_lifecycle(
+                tag,
+                *token,
+                ClientTransactionItem::DestroyActivity { finished: true },
+            );
+        }
+        let next = self
+            .ams
+            .tasks
+            .iter()
+            .rev()
+            .filter_map(|t| t.activities.last().copied())
+            .find(|token| !removed_tokens.contains(token))
+            .or_else(|| {
+                self.previous_top
+                    .filter(|(_, token)| !removed_tokens.contains(token))
+                    .map(|(_, token)| token)
+            });
+        if let Some(next) = next {
+            let alive = self
+                .activities
+                .iter()
+                .any(|a| a.token == next && !a.finished);
+            if alive {
+                let next_tag = process_tag_of(next);
+                self.withdraw_pending_pause_stop(next_tag, next);
+                self.queue_lifecycle(next_tag, next, ClientTransactionItem::ResumeActivity);
+                self.tops.insert(next_tag, next);
+                self.publish_top(next_tag);
+                self.mark_process_active(next_tag);
+            }
         }
         true
     }

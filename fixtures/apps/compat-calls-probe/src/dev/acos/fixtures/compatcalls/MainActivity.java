@@ -20,16 +20,51 @@ import java.util.List;
 public class MainActivity extends Activity {
     private static final String TAG = "W2Probe";
     private static final String AUTHORITY = "dev.acos.fixtures.compatcalls.provider";
+    private int mSecondTaskResumes;
+    private int mSecondTaskDraws;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.main);
+        if (getIntent() != null
+                && getIntent().getBooleanExtra("second_task", false)) {
+            ((TextView) findViewById(R.id.tasks_report)).setText("main resumed=0");
+            return;
+        }
         checkInsets((TextView) findViewById(R.id.insets_report));
         checkProfile((TextView) findViewById(R.id.profile_report));
         checkTasks((TextView) findViewById(R.id.tasks_report));
         checkTaskDescription((TextView) findViewById(R.id.taskdesc_report));
         checkProvider((TextView) findViewById(R.id.provider_report));
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (getIntent() == null
+                || !getIntent().getBooleanExtra("second_task", false)) {
+            return;
+        }
+        final TextView out = (TextView) findViewById(R.id.tasks_report);
+        mSecondTaskResumes++;
+        Log.i(TAG, "second_task main resumed=" + mSecondTaskResumes);
+        out.setText("main resumed=" + mSecondTaskResumes);
+        if (mSecondTaskResumes == 1) {
+            out.post(() -> {
+                android.content.Intent intent =
+                        new android.content.Intent(this, SecondActivity.class);
+                intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                        | android.content.Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
+                startActivity(intent);
+            });
+        } else {
+            out.getViewTreeObserver().addOnDrawListener(() -> {
+                mSecondTaskDraws++;
+                Log.i(TAG, "second_task main drawn=" + mSecondTaskDraws);
+            });
+            out.invalidate();
+        }
     }
 
     private Object service(String name) throws Exception {

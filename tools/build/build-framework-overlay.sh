@@ -116,6 +116,7 @@ for kind in patched:bitmap patched:viewroot; do
         *) echo "build-framework-overlay: $kind was not applied to any dex in $IN_JAR" >&2; exit 1 ;;
     esac
 done
+printf 'framework-overlay: applied%s\n' "$KINDS"
 
 UNALIGNED="$PATCHED_DIR/unaligned.jar"
 python3 - "$IN_JAR" "$PATCHED_DIR" "$UNALIGNED" <<'PY'
