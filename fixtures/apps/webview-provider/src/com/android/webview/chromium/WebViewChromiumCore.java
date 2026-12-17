@@ -50,6 +50,7 @@ import android.view.inputmethod.InputConnection;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.webkit.DownloadListener;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -58,10 +59,14 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -90,7 +95,15 @@ public final class WebViewChromiumCore {
     private volatile WebView mWebView;
     private volatile WebViewClient mClient;
     private volatile WebChromeClient mChromeClient;
+    private volatile DownloadListener mDownloadListener;
     private volatile WebSettingsChromium mSettings;
+    private volatile boolean mAllowFileAccess;
+    private volatile boolean mAllowFileAccessFromFileURLs;
+    private volatile boolean mSupportMultipleWindows;
+    private volatile int mMixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE;
+    private volatile Boolean mAcceptThirdPartyCookies;
+    private volatile String mAdoptTargetId;
+    private static volatile String sDefaultUserAgent;
     private volatile Bitmap mFrame;
     private volatile long mFrameSeq;
     private volatile int mWidth;
@@ -205,6 +218,27 @@ public final class WebViewChromiumCore {
      * page A's load callbacks arrived on B).
      */
     private static final Map<Integer, WebViewChromiumCore> sCores = new ConcurrentHashMap<>();
+    private static final Map<WebView, WebViewChromiumCore> sByWebView =
+            Collections.synchronizedMap(new WeakHashMap<WebView, WebViewChromiumCore>());
+
+    static WebViewChromiumCore forWebView(WebView view) {
+        return view == null ? null : sByWebView.get(view);
+    }
+
+    static String defaultUserAgent(AcosWebViewTransport.Transport transport) {
+        String cached = sDefaultUserAgent;
+        if (cached != null) {
+            return cached;
+        }
+        JSONObject info = transport == null ? null : transport.engineInfo();
+        String ua = info == null ? null : info.optString("userAgent", null);
+        if (ua == null || ua.isEmpty()) {
+            throw new IllegalStateException(
+                    "ACOS WebView provider: engine user agent unavailable");
+        }
+        sDefaultUserAgent = ua;
+        return ua;
+    }
 
     private static final class Router implements AcosWebViewTransport.EventHandler {
         @Override
@@ -239,6 +273,9 @@ public final class WebViewChromiumCore {
     void attach(WebView webView, WebView.PrivateAccess privateAccess) {
         mWebView = webView;
         mWebViewPrivate = privateAccess;
+        if (webView != null) {
+            sByWebView.put(webView, this);
+        }
         // `WebView` is a `ViewGroup`, so `ViewGroup`'s default `WILL_NOT_DRAW`
         // would skip `onDraw` entirely and the page frame would never be
         // painted. Chromium's provider draws in `onDraw` for the same reason.
@@ -265,6 +302,10 @@ public final class WebViewChromiumCore {
 
     void setWebChromeClient(WebChromeClient client) {
         mChromeClient = client;
+    }
+
+    void setDownloadListener(DownloadListener listener) {
+        mDownloadListener = listener;
     }
 
     WebChromeClient chromeClient() {
@@ -441,7 +482,12 @@ public final class WebViewChromiumCore {
             if (mUserAgent != null) {
                 params.put("userAgent", mUserAgent);
             }
+            if (mAdoptTargetId != null) {
+                params.put("targetId", mAdoptTargetId);
+                mAdoptTargetId = null;
+            }
             mTransport.call("view.create", params);
+            sCores.put(mView, this);
             Log.i(TAG, "view.create view=" + mView + " " + mWidth + "x" + mHeight
                     + " density=" + mDensity + " js=" + mJavascriptEnabled);
         } catch (Exception e) {
@@ -477,6 +523,13 @@ public final class WebViewChromiumCore {
         }
         if (!mSupportZoom) {
             applySetting("supportZoom", Boolean.FALSE);
+        }
+        applySetting("supportMultipleWindows", Boolean.valueOf(mSupportMultipleWindows));
+        if (mMixedContentMode != WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE) {
+            applySetting("mixedContentMode", Integer.valueOf(mMixedContentMode));
+        }
+        if (mAcceptThirdPartyCookies != null) {
+            applySetting("acceptThirdPartyCookies", mAcceptThirdPartyCookies);
         }
         if (mBuiltInZoomControls) {
             applySetting("builtInZoomControls", Boolean.TRUE);
@@ -1187,7 +1240,179 @@ public final class WebViewChromiumCore {
     }
 
     String userAgent() {
-        return mUserAgent;
+        return mUserAgent != null ? mUserAgent : defaultUserAgent(mTransport);
+    }
+
+    void setSupportMultipleWindows(boolean enable) {
+        mSupportMultipleWindows = enable;
+        if (mCreated) {
+            applySetting("supportMultipleWindows", Boolean.valueOf(enable));
+        }
+    }
+
+    boolean supportMultipleWindows() {
+        return mSupportMultipleWindows;
+    }
+
+    void setMixedContentMode(int mode) {
+        if (mode != WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                && mode != WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE) {
+            throw new UnsupportedOperationException(
+                    "ACOS WebView provider: WebSettings.setMixedContentMode(" + mode
+                            + ") cannot be honoured: only MIXED_CONTENT_NEVER_ALLOW (1) and MIXED_CONTENT_COMPATIBILITY_MODE (2) are supported");
+        }
+        mMixedContentMode = mode;
+        if (mCreated) {
+            applySetting("mixedContentMode", Integer.valueOf(mode));
+        }
+    }
+
+    int mixedContentMode() {
+        return mMixedContentMode;
+    }
+
+    void setAllowFileAccess(boolean allow) {
+        mAllowFileAccess = allow;
+    }
+
+    boolean allowFileAccess() {
+        return mAllowFileAccess;
+    }
+
+    void setAllowFileAccessFromFileURLs(boolean allow) {
+        mAllowFileAccessFromFileURLs = allow;
+    }
+
+    boolean fileAccessFromFileURLs() {
+        return mAllowFileAccessFromFileURLs;
+    }
+
+    void setAcceptThirdPartyCookies(boolean accept) {
+        mAcceptThirdPartyCookies = Boolean.valueOf(accept);
+        if (mCreated) {
+            applySetting("acceptThirdPartyCookies", Boolean.valueOf(accept));
+        }
+    }
+
+    boolean acceptThirdPartyCookies() {
+        return mAcceptThirdPartyCookies != null && mAcceptThirdPartyCookies.booleanValue();
+    }
+
+    boolean canGoBack() {
+        if (!mCreated) {
+            return false;
+        }
+        JSONObject state = historyState();
+        return state != null && state.optBoolean("canGoBack", false);
+    }
+
+    boolean canGoForward() {
+        if (!mCreated) {
+            return false;
+        }
+        JSONObject state = historyState();
+        return state != null && state.optBoolean("canGoForward", false);
+    }
+
+    private JSONObject historyState() {
+        JSONObject params = params();
+        try {
+            params.put("view", mView);
+            params.put("action", "state");
+            return mTransport.call("view.history", params).result();
+        } catch (Exception e) {
+            Log.w(TAG, "view.history state failed: " + e);
+            return null;
+        }
+    }
+
+    private void historyMove(String action) {
+        if (!mCreated) {
+            return;
+        }
+        JSONObject params = params();
+        try {
+            params.put("view", mView);
+            params.put("action", action);
+            mTransport.call("view.history", params);
+        } catch (Exception e) {
+            Log.w(TAG, "view.history " + action + " failed: " + e);
+        }
+    }
+
+    void goBack() {
+        historyMove("back");
+    }
+
+    void goForward() {
+        historyMove("forward");
+    }
+
+    private void handleNewWindow(
+            String targetId, String url, boolean isDialog, boolean isUserGesture) {
+        WebView source = mWebView;
+        WebChromeClient client = mChromeClient;
+        if (source == null || client == null || targetId == null || targetId.isEmpty()) {
+            closeWindow(targetId);
+            return;
+        }
+        final WebView.WebViewTransport transport = source.new WebViewTransport();
+        final Handler handler = new Handler(Looper.getMainLooper()) {
+            @Override
+            public void handleMessage(android.os.Message message) {
+                Object obj = message.obj;
+                WebView.WebViewTransport tr =
+                        obj instanceof WebView.WebViewTransport
+                                ? (WebView.WebViewTransport) obj
+                                : null;
+                WebView child = tr == null ? null : tr.getWebView();
+                WebViewChromiumCore dest = child == null ? null : forWebView(child);
+                if (dest == null) {
+                    closeWindow(targetId);
+                    return;
+                }
+                dest.adoptTarget(targetId);
+            }
+        };
+        android.os.Message resultMsg = android.os.Message.obtain(handler);
+        resultMsg.obj = transport;
+        boolean created;
+        try {
+            created = client.onCreateWindow(source, isDialog, isUserGesture, resultMsg);
+        } catch (Throwable t) {
+            Log.w(TAG, "onCreateWindow failed: " + t);
+            created = false;
+        }
+        if (!created) {
+            closeWindow(targetId);
+        }
+    }
+
+    private void closeWindow(String targetId) {
+        if (targetId == null || targetId.isEmpty()) {
+            return;
+        }
+        JSONObject params = params();
+        try {
+            params.put("view", mView);
+            params.put("targetId", targetId);
+            mTransport.call("view.closeWindow", params);
+        } catch (Exception e) {
+            Log.w(TAG, "view.closeWindow failed: " + e);
+        }
+    }
+
+    private void adoptTarget(String targetId) {
+        if (targetId == null || targetId.isEmpty()) {
+            return;
+        }
+        if (mCreated) {
+            destroy();
+        }
+        mAdoptTargetId = targetId;
+        if (mWidth > 0 && mHeight > 0) {
+            ensureCreated();
+        }
     }
 
     // -- JavaScript ---------------------------------------------------------
@@ -2129,6 +2354,28 @@ public final class WebViewChromiumCore {
                     invalidate();
                     break;
                 }
+                case "download.start": {
+                    final String url = event.optString("url", "");
+                    final String userAgent = event.optString("userAgent", "");
+                    final String disposition = event.optString("contentDisposition", "");
+                    final String mime = event.optString("mimeType", "");
+                    final long length = event.optLong("contentLength", -1);
+                    final DownloadListener listener = mDownloadListener;
+                    if (listener != null) {
+                        mUi.post(() -> listener.onDownloadStart(
+                                url, userAgent, disposition, mime, length));
+                    }
+                    break;
+                }
+                case "newWindow": {
+                    final String targetId = event.optString("targetId", "");
+                    final String popupUrl = event.optString("url", "");
+                    final boolean isDialog = event.optBoolean("isDialog", false);
+                    final boolean isUserGesture = event.optBoolean("isUserGesture", false);
+                    mUi.post(() -> handleNewWindow(
+                            targetId, popupUrl, isDialog, isUserGesture));
+                    break;
+                }
                 case "view.focusChanged": {
                     // v1.1: the page's focused editable field, reported by the
                     // engine. It answers `onCheckIsTextEditor` and gates the IME
@@ -2259,8 +2506,78 @@ public final class WebViewChromiumCore {
                     return result;
                 }
                 if (url.startsWith("file://")) {
-                    result.put("action", "fail");
-                    result.put("reason", "net::ERR_ACCESS_DENIED");
+                    if (!mAllowFileAccess) {
+                        return denied(result, "net::ERR_ACCESS_DENIED");
+                    }
+                    String rest = url.substring("file://".length());
+                    int cut = rest.indexOf('?');
+                    if (cut >= 0) {
+                        rest = rest.substring(0, cut);
+                    }
+                    cut = rest.indexOf('#');
+                    if (cut >= 0) {
+                        rest = rest.substring(0, cut);
+                    }
+                    rest = android.net.Uri.decode(rest);
+                    if (!rest.startsWith("/") || rest.indexOf('\0') >= 0) {
+                        return denied(result, "net::ERR_ACCESS_DENIED");
+                    }
+                    for (String segment : rest.split("/")) {
+                        if ("..".equals(segment)) {
+                            return denied(result, "net::ERR_ACCESS_DENIED");
+                        }
+                    }
+                    File file = new File(rest);
+                    String canonical;
+                    try {
+                        canonical = file.getCanonicalPath();
+                    } catch (IOException e) {
+                        return denied(result, "net::ERR_ACCESS_DENIED");
+                    }
+                    Context ctx = mWebView != null ? mWebView.getContext() : null;
+                    if (ctx == null
+                            || !(isWithin(canonical, ctx.getDataDir())
+                                    || isWithin(canonical, ctx.getFilesDir())
+                                    || isWithin(canonical, ctx.getCacheDir()))) {
+                        return denied(result, "net::ERR_ACCESS_DENIED");
+                    }
+                    JSONObject requestHeaders = params.optJSONObject("headers");
+                    boolean corsRequest = headerValue(requestHeaders, "origin") != null
+                            || "cors".equalsIgnoreCase(
+                                    headerValue(requestHeaders, "sec-fetch-mode"));
+                    if (corsRequest && !mAllowFileAccessFromFileURLs) {
+                        return denied(result, "net::ERR_ACCESS_DENIED");
+                    }
+                    if (!file.exists() || !file.isFile()) {
+                        return denied(result, "net::ERR_FILE_NOT_FOUND");
+                    }
+                    byte[] body;
+                    try {
+                        FileInputStream in = new FileInputStream(file);
+                        try {
+                            ByteArrayOutputStream out = new ByteArrayOutputStream();
+                            byte[] chunk = new byte[8192];
+                            int n;
+                            while ((n = in.read(chunk)) > 0) {
+                                out.write(chunk, 0, n);
+                            }
+                            body = out.toByteArray();
+                        } finally {
+                            in.close();
+                        }
+                    } catch (IOException missing) {
+                        return denied(result, "net::ERR_FILE_NOT_FOUND");
+                    }
+                    result.put("action", "fulfill");
+                    result.put("status", 200);
+                    result.put("mime", mimeOf(rest));
+                    JSONObject headers = new JSONObject();
+                    if (mAllowFileAccessFromFileURLs) {
+                        headers.put("access-control-allow-origin", "*");
+                    }
+                    result.put("headers", headers);
+                    result.put("bodyB64", Base64.encodeToString(body, Base64.NO_WRAP));
+                    Log.i(TAG, "req.intercept file " + rest + " " + body.length + " bytes");
                     return result;
                 }
                 if (url.startsWith("content://")) {
@@ -2279,6 +2596,37 @@ public final class WebViewChromiumCore {
                 Log.w(TAG, "req.intercept failed: " + e);
                 return result;
             }
+        }
+
+        private JSONObject denied(JSONObject result, String reason) {
+            try {
+                result.put("action", "fail");
+                result.put("reason", reason);
+            } catch (org.json.JSONException ignored) {
+            }
+            return result;
+        }
+
+        private boolean isWithin(String canonical, File root) throws IOException {
+            if (root == null) {
+                return false;
+            }
+            String base = root.getCanonicalPath();
+            return canonical.equals(base) || canonical.startsWith(base + File.separator);
+        }
+
+        private String headerValue(JSONObject headers, String name) {
+            if (headers == null) {
+                return null;
+            }
+            java.util.Iterator<String> keys = headers.keys();
+            while (keys.hasNext()) {
+                String key = keys.next();
+                if (key.equalsIgnoreCase(name)) {
+                    return headers.optString(key, null);
+                }
+            }
+            return null;
         }
 
         private String mimeOf(String path) {
@@ -2300,6 +2648,42 @@ public final class WebViewChromiumCore {
             }
             if (lower.endsWith(".png")) {
                 return "image/png";
+            }
+            if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) {
+                return "image/jpeg";
+            }
+            if (lower.endsWith(".gif")) {
+                return "image/gif";
+            }
+            if (lower.endsWith(".webp")) {
+                return "image/webp";
+            }
+            if (lower.endsWith(".woff2")) {
+                return "font/woff2";
+            }
+            if (lower.endsWith(".woff")) {
+                return "font/woff";
+            }
+            if (lower.endsWith(".ttf")) {
+                return "font/ttf";
+            }
+            if (lower.endsWith(".ico")) {
+                return "image/x-icon";
+            }
+            if (lower.endsWith(".txt")) {
+                return "text/plain";
+            }
+            if (lower.endsWith(".xml")) {
+                return "application/xml";
+            }
+            if (lower.endsWith(".wasm")) {
+                return "application/wasm";
+            }
+            if (lower.endsWith(".mp3")) {
+                return "audio/mpeg";
+            }
+            if (lower.endsWith(".mp4")) {
+                return "video/mp4";
             }
             return "application/octet-stream";
         }

@@ -88,7 +88,12 @@ struct EngineSettings {
     font_families_applied: bool,
     font_sizes: HashMap<String, i64>,
     text_zoom_script: Option<String>,
+    mixed_content_mode: i64,
+    support_multiple_windows: bool,
+    popup_block_script: Option<String>,
 }
+
+const POPUP_BLOCK_SOURCE: &str = "(function(){var o=window.open;window.open=function(){try{var w=o.apply(window,arguments);if(w){w.close();}}catch(e){}return null;};})();";
 
 const DOM_STORAGE_DISABLE_SOURCE: &str = "(()=>{for(const k of ['localStorage','sessionStorage']){try{Object.defineProperty(window,k,{get:()=>null,enumerable:true,configurable:false});}catch(e){}}})();";
 
@@ -109,6 +114,9 @@ impl Default for EngineSettings {
             font_families_applied: false,
             font_sizes: HashMap::new(),
             text_zoom_script: None,
+            mixed_content_mode: 2,
+            support_multiple_windows: false,
+            popup_block_script: None,
         }
     }
 }
@@ -349,6 +357,16 @@ pub enum ViewEvent {
         name: String,
         payload: String,
     },
+    NewWindow {
+        target_id: String,
+        url: String,
+        is_dialog: bool,
+        is_user_gesture: bool,
+    },
+    DownloadBegin {
+        url: String,
+        suggested_filename: String,
+    },
 }
 
 /// A rendered frame (`render`).
@@ -434,6 +452,8 @@ pub struct View {
     /// its JS but `window.acosBridge.report(...)` was gone after the load).
     pub interfaces: Mutex<HashMap<String, Vec<String>>>,
     pub main_frame: Mutex<Option<String>>,
+    frame_ids: Mutex<std::collections::HashSet<String>>,
+    user_agent: Mutex<Option<String>>,
     /// The newest painted frame (see [`Frames`]).
     pub frames: Frames,
     /// A `beginFrame` this view issued whose reply nobody waits on any more (the
@@ -481,6 +501,36 @@ impl View {
             .as_str()
             .ok_or_else(|| Error::proto(code::INTERNAL, "attachToTarget: no sessionId"))?
             .to_string();
+        Self::init_view(browser, context_id, id, viewport, target_id, session)
+    }
+
+    pub fn create_from_target(
+        browser: Arc<Browser>,
+        context_id: &str,
+        id: i64,
+        viewport: Viewport,
+        target_id: &str,
+        session: &str,
+    ) -> Result<Arc<Self>> {
+        Self::init_view(
+            browser,
+            context_id,
+            id,
+            viewport,
+            target_id.to_string(),
+            session.to_string(),
+        )
+    }
+
+    fn init_view(
+        browser: Arc<Browser>,
+        context_id: &str,
+        id: i64,
+        viewport: Viewport,
+        target_id: String,
+        session: String,
+    ) -> Result<Arc<Self>> {
+        let cdp = &browser.cdp;
         let events = cdp.queue(&session);
         let view = Arc::new(Self {
             id,
@@ -501,6 +551,8 @@ impl View {
             bindings: Mutex::new(Vec::new()),
             interfaces: Mutex::new(HashMap::new()),
             main_frame: Mutex::new(None),
+            frame_ids: Mutex::new(std::collections::HashSet::new()),
+            user_agent: Mutex::new(None),
             frames: Frames::default(),
             pending_frame: Mutex::new(None),
             closed: AtomicBool::new(false),
@@ -513,15 +565,27 @@ impl View {
             ("Accessibility.enable", json!({})),
             ("Log.enable", json!({})),
         ] {
-            // A page that refuses a domain (a crashed target) is a real error,
-            // not something to paper over.
             view.call(method, params, browser.call_timeout)?;
         }
-        // Pause asset/content schemes only: `file:///android_asset` and
-        // `content://` are served by the guest over the wire (WIRE.md §4.3).
-        // `http(s)` interception is opt-in per view (`set_intercept_all`).
+        view.call(
+            "Target.setAutoAttach",
+            json!({
+                "autoAttach": true,
+                "waitForDebuggerOnStart": false,
+                "flatten": true,
+                "filter": [{"type": "page"}]
+            }),
+            browser.call_timeout,
+        )?;
         view.apply_fetch_patterns()?;
         view.set_viewport(viewport)?;
+        let res = view.call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({"runImmediately": true, "source": POPUP_BLOCK_SOURCE}),
+            browser.call_timeout,
+        )?;
+        view.engine_settings.lock().expect("engine settings").popup_block_script =
+            res["identifier"].as_str().map(str::to_string);
         Ok(view)
     }
 
@@ -533,13 +597,15 @@ impl View {
             json!({"urlPattern": "file://*", "requestStage": "Request"}),
             json!({"urlPattern": "content://*", "requestStage": "Request"}),
         ];
-        if self
-            .engine_settings
-            .lock()
-            .expect("engine settings")
-            .block_network_loads
-        {
+        let settings = self.engine_settings.lock().expect("engine settings");
+        let block_loads = settings.block_network_loads;
+        let block_http = block_loads || settings.mixed_content_mode == 1;
+        let block_https = block_loads;
+        drop(settings);
+        if block_http {
             patterns.push(json!({"urlPattern": "http://*", "requestStage": "Request"}));
+        }
+        if block_https {
             patterns.push(json!({"urlPattern": "https://*", "requestStage": "Request"}));
         }
         patterns
@@ -778,7 +844,51 @@ impl View {
             json!({"userAgent": ua}),
             self.browser.call_timeout,
         )?;
+        *self.user_agent.lock().expect("user agent") = Some(ua.to_string());
         Ok(())
+    }
+
+    pub fn user_agent_string(&self) -> String {
+        self.user_agent
+            .lock()
+            .expect("user agent")
+            .clone()
+            .unwrap_or_else(|| self.browser.version.user_agent.clone())
+    }
+
+    pub fn support_multiple_windows(&self) -> bool {
+        self.engine_settings
+            .lock()
+            .expect("engine settings")
+            .support_multiple_windows
+    }
+
+    pub fn mixed_content_blocked(&self, url: &str) -> bool {
+        if !url.starts_with("http://") {
+            return false;
+        }
+        if self
+            .engine_settings
+            .lock()
+            .expect("engine settings")
+            .mixed_content_mode
+            != 1
+        {
+            return false;
+        }
+        self.nav
+            .inner
+            .lock()
+            .expect("nav")
+            .last_url
+            .starts_with("https://")
+    }
+
+    pub fn owns_frame(&self, frame_id: &str) -> bool {
+        self.frame_ids
+            .lock()
+            .expect("frame ids")
+            .contains(frame_id)
     }
 
     // --- v1.1: visibility, settings, engine scroll -------------------------
@@ -825,6 +935,8 @@ impl View {
         let mut fonts_changed = false;
         let mut sizes_changed = false;
         let mut fetch_changed = false;
+        let mut popup_changed = false;
+        let mut accept_third_party: Option<bool> = None;
         for (key, value) in map {
             match key.as_str() {
                 "javascriptEnabled" => {
@@ -901,6 +1013,37 @@ impl View {
                     }
                     next.block_network_loads = on;
                     network_changed = true;
+                    applied.push(key.clone());
+                }
+                "supportMultipleWindows" => {
+                    let on = value.as_bool().ok_or_else(|| {
+                        Error::proto(code::BAD_REQUEST, "supportMultipleWindows must be a boolean")
+                    })?;
+                    if next.support_multiple_windows != on {
+                        popup_changed = true;
+                    }
+                    next.support_multiple_windows = on;
+                    applied.push(key.clone());
+                }
+                "mixedContentMode" => {
+                    let mode = value.as_i64().ok_or_else(|| {
+                        Error::proto(code::BAD_REQUEST, "mixedContentMode must be an integer")
+                    })?;
+                    if mode == 1 || mode == 2 {
+                        if next.mixed_content_mode != mode {
+                            fetch_changed = true;
+                        }
+                        next.mixed_content_mode = mode;
+                        applied.push(key.clone());
+                    } else {
+                        rejected.push(key.clone());
+                    }
+                }
+                "acceptThirdPartyCookies" => {
+                    let on = value.as_bool().ok_or_else(|| {
+                        Error::proto(code::BAD_REQUEST, "acceptThirdPartyCookies must be a boolean")
+                    })?;
+                    accept_third_party = Some(on);
                     applied.push(key.clone());
                 }
                 "domStorageEnabled" => {
@@ -1066,6 +1209,32 @@ impl View {
             *self.viewport_options.lock().expect("viewport options") = viewport;
         }
         let reset_zoom = support_zoom_changed && !next.support_zoom;
+        if popup_changed {
+            if let Some(id) = prev.popup_block_script.as_deref() {
+                let _ = self.call(
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                    json!({"identifier": id}),
+                    self.browser.call_timeout,
+                );
+                next.popup_block_script = None;
+            }
+            if !next.support_multiple_windows {
+                let res = self.call(
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    json!({"runImmediately": true, "source": POPUP_BLOCK_SOURCE}),
+                    self.browser.call_timeout,
+                )?;
+                next.popup_block_script = res["identifier"].as_str().map(str::to_string);
+            }
+        }
+        if let Some(accept) = accept_third_party {
+            self.call("Network.enable", json!({}), self.browser.call_timeout)?;
+            self.call(
+                "Network.setCookieControls",
+                json!({"enableThirdPartyCookieRestriction": !accept}),
+                self.browser.call_timeout,
+            )?;
+        }
         *self.engine_settings.lock().expect("engine settings") = next;
         if fetch_changed {
             self.apply_fetch_patterns()?;
@@ -1175,6 +1344,21 @@ impl View {
     }
 
     pub fn history(&self, action: &str) -> Result<Value> {
+        if action == "state" {
+            let hist = self.call(
+                "Page.getNavigationHistory",
+                json!({}),
+                self.browser.call_timeout,
+            )?;
+            let current = hist["currentIndex"].as_i64().unwrap_or(0);
+            let entries = hist["entries"].as_array().cloned().unwrap_or_default();
+            return Ok(json!({
+                "index": current,
+                "canGoBack": current > 0,
+                "canGoForward": current + 1 < entries.len() as i64,
+                "entries": entries,
+            }));
+        }
         let delta = match action {
             "back" => -1i64,
             "forward" => 1,
@@ -2017,6 +2201,22 @@ impl View {
         let p = ev.get("params").cloned().unwrap_or(Value::Null);
         match method {
             "__pipe_closed__" => None,
+            "__acos_popup__" => {
+                let target_id = p["targetId"].as_str().unwrap_or("").to_string();
+                if target_id.is_empty() {
+                    return None;
+                }
+                Some(ViewEvent::NewWindow {
+                    target_id,
+                    url: p["url"].as_str().unwrap_or("").to_string(),
+                    is_dialog: false,
+                    is_user_gesture: false,
+                })
+            }
+            "__acos_download__" => Some(ViewEvent::DownloadBegin {
+                url: p["url"].as_str().unwrap_or("").to_string(),
+                suggested_filename: p["suggestedFilename"].as_str().unwrap_or("").to_string(),
+            }),
             "Page.frameRequestedNavigation" => {
                 let url = p["url"].as_str().unwrap_or("").to_string();
                 let is_redirect = p["reason"].as_str() == Some("redirect");
@@ -2029,6 +2229,14 @@ impl View {
             "Page.frameNavigated" => {
                 let frame = &p["frame"];
                 let url = frame["url"].as_str().unwrap_or("").to_string();
+                if let Some(id) = frame["id"].as_str() {
+                    if !id.is_empty() {
+                        self.frame_ids
+                            .lock()
+                            .expect("frame ids")
+                            .insert(id.to_string());
+                    }
+                }
                 let parent = frame.get("parentId").and_then(Value::as_str);
                 let mut main = self.main_frame.lock().expect("main frame");
                 if parent.is_none() {

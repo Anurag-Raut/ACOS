@@ -2,11 +2,16 @@ package dev.acos.fixtures.webviewsettings;
 
 import android.app.Activity;
 import android.content.Context;
+import android.content.Intent;
+import android.net.Uri;
 import android.os.Bundle;
+import android.os.Message;
 import android.util.Base64;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.ViewGroup;
+import android.webkit.CookieManager;
+import android.webkit.DownloadListener;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
@@ -15,6 +20,10 @@ import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 
 public class MainActivity extends Activity {
     private static final String TAG = "WVSettings";
@@ -22,6 +31,7 @@ public class MainActivity extends Activity {
     private static final class SettingsWebView extends WebView {
         private String pendingUrl;
         private boolean loaded;
+        private Runnable pendingRun;
 
         SettingsWebView(Context context) {
             super(context);
@@ -35,12 +45,24 @@ public class MainActivity extends Activity {
             }
         }
 
+        void runWhenSized(Runnable run) {
+            pendingRun = run;
+            if (getWidth() > 0 && getHeight() > 0) {
+                post(run);
+            }
+        }
+
         @Override
         protected void onSizeChanged(int w, int h, int oldw, int oldh) {
             super.onSizeChanged(w, h, oldw, oldh);
             if (!loaded && pendingUrl != null && w > 0 && h > 0) {
                 loaded = true;
                 post(() -> loadUrl(pendingUrl));
+            }
+            if (pendingRun != null && w > 0 && h > 0) {
+                Runnable run = pendingRun;
+                pendingRun = null;
+                post(run);
             }
         }
     }
@@ -87,6 +109,25 @@ public class MainActivity extends Activity {
                             WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
                 }
             });
+            return;
+        }
+        String arm = getIntent() != null ? getIntent().getStringExtra("arm") : null;
+        if (arm != null) {
+            if ("windows".equals(arm)) {
+                runWindows(getIntent().getBooleanExtra("support", true),
+                        getIntent().getBooleanExtra("rejectFirst", false));
+            } else if ("download".equals(arm)) {
+                runDownload(getIntent().getBooleanExtra("listener", true));
+            } else if ("cookies".equals(arm)) {
+                runCookies();
+            } else if ("files".equals(arm)) {
+                runFiles(getIntent().getBooleanExtra("allow", true),
+                        getIntent().getBooleanExtra("fromFileUrls", true));
+            } else if ("statics".equals(arm)) {
+                runStatics();
+            } else if ("history".equals(arm)) {
+                runHistory();
+            }
             return;
         }
         if (getIntent() != null && getIntent().getBooleanExtra("zoom", false)) {
@@ -270,5 +311,282 @@ public class MainActivity extends Activity {
         } catch (Throwable t) {
             append("settings FAILED: " + t);
         }
+    }
+
+    private LinearLayout armRoot() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        status = new TextView(this);
+        status.setId(R.id.status);
+        status.setTextSize(11f);
+        root.addView(status, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 480));
+        setContentView(root);
+        return root;
+    }
+
+    private void runWindows(boolean support, boolean rejectFirst) {
+        LinearLayout root = armRoot();
+        final SettingsWebView wv = new SettingsWebView(this);
+        root.addView(wv, new LinearLayout.LayoutParams(900, 520));
+        WebSettings s = wv.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setSupportMultipleWindows(support);
+        final int[] calls = {0};
+        append("windows ready support=" + support);
+        if (!support) {
+            wv.setWebViewClient(new WebViewClient());
+        } else {
+            wv.setWebChromeClient(new WebChromeClient() {
+                @Override
+                public boolean onCreateWindow(
+                        WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
+                    int call = ++calls[0];
+                    append("onCreateWindow call=" + call + " dialog=" + isDialog
+                            + " gesture=" + isUserGesture);
+                    if (rejectFirst && call == 1) {
+                        append("window rejected");
+                        return false;
+                    }
+                    WebView.WebViewTransport transport =
+                            (WebView.WebViewTransport) resultMsg.obj;
+                    SettingsWebView child = new SettingsWebView(MainActivity.this);
+                    child.getSettings().setJavaScriptEnabled(true);
+                    child.setWebViewClient(new WebViewClient() {
+                        @Override
+                        public void onPageFinished(WebView v, String url) {
+                            append("child finished " + url);
+                        }
+                    });
+                    transport.setWebView(child);
+                    resultMsg.sendToTarget();
+                    root.addView(child, new LinearLayout.LayoutParams(900, 420));
+                    append("window adopted");
+                    return true;
+                }
+            });
+            wv.setWebViewClient(new WebViewClient());
+        }
+        String html = "<html><body style='font-size:20px'>"
+                + "<button id='b1' onclick=\"document.getElementById('r').textContent='rejected-click ' + (window.open('data:text/html,%3Cbody%3E%3Ch1%3Eblocked%20popup%3C%2Fh1%3E%3C%2Fbody%3E') ? 'proxy' : 'null')\">open rejected</button>"
+                + "<button id='b2' onclick=\"document.getElementById('r').textContent='adopted-click ' + (window.open('data:text/html,%3Cbody%3E%3Ch1%3Epopup%20page%3C%2Fh1%3E%3C%2Fbody%3E') ? 'proxy' : 'null')\">open adopted</button>"
+                + "<button id='b3' onclick=\"document.getElementById('r').textContent='opened=' + (window.open('data:text/html,%3Cbody%3E%3Ch1%3Eblocked%20popup%3C%2Fh1%3E%3C%2Fbody%3E') ? 'yes' : 'no')\">open blocked</button>"
+                + "<div id='r'>result</div></body></html>";
+        final String page = html;
+        wv.runWhenSized(() -> wv.loadDataWithBaseURL(
+                "https://example.test/", page, "text/html", "utf-8", "https://example.test/"));
+    }
+
+    private void runDownload(boolean listener) {
+        LinearLayout root = armRoot();
+        final SettingsWebView wv = new SettingsWebView(this);
+        root.addView(wv, new LinearLayout.LayoutParams(900, 620));
+        wv.getSettings().setJavaScriptEnabled(true);
+        if (listener) {
+            wv.setDownloadListener(new DownloadListener() {
+                @Override
+                public void onDownloadStart(
+                        String url, String userAgent, String contentDisposition,
+                        String mimetype, long contentLength) {
+                    append("download fired url=" + url + " ua=" + userAgent
+                            + " disposition=" + contentDisposition + " mime=" + mimetype
+                            + " length=" + contentLength);
+                }
+            });
+        }
+        wv.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                append("download page ready");
+            }
+        });
+        String html = "<html><body style='font-size:24px'>"
+                + "<a id='d' href='data:text/plain,hello%20download' download='note.txt'>download note</a>"
+                + "</body></html>";
+        wv.runWhenSized(() -> wv.loadDataWithBaseURL(
+                "http://example.test/", html, "text/html", "utf-8", "http://example.test/"));
+    }
+
+    private void runCookies() {
+        LinearLayout root = armRoot();
+        final SettingsWebView wv = new SettingsWebView(this);
+        root.addView(wv, new LinearLayout.LayoutParams(900, 620));
+        wv.getSettings().setJavaScriptEnabled(true);
+        wv.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                append("cookie page finished");
+            }
+        });
+        try {
+            CookieManager cm = CookieManager.getInstance();
+            append("singleton=" + (cm == CookieManager.getInstance()));
+            append("acceptCookie=" + cm.acceptCookie());
+            try {
+                cm.setAcceptCookie(false);
+                append("acceptCookie(false)=applied");
+            } catch (UnsupportedOperationException e) {
+                append("acceptCookie(false)=refused");
+            }
+            cm.setAcceptThirdPartyCookies(wv, true);
+            append("thirdParty=" + cm.acceptThirdPartyCookies(wv));
+            cm.setCookie("http://example.test/path", "session=one; Path=/");
+            cm.setCookie("http://example.test/path", "persist=two; Max-Age=3600; Path=/");
+            append("getCookie=" + cm.getCookie("http://example.test/path"));
+            append("hasCookies=" + cm.hasCookies());
+            cm.flush();
+            append("flush=ok");
+            String html = "<html><body><div id='c' style='font-size:20px'>cookie page</div>"
+                    + "<script>document.getElementById('c').textContent='jsCookie=' + document.cookie;</script>"
+                    + "</body></html>";
+            wv.runWhenSized(() -> wv.loadDataWithBaseURL(
+                    "http://example.test/path", html, "text/html", "utf-8", "http://example.test/path"));
+            cm.removeSessionCookies(new ValueCallback<Boolean>() {
+                @Override
+                public void onReceiveValue(Boolean value) {
+                    append("removeSession callback=" + value);
+                }
+            });
+            append("afterSession=" + cm.getCookie("http://example.test/path"));
+            cm.removeAllCookies(new ValueCallback<Boolean>() {
+                @Override
+                public void onReceiveValue(Boolean value) {
+                    append("removeAll callback=" + value);
+                }
+            });
+            append("afterAll=" + cm.getCookie("http://example.test/path"));
+            append("hasAfterAll=" + cm.hasCookies());
+        } catch (Throwable t) {
+            append("cookies FAILED: " + t);
+        }
+    }
+
+    private static void writeFile(File file, String text) throws Exception {
+        try (FileOutputStream out = new FileOutputStream(file)) {
+            out.write(text.getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    private void runFiles(boolean allow, boolean fromFileUrls) {
+        LinearLayout root = armRoot();
+        final SettingsWebView wv = new SettingsWebView(this);
+        root.addView(wv, new LinearLayout.LayoutParams(900, 700));
+        WebSettings s = wv.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setAllowFileAccess(allow);
+        s.setAllowFileAccessFromFileURLs(fromFileUrls);
+        append("files ready allow=" + allow + " fromFileUrls=" + fromFileUrls);
+        try {
+            File dir = getFilesDir();
+            File note = new File(dir, "NoteBodyViewer.html");
+            File data = new File(dir, "data.txt");
+            writeFile(data, "companion data");
+            writeFile(note, "<html><body style='font-size:20px'>"
+                    + "<div id='body'>app file note body</div>"
+                    + "<div id='res'>results</div>"
+                    + "<script>"
+                    + "var out=[];"
+                    + "function rec(k,v){out.push(k+'='+v);document.getElementById('res').textContent=out.join(' ');}"
+                    + "fetch('data.txt').then(r=>r.text()).then(t=>rec('fetch',t)).catch(e=>rec('fetch','denied'));"
+                    + "fetch('escape-link.txt').then(r=>r.text()).then(t=>rec('symlink','served:'+t.slice(0,8))).catch(e=>rec('symlink','denied'));"
+                    + "fetch('file:///etc/hostname').then(r=>r.text()).then(t=>rec('outside','served')).catch(e=>rec('outside','denied'));"
+                    + "</script></body></html>");
+            File link = new File(dir, "escape-link.txt");
+            if (link.exists() || link.delete()) {
+            }
+            try {
+                android.system.Os.symlink("/etc/hostname", link.getAbsolutePath());
+                append("symlink created");
+            } catch (Throwable t) {
+                append("symlink create failed: " + t);
+            }
+            wv.setWebViewClient(new WebViewClient() {
+                @Override
+                public void onPageFinished(WebView view, String url) {
+                    append("file page finished " + url);
+                }
+                @Override
+                public void onReceivedError(
+                        WebView view, int code, String description, String url) {
+                    append("file error=" + description);
+                }
+            });
+            wv.loadWhenSized("file://" + note.getAbsolutePath() + "?r=123");
+        } catch (Throwable t) {
+            append("files FAILED: " + t);
+        }
+    }
+
+    private void runStatics() {
+        armRoot();
+        try {
+            WebView.setWebContentsDebuggingEnabled(false);
+            append("debugging=accepted");
+            String ua = WebSettings.getDefaultUserAgent(this);
+            append("defaultUserAgent=" + ua);
+            append("findAddress=" + WebView.findAddress("1 Infinite Loop"));
+            WebView.startSafeBrowsing(this, new ValueCallback<Boolean>() {
+                @Override
+                public void onReceiveValue(Boolean value) {
+                    append("safeBrowsing init=" + value);
+                }
+            });
+            WebView.setSafeBrowsingWhitelist(Collections.<String>emptyList(),
+                    new ValueCallback<Boolean>() {
+                        @Override
+                        public void onReceiveValue(Boolean value) {
+                            append("safeBrowsing whitelist=" + value);
+                        }
+                    });
+            append("privacy=" + (WebView.getSafeBrowsingPrivacyPolicyUrl() != null));
+            WebView.clearClientCertPreferences(new Runnable() {
+                @Override
+                public void run() {
+                    append("clientCert=cleared");
+                }
+            });
+            ClassLoader cl = WebView.getWebViewClassLoader();
+            append("classLoader=" + (cl != null));
+            Intent intent = new Intent();
+            intent.setData(Uri.parse("content://example.test/file"));
+            Uri[] parsed = WebChromeClient.FileChooserParams.parseResult(
+                    Activity.RESULT_OK, intent);
+            append("parseFileChooser=" + (parsed != null && parsed.length == 1
+                    && "content://example.test/file".equals(parsed[0].toString())));
+            append("parseCancel=" + (WebChromeClient.FileChooserParams.parseResult(
+                    Activity.RESULT_CANCELED, intent) == null));
+        } catch (Throwable t) {
+            append("statics FAILED: " + t);
+        }
+    }
+
+    private void runHistory() {
+        LinearLayout root = armRoot();
+        final SettingsWebView wv = new SettingsWebView(this);
+        root.addView(wv, new LinearLayout.LayoutParams(900, 620));
+        wv.getSettings().setJavaScriptEnabled(true);
+        final int[] loads = {0};
+        wv.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                int n = ++loads[0];
+                if (n == 1) {
+                    append("history first canBack=" + view.canGoBack());
+                    view.loadDataWithBaseURL("http://example.test/two",
+                            "<html><body>second page</body></html>",
+                            "text/html", "utf-8", "http://example.test/two");
+                } else if (n == 2) {
+                    append("history second canBack=" + view.canGoBack()
+                            + " canForward=" + view.canGoForward());
+                    view.goBack();
+                } else {
+                    append("history back canBack=" + view.canGoBack()
+                            + " canForward=" + view.canGoForward());
+                }
+            }
+        });
+        wv.runWhenSized(() -> wv.loadDataWithBaseURL("http://example.test/one",
+                "<html><body>first page</body></html>",
+                "text/html", "utf-8", "http://example.test/one"));
     }
 }

@@ -72,6 +72,11 @@ final class AcosSessionSocket {
         }
 
         @Override
+        public org.json.JSONObject engineInfo() {
+            return mSocket.engineInfo();
+        }
+
+        @Override
         public void close() {
             mSocket.close();
             try {

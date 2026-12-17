@@ -98,6 +98,8 @@ public final class AcosWebViewTransport {
 
         String sessionName();
 
+        JSONObject engineInfo();
+
         void close();
     }
 
