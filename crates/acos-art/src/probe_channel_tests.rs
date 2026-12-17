@@ -163,3 +163,47 @@ fn the_forked_child_installs_the_probe_fifo_as_stdin_before_its_sandbox() {
         "the Z4 cohort path installs the probe channel too"
     );
 }
+
+#[test]
+fn the_probe_reset_wake_reaches_the_guest_and_the_launch_main_clears_dirty_regions() {
+    let dir = scratch_dir("reset");
+    let mut channel = Some(GuestProbeChannel::fifo(
+        open_guest_probe_fifo(&dir).expect("create the session probe FIFO"),
+    ));
+    let path = dir.join(GUEST_PROBE_FIFO);
+    let (tx, rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let file = std::fs::File::open(&path).expect("child-side open");
+        let mut lines = Vec::new();
+        for line in BufReader::new(file).lines().take(2) {
+            lines.push(line.expect("probe line"));
+        }
+        let _ = tx.send(lines);
+    });
+    let state = std::sync::Arc::new(std::sync::Mutex::new(ProbeState::default()));
+    request_guest_probe(&mut channel, &state);
+    request_guest_probe_reset(&mut channel, &state);
+    assert_eq!(state.lock().unwrap().wakes_sent, 2);
+    let seen = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("child received the wakes");
+    assert_eq!(seen, vec!["PROBE", "PROBE RESET"]);
+    reader.join().expect("reader thread");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let src = include_str!("../guest/java/dev/acos/art/LaunchMain.java");
+    assert!(src.contains("word.equalsIgnoreCase(\"PROBE RESET\")"));
+    assert!(src.contains("sDirtyWindowReset = true;"));
+    assert!(src.contains("int[] loc = occluded.tmpLoc;"));
+    assert!(src.contains("if (occluded == null) occluded = new OcclusionWalk();"));
+    let emit = src.split("static void emitProbe(").nth(1).expect("emitProbe");
+    let reset = emit.find("sRecentDirtyRegions.clear();").expect("dirty reset");
+    let walk = emit.find("final long windowCmdDone").expect("tree walk");
+    assert!(reset < walk, "dirty regions are cleared at sample start");
+    let anim = src
+        .split("static void collectAnimatorDiagnostics(")
+        .nth(1)
+        .expect("collectAnimatorDiagnostics");
+    let infinite = anim.find("if (infinite) addDiag(s.infiniteAnimators").expect("filtered infinite animators");
+    assert!(infinite > 0);
+}

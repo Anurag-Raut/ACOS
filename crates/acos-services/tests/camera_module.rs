@@ -312,8 +312,8 @@ fn off_mode_returns_empty_list_and_refuses_open_with_stub_attach_hint() {
     assert_eq!(row.module, MODULE_ID);
     assert_eq!(
         row.reaction,
-        AospReaction::Tombstone,
-        "media.camera decision row remains documented in TOMBSTONES"
+        AospReaction::OffNode,
+        "media.camera decision row is the no-hardware off node"
     );
 
     // Tombstone::error() itself must use each module's default_profile (never

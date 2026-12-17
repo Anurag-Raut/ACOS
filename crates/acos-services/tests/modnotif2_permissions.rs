@@ -367,6 +367,7 @@ fn the_launch_config_pre_grants_and_pre_denies() {
             }),
         )
         .expect("config"),
+        auto: None,
     };
     registry
         .attach_session(&mut host, &[spec])

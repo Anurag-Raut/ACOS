@@ -1,0 +1,38 @@
+version: 1
+name: negative-auto-attach-permissions-wrong
+description: >-
+  With system.permissions auto-attached from the dangerous manifest permissions
+  the dialog grants CAMERA and ACCESS_FINE_LOCATION; asserting the ungranted
+  state must fail with ASSERTION_FAILED instead of passing.
+app: fixtures/build/apps/perm-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - ui.offscreen
+  - ui.text
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 1024, wall_ms: 240000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.permprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: state}
+      timeout_ms: 20000
+  - tap:
+      selector: {id: request}
+  - wait_for:
+      selector: {id: allow_button}
+      timeout_ms: 30000
+  - tap:
+      selector: {id: allow_button}
+  - wait_for:
+      selector: {text: {contains: "result request=7 n=2 m=2 CAMERA=0 LOCATION=0"}}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: state}
+      text: {exact: "state after: CAMERA=-1 LOCATION=-1"}

@@ -1,0 +1,30 @@
+version: 1
+name: negative-auto-attach-webview-wrong
+description: >-
+  With an explicit webview:off spec the module does not auto-attach, so the
+  WebView probe never reports the WebSettings defaults; expecting them must
+  fail with ASSERTION_FAILED.
+app: fixtures/build/apps/webview-settings-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+services:
+  - id: webview
+    profile: off
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 768, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewsettings/.MainActivity
+      clear_state: true
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "defaults: fixed=13 encoding=windows-1252 minFont=0 minLogical=0 layout=NORMAL domStorage=true"}
+      timeout_ms: 12000

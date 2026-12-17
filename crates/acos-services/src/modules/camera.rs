@@ -10,7 +10,7 @@
 //!
 //! # Profiles & Owner Decisions
 //!
-//! * `off` (Owner Default "Z") — [`CameraModule::off_node`] serves `media.camera`
+//! * `off` (Owner Default "Z") — [`CameraModule::off_nodes`] serves `media.camera`
 //!   so `CameraManager.getCameraIdList()` returns `[]` like a camera-less device,
 //!   while `openCamera` / `connectDevice` / `getCameraCharacteristics` answer
 //!   structured `UNSUPPORTED_ANDROID_API` naming `hw.camera` (`profile: "stub"`).
@@ -56,7 +56,7 @@ use crate::exception::{write_no_exception, EX_SERVICE_SPECIFIC};
 use crate::host::{CallResult, NodeRegistrar, PendingDelivery, ServiceHost, ServiceObject};
 use crate::module::{
     attach_call, AttachMode, Budget, ControlOp, Module, ModuleConfig, ModuleManifest,
-    ModuleReport, Profile, SecurityClass, ServiceProvide,
+    ModuleReport, OffNode, Profile, SecurityClass, ServiceProvide,
 };
 use crate::modules::camera_metadata;
 use crate::permissions::{PermissionStore, PERMISSION_GRANTED};
@@ -2497,8 +2497,12 @@ impl Module for CameraModule {
         manifest_ref()
     }
 
-    fn off_node(&self) -> Option<Box<dyn ServiceObject>> {
-        Some(Box::new(CameraOffService))
+    fn off_nodes(&self) -> Vec<OffNode> {
+        vec![OffNode {
+            service: SERVICE_NAME,
+            descriptor: DESCRIPTOR,
+            node: Box::new(CameraOffService),
+        }]
     }
 
     fn attach(
@@ -2726,6 +2730,14 @@ impl Module for CameraModule {
 
     fn report(&self) -> ModuleReport {
         let mut report = ModuleReport::of(manifest_ref(), self.profile);
+        if self.profile == Profile::Off {
+            report.reason = Some(
+                "module is off; no camera hardware: media.camera off node reports no cameras \
+                 (getCameraIdList is empty, openCamera answers no camera); attach hw.camera:stub \
+                 for deterministic pattern frames or hw.camera:scripted for host frames"
+                    .to_string(),
+            );
+        }
         if self.profile.is_attached() {
             let (calls, unsupported, listeners, opened, frames, pattern, active_frame) = self
                 .state

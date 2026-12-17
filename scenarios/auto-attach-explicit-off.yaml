@@ -1,0 +1,34 @@
+version: 1
+name: auto-attach-explicit-off
+description: >-
+  perm-probe declares dangerous permissions, but an explicit
+  system.permissions:off spec wins over auto-attach: launch succeeds with the
+  module off and its control surface refuses with SERVICE_MODULE_REJECTED.
+app: fixtures/build/apps/perm-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - ui.offscreen
+  - ui.text
+services:
+  - id: system.permissions
+    profile: off
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.permprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: state}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: state}
+      text: {exact: "state before: CAMERA=-1 LOCATION=-1"}
+  - service_ctl:
+      module: system.permissions
+      op: state
+      expect: {ok: false, code: SERVICE_MODULE_REJECTED}

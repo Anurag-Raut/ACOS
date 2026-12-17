@@ -40,6 +40,10 @@ pub enum ErrorCode {
     WrongAbi,
     /// The APK ships native code, but none for the host ABI (names the available ABIs).
     UnsupportedAbi,
+    /// A real module's declared system app APK is not staged on the host.
+    SystemApkMissing,
+    /// The requested configuration cannot be honoured by this launch path.
+    UnsupportedConfiguration,
     /// Capture/observe was requested on a headless session.
     NoDisplay,
     /// Text/semantics were requested but the chosen route cannot provide them.
@@ -404,6 +408,8 @@ impl ErrorCode {
             ErrorCode::RequiresGms => "REQUIRES_GMS",
             ErrorCode::WrongAbi => "WRONG_ABI",
             ErrorCode::UnsupportedAbi => "UNSUPPORTED_ABI",
+            ErrorCode::SystemApkMissing => "SYSTEM_APK_MISSING",
+            ErrorCode::UnsupportedConfiguration => "UNSUPPORTED_CONFIGURATION",
             ErrorCode::NoDisplay => "NO_DISPLAY",
             ErrorCode::NoText => "NO_TEXT",
             ErrorCode::UnsupportedRelocation => "UNSUPPORTED_RELOCATION",
@@ -531,6 +537,12 @@ impl ErrorCode {
             }
             ErrorCode::UnsupportedAbi => {
                 "The APK has native libraries for other ABIs only. Use an ABI-split or universal build that includes the engine ABI (x86_64), or do not request native loading."
+            }
+            ErrorCode::SystemApkMissing => {
+                "A real service module needs its declared system app APK staged on the host before launch. Read error.details.module/package/missing_apk/staging, stage that APK (build it with tools/build/build-apps.sh or point the module's config/env at a built APK), then retry the launch."
+            }
+            ErrorCode::UnsupportedConfiguration => {
+                "This launch configuration is not supported by the chosen path. For `network: real` under the persistent Host Zygote (`ACOS_ART_ZYGOTE=on`), run without the zygote: unset `ACOS_ART_ZYGOTE` and relaunch."
             }
             ErrorCode::NoDisplay => {
                 "Create the session with a display (offscreen:WxH) before capture/observe, or drop the step for a headless logic-only scenario."
@@ -807,6 +819,8 @@ impl ErrorCode {
             | ErrorCode::RequiresGms
             | ErrorCode::WrongAbi
             | ErrorCode::UnsupportedAbi
+            | ErrorCode::SystemApkMissing
+            | ErrorCode::UnsupportedConfiguration
             | ErrorCode::NoDisplay
             | ErrorCode::NoText
             | ErrorCode::UnsupportedRelocation
@@ -912,6 +926,8 @@ impl ErrorCode {
             | ErrorCode::RequiresGms
             | ErrorCode::WrongAbi
             | ErrorCode::UnsupportedAbi
+            | ErrorCode::SystemApkMissing
+            | ErrorCode::UnsupportedConfiguration
             | ErrorCode::NoDisplay
             | ErrorCode::NoText
             | ErrorCode::UnsupportedRelocation
@@ -1107,6 +1123,8 @@ pub const ALL_ERROR_CODES: &[ErrorCode] = &[
     ErrorCode::RequiresGms,
     ErrorCode::WrongAbi,
     ErrorCode::UnsupportedAbi,
+    ErrorCode::SystemApkMissing,
+    ErrorCode::UnsupportedConfiguration,
     ErrorCode::NoDisplay,
     ErrorCode::NoText,
     ErrorCode::UnsupportedRelocation,

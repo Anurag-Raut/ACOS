@@ -504,6 +504,8 @@ pub struct ModuleSpec {
     pub profile: Profile,
     /// Module-specific configuration (launch config, scripted state).
     pub config: ModuleConfig,
+    /// Why the launcher added this spec itself (never read from JSON input).
+    pub auto: Option<String>,
 }
 
 impl ModuleSpec {
@@ -514,6 +516,7 @@ impl ModuleSpec {
             id: id.into(),
             profile,
             config: ModuleConfig::default(),
+            auto: None,
         }
     }
 
@@ -646,6 +649,14 @@ impl ModuleSpec {
     /// The launch-reply / verdict row for this request.
     #[must_use]
     pub fn to_json(&self) -> Value {
+        if let Some(reason) = &self.auto {
+            return json!({
+                "id": self.id,
+                "profile": self.profile.as_str(),
+                "config": self.config.to_json(),
+                "auto": reason,
+            });
+        }
         json!({
             "id": self.id,
             "profile": self.profile.as_str(),
@@ -689,6 +700,86 @@ pub fn system_apks(specs: &[ModuleSpec]) -> Vec<std::path::PathBuf> {
         }
     }
     out
+}
+
+/// One `real` module's declared system app whose host APK is not staged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissingSystemApk {
+    /// Module that needs it.
+    pub module: &'static str,
+    /// System package the manifest declares (`system_apps`).
+    pub app: &'static str,
+    /// Resolved host path that should hold the APK.
+    pub path: std::path::PathBuf,
+    /// How the caller can stage the missing APK.
+    pub staging: String,
+}
+
+/// Return the first `real` module system APK that is missing from disk.
+///
+/// The launcher calls this before staging anything else, so a missing
+/// `com.android.permissioncontroller` or `com.android.webview` provider is a
+/// structured pre-guest refusal naming the missing piece and how to stage it,
+/// never an I/O crash inside the staging loop or a fake success.
+#[must_use]
+pub fn missing_system_apk(specs: &[ModuleSpec]) -> Option<MissingSystemApk> {
+    let registry = ModuleRegistry::standard();
+    for spec in specs {
+        if spec.profile != Profile::Real {
+            continue;
+        }
+        let Some(manifest) = registry.manifests().into_iter().find(|m| m.id == spec.id) else {
+            continue;
+        };
+        for app in manifest.system_apps {
+            let resolved = crate::modules::system_app_apk(&spec.id, app, &spec.config);
+            let missing = resolved
+                .as_ref()
+                .is_none_or(|path| !path.is_file());
+            if !missing {
+                continue;
+            }
+            let path = resolved.unwrap_or_else(|| std::path::PathBuf::from(app));
+            let staging = staging_hint(manifest.id, app, &path);
+            return Some(MissingSystemApk {
+                module: manifest.id,
+                app,
+                path,
+                staging,
+            });
+        }
+    }
+    None
+}
+
+fn staging_hint(module: &str, app: &str, path: &std::path::Path) -> String {
+    if module == crate::modules::permissions::MODULE_ID {
+        return format!(
+            "stage the permission controller APK at {}: run \
+             `ACOS_APP_ONLY=permissioncontroller tools/build/build-apps.sh` (or \
+             `tools/release/install.sh`), or point ACOS_PERMISSION_CONTROLLER_APK at \
+             a built permissioncontroller.apk, or set services config {{\"apk\": \"...\"}}; \
+             the session needs the {} system app to answer requestPermissions",
+            path.display(),
+            app
+        );
+    }
+    if module == crate::modules::webview::MODULE_ID {
+        return format!(
+            "stage the WebView provider APK at {}: run \
+             `tools/build/build-webview-provider.sh --out fixtures/build/apps/webview-provider.apk` \
+             (or `tools/release/install.sh`), or point ACOS_WEBVIEW_PROVIDER_APK at a built \
+             webview-provider.apk, or set services config {{\"provider_apk\": \"...\"}}; \
+             the session needs the {} package for android.webkit.WebView",
+            path.display(),
+            app
+        );
+    }
+    format!(
+        "stage the {} system app APK at {} and pass its path in the module config",
+        app,
+        path.display()
+    )
 }
 
 /// Per-session module configuration (`services: [{id, profile, config}]`).
@@ -857,6 +948,16 @@ pub fn attach_call(id: &str, profile: Profile) -> String {
     format!("acos_launch {{\"services\": [{{\"id\": \"{id}\", \"profile\": \"{profile}\"}}]}}")
 }
 
+/// One honest disabled-service node a module serves while it is `off`.
+pub struct OffNode {
+    /// `ServiceManager` name the node answers under.
+    pub service: &'static str,
+    /// AIDL interface descriptor the node answers for.
+    pub descriptor: &'static str,
+    /// The disabled-device service object.
+    pub node: Box<dyn ServiceObject>,
+}
+
 /// A module: one unit of Android system pieces with a manifest.
 ///
 /// One object per session (a [`ModuleRegistry`] is per session), so the
@@ -906,30 +1007,34 @@ pub trait Module: Send {
         None
     }
 
-    /// The node that answers this module's name while it is **off**.
+    /// The nodes that answer this module's names while it is **off**.
     ///
     /// ADR-0029's default is "no node": the name answers `null` (AOSP's own
-    /// missing path) or the gap tombstone. A few names have no such path on a
-    /// real device, so they need a present-but-disabled node. There are two ways
-    /// to get one and they are not interchangeable:
+    /// missing path) or the gap tombstone. A hardware module needs a
+    /// present-but-disabled node when a missing name would crash a manager or
+    /// when the manager reports no hardware through its binder (biometric,
+    /// fingerprint, usb, midi, camera). There are two ways to get one and they
+    /// are not interchangeable:
     ///
     /// * **`core` publishes it** and the module fills it
     ///   ([`crate::core_module::FILLED_BY_MODULE`], ADR-0029 note MODSENS) — this
     ///   is what `sensorservice` and `location` do, because their framework
     ///   client caches the proxy for the process's life and a hot attach must
-    ///   reuse the binder. The module has no `off_node`; a detach empties the
+    ///   reuse the binder. The module has no off node; a detach empties the
     ///   node in place.
     /// * **the module hands one back here** when the name is the module's own and
     ///   no client caches the proxy: [`ModuleRegistry::detach`] installs it after
     ///   the attach scope has been rolled back (so it is not undone with the
-    ///   module's own registrations). No shipped module needs this today.
+    ///   module's own registrations).
     ///
     /// A returned node must answer the *disabled* device state, never data:
     /// the conformance kit's honest-report check rejects a detached module whose
     /// name still serves a working answer.
-    fn off_node(&self) -> Option<Box<dyn ServiceObject>> {
-        None
+    fn off_nodes(&self) -> Vec<OffNode> {
+        Vec::new()
     }
+
+    fn on_off(&mut self, _host: &mut ServiceHost) {}
 }
 
 /// The AOSP behaviour a tombstone name is decided by.
@@ -944,6 +1049,12 @@ pub enum AospReaction {
     /// the client resolves the name lazily inside a `try/catch` and reports the
     /// missing feature. Keep `null`; report the name as `off`.
     Null,
+    /// A stock phone without the hardware still publishes the service and the
+    /// manager reports no hardware through it (BiometricManager
+    /// `BIOMETRIC_ERROR_NO_HARDWARE`, FingerprintManager false, UsbManager empty
+    /// device list, MidiManager empty devices, CameraManager empty id list).
+    /// The module's off nodes serve that AOSP no-hardware state.
+    OffNode,
 }
 
 /// One name a real phone publishes and this build has no module for.
@@ -1007,16 +1118,16 @@ pub const TOMBSTONES: &[Tombstone] = &[
         descriptor: "android.hardware.usb.IUsbManager",
         module: "hw.usb",
         reason: "no USB host/device model",
-        reaction: AospReaction::Tombstone,
-        evidence: "SystemServiceRegistry.java:735-740 fetches with getServiceOrThrow, so a null name already throws ServiceNotFoundException out of getSystemService(UsbManager.class); a tombstone moves that to a structured error at first use and cannot break init",
+        reaction: AospReaction::OffNode,
+        evidence: "SystemServiceRegistry.java:735-740 fetches with getServiceOrThrow, so a null name already throws ServiceNotFoundException out of getSystemService(UsbManager.class); a stock phone without USB hardware still publishes usb and UsbManager answers getDeviceList()={}, getCurrentAccessory()=null, openDevice()/openAccessory()=null, permission queries false and getCurrentFunctions()=0 (the AOSP no-USB-device state); hw.usb off nodes serve that instead of a crash",
     },
     Tombstone {
         name: "midi",
         descriptor: "android.media.midi.IMidiManager",
         module: "hw.midi",
         reason: "no MIDI device model",
-        reaction: AospReaction::Tombstone,
-        evidence: "SystemServiceRegistry.java:1077-1083 getServiceOrThrow + `new MidiManager(proxy)`; null already throws at getSystemService",
+        reaction: AospReaction::OffNode,
+        evidence: "SystemServiceRegistry.java:1077-1083 uses getServiceOrThrow + `new MidiManager(proxy)`, so a null name throws at getSystemService(MidiManager.class); a stock phone without MIDI hardware publishes midi and MidiManager answers getDevices()=[] (empty MidiDeviceInfo[]), getDeviceStatus/getServiceDeviceInfo null and listener registration a no-op; hw.midi off nodes serve that state",
     },
     Tombstone {
         name: "launcherapps",
@@ -1062,20 +1173,28 @@ pub const TOMBSTONES: &[Tombstone] = &[
         evidence: "SystemServiceRegistry.java:1426-1436 getServiceOrThrow; null already throws at getSystemService",
     },
     Tombstone {
+        name: "batteryproperties",
+        descriptor: "android.os.IBatteryPropertiesRegistrar",
+        module: "system.battery",
+        reason: "no battery hardware",
+        reaction: AospReaction::OffNode,
+        evidence: "SystemServiceRegistry resolves batteryproperties and BatteryManager queries the BatteryPropertiesRegistrar; a device without a battery HAL publishes batteryproperties and reports unsupported properties (status -22, BatteryManager getIntProperty/getLongProperty MIN_VALUE); system.battery off node serves that no-hardware state",
+    },
+    Tombstone {
         name: "fingerprint",
         descriptor: "android.hardware.fingerprint.IFingerprintService",
         module: "hw.biometric",
         reason: "no fingerprint/biometric HAL",
-        reaction: AospReaction::Tombstone,
-        evidence: "SystemServiceRegistry.java:916-927 getServiceOrThrow for targetSdk >= O; null already throws at getSystemService",
+        reaction: AospReaction::OffNode,
+        evidence: "SystemServiceRegistry.java:916-927 getServiceOrThrow for targetSdk >= O would crash on null; a phone without a fingerprint sensor publishes fingerprint and FingerprintManager reports isHardwareDetected()/hasEnrolledFingerprints() false, getEnrolledFingerprints() [], getSensorPropertiesInternal() [] and getAuthenticatorId() 0; hw.biometric off nodes serve that no-hardware state",
     },
     Tombstone {
         name: "auth",
         descriptor: "android.hardware.biometrics.IAuthService",
         module: "hw.biometric",
         reason: "no biometric authentication service",
-        reaction: AospReaction::Tombstone,
-        evidence: "SystemServiceRegistry.java:958-967 getServiceOrThrow(Context.AUTH_SERVICE) for BiometricManager; null already throws at getSystemService",
+        reaction: AospReaction::OffNode,
+        evidence: "SystemServiceRegistry.java:958-967 getServiceOrThrow(Context.AUTH_SERVICE) for BiometricManager would crash on null; a phone without biometric hardware publishes auth and BiometricManager.canAuthenticate()=BIOMETRIC_ERROR_NO_HARDWARE (12), hasEnrolledBiometrics() false, getAuthenticatorIds() [] and BiometricPrompt.authenticate() answers onError(TYPE_FINGERPRINT, BIOMETRIC_ERROR_NO_HARDWARE, 0); hw.biometric off nodes serve that state",
     },
     Tombstone {
         name: "print",
@@ -1146,8 +1265,8 @@ pub const TOMBSTONES: &[Tombstone] = &[
         descriptor: "android.hardware.ICameraService",
         module: "hw.camera",
         reason: "no camera attached (module `hw.camera` is off; getCameraIdList returns [], openCamera/connectDevice answers UNSUPPORTED_ANDROID_API)",
-        reaction: AospReaction::Tombstone,
-        evidence: "CameraManager is constructed lazily without transacting; when `hw.camera` is off, `CameraModule::off_node` serves `media.camera` so `getCameraIdList()` returns `[]` like a camera-less device (`addListener` -> empty `CameraStatus[]`, `getNumberOfCameras` -> 0), while `getCameraCharacteristics`/`openCamera`/`connectDevice` answer structured `UNSUPPORTED_ANDROID_API` naming `hw.camera` (`profile: \"stub\"`)",
+        reaction: AospReaction::OffNode,
+        evidence: "CameraManager is constructed lazily without transacting; a camera-less phone publishes media.camera and CameraManager.getCameraIdList() returns [] (getNumberOfCameras() 0, addListener() an empty CameraStatus[]), while openCamera/connectDevice/getCameraCharacteristics answer structured UNSUPPORTED_ANDROID_API naming hw.camera (`profile: \"stub\"`); hw.camera off nodes serve that state",
     },
     Tombstone {
         name: "media_session",
@@ -1337,6 +1456,7 @@ struct Entry {
     module: Box<dyn Module>,
     profile: Profile,
     scope: Option<RegistrationScope>,
+    auto: Option<String>,
 }
 
 /// The per-session module registry: the one source of truth for which modules
@@ -1349,6 +1469,8 @@ pub struct ModuleRegistry {
     providers: HashMap<&'static str, &'static str>,
     /// Tombstones registered by [`Self::install_tombstones`].
     tombstoned: Vec<&'static str>,
+    /// Off-node service names currently registered.
+    off_nodes_installed: Vec<&'static str>,
 }
 
 impl ModuleRegistry {
@@ -1360,6 +1482,7 @@ impl ModuleRegistry {
             attached_order: Vec::new(),
             providers: HashMap::new(),
             tombstoned: Vec::new(),
+            off_nodes_installed: Vec::new(),
         }
     }
 
@@ -1438,6 +1561,7 @@ impl ModuleRegistry {
             module,
             profile: Profile::Off,
             scope: None,
+            auto: None,
         });
         Ok(())
     }
@@ -1557,22 +1681,32 @@ impl ModuleRegistry {
             // registrations are always covered by exactly one scope.
             self.detach(host, id)?;
         }
-        // A tombstone for a name this module provides must go before the module
-        // registers its own node: two nodes with the same descriptor would make
-        // `checkService` answer the tombstone (which says "not attached").
+        let off_services: Vec<&'static str> = self.entries[index]
+            .module
+            .off_nodes()
+            .into_iter()
+            .map(|node| node.service)
+            .collect();
         let replaced: Vec<&'static str> = {
             let manifest = self.entries[index].module.manifest();
-            manifest
+            let mut names: Vec<&'static str> = manifest
                 .services
                 .iter()
                 .map(|service| service.name)
                 .filter(|name| self.tombstoned.contains(name))
-                .collect()
+                .collect();
+            for name in off_services {
+                if self.off_nodes_installed.contains(&name) && !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            names
         };
         let scope = host.begin_scope();
         for name in &replaced {
             host.remove_service(name);
             self.tombstoned.retain(|tombstoned| tombstoned != name);
+            self.off_nodes_installed.retain(|installed| installed != name);
         }
         let id_for_attach = self.entries[index].module.manifest().id;
         host.clear_detached_binders(id_for_attach);
@@ -1585,19 +1719,25 @@ impl ModuleRegistry {
                         // A feature the module promises but cannot publish would
                         // make `hasSystemFeature` disagree with the attached
                         // set; roll the attach back rather than lie.
-                        self.entries[index].module.detach(host)?;
+                        let detach_result = self.entries[index].module.detach(host);
                         host.end_scope(scope);
+                        self.install_tombstones(host);
+                        if let Err(detach_error) = detach_result {
+                            return Err(detach_error);
+                        }
                         return Err(error);
                     }
                 }
                 let id = self.entries[index].module.manifest().id;
                 self.entries[index].profile = profile;
                 self.entries[index].scope = Some(scope);
+                self.entries[index].auto = None;
                 self.attached_order.push(id);
                 Ok(())
             }
             Err(error) => {
                 host.end_scope(scope);
+                self.install_tombstones(host);
                 Err(error)
             }
         }
@@ -1645,30 +1785,23 @@ impl ModuleRegistry {
         let id = self.entries[index].module.manifest().id;
         self.attached_order.retain(|attached| *attached != id);
 
-        // The name is now unserved again: put its tombstone back, so a detached
-        // module's name never falls back to a silent null.
-        // Only the module that *owns* a name restores its tombstone. `core`
-        // provides several names another module takes over (`location`), and
-        // detaching `core` must not put a tombstone back for a name whose owner
-        // is still a different, detached module: the registry installs those on
-        // the next `install_tombstones`, and restoring them here would leave a
-        // registration behind after a detach (the kit's
-        // `detaching_core_removes_its_registrations` check).
-        let has_off_node = self.entries[index].module.off_node().is_some();
-        let restore: Vec<&'static Tombstone> = if has_off_node {
-            Vec::new()
-        } else {
-            self.entries[index]
-                .module
-                .manifest()
-                .services
-                .iter()
-                .filter_map(|service| tombstone_for(service.name))
-                .filter(|tombstone| tombstone.reaction == AospReaction::Tombstone)
-                .filter(|tombstone| tombstone.module == id)
-                .filter(|tombstone| !self.tombstoned.contains(&tombstone.name))
-                .collect()
-        };
+        let off_nodes = self.entries[index].module.off_nodes();
+        let off_names: Vec<&'static str> = off_nodes.iter().map(|node| node.service).collect();
+        for node in off_nodes {
+            if self.off_nodes_installed.contains(&node.service) {
+                continue;
+            }
+            host.register_dynamic_named(node.service, node.descriptor, node.node);
+            self.off_nodes_installed.push(node.service);
+        }
+        self.entries[index].module.on_off(host);
+        let restore: Vec<&'static Tombstone> = TOMBSTONES
+            .iter()
+            .filter(|tombstone| tombstone.module == id)
+            .filter(|tombstone| tombstone.reaction == AospReaction::Tombstone)
+            .filter(|tombstone| !off_names.contains(&tombstone.name))
+            .filter(|tombstone| !self.tombstoned.contains(&tombstone.name))
+            .collect();
         for tombstone in restore {
             install_tombstone(host, tombstone);
             self.tombstoned.push(tombstone.name);
@@ -1681,17 +1814,7 @@ impl ModuleRegistry {
         for binder in freed {
             host.mark_detached_binder(binder, id_for_dead);
         }
-        // If the detached module declares an honest disabled node (see
-        // [`Module::off_node`]), restore *its* node so the session returns to
-        // the exact pre-attach state without installing unrelated modules'
-        // off-nodes when `core` detaches.
-        if let Some(node) = self.entries[index].module.off_node() {
-            if let Some(service) = self.entries[index].module.manifest().services.first() {
-                if !self.tombstoned.contains(&service.name) {
-                    host.register_dynamic_named(service.name, service.descriptor, node);
-                }
-            }
-        }
+        self.entries[index].auto = None;
         Ok(())
     }
 
@@ -1779,6 +1902,13 @@ impl ModuleRegistry {
         }
         for spec in specs {
             self.attach(host, &spec.id, spec.profile, &spec.config)?;
+            if let Some(entry) = self
+                .entries
+                .iter_mut()
+                .find(|entry| entry.module.manifest().id == spec.id)
+            {
+                entry.auto = spec.auto.clone();
+            }
         }
         Ok(self.attached())
     }
@@ -1823,6 +1953,11 @@ impl ModuleRegistry {
             for service in entry.module.manifest().services {
                 if !names.contains(&service.name) {
                     names.push(service.name);
+                }
+            }
+            for node in entry.module.off_nodes() {
+                if !names.contains(&node.service) {
+                    names.push(node.service);
                 }
             }
         }
@@ -1879,6 +2014,7 @@ impl ModuleRegistry {
                     "attach": manifest.attach.as_str(),
                     "state": if report.attached { "attached" } else { "off" },
                     "fidelity": profile.map(Profile::as_str).unwrap_or(Profile::Off.as_str()),
+                    "auto": entry.auto,
                     "reason": report.reason,
                     "details": report.details,
                 })
@@ -1964,7 +2100,12 @@ impl ModuleRegistry {
                 }
             }
             let has_off_node = self.entries.iter().any(|entry| {
-                entry.module.manifest().id == tombstone.module && entry.module.off_node().is_some()
+                entry.module.manifest().id == tombstone.module
+                    && entry
+                        .module
+                        .off_nodes()
+                        .iter()
+                        .any(|node| node.service == tombstone.name)
             });
             if has_off_node {
                 continue;
@@ -1973,41 +2114,31 @@ impl ModuleRegistry {
             self.tombstoned.push(tombstone.name);
             installed.push(tombstone.name);
         }
-        // The other half of "off is honest": a name that a real device always
-        // publishes has a documented disabled node instead of a tombstone
-        // ([`Module::off_node`]). It is installed here so every launch path gets
-        // the device's disabled answer before the guest boots, and so the
-        // conformance kit's baseline is the same state a detach restores.
         self.install_off_nodes(host);
         installed
     }
 
-    /// Install the honest "off" node of every module that is not attached and
-    /// declares one ([`Module::off_node`]).
+    /// Install the honest "off" nodes of every module that is not attached and
+    /// declares them ([`Module::off_nodes`]).
     ///
-    /// Idempotent: a name already answered by the same node is replaced, never
-    /// duplicated (`ServiceHost::register_dynamic_named` keeps one node per
-    /// descriptor).
+    /// Idempotent: an already installed off node stays in place.
     pub fn install_off_nodes(&mut self, host: &mut ServiceHost) -> Vec<&'static str> {
         let mut installed = Vec::new();
-        for entry in &self.entries {
-            if entry.profile.is_attached() {
+        for index in 0..self.entries.len() {
+            if self.entries[index].profile.is_attached() {
                 continue;
             }
-            let manifest = entry.module.manifest();
-            let Some(node) = entry.module.off_node() else {
-                continue;
-            };
-            // One node per module: it answers the module's first provided name,
-            // which is the one a phone always publishes.
-            let Some(service) = manifest.services.first() else {
-                continue;
-            };
-            if self.tombstoned.contains(&service.name) {
-                continue;
+            for node in self.entries[index].module.off_nodes() {
+                if self.off_nodes_installed.contains(&node.service)
+                    || self.tombstoned.contains(&node.service)
+                {
+                    continue;
+                }
+                host.register_dynamic_named(node.service, node.descriptor, node.node);
+                self.off_nodes_installed.push(node.service);
+                installed.push(node.service);
             }
-            host.register_dynamic_named(service.name, service.descriptor, node);
-            installed.push(service.name);
+            self.entries[index].module.on_off(host);
         }
         installed
     }
@@ -2042,6 +2173,9 @@ impl ModuleRegistry {
                         "attach_call".into(),
                         json!(attach_call(manifest.id, default_profile(manifest))),
                     );
+                    if let Some(auto) = &entry.auto {
+                        map.insert("auto".into(), json!(auto));
+                    }
                     if let Some(details) = entry.module.report().details {
                         map.insert("details".into(), details);
                     }
@@ -2064,6 +2198,7 @@ impl ModuleRegistry {
                     match tombstone.reaction {
                         AospReaction::Tombstone => "tombstone",
                         AospReaction::Null => "off",
+                        AospReaction::OffNode => "off_node",
                     }
                 };
                 json!({
@@ -2072,7 +2207,11 @@ impl ModuleRegistry {
                     "module": tombstone.module,
                     "state": state,
                     "reason": tombstone.reason,
-                    "aosp": if tombstone.reaction == AospReaction::Tombstone { "tombstone" } else { "null" },
+                    "aosp": match tombstone.reaction {
+                        AospReaction::Tombstone => "tombstone",
+                        AospReaction::Null => "null",
+                        AospReaction::OffNode => "no_hardware",
+                    },
                     "evidence": tombstone.evidence,
                 })
             })
@@ -2084,6 +2223,11 @@ impl ModuleRegistry {
             })).collect::<Vec<_>>(),
             "modules": modules,
             "gaps": gaps,
+            "auto_attach": {
+                "system.permissions": "auto-attached at launch as real when the APK manifest declares a dangerous permission (including an app-declared dangerous permission) and no services spec names system.permissions; an explicit spec (including off) always wins; an auto-attached spec whose system APK is missing is skipped as off and reported via auto",
+                "webview": "auto-attached at launch as real when the APK manifest declares feature android.software.webview or its DEX references android.webkit.WebView/WebViewClient/WebChromeClient/WebSettings and no services spec names webview; an explicit spec (including off) always wins; an auto-attached spec whose system APK is missing is skipped as off and reported via auto (an explicit real spec still refuses with SYSTEM_APK_MISSING)",
+                "accessibility": "auto-attached at launch as real with config introspection:true when the APK bundles lib/x86_64/libflutter.so (Flutter semantics) and no services spec names accessibility; an explicit spec (including off) always wins; an auto-attached spec whose system APK is missing is skipped as off and reported via auto",
+            },
         })
     }
 
@@ -2113,6 +2257,22 @@ impl ModuleRegistry {
              is an implementation, and a verdict that relies on `stub` or `scripted` says \
              so. `attach` is `at-launch` (only in `acos_launch {services: [...]}`) or `hot` \
              (also on a live session with `acos_services`).\n\n",
+        );
+        out.push_str(
+            "At launch the session also auto-attaches `system.permissions` (`real`) when \
+             the APK manifest declares a dangerous permission, `webview` (`real`) when \
+             the manifest declares `android.software.webview` or its DEX references \
+             `android.webkit.WebView`, and `accessibility` (`real`, `config: \
+             {introspection: true}`) when the APK bundles `lib/x86_64/libflutter.so` \
+             (Flutter semantics); an explicit `services` spec for that module \
+             (including `off`) always wins, and an auto-attached module whose \
+             declared system APK is missing is skipped as `off` with the reason \
+             added to `auto` so launch still succeeds; an explicit `real` spec \
+             with a missing system APK still refuses with `SYSTEM_APK_MISSING`. \
+             The launch reply's `modules[]` row carries `auto` with the reason \
+             (for example `manifest declares android.permission.CAMERA`), and \
+             `off` hardware modules answer Android's no-hardware path through \
+             their off nodes.\n\n",
         );
         out.push_str("## Modules\n\n");
         out.push_str(
@@ -2220,10 +2380,12 @@ impl ModuleRegistry {
                 "| `{}` | `{}` | {} | {} |\n",
                 tombstone.name,
                 tombstone.module,
-                if tombstone.reaction == AospReaction::Tombstone {
-                    "structured `UNSUPPORTED_ANDROID_API`"
-                } else {
-                    "Android's missing path (`null`)"
+                match tombstone.reaction {
+                    AospReaction::Tombstone => "structured `UNSUPPORTED_ANDROID_API`",
+                    AospReaction::Null => "Android's missing path (`null`)",
+                    AospReaction::OffNode => {
+                        "Android's no-hardware answer (off node: manager reports no hardware)"
+                    }
                 },
                 tombstone.reason
             ));
@@ -2244,7 +2406,16 @@ impl ModuleRegistry {
             "A module is attached with `acos_launch {services: [{id, profile}]}` or the \
              `--service id[:profile]` CLI flag. `off` means the framework takes its real \
              \"missing\" path and every reply says so. `stub` and `scripted` answers are \
-             never a real implementation and a verdict that relies on them says so.\n\n",
+             never a real implementation and a verdict that relies on them says so. \
+             Launch auto-attaches `system.permissions` (`real`) for an APK manifest that \
+             declares a dangerous permission, `webview` (`real`) for a manifest feature \
+             `android.software.webview` or DEX reference to `android.webkit.WebView`, and \
+             `accessibility` (`real`, `config: {introspection: true}`) for an APK bundling \
+             `lib/x86_64/libflutter.so`; an explicit `services` spec (including `off`) \
+             always wins, and an auto-attached module whose system APK is missing is \
+             skipped as `off` with the reason added to `auto` in the launch reply's \
+             `modules[]` row (an explicit `real` spec still refuses with \
+             `SYSTEM_APK_MISSING`).\n\n",
         );
         out.push_str("| module | profiles | attach | RAM | what it provides |\n");
         out.push_str("|---|---|---|---|---|\n");
@@ -2280,7 +2451,7 @@ impl ModuleRegistry {
         out.push_str(
             "Names a phone publishes that this build does not (module `off`): each one \
              reports the module and the attach call, or answers Android's real missing \
-             path where AOSP needs the null.\n\n",
+             path where AOSP needs the null or the off node's no-hardware state.\n\n",
         );
         out.push_str("| name | module | answer | why |\n|---|---|---|---|\n");
         for tombstone in TOMBSTONES {
@@ -2288,10 +2459,12 @@ impl ModuleRegistry {
                 "| `{}` | `{}` | {} | {} |\n",
                 tombstone.name,
                 tombstone.module,
-                if tombstone.reaction == AospReaction::Tombstone {
-                    "structured `UNSUPPORTED_ANDROID_API`"
-                } else {
-                    "Android's missing path (`null`)"
+                match tombstone.reaction {
+                    AospReaction::Tombstone => "structured `UNSUPPORTED_ANDROID_API`",
+                    AospReaction::Null => "Android's missing path (`null`)",
+                    AospReaction::OffNode => {
+                        "Android's no-hardware answer (off node: manager reports no hardware)"
+                    }
                 },
                 tombstone.reason
             ));

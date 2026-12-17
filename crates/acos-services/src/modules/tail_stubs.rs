@@ -11,7 +11,8 @@
 //!
 //! | module | name | profile | answers |
 //! |---|---|---|---|
-//! | `hw.usb` | `usb` | stub | `getDeviceList` → empty `Bundle` (no USB device), `getCurrentFunctions` → `0` |
+//! | `hw.usb` | `usb` | stub | `getDeviceList` → empty `Bundle` (no USB device), `getCurrentFunctions` → `0`; off node answers the no-hardware manager state |
+//! | `hw.midi` | `midi` | off | off node: `getDevices` → `[]`, `getServiceDeviceInfo`/`getDeviceStatus` → null (no MIDI hardware) |
 //! | `system.dropbox` | `dropbox` | stub | `isTagEnabled` → false, `getNextEntry[WithAttribution]` → null (no entry) |
 //! | `hw.nfc` | `nfc` | off | `NfcAdapter` throws `UnsupportedOperationException` before any binder (it checks `FEATURE_NFC`), so there is no client path to answer |
 //! | `system.wallpaper` | `wallpaper` | off | a null binder is AOSP's own `DisabledWallpaperManager`, a working manager |
@@ -28,8 +29,8 @@ use crate::error::{Result, ServiceError};
 use crate::exception::write_no_exception;
 use crate::host::{CallResult, ServiceHost, ServiceObject};
 use crate::module::{
-    AttachMode, Budget, ControlOp, Module, ModuleConfig, ModuleManifest, ModuleReport, Profile,
-    SecurityClass, ServiceProvide,
+    AttachMode, Budget, ControlOp, Module, ModuleConfig, ModuleManifest, ModuleReport, OffNode,
+    Profile, SecurityClass, ServiceProvide,
 };
 
 /// What a stub service answers.
@@ -37,6 +38,10 @@ use crate::module::{
 pub enum StubAnswer {
     /// `IUsbManager`: no USB device is attached or configured.
     Usb,
+    /// `IUsbManager`: off node for a phone without USB hardware.
+    UsbOff,
+    /// `IMidiManager`: off node for a phone without MIDI hardware.
+    Midi,
     /// `IDropBoxManagerService`: no DropBox entry exists, no tag is enabled.
     DropBox,
 }
@@ -151,6 +156,14 @@ stub_module!(
     "com.android.internal.os.IDropBoxManagerService",
     StubAnswer::DropBox
 );
+off_module!(
+    MIDI,
+    "hw.midi",
+    "MIDI: off (no MIDI hardware), off node answers empty device lists and null device info",
+    "midi",
+    "android.media.midi.IMidiManager",
+    "no MIDI hardware: a phone without MIDI publishes midi and MidiManager answers getDevices()=[] and null device info/status; off nodes serve that no-hardware state"
+);
 
 off_module!(
     NFC,
@@ -226,6 +239,14 @@ pub fn modules() -> Vec<Box<dyn Module>> {
             profile: Profile::Off,
             off_reason: None,
             answer: Some(StubAnswer::Usb),
+        }),
+        Box::new(TailStubModule {
+            manifest: &MIDI,
+            profile: Profile::Off,
+            off_reason: Some(
+                "no MIDI hardware: a phone without MIDI answers getDevices()=[] and null device info/status",
+            ),
+            answer: Some(StubAnswer::Midi),
         }),
         Box::new(TailStubModule {
             manifest: &DROPBOX,
@@ -349,6 +370,70 @@ impl ServiceObject for StubService {
                 reply.write_int64(0);
                 Ok(true)
             }
+            (StubAnswer::UsbOff, 1) => {
+                write_no_exception(reply);
+                crate::parcelable::write_bundle(reply, Some(&crate::value::Bundle::new()))?;
+                Ok(true)
+            }
+            (StubAnswer::UsbOff, 2 | 3 | 4 | 36 | 38) => {
+                write_no_exception(reply);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            (StubAnswer::UsbOff, 13 | 14 | 15 | 16 | 21 | 23 | 33) => {
+                write_no_exception(reply);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            (StubAnswer::UsbOff, 43) => {
+                write_no_exception(reply);
+                Ok(true)
+            }
+            (StubAnswer::UsbOff, 39 | 44) => {
+                write_no_exception(reply);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            (StubAnswer::UsbOff, 26 | 30) => {
+                write_no_exception(reply);
+                reply.write_int64(0);
+                Ok(true)
+            }
+            (StubAnswer::UsbOff, 27 | 28 | 35) => {
+                write_no_exception(reply);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            (StubAnswer::UsbOff, 37) => {
+                write_no_exception(reply);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            (StubAnswer::UsbOff, c) => {
+                if matches!(
+                    c,
+                    5..=12 | 17..=20 | 22 | 24 | 25 | 29 | 31 | 32 | 34 | 40..=42
+                ) {
+                    write_no_exception(reply);
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            (StubAnswer::Midi, 1 | 2) => {
+                write_no_exception(reply);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            (StubAnswer::Midi, 8 | 10 | 11) => {
+                write_no_exception(reply);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            (StubAnswer::Midi, 3 | 4 | 5 | 6 | 7 | 9 | 12 | 13) => {
+                write_no_exception(reply);
+                Ok(true)
+            }
             // `boolean isTagEnabled(String tag)` (IDropBoxManagerService code 3):
             // a system without the DropBox service enables no tag.
             (StubAnswer::DropBox, 3) => {
@@ -405,6 +490,29 @@ impl Module for TailStubModule {
         self.manifest
     }
 
+    fn off_nodes(&self) -> Vec<OffNode> {
+        let service = &self.manifest.services[0];
+        match self.answer {
+            Some(StubAnswer::Usb) => vec![OffNode {
+                service: service.name,
+                descriptor: service.descriptor,
+                node: Box::new(StubService {
+                    manifest: self.manifest,
+                    answer: StubAnswer::UsbOff,
+                }),
+            }],
+            Some(StubAnswer::Midi) => vec![OffNode {
+                service: service.name,
+                descriptor: service.descriptor,
+                node: Box::new(StubService {
+                    manifest: self.manifest,
+                    answer: StubAnswer::Midi,
+                }),
+            }],
+            _ => Vec::new(),
+        }
+    }
+
     fn attach(
         &mut self,
         host: &mut ServiceHost,
@@ -454,9 +562,19 @@ impl Module for TailStubModule {
     fn report(&self) -> ModuleReport {
         let mut report = ModuleReport::of(self.manifest, self.profile);
         if !self.profile.is_attached() {
-            report.reason = Some(match self.off_reason {
-                Some(reason) => format!("off: {reason}"),
-                None => format!(
+            report.reason = Some(match (self.answer, self.off_reason) {
+                (Some(StubAnswer::Usb) | Some(StubAnswer::UsbOff), _) => {
+                    "off node: no USB hardware; getDeviceList answers an empty Bundle, \
+                     open/accessory null, permissions false; attach hw.usb:stub for the \
+                     stub device list"
+                        .to_string()
+                }
+                (Some(StubAnswer::Midi), _) => {
+                    "off node: no MIDI hardware; getDevices answers [], device info/status null"
+                        .to_string()
+                }
+                (_, Some(reason)) => format!("off: {reason}"),
+                _ => format!(
                     "module is off; attach it: {}",
                     crate::module::attach_call(self.manifest.id, Profile::Stub)
                 ),
@@ -465,6 +583,14 @@ impl Module for TailStubModule {
             report.reason = Some(match self.answer {
                 Some(StubAnswer::Usb) => {
                     "stub profile: no USB host/device model; getDeviceList answers an empty Bundle and getCurrentFunctions 0"
+                        .to_string()
+                }
+                Some(StubAnswer::UsbOff) => {
+                    "off node: no USB hardware; getDeviceList answers an empty Bundle, open/accessory null, permissions false"
+                        .to_string()
+                }
+                Some(StubAnswer::Midi) => {
+                    "off node: no MIDI hardware; getDevices answers [], device info/status null"
                         .to_string()
                 }
                 Some(StubAnswer::DropBox) => {

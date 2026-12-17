@@ -1,0 +1,453 @@
+#!/usr/bin/env python3
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent.parent
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def read_manifest(path):
+    rows = []
+    lines = Path(path).read_text().splitlines()
+    for line in lines[1:]:
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        while len(parts) < 4:
+            parts.append("")
+        rows.append({
+            "name": parts[0].strip(),
+            "framework": parts[1].strip(),
+            "url": parts[2].strip(),
+            "sha256": parts[3].strip(),
+        })
+    return rows
+
+
+def resolve_apk(entry, apk_dir, fetch):
+    url = entry["url"]
+    if url.startswith(("http://", "https://")):
+        target = Path(apk_dir) / Path(urllib.parse.urlparse(url).path).name
+    else:
+        target = Path(url)
+        if not target.is_absolute():
+            target = REPO / target
+    if target.is_file():
+        return target, None
+    if not fetch or not url.startswith(("http://", "https://")):
+        return None, "missing locally"
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        part = target.with_name(target.name + ".part")
+        with urllib.request.urlopen(url, timeout=180) as resp, open(part, "wb") as out:
+            shutil.copyfileobj(resp, out, length=1024 * 1024)
+        if entry["sha256"] and sha256_file(part) != entry["sha256"]:
+            part.unlink(missing_ok=True)
+            return None, "sha256 mismatch after fetch"
+        part.replace(target)
+        return target, None
+    except Exception as exc:
+        return None, "fetch failed: %s" % exc
+
+
+def resolve_acos(explicit):
+    if explicit:
+        return Path(explicit).resolve()
+    if os.environ.get("ACOS_BIN"):
+        return Path(os.environ["ACOS_BIN"]).resolve()
+    roots = []
+    if os.environ.get("CARGO_TARGET_DIR"):
+        roots.append(Path(os.environ["CARGO_TARGET_DIR"]) / "release")
+    roots.extend([REPO / ".cache/target/release", REPO / "target/release",
+                  REPO / "target/debug"])
+    for root in roots:
+        candidate = root / "acos"
+        if candidate.is_file():
+            return candidate.resolve()
+    return (roots[0] / "acos")
+
+
+def run_cli(acos, args, env, timeout):
+    try:
+        proc = subprocess.run([str(acos), *args], env=env, capture_output=True,
+                              text=True, timeout=timeout)
+        out = proc.stdout or ""
+        env_doc = None
+        try:
+            env_doc = json.loads(out)
+        except ValueError:
+            for line in reversed(out.splitlines()):
+                line = line.strip()
+                if line.startswith("{"):
+                    try:
+                        env_doc = json.loads(line)
+                        break
+                    except ValueError:
+                        continue
+        return proc.returncode, env_doc, proc.stderr or "", False
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", "replace")
+        err = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr or b"").decode("utf-8", "replace")
+        return None, None, err or out, True
+
+
+def env_status(envelope, timed_out):
+    if timed_out:
+        return False, "TIMEOUT", "command timed out"
+    if not isinstance(envelope, dict):
+        return False, "NO_JSON", "command produced no JSON envelope"
+    error = envelope.get("error") or {}
+    ok = envelope.get("ok")
+    status = envelope.get("status")
+    if ok is True and status not in ("fail", "error", "blocked"):
+        return True, None, None
+    code = error.get("code") or envelope.get("code") or "UNKNOWN"
+    message = error.get("message") or error.get("hint") or ""
+    details = error.get("details")
+    if not message and isinstance(details, dict):
+        message = details.get("message") or details.get("reason") or ""
+    return False, str(code), str(message)
+
+
+def one_line(text, limit=160):
+    s = " ".join(str(text or "").split())
+    if not s:
+        return "-"
+    if len(s) > limit:
+        s = s[:limit - 3] + "..."
+    return s.replace("|", "/")
+
+
+def classify(code, message, default):
+    c = (code or "").upper()
+    m = (message or "").lower()
+    if "TIMEOUT" in c or "HANG" in c:
+        return "hang"
+    if "UNSUPPORTED" in c or c in ("UNIMPLEMENTED", "NOT_IMPLEMENTED"):
+        return "unsupported"
+    if any(token in c for token in ("CRASH", "GUEST_EXIT", "EXITED", "ABORT", "KILLED")):
+        return "crash"
+    if "timeout" in m or "timed out" in m:
+        return "hang"
+    if "unsupported" in m and ("api" in m or "backend" in m):
+        return "unsupported"
+    if "fatal exception" in m or "crash" in m:
+        return "crash"
+    return default
+
+
+def collect_nodes(obj, out):
+    if isinstance(obj, dict):
+        if "bounds" in obj and any(k in obj for k in ("clickable", "class", "package")):
+            out.append(obj)
+        for value in obj.values():
+            collect_nodes(value, out)
+    elif isinstance(obj, list):
+        for item in obj:
+            collect_nodes(item, out)
+
+
+def tree_nodes(envelope):
+    result = (envelope or {}).get("result")
+    candidates = []
+    if isinstance(result, dict):
+        for key in ("tree", "nodes", "ui_tree"):
+            if key in result:
+                candidates.append(result[key])
+        candidates.append(result)
+    tree_path = None
+    if isinstance(result, dict):
+        tree_path = result.get("tree_path")
+    for item in candidates:
+        if isinstance(item, str) and Path(item).is_file():
+            try:
+                item = json.loads(Path(item).read_text())
+            except (OSError, ValueError):
+                continue
+        nodes = []
+        collect_nodes(item, nodes)
+        if nodes:
+            return nodes
+    if isinstance(tree_path, str) and Path(tree_path).is_file():
+        try:
+            nodes = []
+            collect_nodes(json.loads(Path(tree_path).read_text()), nodes)
+            return nodes
+        except (OSError, ValueError):
+            return []
+    return []
+
+
+def has_placeholder_frame(value):
+    if isinstance(value, dict):
+        if value.get("placeholder") is True or value.get("placeholder_suspect") is True:
+            return True
+        if value.get("meaningful") is False:
+            return True
+        return any(has_placeholder_frame(v) for v in value.values())
+    if isinstance(value, list):
+        return any(has_placeholder_frame(v) for v in value)
+    return False
+
+
+def initial_outcome(node_count, placeholder):
+    if placeholder:
+        return "degraded", "PLACEHOLDER_CONTENT", "placeholder frame"
+    if node_count == 0:
+        return "degraded", "EMPTY_TREE", "empty tree (0 nodes)"
+    return None
+
+
+def final_outcome(node_count, placeholder, taps):
+    bad = initial_outcome(node_count, placeholder)
+    if bad is not None:
+        return bad
+    if taps == 0:
+        return "launched", "-", "no tappable targets"
+    return "works", "-", "launched, tree %d nodes, %d tap(s) OK" % (node_count, taps)
+
+
+def clickable_targets(nodes):
+    candidates = []
+    for order, node in enumerate(nodes):
+        if node.get("visible") is False:
+            continue
+        if not node.get("clickable"):
+            continue
+        bounds = node.get("bounds")
+        if not isinstance(bounds, str):
+            continue
+        text = node.get("text")
+        desc = node.get("content_desc")
+        rid = node.get("resource_id")
+        has_text = isinstance(text, str) and bool(text.strip())
+        if has_text:
+            selector = (["--text", text], "text:" + text)
+        elif isinstance(desc, str) and desc.strip():
+            selector = (["--content-desc", desc], "desc:" + desc)
+        elif isinstance(rid, str) and rid.strip():
+            selector = (["--id", rid], "id:" + rid)
+        else:
+            selector = (["--bounds", bounds], "bounds:" + bounds)
+        area = 0
+        match = re.match(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]", bounds)
+        if match:
+            x1, y1, x2, y2 = (int(v) for v in match.groups())
+            area = max(0, x2 - x1) * max(0, y2 - y1)
+        candidates.append((-area, order, selector))
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    targets = []
+    seen = set()
+    for _rank, _order, (args, key) in candidates:
+        if key in seen:
+            continue
+        seen.add(key)
+        targets.append(args)
+        if len(targets) >= 2:
+            break
+    return targets
+
+
+def process_has_runtime(pid, runtime):
+    try:
+        env = Path("/proc/%d/environ" % int(pid)).read_bytes()
+    except OSError:
+        return False
+    return ("ACOS_RUNTIME_DIR=" + str(runtime)).encode() in env.split(b"\0")
+
+
+def stop_daemon(pids, runtime):
+    for pid in pids:
+        if not pid or not process_has_runtime(pid, runtime):
+            continue
+        try:
+            os.kill(int(pid), signal.SIGTERM)
+        except OSError:
+            continue
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        alive = [p for p in pids if p and process_has_runtime(p, runtime)]
+        if not alive:
+            break
+        time.sleep(0.1)
+    for pid in pids:
+        if pid and process_has_runtime(pid, runtime):
+            try:
+                os.kill(int(pid), signal.SIGKILL)
+            except OSError:
+                pass
+
+
+def run_app(acos, entry, apk, env, timeout, pids):
+    inspect_rc, inspect_env, inspect_err, inspect_to = run_cli(
+        acos, ["inspect", str(apk), "--json"], env, min(timeout, 90))
+    ok, code, message = env_status(inspect_env, inspect_to)
+    if not ok:
+        result = classify(code, message, "unsupported")
+        return result, code, one_line(message or inspect_err)
+
+    rc, launch_env, launch_err, launch_to = run_cli(
+        acos, ["launch", str(apk), "--engine", "art", "--keep", "--json"],
+        env, timeout)
+    if isinstance(launch_env, dict):
+        result = launch_env.get("result") or {}
+        if isinstance(result, dict) and result.get("daemon_pid"):
+            pids.add(int(result["daemon_pid"]))
+    ok, code, message = env_status(launch_env, launch_to)
+    if not ok:
+        result = classify(code, message, "crash")
+        try:
+            run_cli(acos, ["session", "destroy", "--session", "s_cli", "--json"],
+                    env, 60)
+        except Exception:
+            pass
+        return result, code, one_line(message or launch_err)
+
+    launch_placeholder = has_placeholder_frame(launch_env.get("result", launch_env))
+    try:
+        rc, obs_env, obs_err, obs_to = run_cli(
+            acos, ["session", "observe", "--session", "s_cli", "--tree", "--full",
+                   "--json"], env, min(timeout, 120))
+        ok, code, message = env_status(obs_env, obs_to)
+        if not ok:
+            result = classify(code, message, "degraded")
+            return result, code, one_line(message or obs_err)
+
+        placeholder = launch_placeholder or has_placeholder_frame(obs_env.get("result", obs_env))
+        nodes = tree_nodes(obs_env)
+        bad = initial_outcome(len(nodes), placeholder)
+        if bad is not None:
+            return bad
+        targets = clickable_targets(nodes)
+        taps = 0
+        for _ in range(2):
+            if not targets:
+                break
+            selector = targets[0]
+            rc, tap_env, tap_err, tap_to = run_cli(
+                acos, ["session", "tap", "--session", "s_cli", *selector,
+                       "--settle", "content", "--json"], env, min(timeout, 120))
+            ok, code, message = env_status(tap_env, tap_to)
+            if not ok:
+                result = "hang" if classify(code, message, "degraded") == "hang" else "degraded"
+                return result, code, one_line(message or tap_err)
+            taps += 1
+            if taps == 2:
+                break
+            rc, obs_env, obs_err, obs_to = run_cli(
+                acos, ["session", "observe", "--session", "s_cli", "--tree", "--full",
+                       "--json"], env, min(timeout, 120))
+            ok, code, message = env_status(obs_env, obs_to)
+            if not ok:
+                result = classify(code, message, "degraded")
+                return result, code, one_line(message or obs_err)
+            placeholder = placeholder or has_placeholder_frame(
+                obs_env.get("result", obs_env))
+            nodes = tree_nodes(obs_env)
+            bad = initial_outcome(len(nodes), placeholder)
+            if bad is not None:
+                return bad
+            targets = clickable_targets(nodes)
+        return final_outcome(len(nodes), placeholder, taps)
+    finally:
+        try:
+            run_cli(acos, ["session", "destroy", "--session", "s_cli", "--json"],
+                    env, 60)
+        except Exception:
+            pass
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="ACOS real-app compatibility report")
+    parser.add_argument("--acos", help="acos binary path")
+    parser.add_argument("--manifest", default=str(HERE / "apps.tsv"))
+    parser.add_argument("--apk-dir", default=str(REPO / ".cache/compat-apks"))
+    parser.add_argument("--fetch", action="store_true")
+    parser.add_argument("--only", help="comma-separated name substrings")
+    parser.add_argument("--timeout", type=int, default=180)
+    parser.add_argument("--keep-scratch", action="store_true")
+    args = parser.parse_args(argv)
+
+    acos = resolve_acos(args.acos)
+    entries = read_manifest(args.manifest)
+    if args.only:
+        needles = [n.strip().lower() for n in args.only.split(",") if n.strip()]
+        entries = [e for e in entries if any(n in e["name"].lower() for n in needles)]
+    scratch = REPO / ".cache" / "compat-run" / str(os.getpid())
+    runtime = scratch / "runtime"
+    runtime.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(runtime, 0o700)
+    except OSError:
+        pass
+    env = dict(os.environ)
+    env["ACOS_RUNTIME_DIR"] = str(runtime)
+    env["ACOS_CACHE_DIR"] = str(scratch / "cache")
+    env["ACOS_SERVE_ARTIFACTS"] = str(scratch / "sessions")
+    env.pop("ACOS_NO_DAEMON", None)
+    pids = set()
+    rows = []
+    print("| App | Framework | Result | First failure code | Cause |")
+    print("|---|---|---|---|---|")
+    try:
+        if acos.is_file():
+            rc, det, err, to = run_cli(
+                acos, ["serve", "--detach", "--json", "--engine", "art",
+                       "--idle-timeout", "120"], env, 60)
+            if isinstance(det, dict):
+                for key in ("pid", "daemon_pid"):
+                    if det.get(key):
+                        pids.add(int(det[key]))
+            if not pids:
+                sock = Path(env["ACOS_RUNTIME_DIR"]) / "session.sock"
+                if sock.exists():
+                    pass
+        for entry in entries:
+            apk, problem = resolve_apk(entry, args.apk_dir, args.fetch)
+            if apk is None:
+                print("compat: skip %s: %s" % (entry["name"], problem or "APK missing"),
+                      file=sys.stderr)
+                continue
+            if entry["sha256"]:
+                got = sha256_file(apk)
+                if got != entry["sha256"]:
+                    rows.append((entry, "unsupported", "SHA256_MISMATCH",
+                                 "manifest sha256 %s != %s" % (entry["sha256"][:12], got[:12])))
+                    continue
+            try:
+                result, code, cause = run_app(acos, entry, apk, env, args.timeout, pids)
+            except Exception as exc:
+                result, code, cause = "crash", "HARNESS_ERROR", one_line("%s: %s" % (type(exc).__name__, exc))
+            rows.append((entry, result, code, cause))
+            print("| %s | %s | %s | %s | %s |" % (
+                entry["name"].replace("|", "/"), entry["framework"].replace("|", "/"),
+                result, code or "-", one_line(cause)),
+                flush=True)
+    finally:
+        stop_daemon(pids, runtime)
+        if not args.keep_scratch:
+            shutil.rmtree(scratch, ignore_errors=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

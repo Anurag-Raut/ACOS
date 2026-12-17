@@ -1,0 +1,51 @@
+version: 1
+name: net-loopback-offline
+description: >-
+  With the network module off (airplane mode) an app holding INTERNET still gets
+  working loopback on 127.0.0.1 and ::1, resolves localhost and its own host
+  address, while non-loopback connect fails with ENETUNREACH and DNS fails with
+  UnknownHostException.
+app: fixtures/build/apps/net-loopback-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 512
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.netloopback/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: status, text: {exact: done}}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: echo}
+      text: {exact: pong}
+  - assert_text:
+      selector: {id: ipv6}
+      text: {exact: pong}
+  - assert_text:
+      selector: {id: localhost}
+      text: {regex: '^(127\.0\.0\.1|::1|0:0:0:0:0:0:0:1)$'}
+  - assert_text:
+      selector: {id: localip}
+      text: {regex: '^(127\.0\.0\.1|::1|0:0:0:0:0:0:0:1)$'}
+  - assert_text:
+      selector: {id: external}
+      text: {regex: '(?s).*(ENETUNREACH|Network is unreachable|EHOSTUNREACH|No route to host).*'}
+  - assert_text:
+      selector: {id: dns}
+      text: {contains: UnknownHostException}
+  - assert_no_crash: {}

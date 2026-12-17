@@ -669,12 +669,19 @@
             json!({"id": "core", "profile": "real", "state": "attached", "fidelity": "real",
                    "reason": "x".repeat(400)}),
             json!({"id": "network", "profile": "real", "state": "attached"}),
+            json!({"id": "system.permissions", "profile": "real", "state": "attached",
+                   "auto": "manifest declares android.permission.CAMERA"}),
             json!({"id": "hw.camera", "profile": "off", "state": "off"}),
         ];
         let (attached, off) = attached_modules(&modules);
-        assert_eq!(attached.len(), 2);
+        assert_eq!(attached.len(), 3);
         assert_eq!(off, 1);
         assert_eq!(attached[0], json!({"id": "core", "profile": "real"}));
+        assert_eq!(
+            attached[2],
+            json!({"id": "system.permissions", "profile": "real",
+                   "auto": "manifest declares android.permission.CAMERA"})
+        );
 
         let mut result = json!({
             "modules": modules,
@@ -692,9 +699,9 @@
             "boot_image": {"boot_image": "x".repeat(200)},
         });
         lean_launch_result(&mut result, false);
-        assert_eq!(result["modules"].as_array().unwrap().len(), 2);
+        assert_eq!(result["modules"].as_array().unwrap().len(), 3);
         assert_eq!(result["modules_off"], json!(1));
-        assert_eq!(result["modules_total"], json!(3));
+        assert_eq!(result["modules_total"], json!(4));
         assert!(result.get("boot_image").is_none());
         assert!(result["settle"].get("meaning").is_none());
         assert!(result["timing"].get("input").is_none());
@@ -707,7 +714,7 @@
 
         let mut verbose_result = json!({"modules": modules, "boot_image": {"x": 1}});
         lean_launch_result(&mut verbose_result, true);
-        assert_eq!(verbose_result["modules"].as_array().unwrap().len(), 3);
+        assert_eq!(verbose_result["modules"].as_array().unwrap().len(), 4);
         assert!(verbose_result.get("boot_image").is_some());
     }
 
@@ -813,6 +820,50 @@
         assert!(hint.contains("input landed"), "{hint}");
         assert!(hint.contains("settle: \"content\""), "{hint}");
         assert!(hint.contains("acos_observe_tree"), "{hint}");
+    }
+
+    #[test]
+    fn settle_timeout_envelope_surfaces_guest_animation_diagnostics() {
+        let settle = json!({
+            "mode": "strict",
+            "settled": false,
+            "reason": "animating",
+            "infinite_animators": [{"kind": "value-animator", "label": "ShimmerView"}],
+            "active_view_animations": [{"kind": "view-animation", "label": "Blink"}],
+            "changing_regions": ["[0,0][1080,100]"]
+        });
+        let delivered = json!({"action": "tap", "handled": true, "settle": settle});
+        let envelope =
+            settle_timeout_envelope("req_diag", "s_diag", Trust::Trusted, &settle, delivered);
+        let error = envelope.error().expect("error");
+        assert_eq!(error.code, ErrorCode::Timeout);
+        let details = error.details.as_ref().expect("details");
+        assert_eq!(details["infinite_animators"], settle["infinite_animators"]);
+        assert_eq!(details["active_view_animations"], settle["active_view_animations"]);
+        assert_eq!(details["changing_regions"], settle["changing_regions"]);
+        let hint = error.hint.as_str();
+        assert!(hint.contains("settle: \"content\""), "{hint}");
+        assert!(hint.contains("animations: off"), "{hint}");
+        assert_eq!(compact_timing(&json!({"total_ms": 5})).get("resolve_kind"), None);
+    }
+
+    #[test]
+    fn compact_timing_keeps_resolve_fields() {
+        let timing = json!({
+            "total_ms": 12,
+            "input": {
+                "resolve_kind": "fresh-fast",
+                "resolve_ms": 9,
+                "resolve_age_ms": 4,
+                "guest_command_ms": 3
+            }
+        });
+        let compact = compact_timing(&timing);
+        assert_eq!(compact["resolve_kind"], "fresh-fast");
+        assert_eq!(compact["resolve_ms"], 9);
+        assert_eq!(compact["resolve_age_ms"], 4);
+        assert_eq!(compact["total_ms"], 12);
+        assert!(compact.get("guest_command_ms").is_none());
     }
 
     fn budget_tree() -> Value {

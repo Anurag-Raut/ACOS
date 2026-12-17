@@ -1513,3 +1513,64 @@ fn job_parameters_round_trips() {
     assert_eq!(decoded.field(13), Some(&Value::Int(3)));
     assert_eq!(decoded.field(14), Some(&Value::Str(Some("timeout".into()))));
 }
+
+#[test]
+fn task_description_round_trips_a_resource_icon() {
+    let icon = Parcelable::ordered(
+        "android.graphics.drawable.Icon",
+        vec![
+            Value::Int(2),
+            Value::Str(Some("dev.acos.fixtures.notif".into())),
+            Value::Int(0x7f_01_0002),
+            Value::Cond {
+                present: false,
+                values: vec![],
+            },
+            Value::Int(5),
+        ],
+    );
+    let described = Parcelable::ordered(
+        "android.app.ActivityManager$TaskDescription",
+        vec![
+            Value::Cond {
+                present: false,
+                values: vec![],
+            },
+            Value::Cond {
+                present: true,
+                values: vec![Value::Parcelable(icon.clone())],
+            },
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Int(2),
+            Value::Int(-1),
+            Value::Int(-1),
+            Value::Cond {
+                present: false,
+                values: vec![],
+            },
+            Value::Int(0),
+        ],
+    );
+    let mut parcel = acos_parcel::Parcel::new();
+    parcelable::write_payload(&mut parcel, &described).expect("write TaskDescription with icon");
+    parcel.set_data_position(0);
+    let decoded =
+        parcelable::read_payload("android.app.ActivityManager$TaskDescription", &mut parcel)
+            .expect("read TaskDescription with icon");
+    parcel
+        .enforce_no_data_avail()
+        .expect("the icon branch consumes the whole payload");
+    assert_eq!(decoded.field(1), described.field(1));
+    assert_eq!(
+        decoded.field(1),
+        Some(&Value::Cond {
+            present: true,
+            values: vec![Value::Parcelable(icon)],
+        })
+    );
+}

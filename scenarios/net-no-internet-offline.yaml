@@ -1,0 +1,37 @@
+version: 1
+name: net-no-internet-offline
+description: >-
+  An app without the INTERNET permission gets EACCES from the sandbox socket
+  filter even when the network module is off and loopback is available.
+app: fixtures/build/apps/net-no-internet-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 512
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.netnointernet/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: status, text: {exact: done}}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: result}
+      text: {contains: "result="}
+  - assert_text:
+      selector: {id: result}
+      text: {regex: '(?s).*(EACCES|Permission denied).*'}
+  - assert_no_crash: {}

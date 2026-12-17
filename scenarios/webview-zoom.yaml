@@ -1,0 +1,39 @@
+version: 1
+name: webview-zoom
+description: >-
+  WebSettings.setSupportZoom(true), setBuiltInZoomControls(true) and
+  setDisplayZoomControls(false) are honoured by the provider and getters agree.
+app: fixtures/build/apps/webview-settings-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+expectation: pass
+budgets:
+  memory_mib: 768
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewsettings/.MainActivity
+      extras:
+        zoom: true
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 10000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "zoom= supportZoom=true builtInZoomControls=true displayZoomControls=false"}
+      timeout_ms: 12000
+  - assert_no_crash: {}

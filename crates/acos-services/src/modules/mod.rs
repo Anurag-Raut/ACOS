@@ -1,6 +1,7 @@
 //! The shipped modules (ADR-0029). `core` lives in [`crate::core_module`].
 
 pub mod accessibility;
+pub mod auto_attach;
 pub mod battery;
 pub mod biometric;
 pub mod camera;

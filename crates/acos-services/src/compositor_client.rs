@@ -344,7 +344,8 @@ impl ServiceObject for SurfaceComposerService {
             codes::GET_DISPLAY_STATS => {
                 let _display = data.read_strong_binder().map_err(perr)?;
                 exception::write_no_exception(reply);
-                // DisplayStatInfo { long vsyncTime; long vsyncPeriod; }
+                reply.write_parcelable_marker(true);
+                reply.write_int32(20);
                 reply.write_int64(now_ns());
                 reply.write_int64(PERIOD_NS_60HZ);
                 Ok(true)
@@ -352,11 +353,12 @@ impl ServiceObject for SurfaceComposerService {
             codes::GET_DISPLAY_STATE => {
                 let _display = data.read_strong_binder().map_err(perr)?;
                 exception::write_no_exception(reply);
-                // DisplayState { int layerStack; Rotation orientation; Size
-                // layerStackSpaceRect; } — Rotation is @Backing(type="int") and
-                // Size is {int width; int height}.
+                reply.write_parcelable_marker(true);
+                reply.write_int32(28);
                 reply.write_int32(self.display.layer_stack);
                 reply.write_int32(self.display.orientation);
+                reply.write_parcelable_marker(true);
+                reply.write_int32(12);
                 reply.write_int32(self.display.width);
                 reply.write_int32(self.display.height);
                 Ok(true)
@@ -499,6 +501,50 @@ mod tests {
             assert!(method_name(code).is_some(), "code {code} has no name");
         }
         assert!(method_name(9999).is_none());
+    }
+
+    fn display_reply(code: u32) -> Parcel {
+        let mut host = crate::host::ServiceHost::standard();
+        let sf = host
+            .check_service(SERVICE_NAME)
+            .unwrap()
+            .expect("SurfaceFlinger");
+        let mut data = Parcel::new();
+        data.write_interface_token(DESCRIPTOR).unwrap();
+        data.write_strong_binder_opt(None);
+        data.set_data_position(0);
+        let mut reply = Parcel::new();
+        host.transact(sf, code, &mut data, &mut reply, 0).unwrap();
+        reply.set_data_position(0);
+        assert_eq!(reply.read_int32().unwrap(), crate::exception::NO_EXCEPTION);
+        reply
+    }
+
+    #[test]
+    fn display_stats_reply_has_aosp_aidl_presence_marker_and_body_size() {
+        let mut reply = display_reply(codes::GET_DISPLAY_STATS);
+        assert_eq!(reply.data_size(), 4 + 4 + 4 + 8 + 8);
+        assert_eq!(reply.read_int32().unwrap(), 1);
+        assert_eq!(reply.read_int32().unwrap(), 20);
+        let _vsync_time = reply.read_int64().unwrap();
+        assert_eq!(reply.read_int64().unwrap(), PERIOD_NS_60HZ);
+        assert_eq!(reply.data_avail(), 0);
+    }
+
+    #[test]
+    fn display_state_reply_has_nested_size_parcelable_layout() {
+        let reference = DisplayDescriptor::reference();
+        let mut reply = display_reply(codes::GET_DISPLAY_STATE);
+        assert_eq!(reply.data_size(), 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4);
+        assert_eq!(reply.read_int32().unwrap(), 1);
+        assert_eq!(reply.read_int32().unwrap(), 28);
+        assert_eq!(reply.read_int32().unwrap(), reference.layer_stack);
+        assert_eq!(reply.read_int32().unwrap(), reference.orientation);
+        assert_eq!(reply.read_int32().unwrap(), 1);
+        assert_eq!(reply.read_int32().unwrap(), 12);
+        assert_eq!(reply.read_int32().unwrap(), reference.width);
+        assert_eq!(reply.read_int32().unwrap(), reference.height);
+        assert_eq!(reply.data_avail(), 0);
     }
 
     #[test]

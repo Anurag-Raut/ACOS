@@ -58,6 +58,7 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -322,6 +323,52 @@ static size_t handle_bytes(const nh_t *nh) {
     }
     int bpp = in[NH_BPP] > 0 ? in[NH_BPP] : 4;
     return (size_t)in[NH_STRIDE] * (size_t)in[NH_H] * (size_t)bpp * layers;
+}
+
+static int mul_within(uint64_t a, uint64_t b, uint64_t limit, uint64_t *out) {
+    if (a != 0 && b > limit / a) return 0;
+    *out = a * b;
+    return 1;
+}
+
+static int lock_rect_ok(const nh_t *nh, int l, int t, int w, int h) {
+    const int *in = handle_ints(nh);
+    if (in[NH_W] <= 0 || in[NH_H] <= 0) return 0;
+    if (l < 0 || t < 0 || w < 0 || h < 0) return 0;
+    uint64_t W = (uint64_t)in[NH_W];
+    uint64_t H = (uint64_t)in[NH_H];
+    uint64_t ul = (uint64_t)l;
+    uint64_t ut = (uint64_t)t;
+    if (ul >= W || ut >= H) return 0;
+    uint64_t rw = w == 0 ? W - ul : (uint64_t)w;
+    uint64_t rh = h == 0 ? H - ut : (uint64_t)h;
+    if (rw > W - ul || rh > H - ut) return 0;
+    int64_t signed_bytes = (int64_t)handle_bytes(nh);
+    if (signed_bytes <= 0) return 0;
+    uint64_t limit = (uint64_t)signed_bytes;
+    uint64_t stride = in[NH_STRIDE] > 0 ? (uint64_t)in[NH_STRIDE] : W;
+    if (is_yuv420(in[NH_FORMAT])) {
+        uint64_t row, last;
+        if (!mul_within(ut, stride, limit, &row)) return 0;
+        if (!mul_within(rh - 1, stride, limit, &last)) return 0;
+        if (row > limit || last > limit - row) return 0;
+        uint64_t end = row + last;
+        if (ul > limit - end) return 0;
+        return rw <= limit - end - ul;
+    }
+    uint64_t bpp = in[NH_BPP] > 0 ? (uint64_t)in[NH_BPP] : 4;
+    uint64_t row_px, last_px;
+    if (!mul_within(ut, stride, limit, &row_px)) return 0;
+    if (row_px > limit || ul > limit - row_px) return 0;
+    row_px += ul;
+    if (!mul_within(rh - 1, stride, limit, &last_px)) return 0;
+    if (last_px > limit - row_px || rw > limit - row_px - last_px) return 0;
+    uint64_t end_px = row_px + last_px + rw;
+    uint64_t offset_bytes, end_bytes;
+    if (!mul_within(row_px, bpp, limit, &offset_bytes)) return 0;
+    if (!mul_within(end_px, bpp, limit, &end_bytes)) return 0;
+    if (offset_bytes > limit || end_bytes > limit) return 0;
+    return 1;
 }
 
 /* --------------------------------------------------------------- ctors -----
@@ -1043,4 +1090,152 @@ void mapper_dump_buffer(const void *self, const nh_t *nh, void *outStr, int less
     __asm__("_ZNK7android19GraphicBufferMapper10dumpBufferEPK13native_handleRNSt3__112basic_stringIcNS4_11char_traitsIcEENS4_9allocatorIcEEEEb");
 void mapper_dump_buffer(const void *self, const nh_t *nh, void *outStr, int less) {
     (void)self; (void)nh; (void)outStr; (void)less;
+}
+
+typedef struct {
+    uint32_t tag;
+    uint16_t module_api_version;
+    uint16_t hal_api_version;
+    const char *id;
+    const char *name;
+    const char *author;
+    void *methods;
+    void *dso;
+    uint64_t reserved[32 - 7];
+} acos_hw_module_t;
+
+typedef struct acos_gralloc_module {
+    acos_hw_module_t common;
+    int (*registerBuffer)(const struct acos_gralloc_module *, const nh_t *);
+    int (*unregisterBuffer)(const struct acos_gralloc_module *, const nh_t *);
+    int (*lock)(const struct acos_gralloc_module *, const nh_t *, int, int, int, int, int, void **);
+    int (*unlock)(const struct acos_gralloc_module *, const nh_t *);
+    int (*perform)(const struct acos_gralloc_module *, int, ...);
+    int (*lock_ycbcr)(const struct acos_gralloc_module *, const nh_t *, int, int, int, int, int, acos_android_ycbcr_t *);
+    int (*lockAsync)(const struct acos_gralloc_module *, const nh_t *, int, int, int, int, int, void **, int);
+    int (*unlockAsync)(const struct acos_gralloc_module *, const nh_t *, int *);
+    int (*lockAsync_ycbcr)(const struct acos_gralloc_module *, const nh_t *, int, int, int, int, int, acos_android_ycbcr_t *, int);
+    int (*getTransportSize)(const struct acos_gralloc_module *, const nh_t *, uint32_t *, uint32_t *);
+    int (*validateBufferSize)(const struct acos_gralloc_module *, const nh_t *, uint32_t, uint32_t, int, uint32_t, uint32_t);
+} acos_gralloc_module_t;
+
+static int gralloc0_valid_handle(const nh_t *nh) {
+    return nh && nh->numFds >= 1 && nh->numInts >= NH_NINTS && handle_fd(nh) >= 0;
+}
+
+static int gralloc0_register(const acos_gralloc_module_t *m, const nh_t *nh) {
+    (void)m;
+    return gralloc0_valid_handle(nh) ? 0 : -22;
+}
+
+static int gralloc0_lock(const acos_gralloc_module_t *m, const nh_t *nh, int usage,
+                         int l, int t, int w, int h, void **vaddr) {
+    (void)m; (void)usage;
+    if (!gralloc0_valid_handle(nh) || !vaddr) return -22;
+    const int *in = handle_ints(nh);
+    if (!lock_rect_ok(nh, l, t, w, h)) return -22;
+    void *base = NULL;
+    int32_t rc = do_lock(nh, &base, NULL, NULL);
+    if (rc != 0) return rc;
+    uint8_t *p = (uint8_t *)base;
+    if (is_yuv420(in[NH_FORMAT])) {
+        size_t ystride = 0;
+        yuv420_layout(in[NH_FORMAT], (uint32_t)in[NH_W], (uint32_t)in[NH_H],
+                      (uint32_t)(in[NH_STRIDE] > 0 ? in[NH_STRIDE] : 0),
+                      &ystride, NULL, NULL, NULL, NULL);
+        *vaddr = p + (size_t)t * ystride + (size_t)l;
+    } else {
+        size_t bpp = (size_t)(in[NH_BPP] > 0 ? in[NH_BPP] : 4);
+        size_t stride = (size_t)(in[NH_STRIDE] > 0 ? in[NH_STRIDE] : in[NH_W]);
+        *vaddr = p + ((size_t)t * stride + (size_t)l) * bpp;
+    }
+    return 0;
+}
+
+static int gralloc0_unlock(const acos_gralloc_module_t *m, const nh_t *nh) {
+    (void)m;
+    return do_unlock(nh);
+}
+
+static int gralloc0_lock_ycbcr(const acos_gralloc_module_t *m, const nh_t *nh,
+                               int usage, int l, int t, int w, int h,
+                               acos_android_ycbcr_t *ycbcr) {
+    (void)m; (void)usage; (void)w; (void)h;
+    if (!gralloc0_valid_handle(nh) || !ycbcr) return -22;
+    if (!lock_rect_ok(nh, l, t, w, h)) return -22;
+    if (l != 0 || t != 0) return -22;
+    return do_lock_ycbcr(nh, ycbcr);
+}
+
+static int gralloc0_lock_async(const acos_gralloc_module_t *m, const nh_t *nh,
+                               int usage, int l, int t, int w, int h,
+                               void **vaddr, int fenceFd) {
+    if (fenceFd >= 0) close(fenceFd);
+    return gralloc0_lock(m, nh, usage, l, t, w, h, vaddr);
+}
+
+static int gralloc0_unlock_async(const acos_gralloc_module_t *m, const nh_t *nh, int *fenceFd) {
+    if (fenceFd) *fenceFd = -1;
+    return gralloc0_unlock(m, nh);
+}
+
+static int gralloc0_lock_async_ycbcr(const acos_gralloc_module_t *m, const nh_t *nh,
+                                     int usage, int l, int t, int w, int h,
+                                     acos_android_ycbcr_t *ycbcr, int fenceFd) {
+    if (fenceFd >= 0) close(fenceFd);
+    return gralloc0_lock_ycbcr(m, nh, usage, l, t, w, h, ycbcr);
+}
+
+static int gralloc0_get_transport_size(const acos_gralloc_module_t *m, const nh_t *nh,
+                                       uint32_t *outNumFds, uint32_t *outNumInts) {
+    (void)m;
+    if (!gralloc0_valid_handle(nh) || !outNumFds || !outNumInts) return -22;
+    *outNumFds = 1;
+    *outNumInts = NH_NINTS;
+    return 0;
+}
+
+static int gralloc0_validate_buffer_size(const acos_gralloc_module_t *m, const nh_t *nh,
+                                         uint32_t width, uint32_t height, int format,
+                                         uint32_t usage, uint32_t stride) {
+    (void)m;
+    if (!gralloc0_valid_handle(nh)) return -22;
+    const int *in = handle_ints(nh);
+    if ((uint32_t)in[NH_W] != width || (uint32_t)in[NH_H] != height
+        || in[NH_FORMAT] != format || (stride != 0 && (uint32_t)in[NH_STRIDE] != stride)) {
+        return -22;
+    }
+    uint64_t handle_usage = ((uint64_t)(uint32_t)in[NH_USAGE_HI] << 32)
+        | (uint64_t)(uint32_t)in[NH_USAGE_LO];
+    if ((handle_usage & usage) != usage) return -22;
+    return 0;
+}
+
+static acos_gralloc_module_t g_gralloc0_module = {
+    .common = {
+        .tag = 0x544d5748u,
+        .module_api_version = 0x0001u,
+        .hal_api_version = 0,
+        .id = "gralloc",
+        .name = "ACOS software gralloc0 module",
+        .author = "ACOS",
+    },
+    .registerBuffer = gralloc0_register,
+    .unregisterBuffer = gralloc0_register,
+    .lock = gralloc0_lock,
+    .unlock = gralloc0_unlock,
+    .perform = NULL,
+    .lock_ycbcr = gralloc0_lock_ycbcr,
+    .lockAsync = gralloc0_lock_async,
+    .unlockAsync = gralloc0_unlock_async,
+    .lockAsync_ycbcr = gralloc0_lock_async_ycbcr,
+    .getTransportSize = gralloc0_get_transport_size,
+    .validateBufferSize = gralloc0_validate_buffer_size,
+};
+
+int hw_get_module(const char *id, const acos_hw_module_t **module) {
+    if (!id || !module) return -22;
+    if (strcmp(id, "gralloc") != 0) return -2;
+    *module = &g_gralloc0_module.common;
+    return 0;
 }

@@ -261,6 +261,8 @@ pub struct LaunchResult {
     /// every launch that reached the guest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abi: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_apk: Option<serde_json::Value>,
     pub marker: Option<String>,
 }
 
@@ -480,6 +482,22 @@ fn apply_malloc_controls() {
     }
 }
 
+pub const ZYGOTE_NETWORK_REFUSAL_MESSAGE: &str =
+    "`network: real` is not supported under the persistent Host Zygote (`ACOS_ART_ZYGOTE=on`); run without the zygote";
+
+pub fn zygote_network_refusal(zygote_seam: bool, network_enabled: bool) -> bool {
+    zygote_seam && network_enabled
+}
+
+/// True when the session asks for a real network: the `network` module is
+/// attached `real`, or the standalone spike override is set.
+fn network_real_requested(specs: &[acos_services::module::ModuleSpec]) -> bool {
+    specs.iter().any(|spec| {
+        spec.id == acos_services::modules::network::MODULE_ID
+            && spec.profile == acos_services::module::Profile::Real
+    }) || acos_services::network::spike_override()
+}
+
 /// Run the real `ActivityThread.main`-style startup until `Application.onCreate`.
 pub fn launch(root: &ArtRoot, opts: &LaunchOpts) -> Result<LaunchResult> {
     // W7: the in-process peer's `WmsState` is built from this process's env, so
@@ -625,6 +643,7 @@ struct SecondarySpec {
     guest_lib_dir: String,
     /// `ApplicationInfo.uid` the package manager assigned.
     uid: Option<i32>,
+    internet: bool,
     /// MPROC8: what this process was started for (activity vs service-only).
     kind: SpawnKind,
     /// The service class the spawn request named (empty when the request was an
@@ -820,6 +839,7 @@ impl SecondaryShared {
         };
         sb.app_uid(uid as u32);
         sb.seccomp_guest(true);
+        sb.inet_allowed(spec.internet);
         sb.with_shim(false);
         sb.ro_bind(&self.art_shim, "/data/shim/libartshim.so");
         sb.ro_bind(
@@ -940,6 +960,7 @@ fn reconcile_inherited_keystore_module(
             id: acos_services::modules::keystore::MODULE_ID.to_string(),
             profile: Profile::Real,
             config: ModuleConfig::default(),
+            auto: None,
         });
     }
 }
@@ -1136,6 +1157,10 @@ fn build_secondary_spec(
         guest_lib_root: extra.guest_lib_root.clone(),
         guest_lib_dir: extra.guest_lib_dir.clone(),
         uid: extra.uid,
+        internet: facts.as_ref().is_some_and(|state| {
+            state.check_permission_for(Some(&extra.package), "android.permission.INTERNET")
+                == acos_services::permissions::PERMISSION_GRANTED
+        }),
         kind: SpawnKind::Activity,
         service: String::new(),
         activity: launcher
@@ -1764,6 +1789,7 @@ pub(crate) fn launch_session(
     };
     let ui_mode = acos_services::declared::ui_mode_for_night_mode(night_mode);
     let session_dir: Option<PathBuf> = std::env::var_os("ACOS_ZYGOTE_SESSION").map(PathBuf::from);
+    let zygote_app: Option<PathBuf> = std::env::var_os("ACOS_ZYGOTE_APP").map(PathBuf::from);
     // ZPROD3b: the demand-probe channel of a zygote child. The keeper's stdin
     // is `/dev/null` (`PersistentZygote::start`), so a `PROBE` wake written to
     // this launcher's stub stdin could never reach the forked app: measured as
@@ -1820,6 +1846,9 @@ pub(crate) fn launch_session(
     }
     let inherited_keystore = std::env::var(acos_services::modules::keystore::KEYSTORE_ENV).ok();
     reconcile_inherited_keystore_module(&mut module_specs, inherited_keystore.as_deref());
+    let source_apk = acos_services::apk_facts::open_shared(&opts.apk)
+        .map_err(|e| Error::Layout(format!("app APK: open {}: {e}", opts.apk.display())))?;
+    acos_services::modules::auto_attach::auto_attach_specs(&source_apk, &mut module_specs);
     // WV8: the `webview` module owns the session's WebView socket and the
     // provider package. With it `off` (the default) neither exists, which is
     // Android's own "no WebView provider" path: no `com.android.webview` in the
@@ -1873,6 +1902,46 @@ pub(crate) fn launch_session(
     let guest_apk = format!("/data/app/{apk_name}");
     let package = crate::app::apk_package(&opts.apk)?;
     crate::stage("apk-stage");
+    if let Some(missing) = acos_services::module::missing_system_apk(&module_specs) {
+        let result = system_apk_missing_result(opts, &package, &missing);
+        let message = result.notes.last().cloned().unwrap_or_else(|| {
+            "a real module's system APK is missing from the host".to_string()
+        });
+        write_session_exit(&out, &result, None, None, None, None);
+        if std::env::var_os("ACOSLAUNCH_INTERACTIVE").is_some() {
+            protocol_write(&serde_json::json!({
+                "ok": false,
+                "cmd": "ready",
+                "code": "SYSTEM_APK_MISSING",
+                "retryable": false,
+                "error": message,
+                "module": missing.module,
+                "package": missing.app,
+                "missing_apk": missing.path.display().to_string(),
+                "staging": missing.staging,
+            }));
+        }
+        return Ok(result);
+    }
+    if zygote_network_refusal(
+        session_dir.is_some() || zygote_app.is_some(),
+        network_real_requested(&module_specs),
+    ) {
+        let result = unsupported_configuration_result(opts, &package);
+        write_session_exit(&out, &result, None, None, None, None);
+        if std::env::var_os("ACOSLAUNCH_INTERACTIVE").is_some() {
+            protocol_write(&serde_json::json!({
+                "ok": false,
+                "cmd": "ready",
+                "code": "UNSUPPORTED_CONFIGURATION",
+                "retryable": false,
+                "error": ZYGOTE_NETWORK_REFUSAL_MESSAGE,
+                "network": "real",
+                "zygote": true,
+            }));
+        }
+        return Ok(result);
+    }
 
     // MPROC1: extra APKs (`--extra-apk`, repeatable) are installed into this
     // session beside the launched one. Each gets the same treatment the primary
@@ -1965,8 +2034,7 @@ pub(crate) fn launch_session(
     // (`prime_from`) and the open is dropped at the end of this block, so only the
     // small facts outlive it.
     let (native_libs, installed) = {
-        let source = acos_services::apk_facts::open_shared(&opts.apk)
-            .map_err(|e| Error::Layout(format!("native libs: open {}: {e}", opts.apk.display())))?;
+        let source = Arc::clone(&source_apk);
         let native_libs =
             acos_services::native_libs::install_from(&source, &opts.apk, &native_lib_root)
                 .map_err(|e| Error::Layout(format!("native libs: {e}")))?;
@@ -1974,6 +2042,7 @@ pub(crate) fn launch_session(
         let installed = acos_services::pms::PmsState::from_opened(&opts.apk, &source).ok();
         (native_libs, installed)
     };
+    drop(source_apk);
     match &native_libs {
         acos_services::native_libs::NativeLibInstall::Installed { libs, .. } => {
             eprintln!(
@@ -2388,10 +2457,14 @@ pub(crate) fn launch_session(
         // guest that asks for its own `ApplicationInfo` fails loudly on its
         // own).
         let primary_uid = host.package_uid(&package).map(|uid| uid as u32);
+        let primary_internet = host
+            .package_permission_granted(&package, "android.permission.INTERNET")
+            .unwrap_or(false);
         let has_home = host.has_home_activity();
-        (host, handles, registry, primary_uid, has_home)
+        (host, handles, registry, primary_uid, primary_internet, has_home)
     };
-    let (peer_host, live, peer_registry, primary_uid, session_has_home) = live_handles;
+    let (peer_host, live, peer_registry, primary_uid, primary_internet, session_has_home) =
+        live_handles;
     live.wms
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2748,7 +2821,6 @@ pub(crate) fn launch_session(
     // `LaunchMain.main` with the argv built here. Unset => this function's argv,
     // class path and sandbox are exactly what they were before this seam.
     // See results/art-runtime/Z3.md.
-    let zygote_app: Option<PathBuf> = std::env::var_os("ACOS_ZYGOTE_APP").map(PathBuf::from);
     // H13/B3: the boot-image source is resolved before the sandbox is wired so
     // a bad knob fails the launch instead of silently running another image.
     // H13b: the default (`shared-fixed`) is served from a content-addressed
@@ -2951,6 +3023,7 @@ pub(crate) fn launch_session(
     // its own contract directory (`/sessions/<tag>`, measured: EACCES). With
     // the zygote seam unset this expression is exactly `session_dir.is_none()`.
     sb.seccomp_guest(session_dir.is_none() && zygote_app.is_none());
+    sb.inet_allowed(primary_internet);
     sb.with_shim(false);
     sb.ro_bind(&shims.art_shim, "/data/shim/libartshim.so");
     // The per-run extracted native libraries (installd's `nativeLibraryDir`).
@@ -3007,23 +3080,10 @@ pub(crate) fn launch_session(
         }
     }
     if session_dir.is_some() || zygote_app.is_some() {
-        // ZS/Z4: forward the research security-probe switch into the child.
         if std::env::var_os("ACOS_ZYGOTE_PROBE").is_some() {
             sb.env("ACOS_ZYGOTE_PROBE", "1");
         }
-        // The child loads the production guard itself; it must see the blob.
-        // ZPROD1: a zygote host keeps no session of its own, but its forked
-        // children still need the blob and the loadable `.so`.
-        sb.ro_bind(&root.data.join("seccomp"), "/data/seccomp");
-        if let Some(dir) = &zygote_app {
-            // Z4: same source, same blob, but loadable via System.load from a
-            // classloader namespace (no __stack_chk_fail reference). Pushed
-            // after the directory bind so it wins.
-            sb.ro_bind(
-                &dir.join("lib/libacos_seccomp_guest.so"),
-                "/data/seccomp/libacos_seccomp_guest.so",
-            );
-        }
+        bind_guest_seccomp(&mut sb, &root, primary_internet, zygote_app.as_deref());
     }
     if let Some(ref media_shim) = media_shim {
         sb.ro_bind(media_shim, "/data/shim/libacos_media.so");
@@ -3885,6 +3945,7 @@ pub(crate) fn launch_session(
         // ABI gate: `None` on every launch that reached the guest (the gate
         // returns before this builder).
         abi: None,
+        system_apk: None,
         apk: opts.apk.display().to_string(),
         package,
         until: opts.until.clone(),
@@ -4268,6 +4329,9 @@ struct ProbeSample {
     /// P11: the guest's framework-signal verdict for this sample.
     settled: bool,
     pending: Vec<String>,
+    infinite_animators: Vec<String>,
+    active_view_animations: Vec<String>,
+    changing_regions: Vec<String>,
     /// ROT8: the guest reports the app's task finished: its last Activity is
     /// destroyed and no window root is attached (`settle.window_gone`). The
     /// tree of such a sample is an empty window forest.
@@ -4576,6 +4640,23 @@ fn host_ms() -> u64 {
 /// * `guest_stall_pending_ms` is the guest's own `probe-stalled` mark: a sample
 ///   posted to its main looper that has not run for this long (its main thread
 ///   is busy or blocked; the probe is starved, not silent).
+fn insert_settle_diagnostics(settle: &mut serde_json::Value, sample: &ProbeSample) {
+    if let Some(map) = settle.as_object_mut() {
+        map.insert(
+            "infinite_animators".into(),
+            serde_json::json!(sample.infinite_animators),
+        );
+        map.insert(
+            "active_view_animations".into(),
+            serde_json::json!(sample.active_view_animations),
+        );
+        map.insert(
+            "changing_regions".into(),
+            serde_json::json!(sample.changing_regions),
+        );
+    }
+}
+
 fn probe_health_json(state: &Arc<std::sync::Mutex<ProbeState>>) -> serde_json::Value {
     let state = state.lock().unwrap_or_else(|e| e.into_inner());
     let age = state
@@ -4810,6 +4891,7 @@ fn write_session_exit(
         // put `apk_abis`/`host_abi`/`libs_sample` in the error's `details`
         // without re-reading the APK.
         "abi": result.abi,
+        "system_apk": result.system_apk,
         "cgroup": result.notes.iter().find(|n| n.starts_with("cgroup:")),
         "logd": result.notes.iter().find(|n| n.starts_with("logd:")),
         // H17: a guest that exits 126 before its first frame is the guard
@@ -5190,6 +5272,7 @@ fn abi_gate_result(
             "host_abi": host_abi,
             "libs_sample": libs_sample,
         })),
+        system_apk: None,
         marker: None,
     }
 }
@@ -5235,6 +5318,104 @@ fn disk_full_result(opts: &LaunchOpts, package: &str, free: u64, min: u64) -> La
             min / 1024 / 1024
         )],
         abi: None,
+        system_apk: None,
+        marker: None,
+    }
+}
+
+fn system_apk_missing_result(
+    opts: &LaunchOpts,
+    package: &str,
+    missing: &acos_services::module::MissingSystemApk,
+) -> LaunchResult {
+    LaunchResult {
+        outcome: Outcome::Unsupported,
+        code: Some("SYSTEM_APK_MISSING".to_string()),
+        boot_image: None,
+        apk: opts.apk.display().to_string(),
+        package: package.to_string(),
+        until: opts.until.clone(),
+        application_created: false,
+        activity_launched: false,
+        guest_exit: None,
+        guest_signal: None,
+        wall_ms: 0,
+        activity: None,
+        activity_target: None,
+        timeout_ms: None,
+        application_marker: None,
+        activity_marker: None,
+        looper_trace: Vec::new(),
+        bind_application: BindDelivery {
+            request_bytes: None,
+            delivered: false,
+            app_thread_wire: None,
+            code: acos_binder_peer::peer::BIND_APPLICATION_CODE,
+        },
+        service_calls: Vec::new(),
+        unsupported: Vec::new(),
+        stdout: String::new(),
+        stderr: String::new(),
+        logs: Vec::new(),
+        heap: Some(crate::props::effective_heap_json()),
+        extra_packages: None,
+        processes: None,
+        notes: vec![format!(
+            "SYSTEM_APK_MISSING: module {} needs system app {} at {}: {}",
+            missing.module,
+            missing.app,
+            missing.path.display(),
+            missing.staging
+        )],
+        abi: None,
+        system_apk: Some(serde_json::json!({
+            "module": missing.module,
+            "package": missing.app,
+            "missing_apk": missing.path.display().to_string(),
+            "staging": missing.staging,
+        })),
+        marker: None,
+    }
+}
+
+fn unsupported_configuration_result(opts: &LaunchOpts, package: &str) -> LaunchResult {
+    LaunchResult {
+        outcome: Outcome::Unsupported,
+        code: Some("UNSUPPORTED_CONFIGURATION".to_string()),
+        boot_image: None,
+        apk: opts.apk.display().to_string(),
+        package: package.to_string(),
+        until: opts.until.clone(),
+        application_created: false,
+        activity_launched: false,
+        guest_exit: None,
+        guest_signal: None,
+        wall_ms: 0,
+        activity: None,
+        activity_target: None,
+        timeout_ms: None,
+        application_marker: None,
+        activity_marker: None,
+        looper_trace: Vec::new(),
+        bind_application: BindDelivery {
+            request_bytes: None,
+            delivered: false,
+            app_thread_wire: None,
+            code: acos_binder_peer::peer::BIND_APPLICATION_CODE,
+        },
+        service_calls: Vec::new(),
+        unsupported: Vec::new(),
+        stdout: String::new(),
+        stderr: String::new(),
+        logs: Vec::new(),
+        heap: Some(crate::props::effective_heap_json()),
+        extra_packages: None,
+        processes: None,
+        notes: vec![format!(
+            "UNSUPPORTED_CONFIGURATION: {ZYGOTE_NETWORK_REFUSAL_MESSAGE}"
+        )],
+        abi: None,
+        system_apk: None,
         marker: None,
     }
 }
@@ -5595,6 +5776,21 @@ fn drain_tee_lines<R: std::io::Read>(
                                 .collect::<Vec<_>>()
                         })
                         .unwrap_or_default();
+                    let string_list = |key: &str| {
+                        event
+                            .and_then(|v| v.get(key))
+                            .and_then(|v| v.as_array())
+                            .map(|values| {
+                                values
+                                    .iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default()
+                    };
+                    let infinite_animators = string_list("infinite_animators");
+                    let active_view_animations = string_list("active_view_animations");
+                    let changing_regions = string_list("changing_regions");
                     let window_gone = event
                         .and_then(|v| v.get("window_gone"))
                         .and_then(|v| v.as_bool())
@@ -5661,6 +5857,9 @@ fn drain_tee_lines<R: std::io::Read>(
                             draw_seq,
                             settled,
                             pending,
+                            infinite_animators,
+                            active_view_animations,
+                            changing_regions,
                             window_gone,
                             animations_on,
                             window_cmd,
@@ -7640,7 +7839,7 @@ fn wait_for_event_settled(
                 .unwrap_or_default()
         ),
     );
-    let entry_wake = request_guest_probe(guest_stdin, probe_state);
+    let entry_wake = request_guest_probe_reset(guest_stdin, probe_state);
     trace_host(
         probe_state,
         &format!(
@@ -8867,19 +9066,17 @@ fn open_guest_probe_fifo(dir: &Path) -> Result<std::fs::File> {
 /// be written (a closed guest stdin, a dead reader) must not be silent — the
 /// caller traces it, and the demand-probe channel's health is part of the
 /// timeout evidence instead of a guess.
-fn request_guest_probe(
+fn write_guest_probe(
     stdin: &mut Option<GuestProbeChannel>,
     state: &Arc<std::sync::Mutex<ProbeState>>,
+    line: &[u8],
 ) -> bool {
     let Some(writer) = stdin.as_mut() else {
         return true;
     };
     let written = writer
-        .write_line_until(b"PROBE\n", Instant::now() + Duration::from_millis(100))
+        .write_line_until(line, Instant::now() + Duration::from_millis(100))
         .is_ok();
-    // SETTLE5: the channel's health is evidence, and a wake the pipe refuses is
-    // counted rather than silently swallowed. Only the counters change; the
-    // demand probe's behaviour is unchanged.
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
     if written {
         guard.wakes_sent = guard.wakes_sent.saturating_add(1);
@@ -8888,6 +9085,20 @@ fn request_guest_probe(
     }
     drop(guard);
     written
+}
+
+fn request_guest_probe(
+    stdin: &mut Option<GuestProbeChannel>,
+    state: &Arc<std::sync::Mutex<ProbeState>>,
+) -> bool {
+    write_guest_probe(stdin, state, b"PROBE\n")
+}
+
+fn request_guest_probe_reset(
+    stdin: &mut Option<GuestProbeChannel>,
+    state: &Arc<std::sync::Mutex<ProbeState>>,
+) -> bool {
+    write_guest_probe(stdin, state, b"PROBE RESET\n")
 }
 
 fn parse_commit_text_line(trimmed: &str) -> Option<(u64, CommitTextOutcome)> {
@@ -9328,7 +9539,7 @@ fn wait_for_fast_tree(
         }
         if !requested {
             requested = true;
-            request_guest_probe(guest_stdin, probe_state);
+            request_guest_probe_reset(guest_stdin, probe_state);
             trace_host(probe_state, "fast-tree requested an immediate guest probe");
         }
         if Instant::now() >= deadline {
@@ -10761,6 +10972,7 @@ fn interactive_serve(
                 if tree_timeout.is_some() {
                     // SETTLE5: a timed-out tree request carries the probe
                     // channel's health, so `probe-floor` names its cause.
+                    insert_settle_diagnostics(&mut settle_json, &probe);
                     if let Some(map) = settle_json.as_object_mut() {
                         map.insert("probe".into(), probe_health_json(probe_state));
                     }
@@ -12796,6 +13008,7 @@ fn interactive_serve(
                     );
                     let mut settle_json = settle_timing.to_json(false, ack_ms);
                     let health = probe_health_json(probe_state);
+                    insert_settle_diagnostics(&mut settle_json, &latest);
                     if let Some(set) = settle_json.as_object_mut() {
                         set.insert("probe".into(), health.clone());
                     }
@@ -14605,6 +14818,28 @@ fn resumed_marker_draw_skip(marker: &str) -> Option<String> {
     Some(value.to_string())
 }
 
+fn bind_guest_seccomp(
+    sb: &mut crate::Sandbox<'_>,
+    root: &ArtRoot,
+    primary_internet: bool,
+    zygote_app: Option<&Path>,
+) {
+    sb.ro_bind(&root.data.join("seccomp"), "/data/seccomp");
+    let allow_inet = zygote_app.is_none() && primary_internet;
+    if allow_inet {
+        sb.ro_bind(
+            &root.data.join("seccomp").join(crate::seccomp::GUEST_BLOB_INET_HOST),
+            crate::seccomp::GUEST_BLOB,
+        );
+    }
+    if let Some(dir) = zygote_app {
+        sb.ro_bind(
+            &dir.join("lib/libacos_seccomp_guest.so"),
+            "/data/seccomp/libacos_seccomp_guest.so",
+        );
+    }
+}
+
 fn tail(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
@@ -14745,3 +14980,7 @@ mod wait_for_alarm_completion_tests;
 #[cfg(test)]
 #[path = "network_join_tests.rs"]
 mod network_join_tests;
+
+#[cfg(test)]
+#[path = "seccomp_bind_tests.rs"]
+mod seccomp_bind_tests;

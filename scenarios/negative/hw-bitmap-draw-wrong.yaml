@@ -1,0 +1,57 @@
+version: 1
+name: hw-bitmap-draw-wrong
+description: >-
+  Negative twin of hw-bitmap-draw: expecting the swapped colours for the
+  window-drawn HARDWARE bitmap regions must fail with ASSERTION_FAILED, never a
+  false pass.
+app: fixtures/build/apps/hw-bitmap-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+  - screenshot
+animations: off
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 512
+  wall_ms: 90000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.hwbitmapprobe/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: btn_copy}
+      timeout_ms: 10000
+
+  - tap: {selector: {id: btn_copy}}
+  - wait_for:
+      selector: {id: status, text: {exact: "copy config=HARDWARE"}}
+      timeout_ms: 10000
+  - capture:
+      name: wrong-copy-hw
+      format: png
+      fresh: true
+  - assert_region:
+      x: 100
+      y: 500
+      w: 100
+      h: 100
+      hash: "32555f5b80e6905a85aa6dd9e5f8676b10efc619bd47939547ed78f7c1375b53"
+  - assert_region:
+      x: 780
+      y: 500
+      w: 100
+      h: 100
+      hash: "869ed904c16375f570ddac4b544936b94dca27dda7f31eaaab814c09606a2e34"

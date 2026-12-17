@@ -507,6 +507,14 @@ impl ServiceObject for UserService {
             "getUserCreationTime" | "getUserStartRealtime" | "getUserUnlockRealtime" => {
                 vec![Value::Long(0)]
             }
+            "getProfileType" => {
+                let user = int_arg(args, 0);
+                if user == state.user_id {
+                    vec![Value::Str(Some(String::new()))]
+                } else {
+                    vec![Value::Str(None)]
+                }
+            }
             "createUserWithThrow"
             | "preCreateUserWithThrow"
             | "removeUser"
