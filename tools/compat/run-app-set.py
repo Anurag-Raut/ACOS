@@ -3,7 +3,6 @@ import argparse
 import hashlib
 import json
 import struct
-import tempfile
 import zlib
 import os
 import re
@@ -281,15 +280,28 @@ def _png_rows(path):
     return width, height, bpp, rows
 
 
-def region_distinct_colors(path, rect, limit=2):
-    width, height, bpp, rows = _png_rows(path)
+WEBVIEW_MIN_DISTINCT_COLORS = 3
+TEXT_MIN_DISTINCT_COLORS = 2
+MIN_NON_DOMINANT_FRACTION = 0.01
+
+
+def _clip_rect(rect, width, height):
     x1, y1, x2, y2 = rect
     x1 = max(0, min(width, x1))
     x2 = max(0, min(width, x2))
     y1 = max(0, min(height, y1))
     y2 = max(0, min(height, y2))
     if x2 <= x1 or y2 <= y1:
+        return None
+    return x1, y1, x2, y2
+
+
+def region_distinct_colors(path, rect, limit=2):
+    width, height, bpp, rows = _png_rows(path)
+    clipped = _clip_rect(rect, width, height)
+    if clipped is None:
         return 0
+    x1, y1, x2, y2 = clipped
     seen = set()
     for y in range(y1, y2):
         row = rows[y]
@@ -305,30 +317,103 @@ def region_distinct_colors(path, rect, limit=2):
     return len(seen)
 
 
+def pixel_region_stats(image, rect):
+    width, height, bpp, rows = image
+    clipped = _clip_rect(rect, width, height)
+    if clipped is None:
+        return None
+    x1, y1, x2, y2 = clipped
+    counts = {}
+    total = 0
+    for y in range(y1, y2):
+        row = rows[y]
+        for off in range(x1 * bpp, x2 * bpp, bpp):
+            if bpp == 4:
+                px = (row[off] << 24) | (row[off + 1] << 16) | (row[off + 2] << 8) | row[off + 3]
+            else:
+                px = (row[off] << 16) | (row[off + 1] << 8) | row[off + 2]
+            counts[px] = counts.get(px, 0) + 1
+            total += 1
+    dominant = max(counts.values())
+    return total, len(counts), (total - dominant) / total
+
+
+def node_bounds(node):
+    if node.get("visible") is False or node.get("occluded") is True:
+        return None
+    for key in ("visible_bounds", "bounds"):
+        rect = parse_bounds(node.get(key))
+        if rect is not None:
+            return rect
+    return None
+
+
 def uniform_regions(nodes, shot_path):
-    checked = []
+    image = _png_rows(shot_path)
+    width, height = image[0], image[1]
     for node in nodes:
-        if node.get("visible") is False:
-            continue
-        rect = parse_bounds(node.get("bounds"))
-        if rect is None:
+        if node.get("visible") is False or node.get("occluded") is True:
             continue
         cls = str(node.get("class") or "")
         is_webview = "webview" in cls.lower()
         has_text = isinstance(node.get("text"), str) and bool(node.get("text").strip())
-        if is_webview:
-            label = "WebView"
-        elif has_text:
-            label = "text %r" % node.get("text").strip()[:24]
-        else:
+        if not is_webview and not has_text:
             continue
-        if region_distinct_colors(shot_path, rect, limit=2) < 2:
-            return "%s rect %s is uniform" % (label, node.get("bounds"))
-        checked.append(rect)
+        label = "WebView" if is_webview else "text %r" % node.get("text").strip()[:24]
+        rect = node_bounds(node)
+        if rect is None:
+            if parse_bounds(node.get("bounds")) is None and parse_bounds(node.get("visible_bounds")) is None:
+                return "%s rect %r has no checkable bounds" % (label, node.get("bounds"))
+            continue
+        clipped = _clip_rect(rect, width, height)
+        if clipped is None:
+            continue
+        stats = pixel_region_stats(image, clipped)
+        if stats is None:
+            continue
+        _total, distinct, fraction = stats
+        min_distinct = WEBVIEW_MIN_DISTINCT_COLORS if is_webview else TEXT_MIN_DISTINCT_COLORS
+        if distinct < min_distinct or fraction < MIN_NON_DOMINANT_FRACTION:
+            return "%s rect %s is uniform (%d colours, %.2f%% non-dominant)" % (
+                label, node.get("bounds"), distinct, fraction * 100.0)
+    return None
+
+
+CHROMIUM_ERROR_MARKERS = (
+    "webpage not available",
+    "this site can't be reached",
+    "this site can\u2019t be reached",
+    "this page isn't working",
+    "this page isn\u2019t working",
+    "this site is having trouble",
+    "your connection was interrupted",
+    "the connection was reset",
+    "no internet connection",
+)
+CHROMIUM_ERROR_RE = re.compile(r"(?:net::)?\berr_[a-z0-9_]+\b|\bdns_probe_[a-z0-9_]+\b", re.IGNORECASE)
+
+
+def chromium_error_page(nodes):
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        for key in ("text", "content_desc"):
+            value = node.get(key)
+            if not isinstance(value, str):
+                continue
+            stripped = value.strip()
+            if not stripped:
+                continue
+            lowered = stripped.lower()
+            if any(marker in lowered for marker in CHROMIUM_ERROR_MARKERS) or CHROMIUM_ERROR_RE.search(stripped):
+                return stripped[:120]
     return None
 
 
 def blank_webview_outcome(nodes, shot_path):
+    error_text = chromium_error_page(nodes)
+    if error_text is not None:
+        return "degraded", "CHROMIUM_ERROR_PAGE", "Chromium error page text %r" % error_text
     try:
         detail = uniform_regions(nodes, shot_path)
     except (OSError, ValueError, zlib.error) as exc:
@@ -438,6 +523,13 @@ def stop_daemon(pids, runtime):
                 pass
 
 
+def screenshot_path(env, app_name):
+    base = Path(env.get("ACOS_RUNTIME_DIR") or (REPO / ".cache"))
+    base.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(app_name or "app")).strip("._") or "app"
+    return base / ("observe-%d-%s-%d.png" % (os.getpid(), safe[:40], time.time_ns()))
+
+
 def run_app(acos, entry, apk, env, timeout, pids):
     inspect_rc, inspect_env, inspect_err, inspect_to = run_cli(
         acos, ["inspect", str(apk), "--json"], env, min(timeout, 90))
@@ -509,8 +601,8 @@ def run_app(acos, entry, apk, env, timeout, pids):
                 return bad
             targets = clickable_targets(nodes)
         if not placeholder:
-            base = env.get("ACOS_RUNTIME_DIR") or tempfile.gettempdir()
-            shot_path = Path(base) / ("observe-%d.png" % os.getpid())
+            shot_path = screenshot_path(env, entry.get("name"))
+            shot_path.unlink(missing_ok=True)
             rc, shot_env, shot_err, shot_to = run_cli(
                 acos, ["session", "observe", "--session", "s_cli", "--screenshot",
                        str(shot_path), "--tree", "--full", "--json"], env,
@@ -519,10 +611,16 @@ def run_app(acos, entry, apk, env, timeout, pids):
             if not ok:
                 return "degraded", classify(code, message, "degraded"), one_line(
                     message or shot_err)
-            shot_nodes = tree_nodes(shot_env) or nodes
+            placeholder = placeholder or has_placeholder_frame(
+                shot_env.get("result", shot_env))
+            shot_nodes = tree_nodes(shot_env)
+            bad = initial_outcome(len(shot_nodes), placeholder)
+            if bad is not None:
+                return bad
             bad = blank_webview_outcome(shot_nodes, shot_path)
             if bad is not None:
                 return bad
+            nodes = shot_nodes
         return final_outcome(len(nodes), placeholder, taps)
     finally:
         try:

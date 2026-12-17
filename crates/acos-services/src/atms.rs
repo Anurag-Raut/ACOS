@@ -2416,6 +2416,14 @@ impl AtmsState {
             .collect()
     }
 
+    /// Remove a task and queue lifecycle items in stock `Task.removeActivities`
+    /// order.
+    ///
+    /// AOSP walks the removed task from the bottom up: non-resumed activities
+    /// below the top get `destroyIfPossible` immediately (bottom-up), while a
+    /// resumed foreground top goes through `finishIfPossible`: it pauses, the
+    /// next surviving task's top resumes, and the top is destroyed afterwards.
+    /// Removing a background task does not pause or resume anything.
     pub fn remove_task(&mut self, task_id: i32) -> bool {
         let exists = self.ams.tasks.iter().any(|t| t.id == task_id)
             || self
@@ -2451,6 +2459,11 @@ impl AtmsState {
                 })
             })
             .collect();
+        let foreground_top = self
+            .tops
+            .values()
+            .copied()
+            .find(|token| removed_tokens.contains(token) && live.contains(token));
         self.ams.tasks.retain(|t| t.id != task_id);
         self.ams.activities.retain(|a| a.task_id != task_id);
         for activity in self
@@ -2467,7 +2480,47 @@ impl AtmsState {
         }
         self.tops
             .retain(|_, token| !removed_tokens.contains(token));
-        for token in live.iter().rev() {
+        if self
+            .previous_top
+            .is_some_and(|(_, token)| removed_tokens.contains(&token))
+        {
+            self.previous_top = None;
+        }
+        let next = self
+            .ams
+            .tasks
+            .iter()
+            .rev()
+            .find_map(|task| {
+                task.activities
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|token| {
+                        !removed_tokens.contains(token)
+                            && self.activities.iter().any(|a| {
+                                a.token == *token
+                                    && !a.finished
+                                    && a.lifecycle != ActivityLifecycle::Destroyed
+                            })
+                    })
+            })
+            .or_else(|| {
+                self.previous_top
+                    .filter(|(_, token)| {
+                        !removed_tokens.contains(token)
+                            && self.activities.iter().any(|a| {
+                                a.token == *token
+                                    && !a.finished
+                                    && a.lifecycle != ActivityLifecycle::Destroyed
+                            })
+                    })
+                    .map(|(_, token)| token)
+            });
+        for token in live
+            .iter()
+            .filter(|token| Some(**token) != foreground_top)
+        {
             let tag = process_tag_of(*token);
             self.mark_process_active(tag);
             self.queue_lifecycle(
@@ -2476,24 +2529,22 @@ impl AtmsState {
                 ClientTransactionItem::DestroyActivity { finished: true },
             );
         }
-        let next = self
-            .ams
-            .tasks
-            .iter()
-            .rev()
-            .filter_map(|t| t.activities.last().copied())
-            .find(|token| !removed_tokens.contains(token))
-            .or_else(|| {
-                self.previous_top
-                    .filter(|(_, token)| !removed_tokens.contains(token))
-                    .map(|(_, token)| token)
-            });
-        if let Some(next) = next {
-            let alive = self
+        if let Some(top) = foreground_top {
+            let top_resumed = self
                 .activities
                 .iter()
-                .any(|a| a.token == next && !a.finished);
-            if alive {
+                .find(|a| a.token == top)
+                .is_some_and(|a| {
+                    a.resumed || matches!(a.lifecycle, ActivityLifecycle::Resumed)
+                });
+            if top_resumed {
+                self.queue_lifecycle(
+                    process_tag_of(top),
+                    top,
+                    ClientTransactionItem::PauseActivity { finished: false },
+                );
+            }
+            if let Some(next) = next {
                 let next_tag = process_tag_of(next);
                 self.withdraw_pending_pause_stop(next_tag, next);
                 self.queue_lifecycle(next_tag, next, ClientTransactionItem::ResumeActivity);
@@ -2501,6 +2552,13 @@ impl AtmsState {
                 self.publish_top(next_tag);
                 self.mark_process_active(next_tag);
             }
+            let top_tag = process_tag_of(top);
+            self.mark_process_active(top_tag);
+            self.queue_lifecycle(
+                top_tag,
+                top,
+                ClientTransactionItem::DestroyActivity { finished: true },
+            );
         }
         true
     }

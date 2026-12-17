@@ -249,11 +249,16 @@ fn remove_task_resumes_the_lower_task_in_the_same_process() {
             (
                 0,
                 upper,
-                ClientTransactionItem::DestroyActivity { finished: true }
+                ClientTransactionItem::PauseActivity { finished: false }
             ),
             (0, lower, ClientTransactionItem::ResumeActivity),
+            (
+                0,
+                upper,
+                ClientTransactionItem::DestroyActivity { finished: true }
+            ),
         ],
-        "destroy the removed task top-down, then resume the lower task once"
+        "pause the resumed top, resume the lower task, then destroy the top"
     );
     assert!(atms
         .activities
@@ -293,18 +298,126 @@ fn remove_task_destroys_a_multi_process_task_without_a_stray_resume() {
         calls,
         vec![
             (
-                1,
-                top,
-                ClientTransactionItem::DestroyActivity { finished: true }
-            ),
-            (
                 0,
                 bottom,
                 ClientTransactionItem::DestroyActivity { finished: true }
             ),
+            (
+                1,
+                top,
+                ClientTransactionItem::PauseActivity { finished: false }
+            ),
+            (
+                1,
+                top,
+                ClientTransactionItem::DestroyActivity { finished: true }
+            ),
         ],
-        "top-down destroys only, never a resume before a destroy"
+        "destroy non-resumed activities bottom-up, pause the resumed top, then destroy it"
     );
+}
+
+#[test]
+fn remove_task_of_a_background_task_resumes_nothing() {
+    let mut atms = process_state(&[0]);
+    let background = token(0, 0xa4);
+    let foreground = token(0, 0xb4);
+    resumed_in_task(&mut atms, background, "BackgroundActivity", 40);
+    atms.transition(background, Transition::Pause)
+        .expect("pause background");
+    atms.transition(background, Transition::Stop)
+        .expect("stop background");
+    resumed_in_task(&mut atms, foreground, "ForegroundActivity", 41);
+    atms.ams.tasks.push(Task {
+        id: 40,
+        activities: vec![background],
+    });
+    atms.ams.tasks.push(Task {
+        id: 41,
+        activities: vec![foreground],
+    });
+    atms.pending_lifecycle_calls.clear();
+
+    assert!(atms.remove_task(40));
+    let calls: Vec<(u32, u64, ClientTransactionItem)> = atms
+        .pending_lifecycle_calls
+        .iter()
+        .map(|call| (call.tag, call.token, call.item.clone()))
+        .collect();
+    assert_eq!(
+        calls,
+        vec![(
+            0,
+            background,
+            ClientTransactionItem::DestroyActivity { finished: true }
+        )],
+        "removing a background task must not pause or resume the foreground task"
+    );
+    assert_eq!(atms.tops.get(&0), Some(&foreground));
+}
+
+#[test]
+fn remove_task_finds_a_live_activity_below_a_finished_top_entry() {
+    let mut atms = process_state(&[0]);
+    let lower = token(0, 0xa5);
+    let dead = token(0, 0xd5);
+    let upper = token(0, 0xb5);
+    resumed_in_task(&mut atms, lower, "LowerActivity", 50);
+    resumed_in_task(&mut atms, upper, "UpperActivity", 51);
+    atms.ensure_activity(dead, "DeadActivity");
+    atms.transition(dead, Transition::Create).expect("create dead");
+    atms.transition(dead, Transition::Destroy).expect("destroy dead");
+    {
+        let record = atms
+            .activities
+            .iter_mut()
+            .find(|a| a.token == dead)
+            .expect("dead record");
+        record.task_id = 50;
+        record.finished = true;
+    }
+    atms.ams.activities.push(ActivityEntry {
+        token: dead,
+        package: "dev.acos.fixtures.apptasks".into(),
+        class: "DeadActivity".into(),
+        task_id: 50,
+        finished: true,
+        reused: false,
+    });
+    atms.ams.tasks.push(Task {
+        id: 50,
+        activities: vec![lower, dead],
+    });
+    atms.ams.tasks.push(Task {
+        id: 51,
+        activities: vec![upper],
+    });
+    atms.pending_lifecycle_calls.clear();
+
+    assert!(atms.remove_task(51));
+    let calls: Vec<(u32, u64, ClientTransactionItem)> = atms
+        .pending_lifecycle_calls
+        .iter()
+        .map(|call| (call.tag, call.token, call.item.clone()))
+        .collect();
+    assert_eq!(
+        calls,
+        vec![
+            (
+                0,
+                upper,
+                ClientTransactionItem::PauseActivity { finished: false }
+            ),
+            (0, lower, ClientTransactionItem::ResumeActivity),
+            (
+                0,
+                upper,
+                ClientTransactionItem::DestroyActivity { finished: true }
+            ),
+        ],
+        "skip a finished top entry and resume the live activity beneath it"
+    );
+    assert_eq!(atms.tops.get(&0), Some(&lower));
 }
 
 #[test]

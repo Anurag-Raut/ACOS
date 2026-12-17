@@ -184,10 +184,11 @@ class FrameworkOverlayTest(unittest.TestCase):
 
 
     def test_real_stock_framework_jar_is_patched_and_verified(self):
+        repo = Path(__file__).resolve().parents[2]
         stock = Path(
             os.environ.get(
                 "ACOS_STOCK_FRAMEWORK_JAR",
-                "/home/Qui/Projects/acos/.cache/v090/framework.jar.pre-w6-backup",
+                str(repo / ".cache/v090/framework.jar.pre-w6-backup"),
             )
         )
         if not stock.is_file():
@@ -197,7 +198,6 @@ class FrameworkOverlayTest(unittest.TestCase):
             )
             print("SKIPPED: " + reason, file=sys.stderr, flush=True)
             self.skipTest(reason)
-        repo = Path(__file__).resolve().parents[2]
         cache = repo / ".cache"
         cache.mkdir(exist_ok=True)
         sdk = Path(os.environ.get("ANDROID_HOME", str(Path.home() / "Android" / "Sdk")))

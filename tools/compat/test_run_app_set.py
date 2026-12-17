@@ -61,13 +61,12 @@ class CompatClassificationTest(unittest.TestCase):
         self.assertIn(["session", "destroy", "--session", "s_cli", "--json"], calls)
 
 
-def write_png(path, width, height, rect=None, color=(255, 255, 255, 255), fill=(0, 0, 255, 255)):
+def write_pixels_png(path, width, height, pixel):
     rows = []
     for y in range(height):
         row = bytearray()
         for x in range(width):
-            inside = rect is not None and rect[0] <= x < rect[2] and rect[1] <= y < rect[3] and (x + y) % 2 == 0
-            row.extend(fill if inside else color)
+            row.extend(pixel(x, y))
         rows.append(b"\x00" + bytes(row))
 
     def chunk(kind, body):
@@ -79,6 +78,23 @@ def write_png(path, width, height, rect=None, color=(255, 255, 255, 255), fill=(
     data += chunk(b"IDAT", zlib.compress(b"".join(rows)))
     data += chunk(b"IEND", b"")
     Path(path).write_bytes(data)
+
+
+def write_png(path, width, height, rect=None, color=(255, 255, 255, 255), fill=(0, 0, 255, 255)):
+    def pixel(x, y):
+        inside = rect is not None and rect[0] <= x < rect[2] and rect[1] <= y < rect[3] and (x + y) % 2 == 0
+        return fill if inside else color
+    write_pixels_png(path, width, height, pixel)
+
+
+def write_three_band_png(path, width, height, rect):
+    colors = [(220, 40, 40, 255), (40, 180, 40, 255), (40, 40, 220, 255)]
+    x1, y1, x2, y2 = rect
+    def pixel(x, y):
+        if x1 <= x < x2 and y1 <= y < y2:
+            return colors[(y - y1) * 3 // max(1, y2 - y1)]
+        return (255, 255, 255, 255)
+    write_pixels_png(path, width, height, pixel)
 
 
 class WebViewPixelHonestyTest(unittest.TestCase):
@@ -109,7 +125,7 @@ class WebViewPixelHonestyTest(unittest.TestCase):
                   "visible": True, "text": ""}]
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "painted.png"
-            write_png(path, 20, 40, rect=(0, 10, 20, 30))
+            write_three_band_png(path, 20, 40, rect=(0, 10, 20, 30))
             self.assertIsNone(mod.blank_webview_outcome(nodes, path))
 
     def test_unpainted_webview_text_is_degraded(self):
@@ -121,6 +137,168 @@ class WebViewPixelHonestyTest(unittest.TestCase):
             result = mod.blank_webview_outcome(nodes, path)
         self.assertEqual((result[0], result[1]), ("degraded", "BLANK_WEBVIEW"))
         self.assertIn("uniform", result[2])
+
+    def test_thin_border_webview_is_degraded(self):
+        nodes = [{"class": "android.webkit.WebView", "bounds": "[0,0][50,50]",
+                  "visible": True, "text": ""}]
+        def pixel(x, y):
+            if x in (0, 49) or y in (0, 49):
+                return (0, 0, 255, 255)
+            return (255, 255, 255, 255)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "border.png"
+            write_pixels_png(path, 50, 50, pixel)
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertEqual((result[0], result[1]), ("degraded", "BLANK_WEBVIEW"))
+
+    def test_two_colour_split_overlay_is_degraded(self):
+        nodes = [{"class": "android.webkit.WebView", "bounds": "[0,0][20,20]",
+                  "visible": True, "text": ""}]
+        def pixel(x, y):
+            return (0, 0, 255, 255) if x < 10 else (255, 255, 255, 255)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "split.png"
+            write_pixels_png(path, 20, 20, pixel)
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertEqual((result[0], result[1]), ("degraded", "BLANK_WEBVIEW"))
+
+    def test_sparse_three_colour_overlay_is_degraded(self):
+        nodes = [{"class": "android.webkit.WebView", "bounds": "[0,0][200,200]",
+                  "visible": True, "text": ""}]
+        def pixel(x, y):
+            if 10 <= x < 12 and 10 <= y < 12:
+                return (255, 0, 0, 255)
+            if 20 <= x < 22 and 20 <= y < 22:
+                return (0, 255, 0, 255)
+            return (255, 255, 255, 255)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sparse.png"
+            write_pixels_png(path, 200, 200, pixel)
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertEqual((result[0], result[1]), ("degraded", "BLANK_WEBVIEW"))
+
+    def test_occluded_and_offscreen_nodes_are_skipped(self):
+        nodes = [
+            {"class": "android.webkit.WebView", "bounds": "[0,0][20,20]",
+             "visible": True, "occluded": True, "text": ""},
+            {"class": "android.widget.TextView", "bounds": "[-100,-100][-10,-10]",
+             "visible": True, "text": "Below the fold"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "blank.png"
+            write_png(path, 20, 20)
+            self.assertIsNone(mod.blank_webview_outcome(nodes, path))
+
+    def test_chromium_error_page_is_degraded(self):
+        nodes = [{"class": "android.webkit.WebView", "bounds": "[0,0][20,20]",
+                  "visible": True, "text": "This site can\u2019t be reached"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "painted.png"
+            write_three_band_png(path, 20, 20, rect=(0, 0, 20, 20))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertEqual(result[0], "degraded")
+        self.assertEqual(result[1], "CHROMIUM_ERROR_PAGE")
+
+    def test_chromium_error_code_in_tree_text_is_degraded(self):
+        nodes = [{"class": "android.widget.TextView", "bounds": "[0,0][20,20]",
+                  "visible": True, "text": "net::ERR_NAME_NOT_RESOLVED"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "painted.png"
+            write_three_band_png(path, 20, 20, rect=(0, 0, 20, 20))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertEqual((result[0], result[1]), ("degraded", "CHROMIUM_ERROR_PAGE"))
+
+    def _two_tap_flow(self, final_result):
+        calls = []
+        node = {"class": "android.widget.Button", "text": "Start",
+                "bounds": "[0,0][10,10]", "visible": True, "clickable": True}
+
+        def fake_run_cli(acos, args, env, timeout):
+            calls.append(list(args))
+            if args[0] == "inspect":
+                return 0, {"ok": True, "status": "pass", "result": {}}, "", False
+            if args[0] == "launch":
+                return 0, {"ok": True, "status": "pass", "result": {}}, "", False
+            if args[:2] == ["session", "observe"]:
+                if "--screenshot" in args:
+                    return 0, {"ok": True, "status": "pass", "result": final_result}, "", False
+                return 0, {"ok": True, "status": "pass",
+                           "result": {"tree": {"nodes": [node]}}}, "", False
+            if args[:2] == ["session", "tap"]:
+                return 0, {"ok": True, "status": "pass", "result": {}}, "", False
+            return 0, {"ok": True, "status": "pass", "result": {}}, "", False
+
+        entry = {"name": "x", "framework": "androidx"}
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"ACOS_RUNTIME_DIR": tmp}
+            with mock.patch.object(mod, "run_cli", side_effect=fake_run_cli):
+                result = mod.run_app("acos", entry, Path("x.apk"), env, 30, set())
+        return result, calls
+
+    def test_final_post_tap_placeholder_is_degraded(self):
+        node = {"class": "android.widget.Button", "text": "Start",
+                "bounds": "[0,0][10,10]", "visible": True, "clickable": True}
+        result, calls = self._two_tap_flow({
+            "placeholder": True,
+            "tree": {"nodes": [node]},
+        })
+        self.assertEqual(result[:2], ("degraded", "PLACEHOLDER_CONTENT"))
+        self.assertTrue(any("--screenshot" in call for call in calls))
+
+    def test_final_empty_tree_does_not_fall_back_to_pre_tap_nodes(self):
+        result, _calls = self._two_tap_flow({"tree": {"nodes": []}})
+        self.assertEqual(result[:2], ("degraded", "EMPTY_TREE"))
+
+    def test_screenshot_path_is_unique_per_app_and_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"ACOS_RUNTIME_DIR": tmp}
+            with mock.patch.object(mod.time, "time_ns", side_effect=[100, 200, 300]):
+                first = mod.screenshot_path(env, "Breezy Weather 6.2.2")
+                second = mod.screenshot_path(env, "Breezy Weather 6.2.2")
+                other_app = mod.screenshot_path(env, "Joplin")
+        self.assertNotEqual(first, second)
+        self.assertNotEqual(first, other_app)
+        self.assertEqual(first.parent, Path(tmp))
+
+    def test_stale_screenshot_is_unlinked_before_capture(self):
+        node = {"class": "android.widget.Button", "text": "Start",
+                "bounds": "[0,0][20,20]", "visible": True, "clickable": True}
+        calls = []
+        stale_seen = []
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"ACOS_RUNTIME_DIR": tmp}
+            with mock.patch.object(mod.time, "time_ns", return_value=1234):
+                stale = mod.screenshot_path(env, "x")
+                stale.write_bytes(b"stale")
+
+                def fake_run_cli(acos, args, env, timeout):
+                    calls.append(list(args))
+                    if args[0] == "inspect":
+                        return 0, {"ok": True, "status": "pass", "result": {}}, "", False
+                    if args[0] == "launch":
+                        return 0, {"ok": True, "status": "pass", "result": {}}, "", False
+                    if args[:2] == ["session", "observe"]:
+                        if "--screenshot" in args:
+                            path = Path(args[args.index("--screenshot") + 1])
+                            stale_seen.append(path.exists())
+                            write_three_band_png(path, 20, 20, rect=(0, 0, 20, 20))
+                            return 0, {"ok": True, "status": "pass", "result": {
+                                "tree": {"nodes": [node]}}}, "", False
+                        return 0, {"ok": True, "status": "pass",
+                                   "result": {"tree": {"nodes": [node]}}}, "", False
+                    if args[:2] == ["session", "tap"]:
+                        return 0, {"ok": True, "status": "pass", "result": {}}, "", False
+                    return 0, {"ok": True, "status": "pass", "result": {}}, "", False
+
+                entry = {"name": "x", "framework": "androidx"}
+                with mock.patch.object(mod, "run_cli", side_effect=fake_run_cli):
+                    result = mod.run_app("acos", entry, Path("x.apk"), env, 30, set())
+        self.assertEqual(result[0], "works")
+        self.assertEqual(stale_seen, [False])
+        self.assertTrue(any("--screenshot" in call for call in calls))
+        shot_calls = [c for c in calls if "--screenshot" in c]
+        self.assertTrue(shot_calls)
+        self.assertEqual(Path(shot_calls[0][shot_calls[0].index("--screenshot") + 1]), stale)
 
 
 if __name__ == "__main__":
