@@ -124,6 +124,7 @@ pub fn engine_args(profile: &Path) -> Vec<String> {
         "--touch-events=enabled",
         "--no-pings",
         "--font-render-hinting=none",
+        "--disable-features=AutoupgradeMixedContent,LocalNetworkAccessChecks",
         // No TCP listener for DevTools: fd 3/4 only.
         "--remote-debugging-pipe",
     ]

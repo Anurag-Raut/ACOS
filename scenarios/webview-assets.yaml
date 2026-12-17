@@ -1,0 +1,66 @@
+version: 1
+name: webview-assets
+description: >-
+  A file:///android_asset page with a stylesheet, SVG image, WOFF font and
+  iframe renders its CSS and image under the default WebSettings, while a
+  script fetch of an asset stays refused; pixels prove the CSS swatch and image
+  applied.
+app: fixtures/build/apps/webview-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - screenshot
+expectation: pass
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webview/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "A onPageFinished file:///android_asset/test.html"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "JS->Java: asset-frame-loaded"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "JS->Java: asset-font=true"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "JS->Java: asset-fetch=denied"}
+      timeout_ms: 15000
+  - capture:
+      name: webview-assets-frame
+  - assert_region:
+      x: 620
+      y: 764
+      w: 150
+      h: 150
+      hash: f9d02fbd51aef44d2c6d68661c488f8606edd25f9ee9826aef7790afaa5f1119
+  - assert_region:
+      x: 700
+      y: 1020
+      w: 120
+      h: 120
+      hash: 3caf9a1da1c0b1f43155dda1da03f8187bdbff535247fa5f75b5308f1ba995dc

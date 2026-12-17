@@ -312,11 +312,18 @@ pub enum ViewMiss {
 }
 
 /// One browser context = one ACOS session's WebViews.
+#[derive(Clone)]
+pub struct PopupState {
+    pub session: String,
+    pub settings: Option<crate::view::EngineSettings>,
+    pub preinitialized: bool,
+}
+
 pub struct Session {
     pub id: String,
     pub context_id: String,
     pub views: Mutex<HashMap<i64, Arc<View>>>,
-    pub popups: Mutex<HashMap<String, String>>,
+    pub popups: Mutex<HashMap<String, PopupState>>,
     pub generation: u64,
     /// The broker generation in which the engine restarted under this session
     /// (0: never). Set by [`Session::drop_views`], read by [`Session::miss`].
@@ -397,6 +404,12 @@ fn spawn_root_router(
                 None,
                 browser.call_timeout,
             );
+            let _ = browser.cdp.call(
+                "Target.setAutoAttach",
+                json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}),
+                None,
+                browser.call_timeout,
+            );
             loop {
             if !browser.alive() {
                 break;
@@ -408,17 +421,67 @@ fn spawn_root_router(
             let method = ev.get("method").and_then(Value::as_str).unwrap_or("");
             let p = ev.get("params").cloned().unwrap_or(Value::Null);
             match method {
-                "Target.targetCreated" => {
-                    let info = &p["targetInfo"];
-                    if info["type"].as_str() != Some("page") {
+                "Target.attachedToTarget" => {
+                    if p["waitingForDebugger"].as_bool() != Some(true) {
                         continue;
                     }
-                    let Some(opener) = info["openerId"].as_str() else {
+                    let child_session = p["sessionId"].as_str().unwrap_or("");
+                    let info = &p["targetInfo"];
+                    let target_id = info["targetId"].as_str().unwrap_or("");
+                    if child_session.is_empty() || target_id.is_empty() {
                         continue;
-                    };
-                    let Some(target_id) = info["targetId"].as_str() else {
+                    }
+                    if info["type"].as_str() != Some("page") {
+                        let _ = browser.cdp.call(
+                            "Runtime.runIfWaitingForDebugger",
+                            json!({}),
+                            Some(child_session),
+                            Duration::from_secs(5),
+                        );
+                        let _ = browser.cdp.call(
+                            "Target.detachFromTarget",
+                            json!({"sessionId": child_session}),
+                            None,
+                            Duration::from_secs(5),
+                        );
                         continue;
+                    }
+                    let opener = info["openerId"].as_str().unwrap_or("");
+                    if opener.is_empty() {
+                        let _ = browser.cdp.call(
+                            "Runtime.runIfWaitingForDebugger",
+                            json!({}),
+                            Some(child_session),
+                            Duration::from_secs(5),
+                        );
+                        let _ = browser.cdp.call(
+                            "Target.detachFromTarget",
+                            json!({"sessionId": child_session}),
+                            None,
+                            Duration::from_secs(5),
+                        );
+                        continue;
+                    }
+                    let already_adopted = {
+                        let guard = sessions.lock().expect("sessions");
+                        guard.values().any(|session| {
+                            session
+                                .views
+                                .lock()
+                                .expect("views")
+                                .values()
+                                .any(|view| view.target_id == target_id)
+                        })
                     };
+                    if already_adopted {
+                        let _ = browser.cdp.call(
+                            "Target.detachFromTarget",
+                            json!({"sessionId": child_session}),
+                            None,
+                            Duration::from_secs(5),
+                        );
+                        continue;
+                    }
                     let action = {
                         let guard = sessions.lock().expect("sessions");
                         let mut found = None;
@@ -431,28 +494,72 @@ fn spawn_root_router(
                         }
                         found
                     };
-                    if let Some((session, view)) = action {
-                        if view.support_multiple_windows() {
-                            let mut popups = session.popups.lock().expect("popups");
-                            if !popups.contains_key(target_id) {
-                                popups.insert(target_id.to_string(), String::new());
-                                drop(popups);
-                                view.events.push(json!({
-                                    "method": "__acos_popup__",
-                                    "params": {
-                                        "targetId": target_id,
-                                        "url": info["url"].as_str().unwrap_or("")
-                                    }
-                                }));
+                    let Some((session, view)) = action else {
+                        let _ = browser.cdp.call(
+                            "Target.closeTarget",
+                            json!({"targetId": target_id}),
+                            None,
+                            Duration::from_secs(5),
+                        );
+                        continue;
+                    };
+                    if view.support_multiple_windows() {
+                        let settings = match view.arm_popup_paused(child_session) {
+                            Ok(settings) => settings,
+                            Err(_) => {
+                                let _ = browser.cdp.call(
+                                    "Runtime.runIfWaitingForDebugger",
+                                    json!({}),
+                                    Some(child_session),
+                                    Duration::from_secs(5),
+                                );
+                                let _ = browser.cdp.call(
+                                    "Target.closeTarget",
+                                    json!({"targetId": target_id}),
+                                    None,
+                                    Duration::from_secs(5),
+                                );
+                                continue;
                             }
-                        } else {
-                            let _ = browser.cdp.call(
-                                "Target.closeTarget",
-                                json!({"targetId": target_id}),
-                                None,
-                                Duration::from_secs(5),
+                        };
+                        let _ = browser.cdp.call(
+                            "Runtime.runIfWaitingForDebugger",
+                            json!({}),
+                            Some(child_session),
+                            Duration::from_secs(5),
+                        );
+                        let mut popups = session.popups.lock().expect("popups");
+                        if !popups.contains_key(target_id) {
+                            popups.insert(
+                                target_id.to_string(),
+                                PopupState {
+                                    session: child_session.to_string(),
+                                    settings: Some(settings),
+                                    preinitialized: true,
+                                },
                             );
+                            view.events.push(json!({
+                                "method": "__acos_popup__",
+                                "params": {
+                                    "targetId": target_id,
+                                    "url": info["url"].as_str().unwrap_or("")
+                                }
+                            }));
                         }
+                    } else {
+                        let _ = view.arm_popup_paused(child_session);
+                        let _ = browser.cdp.call(
+                            "Runtime.runIfWaitingForDebugger",
+                            json!({}),
+                            Some(child_session),
+                            Duration::from_secs(5),
+                        );
+                        let _ = browser.cdp.call(
+                            "Target.closeTarget",
+                            json!({"targetId": target_id}),
+                            None,
+                            Duration::from_secs(5),
+                        );
                     }
                 }
                 "Target.targetDestroyed" => {
@@ -789,7 +896,7 @@ impl Broker {
         id: i64,
         viewport: Viewport,
         target_id: &str,
-    ) -> Result<Arc<View>> {
+    ) -> Result<(Arc<View>, bool)> {
         let browser = self.browser()?;
         if browser.generation != session.generation {
             return Err(Error::proto(
@@ -809,7 +916,7 @@ impl Broker {
                     format!("no pending window target {target_id}"),
                 )
             })?;
-        let restore_popup = |pending: String| {
+        let restore_popup = |pending: PopupState| {
             session
                 .popups
                 .lock()
@@ -824,43 +931,94 @@ impl Broker {
                 format!("host view limit reached ({})", self.cfg.max_views),
             ));
         }
-        let attached = match browser.cdp.call(
-            "Target.attachToTarget",
-            json!({"targetId": target_id, "flatten": true}),
-            None,
-            browser.call_timeout,
-        ) {
-            Ok(attached) => attached,
-            Err(e) => {
-                restore_popup(pending);
-                return Err(e.into());
+        let child_session = if pending.session.is_empty() {
+            let attached = match browser.cdp.call(
+                "Target.attachToTarget",
+                json!({"targetId": target_id, "flatten": true}),
+                None,
+                browser.call_timeout,
+            ) {
+                Ok(attached) => attached,
+                Err(e) => {
+                    restore_popup(pending);
+                    return Err(e.into());
+                }
+            };
+            match attached["sessionId"].as_str() {
+                Some(session_id) => session_id.to_string(),
+                None => {
+                    restore_popup(pending);
+                    return Err(Error::proto(code::INTERNAL, "attachToTarget: no sessionId"));
+                }
             }
+        } else {
+            pending.session.clone()
         };
-        let child_session = match attached["sessionId"].as_str() {
-            Some(session_id) => session_id.to_string(),
-            None => {
-                restore_popup(pending);
-                return Err(Error::proto(code::INTERNAL, "attachToTarget: no sessionId"));
-            }
+        let deferred = pending.preinitialized && !pending.session.is_empty();
+        let deferred_url = if deferred {
+            let queue = browser.cdp.queue(&child_session);
+            queue
+                .wait_for(
+                    |ev| {
+                        ev.get("method").and_then(Value::as_str) == Some("Fetch.requestPaused")
+                            && ev.pointer("/params/resourceType").and_then(Value::as_str)
+                                == Some("Document")
+                    },
+                    Duration::from_millis(1000),
+                )
+                .and_then(|ev| {
+                    let request_id = ev.pointer("/params/requestId")?.as_str()?.to_string();
+                    let url = ev.pointer("/params/request/url")?.as_str()?.to_string();
+                    let _ = browser.cdp.call(
+                        "Fetch.fulfillRequest",
+                        json!({
+                            "requestId": request_id,
+                            "responseCode": 200,
+                            "responseHeaders": [{"name": "Content-Type", "value": "text/html"}],
+                            "body": crate::view::base64_encode(
+                                b"<!doctype html><html><body></body></html>"
+                            ),
+                        }),
+                        Some(&child_session),
+                        Duration::from_secs(5),
+                    );
+                    Some(url)
+                })
+        } else {
+            None
         };
-        let view = match View::create_from_target(
-            Arc::clone(&browser),
-            &session.context_id,
-            id,
-            viewport,
-            target_id,
-            &child_session,
-        ) {
-            Ok(view) => view,
-            Err(e) => {
-                let _ = browser.cdp.call(
-                    "Target.detachFromTarget",
-                    json!({"sessionId": child_session}),
-                    None,
-                    Duration::from_secs(5),
-                );
-                restore_popup(pending);
-                return Err(e);
+        let view = if deferred {
+            Arc::new(View::create_from_target_deferred(
+                Arc::clone(&browser),
+                &session.context_id,
+                id,
+                viewport,
+                target_id,
+                &child_session,
+                pending.settings.clone(),
+                deferred_url,
+            ))
+        } else {
+            match View::create_from_target(
+                Arc::clone(&browser),
+                &session.context_id,
+                id,
+                viewport,
+                target_id,
+                &child_session,
+                pending.settings.clone(),
+            ) {
+                Ok(view) => view,
+                Err(e) => {
+                    let _ = browser.cdp.call(
+                        "Target.detachFromTarget",
+                        json!({"sessionId": child_session}),
+                        None,
+                        Duration::from_secs(5),
+                    );
+                    restore_popup(pending);
+                    return Err(e);
+                }
             }
         };
         let old = session
@@ -868,15 +1026,24 @@ impl Broker {
             .lock()
             .expect("views")
             .insert(id, Arc::clone(&view));
+        let replaced = old.is_some();
         if let Some(old) = old {
             old.close();
         }
-        if !existing {
+        if !replaced {
             self.open_views.fetch_add(1, Ordering::SeqCst);
+        }
+        if !deferred {
+            let _ = browser.cdp.call(
+                "Runtime.runIfWaitingForDebugger",
+                json!({}),
+                Some(&child_session),
+                Duration::from_secs(5),
+            );
         }
         self.sync_gate_views(&browser);
         self.touch();
-        Ok(view)
+        Ok((view, deferred))
     }
 
     pub fn close_target(&self, target_id: &str) -> Result<()> {
