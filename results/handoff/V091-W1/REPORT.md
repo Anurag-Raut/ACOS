@@ -77,3 +77,81 @@ All 32 WebView scenario entries from the full post-merge runner were `OK`:
 
 - The full workspace test suite was not run; targeted crate suites, heavy WebView suite, scenario/compat/Joplin proof, doc checks and layout check were run.
 - Raw proof artifacts and build outputs remain local under `.cache/` and are not committed.
+
+## W1b — WebView pixels (correction to the W1 Joplin proof)
+
+The earlier W1 "Joplin proof" above only checked the accessibility tree. The note
+body text was present in the tree while the WebView surface could still be blank
+or stale. W1b fixes the pixel path and replaces that claim with by-eye and
+numeric pixel evidence.
+
+### Root causes fixed
+
+- Provider `WebViewChromiumCore.setFrame` called `view.setLeft/Top/Right/Bottom`,
+  bypassing `View.setFrame`, so `PFLAG_HAS_BOUNDS` was never set and later
+  invalidations were dropped. It now calls `mWebViewPrivate.super_setFrame`.
+- Broker `View::set_viewport` raced CDP attach (`Page.startScreencast` returned
+  `Not attached to an active page`), leaving the target without a screencast
+  subscription. `view.rs` now tracks a pending viewport and retries it until
+  the page target attaches, starting the screencast once.
+- `View::set_visibility` mapped to `Page.setWebLifecycleState` frozen/active; on
+  the pinned engine this permanently stalled the compositor after a hide/show
+  cycle (Joplin hides then shows its WebView at startup) and every later frame
+  was stale or blank. `set_visibility` is now a no-op; the provider already stops
+  pulling frames while hidden.
+
+### Pixel assertions and compat honesty
+
+- Added fixture arm `late` in the WebView settings probe: a 900x560 WebView
+  added before a delayed (1500 ms) data page load, with red/blue/green painted
+  content and `late load ok`.
+- Added `scenarios/webview-late-load.yaml` (`assert_region` x=0 y=755 w=900 h=560
+  `min_distinct_colors: 3`) and its negative twin
+  `scenarios/negative/webview-late-load-wrong.yaml` (`expectation: fail`,
+  `expect_error: {code: ASSERTION_FAILED}`, `max_distinct_colors: 1`; fails with
+  `391 distinct colours, need <= 1`).
+- Added `assert_region` x=0 y=695 w=900 h=560 `min_distinct_colors: 4` to
+  `scenarios/webview-probe.yaml`.
+- `tools/compat/run-app-set.py` now captures the final screenshot together with
+  the tree, decodes the PNG with the stdlib, and marks the app `degraded`
+  (`BLANK_WEBVIEW`) when a WebView rect or a visible text-node rect has fewer
+  than 2 distinct colours. Unit tests added in
+  `tools/compat/test_run_app_set.py`.
+
+### Corrected Joplin proof (final fixed build)
+
+- Local screenshot `.cache/w1b/joplin-final.png` (1080x2400, md5
+  `4cf128580547292093fb994adb1ac3d1`) was inspected by eye: the full
+  "Welcome to Joplin!" note is painted (heading, body text, markdown links,
+  device image, "Joplin is divided into three parts").
+- Whole image: non-white `1031681 / 2592000` pixels, `49370` distinct colours.
+- Note body rect y=390..2400: non-white `740821 / 2170800` pixels, `49177`
+  distinct colours.
+- Body text rect `[42,587][1038,968]`: non-white `127104 / 379476` pixels,
+  `1833` distinct colours.
+- Tree simultaneously contains `Welcome to Joplin!` and
+  `Joplin is a free, open source note`.
+
+### W1b verification results
+
+- WebView scenarios: **32/32 expected outcomes** — 16 positive pass; 16 negative
+  fail with expected code (`ASSERTION_FAILED` 12, `APP_CRASHED` 3,
+  `SYSTEM_APK_MISSING` 1). New `webview-late-load` passes and
+  `webview-late-load-wrong` fails with `ASSERTION_FAILED`; `webview-probe` passes
+  with its pixel `assert_region`.
+- `cargo test -p acos-webview` with `ACOS_WEBVIEW_TEST=1`: pass, 0 failed.
+- `ACOS_ALLOW_ART_SKIP=1 cargo test -p acos-cli`: pass.
+- `cargo test -p acos-mcp --test docs --test guide --test documentation_args`:
+  pass.
+- `python3 -m unittest tools/compat/test_run_app_set.py`: 12/12 OK.
+- Full compat set (fresh, pixel-honest runner): **10/10 works** — RefApp,
+  Jerboa, Joplin, Breezy Weather, Material Files, Tusky, Fossify Gallery, NewPipe,
+  Aves, FluffyChat.
+- `tools/verify/check-layout.sh`: pass.
+- W1b changed files: `crates/acos-webview/src/view.rs`,
+  `fixtures/apps/webview-provider/src/com/android/webview/chromium/WebViewChromiumCore.java`,
+  `fixtures/apps/webview-settings-probe/.../MainActivity.java`,
+  `scenarios/webview-probe.yaml`, new `scenarios/webview-late-load.yaml`,
+  `scenarios/negative/webview-late-load-wrong.yaml`,
+  `tools/compat/run-app-set.py`, `tools/compat/test_run_app_set.py`, and this
+  report section.

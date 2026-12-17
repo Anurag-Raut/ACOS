@@ -1,0 +1,57 @@
+version: 1
+name: webview-late-load
+description: >-
+  A sized WebView added before its page loads must apply the latest viewport and
+  start its screencast once the page target attaches, so the page's text in the
+  tree is backed by painted pixels of distinct colours in the WebView rect.
+app: fixtures/build/apps/webview-settings-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewsettings/.MainActivity
+      extras: {arm: late}
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "late armed"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "late finished progress=100"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "late body=\"late load ok\""}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {text: {exact: "late load ok"}}
+      text: {contains: "late load ok"}
+      timeout_ms: 12000
+  - assert_region:
+      x: 0
+      y: 755
+      w: 900
+      h: 560
+      min_distinct_colors: 3

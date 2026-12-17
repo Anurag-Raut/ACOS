@@ -962,18 +962,12 @@ impl View {
 
     // --- v1.1: visibility, settings, engine scroll -------------------------
 
-    /// `view.setVisibility`: a hidden View stops the renderer. DevTools has no
-    /// visibility message; `Page.setWebLifecycleState` is the closest real
-    /// engine action (the page is frozen while hidden, active again when shown,
-    /// and `document.visibilityState` reports hidden). The broker never claims
-    /// more than that.
+    /// `view.setVisibility`: the provider stops pulling frames while hidden.
+    /// `Page.setWebLifecycleState` frozen/active is not used because the pinned
+    /// engine leaves its compositor stuck after the transition (measured: Joplin's
+    /// startup hide/show blanked every later frame).
     pub fn set_visibility(&self, visible: bool, window_visible: bool) -> Result<()> {
-        let show = visible && window_visible;
-        self.call(
-            "Page.setWebLifecycleState",
-            json!({"state": if show { "active" } else { "frozen" }}),
-            self.browser.call_timeout,
-        )?;
+        let _ = (visible, window_visible);
         Ok(())
     }
 

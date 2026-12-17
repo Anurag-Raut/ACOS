@@ -2,6 +2,9 @@
 import argparse
 import hashlib
 import json
+import struct
+import tempfile
+import zlib
 import os
 import re
 import shutil
@@ -197,6 +200,144 @@ def tree_nodes(envelope):
     return []
 
 
+BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
+
+
+def parse_bounds(value):
+    if not isinstance(value, str):
+        return None
+    m = BOUNDS_RE.fullmatch(value.strip())
+    if not m:
+        return None
+    x1, y1, x2, y2 = (int(v) for v in m.groups())
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return x1, y1, x2, y2
+
+
+def _paeth(a, b, c):
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def _png_rows(path):
+    data = Path(path).read_bytes()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("not a PNG")
+    pos = 8
+    width = height = bit_depth = color_type = 0
+    idat = bytearray()
+    while pos + 8 <= len(data):
+        length = struct.unpack(">I", data[pos:pos + 4])[0]
+        kind = data[pos + 4:pos + 8]
+        body = data[pos + 8:pos + 8 + length]
+        pos += 12 + length
+        if kind == b"IHDR":
+            width, height, bit_depth, color_type = struct.unpack(">IIBB", body[:10])
+        elif kind == b"IDAT":
+            idat.extend(body)
+        elif kind == b"IEND":
+            break
+    if bit_depth != 8 or color_type not in (2, 6):
+        raise ValueError("unsupported PNG bit_depth=%s color_type=%s" % (bit_depth, color_type))
+    bpp = 3 if color_type == 2 else 4
+    raw = zlib.decompress(bytes(idat))
+    stride = width * bpp
+    prev = bytearray(stride)
+    rows = []
+    off = 0
+    for _ in range(height):
+        filt = raw[off]
+        off += 1
+        row = bytearray(raw[off:off + stride])
+        off += stride
+        if filt == 1:
+            for i in range(bpp, stride):
+                row[i] = (row[i] + row[i - bpp]) & 0xFF
+        elif filt == 2:
+            for i in range(stride):
+                row[i] = (row[i] + prev[i]) & 0xFF
+        elif filt == 3:
+            for i in range(stride):
+                a = row[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + ((a + prev[i]) >> 1)) & 0xFF
+        elif filt == 4:
+            for i in range(stride):
+                a = row[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + _paeth(a, b, c)) & 0xFF
+        elif filt != 0:
+            raise ValueError("unsupported PNG filter %d" % filt)
+        rows.append(row)
+        prev = row
+    return width, height, bpp, rows
+
+
+def region_distinct_colors(path, rect, limit=2):
+    width, height, bpp, rows = _png_rows(path)
+    x1, y1, x2, y2 = rect
+    x1 = max(0, min(width, x1))
+    x2 = max(0, min(width, x2))
+    y1 = max(0, min(height, y1))
+    y2 = max(0, min(height, y2))
+    if x2 <= x1 or y2 <= y1:
+        return 0
+    seen = set()
+    for y in range(y1, y2):
+        row = rows[y]
+        for x in range(x1, x2):
+            off = x * bpp
+            if bpp == 4:
+                px = (row[off], row[off + 1], row[off + 2], row[off + 3])
+            else:
+                px = (row[off], row[off + 1], row[off + 2])
+            seen.add(px)
+            if len(seen) >= limit:
+                return len(seen)
+    return len(seen)
+
+
+def uniform_regions(nodes, shot_path):
+    checked = []
+    for node in nodes:
+        if node.get("visible") is False:
+            continue
+        rect = parse_bounds(node.get("bounds"))
+        if rect is None:
+            continue
+        cls = str(node.get("class") or "")
+        is_webview = "webview" in cls.lower()
+        has_text = isinstance(node.get("text"), str) and bool(node.get("text").strip())
+        if is_webview:
+            label = "WebView"
+        elif has_text:
+            label = "text %r" % node.get("text").strip()[:24]
+        else:
+            continue
+        if region_distinct_colors(shot_path, rect, limit=2) < 2:
+            return "%s rect %s is uniform" % (label, node.get("bounds"))
+        checked.append(rect)
+    return None
+
+
+def blank_webview_outcome(nodes, shot_path):
+    try:
+        detail = uniform_regions(nodes, shot_path)
+    except (OSError, ValueError, zlib.error) as exc:
+        return "degraded", "SCREENSHOT_FAILED", "%s: %s" % (type(exc).__name__, exc)
+    if detail is not None:
+        return "degraded", "BLANK_WEBVIEW", detail
+    return None
+
+
 def has_placeholder_frame(value):
     if isinstance(value, dict):
         if value.get("placeholder") is True or value.get("placeholder_suspect") is True:
@@ -367,6 +508,21 @@ def run_app(acos, entry, apk, env, timeout, pids):
             if bad is not None:
                 return bad
             targets = clickable_targets(nodes)
+        if not placeholder:
+            base = env.get("ACOS_RUNTIME_DIR") or tempfile.gettempdir()
+            shot_path = Path(base) / ("observe-%d.png" % os.getpid())
+            rc, shot_env, shot_err, shot_to = run_cli(
+                acos, ["session", "observe", "--session", "s_cli", "--screenshot",
+                       str(shot_path), "--tree", "--full", "--json"], env,
+                min(timeout, 120))
+            ok, code, message = env_status(shot_env, shot_to)
+            if not ok:
+                return "degraded", classify(code, message, "degraded"), one_line(
+                    message or shot_err)
+            shot_nodes = tree_nodes(shot_env) or nodes
+            bad = blank_webview_outcome(shot_nodes, shot_path)
+            if bad is not None:
+                return bad
         return final_outcome(len(nodes), placeholder, taps)
     finally:
         try:

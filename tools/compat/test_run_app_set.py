@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 import importlib.util
+import struct
+import tempfile
 import unittest
+import zlib
 from pathlib import Path
 from unittest import mock
 
@@ -56,6 +59,68 @@ class CompatClassificationTest(unittest.TestCase):
             result, code, _ = mod.run_app("acos", entry, Path("x.apk"), {}, 30, set())
         self.assertEqual((result, code), ("degraded", "EMPTY_TREE"))
         self.assertIn(["session", "destroy", "--session", "s_cli", "--json"], calls)
+
+
+def write_png(path, width, height, rect=None, color=(255, 255, 255, 255), fill=(0, 0, 255, 255)):
+    rows = []
+    for y in range(height):
+        row = bytearray()
+        for x in range(width):
+            inside = rect is not None and rect[0] <= x < rect[2] and rect[1] <= y < rect[3] and (x + y) % 2 == 0
+            row.extend(fill if inside else color)
+        rows.append(b"\x00" + bytes(row))
+
+    def chunk(kind, body):
+        return (struct.pack(">I", len(body)) + kind + body
+                + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF))
+
+    data = b"\x89PNG\r\n\x1a\n"
+    data += chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+    data += chunk(b"IDAT", zlib.compress(b"".join(rows)))
+    data += chunk(b"IEND", b"")
+    Path(path).write_bytes(data)
+
+
+class WebViewPixelHonestyTest(unittest.TestCase):
+    def test_parse_bounds(self):
+        self.assertEqual(mod.parse_bounds("[1,2][30,40]"), (1, 2, 30, 40))
+        self.assertIsNone(mod.parse_bounds("[1,2][1,40]"))
+        self.assertIsNone(mod.parse_bounds(None))
+
+    def test_region_distinct_colors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "a.png"
+            write_png(path, 20, 20, rect=(5, 5, 15, 15))
+            self.assertEqual(mod.region_distinct_colors(path, (0, 0, 4, 4)), 1)
+            self.assertEqual(mod.region_distinct_colors(path, (5, 5, 15, 15)), 2)
+
+    def test_blank_webview_rect_is_degraded(self):
+        nodes = [{"class": "android.webkit.WebView", "bounds": "[0,10][20,30]",
+                  "visible": True, "text": ""}]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "blank.png"
+            write_png(path, 20, 40)
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertEqual(result[0], "degraded")
+        self.assertEqual(result[1], "BLANK_WEBVIEW")
+
+    def test_painted_webview_rect_passes(self):
+        nodes = [{"class": "android.webkit.WebView", "bounds": "[0,10][20,30]",
+                  "visible": True, "text": ""}]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "painted.png"
+            write_png(path, 20, 40, rect=(0, 10, 20, 30))
+            self.assertIsNone(mod.blank_webview_outcome(nodes, path))
+
+    def test_unpainted_webview_text_is_degraded(self):
+        nodes = [{"class": "android.widget.TextView", "bounds": "[2,12][18,28]",
+                  "visible": True, "text": "Joplin is a free, open source note"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "blank.png"
+            write_png(path, 20, 40)
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertEqual((result[0], result[1]), ("degraded", "BLANK_WEBVIEW"))
+        self.assertIn("uniform", result[2])
 
 
 if __name__ == "__main__":
