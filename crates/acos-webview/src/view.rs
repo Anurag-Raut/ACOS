@@ -616,14 +616,19 @@ impl View {
         ];
         let settings = self.engine_settings.lock().expect("engine settings");
         let block_loads = settings.block_network_loads;
-        let block_http = block_loads || settings.mixed_content_mode != 0;
-        let block_https = block_loads;
+        let block_mixed = settings.mixed_content_mode != 0;
         drop(settings);
-        if block_http {
+        const TYPES: &[&str] = &[
+            "Stylesheet", "Image", "Media", "Font", "Script", "XHR", "Fetch",
+            "EventSource", "Ping", "CSPViolationReport", "Other",
+        ];
+        if block_loads {
             patterns.push(json!({"urlPattern": "http://*", "requestStage": "Request"}));
-        }
-        if block_https {
             patterns.push(json!({"urlPattern": "https://*", "requestStage": "Request"}));
+        } else if block_mixed {
+            for t in TYPES {
+                patterns.push(json!({"urlPattern": "http://*", "resourceType": t, "requestStage": "Request"}));
+            }
         }
         patterns
     }
@@ -672,6 +677,10 @@ impl View {
     pub fn set_intercept_all(&self, enabled: bool) -> Result<()> {
         self.intercept_all.store(enabled, Ordering::SeqCst);
         self.apply_fetch_patterns()
+    }
+
+    pub fn intercepts_all(&self) -> bool {
+        self.intercept_all.load(Ordering::SeqCst)
     }
 
     pub fn set_viewport(&self, vp: Viewport) -> Result<()> {
@@ -1048,7 +1057,7 @@ impl View {
                     let mode = value.as_i64().ok_or_else(|| {
                         Error::proto(code::BAD_REQUEST, "mixedContentMode must be an integer")
                     })?;
-                    if mode == 1 || mode == 2 {
+                    if (0..=2).contains(&mode) {
                         if next.mixed_content_mode != mode {
                             fetch_changed = true;
                         }

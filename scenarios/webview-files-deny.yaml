@@ -45,6 +45,26 @@ steps:
       text: {contains: "script=ran"}
       timeout_ms: 15000
   - assert_text:
-      selector: {text: {contains: "xhr=denied"}}
-      text: {contains: "fetch=denied symlink=denied outside=denied traversal=denied xhr=denied"}
+      selector: {id: status}
+      text: {contains: "file results="}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "fetch=denied"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "xhr=denied"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "symlink=denied"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "outside=denied"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "traversal=denied"}
       timeout_ms: 15000

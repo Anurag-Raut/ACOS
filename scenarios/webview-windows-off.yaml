@@ -36,9 +36,11 @@ steps:
       selector: {id: status}
       text: {contains: "windows ready support=false"}
       timeout_ms: 12000
-  - tap:
+  - wait_for:
       selector: {text: {exact: "open blocked"}}
+      timeout_ms: 12000
+  - tap: {selector: {text: {exact: "open blocked"}}, settle: content, settle_timeout_ms: 8000, expect_change: false}
   - assert_text:
-      selector: {id: status}
+      selector: {text: {exact: "opened=no"}}
       text: {contains: "opened=no"}
       timeout_ms: 12000

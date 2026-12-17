@@ -1,0 +1,50 @@
+version: 1
+name: webview-early-load
+description: >-
+  loadUrl called before a WebView is laid out is queued until view.create, then
+  loads once and getProgress reaches 100 without NO_VIEW or onReceivedError.
+app: fixtures/build/apps/webview-settings-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewsettings/.MainActivity
+      extras: {arm: early}
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "early armed"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "early finished progress=100"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "early body=\"early load ok\""}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {text: {exact: "early load ok"}}
+      text: {contains: "early load ok"}
+      timeout_ms: 12000

@@ -105,8 +105,7 @@ public class MainActivity extends Activity {
                 if (rejectZoom) {
                     bad.getSettings().setDisplayZoomControls(true);
                 } else {
-                    bad.getSettings().setMixedContentMode(
-                            WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+                    bad.getSettings().setAllowContentAccess(true);
                 }
             });
             return;
@@ -127,6 +126,8 @@ public class MainActivity extends Activity {
                 runStatics();
             } else if ("history".equals(arm)) {
                 runHistory();
+            } else if ("early".equals(arm)) {
+                runEarlyLoad();
             }
             return;
         }
@@ -222,9 +223,9 @@ public class MainActivity extends Activity {
             s.setOffscreenPreRaster(false);
             try {
                 s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
-                append("reject mixed FAILED");
+                append("mixed always=0");
             } catch (UnsupportedOperationException e) {
-                append("reject mixed=" + e.getMessage());
+                append("mixed always=" + e.getMessage());
             }
             try {
                 s.setLayoutAlgorithm(WebSettings.LayoutAlgorithm.SINGLE_COLUMN);
@@ -288,7 +289,7 @@ public class MainActivity extends Activity {
             wv.setWebViewClient(new WebViewClient() {
                 @Override
                 public void onPageFinished(WebView view, String url) {
-                    append("page finished");
+                    append("page finished progress=" + view.getProgress());
                     view.evaluateJavascript(
                             "(function(){var h=document.getElementById('h');"
                                     + "var s=(window.localStorage===null&&window.sessionStorage===null)?'null':'present';"
@@ -508,8 +509,32 @@ public class MainActivity extends Activity {
             }
             wv.setWebViewClient(new WebViewClient() {
                 @Override
-                public void onPageFinished(WebView view, String url) {
+                public void onPageFinished(final WebView view, final String url) {
                     append("file page finished " + url);
+                    if (!url.startsWith("file://")) {
+                        return;
+                    }
+                    final int[] tries = {0};
+                    final Runnable[] poll = new Runnable[1];
+                    poll[0] = () -> view.evaluateJavascript(
+                            "(function(){var r=document.getElementById('res');return r?r.textContent:'';})()",
+                            new ValueCallback<String>() {
+                                @Override
+                                public void onReceiveValue(String value) {
+                                    String text = value == null ? "" : value;
+                                    boolean complete = text.contains("fetch=")
+                                            && text.contains("xhr=")
+                                            && text.contains("symlink=")
+                                            && text.contains("outside=")
+                                            && text.contains("traversal=");
+                                    if (complete || ++tries[0] >= 50) {
+                                        append("file results=" + text);
+                                    } else {
+                                        view.postDelayed(poll[0], 100);
+                                    }
+                                }
+                            });
+                    view.postDelayed(poll[0], 100);
                 }
                 @Override
                 public void onReceivedError(
@@ -521,6 +546,41 @@ public class MainActivity extends Activity {
         } catch (Throwable t) {
             append("files FAILED: " + t);
         }
+    }
+
+    private void runEarlyLoad() {
+        LinearLayout root = armRoot();
+        final SettingsWebView wv = new SettingsWebView(this);
+        wv.getSettings().setJavaScriptEnabled(true);
+        wv.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                append("early finished progress=" + view.getProgress());
+                view.evaluateJavascript(
+                        "(function(){var e=document.getElementById('e');return e?e.textContent:'';})()",
+                        new ValueCallback<String>() {
+                            @Override
+                            public void onReceiveValue(String value) {
+                                append("early body=" + value);
+                            }
+                        });
+            }
+            @Override
+            public void onReceivedError(WebView view, int code, String description, String url) {
+                append("early error=" + description);
+            }
+        });
+        String html = "<!doctype html><html><body><div id='e'>early load ok</div></body></html>";
+        String b64;
+        try {
+            b64 = Base64.encodeToString(html.getBytes("UTF-8"), Base64.NO_WRAP);
+        } catch (java.io.UnsupportedEncodingException e) {
+            append("early FAILED: " + e);
+            return;
+        }
+        wv.loadUrl("data:text/html;base64," + b64);
+        root.addView(wv, new LinearLayout.LayoutParams(900, 560));
+        append("early armed");
     }
 
     private void runStatics() {

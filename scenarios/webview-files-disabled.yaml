@@ -38,5 +38,9 @@ steps:
       timeout_ms: 12000
   - assert_text:
       selector: {id: status}
-      text: {contains: "file error=net::ERR_ACCESS_DENIED"}
+      text: {contains: "net::ERR_ACCESS_DENIED"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "file page finished chrome-error://chromewebdata/"}
       timeout_ms: 20000

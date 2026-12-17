@@ -654,6 +654,33 @@ fn mixed_content_mode_blocks_insecure_subresources() {
         "NEVER_ALLOW leaked mixed requests: {paths:?}"
     );
 
+    let reply = guest
+        .call(
+            "view.settings",
+            json!({"view": 1, "settings": {"mixedContentMode": 0}}),
+        )
+        .expect("mode 0");
+    assert_eq!(reply["applied"], json!(["mixedContentMode"]), "{reply}");
+    server.clear_paths();
+    guest
+        .call(
+            "view.loadUrl",
+            json!({"view": 1, "url": server.url(&format!("/mixed?host={lan}&n=mode0"))}),
+        )
+        .expect("load mode0");
+    wait_for("mode0 page loaded", Duration::from_secs(5), || {
+        eval(&guest, "location.href").contains("n=mode0")
+    });
+    wait_for("mode0 mixed resources allowed", Duration::from_secs(5), || {
+        eval(&guest, "String(window.__ran === true)") == "true"
+    });
+    let paths = server.paths();
+    assert!(
+        paths.iter().any(|p| p.starts_with("/img.png"))
+            && paths.iter().any(|p| p.starts_with("/s.js")),
+        "ALWAYS_ALLOW blocked mixed requests: {paths:?}"
+    );
+
     guest
         .call("view.loadUrl", json!({"view": 1, "url": server.url("/one")}))
         .expect("top-level navigation to http must not be mixed-content blocked");

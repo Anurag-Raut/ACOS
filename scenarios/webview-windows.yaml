@@ -37,8 +37,10 @@ steps:
       selector: {id: status}
       text: {contains: "windows ready support=true"}
       timeout_ms: 12000
-  - tap:
+  - wait_for:
       selector: {text: {exact: "open rejected"}}
+      timeout_ms: 12000
+  - tap: {selector: {text: {exact: "open rejected"}}, settle: content, settle_timeout_ms: 12000}
   - assert_text:
       selector: {id: status}
       text: {contains: "onCreateWindow call=1 dialog=false gesture=true"}
@@ -47,8 +49,7 @@ steps:
       selector: {id: status}
       text: {contains: "window rejected"}
       timeout_ms: 12000
-  - tap:
-      selector: {text: {exact: "open adopted"}}
+  - tap: {selector: {text: {exact: "open adopted"}}, settle: content, settle_timeout_ms: 12000}
   - assert_text:
       selector: {id: status}
       text: {contains: "onCreateWindow call=2 dialog=false gesture=true"}

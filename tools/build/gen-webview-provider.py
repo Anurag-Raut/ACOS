@@ -591,10 +591,10 @@ def websettings_spec() -> tuple[dict[str, str], str]:
         + "\n        }\n        this.mLayoutAlgorithm = p0;"
     )
     impl["setMixedContentMode(int)"] = (
-        "        if (p0 != android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW && p0 != android.webkit.WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE) {\n"
+        "        if (p0 != android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW && p0 != android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW && p0 != android.webkit.WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE) {\n"
         + ws_reject(
             "setMixedContentMode",
-            "only MIXED_CONTENT_NEVER_ALLOW (1) and MIXED_CONTENT_COMPATIBILITY_MODE (2) are supported",
+            "only MIXED_CONTENT_ALWAYS_ALLOW (0), MIXED_CONTENT_NEVER_ALLOW (1) and MIXED_CONTENT_COMPATIBILITY_MODE (2) are supported",
             "            ",
         )
         + "\n        }\n        mCore.setMixedContentMode(p0);"
@@ -913,6 +913,7 @@ def main() -> int:
                 "        mCore.setWebViewClient(p0);",
             "getWebViewClient()": "        return mCore.client();",
             "getUrl()": "        return mCore.currentUrl();",
+            "getProgress()": "        return mCore.currentProgress();",
             "setNetworkAvailable(Z)": "        mCore.setNetworkAvailable(p0);",
             "setDownloadListener(Landroid/webkit/DownloadListener;)":
                 "        mCore.setDownloadListener(p0);",

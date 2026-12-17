@@ -112,6 +112,10 @@ public final class WebViewChromiumCore {
     private volatile String mUrl = "about:blank";
     private volatile String mTitle;
     private volatile boolean mCreated;
+    private volatile int mProgress;
+    private volatile Runnable mPendingNavigation;
+    private final AtomicInteger mLoadSeq = new AtomicInteger();
+    private final Object mLoadLock = new Object();
     private volatile boolean mPaused;
     private volatile int mScrollX;
     private volatile int mScrollY;
@@ -571,6 +575,11 @@ public final class WebViewChromiumCore {
         }
         // Warm the accessibility cache off the UI thread.
         requestAxRefresh();
+        Runnable pending = mPendingNavigation;
+        mPendingNavigation = null;
+        if (pending != null) {
+            pending.run();
+        }
     }
 
     /**
@@ -826,7 +835,15 @@ public final class WebViewChromiumCore {
      * page's load waited out both timeouts and no frame ever reached C1).
      */
     void loadUrl(String url) {
-        ensureCreated();
+        if (!mCreated) {
+            ensureCreated();
+            if (!mCreated) {
+                mPendingNavigation = () -> loadUrl(url);
+                mUrl = url;
+                return;
+            }
+        }
+        mPendingNavigation = null;
         mUrl = url;
         JSONObject params = params();
         try {
@@ -835,15 +852,22 @@ public final class WebViewChromiumCore {
         } catch (org.json.JSONException e) {
             throw failure("view.loadUrl", e);
         }
+        final int seq = mLoadSeq.incrementAndGet();
         Log.i(TAG, "view.loadUrl view=" + mView + " url=" + url);
         Thread load = new Thread(() -> {
-            try {
-                mTransport.call("view.loadUrl", params);
-                Log.i(TAG, "view.loadUrl done view=" + mView);
-            } catch (Exception e) {
-                Log.w(TAG, "view.loadUrl failed: " + e);
-                if (mClient != null) {
-                    mUi.post(() -> mClient.onReceivedError(mWebView, -2, e.toString(), url));
+            synchronized (mLoadLock) {
+                if (seq != mLoadSeq.get()) {
+                    Log.i(TAG, "view.loadUrl superseded view=" + mView);
+                    return;
+                }
+                try {
+                    mTransport.call("view.loadUrl", params);
+                    Log.i(TAG, "view.loadUrl done view=" + mView);
+                } catch (Exception e) {
+                    Log.w(TAG, "view.loadUrl failed: " + e);
+                    if (seq == mLoadSeq.get() && mClient != null) {
+                        mUi.post(() -> mClient.onReceivedError(mWebView, -2, e.toString(), url));
+                    }
                 }
             }
         }, "acos-webview-load");
@@ -852,7 +876,14 @@ public final class WebViewChromiumCore {
     }
 
     void loadData(String data, String mime, String encoding) {
-        ensureCreated();
+        if (!mCreated) {
+            ensureCreated();
+            if (!mCreated) {
+                mPendingNavigation = () -> loadData(data, mime, encoding);
+                return;
+            }
+        }
+        mPendingNavigation = null;
         JSONObject params = params();
         try {
             params.put("view", mView);
@@ -860,14 +891,20 @@ public final class WebViewChromiumCore {
             params.put("mime", mime == null ? "text/html" : mime);
             params.put("encoding", "base64".equalsIgnoreCase(encoding) ? "base64" : "utf8");
             final JSONObject sent = params;
+            final int seq = mLoadSeq.incrementAndGet();
             Thread load = new Thread(() -> {
-                try {
-                    JSONObject result = mTransport.call("view.loadData", sent).result();
-                    if (result != null) {
-                        mUrl = result.optString("url", mUrl);
+                synchronized (mLoadLock) {
+                    if (seq != mLoadSeq.get()) {
+                        return;
                     }
-                } catch (Exception e) {
-                    Log.w(TAG, "view.loadData failed: " + e);
+                    try {
+                        JSONObject result = mTransport.call("view.loadData", sent).result();
+                        if (result != null) {
+                            mUrl = result.optString("url", mUrl);
+                        }
+                    } catch (Exception e) {
+                        Log.w(TAG, "view.loadData failed: " + e);
+                    }
                 }
             }, "acos-webview-loaddata");
             load.setDaemon(true);
@@ -880,7 +917,14 @@ public final class WebViewChromiumCore {
     }
 
     void loadDataWithBaseUrl(String baseUrl, String data, String mime, String encoding, String historyUrl) {
-        ensureCreated();
+        if (!mCreated) {
+            ensureCreated();
+            if (!mCreated) {
+                mPendingNavigation = () -> loadDataWithBaseUrl(baseUrl, data, mime, encoding, historyUrl);
+                return;
+            }
+        }
+        mPendingNavigation = null;
         JSONObject params = params();
         try {
             params.put("view", mView);
@@ -891,14 +935,20 @@ public final class WebViewChromiumCore {
                 params.put("baseUrl", baseUrl);
             }
             final JSONObject sent = params;
+            final int seq = mLoadSeq.incrementAndGet();
             Thread load = new Thread(() -> {
-                try {
-                    JSONObject result = mTransport.call("view.loadData", sent).result();
-                    if (result != null) {
-                        mUrl = result.optString("url", mUrl);
+                synchronized (mLoadLock) {
+                    if (seq != mLoadSeq.get()) {
+                        return;
                     }
-                } catch (Exception e) {
-                    Log.w(TAG, "view.loadData failed: " + e);
+                    try {
+                        JSONObject result = mTransport.call("view.loadData", sent).result();
+                        if (result != null) {
+                            mUrl = result.optString("url", mUrl);
+                        }
+                    } catch (Exception e) {
+                        Log.w(TAG, "view.loadData failed: " + e);
+                    }
                 }
             }, "acos-webview-loaddata");
             load.setDaemon(true);
@@ -1251,11 +1301,12 @@ public final class WebViewChromiumCore {
     }
 
     void setMixedContentMode(int mode) {
-        if (mode != WebSettings.MIXED_CONTENT_NEVER_ALLOW
+        if (mode != WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                && mode != WebSettings.MIXED_CONTENT_NEVER_ALLOW
                 && mode != WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE) {
             throw new UnsupportedOperationException(
                     "ACOS WebView provider: WebSettings.setMixedContentMode(" + mode
-                            + ") cannot be honoured: only MIXED_CONTENT_NEVER_ALLOW (1) and MIXED_CONTENT_COMPATIBILITY_MODE (2) are supported");
+                            + ") cannot be honoured: only MIXED_CONTENT_ALWAYS_ALLOW (0), MIXED_CONTENT_NEVER_ALLOW (1) and MIXED_CONTENT_COMPATIBILITY_MODE (2) are supported");
         }
         mMixedContentMode = mode;
         if (mCreated) {
@@ -2313,6 +2364,7 @@ public final class WebViewChromiumCore {
                 case "navigation.started": {
                     final String url = event.optString("url", mUrl);
                     mUrl = url;
+                    mProgress = 0;
                     final WebViewClient client = mClient;
                     if (client != null) {
                         mUi.post(() -> client.onPageStarted(mWebView, url, null));
@@ -2323,6 +2375,7 @@ public final class WebViewChromiumCore {
                     final String url = event.optString("url", mUrl);
                     mUrl = url;
                     mTitle = event.optString("title", mTitle);
+                    mProgress = 100;
                     final WebViewClient client = mClient;
                     if (client != null) {
                         mUi.post(() -> client.onPageFinished(mWebView, url));
@@ -2712,6 +2765,10 @@ public final class WebViewChromiumCore {
 
     String currentTitle() {
         return mTitle;
+    }
+
+    int currentProgress() {
+        return mProgress;
     }
 
     long frameSeq() {

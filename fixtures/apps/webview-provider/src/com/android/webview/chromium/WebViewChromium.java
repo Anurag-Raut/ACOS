@@ -184,8 +184,7 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public int getProgress() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.getProgress()I");
+        return mCore.currentProgress();
     }
     @Override
     public boolean getRendererPriorityWaivedWhenNotVisible() {
