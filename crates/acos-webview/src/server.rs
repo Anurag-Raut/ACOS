@@ -947,16 +947,41 @@ impl Conn {
                 } else {
                     (self.broker.create_view(session, view_id, vp, &url)?, false)
                 };
+                let apply_create_settings = |view: &Arc<crate::view::View>| -> Result<()> {
+                    if let Some(ua) = req["userAgent"].as_str() {
+                        view.set_user_agent(ua)?;
+                    }
+                    if let Some(enabled) = req.get("javascriptEnabled").and_then(Value::as_bool) {
+                        view.apply_settings(&json!({"javascriptEnabled": enabled}))?;
+                    }
+                    if let Some(settings) = req.get("settings") {
+                        let (_applied, rejected) = view.apply_settings(settings)?;
+                        if !rejected.is_empty() {
+                            return Err(Error::proto(
+                                code::UNSUPPORTED,
+                                format!(
+                                    "view.create settings rejected: {}",
+                                    rejected.join(", ")
+                                ),
+                            ));
+                        }
+                    }
+                    Ok(())
+                };
                 if deferred {
                     if let Err(e) = view.install_deferred_view() {
                         let _ = self.broker.destroy_view(session, view_id);
                         return Err(e);
                     }
-                    self.spawn_pump(&view);
+                    if let Err(e) = apply_create_settings(&view) {
+                        let _ = self.broker.destroy_view(session, view_id);
+                        return Err(e);
+                    }
                     if let Err(e) = view.finish_deferred_init() {
                         let _ = self.broker.destroy_view(session, view_id);
                         return Err(e);
                     }
+                    self.spawn_pump(&view);
                     if let Some(url) = view.take_deferred_url() {
                         let nav = Arc::clone(&view);
                         std::thread::Builder::new()
@@ -966,14 +991,11 @@ impl Conn {
                             })
                             .ok();
                     }
-                }
-                if let Some(ua) = req["userAgent"].as_str() {
-                    view.set_user_agent(ua)?;
-                }
-                if let Some(enabled) = req.get("javascriptEnabled").and_then(Value::as_bool) {
-                    view.apply_settings(&json!({"javascriptEnabled": enabled}))?;
-                }
-                if !deferred {
+                } else {
+                    if let Err(e) = apply_create_settings(&view) {
+                        let _ = self.broker.destroy_view(session, view_id);
+                        return Err(e);
+                    }
                     self.spawn_pump(&view);
                 }
                 if adopted_target.is_some() {
@@ -1009,6 +1031,7 @@ impl Conn {
                                 format!("no pending window target {target_id}"),
                             ));
                         }
+                        view.forget_popup_opened_url(target_id);
                         self.broker.close_target(target_id)?;
                         Ok(Outcome::Value(json!({
                             "view": view_id,

@@ -534,15 +534,37 @@ fn remove_task_cancels_a_cross_task_result() {
     atms.pending_lifecycle_calls.clear();
 
     assert!(atms.remove_task(61));
-    let mut codes = Vec::new();
-    for call in atms
+    let calls: Vec<(u32, u64, ClientTransactionItem)> = atms
+        .pending_lifecycle_calls
+        .iter()
+        .map(|call| (call.tag, call.token, call.item.clone()))
+        .collect();
+    assert_eq!(
+        calls,
+        vec![
+            (
+                0,
+                child,
+                ClientTransactionItem::PauseActivity { finished: true }
+            ),
+            (0, caller, ClientTransactionItem::ResumeActivity),
+            (
+                0,
+                child,
+                ClientTransactionItem::DestroyActivity { finished: true }
+            ),
+        ],
+        "the canceled result must ride the caller's single resume, not add a second one"
+    );
+    let caller_calls: Vec<_> = atms
         .pending_lifecycle_calls
         .iter()
         .filter(|call| call.token == caller)
-    {
-        for arg in &call.args {
-            collect_result_codes(arg, &mut codes);
-        }
+        .collect();
+    assert_eq!(caller_calls.len(), 1, "caller resumes exactly once");
+    let mut codes = Vec::new();
+    for arg in &caller_calls[0].args {
+        collect_result_codes(arg, &mut codes);
     }
     assert_eq!(codes, vec![0], "cross-task result is RESULT_CANCELED");
     assert!(atms
@@ -551,4 +573,134 @@ fn remove_task_cancels_a_cross_task_result() {
         .find(|a| a.token == child)
         .expect("child record")
         .result_delivered);
+}
+
+#[test]
+fn remove_task_drops_a_background_cross_task_result_without_resuming_or_stealing_top() {
+    let mut atms = process_state(&[0]);
+    let caller = token(0, 0xa7);
+    let child = token(0, 0xb7);
+    let foreground = token(0, 0xc7);
+    resumed_in_task(&mut atms, caller, "BackgroundCaller", 70);
+    atms.transition(caller, Transition::Pause).expect("pause caller");
+    atms.transition(caller, Transition::Stop).expect("stop caller");
+    resumed_in_task(&mut atms, child, "BackgroundChild", 71);
+    atms.transition(child, Transition::Pause).expect("pause child");
+    atms.transition(child, Transition::Stop).expect("stop child");
+    resumed_in_task(&mut atms, foreground, "ForegroundActivity", 72);
+    atms.ams.tasks.push(Task {
+        id: 70,
+        activities: vec![caller],
+    });
+    atms.ams.tasks.push(Task {
+        id: 71,
+        activities: vec![child],
+    });
+    atms.ams.tasks.push(Task {
+        id: 72,
+        activities: vec![foreground],
+    });
+    {
+        let record = atms
+            .activities
+            .iter_mut()
+            .find(|a| a.token == child)
+            .expect("child");
+        record.result_to = caller;
+        record.request_code = 5;
+        record.result_code = -1;
+    }
+    atms.pending_lifecycle_calls.clear();
+
+    assert!(atms.remove_task(71));
+    let calls: Vec<(u32, u64, ClientTransactionItem)> = atms
+        .pending_lifecycle_calls
+        .iter()
+        .map(|call| (call.tag, call.token, call.item.clone()))
+        .collect();
+    assert_eq!(
+        calls,
+        vec![(
+            0,
+            child,
+            ClientTransactionItem::DestroyActivity { finished: true }
+        )],
+        "background removal must not resume the background caller"
+    );
+    assert_eq!(atms.tops.get(&0), Some(&foreground));
+    let caller_record = atms
+        .activities
+        .iter()
+        .find(|a| a.token == caller)
+        .expect("caller");
+    assert!(!caller_record.resumed);
+    assert_eq!(caller_record.lifecycle, ActivityLifecycle::Stopped);
+    let child_record = atms
+        .activities
+        .iter()
+        .find(|a| a.token == child)
+        .expect("child");
+    assert_eq!(child_record.result_to, 0, "no late background result delivery");
+    assert!(!child_record.result_delivered);
+}
+
+#[test]
+fn remove_task_never_resumes_a_destroyed_cross_task_caller() {
+    let mut atms = process_state(&[0]);
+    let caller = token(0, 0xa8);
+    let child = token(0, 0xb8);
+    let foreground = token(0, 0xc8);
+    resumed_in_task(&mut atms, caller, "DeadCaller", 80);
+    atms.transition(caller, Transition::Pause).expect("pause caller");
+    atms.transition(caller, Transition::Stop).expect("stop caller");
+    atms.transition(caller, Transition::Destroy)
+        .expect("destroy caller");
+    {
+        let record = atms
+            .activities
+            .iter_mut()
+            .find(|a| a.token == caller)
+            .expect("caller");
+        record.finished = true;
+    }
+    resumed_in_task(&mut atms, child, "ChildActivity", 81);
+    resumed_in_task(&mut atms, foreground, "ForegroundActivity", 82);
+    atms.ams.tasks.push(Task {
+        id: 80,
+        activities: vec![caller],
+    });
+    atms.ams.tasks.push(Task {
+        id: 81,
+        activities: vec![child],
+    });
+    atms.ams.tasks.push(Task {
+        id: 82,
+        activities: vec![foreground],
+    });
+    {
+        let record = atms
+            .activities
+            .iter_mut()
+            .find(|a| a.token == child)
+            .expect("child");
+        record.result_to = caller;
+        record.request_code = 5;
+    }
+    atms.pending_lifecycle_calls.clear();
+
+    assert!(atms.remove_task(81));
+    assert!(
+        atms.pending_lifecycle_calls
+            .iter()
+            .all(|call| call.token != caller),
+        "a destroyed caller must never be resumed"
+    );
+    assert_eq!(atms.tops.get(&0), Some(&foreground));
+    let child_record = atms
+        .activities
+        .iter()
+        .find(|a| a.token == child)
+        .expect("child");
+    assert_eq!(child_record.result_to, 0);
+    assert!(!child_record.result_delivered);
 }

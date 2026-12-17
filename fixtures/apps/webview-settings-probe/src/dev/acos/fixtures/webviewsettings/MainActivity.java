@@ -190,6 +190,10 @@ public class MainActivity extends Activity {
                         + " displayZoomControls=" + s.getDisplayZoomControls());
                 wv.loadUrl("data:text/html,<h1>zoom ok</h1>");
                 append("zoom load=ok");
+                s.setDisplayZoomControls(true);
+                s.setBuiltInZoomControls(false);
+                append("zoom reverse= builtInZoomControls=" + s.getBuiltInZoomControls()
+                        + " displayZoomControls=" + s.getDisplayZoomControls());
             } catch (Throwable t) {
                 append("zoom error=" + t.getClass().getName() + ": " + t.getMessage());
             }

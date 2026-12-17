@@ -5,7 +5,7 @@
 //! JavaScript both ways, deterministic frames, input, request-interception
 //! pauses and the accessibility tree exported in **display coordinates**.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -334,6 +334,20 @@ impl Default for EngineSettings {
     }
 }
 
+fn resolve_zoom_settings(
+    current_built_in: bool,
+    current_display: bool,
+    built_in: Option<bool>,
+    display: Option<bool>,
+) -> (Option<bool>, Option<bool>, bool) {
+    let final_built_in = built_in.unwrap_or(current_built_in);
+    let final_display = display.unwrap_or(current_display);
+    if final_built_in && final_display {
+        return (None, None, false);
+    }
+    (built_in, display, true)
+}
+
 impl EngineSettings {
     fn blocked_urls(&self) -> Vec<String> {
         let mut urls = Vec::new();
@@ -525,6 +539,103 @@ impl NavState {
             "finished": g.finished,
             "error": g.load_error.as_ref().map(|(c, m)| json!({"code": c, "message": m})),
         })
+    }
+}
+
+struct PendingPopup {
+    target_id: String,
+    info_url: String,
+    deadline: Instant,
+}
+
+struct PopupCorrelator {
+    opens: VecDeque<(String, bool)>,
+    pending: VecDeque<PendingPopup>,
+    resolved: HashMap<String, String>,
+}
+
+impl PopupCorrelator {
+    fn new() -> Self {
+        Self {
+            opens: VecDeque::new(),
+            pending: VecDeque::new(),
+            resolved: HashMap::new(),
+        }
+    }
+
+    fn on_window_open(&mut self, url: String, gesture: bool) {
+        self.opens.push_back((url, gesture));
+    }
+
+    fn on_popup(&mut self, target_id: String, info_url: String, now: Instant) -> Option<ViewEvent> {
+        if let Some((opened_url, gesture)) = self.opens.pop_front() {
+            self.resolved.insert(target_id.clone(), opened_url.clone());
+            return Some(Self::new_window_event(
+                target_id,
+                info_url,
+                opened_url,
+                gesture,
+            ));
+        }
+        self.pending.push_back(PendingPopup {
+            target_id,
+            info_url,
+            deadline: now + Duration::from_millis(500),
+        });
+        None
+    }
+
+    fn flush(&mut self, now: Instant) -> Vec<ViewEvent> {
+        let mut out = Vec::new();
+        loop {
+            if self.opens.is_empty() || self.pending.is_empty() {
+                if self
+                    .pending
+                    .front()
+                    .is_some_and(|popup| popup.deadline <= now)
+                {
+                    let popup = self.pending.pop_front().expect("pending");
+                    out.push(Self::new_window_event(
+                        popup.target_id,
+                        popup.info_url,
+                        String::new(),
+                        false,
+                    ));
+                    continue;
+                }
+                break;
+            }
+            let popup = self.pending.pop_front().expect("pending");
+            let (opened_url, gesture) = self.opens.pop_front().expect("open");
+            self.resolved
+                .insert(popup.target_id.clone(), opened_url.clone());
+            out.push(Self::new_window_event(
+                popup.target_id,
+                popup.info_url,
+                opened_url,
+                gesture,
+            ));
+        }
+        out
+    }
+
+    fn new_window_event(
+        target_id: String,
+        info_url: String,
+        opened_url: String,
+        gesture: bool,
+    ) -> ViewEvent {
+        let url = if info_url.is_empty() || info_url == "about:blank" {
+            opened_url
+        } else {
+            info_url
+        };
+        ViewEvent::NewWindow {
+            target_id,
+            url,
+            is_dialog: false,
+            is_user_gesture: gesture,
+        }
     }
 }
 
@@ -764,7 +875,7 @@ pub struct View {
     main_url: Mutex<String>,
     base_url: Mutex<Option<String>>,
     deferred_url: Mutex<Option<String>>,
-    window_open: Mutex<Option<(String, bool)>>,
+    popups: Mutex<PopupCorrelator>,
     /// The newest painted frame (see [`Frames`]).
     pub frames: Frames,
     /// A `beginFrame` this view issued whose reply nobody waits on any more (the
@@ -875,7 +986,7 @@ impl View {
             main_url: Mutex::new(String::new()),
             base_url: Mutex::new(None),
             deferred_url: Mutex::new(deferred_url),
-            window_open: Mutex::new(None),
+            popups: Mutex::new(PopupCorrelator::new()),
             frames: Frames::default(),
             pending_frame: Mutex::new(None),
             screencast_started: AtomicBool::new(false),
@@ -932,7 +1043,7 @@ impl View {
             main_url: Mutex::new(String::new()),
             base_url: Mutex::new(None),
             deferred_url: Mutex::new(None),
-            window_open: Mutex::new(None),
+            popups: Mutex::new(PopupCorrelator::new()),
             frames: Frames::default(),
             pending_frame: Mutex::new(None),
             screencast_started: AtomicBool::new(false),
@@ -1085,6 +1196,22 @@ impl View {
 
     pub(crate) fn take_deferred_url(&self) -> Option<String> {
         self.deferred_url.lock().expect("deferred url").take()
+    }
+
+    pub(crate) fn take_popup_opened_url(&self, target_id: &str) -> Option<String> {
+        self.popups
+            .lock()
+            .expect("popups")
+            .resolved
+            .remove(target_id)
+    }
+
+    pub(crate) fn forget_popup_opened_url(&self, target_id: &str) {
+        self.popups
+            .lock()
+            .expect("popups")
+            .resolved
+            .remove(target_id);
     }
 
     fn refresh_fetch_patterns(&self) {
@@ -1499,6 +1626,8 @@ impl View {
         let mut fetch_changed = false;
         let mut popup_changed = false;
         let mut accept_third_party: Option<bool> = None;
+        let mut built_in_zoom: Option<bool> = None;
+        let mut display_zoom: Option<bool> = None;
         for (key, value) in map {
             match key.as_str() {
                 "javascriptEnabled" => {
@@ -1646,23 +1775,13 @@ impl View {
                     let on = value.as_bool().ok_or_else(|| {
                         Error::proto(code::BAD_REQUEST, "builtInZoomControls must be a boolean")
                     })?;
-                    if on && next.display_zoom_controls {
-                        rejected.push(key.clone());
-                    } else {
-                        next.built_in_zoom_controls = on;
-                        applied.push(key.clone());
-                    }
+                    built_in_zoom = Some(on);
                 }
                 "displayZoomControls" => {
                     let on = value.as_bool().ok_or_else(|| {
                         Error::proto(code::BAD_REQUEST, "displayZoomControls must be a boolean")
                     })?;
-                    if on && next.built_in_zoom_controls {
-                        rejected.push(key.clone());
-                    } else {
-                        next.display_zoom_controls = on;
-                        applied.push(key.clone());
-                    }
+                    display_zoom = Some(on);
                 }
                 "textZoom" => {
                     let zoom = value.as_i64().ok_or_else(|| {
@@ -1718,6 +1837,29 @@ impl View {
                     applied.push(key.clone());
                 }
                 _ => rejected.push(key.clone()),
+            }
+        }
+        let (accepted_built_in, accepted_display, valid_zoom) = resolve_zoom_settings(
+            next.built_in_zoom_controls,
+            next.display_zoom_controls,
+            built_in_zoom,
+            display_zoom,
+        );
+        if !valid_zoom {
+            if built_in_zoom.is_some() {
+                rejected.push("builtInZoomControls".to_string());
+            }
+            if display_zoom.is_some() {
+                rejected.push("displayZoomControls".to_string());
+            }
+        } else {
+            if let Some(on) = accepted_built_in {
+                next.built_in_zoom_controls = on;
+                applied.push("builtInZoomControls".to_string());
+            }
+            if let Some(on) = accepted_display {
+                next.display_zoom_controls = on;
+                applied.push("displayZoomControls".to_string());
             }
         }
         let cookie_changed = accept_third_party
@@ -2790,10 +2932,13 @@ impl View {
     /// Returns the derived events; navigation state is advanced here because
     /// this is the only consumer of the queue.
     pub fn pump_once(&self, wait: Duration) -> Vec<ViewEvent> {
-        let mut out = Vec::new();
+        let mut out = self.flush_pending_popups();
         let first = match self.events.wait_for(|_| true, wait) {
             Some(ev) => ev,
-            None => return out,
+            None => {
+                out.extend(self.flush_pending_popups());
+                return out;
+            }
         };
         let mut batch = vec![first];
         // Coalesce everything already queued so a burst of asset pauses does
@@ -2804,7 +2949,15 @@ impl View {
                 out.push(derived);
             }
         }
+        out.extend(self.flush_pending_popups());
         out
+    }
+
+    fn flush_pending_popups(&self) -> Vec<ViewEvent> {
+        self.popups
+            .lock()
+            .expect("popups")
+            .flush(Instant::now())
     }
 
     fn handle_event(&self, ev: Value) -> Option<ViewEvent> {
@@ -2817,41 +2970,19 @@ impl View {
                 if target_id.is_empty() {
                     return None;
                 }
-                let mut open = self
-                    .window_open
-                    .lock()
-                    .expect("window open")
-                    .take();
-                if open.is_none() {
-                    if let Some(ev) = self.events.wait_for(
-                        |ev| ev.get("method").and_then(Value::as_str) == Some("Page.windowOpen"),
-                        Duration::from_millis(2000),
-                    ) {
-                        let wp = ev.get("params").cloned().unwrap_or(Value::Null);
-                        open = Some((
-                            wp["url"].as_str().unwrap_or("").to_string(),
-                            wp["userGesture"].as_bool().unwrap_or(false),
-                        ));
-                    }
-                }
-                let (opened_url, gesture) = open.unwrap_or((String::new(), false));
                 let info_url = p["url"].as_str().unwrap_or("").to_string();
-                let url = if info_url.is_empty() || info_url == "about:blank" {
-                    opened_url
-                } else {
-                    info_url
-                };
-                Some(ViewEvent::NewWindow {
-                    target_id,
-                    url,
-                    is_dialog: false,
-                    is_user_gesture: gesture,
-                })
+                self.popups
+                    .lock()
+                    .expect("popups")
+                    .on_popup(target_id, info_url, Instant::now())
             }
             "Page.windowOpen" => {
                 let url = p["url"].as_str().unwrap_or("").to_string();
                 let gesture = p["userGesture"].as_bool().unwrap_or(false);
-                *self.window_open.lock().expect("window open") = Some((url, gesture));
+                self.popups
+                    .lock()
+                    .expect("popups")
+                    .on_window_open(url, gesture);
                 None
             }
             "__acos_download__" => Some(ViewEvent::DownloadBegin {
@@ -3658,6 +3789,76 @@ mod tests {
         }
         assert!(base64_decode("!!!!").is_none());
         assert!(base64_decode("abc").is_none());
+    }
+
+    #[test]
+    fn popup_correlation_does_not_block_and_keeps_gesture() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        assert_eq!(
+            correlator.on_popup("t1".into(), "https://example.test/".into(), now),
+            None
+        );
+        correlator.on_window_open("https://example.test/".into(), true);
+        let events = correlator.flush(now + Duration::from_millis(1));
+        assert_eq!(
+            events,
+            vec![ViewEvent::NewWindow {
+                target_id: "t1".into(),
+                url: "https://example.test/".into(),
+                is_dialog: false,
+                is_user_gesture: true,
+            }]
+        );
+
+        correlator.on_window_open("https://example.test/blank".into(), true);
+        let immediate = correlator.on_popup("t2".into(), "about:blank".into(), now);
+        assert_eq!(
+            immediate,
+            Some(ViewEvent::NewWindow {
+                target_id: "t2".into(),
+                url: "https://example.test/blank".into(),
+                is_dialog: false,
+                is_user_gesture: true,
+            })
+        );
+
+        assert_eq!(correlator.on_popup("t3".into(), "https://slow.test/".into(), now), None);
+        assert!(correlator.flush(now + Duration::from_millis(499)).is_empty());
+        let expired = correlator.flush(now + Duration::from_millis(600));
+        assert_eq!(
+            expired,
+            vec![ViewEvent::NewWindow {
+                target_id: "t3".into(),
+                url: "https://slow.test/".into(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn zoom_setting_pair_is_validated_by_final_state_not_key_order() {
+        assert_eq!(
+            resolve_zoom_settings(false, true, Some(true), Some(false)),
+            (Some(true), Some(false), true)
+        );
+        assert_eq!(
+            resolve_zoom_settings(true, false, Some(false), Some(true)),
+            (Some(false), Some(true), true)
+        );
+        assert_eq!(
+            resolve_zoom_settings(false, true, Some(true), None),
+            (None, None, false)
+        );
+        assert_eq!(
+            resolve_zoom_settings(true, false, None, Some(true)),
+            (None, None, false)
+        );
+        assert_eq!(
+            resolve_zoom_settings(false, true, Some(true), Some(true)),
+            (None, None, false)
+        );
     }
 
     #[test]
