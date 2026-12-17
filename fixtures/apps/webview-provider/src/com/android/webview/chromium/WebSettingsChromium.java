@@ -416,9 +416,9 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public void setMixedContentMode(int p0) {
-        if (p0 != android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW && p0 != android.webkit.WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE) {
+        if (p0 != android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW && p0 != android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW && p0 != android.webkit.WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE) {
             throw new UnsupportedOperationException(
-                    "ACOS WebView provider: WebSettings.setMixedContentMode(" + p0 + ") cannot be honoured: only MIXED_CONTENT_NEVER_ALLOW (1) and MIXED_CONTENT_COMPATIBILITY_MODE (2) are supported");
+                    "ACOS WebView provider: WebSettings.setMixedContentMode(" + p0 + ") cannot be honoured: only MIXED_CONTENT_ALWAYS_ALLOW (0), MIXED_CONTENT_NEVER_ALLOW (1) and MIXED_CONTENT_COMPATIBILITY_MODE (2) are supported");
         }
         mCore.setMixedContentMode(p0);
     }

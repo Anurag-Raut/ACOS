@@ -33,6 +33,6 @@ steps:
       selector: {id: status}
       timeout_ms: 8000
   - assert_text:
-      selector: {text: {contains: "outside=served"}}
+      selector: {id: status}
       text: {contains: "outside=served"}
       timeout_ms: 8000

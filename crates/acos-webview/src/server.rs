@@ -1419,6 +1419,12 @@ impl Conn {
                             let _ = view.fail_request(&request_id, "ERR_BLOCKED_BY_CLIENT");
                             continue;
                         }
+                        let guest_scheme = url.starts_with("file://")
+                            || url.starts_with("content://");
+                        if !guest_scheme && !view.intercepts_all() {
+                            let _ = view.continue_request(&request_id);
+                            continue;
+                        }
                         if self.intercepts.fetch_add(1, Ordering::SeqCst) >= MAX_INTERCEPTS {
                             self.intercepts.fetch_sub(1, Ordering::SeqCst);
                             let _ = view.fail_request(&request_id, "ERR_INSUFFICIENT_RESOURCES");

@@ -33,6 +33,6 @@ steps:
       selector: {id: status}
       timeout_ms: 8000
   - assert_text:
-      selector: {text: {contains: "xhr=companion data"}}
+      selector: {id: status}
       text: {contains: "xhr=companion data"}
       timeout_ms: 8000

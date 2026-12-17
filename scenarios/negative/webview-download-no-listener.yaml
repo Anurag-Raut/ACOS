@@ -36,8 +36,10 @@ steps:
       selector: {id: status}
       text: {contains: "download page ready"}
       timeout_ms: 12000
-  - tap:
+  - wait_for:
       selector: {text: {exact: "download note"}}
+      timeout_ms: 12000
+  - tap: {selector: {text: {exact: "download note"}}, settle: content, settle_timeout_ms: 8000, expect_change: false}
   - assert_text:
       selector: {id: status}
       text: {contains: "download fired"}

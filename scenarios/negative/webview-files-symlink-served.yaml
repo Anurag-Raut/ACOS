@@ -33,6 +33,6 @@ steps:
       selector: {id: status}
       timeout_ms: 8000
   - assert_text:
-      selector: {text: {contains: "symlink=served"}}
+      selector: {id: status}
       text: {contains: "symlink=served"}
       timeout_ms: 8000

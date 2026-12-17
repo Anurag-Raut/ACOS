@@ -45,7 +45,7 @@ steps:
       timeout_ms: 12000
   - assert_text:
       selector: {id: status}
-      text: {contains: "reject mixed=ACOS WebView provider: WebSettings.setMixedContentMode(0) cannot be honoured"}
+      text: {contains: "mixed always=0"}
       timeout_ms: 12000
   - assert_text:
       selector: {id: status}
@@ -69,7 +69,7 @@ steps:
       timeout_ms: 12000
   - assert_text:
       selector: {id: status}
-      text: {contains: "mediaPlaybackGesture=true mixedContent=2 layout=NORMAL textZoom=120 defaultFontSize=24 defaultFixedFontSize=14 standardFontFamily=DejaVu Sans fixedFontFamily=DejaVu Sans Mono serifFontFamily=DejaVu Serif"}
+      text: {contains: "mediaPlaybackGesture=true mixedContent=0 layout=NORMAL textZoom=120 defaultFontSize=24 defaultFixedFontSize=14 standardFontFamily=DejaVu Sans fixedFontFamily=DejaVu Sans Mono serifFontFamily=DejaVu Serif"}
       timeout_ms: 12000
   - assert_text:
       selector: {id: status}
@@ -81,7 +81,7 @@ steps:
       timeout_ms: 12000
   - assert_text:
       selector: {id: status}
-      text: {contains: "page finished"}
+      text: {contains: "page finished progress=100"}
       timeout_ms: 20000
   - assert_text:
       selector: {id: status}
