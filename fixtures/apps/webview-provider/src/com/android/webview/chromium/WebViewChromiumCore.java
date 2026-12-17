@@ -533,8 +533,10 @@ public final class WebViewChromiumCore {
         applySetting("allowFileAccess", Boolean.valueOf(mAllowFileAccess));
         applySetting("allowFileAccessFromFileURLs", Boolean.valueOf(mAllowFileAccessFromFileURLs));
         applySetting("acceptThirdPartyCookies", Boolean.valueOf(acceptThirdPartyCookies()));
-        applySetting("displayZoomControls", Boolean.valueOf(mDisplayZoomControls));
-        applySetting("builtInZoomControls", Boolean.valueOf(mBuiltInZoomControls));
+        if (!(mBuiltInZoomControls && mDisplayZoomControls)) {
+            applySetting("displayZoomControls", Boolean.valueOf(mDisplayZoomControls));
+            applySetting("builtInZoomControls", Boolean.valueOf(mBuiltInZoomControls));
+        }
         if (mTextZoom != 100) {
             applySetting("textZoom", Integer.valueOf(mTextZoom));
         }
@@ -736,8 +738,8 @@ public final class WebViewChromiumCore {
     }
 
     /**
-     * v1.1 `view.setVisibility`: the engine stops the renderer while the View
-     * cannot be seen (WIRE.md §4.2), instead of running a page nobody paints.
+     * v1.1 `view.setVisibility`: reports the View's visibility to the broker
+     * (WIRE.md §4.2); the engine records it without stopping rendering.
      */
     private void sendVisibility() {
         if (!mCreated) {
@@ -1405,10 +1407,12 @@ public final class WebViewChromiumCore {
     }
 
     void goBack() {
+        requireHonourableZoom();
         historyMove("back");
     }
 
     void goForward() {
+        requireHonourableZoom();
         historyMove("forward");
     }
 
@@ -2613,7 +2617,9 @@ public final class WebViewChromiumCore {
                     result.put("status", 200);
                     result.put("mime", mimeOf(path));
                     JSONObject headers = new JSONObject();
-                    headers.put("access-control-allow-origin", "*");
+                    if (mAllowFileAccessFromFileURLs) {
+                        headers.put("access-control-allow-origin", "*");
+                    }
                     result.put("headers", headers);
                     result.put("bodyB64", Base64.encodeToString(body, Base64.NO_WRAP));
                     Log.i(TAG, "req.intercept asset " + path + " " + body.length + " bytes");

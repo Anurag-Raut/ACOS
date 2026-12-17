@@ -46,6 +46,10 @@ steps:
       timeout_ms: 12000
   - assert_text:
       selector: {id: status}
+      text: {contains: "zoom layout between setters=ok"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
       text: {contains: "zoom refuse load=true message=ACOS WebView provider: WebSettings.setBuiltInZoomControls(true) with setDisplayZoomControls(true) cannot be honoured"}
       timeout_ms: 12000
   - assert_text:

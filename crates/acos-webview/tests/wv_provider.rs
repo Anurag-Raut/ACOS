@@ -628,6 +628,114 @@ fn mixed_content_mode_blocks_insecure_subresources() {
 }
 
 #[test]
+fn mixed_content_blocks_insecure_subresources_of_https_document() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "mixed_content_blocks_insecure_subresources_of_https_document",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let Some(lan) = local_non_loopback() else {
+        return;
+    };
+    let (root, g, guest) = setup("mixed-https");
+    let server = HttpServer::start();
+    guest
+        .call(
+            "view.settings",
+            json!({"view": 1, "settings": {"javascriptEnabled": true}}),
+        )
+        .expect("settings");
+    for (mode, expect_img, expect_js, tag) in [(1, false, false, "m1"), (2, true, false, "m2")] {
+        let reply = guest
+            .call(
+                "view.settings",
+                json!({"view": 1, "settings": {"mixedContentMode": mode}}),
+            )
+            .expect("set mixed mode");
+        assert_eq!(reply["applied"], json!(["mixedContentMode"]), "{reply}");
+        server.clear_paths();
+        let html = format!(
+            "<!doctype html><html><body><h1>https doc</h1><img id=i src='http://{lan}:{}/img.png?n={tag}'><script src='http://{lan}:{}/s.js?n={tag}'></script></body></html>",
+            server.addr.port(),
+            server.addr.port()
+        );
+        guest
+            .call(
+                "view.loadData",
+                json!({"view": 1, "mime": "text/html", "encoding": "utf8", "data": html, "baseUrl": "https://example.test/"}),
+            )
+            .expect("load https base document");
+        std::thread::sleep(Duration::from_millis(400));
+        let paths = server.paths();
+        assert_eq!(
+            paths.iter().any(|p| p.starts_with(&format!("/img.png?n={tag}"))),
+            expect_img,
+            "mode {mode} passive image: {paths:?}"
+        );
+        assert_eq!(
+            paths.iter().any(|p| p.starts_with(&format!("/s.js?n={tag}"))),
+            expect_js,
+            "mode {mode} active script: {paths:?}"
+        );
+    }
+    teardown(root, guest, g);
+}
+
+#[test]
+fn closed_popup_does_not_hit_one_shot_url_before_same_view_load() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "closed_popup_does_not_hit_one_shot_url_before_same_view_load",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("one-shot");
+    let server = HttpServer::start();
+    guest
+        .call(
+            "view.settings",
+            json!({"view": 1, "settings": {"supportMultipleWindows": true, "javascriptEnabled": true}}),
+        )
+        .expect("settings");
+    guest
+        .call(
+            "view.loadData",
+            json!({"view": 1, "mime": "text/html", "encoding": "utf8", "data": "<html><body>opener</body></html>"}),
+        )
+        .expect("load opener");
+    let url = server.url("/one");
+    server.clear_paths();
+    eval(&guest, &format!("String(window.open('{url}'))"));
+    let event = guest
+        .wait_event("newWindow", Duration::from_secs(5))
+        .expect("newWindow event");
+    let target = event["targetId"].as_str().expect("targetId").to_string();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        server.paths().is_empty(),
+        "paused popup must not request the URL: {:?}",
+        server.paths()
+    );
+    guest
+        .call("view.closeWindow", json!({"view": 1, "targetId": target}))
+        .expect("close popup");
+    guest
+        .call("view.loadUrl", json!({"view": 1, "url": url}))
+        .expect("same-view load");
+    wait_eval_contains(&guest, 1, "document.body ? document.body.textContent : ''", "page one");
+    let hits = server.paths().iter().filter(|p| *p == "/one").count();
+    assert_eq!(hits, 1, "one-shot URL must be requested exactly once: {:?}", server.paths());
+    teardown(root, guest, g);
+}
+
+#[test]
 fn provider_settings_surface_is_applied_and_typed() {
     if acos_test_support::require_prereq(
         engine_test_enabled(),
