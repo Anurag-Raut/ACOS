@@ -1875,8 +1875,13 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   pinch clamped to the page's `minimum-scale`/`maximum-scale` and
   `user-scalable=no`; the effective state
   `builtInZoomControls && displayZoomControls` is refused with
-  `UnsupportedOperationException` (no on-screen zoom controls) in both setters,
-  while `setDisplayZoomControls(true)` with built-in controls off is accepted.
+  `UnsupportedOperationException` (no on-screen zoom controls). `setDisplayZoomControls(true)`
+  with built-in controls off is accepted. `setBuiltInZoomControls(true)` while the default
+  `displayZoomControls=true` is accepted until the end of the current main-loop turn so the
+  stock sequence `setBuiltInZoomControls(true); setDisplayZoomControls(false)` succeeds; if both
+  remain on, it throws on that turn. An explicit `setDisplayZoomControls(true)` with built-in
+  controls on, or `setBuiltInZoomControls(true)` after an explicit `setDisplayZoomControls(true)`,
+  throws immediately.
   A `real` module's declared system APK missing from
   the host refuses launch with `SYSTEM_APK_MISSING` naming the module, package,
   file and staging command. A module at `stub`/`scripted` is a documented
@@ -1950,8 +1955,8 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   Stored-only because the engine already behaves that way (accepted value; the opposite
   value throws): `setAllowContentAccess(false)`, `setAllowUniversalAccessFromFileURLs(false)`,
   `setJavaScriptCanOpenWindowsAutomatically(false)`, `setGeolocationEnabled(false)`,
-  `setSafeBrowsingEnabled(false)`, `setDisplayZoomControls(false)`, `setSupportZoom(false)`,
-  `setBuiltInZoomControls(false)`, `setDatabaseEnabled(false)`,
+  `setSafeBrowsingEnabled(false)`,
+  `setDatabaseEnabled(false)`,
   `setMediaPlaybackRequiresUserGesture(true)`,
   `setLayoutAlgorithm(NORMAL)`, `setNeedInitialFocus(true)`, `setOffscreenPreRaster(false)`.
   `setDisabledActionModeMenuItems` accepts and stores any value (there is no action-mode menu
@@ -1964,7 +1969,6 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   the opposite polarity of the stored-only setters above (`setAllowContentAccess(true)`,
   `setAllowUniversalAccessFromFileURLs(true)`, `setJavaScriptCanOpenWindowsAutomatically(true)`,
   `setGeolocationEnabled(true)`, `setSafeBrowsingEnabled(true)`,
-  `setDisplayZoomControls(true)`, `setSupportZoom(true)`, `setBuiltInZoomControls(true)`,
   `setDatabaseEnabled(true)`, `setMediaPlaybackRequiresUserGesture(false)`,
   `setMixedContentMode` other than 0, 1 or 2,
   `setLayoutAlgorithm` other than `NORMAL`, `setNeedInitialFocus(false)`,

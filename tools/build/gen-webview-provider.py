@@ -476,7 +476,7 @@ def websettings_spec() -> tuple[dict[str, str], str]:
         "the pinned engine has no per-view autoplay policy and always requires a user gesture",
     )
     impl["setBuiltInZoomControls(boolean)"] = (
-        "        if (p0 && mCore.displayZoomControls()) {\n"
+        "        if (p0 && mCore.displayZoomControls() && mCore.displayZoomControlsExplicit()) {\n"
         + ws_reject(
             "setBuiltInZoomControls",
             "the engine has no on-screen zoom controls",
