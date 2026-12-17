@@ -464,6 +464,7 @@ pub struct View {
     engine_settings: Mutex<EngineSettings>,
     page_scale: Mutex<f64>,
     pinch_last: Mutex<Option<f64>>,
+    pinch_limits: Mutex<PageScaleLimits>,
     intercept_all: AtomicBool,
     pub nav: Arc<NavState>,
     pub seq: AtomicU64,
@@ -570,6 +571,7 @@ impl View {
             engine_settings: Mutex::new(EngineSettings::default()),
             page_scale: Mutex::new(1.0),
             pinch_last: Mutex::new(None),
+            pinch_limits: Mutex::new(PageScaleLimits::default()),
             intercept_all: AtomicBool::new(false),
             nav: Arc::new(NavState::default()),
             seq: AtomicU64::new(0),
@@ -744,6 +746,23 @@ impl View {
         // depends on the layout width the call above just set.
         self.apply_overview_scale()?;
         Ok(())
+    }
+
+    /// Read the document's viewport `minimum-scale`, `maximum-scale` and
+    /// `user-scalable` through `Runtime.evaluate` and parse them for pinch
+    /// clamping.
+    fn read_page_scale_limits(&self) -> PageScaleLimits {
+        let script = "(function(){var m=document.querySelector('meta[name=\"viewport\"]');return m?(m.getAttribute('content')||''):'';})()";
+        let content = self
+            .call(
+                "Runtime.evaluate",
+                json!({"expression": script, "returnByValue": true}),
+                self.browser.call_timeout,
+            )
+            .ok()
+            .and_then(|res| res["result"]["value"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        parse_viewport_scale_limits(&content)
     }
 
     /// `WebSettings.setLoadWithOverviewMode`: zoom the page out so its whole
@@ -1095,17 +1114,21 @@ impl View {
                     let on = value.as_bool().ok_or_else(|| {
                         Error::proto(code::BAD_REQUEST, "builtInZoomControls must be a boolean")
                     })?;
-                    next.built_in_zoom_controls = on;
-                    applied.push(key.clone());
+                    if on && next.display_zoom_controls {
+                        rejected.push(key.clone());
+                    } else {
+                        next.built_in_zoom_controls = on;
+                        applied.push(key.clone());
+                    }
                 }
                 "displayZoomControls" => {
                     let on = value.as_bool().ok_or_else(|| {
                         Error::proto(code::BAD_REQUEST, "displayZoomControls must be a boolean")
                     })?;
-                    if on {
+                    if on && next.built_in_zoom_controls {
                         rejected.push(key.clone());
                     } else {
-                        next.display_zoom_controls = false;
+                        next.display_zoom_controls = on;
                         applied.push(key.clone());
                     }
                 }
@@ -1979,6 +2002,7 @@ impl View {
         };
         if pinch_distance.is_none() {
             *self.pinch_last.lock().expect("pinch") = None;
+            *self.pinch_limits.lock().expect("pinch limits") = PageScaleLimits::default();
         } else {
             let enabled = {
                 let s = self.engine_settings.lock().expect("engine settings");
@@ -1986,12 +2010,14 @@ impl View {
             };
             if !enabled {
                 *self.pinch_last.lock().expect("pinch") = None;
+                *self.pinch_limits.lock().expect("pinch limits") = PageScaleLimits::default();
             } else if kind == "touchMove" {
                 let distance = pinch_distance.unwrap_or(0.0);
                 let prev = self.pinch_last.lock().expect("pinch").replace(distance);
                 if let Some(old) = prev {
+                    let limits = *self.pinch_limits.lock().expect("pinch limits");
                     let current = *self.page_scale.lock().expect("page scale");
-                    if let Some(next) = zoomed_page_scale(current, old, distance) {
+                    if let Some(next) = zoomed_page_scale(current, old, distance, limits) {
                         self.call(
                             "Emulation.setPageScaleFactor",
                             json!({"pageScaleFactor": next}),
@@ -2001,6 +2027,7 @@ impl View {
                     }
                 }
             } else {
+                *self.pinch_limits.lock().expect("pinch limits") = self.read_page_scale_limits();
                 *self.pinch_last.lock().expect("pinch") = pinch_distance;
             }
         }
@@ -2455,16 +2482,120 @@ pub(crate) fn truncate(s: &str, max: usize) -> String {
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-fn zoomed_page_scale(current: f64, old_distance: f64, new_distance: f64) -> Option<f64> {
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PageScaleLimits {
+    min: f64,
+    max: f64,
+    scalable: bool,
+}
+
+impl Default for PageScaleLimits {
+    fn default() -> Self {
+        Self {
+            min: 0.25,
+            max: 5.0,
+            scalable: true,
+        }
+    }
+}
+
+/// Parse a viewport meta content string into pinch scale limits: tokens are
+/// split on commas, semicolons and whitespace, `key = value` spacing is joined,
+/// each key is lowercased, and the result defaults to 0.25..=5.0 scalable.
+fn parse_viewport_scale_limits(content: &str) -> PageScaleLimits {
+    let mut limits = PageScaleLimits::default();
+    let mut saw_min = false;
+    let mut saw_max = false;
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for ch in content.chars() {
+        if ch == ',' || ch == ';' || ch.is_whitespace() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    let mut clauses: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        let mut clause = tokens[index].clone();
+        index += 1;
+        if clause.ends_with('=') {
+            if index < tokens.len() {
+                clause.push_str(&tokens[index]);
+                index += 1;
+            }
+        } else if index < tokens.len() && tokens[index] == "=" {
+            index += 1;
+            if index < tokens.len() {
+                clause.push('=');
+                clause.push_str(&tokens[index]);
+                index += 1;
+            }
+        }
+        clauses.push(clause);
+    }
+    for part in clauses {
+        let mut kv = part.splitn(2, '=');
+        let key = kv.next().unwrap_or("").trim().to_ascii_lowercase();
+        let raw = kv.next().unwrap_or("").trim().to_ascii_lowercase();
+        match key.as_str() {
+            "user-scalable" => {
+                let numeric_zero = raw.parse::<f64>().map(|v| v == 0.0).unwrap_or(false);
+                if raw == "no" || raw == "0" || numeric_zero {
+                    limits.scalable = false;
+                }
+            }
+            "minimum-scale" => {
+                if let Ok(v) = raw.parse::<f64>() {
+                    if v.is_finite() && v > 0.0 {
+                        limits.min = v;
+                        saw_min = true;
+                    }
+                }
+            }
+            "maximum-scale" => {
+                if let Ok(v) = raw.parse::<f64>() {
+                    if v.is_finite() && v > 0.0 {
+                        limits.max = v;
+                        saw_max = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if limits.min > limits.max {
+        if saw_min && !saw_max {
+            limits.max = limits.min;
+        } else {
+            limits.min = limits.max;
+        }
+    }
+    limits
+}
+
+fn zoomed_page_scale(
+    current: f64,
+    old_distance: f64,
+    new_distance: f64,
+    limits: PageScaleLimits,
+) -> Option<f64> {
     if !(current.is_finite()
         && old_distance.is_finite()
         && new_distance.is_finite()
         && old_distance > 0.0
-        && new_distance > 0.0)
+        && new_distance > 0.0
+        && limits.scalable)
     {
         return None;
     }
-    let next = (current * new_distance / old_distance).clamp(0.25, 5.0);
+    let next = (current * new_distance / old_distance).clamp(limits.min, limits.max);
     if (next - current).abs() > 0.0001 {
         Some(next)
     } else {
@@ -2589,13 +2720,56 @@ mod tests {
 
     #[test]
     fn pinch_scale_zooms_in_out_clamps_and_rejects_bad_distances() {
-        assert_eq!(zoomed_page_scale(1.0, 100.0, 200.0), Some(2.0));
-        assert_eq!(zoomed_page_scale(2.0, 200.0, 100.0), Some(1.0));
-        assert_eq!(zoomed_page_scale(1.0, 100.0, 1000.0), Some(5.0));
-        assert_eq!(zoomed_page_scale(1.0, 1000.0, 100.0), Some(0.25));
-        assert_eq!(zoomed_page_scale(1.0, 100.0, 100.0), None);
-        assert_eq!(zoomed_page_scale(1.0, 0.0, 100.0), None);
-        assert_eq!(zoomed_page_scale(f64::NAN, 100.0, 200.0), None);
+        let defaults = PageScaleLimits::default();
+        assert_eq!(zoomed_page_scale(1.0, 100.0, 200.0, defaults), Some(2.0));
+        assert_eq!(zoomed_page_scale(2.0, 200.0, 100.0, defaults), Some(1.0));
+        assert_eq!(
+            zoomed_page_scale(1.0, 100.0, 1000.0, defaults),
+            Some(5.0)
+        );
+        assert_eq!(
+            zoomed_page_scale(1.0, 1000.0, 100.0, defaults),
+            Some(0.25)
+        );
+        assert_eq!(zoomed_page_scale(1.0, 100.0, 100.0, defaults), None);
+        assert_eq!(zoomed_page_scale(1.0, 0.0, 100.0, defaults), None);
+        assert_eq!(
+            zoomed_page_scale(f64::NAN, 100.0, 200.0, defaults),
+            None
+        );
+    }
+
+    #[test]
+    fn viewport_meta_limits_clamp_pinch_scale() {
+        let limits = parse_viewport_scale_limits(
+            "width=device-width, initial-scale=1, maximum-scale=2",
+        );
+        assert_eq!(limits.min, 0.25);
+        assert_eq!(limits.max, 2.0);
+        assert!(limits.scalable);
+        assert_eq!(zoomed_page_scale(1.0, 100.0, 800.0, limits), Some(2.0));
+        assert_eq!(zoomed_page_scale(2.0, 100.0, 800.0, limits), None);
+
+        let bounded =
+            parse_viewport_scale_limits("minimum-scale=0.5; maximum-scale=1.5; user-scalable=yes");
+        assert_eq!(bounded.min, 0.5);
+        assert_eq!(bounded.max, 1.5);
+        assert!(bounded.scalable);
+        assert_eq!(
+            zoomed_page_scale(1.0, 100.0, 50.0, bounded),
+            Some(0.5)
+        );
+        assert_eq!(
+            zoomed_page_scale(1.0, 100.0, 400.0, bounded),
+            Some(1.5)
+        );
+
+        let locked = parse_viewport_scale_limits("width=device-width, user-scalable=no");
+        assert!(!locked.scalable);
+        assert_eq!(zoomed_page_scale(1.0, 100.0, 800.0, locked), None);
+
+        let locked_zero = parse_viewport_scale_limits("user-scalable = 0");
+        assert!(!locked_zero.scalable);
     }
 
     #[test]

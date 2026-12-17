@@ -2,8 +2,10 @@ use std::sync::{Arc, Mutex};
 
 use acos_aidl::MethodInfo;
 use acos_parcel::{BinderId, Parcel};
+use acos_services::ams::{ActivityEntry, Task};
 use acos_services::atms::{
     ActivityLifecycle, AppTaskService, AtmsInterface, AtmsService, AtmsState, ClientTransactionItem,
+    Transition,
 };
 use acos_services::exception::{
     read_exception, EX_ILLEGAL_ARGUMENT, EX_UNSUPPORTED_OPERATION, NO_EXCEPTION,
@@ -178,4 +180,183 @@ fn app_task_finish_and_remove_task_and_missing_task_errors() {
         let (exception, _) = call_app_task(&mut task, code);
         assert_eq!(exception, EX_UNSUPPORTED_OPERATION);
     }
+}
+
+fn token(tag: u32, wire: u64) -> u64 {
+    GUEST_TAG | (u64::from(tag) << 34) | wire
+}
+
+fn process_state(tags: &[u32]) -> AtmsState {
+    let mut atms = AtmsState::new();
+    for &tag in tags {
+        let package = "dev.acos.fixtures.apptasks";
+        atms.process_started(tag, package, 10_000 + tag as i32, 0);
+        let seq = 1 + i64::from(tag);
+        atms.attach_application_for(tag, token(tag, 0x10), seq, package);
+        atms.finish_attach_application_for(tag, seq)
+            .expect("finish attach");
+    }
+    atms
+}
+
+fn resumed_in_task(atms: &mut AtmsState, tok: u64, class: &str, task_id: i32) {
+    let package = "dev.acos.fixtures.apptasks";
+    atms.ensure_activity(tok, class);
+    atms.transition(tok, Transition::Create).expect("create");
+    atms.transition(tok, Transition::Start).expect("start");
+    atms.activity_resumed(tok, true).expect("resume");
+    atms.activities
+        .iter_mut()
+        .find(|a| a.token == tok)
+        .expect("record")
+        .task_id = task_id;
+    atms.ams.activities.push(ActivityEntry {
+        token: tok,
+        package: package.into(),
+        class: class.into(),
+        task_id,
+        finished: false,
+        reused: false,
+    });
+}
+
+#[test]
+fn remove_task_resumes_the_lower_task_in_the_same_process() {
+    let mut atms = process_state(&[0]);
+    let lower = token(0, 0xa1);
+    let upper = token(0, 0xb1);
+    resumed_in_task(&mut atms, lower, "MainActivity", 10);
+    resumed_in_task(&mut atms, upper, "SecondActivity", 11);
+    atms.ams.tasks.push(Task {
+        id: 10,
+        activities: vec![lower],
+    });
+    atms.ams.tasks.push(Task {
+        id: 11,
+        activities: vec![upper],
+    });
+    atms.pending_lifecycle_calls.clear();
+
+    assert!(atms.remove_task(11));
+    let calls: Vec<(u32, u64, ClientTransactionItem)> = atms
+        .pending_lifecycle_calls
+        .iter()
+        .map(|call| (call.tag, call.token, call.item.clone()))
+        .collect();
+    assert_eq!(
+        calls,
+        vec![
+            (
+                0,
+                upper,
+                ClientTransactionItem::DestroyActivity { finished: true }
+            ),
+            (0, lower, ClientTransactionItem::ResumeActivity),
+        ],
+        "destroy the removed task top-down, then resume the lower task once"
+    );
+    assert!(atms
+        .activities
+        .iter()
+        .find(|a| a.token == upper)
+        .expect("upper")
+        .finished);
+    assert!(!atms
+        .activities
+        .iter()
+        .find(|a| a.token == lower)
+        .expect("lower")
+        .finished);
+    assert_eq!(atms.tops.get(&0), Some(&lower));
+}
+
+#[test]
+fn remove_task_destroys_a_multi_process_task_without_a_stray_resume() {
+    let mut atms = process_state(&[0, 1]);
+    let bottom = token(0, 0xa2);
+    let top = token(1, 0xb2);
+    resumed_in_task(&mut atms, bottom, "ProcAActivity", 20);
+    resumed_in_task(&mut atms, top, "ProcBActivity", 20);
+    atms.ams.tasks.push(Task {
+        id: 20,
+        activities: vec![bottom, top],
+    });
+    atms.pending_lifecycle_calls.clear();
+
+    assert!(atms.remove_task(20));
+    let calls: Vec<(u32, u64, ClientTransactionItem)> = atms
+        .pending_lifecycle_calls
+        .iter()
+        .map(|call| (call.tag, call.token, call.item.clone()))
+        .collect();
+    assert_eq!(
+        calls,
+        vec![
+            (
+                1,
+                top,
+                ClientTransactionItem::DestroyActivity { finished: true }
+            ),
+            (
+                0,
+                bottom,
+                ClientTransactionItem::DestroyActivity { finished: true }
+            ),
+        ],
+        "top-down destroys only, never a resume before a destroy"
+    );
+}
+
+#[test]
+fn remove_task_clears_result_links_into_the_removed_task() {
+    let mut atms = process_state(&[0, 1]);
+    let caller = token(0, 0xa3);
+    let callee = token(1, 0xb3);
+    let other = token(0, 0xc3);
+    resumed_in_task(&mut atms, caller, "CallerActivity", 30);
+    resumed_in_task(&mut atms, callee, "CalleeActivity", 30);
+    resumed_in_task(&mut atms, other, "OtherActivity", 31);
+    atms.ams.tasks.push(Task {
+        id: 30,
+        activities: vec![caller, callee],
+    });
+    atms.ams.tasks.push(Task {
+        id: 31,
+        activities: vec![other],
+    });
+    {
+        let record = atms
+            .activities
+            .iter_mut()
+            .find(|a| a.token == callee)
+            .expect("callee");
+        record.result_to = caller;
+        record.request_code = 5;
+    }
+    atms.activities
+        .iter_mut()
+        .find(|a| a.token == other)
+        .expect("other")
+        .result_to = caller;
+    atms.pending_lifecycle_calls.clear();
+
+    assert!(atms.remove_task(30));
+    for neighbor in [caller, callee, other] {
+        assert_eq!(
+            atms.activities
+                .iter()
+                .find(|a| a.token == neighbor)
+                .expect("record")
+                .result_to,
+            0,
+            "no result link may point into the removed task"
+        );
+    }
+    atms.pending_lifecycle_calls.clear();
+    atms.activity_destroyed(callee).expect("destroy callee");
+    atms.activity_destroyed(caller).expect("destroy caller");
+    assert!(
+        atms.pending_lifecycle_calls.is_empty(),
+        "a destroyed activity must not receive a result"
+    );
 }

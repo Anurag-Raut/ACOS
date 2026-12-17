@@ -1,0 +1,43 @@
+version: 1
+name: webview-pinch-clamp-over
+description: >-
+  NEGATIVE: asserting the pinch exceeds maximum-scale=2 must fail with
+  ASSERTION_FAILED because the clamp keeps the scale at or below 2.
+app: fixtures/build/apps/webview-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 768
+  wall_ms: 150000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webview/.MainActivity
+      extras:
+        pinch: true
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "pinch page finished"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "clamped=false"}
+      timeout_ms: 20000

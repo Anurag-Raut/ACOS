@@ -34,6 +34,22 @@ steps:
       timeout_ms: 10000
   - assert_text:
       selector: {id: status}
+      text: {contains: "zoom defaults: builtIn=false display=true"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "zoom accepted displayWithBuiltInOff: builtIn=false display=true"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "reject zoom builtin=ACOS WebView provider: WebSettings.setBuiltInZoomControls(true) cannot be honoured"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "reject zoom display=ACOS WebView provider: WebSettings.setDisplayZoomControls(true) cannot be honoured"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
       text: {contains: "zoom= supportZoom=true builtInZoomControls=true displayZoomControls=false"}
       timeout_ms: 12000
   - assert_no_crash: {}
