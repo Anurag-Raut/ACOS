@@ -397,6 +397,12 @@ fn compact_interactive(map: &Map<String, Value>) -> bool {
         .any(|key| map.get(*key).and_then(Value::as_bool).unwrap_or(false))
 }
 
+fn compact_label_host(map: &Map<String, Value>) -> bool {
+    ["clickable", "long_clickable"]
+        .iter()
+        .any(|key| map.get(*key).and_then(Value::as_bool).unwrap_or(false))
+}
+
 fn compact_label(map: &Map<String, Value>) -> Option<(&'static str, String)> {
     let text = string_field(map, "text");
     if !text.is_empty() {
@@ -435,12 +441,19 @@ fn compact_area(bounds: crate::ui::Bounds) -> i64 {
 fn first_descendant_label(
     children: &[Value],
     include_occluded: bool,
+    outer: crate::ui::Bounds,
 ) -> Option<(*const Value, &'static str, String)> {
     for child in children {
         let Some(map) = child.as_object() else {
             continue;
         };
         if !compact_visible(map, include_occluded) {
+            continue;
+        }
+        let Some(bounds) = compact_bounds(map) else {
+            continue;
+        };
+        if !compact_bounds_contain(outer, bounds) {
             continue;
         }
         let interactive = compact_interactive(map);
@@ -452,7 +465,7 @@ fn first_descendant_label(
             continue;
         }
         if let Some(Value::Array(kids)) = map.get("children") {
-            if let Some(found) = first_descendant_label(kids, include_occluded) {
+            if let Some(found) = first_descendant_label(kids, include_occluded, bounds) {
                 return Some(found);
             }
         }
@@ -478,21 +491,21 @@ fn plan_compact_labels(
         })
         .collect();
     for (index, (ptr, map, visible)) in infos.iter().enumerate() {
-        if !*visible || !compact_interactive(map) || compact_label(map).is_some() {
+        if !*visible || !compact_label_host(map) || compact_label(map).is_some() {
             continue;
         }
+        let Some(a_bounds) = compact_bounds(map) else {
+            continue;
+        };
         if let Some(Value::Array(children)) = map.get("children") {
             if let Some((source, field, label)) =
-                first_descendant_label(children, include_occluded)
+                first_descendant_label(children, include_occluded, a_bounds)
             {
                 absorbed.insert(source);
                 merged.insert(*ptr, (field, label));
                 continue;
             }
         }
-        let Some(a_bounds) = compact_bounds(map) else {
-            continue;
-        };
         let a_area = compact_area(a_bounds);
         let mut selected = None;
         for (other_ptr, other_map, other_visible) in infos.iter() {
@@ -510,7 +523,7 @@ fn plan_compact_labels(
             }
             let owned_elsewhere = infos.iter().enumerate().any(
                 |(other_index, (c_ptr, c_map, c_visible))| {
-                    if !*c_visible || *c_ptr == *ptr || !compact_interactive(c_map) {
+                    if !*c_visible || *c_ptr == *ptr || !compact_label_host(c_map) {
                         return false;
                     }
                     if !compact_bounds(c_map)
@@ -550,10 +563,6 @@ fn walk_compact_nodes(
     out: &mut Vec<Value>,
 ) {
     for node in nodes {
-        let ptr = node as *const Value;
-        if absorbed.contains(&ptr) {
-            continue;
-        }
         walk_compact(node, include_occluded, absorbed, merged, out);
     }
 }
@@ -581,6 +590,7 @@ fn walk_compact(
         .unwrap_or("")
         .to_string();
     let interactive = compact_interactive(map);
+    let absorbed_row = absorbed.contains(&(node as *const Value));
     if text.is_empty() && content_desc.is_empty() {
         if let Some((field, label)) = merged.get(&(node as *const Value)) {
             if *field == "text" {
@@ -592,6 +602,7 @@ fn walk_compact(
     }
     if visible
         && (!occluded || include_occluded)
+        && !absorbed_row
         && (!text.is_empty() || !content_desc.is_empty() || interactive)
     {
         let mut compact = Map::new();
@@ -1959,6 +1970,168 @@ mod tests {
         assert_eq!(nodes[1]["clickable"], true);
         assert_eq!(nodes[1]["bounds"], "[287,1139][793,1265]");
         assert!(nodes.iter().all(|node| node["id"] != "lbl"));
+    }
+
+    #[test]
+    fn compact_view_keeps_clickable_children_of_an_absorbed_label_group() {
+        let tree = json!({
+            "truncated": false,
+            "nodes": [{
+                "id": "card",
+                "class": "android.view.View",
+                "resource_id": "app:id/card",
+                "text": "",
+                "content_desc": "",
+                "bounds": "[0,0][1080,600]",
+                "visible": true,
+                "clickable": true,
+                "children": [{
+                    "id": "group",
+                    "class": "android.view.ViewGroup",
+                    "resource_id": "",
+                    "text": "",
+                    "content_desc": "Card",
+                    "bounds": "[0,0][1080,600]",
+                    "visible": true,
+                    "clickable": false,
+                    "children": [{
+                        "id": "delete",
+                        "class": "android.widget.Button",
+                        "resource_id": "app:id/delete",
+                        "text": "Delete",
+                        "content_desc": "",
+                        "bounds": "[800,500][1000,580]",
+                        "visible": true,
+                        "clickable": true,
+                        "children": []
+                    }, {
+                        "id": "body",
+                        "class": "android.widget.TextView",
+                        "resource_id": "",
+                        "text": "Body text",
+                        "content_desc": "",
+                        "bounds": "[50,100][500,150]",
+                        "visible": true,
+                        "clickable": false,
+                        "children": []
+                    }]
+                }]
+            }]
+        });
+        let nodes = compact_nodes(&tree);
+        let ids: Vec<&str> = nodes
+            .iter()
+            .map(|node| node["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["card", "delete", "body"]);
+        assert_eq!(nodes[0]["content_desc"], "Card");
+        assert_eq!(nodes[1]["text"], "Delete");
+        assert_eq!(nodes[1]["clickable"], true);
+        assert_eq!(nodes[2]["text"], "Body text");
+    }
+
+    #[test]
+    fn compact_view_keeps_a_list_header_under_a_scrollable_container() {
+        let tree = json!({
+            "truncated": false,
+            "nodes": [{
+                "id": "scroll",
+                "class": "android.widget.ScrollView",
+                "resource_id": "",
+                "text": "",
+                "content_desc": "",
+                "bounds": "[0,0][1080,2400]",
+                "visible": true,
+                "scrollable": true,
+                "clickable": false,
+                "children": [{
+                    "id": "list",
+                    "class": "android.widget.LinearLayout",
+                    "resource_id": "",
+                    "text": "",
+                    "content_desc": "",
+                    "bounds": "[0,0][1080,2400]",
+                    "visible": true,
+                    "children": [{
+                        "id": "header",
+                        "class": "android.widget.TextView",
+                        "resource_id": "app:id/title",
+                        "text": "Account",
+                        "content_desc": "",
+                        "bounds": "[40,120][300,180]",
+                        "visible": true,
+                        "children": []
+                    }, {
+                        "id": "row",
+                        "class": "android.widget.TextView",
+                        "resource_id": "",
+                        "text": "Sign out",
+                        "content_desc": "",
+                        "bounds": "[40,220][500,280]",
+                        "visible": true,
+                        "clickable": true,
+                        "children": []
+                    }]
+                }]
+            }]
+        });
+        let nodes = compact_nodes(&tree);
+        let ids: Vec<&str> = nodes
+            .iter()
+            .map(|node| node["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["scroll", "header", "row"]);
+        assert_eq!(nodes[0]["text"], "");
+        assert_eq!(nodes[0]["scrollable"], true);
+        assert_eq!(nodes[1]["text"], "Account");
+        assert_eq!(nodes[1]["resource_id"], "app:id/title");
+        assert_eq!(nodes[1]["bounds"], "[40,120][300,180]");
+    }
+
+    #[test]
+    fn compact_view_requires_containment_for_nested_descendant_labels() {
+        let tree = json!({
+            "truncated": false,
+            "nodes": [{
+                "id": "button",
+                "class": "android.view.View",
+                "resource_id": "",
+                "text": "",
+                "content_desc": "",
+                "bounds": "[100,100][500,220]",
+                "visible": true,
+                "clickable": true,
+                "children": [{
+                    "id": "wrapper",
+                    "class": "android.view.ViewGroup",
+                    "resource_id": "",
+                    "text": "",
+                    "content_desc": "",
+                    "bounds": "[100,100][500,220]",
+                    "visible": true,
+                    "children": [{
+                        "id": "outside",
+                        "class": "android.widget.TextView",
+                        "resource_id": "",
+                        "text": "Outside label",
+                        "content_desc": "",
+                        "bounds": "[600,100][900,180]",
+                        "visible": true,
+                        "children": []
+                    }]
+                }]
+            }]
+        });
+        let nodes = compact_nodes(&tree);
+        let ids: Vec<&str> = nodes
+            .iter()
+            .map(|node| node["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["button", "outside"]);
+        assert_eq!(nodes[0]["text"], "");
+        assert_eq!(nodes[0]["bounds"], "[100,100][500,220]");
+        assert_eq!(nodes[1]["text"], "Outside label");
+        assert_eq!(nodes[1]["bounds"], "[600,100][900,180]");
     }
 
     #[test]

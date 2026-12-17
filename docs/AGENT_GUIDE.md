@@ -215,8 +215,11 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> fil
    `resource_id`, `text`, `content_desc`, `class`, `bounds`,
    `clickable/enabled/focused/scrollable`. Interactive nodes (`clickable`,
    `long_clickable`, `scrollable`) stay in the compact tree even with no text
-   of their own; an unlabeled clickable container takes the label of its first
-   labelled descendant and that label does not appear twice. Use those bounds
+   of their own; an unlabeled clickable or long-clickable container takes the
+   label of its first labelled descendant whose bounds it contains and that
+   label does not appear twice. A purely scrollable container never takes a
+   descendant label, so list headers stay visible, and absorbing a label never
+   drops that node's visible child rows. Use those bounds
    and ids for the next step. `max_nodes` caps the visible compact nodes after filtering (so
    `max_nodes: 1` returns the first visible node, never zero because of
    structural wrappers); `tree.complete` is `false` and `tree.truncated_by` is

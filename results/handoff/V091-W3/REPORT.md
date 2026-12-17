@@ -93,3 +93,76 @@
 - WebView ART runs initially hit a stale shared broker (`BUILD_MISMATCH`) and a one-time engine download; after building `acos-webview` and letting the broker start, all WebView scenarios were rerun and passed as listed.
 - Missing locally built fixtures `service-provider.apk` and `dialogs-menus.apk` were built with `tools/build/build-dogfood-apps.sh` (gitignored build outputs) so the full service test suite could run without skips.
 - No binaries or run output committed; only source, scenarios, docs, and this report.
+
+## Review fix A
+
+Branch `v091/fix-a` (from `origin/release/0.9.1` `b4577c649`).
+
+| Item | Result |
+|---|---|
+| Opus B1 compact tree subtree drop | Fixed: absorbed label rows are suppressed but their children are still walked; regression tree with card > group `Card` > clickable `Delete` + `Body text` returns all three rows. |
+| Opus S1 + Neon S2 compact tree | Fixed: label host is only `clickable`/`long_clickable` (scrollable containers never take descendant labels and keep list headers); nested descendant labels require bounds containment. |
+| Opus S3 + Neon S1 + NIT `remove_task` | Fixed to stock order: non-resumed activities destroyed bottom-up, resumed foreground top pauses, next surviving task's live top resumes, then top is destroyed; background removal queues no resume; finished top entries skipped; `previous_top` cleared when removed. Ordering unit test corrected and new unit tests added. |
+| Neon B3 + Opus S6 compat `BLANK_WEBVIEW` | Fixed: final post-tap observe checks `has_placeholder_frame` and never falls back to stale nodes on empty tree; per-app/run unique screenshot path unlinked before capture; WebView needs >=3 distinct colours and >=1% non-dominant pixels (text rects need >=2 distinct colours and >=1% non-dominant pixels); occluded/offscreen nodes skipped with display-clipped bounds; Chromium error-page text detected via tree text (`CHROMIUM_ERROR_PAGE`). |
+| Neon NIT 1 `d2_warm.py` | Fixed `Path`-vs-`str` comparison (`str(cg) not in set(self.extras)`). |
+| Neon NIT 6 `test_framework_overlay.py` | Replaced hard-coded `/home/user` default with repo-relative `.cache/v090/framework.jar.pre-w6-backup`. |
+
+### Units / python / docs / layout
+
+| Command | Result |
+|---|---|
+| `cargo test -p acos-protocol` | 8 targets: **175 passed, 0 failed, 0 ignored** (after copying the local `camerax-probe.apk` fixture) |
+| `cargo test -p acos-services` | 102 targets: **1157 passed, 0 failed, 2 ignored** |
+| `ACOS_ALLOW_ART_SKIP=1 cargo test -p acos-cli` | 38 targets: **574 passed, 0 failed, 30 ignored** |
+| `cargo test -p acos-mcp --test docs --test guide --test documentation_args` | **19 passed, 0 failed** (docs 1, documentation_args 4, guide 14) |
+| `cargo test -p acos-services --test modules_doc` | **2 passed, 0 failed** |
+| `python3 tools/compat/test_run_app_set.py` | **22 tests OK** |
+| `python3 tools/build/test_framework_overlay.py` | **5 tests OK (1 skipped: repo-local pre-w6 backup absent)** |
+| `tools/verify/check-layout.sh` | `check-layout: ok` |
+
+### Scenarios (ART, `--engine art`)
+
+| Scenario | Result |
+|---|---|
+| `scenarios/compact-tree-interactive.yaml` | pass |
+| `scenarios/negative/compact-tree-interactive-wrong.yaml` | fail as expected (`ASSERTION_FAILED`) |
+| `scenarios/tap-duplicate-bounds.yaml` | pass |
+| `scenarios/refapp-home.yaml` | pass |
+| `scenarios/counter.yaml` | pass |
+| `scenarios/w3-remove-task-second-task.yaml` | pass |
+| `scenarios/negative/w3-remove-task-second-task-lower.yaml` | fail as expected (`ASSERTION_FAILED`) |
+| `scenarios/w2-compat-probe.yaml` | pass |
+
+### Compact tree size (same full tree, old vs new compact)
+
+Measured with a temporary protocol example calling the base and fixed `compact_nodes` on the same scenario full trees; bytes are compact nodes JSON and `--text` bytes.
+
+| Tree | Nodes old -> new | Nodes JSON old -> new | Text old -> new |
+|---|---|---|---|
+| `refapp-home/tree/10.json` | 36 -> 36 | 10085 -> 10085 (0) | 944 -> 944 (0) |
+| `tap-duplicate-bounds/tree/4.json` | 8 -> 9 | 2868 -> 3238 (+370, +12.9%) | 606 -> 676 (+70) |
+| `counter/tree/2.json` | 4 -> 4 | 1336 -> 1336 (0) | 249 -> 249 (0) |
+| `compact-tree-interactive/tree/2.json` | 8 -> 9 | 2870 -> 3240 (+370, +12.9%) | 607 -> 677 (+70) |
+
+### Full compat set
+
+Command: `python3 tools/compat/run-app-set.py --acos .cache/target/debug/acos --apk-dir /home/user/acos/.cache/compat-apks` (under `tools/art-runtime/run-exclusive.sh --task fix-a-compat-full2 -- tools/guard/guarded.sh --mem 12G --time 580 -- ...`). First run caught a false `BLANK_WEBVIEW` on a 2-colour RefApp text rect; thresholds were split (WebView needs 3 distinct colours, text rects 2) and the full set rerun:
+
+| App | Framework | Result | First failure code | Cause |
+|---|---|---|---|---|
+| RefApp dev-f52df4f (control) | React Native | works | - | launched, tree 29 nodes, 2 tap(s) OK |
+| Jerboa 0.0.88 | Jetpack Compose | works | - | launched, tree 18 nodes, 2 tap(s) OK |
+| Joplin 3.7.14 | React Native | works | - | launched, tree 31 nodes, 2 tap(s) OK |
+| Breezy Weather 6.2.2 | Jetpack Compose | works | - | launched, tree 20 nodes, 2 tap(s) OK |
+| Material Files 1.7.5 | Classic XML/Kotlin | works | - | launched, tree 6 nodes, 2 tap(s) OK |
+| Tusky 33.1 | Classic XML/Kotlin | works | - | launched, tree 6 nodes, 2 tap(s) OK |
+| Fossify Gallery 1.14.3 | Classic XML/Kotlin (Glide) | works | - | launched, tree 7 nodes, 2 tap(s) OK |
+| NewPipe 0.29.3 | Classic XML/Kotlin | works | - | launched, tree 6 nodes, 2 tap(s) OK |
+| Aves 1.15.14 | Flutter | works | - | launched, tree 13 nodes, 2 tap(s) OK |
+| FluffyChat 2.11.6 | Flutter | works | - | launched, tree 7 nodes, 2 tap(s) OK |
+
+### Notes
+
+- `remove_task` `///` doc states the stock `Task.removeActivities` / `finishIfPossible` order; no non-doc comments were added.
+- Chromium error pages are recognized from tree `text`/`content_desc` markers and `ERR_*`/`DNS_PROBE_*` codes; if a Chromium error page carries no recognizable tree text, only the pixel-content checks apply (documented limitation).
+- The shared `.cache/art/sysroot` was not touched; local fixtures copied from the main checkout are build output only and uncommitted.

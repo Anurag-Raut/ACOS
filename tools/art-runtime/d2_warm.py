@@ -287,7 +287,7 @@ class WarmSampler(threading.Thread):
         if cg is None:
             return False
         try:
-            return Path(cg) != self.job and Path(cg) not in set(self.extras)
+            return str(cg) != str(self.job) and str(cg) not in set(self.extras)
         except (TypeError, ValueError):
             return False
 
