@@ -7,4 +7,7 @@
     <string name="initial">0</string>
     <string name="state_off">off</string>
     <string name="state_on">on</string>
+    <string name="wrapper_action">Wrapper action</string>
+    <string name="wrapper_off">wrapper off</string>
+    <string name="wrapper_on">wrapper on</string>
 </resources>

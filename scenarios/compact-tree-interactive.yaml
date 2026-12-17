@@ -1,0 +1,31 @@
+version: 1
+name: compact-tree-interactive
+description: >-
+  A clickable container with no text of its own holds a labelled child. The
+  compact tree keeps the clickable container with the child's label and a tap
+  by that label reaches the clickable container and changes its state.
+app: fixtures/build/apps/tap-targets.apk
+engine: art
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+animations: off
+expectation: pass
+steps:
+  - launch:
+      activity: dev.acos.fixtures.taptargets/.MainActivity
+  - wait_for:
+      selector: {text: {exact: Wrapper action}}
+      timeout_ms: 10000
+  - assert_text:
+      selector: {id: wrapper_state}
+      text: {exact: wrapper off}
+  - tap:
+      selector: {text: {exact: Wrapper action}}
+      expect_handled: true
+  - assert_text:
+      selector: {id: wrapper_state}
+      text: {exact: wrapper on}

@@ -59,6 +59,7 @@ Consequences ACOS reproduces deliberately:
 | `WRONG_ABI` | One ELF's `e_machine`/class is not what the loader can map (per-library; not an APK ABI inventory miss). | acos-native-loader | 70 / 1 |
 | `UNSUPPORTED_ABI` | The APK ships native code, but none for the host ABI. Names the available ABIs; on the ART path it is decided **before** any guest starts and `details` carries `apk_abis`, `host_abi`, `libs_sample`. | acos-apk / acos-services / acos-art / acos-cli / acos-runtime / acos-jni / acos-mcp | 1 |
 | `SYSTEM_APK_MISSING` | A `real` service module's declared system app APK (e.g. `com.android.permissioncontroller` or `com.android.webview`) is not staged on the host. Refused before any guest starts; message and `details` name the module, package, missing file and staging command (`ACOS_PERMISSION_CONTROLLER_APK`, `ACOS_WEBVIEW_PROVIDER_APK`, or module `config`). | acos-services / acos-art / acos-cli / acos-mcp | 1 |
+| `UNSUPPORTED_CONFIGURATION` | The requested session configuration cannot run on this host: `network: real` under the opt-in persistent Host Zygote (`ACOS_ART_ZYGOTE=on`), whose keeper has no session network. Refused before any guest starts; run without the zygote. | acos-art / acos-cli / acos-mcp | 1 |
 | `NO_DISPLAY` | Capture/observe was requested on a headless session. | acos-runtime / MCP | 1 |
 | `NO_TEXT` | Text/semantics were requested but the chosen route cannot provide them. | acos-runtime / MCP | 1 |
 | `UNSUPPORTED_RELOCATION` | A native relocation kind is not implemented by the loader. | acos-native-loader | 70 / 1 |

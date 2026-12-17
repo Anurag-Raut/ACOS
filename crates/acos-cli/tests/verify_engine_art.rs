@@ -50,7 +50,7 @@ PNG = base64.b64decode(
 out = os.environ["FAKE_ART_OUT"]
 os.makedirs(out, exist_ok=True)
 fault = os.environ.get("FAKE_ART_FAULT", "")
-state = {"count": 0, "seq": 0}
+state = {"count": 0, "seq": 0, "probe": 0}
 
 class Dead(Exception):
     pass
@@ -81,9 +81,20 @@ def tree():
         ],
     }]}
 
-def frame(cmd, with_tree):
+def advance_probe(request):
+    floor = 0
+    if request:
+        try:
+            floor = int(request.get("min_probe_seq") or 0)
+        except (TypeError, ValueError):
+            floor = 0
+    state["probe"] = max(state["probe"] + 1, floor + 1)
+    return state["probe"]
+
+def frame(cmd, with_tree, request=None):
     # A real session publishes a new frame for every command, and only once the
     # pixels are complete. The stale fault keeps `seq` and the pixels unchanged.
+    probe = advance_probe(request)
     if not (fault == "stale_tap" and cmd == "tap"):
         state["seq"] += 1
         path, md5 = png_for_frame()
@@ -91,7 +102,7 @@ def frame(cmd, with_tree):
         path = os.path.join(out, "frame_%d.png" % state["seq"])
         data = PNG + ("#count=%d;seq=%d" % (state["count"], state["seq"])).encode()
         md5 = hashlib.md5(data).hexdigest()
-    reply = {"ok": True, "cmd": cmd, "frame_seq": state["seq"], "png": path, "md5": md5}
+    reply = {"ok": True, "cmd": cmd, "frame_seq": state["seq"], "probe_seq": probe, "png": path, "md5": md5}
     if with_tree:
         reply["tree"] = tree()
     return reply
@@ -131,20 +142,20 @@ for line in sys.stdin:
                 state["count"] = 0
             else:
                 state["count"] += 1
-        reply = frame("tap", True)
+        reply = frame("tap", True, request)
         reply["tap"] = {"handled": fault != "stale_tap"}
     elif cmd == "reset":
         state["count"] = 0
-        reply = frame("reset", True)
+        reply = frame("reset", True, request)
     elif cmd == "tree" and fault == "no_live_frame":
         # No frame_seq, no png, no tree: the engine must refuse to invent one.
         reply = {"ok": True, "cmd": "tree"}
     elif cmd == "tree":
-        reply = frame("tree", True)
+        reply = frame("tree", True, request)
     elif cmd == "screenshot":
-        reply = frame("screenshot", False)
+        reply = frame("screenshot", False, request)
     elif cmd == "key":
-        reply = frame("key", True)
+        reply = frame("key", True, request)
         reply["key"] = {"handled": True, "code": request.get("code", 0)}
     else:
         reply = {"ok": False, "cmd": cmd, "code": "BAD_CMD", "error": "unknown command"}

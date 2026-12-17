@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import os
 import sys
 import tempfile
 import unittest
@@ -15,14 +16,18 @@ import metrics_compare
 import render_metrics_md
 
 
-def write_proc(proc_root, pid, ppid, anon_mib, shmem_mib, cgroup_rel):
+def write_proc(proc_root, pid, ppid, anon_mib, shmem_mib, cgroup_rel,
+               exe="/usr/bin/python3", name=None):
     p = Path(proc_root) / str(pid)
     p.mkdir(parents=True, exist_ok=True)
     (p / "stat").write_text("%d (proc%d) S %d 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n"
                             % (pid, pid, ppid))
-    (p / "status").write_text("Name:\tproc%d\nRssAnon:\t%d kB\nRssShmem:\t%d kB\n"
-                              % (pid, int(anon_mib * 1024), int(shmem_mib * 1024)))
+    (p / "status").write_text("Name:\t%s\nRssAnon:\t%d kB\nRssShmem:\t%d kB\n"
+                              % (name or ("proc%d" % pid), int(anon_mib * 1024),
+                                 int(shmem_mib * 1024)))
     (p / "cgroup").write_text("0::%s\n" % cgroup_rel)
+    if exe is not None:
+        os.symlink(exe, p / "exe")
 
 
 class WarmSamplerHarness(unittest.TestCase):
@@ -69,14 +74,19 @@ class WarmSamplerReparentedProduct(unittest.TestCase):
             write_proc(proc, 100, 1, 20.0, 2.0, "/job.scope")
             write_proc(proc, 101, 100, 9.0, 0.5, "/job.scope")
             write_proc(proc, 102, 101, 2.75, 0.0, "/job.scope")
-            write_proc(proc, 106, 1, 6.0, 0.0, "/job.scope")
-            status = proc / "106" / "status"
-            status.write_text(status.read_text().replace("Name:\tproc106", "Name:\tacos-netd"))
+            write_proc(proc, 106, 1, 6.0, 0.0, "/job.scope",
+                       exe="/opt/acos/bin/acos-netd", name="python3")
+            write_proc(proc, 107, 1, 7.0, 0.0, "/job.scope",
+                       exe="/usr/bin/python3", name="acos-netd")
+            write_proc(proc, 108, 1, 8.0, 0.0, "/job.scope",
+                       exe="/opt/android/bin/dalvikvm64", name="proc108")
             sampler = d2_warm.WarmSampler(
                 job, 101, exclude_root=102, proc_root=proc,
                 cgroup_root=cg_root)
             sampler.sample_once()
             self.assertNotIn(106, sampler.harness_pids)
+            self.assertNotIn(108, sampler.harness_pids)
+            self.assertIn(107, sampler.harness_pids)
             self.assertIn(100, sampler.harness_pids)
 
 
