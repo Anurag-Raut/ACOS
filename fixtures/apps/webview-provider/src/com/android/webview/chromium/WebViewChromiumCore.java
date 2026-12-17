@@ -100,7 +100,7 @@ public final class WebViewChromiumCore {
     private volatile boolean mAllowFileAccess;
     private volatile boolean mAllowFileAccessFromFileURLs;
     private volatile boolean mSupportMultipleWindows;
-    private volatile int mMixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE;
+    private volatile int mMixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW;
     private volatile Boolean mAcceptThirdPartyCookies;
     private volatile String mAdoptTargetId;
     private static volatile String sDefaultUserAgent;
@@ -525,12 +525,8 @@ public final class WebViewChromiumCore {
             applySetting("supportZoom", Boolean.FALSE);
         }
         applySetting("supportMultipleWindows", Boolean.valueOf(mSupportMultipleWindows));
-        if (mMixedContentMode != WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE) {
-            applySetting("mixedContentMode", Integer.valueOf(mMixedContentMode));
-        }
-        if (mAcceptThirdPartyCookies != null) {
-            applySetting("acceptThirdPartyCookies", mAcceptThirdPartyCookies);
-        }
+        applySetting("mixedContentMode", Integer.valueOf(mMixedContentMode));
+        applySetting("acceptThirdPartyCookies", Boolean.valueOf(acceptThirdPartyCookies()));
         if (mBuiltInZoomControls) {
             applySetting("builtInZoomControls", Boolean.TRUE);
         }
@@ -2519,6 +2515,9 @@ public final class WebViewChromiumCore {
                         rest = rest.substring(0, cut);
                     }
                     rest = android.net.Uri.decode(rest);
+                    if (rest.startsWith("localhost/")) {
+                        rest = rest.substring("localhost".length());
+                    }
                     if (!rest.startsWith("/") || rest.indexOf('\0') >= 0) {
                         return denied(result, "net::ERR_ACCESS_DENIED");
                     }
@@ -2541,11 +2540,10 @@ public final class WebViewChromiumCore {
                                     || isWithin(canonical, ctx.getCacheDir()))) {
                         return denied(result, "net::ERR_ACCESS_DENIED");
                     }
-                    JSONObject requestHeaders = params.optJSONObject("headers");
-                    boolean corsRequest = headerValue(requestHeaders, "origin") != null
-                            || "cors".equalsIgnoreCase(
-                                    headerValue(requestHeaders, "sec-fetch-mode"));
-                    if (corsRequest && !mAllowFileAccessFromFileURLs) {
+                    String resourceType = params.optString("resourceType", "");
+                    boolean scriptAccessRequest = "XHR".equals(resourceType)
+                            || "Fetch".equals(resourceType);
+                    if (scriptAccessRequest && !mAllowFileAccessFromFileURLs) {
                         return denied(result, "net::ERR_ACCESS_DENIED");
                     }
                     if (!file.exists() || !file.isFile()) {
@@ -2615,19 +2613,6 @@ public final class WebViewChromiumCore {
             return canonical.equals(base) || canonical.startsWith(base + File.separator);
         }
 
-        private String headerValue(JSONObject headers, String name) {
-            if (headers == null) {
-                return null;
-            }
-            java.util.Iterator<String> keys = headers.keys();
-            while (keys.hasNext()) {
-                String key = keys.next();
-                if (key.equalsIgnoreCase(name)) {
-                    return headers.optString(key, null);
-                }
-            }
-            return null;
-        }
 
         private String mimeOf(String path) {
             String lower = path.toLowerCase(java.util.Locale.ROOT);

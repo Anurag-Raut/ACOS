@@ -1,0 +1,40 @@
+version: 1
+name: webview-windows-off-wrong
+description: >-
+  Negative twin for webview-windows-off: with supportMultipleWindows=false
+  there must be no onCreateWindow callback; expecting one fails the assertion.
+app: fixtures/build/apps/webview-settings-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 768
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewsettings/.MainActivity
+      extras: {arm: windows, support: false}
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 8000
+  - tap:
+      selector: {text: {exact: "open blocked"}}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "onCreateWindow call=1"}
+      timeout_ms: 4000

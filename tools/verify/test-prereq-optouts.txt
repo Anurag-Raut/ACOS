@@ -17,3 +17,10 @@ a_broker_in_its_own_scope_outlives_the_session_scope_that_spawned_it a real engi
 engine_gate the real engine measured against the ADR-0031 gate (ACOS_WEBVIEW_TEST=1; release gate runs it)
 frame_pulls_are_fair_between_two_views_one_of_them_slow the real engine (ACOS_WEBVIEW_TEST=1; release gate runs it)
 hostile_live_run_is_gated_and_recorded_separately the real-ART hostile run; opt-in by ACOS_S8_LIVE_HOSTILE=1 (recorded in results/art-runtime/S8.md); the release gate runs it explicitly with the env set, see tools/art-runtime/test-s8-live.sh
+history_state_and_navigation_follow_engine_history the real engine (ACOS_WEBVIEW_TEST=1; release gate runs it)
+popup_target_created_emits_new_window_and_adopts_or_closes the real engine (ACOS_WEBVIEW_TEST=1; release gate runs it)
+support_multiple_windows_false_blocks_popups the real engine (ACOS_WEBVIEW_TEST=1; release gate runs it)
+download_listener_event_carries_url_ua_disposition_mime_and_length the real engine (ACOS_WEBVIEW_TEST=1; release gate runs it)
+cookie_ops_round_trip_in_browser_context_and_flush_is_ephemeral the real engine (ACOS_WEBVIEW_TEST=1; release gate runs it)
+mixed_content_mode_blocks_insecure_subresources the real engine (ACOS_WEBVIEW_TEST=1; release gate runs it)
+provider_settings_surface_is_applied_and_typed the real engine (ACOS_WEBVIEW_TEST=1; release gate runs it)

@@ -122,6 +122,7 @@ pub fn engine_args(profile: &Path) -> Vec<String> {
         "--metrics-recording-only",
         "--mute-audio",
         "--touch-events=enabled",
+        "--allow-file-access-from-files",
         "--no-pings",
         "--font-render-hinting=none",
         // No TCP listener for DevTools: fd 3/4 only.

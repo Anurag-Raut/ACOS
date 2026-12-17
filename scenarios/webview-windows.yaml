@@ -1,0 +1,63 @@
+version: 1
+name: webview-windows
+description: >-
+  With setSupportMultipleWindows(true), window.open reaches
+  WebChromeClient.onCreateWindow with a WebViewTransport message: returning
+  false closes the target, setting a WebView adopts the target into the child.
+app: fixtures/build/apps/webview-settings-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewsettings/.MainActivity
+      extras: {arm: windows, support: true, rejectFirst: true}
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "windows ready support=true"}
+      timeout_ms: 12000
+  - tap:
+      selector: {text: {exact: "open rejected"}}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "onCreateWindow call=1 dialog=false gesture=true"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "window rejected"}
+      timeout_ms: 12000
+  - tap:
+      selector: {text: {exact: "open adopted"}}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "onCreateWindow call=2 dialog=false gesture=true"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "window adopted"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {text: {exact: "popup page"}}
+      text: {contains: "popup page"}
+      timeout_ms: 15000

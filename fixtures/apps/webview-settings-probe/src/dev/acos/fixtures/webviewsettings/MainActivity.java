@@ -367,10 +367,11 @@ public class MainActivity extends Activity {
             });
             wv.setWebViewClient(new WebViewClient());
         }
+        String popupJs = "(function(){var w=window.open('about:blank');if(w){w.document.write('<h1 id=p>popup page</h1>');w.document.close();}return w;})()";
         String html = "<html><body style='font-size:20px'>"
-                + "<button id='b1' onclick=\"document.getElementById('r').textContent='rejected-click ' + (window.open('data:text/html,%3Cbody%3E%3Ch1%3Eblocked%20popup%3C%2Fh1%3E%3C%2Fbody%3E') ? 'proxy' : 'null')\">open rejected</button>"
-                + "<button id='b2' onclick=\"document.getElementById('r').textContent='adopted-click ' + (window.open('data:text/html,%3Cbody%3E%3Ch1%3Epopup%20page%3C%2Fh1%3E%3C%2Fbody%3E') ? 'proxy' : 'null')\">open adopted</button>"
-                + "<button id='b3' onclick=\"document.getElementById('r').textContent='opened=' + (window.open('data:text/html,%3Cbody%3E%3Ch1%3Eblocked%20popup%3C%2Fh1%3E%3C%2Fbody%3E') ? 'yes' : 'no')\">open blocked</button>"
+                + "<button id='b1' onclick=\"var w1=" + popupJs + "; document.getElementById('r').textContent='rejected-click ' + (w1 ? 'proxy' : 'null')\">open rejected</button>"
+                + "<button id='b2' onclick=\"var w2=" + popupJs + "; document.getElementById('r').textContent='adopted-click ' + (w2 ? 'proxy' : 'null')\">open adopted</button>"
+                + "<button id='b3' onclick=\"var w3=" + popupJs + "; document.getElementById('r').textContent='opened=' + (w3 ? 'yes' : 'no')\">open blocked</button>"
                 + "<div id='r'>result</div></body></html>";
         final String page = html;
         wv.runWhenSized(() -> wv.loadDataWithBaseURL(
@@ -481,6 +482,9 @@ public class MainActivity extends Activity {
             File note = new File(dir, "NoteBodyViewer.html");
             File data = new File(dir, "data.txt");
             writeFile(data, "companion data");
+            writeFile(new File(dir, "script.js"),
+                    "var sr=document.createElement('div');sr.id='scriptres';"
+                            + "sr.textContent='script=ran';document.body.appendChild(sr);");
             writeFile(note, "<html><body style='font-size:20px'>"
                     + "<div id='body'>app file note body</div>"
                     + "<div id='res'>results</div>"
@@ -490,7 +494,9 @@ public class MainActivity extends Activity {
                     + "fetch('data.txt').then(r=>r.text()).then(t=>rec('fetch',t)).catch(e=>rec('fetch','denied'));"
                     + "fetch('escape-link.txt').then(r=>r.text()).then(t=>rec('symlink','served:'+t.slice(0,8))).catch(e=>rec('symlink','denied'));"
                     + "fetch('file:///etc/hostname').then(r=>r.text()).then(t=>rec('outside','served')).catch(e=>rec('outside','denied'));"
-                    + "</script></body></html>");
+                    + "fetch('../../../../etc/hostname').then(r=>r.text()).then(t=>rec('traversal','served')).catch(e=>rec('traversal','denied'));"
+                    + "var x=new XMLHttpRequest();x.open('GET','data.txt');x.onload=function(){rec('xhr',x.responseText)};x.onerror=function(){rec('xhr','denied')};x.send();"
+                    + "</script><script src='script.js'></script></body></html>");
             File link = new File(dir, "escape-link.txt");
             if (link.exists() || link.delete()) {
             }

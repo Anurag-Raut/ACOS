@@ -93,6 +93,28 @@ struct EngineSettings {
     popup_block_script: Option<String>,
 }
 
+
+fn is_trustworthy_url(url: &str) -> bool {
+    if url.starts_with("https://") || url.starts_with("wss://") {
+        return true;
+    }
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let host = if host.starts_with('[') {
+        host.split(']').next().unwrap_or("").trim_start_matches('[')
+    } else {
+        host.split(':').next().unwrap_or(host)
+    }
+    .to_ascii_lowercase();
+    host == "localhost" || host == "::1" || host == "127.0.0.1" || host.starts_with("127.")
+}
+
 const POPUP_BLOCK_SOURCE: &str = "(function(){var o=window.open;window.open=function(){try{var w=o.apply(window,arguments);if(w){w.close();}}catch(e){}return null;};})();";
 
 const DOM_STORAGE_DISABLE_SOURCE: &str = "(()=>{for(const k of ['localStorage','sessionStorage']){try{Object.defineProperty(window,k,{get:()=>null,enumerable:true,configurable:false});}catch(e){}}})();";
@@ -114,7 +136,7 @@ impl Default for EngineSettings {
             font_families_applied: false,
             font_sizes: HashMap::new(),
             text_zoom_script: None,
-            mixed_content_mode: 2,
+            mixed_content_mode: 1,
             support_multiple_windows: false,
             popup_block_script: None,
         }
@@ -350,6 +372,7 @@ pub enum ViewEvent {
         url: String,
         method: String,
         resource_type: String,
+        frame_id: String,
         headers: Value,
         is_asset: bool,
     },
@@ -454,6 +477,8 @@ pub struct View {
     pub main_frame: Mutex<Option<String>>,
     frame_ids: Mutex<std::collections::HashSet<String>>,
     user_agent: Mutex<Option<String>>,
+    main_url: Mutex<String>,
+    window_open: Mutex<Option<(String, bool)>>,
     /// The newest painted frame (see [`Frames`]).
     pub frames: Frames,
     /// A `beginFrame` this view issued whose reply nobody waits on any more (the
@@ -553,6 +578,8 @@ impl View {
             main_frame: Mutex::new(None),
             frame_ids: Mutex::new(std::collections::HashSet::new()),
             user_agent: Mutex::new(None),
+            main_url: Mutex::new(String::new()),
+            window_open: Mutex::new(None),
             frames: Frames::default(),
             pending_frame: Mutex::new(None),
             closed: AtomicBool::new(false),
@@ -567,16 +594,6 @@ impl View {
         ] {
             view.call(method, params, browser.call_timeout)?;
         }
-        view.call(
-            "Target.setAutoAttach",
-            json!({
-                "autoAttach": true,
-                "waitForDebuggerOnStart": false,
-                "flatten": true,
-                "filter": [{"type": "page"}]
-            }),
-            browser.call_timeout,
-        )?;
         view.apply_fetch_patterns()?;
         view.set_viewport(viewport)?;
         let res = view.call(
@@ -599,7 +616,7 @@ impl View {
         ];
         let settings = self.engine_settings.lock().expect("engine settings");
         let block_loads = settings.block_network_loads;
-        let block_http = block_loads || settings.mixed_content_mode == 1;
+        let block_http = block_loads || settings.mixed_content_mode != 0;
         let block_https = block_loads;
         drop(settings);
         if block_http {
@@ -863,25 +880,27 @@ impl View {
             .support_multiple_windows
     }
 
-    pub fn mixed_content_blocked(&self, url: &str) -> bool {
-        if !url.starts_with("http://") {
-            return false;
-        }
-        if self
+    pub fn mixed_content_blocked(&self, url: &str, resource_type: &str, frame_id: &str) -> bool {
+        let mode = self
             .engine_settings
             .lock()
             .expect("engine settings")
-            .mixed_content_mode
-            != 1
-        {
+            .mixed_content_mode;
+        if mode == 0 || !url.starts_with("http://") || is_trustworthy_url(url) {
             return false;
         }
-        self.nav
-            .inner
-            .lock()
-            .expect("nav")
-            .last_url
-            .starts_with("https://")
+        let parent = self.main_url.lock().expect("main url").clone();
+        if !is_trustworthy_url(&parent) {
+            return false;
+        }
+        let main_id = self.main_frame.lock().expect("main frame").clone();
+        if resource_type == "Document" && main_id.as_deref() == Some(frame_id) {
+            return false;
+        }
+        if mode == 1 {
+            return true;
+        }
+        !matches!(resource_type, "Image" | "Media")
     }
 
     pub fn owns_frame(&self, frame_id: &str) -> bool {
@@ -1343,15 +1362,27 @@ impl View {
         Ok(res["result"]["value"].clone())
     }
 
+    fn navigation_history(&self) -> Result<(Vec<Value>, i64)> {
+        let hist = self.call(
+            "Page.getNavigationHistory",
+            json!({}),
+            self.browser.call_timeout,
+        )?;
+        let mut entries = hist["entries"].as_array().cloned().unwrap_or_default();
+        let mut current = hist["currentIndex"].as_i64().unwrap_or(0);
+        if entries.len() > 1
+            && current > 0
+            && entries[0]["url"].as_str() == Some("about:blank")
+        {
+            entries.remove(0);
+            current -= 1;
+        }
+        Ok((entries, current))
+    }
+
     pub fn history(&self, action: &str) -> Result<Value> {
         if action == "state" {
-            let hist = self.call(
-                "Page.getNavigationHistory",
-                json!({}),
-                self.browser.call_timeout,
-            )?;
-            let current = hist["currentIndex"].as_i64().unwrap_or(0);
-            let entries = hist["entries"].as_array().cloned().unwrap_or_default();
+            let (entries, current) = self.navigation_history()?;
             return Ok(json!({
                 "index": current,
                 "canGoBack": current > 0,
@@ -1376,14 +1407,8 @@ impl View {
                 ))
             }
         };
-        let hist = self.call(
-            "Page.getNavigationHistory",
-            json!({}),
-            self.browser.call_timeout,
-        )?;
-        let current = hist["currentIndex"].as_i64().unwrap_or(0);
+        let (entries, current) = self.navigation_history()?;
         let target = current + delta;
-        let entries = hist["entries"].as_array().cloned().unwrap_or_default();
         if target < 0 || target as usize >= entries.len() {
             return Err(Error::proto(
                 code::NAVIGATION_FAILED,
@@ -2206,12 +2231,30 @@ impl View {
                 if target_id.is_empty() {
                     return None;
                 }
+                let (opened_url, gesture) = self
+                    .window_open
+                    .lock()
+                    .expect("window open")
+                    .take()
+                    .unwrap_or((String::new(), false));
+                let info_url = p["url"].as_str().unwrap_or("").to_string();
+                let url = if info_url.is_empty() || info_url == "about:blank" {
+                    opened_url
+                } else {
+                    info_url
+                };
                 Some(ViewEvent::NewWindow {
                     target_id,
-                    url: p["url"].as_str().unwrap_or("").to_string(),
+                    url,
                     is_dialog: false,
-                    is_user_gesture: false,
+                    is_user_gesture: gesture,
                 })
+            }
+            "Page.windowOpen" => {
+                let url = p["url"].as_str().unwrap_or("").to_string();
+                let gesture = p["userGesture"].as_bool().unwrap_or(false);
+                *self.window_open.lock().expect("window open") = Some((url, gesture));
+                None
             }
             "__acos_download__" => Some(ViewEvent::DownloadBegin {
                 url: p["url"].as_str().unwrap_or("").to_string(),
@@ -2238,6 +2281,9 @@ impl View {
                     }
                 }
                 let parent = frame.get("parentId").and_then(Value::as_str);
+                if parent.is_none() {
+                    *self.main_url.lock().expect("main url") = url.clone();
+                }
                 let mut main = self.main_frame.lock().expect("main frame");
                 if parent.is_none() {
                     *main = frame["id"].as_str().map(str::to_string);
@@ -2338,6 +2384,7 @@ impl View {
                     url,
                     method: p["request"]["method"].as_str().unwrap_or("GET").to_string(),
                     resource_type: p["resourceType"].as_str().unwrap_or("Other").to_string(),
+                    frame_id: p["frameId"].as_str().unwrap_or("").to_string(),
                     headers: p["request"]["headers"].clone(),
                 })
             }
