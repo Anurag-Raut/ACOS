@@ -628,9 +628,10 @@ public final class WebViewChromiumCore {
     /**
      * `ViewDelegate.setFrame`. `WebView.setFrame` is a full override (the
      * framework does not call `View.setFrame` for a WebView), so the provider
-     * owns the frame bookkeeping: `setLeft/Top/Right/Bottom` are the public
-     * `View` API that sets exactly the fields `View.setFrame` sets, and the
-     * size change goes to the engine as `view.setViewport` (`WIRE.md` §4.2).
+     * owns the frame bookkeeping via `WebView.PrivateAccess.super_setFrame`
+     * (which also sets the View's bound flags so later invalidations are not
+     * dropped), and the size change goes to the engine as `view.setViewport`
+     * (`WIRE.md` §4.2).
      *
      * <p>Layout is authoritative: `view.create` was opened with the *measured*
      * size, and the layout size is then pushed as a real resize, so the engine
@@ -642,11 +643,8 @@ public final class WebViewChromiumCore {
         int w = right - left;
         int h = bottom - top;
         boolean changed = w != mWidth || h != mHeight;
-        if (view != null) {
-            view.setLeft(left);
-            view.setTop(top);
-            view.setRight(right);
-            view.setBottom(bottom);
+        if (mWebViewPrivate != null) {
+            mWebViewPrivate.super_setFrame(left, top, right, bottom);
         }
         mWidth = w;
         mHeight = h;

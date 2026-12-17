@@ -135,6 +135,8 @@ public class MainActivity extends Activity {
                 runHistory();
             } else if ("early".equals(arm)) {
                 runEarlyLoad();
+            } else if ("late".equals(arm)) {
+                runLateLoad();
             }
             return;
         }
@@ -612,6 +614,45 @@ public class MainActivity extends Activity {
         wv.loadUrl("data:text/html;base64," + b64);
         root.addView(wv, new LinearLayout.LayoutParams(900, 560));
         append("early armed");
+    }
+
+    private void runLateLoad() {
+        final LinearLayout root = armRoot();
+        final SettingsWebView wv = new SettingsWebView(this);
+        wv.getSettings().setJavaScriptEnabled(true);
+        wv.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                append("late finished progress=" + view.getProgress());
+                view.evaluateJavascript(
+                        "(function(){var e=document.getElementById('e');return e?e.textContent:'';})()",
+                        new ValueCallback<String>() {
+                            @Override
+                            public void onReceiveValue(String value) {
+                                append("late body=" + value);
+                            }
+                        });
+            }
+            @Override
+            public void onReceivedError(WebView view, int code, String description, String url) {
+                append("late error=" + description);
+            }
+        });
+        root.addView(wv, new LinearLayout.LayoutParams(900, 560));
+        String html = "<!doctype html><html><body style='margin:0;background:#ff0000'>"
+                + "<div id='e' style='background:#0000ff;color:#ffffff;font-size:48px;padding:40px'>late load ok</div>"
+                + "<div style='width:400px;height:300px;background:#00ff00'></div>"
+                + "</body></html>";
+        String b64;
+        try {
+            b64 = Base64.encodeToString(html.getBytes("UTF-8"), Base64.NO_WRAP);
+        } catch (java.io.UnsupportedEncodingException e) {
+            append("late FAILED: " + e);
+            return;
+        }
+        final String url = "data:text/html;base64," + b64;
+        wv.postDelayed(() -> wv.loadUrl(url), 1500);
+        append("late armed");
     }
 
     private void runStatics() {
