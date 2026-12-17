@@ -12,7 +12,7 @@ use acos_services::exception::{
 };
 use acos_services::host::{ServiceObject, Wiring};
 use acos_services::parcelable;
-use acos_services::value::Value;
+use acos_services::value::{Parcelable, Value};
 
 const GUEST_TAG: u64 = 1 << 32;
 const TOKEN: u64 = GUEST_TAG | 0x41;
@@ -249,7 +249,7 @@ fn remove_task_resumes_the_lower_task_in_the_same_process() {
             (
                 0,
                 upper,
-                ClientTransactionItem::PauseActivity { finished: false }
+                ClientTransactionItem::PauseActivity { finished: true }
             ),
             (0, lower, ClientTransactionItem::ResumeActivity),
             (
@@ -305,7 +305,7 @@ fn remove_task_destroys_a_multi_process_task_without_a_stray_resume() {
             (
                 1,
                 top,
-                ClientTransactionItem::PauseActivity { finished: false }
+                ClientTransactionItem::PauseActivity { finished: true }
             ),
             (
                 1,
@@ -406,7 +406,7 @@ fn remove_task_finds_a_live_activity_below_a_finished_top_entry() {
             (
                 0,
                 upper,
-                ClientTransactionItem::PauseActivity { finished: false }
+                ClientTransactionItem::PauseActivity { finished: true }
             ),
             (0, lower, ClientTransactionItem::ResumeActivity),
             (
@@ -472,4 +472,83 @@ fn remove_task_clears_result_links_into_the_removed_task() {
         atms.pending_lifecycle_calls.is_empty(),
         "a destroyed activity must not receive a result"
     );
+}
+
+fn collect_parcelable_codes(parcelable: &Parcelable, out: &mut Vec<i32>) {
+    if let Parcelable::Ordered { class, values } = parcelable {
+        if class == acos_services::client_transaction::RESULT_INFO {
+            if let Some(Value::Int(code)) = values.get(2) {
+                out.push(*code);
+            }
+        }
+        for item in values {
+            collect_result_codes(item, out);
+        }
+    }
+}
+
+fn collect_result_codes(value: &Value, out: &mut Vec<i32>) {
+    match value {
+        Value::TypedObject(parcelable)
+        | Value::NamedParcelable(parcelable)
+        | Value::Parcelable(parcelable) => collect_parcelable_codes(parcelable, out),
+        Value::List(Some(items)) => {
+            for item in items {
+                collect_result_codes(item, out);
+            }
+        }
+        Value::Cond { values, .. } => {
+            for item in values {
+                collect_result_codes(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn remove_task_cancels_a_cross_task_result() {
+    let mut atms = process_state(&[0]);
+    let caller = token(0, 0xa6);
+    let child = token(0, 0xb6);
+    resumed_in_task(&mut atms, caller, "CallerActivity", 60);
+    resumed_in_task(&mut atms, child, "ChildActivity", 61);
+    atms.ams.tasks.push(Task {
+        id: 60,
+        activities: vec![caller],
+    });
+    atms.ams.tasks.push(Task {
+        id: 61,
+        activities: vec![child],
+    });
+    {
+        let record = atms
+            .activities
+            .iter_mut()
+            .find(|a| a.token == child)
+            .expect("child");
+        record.result_to = caller;
+        record.request_code = 5;
+        record.result_code = -1;
+    }
+    atms.pending_lifecycle_calls.clear();
+
+    assert!(atms.remove_task(61));
+    let mut codes = Vec::new();
+    for call in atms
+        .pending_lifecycle_calls
+        .iter()
+        .filter(|call| call.token == caller)
+    {
+        for arg in &call.args {
+            collect_result_codes(arg, &mut codes);
+        }
+    }
+    assert_eq!(codes, vec![0], "cross-task result is RESULT_CANCELED");
+    assert!(atms
+        .activities
+        .iter()
+        .find(|a| a.token == child)
+        .expect("child record")
+        .result_delivered);
 }

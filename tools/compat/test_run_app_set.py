@@ -199,14 +199,71 @@ class WebViewPixelHonestyTest(unittest.TestCase):
         self.assertEqual(result[0], "degraded")
         self.assertEqual(result[1], "CHROMIUM_ERROR_PAGE")
 
-    def test_chromium_error_code_in_tree_text_is_degraded(self):
-        nodes = [{"class": "android.widget.TextView", "bounds": "[0,0][20,20]",
-                  "visible": True, "text": "net::ERR_NAME_NOT_RESOLVED"}]
+    def test_chromium_error_code_in_webview_subtree_is_degraded(self):
+        nodes = [
+            {"class": "android.webkit.WebView", "bounds": "[0,0][200,200]",
+             "visible": True, "text": ""},
+            {"class": "android.widget.TextView", "bounds": "[10,10][190,40]",
+             "visible": True, "text": "net::ERR_NAME_NOT_RESOLVED"},
+        ]
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "painted.png"
-            write_three_band_png(path, 20, 20, rect=(0, 0, 20, 20))
+            write_three_band_png(path, 200, 200, rect=(0, 0, 200, 200))
             result = mod.blank_webview_outcome(nodes, path)
         self.assertEqual((result[0], result[1]), ("degraded", "CHROMIUM_ERROR_PAGE"))
+
+    def test_native_offline_text_is_not_chromium_error_page(self):
+        nodes = [{"class": "android.widget.TextView", "bounds": "[0,0][200,40]",
+                  "visible": True, "text": "No internet connection"}]
+        self.assertIsNone(mod.chromium_error_page(nodes))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "painted.png"
+            write_png(path, 200, 40, rect=(10, 10, 30, 30))
+            self.assertIsNone(mod.blank_webview_outcome(nodes, path))
+
+    def test_native_note_mentioning_err_code_is_not_error_page(self):
+        nodes = [{"class": "android.widget.TextView", "bounds": "[0,0][200,40]",
+                  "visible": True, "text": "ERR_TIMEOUT while syncing notes"}]
+        self.assertIsNone(mod.chromium_error_page(nodes))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "painted.png"
+            write_png(path, 200, 40, rect=(10, 10, 30, 30))
+            self.assertIsNone(mod.blank_webview_outcome(nodes, path))
+
+    def test_wide_textview_with_short_label_passes(self):
+        nodes = [{"class": "android.widget.TextView", "bounds": "[0,0][600,100]",
+                  "visible": True, "text": "OK"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "wide.png"
+            write_png(path, 600, 100, rect=(20, 20, 40, 40))
+            self.assertIsNone(mod.blank_webview_outcome(nodes, path))
+
+    def test_textview_with_tiny_ink_is_degraded(self):
+        nodes = [{"class": "android.widget.TextView", "bounds": "[0,0][600,100]",
+                  "visible": True, "text": "OK"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tiny.png"
+            write_png(path, 600, 100, rect=(20, 20, 24, 22))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertEqual((result[0], result[1]), ("degraded", "BLANK_WEBVIEW"))
+
+    def test_sparse_fullscreen_webview_with_short_note_passes(self):
+        nodes = [{"class": "android.webkit.WebView", "bounds": "[0,0][300,400]",
+                  "visible": True, "text": ""}]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sparse-note.png"
+            write_three_band_png(path, 300, 400, rect=(20, 20, 50, 40))
+            self.assertIsNone(mod.blank_webview_outcome(nodes, path))
+
+    def test_webview_present_with_no_checked_region_is_degraded(self):
+        nodes = [{"class": "android.webkit.WebView", "bounds": "[-100,-100][-10,-10]",
+                  "visible": True, "text": ""}]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "offscreen.png"
+            write_png(path, 20, 20)
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertEqual((result[0], result[1]), ("degraded", "BLANK_WEBVIEW"))
+        self.assertIn("no unoccluded", result[2])
 
     def _two_tap_flow(self, final_result):
         calls = []

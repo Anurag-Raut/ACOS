@@ -166,3 +166,42 @@ Command: `python3 tools/compat/run-app-set.py --acos .cache/target/debug/acos --
 - `remove_task` `///` doc states the stock `Task.removeActivities` / `finishIfPossible` order; no non-doc comments were added.
 - Chromium error pages are recognized from tree `text`/`content_desc` markers and `ERR_*`/`DNS_PROBE_*` codes; if a Chromium error page carries no recognizable tree text, only the pixel-content checks apply (documented limitation).
 - The shared `.cache/art/sysroot` was not touched; local fixtures copied from the main checkout are build output only and uncommitted.
+
+## Review fix round 2 (D)
+
+| Item | Result |
+|---|---|
+| Neon S-NEW-3 compat pixel check | Fixed: WebViews use their own content area with distinct colours >= 3 and either >= 1% non-dominant or >= 400 ink pixels; text nodes use >= 2 distinct colours and either >= 1% non-dominant or >= 32 ink pixels; `checked` now tracks unoccluded WebViews and fails when a WebView is present with 0 checked regions; `chromium_error_page` only scans WebView nodes/subtrees. Added positive and negative unit tests in `tools/compat/test_run_app_set.py`. |
+| Neon NIT 3 `remove_task` pause | Fixed: foreground-top `PauseActivity` now carries `finished: true` (AOSP `ActivityRecord.makeActiveIfNeeded` uses `finishing` after `finishIfPossible`), and the existing ordering tests were updated. |
+| Opus NIT 12 cross-task `RESULT_CANCELED` | Fixed: `remove_task` resets `result_code`/`result_data` on live removed-task activities whose `result_to` is outside the removed task and delivers the result via `deliver_result`; new test `remove_task_cancels_a_cross_task_result` asserts code 0 and delivery. AOSP `Task.removeActivities` / `ActivityRecord.finishIfPossible` / `finishActivityResults` read in `.cache/aosp` (`Task.java:1617-1655`, `ActivityRecord.java:3572-3625, 3667-3730, 6302`). |
+
+### Verification
+
+| Command | Result |
+|---|---|
+| `python3 tools/compat/test_run_app_set.py` | **28 tests OK** |
+| `cargo test -p acos-services --no-fail-fast` | 102 targets: **1158 passed, 0 failed, 2 ignored** (local fixture APKs `service-provider.apk` and `dialogs-menus.apk` copied from the main checkout's build output first; they are uncommitted) |
+| `cargo test -p acos-mcp --test docs --test guide --test documentation_args` | **19 passed, 0 failed** (docs 1, documentation_args 4, guide 14) |
+| `cargo test -p acos-services --test modules_doc` | **2 passed, 0 failed** |
+| `tools/verify/check-layout.sh` | `check-layout: ok` |
+
+Scenarios (ART, `--engine art`):
+| Scenario | Result |
+|---|---|
+| `scenarios/w3-remove-task-second-task.yaml` | pass, 5 steps |
+| `scenarios/negative/w3-remove-task-second-task-lower.yaml` | fail as expected, `ASSERTION_FAILED` (expected `main resumed=1`, got `main resumed=2`), 4 steps |
+| `scenarios/w2-compat-probe.yaml` | pass, 13 steps |
+
+Full compat set (`python3 tools/compat/run-app-set.py --acos .cache/target/debug/acos --apk-dir /home/user/acos/.cache/compat-apks`, under `tools/art-runtime/run-exclusive.sh --task fix2d-compat-full -- tools/guard/guarded.sh --mem 12G --time 580 -- ...`):
+| App | Framework | Result | First failure code | Cause |
+|---|---|---|---|---|
+| RefApp dev-f52df4f (control) | React Native | works | - | launched, tree 29 nodes, 2 tap(s) OK |
+| Jerboa 0.0.88 | Jetpack Compose | works | - | launched, tree 18 nodes, 2 tap(s) OK |
+| Joplin 3.7.14 | React Native | works | - | launched, tree 31 nodes, 2 tap(s) OK |
+| Breezy Weather 6.2.2 | Jetpack Compose | works | - | launched, tree 20 nodes, 2 tap(s) OK |
+| Material Files 1.7.5 | Classic XML/Kotlin | works | - | launched, tree 6 nodes, 2 tap(s) OK |
+| Tusky 33.1 | Classic XML/Kotlin | works | - | launched, tree 6 nodes, 2 tap(s) OK |
+| Fossify Gallery 1.14.3 | Classic XML/Kotlin (Glide) | works | - | launched, tree 7 nodes, 2 tap(s) OK |
+| NewPipe 0.29.3 | Classic XML/Kotlin | works | - | launched, tree 6 nodes, 2 tap(s) OK |
+| Aves 1.15.14 | Flutter | works | - | launched, tree 13 nodes, 2 tap(s) OK |
+| FluffyChat 2.11.6 | Flutter | works | - | launched, tree 7 nodes, 2 tap(s) OK |

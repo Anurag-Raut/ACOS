@@ -283,6 +283,8 @@ def _png_rows(path):
 WEBVIEW_MIN_DISTINCT_COLORS = 3
 TEXT_MIN_DISTINCT_COLORS = 2
 MIN_NON_DOMINANT_FRACTION = 0.01
+WEBVIEW_MIN_INK_PIXELS = 400
+TEXT_MIN_INK_PIXELS = 32
 
 
 def _clip_rect(rect, width, height):
@@ -335,7 +337,8 @@ def pixel_region_stats(image, rect):
             counts[px] = counts.get(px, 0) + 1
             total += 1
     dominant = max(counts.values())
-    return total, len(counts), (total - dominant) / total
+    ink = total - dominant
+    return total, len(counts), ink / total, ink
 
 
 def node_bounds(node):
@@ -348,15 +351,22 @@ def node_bounds(node):
     return None
 
 
+def is_webview_node(node):
+    return "webview" in str(node.get("class") or "").lower()
+
+
 def uniform_regions(nodes, shot_path):
     image = _png_rows(shot_path)
     width, height = image[0], image[1]
+    webviews_present = 0
+    webviews_checked = 0
     for node in nodes:
         if node.get("visible") is False or node.get("occluded") is True:
             continue
-        cls = str(node.get("class") or "")
-        is_webview = "webview" in cls.lower()
+        is_webview = is_webview_node(node)
         has_text = isinstance(node.get("text"), str) and bool(node.get("text").strip())
+        if is_webview:
+            webviews_present += 1
         if not is_webview and not has_text:
             continue
         label = "WebView" if is_webview else "text %r" % node.get("text").strip()[:24]
@@ -371,11 +381,16 @@ def uniform_regions(nodes, shot_path):
         stats = pixel_region_stats(image, clipped)
         if stats is None:
             continue
-        _total, distinct, fraction = stats
+        _total, distinct, fraction, ink = stats
         min_distinct = WEBVIEW_MIN_DISTINCT_COLORS if is_webview else TEXT_MIN_DISTINCT_COLORS
-        if distinct < min_distinct or fraction < MIN_NON_DOMINANT_FRACTION:
-            return "%s rect %s is uniform (%d colours, %.2f%% non-dominant)" % (
-                label, node.get("bounds"), distinct, fraction * 100.0)
+        min_ink = WEBVIEW_MIN_INK_PIXELS if is_webview else TEXT_MIN_INK_PIXELS
+        if is_webview:
+            webviews_checked += 1
+        if distinct < min_distinct or (fraction < MIN_NON_DOMINANT_FRACTION and ink < min_ink):
+            return "%s rect %s is uniform (%d colours, %.2f%% non-dominant, %d ink px)" % (
+                label, node.get("bounds"), distinct, fraction * 100.0, ink)
+    if webviews_present > 0 and webviews_checked == 0:
+        return "WebView present but no unoccluded on-screen region was checked"
     return None
 
 
@@ -394,9 +409,31 @@ CHROMIUM_ERROR_RE = re.compile(r"(?:net::)?\berr_[a-z0-9_]+\b|\bdns_probe_[a-z0-
 
 
 def chromium_error_page(nodes):
+    has_webview = any(isinstance(n, dict) and is_webview_node(n) for n in nodes)
+    if not has_webview:
+        return None
+    webview_rects = []
+    for node in nodes:
+        if not isinstance(node, dict) or not is_webview_node(node):
+            continue
+        rect = node_bounds(node)
+        if rect is None:
+            rect = parse_bounds(node.get("visible_bounds")) or parse_bounds(node.get("bounds"))
+        if rect is not None:
+            webview_rects.append(rect)
     for node in nodes:
         if not isinstance(node, dict):
             continue
+        if not is_webview_node(node):
+            rect = node_bounds(node)
+            if rect is None or not any(
+                rect[0] >= outer[0]
+                and rect[1] >= outer[1]
+                and rect[2] <= outer[2]
+                and rect[3] <= outer[3]
+                for outer in webview_rects
+            ):
+                continue
         for key in ("text", "content_desc"):
             value = node.get(key)
             if not isinstance(value, str):

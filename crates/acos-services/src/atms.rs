@@ -2473,9 +2473,20 @@ impl AtmsState {
         {
             activity.finished = true;
         }
+        let mut cross_task_results = Vec::new();
         for activity in &mut self.activities {
-            if activity.result_to != 0 && removed_tokens.contains(&activity.result_to) {
+            if activity.result_to == 0 {
+                continue;
+            }
+            if removed_tokens.contains(&activity.result_to) {
                 activity.result_to = 0;
+            } else if activity.task_id == task_id
+                && activity.result_to != activity.token
+                && live.contains(&activity.token)
+            {
+                activity.result_code = 0;
+                activity.result_data = None;
+                cross_task_results.push(activity.token);
             }
         }
         self.tops
@@ -2541,7 +2552,7 @@ impl AtmsState {
                 self.queue_lifecycle(
                     process_tag_of(top),
                     top,
-                    ClientTransactionItem::PauseActivity { finished: false },
+                    ClientTransactionItem::PauseActivity { finished: true },
                 );
             }
             if let Some(next) = next {
@@ -2559,6 +2570,9 @@ impl AtmsState {
                 top,
                 ClientTransactionItem::DestroyActivity { finished: true },
             );
+        }
+        for token in cross_task_results {
+            self.deliver_result(token);
         }
         true
     }
