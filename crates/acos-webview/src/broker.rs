@@ -809,42 +809,68 @@ impl Broker {
                     format!("no pending window target {target_id}"),
                 )
             })?;
-        let replaced = session.remove(id);
-        let existing = replaced.is_some();
-        if !existing && self.open_views() >= self.cfg.max_views {
+        let restore_popup = |pending: String| {
             session
                 .popups
                 .lock()
                 .expect("popups")
                 .insert(target_id.to_string(), pending);
+        };
+        let existing = session.view(id).is_some();
+        if !existing && self.open_views() >= self.cfg.max_views {
+            restore_popup(pending);
             return Err(Error::proto(
                 code::INTERNAL,
                 format!("host view limit reached ({})", self.cfg.max_views),
             ));
         }
-        let attached = browser.cdp.call(
+        let attached = match browser.cdp.call(
             "Target.attachToTarget",
             json!({"targetId": target_id, "flatten": true}),
             None,
             browser.call_timeout,
-        )?;
-        let child_session = attached["sessionId"]
-            .as_str()
-            .ok_or_else(|| Error::proto(code::INTERNAL, "attachToTarget: no sessionId"))?
-            .to_string();
-        let view = View::create_from_target(
+        ) {
+            Ok(attached) => attached,
+            Err(e) => {
+                restore_popup(pending);
+                return Err(e.into());
+            }
+        };
+        let child_session = match attached["sessionId"].as_str() {
+            Some(session_id) => session_id.to_string(),
+            None => {
+                restore_popup(pending);
+                return Err(Error::proto(code::INTERNAL, "attachToTarget: no sessionId"));
+            }
+        };
+        let view = match View::create_from_target(
             Arc::clone(&browser),
             &session.context_id,
             id,
             viewport,
             target_id,
             &child_session,
-        )?;
-        if let Some(old) = replaced {
-            old.closed.store(true, Ordering::SeqCst);
+        ) {
+            Ok(view) => view,
+            Err(e) => {
+                let _ = browser.cdp.call(
+                    "Target.detachFromTarget",
+                    json!({"sessionId": child_session}),
+                    None,
+                    Duration::from_secs(5),
+                );
+                restore_popup(pending);
+                return Err(e);
+            }
+        };
+        let old = session
+            .views
+            .lock()
+            .expect("views")
+            .insert(id, Arc::clone(&view));
+        if let Some(old) = old {
             old.close();
         }
-        session.insert(Arc::clone(&view))?;
         if !existing {
             self.open_views.fetch_add(1, Ordering::SeqCst);
         }

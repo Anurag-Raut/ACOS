@@ -122,7 +122,6 @@ pub fn engine_args(profile: &Path) -> Vec<String> {
         "--metrics-recording-only",
         "--mute-audio",
         "--touch-events=enabled",
-        "--allow-file-access-from-files",
         "--no-pings",
         "--font-render-hinting=none",
         // No TCP listener for DevTools: fd 3/4 only.
@@ -232,6 +231,7 @@ mod tests {
         assert!(argv[sep..]
             .iter()
             .any(|a| a == "--enable-begin-frame-control"));
+        assert!(!argv.iter().any(|a| a == "--allow-file-access-from-files"));
     }
 
     #[test]

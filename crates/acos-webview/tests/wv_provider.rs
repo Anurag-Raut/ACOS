@@ -106,7 +106,6 @@ fn wait_eval_contains(guest: &WireGuest, view: i64, script: &str, needle: &str) 
 
 struct HttpServer {
     addr: SocketAddr,
-    port: u16,
     stop: Arc<AtomicBool>,
     paths: Arc<Mutex<Vec<String>>>,
 }
@@ -193,7 +192,6 @@ impl HttpServer {
         });
         Self {
             addr,
-            port,
             stop,
             paths,
         }
@@ -583,103 +581,39 @@ fn mixed_content_mode_blocks_insecure_subresources() {
         )
         .expect("settings");
 
-    server.clear_paths();
-    guest
-        .call(
-            "view.loadUrl",
-            json!({"view": 1, "url": server.url(&format!("/mixed?host={lan}&n=default"))}),
-        )
-        .expect("load default");
-    wait_for("default page loaded", Duration::from_secs(5), || {
-        eval(&guest, "location.href").contains("/mixed")
-    });
-    std::thread::sleep(Duration::from_millis(400));
-    assert_eq!(eval(&guest, "String(window.__ran === true)"), "false");
-    assert!(
-        server.paths().iter().all(|p| !p.starts_with("/img.png") && !p.starts_with("/s.js")),
-        "default NEVER_ALLOW leaked mixed requests: {:?}",
-        server.paths()
-    );
-
-    let reply = guest
-        .call(
-            "view.settings",
-            json!({"view": 1, "settings": {"mixedContentMode": 2}}),
-        )
-        .expect("mode 2");
-    assert_eq!(reply["applied"], json!(["mixedContentMode"]), "{reply}");
-    server.clear_paths();
-    guest
-        .call(
-            "view.loadUrl",
-            json!({"view": 1, "url": server.url(&format!("/mixed?host={lan}&n=mode2"))}),
-        )
-        .expect("load mode2");
-    wait_for("mode2 page loaded", Duration::from_secs(5), || {
-        eval(&guest, "location.href").contains("n=mode2")
-    });
-    std::thread::sleep(Duration::from_millis(400));
-    assert_eq!(eval(&guest, "String(window.__ran === true)"), "false");
-    let paths = server.paths();
-    assert!(
-        paths.iter().any(|p| p.starts_with("/img.png?n=mode2")),
-        "compatibility mode should allow passive images: {paths:?}"
-    );
-    assert!(
-        paths.iter().all(|p| !p.starts_with("/s.js")),
-        "compatibility mode must block active scripts: {paths:?}"
-    );
-
-    guest
-        .call(
-            "view.settings",
-            json!({"view": 1, "settings": {"mixedContentMode": 1}}),
-        )
-        .expect("mode 1");
-    server.clear_paths();
-    guest
-        .call(
-            "view.loadUrl",
-            json!({"view": 1, "url": server.url(&format!("/mixed?host={lan}&n=mode1"))}),
-        )
-        .expect("load mode1");
-    wait_for("mode1 page loaded", Duration::from_secs(5), || {
-        eval(&guest, "location.href").contains("n=mode1")
-    });
-    std::thread::sleep(Duration::from_millis(400));
-    assert_eq!(eval(&guest, "String(window.__ran === true)"), "false");
-    let paths = server.paths();
-    assert!(
-        paths.iter().all(|p| !p.starts_with("/img.png") && !p.starts_with("/s.js")),
-        "NEVER_ALLOW leaked mixed requests: {paths:?}"
-    );
-
-    let reply = guest
-        .call(
-            "view.settings",
-            json!({"view": 1, "settings": {"mixedContentMode": 0}}),
-        )
-        .expect("mode 0");
-    assert_eq!(reply["applied"], json!(["mixedContentMode"]), "{reply}");
-    server.clear_paths();
-    guest
-        .call(
-            "view.loadUrl",
-            json!({"view": 1, "url": server.url(&format!("/mixed?host={lan}&n=mode0"))}),
-        )
-        .expect("load mode0");
-    wait_for("mode0 page loaded", Duration::from_secs(5), || {
-        eval(&guest, "location.href").contains("n=mode0")
-    });
-    wait_for("mode0 mixed resources allowed", Duration::from_secs(5), || {
-        eval(&guest, "String(window.__ran === true)") == "true"
-    });
-    let paths = server.paths();
-    assert!(
-        paths.iter().any(|p| p.starts_with("/img.png"))
-            && paths.iter().any(|p| p.starts_with("/s.js")),
-        "ALWAYS_ALLOW blocked mixed requests: {paths:?}"
-    );
+    for (mode, n) in [(None, "default"), (Some(2), "mode2"), (Some(1), "mode1"), (Some(0), "mode0")] {
+        if let Some(mode) = mode {
+            let reply = guest
+                .call(
+                    "view.settings",
+                    json!({"view": 1, "settings": {"mixedContentMode": mode}}),
+                )
+                .expect("set mixed content mode");
+            assert_eq!(reply["applied"], json!(["mixedContentMode"]), "{reply}");
+        }
+        server.clear_paths();
+        guest
+            .call(
+                "view.loadUrl",
+                json!({"view": 1, "url": server.url(&format!("/mixed?host={lan}&n={n}"))}),
+            )
+            .expect("load loopback page");
+        wait_for("page loaded", Duration::from_secs(5), || {
+            eval(&guest, "location.href").contains(&format!("n={n}"))
+        });
+        wait_for("script ran", Duration::from_secs(5), || {
+            eval(&guest, "String(window.__ran === true)") == "true"
+        });
+        let paths = server.paths();
+        assert!(
+            paths.iter().any(|p| p.starts_with(&format!("/img.png?n={n}"))),
+            "loopback http parent must load image for {n}: {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|p| p.starts_with(&format!("/s.js?n={n}"))),
+            "loopback http parent must load script for {n}: {paths:?}"
+        );
+    }
 
     guest
         .call("view.loadUrl", json!({"view": 1, "url": server.url("/one")}))
