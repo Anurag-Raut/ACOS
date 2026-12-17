@@ -530,6 +530,8 @@ public final class WebViewChromiumCore {
         }
         applySetting("supportMultipleWindows", Boolean.TRUE);
         applySetting("mixedContentMode", Integer.valueOf(mMixedContentMode));
+        applySetting("allowFileAccess", Boolean.valueOf(mAllowFileAccess));
+        applySetting("allowFileAccessFromFileURLs", Boolean.valueOf(mAllowFileAccessFromFileURLs));
         applySetting("acceptThirdPartyCookies", Boolean.valueOf(acceptThirdPartyCookies()));
         applySetting("displayZoomControls", Boolean.valueOf(mDisplayZoomControls));
         applySetting("builtInZoomControls", Boolean.valueOf(mBuiltInZoomControls));
@@ -1329,6 +1331,9 @@ public final class WebViewChromiumCore {
 
     void setAllowFileAccess(boolean allow) {
         mAllowFileAccess = allow;
+        if (mCreated) {
+            applySetting("allowFileAccess", Boolean.valueOf(allow));
+        }
     }
 
     boolean allowFileAccess() {
@@ -1337,6 +1342,9 @@ public final class WebViewChromiumCore {
 
     void setAllowFileAccessFromFileURLs(boolean allow) {
         mAllowFileAccessFromFileURLs = allow;
+        if (mCreated) {
+            applySetting("allowFileAccessFromFileURLs", Boolean.valueOf(allow));
+        }
     }
 
     boolean fileAccessFromFileURLs() {
