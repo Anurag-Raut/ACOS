@@ -962,7 +962,18 @@ impl Conn {
                         let target_id = req["targetId"].as_str().ok_or_else(|| {
                             Error::proto(code::BAD_REQUEST, "view.closeWindow needs targetId")
                         })?;
-                        session.popups.lock().expect("popups").remove(target_id);
+                        if session
+                            .popups
+                            .lock()
+                            .expect("popups")
+                            .remove(target_id)
+                            .is_none()
+                        {
+                            return Err(Error::proto(
+                                code::NO_VIEW,
+                                format!("no pending window target {target_id}"),
+                            ));
+                        }
                         self.broker.close_target(target_id)?;
                         Ok(Outcome::Value(json!({
                             "view": view_id,
@@ -1023,7 +1034,11 @@ impl Conn {
                         let window_visible = req["windowVisible"].as_bool().unwrap_or(true);
                         view.set_visibility(visible, window_visible)?;
                         Ok(Outcome::Value(json!({
-                            "view": view_id, "visible": visible, "windowVisible": window_visible
+                            "view": view_id,
+                            "requestedVisible": visible,
+                            "requestedWindowVisible": window_visible,
+                            "engineApplied": false,
+                            "engineVisibility": "unchanged"
                         })))
                     }
                     "view.settings" => {
@@ -1421,6 +1436,12 @@ impl Conn {
                         }
                         let guest_scheme = url.starts_with("file://")
                             || url.starts_with("content://");
+                        if guest_scheme
+                            && view.file_request_denied(&url, &resource_type, &frame_id)
+                        {
+                            let _ = view.fail_request(&request_id, "ERR_ACCESS_DENIED");
+                            continue;
+                        }
                         if !guest_scheme && !view.intercepts_all() {
                             let _ = view.continue_request(&request_id);
                             continue;
@@ -1441,8 +1462,10 @@ impl Conn {
                                     url,
                                     method,
                                     resource_type,
+                                    frame_id,
                                     headers,
                                     is_asset,
+                                    guest_scheme,
                                 );
                                 conn.intercepts.fetch_sub(1, Ordering::SeqCst);
                             })
@@ -1511,6 +1534,14 @@ impl Conn {
     ) -> Result<Outcome> {
         use crate::wire::code;
         let browser = self.broker.browser()?;
+        if browser.generation != session.generation {
+            return Err(Error::proto(
+                code::NO_VIEW,
+                format!(
+                    "cookie op {op} belongs to an engine generation that restarted; re-create the view"
+                ),
+            ));
+        }
         let ctx = session.context_id.clone();
         match op {
             "cookie.get" => {
@@ -1532,10 +1563,8 @@ impl Conn {
                     .unwrap_or(0.0);
                 let mut parts = Vec::new();
                 for cookie in res["cookies"].as_array().cloned().unwrap_or_default() {
-                    if let Some(exp) = cookie["expires"].as_f64() {
-                        if exp >= 0.0 && exp < now {
-                            continue;
-                        }
+                    if cookie_is_expired(&cookie, now) {
+                        continue;
                     }
                     if cookie["secure"].as_bool().unwrap_or(false) && scheme != "https" {
                         continue;
@@ -1603,10 +1632,7 @@ impl Conn {
                 for cookie in cookies {
                     let session_cookie = cookie["session"].as_bool().unwrap_or(false)
                         || !cookie["expires"].as_f64().map(|e| e >= 0.0).unwrap_or(false);
-                    let expired = cookie["expires"]
-                        .as_f64()
-                        .map(|e| e >= 0.0 && e < now)
-                        .unwrap_or(false);
+                    let expired = cookie_is_expired(&cookie, now);
                     let matches = if remove_session { session_cookie } else { expired };
                     if !matches {
                         continue;
@@ -1623,9 +1649,18 @@ impl Conn {
                     None,
                     browser.call_timeout,
                 )?;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0);
                 let count = res["cookies"]
                     .as_array()
-                    .map(|a| a.len())
+                    .map(|cookies| {
+                        cookies
+                            .iter()
+                            .filter(|cookie| !cookie_is_expired(cookie, now))
+                            .count()
+                    })
                     .unwrap_or(0);
                 Ok(Outcome::Value(json!({"has": count > 0})))
             }
@@ -1714,8 +1749,10 @@ impl Conn {
         url: String,
         method: String,
         resource_type: String,
+        frame_id: String,
         headers: Value,
         is_asset: bool,
+        guest_scheme: bool,
     ) {
         let answer = self.host_request(
             "req.intercept",
@@ -1739,6 +1776,17 @@ impl Conn {
         };
         match result["action"].as_str().unwrap_or("continue") {
             "fulfill" => {
+                if url.starts_with("file://")
+                    && view.file_response_denied(
+                        &url,
+                        &resource_type,
+                        &frame_id,
+                        &result["headers"],
+                    )
+                {
+                    let _ = view.fail_request(&request_id, "ERR_ACCESS_DENIED");
+                    return;
+                }
                 let body = result["bodyB64"].as_str().unwrap_or("");
                 let Some(bytes) = crate::view::base64_decode(body) else {
                     let _ = view.fail_request(&request_id, "ERR_INVALID_RESPONSE");
@@ -1755,10 +1803,21 @@ impl Conn {
                 let _ = view.fail_request(&request_id, reason);
             }
             _ => {
-                let _ = view.continue_request(&request_id);
+                if guest_scheme {
+                    let _ = view.fail_request(&request_id, "ERR_ACCESS_DENIED");
+                } else {
+                    let _ = view.continue_request(&request_id);
+                }
             }
         }
     }
+}
+
+fn cookie_is_expired(cookie: &Value, now: f64) -> bool {
+    cookie["expires"]
+        .as_f64()
+        .map(|expires| expires >= 0.0 && expires < now)
+        .unwrap_or(false)
 }
 
 fn parse_cookie_url(url: &str) -> Option<(String, String, String)> {
@@ -1776,7 +1835,10 @@ fn parse_cookie_url(url: &str) -> Option<(String, String, String)> {
         .map(|(_, h)| h)
         .unwrap_or(authority);
     let host = if host.starts_with('[') {
-        host.to_string()
+        match host.find(']') {
+            Some(end) => host[..=end].to_ascii_lowercase(),
+            None => host.to_ascii_lowercase(),
+        }
     } else {
         host.split(':').next().unwrap_or(host).to_ascii_lowercase()
     };
@@ -1788,14 +1850,18 @@ fn parse_cookie_url(url: &str) -> Option<(String, String, String)> {
 }
 
 fn cookie_domain_matches(host: &str, domain: &str) -> bool {
-    let d = domain.trim_start_matches('.');
+    let host_norm = host.trim_start_matches('[').trim_end_matches(']');
+    let d = domain
+        .trim_start_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']');
     if d.is_empty() {
         return false;
     }
-    if host == d {
+    if host_norm == d {
         return true;
     }
-    domain.starts_with('.') && host.ends_with(&format!(".{d}"))
+    domain.starts_with('.') && host_norm.ends_with(&format!(".{d}"))
 }
 
 fn cookie_path_matches(req_path: &str, cookie_path: &str) -> bool {
@@ -1807,6 +1873,119 @@ fn cookie_path_matches(req_path: &str, cookie_path: &str) -> bool {
     }
     cookie_path.ends_with('/')
         || req_path.as_bytes().get(cookie_path.len()) == Some(&b'/')
+}
+
+fn parse_http_month(name: &str) -> Option<i64> {
+    match name.to_ascii_lowercase().as_str() {
+        "jan" => Some(1),
+        "feb" => Some(2),
+        "mar" => Some(3),
+        "apr" => Some(4),
+        "may" => Some(5),
+        "jun" => Some(6),
+        "jul" => Some(7),
+        "aug" => Some(8),
+        "sep" => Some(9),
+        "oct" => Some(10),
+        "nov" => Some(11),
+        "dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_http_time(time: &str) -> Option<(i64, i64, i64)> {
+    let mut parts = time.split(':');
+    let hour = parts.next()?.parse::<i64>().ok()?;
+    let minute = parts.next()?.parse::<i64>().ok()?;
+    let second = parts.next()?.parse::<i64>().ok()?;
+    if parts.next().is_some()
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+    Some((hour, minute, second.min(59)))
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn unix_from_utc(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> Option<i64> {
+    if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
+        return None;
+    }
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
+        return None;
+    }
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days * 86400 + hour * 3600 + minute * 60 + second.min(59))
+}
+
+fn parse_http_date(value: &str) -> Option<i64> {
+    let text = value.trim();
+    if let Some((_, rest)) = text.split_once(',') {
+        let rest = rest.trim();
+        if rest.contains('-') {
+            let mut parts = rest.split_whitespace();
+            let date = parts.next()?;
+            let time = parts.next()?;
+            let mut d = date.split('-');
+            let day = d.next()?.parse::<i64>().ok()?;
+            let month = parse_http_month(d.next()?)?;
+            let raw_year = d.next()?.parse::<i64>().ok()?;
+            if d.next().is_some() {
+                return None;
+            }
+            let year = if raw_year < 100 {
+                if raw_year >= 70 {
+                    1900 + raw_year
+                } else {
+                    2000 + raw_year
+                }
+            } else {
+                raw_year
+            };
+            let (hour, minute, second) = parse_http_time(time)?;
+            return unix_from_utc(year, month, day, hour, minute, second);
+        }
+        let mut parts = rest.split_whitespace();
+        let day = parts.next()?.parse::<i64>().ok()?;
+        let month = parse_http_month(parts.next()?)?;
+        let year = parts.next()?.parse::<i64>().ok()?;
+        let (hour, minute, second) = parse_http_time(parts.next()?)?;
+        return unix_from_utc(year, month, day, hour, minute, second);
+    }
+    let mut parts = text.split_whitespace();
+    let _weekday = parts.next()?;
+    let month = parse_http_month(parts.next()?)?;
+    let day = parts.next()?.parse::<i64>().ok()?;
+    let (hour, minute, second) = parse_http_time(parts.next()?)?;
+    let year = parts.next()?.parse::<i64>().ok()?;
+    unix_from_utc(year, month, day, hour, minute, second)
+}
+
+fn parse_cookie_expires(value: &str) -> Option<f64> {
+    parse_http_date(value)
+        .map(|seconds| seconds as f64)
+        .or_else(|| value.trim().parse::<f64>().ok())
 }
 
 fn parse_set_cookie(url: &str, value: &str) -> Result<Value> {
@@ -1832,6 +2011,8 @@ fn parse_set_cookie(url: &str, value: &str) -> Result<Value> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
+    let mut max_age: Option<f64> = None;
+    let mut expires: Option<f64> = None;
     for part in parts {
         let part = part.trim();
         if part.is_empty() {
@@ -1855,12 +2036,14 @@ fn parse_set_cookie(url: &str, value: &str) -> Result<Value> {
             }
             "max-age" => {
                 if let Ok(secs) = v.parse::<f64>() {
-                    cookie["expires"] = json!(now + secs);
+                    if secs.is_finite() {
+                        max_age = Some(now + secs);
+                    }
                 }
             }
             "expires" => {
-                if let Ok(secs) = v.parse::<f64>() {
-                    cookie["expires"] = json!(secs);
+                if let Some(ts) = parse_cookie_expires(v) {
+                    expires = Some(ts);
                 }
             }
             "samesite" => {
@@ -1874,6 +2057,9 @@ fn parse_set_cookie(url: &str, value: &str) -> Result<Value> {
             }
             _ => {}
         }
+    }
+    if let Some(ts) = max_age.or(expires) {
+        cookie["expires"] = json!(ts);
     }
     Ok(cookie)
 }
@@ -1918,6 +2104,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch");
         dir
+    }
+
+    #[test]
+    fn http_dates_and_cookie_expires_parse() {
+        assert_eq!(
+            parse_http_date("Wed, 21 Oct 2026 07:28:00 GMT"),
+            Some(1_792_567_680)
+        );
+        assert_eq!(
+            parse_http_date("Wednesday, 06-Nov-94 08:49:37 GMT"),
+            Some(784_111_777)
+        );
+        assert_eq!(
+            parse_http_date("Sun Nov  6 08:49:37 1994"),
+            Some(784_111_777)
+        );
+        assert_eq!(parse_http_date("not a date"), None);
+
+        let cookie =
+            parse_set_cookie("http://example.test/", "sid=abc; Expires=Wed, 21 Oct 2026 07:28:00 GMT")
+                .unwrap();
+        assert_eq!(cookie["expires"], json!(1_792_567_680.0));
+        let epoch =
+            parse_set_cookie("http://example.test/", "sid=; Expires=Thu, 01 Jan 1970 00:00:00 GMT")
+                .unwrap();
+        assert_eq!(epoch["expires"], json!(0.0));
+
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let both = parse_set_cookie(
+            "http://example.test/",
+            "sid=abc; Max-Age=3600; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+        )
+        .unwrap();
+        let expires = both["expires"].as_f64().expect("expires");
+        assert!(expires >= before + 3500.0, "Max-Age must win: {both}");
+    }
+
+    #[test]
+    fn cookie_url_strips_ipv6_port_and_domains_match() {
+        assert_eq!(
+            parse_cookie_url("http://[::1]:8080/path?x=1"),
+            Some(("http".to_string(), "[::1]".to_string(), "/path".to_string()))
+        );
+        assert_eq!(
+            parse_cookie_url("https://user@[2001:DB8::1]/a"),
+            Some(("https".to_string(), "[2001:db8::1]".to_string(), "/a".to_string()))
+        );
+        assert!(cookie_domain_matches("[::1]", "::1"));
+        assert!(cookie_domain_matches("[::1]", "[::1]"));
+        assert!(cookie_domain_matches("sub.example.test", ".example.test"));
+        assert!(cookie_domain_matches("example.test", ".example.test"));
+        assert!(!cookie_domain_matches("notexample.test", ".example.test"));
+        assert!(!cookie_domain_matches("example.test", "sub.example.test"));
+    }
+
+    #[test]
+    fn expired_cookies_are_not_counted() {
+        assert!(cookie_is_expired(&json!({"expires": 10.0}), 20.0));
+        assert!(!cookie_is_expired(&json!({"expires": 30.0}), 20.0));
+        assert!(!cookie_is_expired(&json!({"expires": -1.0}), 20.0));
+        assert!(!cookie_is_expired(&json!({}), 20.0));
     }
 
     #[test]
