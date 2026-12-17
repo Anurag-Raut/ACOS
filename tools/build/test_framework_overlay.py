@@ -1,6 +1,7 @@
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -180,6 +181,201 @@ class FrameworkOverlayTest(unittest.TestCase):
             self.assertEqual(
                 [p.name for p in out_dir.iterdir() if p.name != dst.name], []
             )
+
+
+    def test_real_stock_framework_jar_is_patched_and_verified(self):
+        stock = Path(
+            os.environ.get(
+                "ACOS_STOCK_FRAMEWORK_JAR",
+                "/home/user/acos/.cache/v090/framework.jar.pre-w6-backup",
+            )
+        )
+        if not stock.is_file():
+            reason = (
+                f"real stock framework.jar not found at {stock} "
+                "(set ACOS_STOCK_FRAMEWORK_JAR); skipping real-jar overlay test"
+            )
+            print("SKIPPED: " + reason, file=sys.stderr, flush=True)
+            self.skipTest(reason)
+        repo = Path(__file__).resolve().parents[2]
+        cache = repo / ".cache"
+        cache.mkdir(exist_ok=True)
+        sdk = Path(os.environ.get("ANDROID_HOME", str(Path.home() / "Android" / "Sdk")))
+        build_tools = sdk / "build-tools"
+        zipalign = sorted(
+            build_tools.glob("*/zipalign"), key=lambda p: p.parent.name
+        )[-1]
+        dexlib = sorted(
+            (sdk / "cmdline-tools").glob(
+                "**/smali-dexlib2/*/smali-dexlib2-*.jar"
+            )
+        )[-1]
+        guava = sorted(
+            (sdk / "cmdline-tools").glob(
+                "**/com/google/guava/guava/*/guava-*.jar"
+            )
+        )[-1]
+        with tempfile.TemporaryDirectory(dir=cache, prefix="framework-overlay-real-") as td:
+            root = Path(td)
+            dst = root / "framework.jar"
+            work = root / "work"
+            result = subprocess.run(
+                [
+                    str(SCRIPT),
+                    "--in",
+                    str(stock),
+                    "--out",
+                    str(dst),
+                    "--work",
+                    str(work),
+                ],
+                cwd=root,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("patched:bitmap", result.stdout)
+            self.assertIn("patched:viewroot", result.stdout)
+
+            with zipfile.ZipFile(stock, "r") as original:
+                stored = [
+                    info.filename
+                    for info in original.infolist()
+                    if info.compress_type == zipfile.ZIP_STORED
+                ]
+            self.assertTrue(stored, "stock framework.jar has stored dex entries")
+            with zipfile.ZipFile(dst, "r") as patched:
+                for name in stored:
+                    self.assertEqual(
+                        patched.getinfo(name).compress_type,
+                        zipfile.ZIP_STORED,
+                        f"stored entry {name} must stay stored",
+                    )
+            aligned = subprocess.run(
+                [str(zipalign), "-c", "4", str(dst)],
+                cwd=root,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(aligned.returncode, 0, aligned.stderr)
+
+            again = subprocess.run(
+                [
+                    str(SCRIPT),
+                    "--in",
+                    str(dst),
+                    "--out",
+                    str(dst),
+                    "--work",
+                    str(work),
+                ],
+                cwd=root,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertIn("already applied", again.stdout)
+
+            patched_dex = root / "patched-dex"
+            patched_dex.mkdir()
+            dex_paths = []
+            with zipfile.ZipFile(dst, "r") as patched:
+                for name in sorted(patched.namelist()):
+                    if name.startswith("classes") and name.endswith(".dex"):
+                        out = patched_dex / name
+                        out.write_bytes(patched.read(name))
+                        dex_paths.append(str(out))
+            verify_src = root / "VerifyOverlay.java"
+            verify_src.write_text(
+                """
+import com.android.tools.smali.dexlib2.*;
+import com.android.tools.smali.dexlib2.dexbacked.*;
+import com.android.tools.smali.dexlib2.iface.*;
+import com.android.tools.smali.dexlib2.iface.instruction.*;
+import com.android.tools.smali.dexlib2.iface.reference.*;
+import java.nio.file.*;
+
+public class VerifyOverlay {
+    public static void main(String[] args) throws Exception {
+        boolean helper = false;
+        boolean viewRoot = false;
+        boolean follows = false;
+        for (String path : args) {
+            DexBackedDexFile dex = new DexBackedDexFile(
+                    Opcodes.forApi(34), Files.readAllBytes(Paths.get(path)));
+            for (ClassDef c : dex.getClasses()) {
+                if (c.getType().equals("Landroid/graphics/HardwareBitmapOverlay;")) {
+                    helper = true;
+                }
+                if (!c.getType().equals("Landroid/view/ViewRootImpl;")) {
+                    continue;
+                }
+                viewRoot = true;
+                for (Method m : c.getMethods()) {
+                    if (!m.getName().equals("drawSoftware")) {
+                        continue;
+                    }
+                    MethodImplementation im = m.getImplementation();
+                    if (im == null) {
+                        continue;
+                    }
+                    boolean prevDensity = false;
+                    for (Instruction ins : im.getInstructions()) {
+                        boolean density = false;
+                        if (ins instanceof ReferenceInstruction) {
+                            Reference ref = ((ReferenceInstruction) ins).getReference();
+                            if (ref instanceof MethodReference) {
+                                MethodReference mr = (MethodReference) ref;
+                                if (mr.getDefiningClass().equals("Landroid/graphics/Canvas;")
+                                        && mr.getName().equals("setDensity")) {
+                                    density = true;
+                                }
+                                if (mr.getDefiningClass().equals("Landroid/graphics/Canvas;")
+                                        && mr.getName().equals("setHwFeaturesInSwModeEnabled")
+                                        && prevDensity) {
+                                    follows = true;
+                                }
+                            }
+                        }
+                        prevDensity = density;
+                    }
+                }
+            }
+        }
+        System.out.println(
+                "helper=" + helper + " viewRoot=" + viewRoot + " follows=" + follows);
+        if (!helper || !viewRoot || !follows) {
+            System.exit(1);
+        }
+    }
+}
+""".lstrip(),
+                encoding="utf-8",
+            )
+            classes = root / "verify-classes"
+            classes.mkdir()
+            path = f"{dexlib}:{guava}"
+            javac = subprocess.run(
+                ["javac", "-cp", path, "-d", str(classes), str(verify_src)],
+                cwd=root,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(javac.returncode, 0, javac.stderr)
+            verify = subprocess.run(
+                [
+                    "java",
+                    "-cp",
+                    f"{classes}:{path}",
+                    "VerifyOverlay",
+                    *dex_paths,
+                ],
+                cwd=root,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
+            self.assertIn("helper=true viewRoot=true follows=true", verify.stdout)
 
 
 if __name__ == "__main__":

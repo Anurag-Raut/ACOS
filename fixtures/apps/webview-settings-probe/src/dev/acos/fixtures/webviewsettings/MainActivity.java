@@ -79,9 +79,16 @@ public class MainActivity extends Activity {
             root.addView(bad, new LinearLayout.LayoutParams(900, 560));
             setContentView(root);
             final boolean rejectZoom = getIntent().getBooleanExtra("reject_zoom", false);
+            final boolean rejectZoomBuiltin =
+                    getIntent().getBooleanExtra("reject_zoom_builtin", false);
             trigger.setOnClickListener(v -> {
-                if (rejectZoom) {
-                    bad.getSettings().setDisplayZoomControls(true);
+                if (rejectZoomBuiltin) {
+                    bad.getSettings().setBuiltInZoomControls(true);
+                } else if (rejectZoom) {
+                    WebSettings s = bad.getSettings();
+                    s.setDisplayZoomControls(false);
+                    s.setBuiltInZoomControls(true);
+                    s.setDisplayZoomControls(true);
                 } else {
                     bad.getSettings().setMixedContentMode(
                             WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
@@ -103,9 +110,33 @@ public class MainActivity extends Activity {
             setContentView(root);
             try {
                 WebSettings s = wv.getSettings();
+                append("zoom defaults: builtIn=" + s.getBuiltInZoomControls()
+                        + " display=" + s.getDisplayZoomControls());
+                try {
+                    s.setDisplayZoomControls(true);
+                    append("zoom accepted displayWithBuiltInOff: builtIn="
+                            + s.getBuiltInZoomControls()
+                            + " display=" + s.getDisplayZoomControls());
+                } catch (Throwable t) {
+                    append("zoom accept FAILED=" + t);
+                }
+                try {
+                    s.setBuiltInZoomControls(true);
+                    append("reject zoom builtin FAILED");
+                } catch (UnsupportedOperationException e) {
+                    append("reject zoom builtin=" + e.getMessage());
+                }
+                try {
+                    s.setDisplayZoomControls(false);
+                    s.setBuiltInZoomControls(true);
+                    s.setDisplayZoomControls(true);
+                    append("reject zoom display FAILED");
+                } catch (UnsupportedOperationException e) {
+                    append("reject zoom display=" + e.getMessage());
+                }
                 s.setSupportZoom(true);
-                s.setBuiltInZoomControls(true);
                 s.setDisplayZoomControls(false);
+                s.setBuiltInZoomControls(true);
                 append("zoom= supportZoom=" + s.supportZoom()
                         + " builtInZoomControls=" + s.getBuiltInZoomControls()
                         + " displayZoomControls=" + s.getDisplayZoomControls());

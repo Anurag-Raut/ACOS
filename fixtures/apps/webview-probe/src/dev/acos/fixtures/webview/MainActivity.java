@@ -72,6 +72,24 @@ public class MainActivity extends Activity {
             + "while(performance.now()-t<1900){}},0);"
             + "},0);</script></body></html>";
 
+    private static final String PINCH_PAGE =
+            "<!doctype html><html><head><meta charset='utf-8'>"
+            + "<meta name='viewport' content='width=device-width, initial-scale=1, maximum-scale=2'>"
+            + "<title>acos pinch page</title></head>"
+            + "<body style='font:18px sans-serif'><h1 id=h>acos pinch page</h1></body></html>";
+
+    private static final String PINCH_PAGE_B64;
+    static {
+        String b64 = "";
+        try {
+            b64 = android.util.Base64.encodeToString(
+                    PINCH_PAGE.getBytes("UTF-8"), android.util.Base64.NO_WRAP);
+        } catch (Exception e) {
+            b64 = "";
+        }
+        PINCH_PAGE_B64 = b64;
+    }
+
     private static final String SLOW_PAGE_B64;
     static {
         String b64 = "";
@@ -237,6 +255,54 @@ public class MainActivity extends Activity {
      * canvas (no page handler there — the point is the frame pull the guest's
      * own input dispatch and the provider's invalidate set off, not a click).
      */
+    private static android.view.MotionEvent twoPointer(
+            long down, long event, int action, float x0, float y0, float x1, float y1) {
+        android.view.MotionEvent.PointerProperties[] props =
+                new android.view.MotionEvent.PointerProperties[2];
+        for (int i = 0; i < 2; i++) {
+            props[i] = new android.view.MotionEvent.PointerProperties();
+            props[i].id = i;
+            props[i].toolType = android.view.MotionEvent.TOOL_TYPE_FINGER;
+        }
+        android.view.MotionEvent.PointerCoords[] coords =
+                new android.view.MotionEvent.PointerCoords[2];
+        coords[0] = new android.view.MotionEvent.PointerCoords();
+        coords[0].x = x0;
+        coords[0].y = y0;
+        coords[0].pressure = 1f;
+        coords[0].size = 1f;
+        coords[1] = new android.view.MotionEvent.PointerCoords();
+        coords[1].x = x1;
+        coords[1].y = y1;
+        coords[1].pressure = 1f;
+        coords[1].size = 1f;
+        return android.view.MotionEvent.obtain(
+                down, event, action, 2, props, coords, 0, 0, 1f, 1f, 0, 0, 0, 0);
+    }
+
+    private void runPinch(WebView view) {
+        try {
+            long now = android.os.SystemClock.uptimeMillis();
+            float cx = 450f;
+            float cy = 280f;
+            view.dispatchTouchEvent(twoPointer(
+                    now, now, android.view.MotionEvent.ACTION_DOWN, cx - 50, cy, cx + 50, cy));
+            view.dispatchTouchEvent(twoPointer(
+                    now, now + 40, android.view.MotionEvent.ACTION_MOVE, cx - 400, cy, cx + 400, cy));
+            view.dispatchTouchEvent(twoPointer(
+                    now, now + 80, android.view.MotionEvent.ACTION_UP, cx - 400, cy, cx + 400, cy));
+            append("pinch dispatched");
+            view.postDelayed(() -> view.evaluateJavascript(
+                    "(function(){var s=(window.visualViewport?window.visualViewport.scale:1);"
+                            + "return s.toFixed(2)+' clamped='+(s<=2.0001);})()",
+                    value -> append("pinch result scale="
+                            + String.valueOf(value).replace("\"", ""))),
+                    400);
+        } catch (Throwable t) {
+            append("pinch FAILED=" + t);
+        }
+    }
+
     private void touchSlowView() {
         final ProbeWebView view = mSlowView;
         if (view == null) {
@@ -397,6 +463,33 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (getIntent() != null && getIntent().getBooleanExtra("pinch", false)) {
+            LinearLayout pinchRoot = new LinearLayout(this);
+            pinchRoot.setOrientation(LinearLayout.VERTICAL);
+            status = new TextView(this);
+            status.setId(R.id.status);
+            status.setTextSize(11f);
+            pinchRoot.addView(status, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 520));
+            ProbeWebView wv = new ProbeWebView(
+                    this, "P", "data:text/html;base64," + PINCH_PAGE_B64);
+            wv.setId(R.id.webview);
+            WebSettings settings = wv.getSettings();
+            settings.setDisplayZoomControls(false);
+            settings.setBuiltInZoomControls(true);
+            settings.setSupportZoom(true);
+            settings.setUseWideViewPort(true);
+            wv.setWebViewClient(new WebViewClient() {
+                @Override
+                public void onPageFinished(WebView view, String url) {
+                    append("pinch page finished");
+                    view.postDelayed(() -> runPinch(view), 100);
+                }
+            });
+            pinchRoot.addView(wv, new LinearLayout.LayoutParams(900, 560));
+            setContentView(pinchRoot);
+            return;
+        }
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         status = new TextView(this);
