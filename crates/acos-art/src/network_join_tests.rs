@@ -111,6 +111,7 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
         guest_lib_root: "/data/app-lib/extra".to_string(),
         guest_lib_dir: "/data/app-lib/extra".to_string(),
         uid: Some(10192),
+        internet: false,
         kind: SpawnKind::Service,
         service: String::new(),
         activity: String::new(),
@@ -165,4 +166,26 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
         restore_var(&key, value);
     }
     drop(cleanup);
+}
+
+#[test]
+fn offline_netns_isolates_host_loopback_and_keeps_its_own_loopback() {
+    use std::net::TcpListener;
+    use std::process::Command;
+
+    assert!(crate::SANDBOX_FLAGS.contains(&"--unshare-net"));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("host listener");
+    let port = listener.local_addr().expect("addr").port();
+    let probe = format!(
+        "import socket\ns=socket.socket(); s.settimeout(1.0)\nrc=s.connect_ex(('127.0.0.1', {port}))\nl=socket.socket(); l.bind(('127.0.0.1',0)); l.listen(1)\nc=socket.create_connection(('127.0.0.1', l.getsockname()[1]), timeout=1.0)\nprint(rc)"
+    );
+    let out = Command::new("bwrap")
+        .args(["--dev-bind", "/", "/", "--unshare-user", "--unshare-net", "--"])
+        .args(["/usr/bin/python3", "-c", &probe])
+        .output()
+        .expect("run bwrap probe");
+    assert!(out.status.success(), "{out:?}");
+    let rc: i32 = String::from_utf8_lossy(&out.stdout).trim().parse().expect("rc");
+    assert_ne!(rc, 0, "the offline guest reached a Host loopback listener");
+    drop(listener);
 }

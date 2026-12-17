@@ -5,6 +5,8 @@ Generated from `ModuleRegistry::standard()` (ADR-0029). Do not edit this block b
 
 A module is a set of Android system pieces attached to a session. `off` is always available and is not listed under `profiles`; a profile that is listed is an implementation, and a verdict that relies on `stub` or `scripted` says so. `attach` is `at-launch` (only in `acos_launch {services: [...]}`) or `hot` (also on a live session with `acos_services`).
 
+At launch the session also auto-attaches `system.permissions` (`real`) when the APK manifest declares a dangerous permission, `webview` (`real`) when the manifest declares `android.software.webview` or its DEX references `android.webkit.WebView`, and `accessibility` (`real`, `config: {introspection: true}`) when the APK bundles `lib/x86_64/libflutter.so` (Flutter semantics); an explicit `services` spec for that module (including `off`) always wins, and an auto-attached module whose declared system APK is missing is skipped as `off` with the reason added to `auto` so launch still succeeds; an explicit `real` spec with a missing system APK still refuses with `SYSTEM_APK_MISSING`. The launch reply's `modules[]` row carries `auto` with the reason (for example `manifest declares android.permission.CAMERA`), and `off` hardware modules answer Android's no-hardware path through their off nodes.
+
 ## Modules
 
 | module | profiles | attach | security | RAM (MiB) | startup (ms) | summary | provides | controls |
@@ -32,6 +34,7 @@ A module is a set of Android system pieces attached to a session. `off` is alway
 | `system.jobs` | `off`, `scripted` | `hot` | `in-process` | 2 | 5 | scripted JobScheduler and AlarmManager control surface: lists pending jobs/alarms, binds and runs/stops JobService jobs on demand via IJobService/IJobCallback, fires PendingIntent, alarm-clock, and listener alarms on demand with early_by_ms and repeating re-arm; never auto-runs or shifts the guest clock | `jobscheduler`, `alarm` | `status`, `list`, `run`, `stop`, `fire`, `cancel_all`, `events`, `reset` |
 | `system.battery` | `off`, `scripted` | `hot` | `in-process` | 1 | 5 | scripted battery, charging, device-idle and storage-low state with sticky ACTION_BATTERY_CHANGED, transition broadcasts, batteryproperties and batterystats; no real hardware | `batteryproperties`, `batterystats`, broadcast `android.intent.action.BATTERY_CHANGED`, broadcast `android.intent.action.ACTION_POWER_CONNECTED`, broadcast `android.intent.action.ACTION_POWER_DISCONNECTED`, broadcast `android.intent.action.BATTERY_LOW`, broadcast `android.intent.action.BATTERY_OKAY`, broadcast `android.intent.action.DEVICE_STORAGE_LOW`, broadcast `android.intent.action.DEVICE_STORAGE_OK` | `status`, `set`, `reset` |
 | `hw.usb` | `off`, `stub` | `hot` | `in-process` | 1 | 2 | USB host: stub (no USB hardware), empty device list and no configured functions | `usb` | — |
+| `hw.midi` | `off` | `hot` | `in-process` | 1 | 1 | MIDI: off (no MIDI hardware), off node answers empty device lists and null device info | `midi` | — |
 | `system.dropbox` | `off`, `stub` | `hot` | `in-process` | 1 | 2 | DropBox: stub (no system DropBox), no entries and no enabled tags | `dropbox` | — |
 | `hw.nfc` | `off` | `hot` | `in-process` | 1 | 1 | NFC: off (no NFC hardware) | `nfc` | — |
 | `system.wallpaper` | `off` | `hot` | `in-process` | 1 | 1 | wallpaper: off (no wallpaper service; AOSP's DisabledWallpaperManager is the honest manager) | `wallpaper` | — |
@@ -171,15 +174,16 @@ A name a phone publishes that this build does not. Each row says what the app ob
 |---|---|---|---|
 | `vibrator_manager` | `feedback.vibrator` | structured `UNSUPPORTED_ANDROID_API` | no vibrator hardware model; `Vibrator.vibrate()` is a silent no-op today |
 | `vibrator` | `feedback.vibrator` | Android's missing path (`null`) | no vibrator hardware model |
-| `usb` | `hw.usb` | structured `UNSUPPORTED_ANDROID_API` | no USB host/device model |
-| `midi` | `hw.midi` | structured `UNSUPPORTED_ANDROID_API` | no MIDI device model |
+| `usb` | `hw.usb` | Android's no-hardware answer (off node: manager reports no hardware) | no USB host/device model |
+| `midi` | `hw.midi` | Android's no-hardware answer (off node: manager reports no hardware) | no MIDI device model |
 | `launcherapps` | `system.launcherapps` | structured `UNSUPPORTED_ANDROID_API` | no launcher and no launcher-apps service |
 | `usagestats` | `system.usage` | structured `UNSUPPORTED_ANDROID_API` | no usage-stats service (nothing records app usage) |
 | `dropbox` | `system.dropbox` | structured `UNSUPPORTED_ANDROID_API` | no DropBox service |
 | `device_policy` | `system.dpm` | structured `UNSUPPORTED_ANDROID_API` | no device-policy manager (no managed device/profile) |
 | `batterystats` | `system.battery` | structured `UNSUPPORTED_ANDROID_API` | no battery-stats service |
-| `fingerprint` | `hw.biometric` | structured `UNSUPPORTED_ANDROID_API` | no fingerprint/biometric HAL |
-| `auth` | `hw.biometric` | structured `UNSUPPORTED_ANDROID_API` | no biometric authentication service |
+| `batteryproperties` | `system.battery` | Android's no-hardware answer (off node: manager reports no hardware) | no battery hardware |
+| `fingerprint` | `hw.biometric` | Android's no-hardware answer (off node: manager reports no hardware) | no fingerprint/biometric HAL |
+| `auth` | `hw.biometric` | Android's no-hardware answer (off node: manager reports no hardware) | no biometric authentication service |
 | `print` | `system.print` | structured `UNSUPPORTED_ANDROID_API` | no print service |
 | `country_detector` | `geo.country` | structured `UNSUPPORTED_ANDROID_API` | no country detector |
 | `wallpaper` | `system.wallpaper` | Android's missing path (`null`) | no wallpaper service |
@@ -188,7 +192,7 @@ A name a phone publishes that this build does not. Each row says what the app ob
 | `bluetooth` | `hw.bluetooth` | Android's missing path (`null`) | no Bluetooth stack |
 | `bluetooth_manager` | `hw.bluetooth` | Android's missing path (`null`) | no Bluetooth stack |
 | `nfc` | `hw.nfc` | Android's missing path (`null`) | no NFC stack |
-| `media.camera` | `hw.camera` | structured `UNSUPPORTED_ANDROID_API` | no camera attached (module `hw.camera` is off; getCameraIdList returns [], openCamera/connectDevice answers UNSUPPORTED_ANDROID_API) |
+| `media.camera` | `hw.camera` | Android's no-hardware answer (off node: manager reports no hardware) | no camera attached (module `hw.camera` is off; getCameraIdList returns [], openCamera/connectDevice answers UNSUPPORTED_ANDROID_API) |
 | `media_session` | `media.session` | structured `UNSUPPORTED_ANDROID_API` | no media-session service |
 | `media_router` | `media.session` | structured `UNSUPPORTED_ANDROID_API` | no media-router service |
 | `search` | `system.search` | structured `UNSUPPORTED_ANDROID_API` | no search service |

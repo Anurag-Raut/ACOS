@@ -8,11 +8,14 @@ name: tail-detached
 description: >-
   The tail fixture with no module attached: TelephonyManager answers
   SIM_STATE_UNKNOWN/PHONE_TYPE_NONE/lines null, there is no Bluetooth adapter,
-  and BiometricManager reports the missing service. The verdict's module rows say
-  off with the AOSP reason.
+  and BiometricManager reports no hardware through the off node. The verdict's
+  module rows say off with the AOSP reason.
 app: ../fixtures/build/apps/tail-probe.apk
 api_level: 34
 isolation: process
+services:
+  - id: system.permissions
+    profile: off
 display:
   mode: offscreen
   width: 1080
@@ -41,7 +44,7 @@ steps:
   - tap:
       selector: {text: {exact: "Biometric"}}
   - wait_for:
-      selector: {text: {contains: "BIOMETRIC unavailable=UnsupportedOperationException"}}
+      selector: {text: {contains: "BIOMETRIC canAuthenticate=NO_HARDWARE"}}
       timeout_ms: 20000
   - tap:
       selector: {text: {exact: "Vibrator"}}

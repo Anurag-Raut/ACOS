@@ -113,6 +113,8 @@ python3 tools/tests/test-workability.py
 | `tools/bench/render_metrics_md.py` | Renders an accepted report into `results/metrics/vX.Y.Z.md` and updates the trend table and snapshot links in `results/metrics/README.md`. |
 | `tools/bench/acos_bench.py` | Phase benchmark harness (latency, cold, memory, loop1/5/10) merged into reports by the runner. |
 | `tools/bench/benchlib.py` | Shared statistics (`iqr`, `mad`, `trimmed_mean`, `summary`, `mann_whitney_u`, `bootstrap_diff_ci`), host gate and JSON helpers. |
+| `tools/compat/run-app-set.py` | Real-app compatibility report over the manifest `tools/compat/apps.tsv` (inspect → launch → observe → up to 2 taps; report only, exit 0). Result values: `works` (non-empty non-placeholder tree and ≥1 tap OK), `launched` (tree present, no tappable targets), `degraded` (empty/placeholder tree or backend error), `hang`, `unsupported`, `crash`. |
+| `tools/compat/apps.tsv` | Text manifest (name, framework, F-Droid version URL, sha256) of the 9 real F-Droid apps + RefApp control. |
 
 ```bash
 python3 tools/bench/agent_efficiency.py --out .cache/metrics/agent-eff.json

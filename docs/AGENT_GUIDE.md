@@ -955,7 +955,12 @@ acos_service_ctl {"module": "system.jobs", "op": "stop", "args": {"job_id": 6, "
 **`system.battery` (`off` / `scripted`, `hot` attach).** Owns `batteryproperties`,
 `batterystats`, and sticky `ACTION_BATTERY_CHANGED` plus power/battery/storage
 transition broadcasts: `status`, `set {charging?, level?, idle?, storage_low?}`,
-`reset`. Example:
+`reset`. When off, `batteryproperties` is an off node answering AOSP's
+unsupported-property status `-22` (so `BatteryManager` returns `MIN_VALUE`),
+`batterystats` is a tombstone, and AOSP's no-battery sticky
+`ACTION_BATTERY_CHANGED` is published with `present=false` (status/health
+unknown, level 0, scale 100, plugged 0, voltage/temp 0, empty technology,
+`seq=1`). Example:
 `acos_service_ctl {"module": "system.battery", "op": "set", "args": {"charging": true, "level": 80}}`.
 
 **Constraint labels, `force` honesty, and backoff bookkeeping.**
@@ -1179,6 +1184,42 @@ frame), so a `bounds` claim — an assertion's own `bounds` **or**
   (RN `Animated`, a custom `ValueAnimator`, a spinner). It only zeroes Android's
   three framework animation scales. Use `settle: content` for those screens.
 
+**Animated screens: the recipe.**
+
+* **Strict** is the default for every action and the only rule that proves a
+  pixel/full-tree observation. On a screen that animates forever it ends as
+  `TIMEOUT`; the failing step's error `details` name what kept the screen
+  changing — `infinite_animators` (running animator callbacks),
+  `active_view_animations` (views with an active animation) and
+  `changing_regions` (draw regions/views still moving) — and the hint suggests
+  `settle: content` or `animations: off`.
+* **`settle: content`** is the honest rule for a screen whose pixels keep moving
+  while its UI tree is stable (a React Native `Animated` timeline, a shimmer or
+  an indefinite `ProgressBar`). Put it on the action or `launch`/`capture` that
+  needs the stable tree; `wait_for` and `assert_*` accept it explicitly and fall
+  back to it by default. It never backs pixel or `bounds` claims.
+* **`settle: fast`** is for probing only: one fresh sample, immediately. It
+  never backs an assertion and is rejected on `wait_for`/`assert_*`/`capture`.
+* **`animations: off`** zeroes Android's framework animation scales at launch,
+  so framework ripples, `ValueAnimator`/`ObjectAnimator`/`StateListAnimator`
+  and `RenderNodeAnimator` press animations do not delay a functional check. It
+  does not stop app-driven loops (RN `Animated`, custom update-listener
+  animators); those still need `settle: content`. Do not use it when the test is
+  about animation/transition/ripple behaviour.
+* **Target resolution is fresh for selector-based inputs.** Selector taps
+  (including exact-text `tap: {text: ...}`) and `long_press` resolve their point
+  on one fresh fast traversal of the current tree before acting (never the
+  previous step's cached bounds), then apply the post-action settle rule you
+  requested. If that traversal returns `NO_FRESH_TREE` under `settle: strict`
+  or `settle: fast`, the target falls back to the session's bound tree
+  (`resolve_kind: "bound-cache"`); under `settle: content` the error is returned.
+  `type` and `key` inputs have no point selector (keys go to the focused window,
+  text goes through the IME), and a plain `swipe` uses explicit points. The
+  reply's `timing.input` (or input timing) records `resolve_kind`
+  (`fresh-fast` or `bound-cache`), `resolve_ms` and `resolve_age_ms` (age of the
+  resolved tree sample when the input began), alongside `guest_command_ms`,
+  `absorb_ms`, `input_ack_ms` and `settle_estimate_ms`.
+
 **Assertions and `timeout_ms`.** `assert_text`, `assert_visible`,
 `assert_not_visible` and `assert_state` honour `timeout_ms`: with it they poll
 fresh settled observations until the condition holds or the deadline passes;
@@ -1252,14 +1293,25 @@ On a placeholder frame (window exists, app content never mounted) the answer is
 ### Accessibility services and overlays (`accessibility`)
 
 The `accessibility` module is `off` by default and costs nothing then: the app's
-`AccessibilityManager.isEnabled()` is false, so apps send no accessibility events
-and register no interaction connection. Attach it (`real`, `hot`) and **enable**
-a service, which is what the Settings switch does (a `Settings.Secure` write, not
-the consent screen), and the module binds it like `AccessibilityManagerService`:
-the service's `onServiceConnected` runs in the app, and it may live in **any
-installed package**. A service whose package has no process gets one from the
-bind alone (a service process, no activity), so a service in an `extra_apks`
-package reading the app under test is the normal two-package case.
+`AccessibilityManager.isEnabled()` is false (enabled bit 0 of
+`IAccessibilityManager.addClient`'s state word), so apps send no accessibility
+events and register no interaction connection. It is true exactly when an
+accessibility service is enabled (service enabled below or an `accessibility`
+spec with a non-empty `enable` list), when a session explicitly attaches it
+with `config: {introspection: true}`, or on a Flutter app: an APK that bundles
+`lib/x86_64/libflutter.so` auto-attaches `accessibility` (`real`,
+`config: {introspection: true}`) at launch so Flutter's `AccessibilityBridge`
+publishes semantics under UiAutomation-style introspection; the launch reply's
+`modules[]` row carries `auto: "APK bundles lib/x86_64/libflutter.so"` and
+`details` with `enabled: false` (no service is bound). That bit does not change
+`Settings.Secure.ACCESSIBILITY_ENABLED` (still `"0"` by default). Attach the
+module (`real`, `hot`) and **enable** a service, which is what the Settings
+switch does (a `Settings.Secure` write, not the consent screen), and the module
+binds it like `AccessibilityManagerService`: the service's `onServiceConnected`
+runs in the app, and it may live in **any installed package**. A service whose
+package has no process gets one from the bind alone (a service process, no
+activity), so a service in an `extra_apks` package reading the app under test is
+the normal two-package case.
 
 ```
 services: [{id: accessibility, profile: real, config: {enable: []}}]
@@ -1505,6 +1557,8 @@ Rules and lifecycle guarantees:
 | `APP_CRASHED`, `APP_NOT_RESPONDING`, `JAVA_EXCEPTION` | the app crashed or hung | read `error.message` (exception class, message and top stack lines inline), `details.crash` (`exception`, `message`, `stack`, `root_cause`) and `acos_logs` (`live: false` with the persisted logcat and `crash` after death); fix the app. A crash during `wait_for` fails fast as `APP_CRASHED`, never as a timeout |
 | `APK_*`, `AXML_MALFORMED`, `ARSC_MALFORMED`, `DEX_*`, `ELF_MALFORMED`, `NATIVE_*` | the build artifact is broken | rebuild/re-sign/repackage, then `acos inspect` again. Not an app verdict |
 | `UNSUPPORTED_ABI` | the APK ships native code but no `lib/x86_64/` | rebuild with the x86_64 ABI, or run the pure-Java path |
+| `SYSTEM_APK_MISSING` | a `real` service module's declared system app APK (`com.android.permissioncontroller`, `com.android.webview`) is not staged | read `details.module`/`package`/`missing_apk`/`staging`, stage that APK or point the module config/env at a built APK, then relaunch. Refused before any guest starts, never a fake success |
+| `UNSUPPORTED_CONFIGURATION` | `network: real` was requested under the persistent Host Zygote (`ACOS_ART_ZYGOTE=on`) | run without the zygote (unset `ACOS_ART_ZYGOTE` and relaunch): the keeper has no session network profile, so the launch is refused before any guest starts, never run silently offline |
 | `SESSION_NOT_FOUND`, `SESSION_BUSY`, `STALE_REF` | session misuse — or the session **expired**: `details.reason=idle_ttl_expired` means the server destroyed it after `details.idle_ttl_s` seconds of idleness. On the CLI, `details.reason=daemon_not_running` means no `acos serve` is listening at `details.socket` | create/relaunch the session (`acos_launch`, or `acos serve --detach` once and then `acos launch --keep`), serialise mutations on one session, re-observe before using a node; pass a longer `idle_ttl_s` if you intend to park it |
 | `TIMEOUT`, `NO_FRESH_FRAME`, `RESOURCE_LIMIT`, `RAM_GUARD`, `RAM_ABORT` | a deadline or budget was hit | raise the explicit budget, wait for the next frame, reduce concurrency. A timeout is never a pass |
 | `NO_FRESH_FRAME` with `error.class: assertion`, `error.retryable: false` and `error.details.task_finished: true` | the input just delivered removed the app's last window (`input.handled_evidence.source: host_window_removed`); nothing is drawn after that, so the frame-bound read (a `settle: content` input, for example `key: back`) has no frame to bind | do not retry: the app closed itself. Use a `back: {}` step (it binds on the empty window forest, `window-gone`) for the input that finishes the task, or assert that the app finished. The step still fails; only the class, the retry flag and the hint differ from the plain `NO_FRESH_FRAME` row above |
@@ -1570,34 +1624,37 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   that directory is installed, and a library that exists solely under another
   ABI fails later at its own `dlopen` (`UnsatisfiedLinkError`) — an app
   packaging bug, not an ABI gate. A pure-Java APK (no `lib/` at all) launches.
-* **Software GL (GL ES 3.1) is on, and a HARDWARE bitmap in a `View` is still
-  not supported.** The guest ships **ANGLE on SwiftShader's CPU Vulkan ICD**,
-  ON by default (`gles: angle-swiftshader` in `acos doctor` and in
-  `acos_capabilities`; `gles: none` when the image did not install it, in which
-  case every app still launches exactly as before). What that buys you: a real
-  EGL context at `OpenGL ES 3.1` inside the guest, so
-  `Bitmap.wrapHardwareBuffer` + `Bitmap.copy(ARGB_8888)`,
-  `Bitmap.Config.HARDWARE` decodes and GPU readbacks run on the CPU rasteriser
-  (SwiftShader), including the 1080×2400 `AccessibilityService.takeScreenshot`
-  buffer. What it does **not** buy you: drawing a HARDWARE bitmap into an
-  ordinary `View`. ACOS paints windows on a **software** `Surface.lockCanvas`,
-  and the framework refuses that draw exactly as a device with software
-  rendering does —
+* **Software GL (GL ES 3.1) is on; HARDWARE bitmaps draw in views, while
+  app-owned software canvases still throw the stock error.** The guest ships
+  **ANGLE on SwiftShader's CPU Vulkan ICD**, ON by default
+  (`gles: angle-swiftshader` in `acos doctor` and in `acos_capabilities`;
+  `gles: none` when the image did not install it, in which case every app still
+  launches exactly as before). What that buys you: a real EGL context at
+  `OpenGL ES 3.1` inside the guest, so `Bitmap.wrapHardwareBuffer` +
+  `Bitmap.copy(ARGB_8888)`, `Bitmap.Config.HARDWARE` decodes and GPU readbacks
+  run on the CPU rasteriser (SwiftShader), including the 1080×2400
+  `AccessibilityService.takeScreenshot` buffer. ACOS paints windows on a
+  software `Surface.lockCanvas` inside `ViewRootImpl.drawSoftware`, and the
+  framework overlay enables `setHwFeaturesInSwModeEnabled(true)` only on that
+  window canvas (activities, dialogs, popups and app-added windows) while
+  `Bitmap.getNativeInstance()` substitutes a cached `ARGB_8888` CPU copy. So
+  `ImageView`s and `View.onDraw`/`BitmapShader` using a HARDWARE bitmap render
+  their real pixels on ACOS just like on a phone. The stock rule stays intact
+  everywhere else: an app-owned `new Canvas(bitmap)`, a SurfaceView/TextureView
+  surface, or `View.draw(new Canvas(bmp))` still throws
   `IllegalArgumentException: Software rendering doesn't support hardware
-  bitmaps` (`BaseCanvas.throwIfHwBitmapInSwMode`) inside the looper →
-  `LOOPER_THREW`, the process dies. That is the window renderer, not the GL
-  provider, and it is unchanged by this build. Workaround that works today:
-  read the bitmap back to `ARGB_8888` before handing it to a `View` (and
-  `disallowHardwareConfig()` on Glide/Coil, whose default is a HARDWARE
-  bitmap). `ACOS_GUEST_GLES=off` disables software GL; `ACOS_GUEST_GLES=<tag>`
-  selects another staged provider (`mesa-host` is reserved for the GPU track's
-  host-Mesa provider — it is not part of this image, and asking for it when it
-  is not staged is a structured error, never a silent fallback). Software GL
-  costs a process that never touches EGL **nothing**: the provider is a
-  read-only bind and two properties, the driver pages are mapped only when
-  libhwui asks for a context, and its file digests are cached per host next to
-  the provider (`<sysroot>/gles/<tag>/.verified`), re-hashed only when a file's
-  size/mtime/inode moves.
+  bitmaps` (`BaseCanvas.throwIfHwBitmapInSwMode`), exactly as on stock Android;
+  read the bitmap back to `ARGB_8888` before drawing it into your own canvas
+  (and `disallowHardwareConfig()` on Glide/Coil when you do). That window
+  renderer is not the GL provider. `ACOS_GUEST_GLES=off` disables software GL;
+  `ACOS_GUEST_GLES=<tag>` selects another staged provider (`mesa-host` is
+  reserved for the GPU track's host-Mesa provider — it is not part of this
+  image, and asking for it when it is not staged is a structured error, never a
+  silent fallback). Software GL costs a process that never touches EGL
+  **nothing**: the provider is a read-only bind and two properties, the driver
+  pages are mapped only when libhwui asks for a context, and its file digests
+  are cached per host next to the provider (`<sysroot>/gles/<tag>/.verified`),
+  re-hashed only when a file's size/mtime/inode moves.
 * **Screen recording is off the live-view stream.** `acos_record {action: start|stop|status}` /
   `acos session record start|stop|status` records timestamped PNG frames plus
   `manifest.json` under `<session artifacts>/recordings/`, with optional
@@ -1686,7 +1743,7 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   |---|---|---|---|
   | Framework Views (Java/Kotlin native) | supported | supported | The reference path: real ART, real `View` tree, real frames. |
   | React Native | **supported** (real ART via the MCP session tools, since v0.2.0) | **supported** (real ART, since v0.2.0) | Verified end-to-end on a React Native release APK: launch ladder, tree, taps and `acos_verify` pass with `fidelity: art-reference`. The tree is the framework `View` hierarchy the RN host creates, not a JS component tree. |
-  | Flutter | deferred | deferred | Recognised structurally; no driver coverage, so any result is a structural observation, never a Flutter framework verdict. |
+  | Flutter | **supported** (real ART via the MCP session tools, since v0.9.0) | **supported** (real ART, since v0.9.0) | Real Flutter apps render pixels on ART through the legacy gralloc0 shim and AIDL display replies. Flutter semantics text appears in the tree when the app's `AccessibilityBridge` is active (an APK bundling `lib/x86_64/libflutter.so` auto-attaches `accessibility` with `introspection: true`, making `AccessibilityManager.isEnabled()` true); widgets the app does not expose as semantics remain absent from the tree. |
 
 * **`reset` is host-side**: it stops the guest and starts the same APK again in
   a fresh process. `scope: task` preserves app data (`data_cleared:false`);
@@ -1779,10 +1836,44 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
 
 * **Service modules are opt-in and honest.** A session attaches `core` (the
   service table every app needs) plus whatever `services:`/`--service` names.
-  Any name a module does not serve is either a tombstone that answers
+  Launch auto-attaches `system.permissions` (`real`) when the APK manifest
+  declares a dangerous permission, `webview` (`real`) when the manifest
+  declares `android.software.webview` or its DEX references WebView, and
+  `accessibility` (`real`, `config: {introspection: true}`) when the APK
+  bundles `lib/x86_64/libflutter.so` (Flutter semantics); an explicit
+  `services` entry for that module (including `off`) always wins, and an
+  auto-attached module whose system APK is missing is skipped as `off` with
+  the reason added to `auto` in the launch reply's `modules[]` row (an
+  explicit `real` spec still refuses with `SYSTEM_APK_MISSING`). Off
+  hardware modules answer like a stock phone without the hardware (off nodes:
+  no biometric hardware, empty USB/MIDI device lists, no camera); other names
+  a module does not serve are either a tombstone that answers
   `UNSUPPORTED_ANDROID_API` naming the module and the attach call, or Android's
   real missing path (`null`) where AOSP builds working behaviour out of it — see
-  the generated table below. A module at `stub`/`scripted` is a documented
+  [`../MODULES.md`](../MODULES.md). With the `network` module off the session is
+  an airplane-mode device: apps holding `INTERNET` get a private netns with only
+  `lo` up (127.0.0.1/::1, `localhost` and `InetAddress.getLocalHost` work;
+  non-loopback connects fail with `ENETUNREACH` and DNS with
+  `UnknownHostException`; the host's loopback is unreachable), while apps
+  without `INTERNET` get seccomp `EACCES`. Under the opt-in persistent Host
+  Zygote (`ACOS_ART_ZYGOTE=on`), a session requesting `network: real` is refused
+  before any guest starts with `UNSUPPORTED_CONFIGURATION`: `network: real` is
+  not supported under the persistent Host Zygote (`ACOS_ART_ZYGOTE=on`); run
+  without the zygote. An offline session under the `ACOS_ZYGOTE_APP` seam keeps
+  the default deny blob, so an app holding `INTERNET` gets `EACCES` instead of
+  the private netns (the pre-W8 behaviour). With `system.battery` off, `batteryproperties` is an off
+  node answering AOSP's unsupported-property status `-22`
+  (`BatteryManager.getIntProperty`/`getLongProperty` return `MIN_VALUE`),
+  AOSP's no-battery sticky `ACTION_BATTERY_CHANGED` is published with
+  `present=false` (health/status unknown, level 0, scale 100, plugged 0,
+  voltage/temp 0, empty technology, sequence 1), and `batterystats` is a
+  tombstone. WebView zoom:
+  `setSupportZoom`/`setBuiltInZoomControls` are honoured via CDP page-scale
+  pinch; `setDisplayZoomControls(true)` is refused with
+  `UnsupportedOperationException` (no on-screen zoom controls).
+  A `real` module's declared system APK missing from
+  the host refuses launch with `SYSTEM_APK_MISSING` naming the module, package,
+  file and staging command. A module at `stub`/`scripted` is a documented
   stand-in, never a real implementation: `acos_launch` lists the attached
   modules only (`verbose: true` keeps the full catalog), `acos_services` and
   `verdict.json` carry the full `modules` rows with profile and fidelity, while

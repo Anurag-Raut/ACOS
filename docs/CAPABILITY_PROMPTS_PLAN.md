@@ -9,8 +9,8 @@ When a user or agent tests a real Android app (e.g., RefApp) on ACOS with defaul
 
 ## Metric & Honesty Invariants
 
-- **0 ms boot / 0 MiB RAM overhead when `off`:** All optional modules remain `off` by default. Capability prompts only allocate on error/capture paths.
-- **Zero false passes:** Modules are **never** auto-attached. Enabling a module is always an explicit human click in `acos view` or an explicit agent call (`acos_services`), recorded honestly in `modules[]`.
+- **0 ms boot / 0 MiB RAM overhead when `off`:** All optional modules remain `off` by default, except launch auto-attach of `system.permissions` (`real`) when the APK manifest declares a dangerous permission, `webview` (`real`) when the APK needs it, and `accessibility` (`real`, `introspection: true`) for a Flutter APK bundling `lib/x86_64/libflutter.so` (ADR-0029 amendment 2026-12-16). Capability prompts only allocate on error/capture paths.
+- **Zero false passes:** Apart from that launch auto-attach (recorded as `auto` in `modules[]`), prompts never auto-attach a module. Every other enable action is an explicit human click in `acos view` or an explicit agent call (`acos_services`), recorded honestly in `modules[]`; an explicit `off` always wins.
 - **Screenshot & UI-tree purity:** Interactive human popups live strictly in the host `acos view` web UI chrome — never injected into the Android window stack.
 - **No Play Store / browser bloat:** External store links stay honestly captured with a clear notice (`--extra-apk` for multi-app testing).
 

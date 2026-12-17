@@ -508,8 +508,12 @@ optional `settle` argument (`strict` default, `fast` navigation,
   names the guest's reason (`reason`, plus `animating:true` for frame/animator
   reasons) under `bound:"timeout"` — but it still carries the latest tree and
   frame identity, so the agent can use what is on screen (next bullet and
-  §8.6.4). `acos_assert`, `acos verify` assertions and the fast-rule rejection
-  are unchanged: a timeout is never a pass. `acos wait`/`wait_for` remain the
+  §8.6.4). The timeout's error `details` also name what kept the screen
+  changing: `infinite_animators`, `active_view_animations` and
+  `changing_regions` (from the guest's own settle diagnostics), and the hint
+  suggests `settle: content` or `animations: off`. `acos_assert`, `acos verify`
+  assertions and the fast-rule rejection are unchanged: a timeout is never a
+  pass. `acos wait`/`wait_for` remain the
   contract for updates scheduled beyond the horizon (for example a 1000 ms
   `postDelayed`): a settle reply is only the state rendered at that moment,
   never a promise about a later message.
@@ -548,6 +552,29 @@ Every input reply carries a `settle` object (also copied into
 | `frame_ms` | publish → the C1 store the reply's frame is bound to (`null` when none) |
 | `state_changed` | in `fast` mode, the guest's tree-change verdict (`false` after a fallback); `null` in `strict` and `content`, where the host's comparison in `state_changed` on the input result is authoritative (strict: pixel md5 **and** full tree signature changed; content: content signature changed, ignoring animated bounds and pixels) |
 | `bound` | `state-commit` / `quiet-fallback` (fast), `strict-event` (the only strict rule since P12), or `timeout` |
+
+The reply's `timing.input` records the pre-action target resolution:
+
+```json
+"timing": {"input": {"resolve_kind": "fresh-fast", "resolve_ms": 12,
+                     "resolve_age_ms": 3, "guest_command_ms": 48, "absorb_ms": 2}}
+```
+
+| field | meaning |
+|---|---|
+| `resolve_kind` | how the target selector was resolved: `fresh-fast` (one fresh fast traversal for selector taps/long-press in `acos verify` and scenario steps) or `bound-cache` (the bound-tree fallback on `NO_FRESH_TREE` under `settle: strict` or `fast`, and the MCP session selector path resolving against the bound tree) |
+| `resolve_ms` | host time spent resolving the selector to its target point |
+| `resolve_age_ms` | age of the resolution tree sample when the input command began (`null` when unknown) |
+
+These three fields are also copied into the compact reply's `timing` when
+present. Selector taps (including exact-text `tap: {text: ...}`) and
+`long_press` resolve their target on one fresh fast traversal before acting; if
+that traversal returns `NO_FRESH_TREE` under `settle: strict` or `fast` they
+fall back to the session's bound tree (`resolve_kind: "bound-cache"`), while
+under `settle: content` the `NO_FRESH_TREE` error is returned. `type` and `key`
+inputs have no point selector (keys go to the focused window; text goes through
+the IME), and a plain `swipe` uses explicit points. The post-action settle
+still follows the requested mode (`strict`, `content` or `fast`).
 
 An input verb can also return the tree in the same round trip:
 
@@ -808,7 +835,7 @@ Where it is accepted:
 | `acos_assert` | no argument needed: an assertion after a content step evaluates the **content-settled bound tree** (no strict re-traversal, which would only time out) |
 | scenario `assert_screenshot` / `assert_region` (pixel/frame claims) | **never** — a pixel assertion bound only by content settle fails closed, see below |
 | any assertion naming `bounds` (the assertion's or the selector's) | **never** — geometry is not hashed, so a rectangle claim on a content-settled frame is `ASSERTION_FAILED` / `content_settle_geometry`; assert without a rectangle or settle strictly |
-| `wait_for` / `tap` / `type` with `selector.bounds` | allowed: these resolve their selector on a traversal they take themselves (a content input's resolution traversal is proven fresh), not on the bound frame |
+| `wait_for` / `tap` / `type` with `selector.bounds` | allowed: these resolve their selector on a fresh fast traversal they take themselves for every settle mode, not on the bound frame |
 
 Provenance: the step result and every observation it backs records the rule
 that bound it. A content settle reply is

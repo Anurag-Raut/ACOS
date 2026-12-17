@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Compat Calls Probe</string>
+    <string name="probe_authority">dev.acos.fixtures.compatcalls.provider</string>
+    <string name="initial">pending</string>
+</resources>

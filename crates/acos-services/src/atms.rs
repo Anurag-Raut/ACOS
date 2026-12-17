@@ -1457,6 +1457,13 @@ impl AtmsState {
                             adopted_name = cls.clone();
                         }
                         self.ams.register_adopted_activity(token, &pkg, &cls);
+                        adopted_task = self
+                            .ams
+                            .activities
+                            .iter()
+                            .rev()
+                            .find(|a| a.token == token)
+                            .map(|a| a.task_id);
                     }
                 } else if process_tag_of(token) == PRIMARY_PROCESS_TAG {
                     if let Some((class, task_id)) = self.expected_guest_activities.pop_front() {
@@ -2333,6 +2340,245 @@ impl AtmsState {
             .find(|a| a.token == token)
             .map(|a| a.lifecycle)
     }
+    pub fn app_task_ids(&self, package: &str) -> Vec<i32> {
+        if package.is_empty() {
+            return Vec::new();
+        }
+        let mut ids = Vec::new();
+        for task in &self.ams.tasks {
+            let matches = task
+                .activities
+                .iter()
+                .any(|token| self.activity_package(*token).as_deref() == Some(package));
+            if matches && !ids.contains(&task.id) {
+                ids.push(task.id);
+            }
+        }
+        for activity in &self.activities {
+            if !activity.finished
+                && activity.token != FIXTURE_ACTIVITY_TOKEN
+                && self.activity_package(activity.token).as_deref() == Some(package)
+                && !ids.contains(&activity.task_id)
+            {
+                ids.push(activity.task_id);
+            }
+        }
+        ids
+    }
+
+    fn activity_package(&self, token: u64) -> Option<String> {
+        if let Some(entry) = self.ams.activities.iter().rev().find(|a| a.token == token) {
+            if !entry.package.is_empty() {
+                return Some(entry.package.clone());
+            }
+        }
+        if let Some(activity) = self.activities.iter().find(|a| a.token == token) {
+            if let Some(process) = self
+                .processes
+                .iter()
+                .find(|p| p.tag == process_tag_of(token) && !p.package_name.is_empty())
+            {
+                return Some(process.package_name.clone());
+            }
+            if process_tag_of(token) == PRIMARY_PROCESS_TAG {
+                if let Some(package) = &self.primary_package {
+                    return Some(package.clone());
+                }
+            }
+            if activity.activity.is_empty() {
+                return None;
+            }
+        }
+        None
+    }
+
+    fn activity_component(&self, token: u64) -> Option<(String, String)> {
+        if let Some(entry) = self.ams.activities.iter().rev().find(|a| a.token == token) {
+            if !entry.package.is_empty() {
+                return Some((entry.package.clone(), entry.class.clone()));
+            }
+        }
+        let activity = self.activities.iter().find(|a| a.token == token)?;
+        let package = self.activity_package(token)?;
+        Some((package, activity.activity.clone()))
+    }
+
+    fn task_tokens(&self, task_id: i32) -> Vec<u64> {
+        if let Some(task) = self.ams.tasks.iter().find(|t| t.id == task_id) {
+            if !task.activities.is_empty() {
+                return task.activities.clone();
+            }
+        }
+        self.activities
+            .iter()
+            .filter(|a| a.task_id == task_id && !a.finished)
+            .map(|a| a.token)
+            .collect()
+    }
+
+    pub fn remove_task(&mut self, task_id: i32) -> bool {
+        let exists = self.ams.tasks.iter().any(|t| t.id == task_id)
+            || self
+                .activities
+                .iter()
+                .any(|a| a.task_id == task_id && !a.finished);
+        if !exists {
+            return false;
+        }
+        let mut tokens = self.task_tokens(task_id);
+        for activity in &self.activities {
+            if activity.task_id == task_id
+                && !activity.finished
+                && activity.lifecycle != ActivityLifecycle::Destroyed
+                && !tokens.contains(&activity.token)
+            {
+                tokens.push(activity.token);
+            }
+        }
+        let live: Vec<u64> = tokens
+            .into_iter()
+            .filter(|token| {
+                self.activities.iter().any(|a| {
+                    a.token == *token
+                        && !a.finished
+                        && a.lifecycle != ActivityLifecycle::Destroyed
+                })
+            })
+            .collect();
+        for token in live {
+            let _ = self.finish_activity(token, 0, None);
+            let tag = self.activity_tag(token);
+            self.queue_lifecycle(
+                tag,
+                token,
+                ClientTransactionItem::DestroyActivity { finished: true },
+            );
+        }
+        self.ams.tasks.retain(|t| t.id != task_id);
+        self.ams.activities.retain(|a| a.task_id != task_id);
+        for activity in self
+            .activities
+            .iter_mut()
+            .filter(|a| a.task_id == task_id)
+        {
+            activity.finished = true;
+        }
+        true
+    }
+
+    pub fn recent_task_info(&self, task_id: i32) -> Option<Parcelable> {
+        let tokens = self.task_tokens(task_id);
+        let has_task = !tokens.is_empty()
+            || self.ams.tasks.iter().any(|t| t.id == task_id)
+            || self
+                .activities
+                .iter()
+                .any(|a| a.task_id == task_id && !a.finished);
+        if !has_task {
+            return None;
+        }
+        let component_value = |component: &Option<(String, String)>| match component {
+            Some((package, class)) => Parcelable::ordered(
+                "android.content.ComponentName",
+                vec![
+                    Value::Str(Some(package.clone())),
+                    Value::Str(Some(class.clone())),
+                ],
+            ),
+            None => Parcelable::Null,
+        };
+        let root = tokens.first().and_then(|token| self.activity_component(*token));
+        let top = tokens
+            .last()
+            .and_then(|token| self.activity_component(*token))
+            .or_else(|| root.clone());
+        let base_component = component_value(&root);
+        let top_component = component_value(&top);
+        let base_intent = root
+            .as_ref()
+            .map(|(package, class)| crate::ams::IntentFacts::explicit(package, class).to_parcelable())
+            .unwrap_or_else(|| crate::ams::IntentFacts::default().to_parcelable());
+        let live: Vec<&ActivityRecord> = self
+            .activities
+            .iter()
+            .filter(|a| a.task_id == task_id && !a.finished)
+            .collect();
+        let num_activities = if live.is_empty() {
+            tokens.len() as i32
+        } else {
+            live.len() as i32
+        };
+        let is_running = !live.is_empty();
+        let is_focused = live.iter().any(|a| a.resumed);
+        let display_id = live
+            .first()
+            .map(|a| a.display_id)
+            .or_else(|| {
+                self.activities
+                    .iter()
+                    .find(|a| a.task_id == task_id)
+                    .map(|a| a.display_id)
+            })
+            .unwrap_or(0);
+        let last_active = crate::intents::now_ms() as i64;
+        let configuration = crate::client_transaction::process_configuration();
+        Some(Parcelable::ordered(
+            crate::parcelable::RECENT_TASK_INFO_CLASS,
+            vec![
+                Value::Int(task_id),
+                Value::Int(task_id),
+                Value::List(Some(Vec::new())),
+                Value::Parcelable(Parcelable::Null),
+                Value::Parcelable(Parcelable::Null),
+                Value::Parcelable(Parcelable::Null),
+                Value::Int(0),
+                Value::Int(task_id),
+                Value::Int(display_id),
+                Value::Bool(is_running),
+                Value::Parcelable(base_intent),
+                Value::Parcelable(base_component.clone()),
+                Value::Parcelable(top_component),
+                Value::Parcelable(Parcelable::Null),
+                Value::Parcelable(base_component),
+                Value::Int(num_activities),
+                Value::Long(last_active),
+                Value::Parcelable(Parcelable::Null),
+                Value::Bool(true),
+                Value::Int(2),
+                Value::Parcelable(configuration),
+                Value::Binder(None),
+                Value::Int(1),
+                Value::Parcelable(Parcelable::Null),
+                Value::Bool(false),
+                Value::Int(-1),
+                Value::Int(-1),
+                Value::Parcelable(Parcelable::Null),
+                Value::Parcelable(Parcelable::Null),
+                Value::Bool(true),
+                Value::Int(-1),
+                Value::Int(-1),
+                Value::Int(0),
+                Value::List(Some(Vec::new())),
+                Value::Parcelable(Parcelable::Null),
+                Value::Int(-1),
+                Value::Bool(is_focused),
+                Value::Bool(is_focused),
+                Value::Bool(is_focused),
+                Value::Bool(false),
+                Value::Bool(false),
+                Value::Bool(false),
+                Value::Parcelable(Parcelable::Null),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Bool(false),
+                Value::Bool(false),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+            ],
+        ))
+    }
 }
 
 impl Default for AtmsState {
@@ -2356,7 +2602,7 @@ pub enum AtmsInterface {
 pub struct AtmsService {
     interface: AtmsInterface,
     state: Arc<Mutex<AtmsState>>,
-    _wiring: Wiring,
+    wiring: Wiring,
 }
 
 impl AtmsService {
@@ -2370,7 +2616,7 @@ impl AtmsService {
         Self {
             interface,
             state,
-            _wiring: wiring,
+            wiring,
         }
     }
 
@@ -2868,6 +3114,89 @@ fn take_receiver_deliveries(state: &mut AtmsState) -> Vec<crate::host::PendingDe
     deliveries
 }
 
+pub struct AppTaskService {
+    state: Arc<Mutex<AtmsState>>,
+    task_id: i32,
+}
+
+impl AppTaskService {
+    pub fn new(state: Arc<Mutex<AtmsState>>, task_id: i32) -> Self {
+        Self { state, task_id }
+    }
+}
+
+impl ServiceObject for AppTaskService {
+    fn call(
+        &mut self,
+        interface: &str,
+        method: &MethodInfo,
+        _args: &[Value],
+    ) -> Result<CallResult> {
+        Err(ServiceError::UnsupportedAndroidApi {
+            interface: interface.to_string(),
+            code: method.code,
+            method: method.name.clone(),
+        })
+    }
+
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        code: u32,
+        _data: &mut acos_parcel::Parcel,
+        reply: &mut acos_parcel::Parcel,
+    ) -> Result<bool> {
+        if interface != "android.app.IAppTask" {
+            return Ok(false);
+        }
+        match code {
+            1 => {
+                let mut state = self.state.lock().unwrap();
+                if state.remove_task(self.task_id) {
+                    crate::exception::write_no_exception(reply);
+                } else {
+                    crate::exception::write_exception(
+                        reply,
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        &format!("Unable to find task ID {}", self.task_id),
+                    )
+                    .map_err(ServiceError::Parcel)?;
+                }
+                Ok(true)
+            }
+            2 => {
+                let state = self.state.lock().unwrap();
+                match state.recent_task_info(self.task_id) {
+                    Some(info) => {
+                        crate::exception::write_no_exception(reply);
+                        reply.write_int32(1);
+                        parcelable::write_payload(reply, &info)?;
+                    }
+                    None => {
+                        crate::exception::write_exception(
+                            reply,
+                            crate::exception::EX_ILLEGAL_ARGUMENT,
+                            &format!("Unable to find task ID {}", self.task_id),
+                        )
+                        .map_err(ServiceError::Parcel)?;
+                    }
+                }
+                Ok(true)
+            }
+            3 | 4 | 5 => {
+                crate::exception::write_exception(
+                    reply,
+                    crate::exception::EX_UNSUPPORTED_OPERATION,
+                    "IAppTask method is not supported by ACOS",
+                )
+                .map_err(ServiceError::Parcel)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+}
+
 impl ServiceObject for AtmsService {
     fn call(&mut self, interface: &str, method: &MethodInfo, args: &[Value]) -> Result<CallResult> {
         let expected = match self.interface {
@@ -2895,6 +3224,19 @@ impl ServiceObject for AtmsService {
         }
         let mut deliveries = Vec::new();
         let reply = match (self.interface, method.name.as_str()) {
+            (AtmsInterface::ActivityTaskManager, "getAppTasks") => {
+                let package = args.first().and_then(Value::as_str).unwrap_or_default();
+                let task_ids = state.app_task_ids(package);
+                let mut tasks = Vec::with_capacity(task_ids.len());
+                for task_id in task_ids {
+                    let binder = self.wiring.nodes.register(
+                        "android.app.IAppTask",
+                        Box::new(AppTaskService::new(Arc::clone(&self.state), task_id)),
+                    );
+                    tasks.push(Value::Binder(Some(binder)));
+                }
+                vec![Value::List(Some(tasks))]
+            }
             (AtmsInterface::ActivityManager, "checkPermission") => {
                 // `IActivityManager.checkPermission(String permission, int pid,
                 // int uid)`: AOSP's `ActivityManagerService.checkPermission`
@@ -3133,7 +3475,13 @@ impl ServiceObject for AtmsService {
                 )))]
             }
             (AtmsInterface::ActivityTaskManager, "reportAssistContextExtras") => Vec::new(),
-            (AtmsInterface::ClientController, "getDisplayId") => vec![Value::Int(0)],
+            (AtmsInterface::ClientController, "getDisplayId") => {
+                let token = binder_u64(args.first());
+                if token != 0 && !state.activities.iter().any(|a| a.token == token) {
+                    let _ = state.adopt_activity(token);
+                }
+                vec![Value::Int(0)]
+            }
             (AtmsInterface::ClientController, "activityResumed") => {
                 let token = binder_u64(args.first());
                 // The AIDL boolean is `handleSplashScreenExit`, NOT a resumed
@@ -3173,8 +3521,14 @@ impl ServiceObject for AtmsService {
                 Vec::new()
             }
             (AtmsInterface::ClientController, "activityTopResumedStateLost") => Vec::new(),
-            (AtmsInterface::ClientController, "setTaskDescription")
-            | (AtmsInterface::ClientController, "reportSizeConfigurations") => Vec::new(),
+            (AtmsInterface::ClientController, "setTaskDescription") => {
+                let token = binder_u64(args.first());
+                if token != 0 && !state.activities.iter().any(|a| a.token == token) {
+                    let _ = state.adopt_activity(token);
+                }
+                Vec::new()
+            }
+            (AtmsInterface::ClientController, "reportSizeConfigurations") => Vec::new(),
             (AtmsInterface::ClientController, "onBackPressed") => {
                 // ROT7: `onBackPressed(IBinder token,
                 // IRequestFinishCallback callback)` (code 62, one-way). The

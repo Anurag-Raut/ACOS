@@ -62,13 +62,15 @@ LABELS = {
     "m7_tree_fast_ms": ("M7", "M7 UI tree with text (fast)"),
     "teardown_ms": ("GL1", "acos_destroy teardown_ms"),
     "tap_ack_ms": ("tap ack", "tap acknowledgement"),
-    "m3_cold_start_ms": ("M3", "M3 cold start -> first correct screen"),
+    "m3_cold_start_ms": ("M3", "M3 first start on a host (boot image built) -> first correct screen"),
+    "m3_cold_start_cached_boot_ms": ("M3", "M3 cold start, cached persistent boot image -> first correct screen"),
 }
 
 FAST = ("m4_launch_fast_ms", "m6_reset_fast_ms",
         "m8_tap_counter_fast_ms", "m8_tap_form_fast_ms")
 
-ORDER = ["m3_cold_start_ms", "m4_launch_strict_ms", "m4_launch_fast_ms",
+ORDER = ["m3_cold_start_ms", "m3_cold_start_cached_boot_ms",
+         "m4_launch_strict_ms", "m4_launch_fast_ms",
          "m5_screenshot_ms", "m6_reset_strict_ms", "m6_reset_fast_ms",
          "m7_tree_strict_ms", "m7_tree_fast_ms", "m8_tap_counter_strict_ms",
          "m8_tap_counter_fast_ms", "m8_tap_form_strict_ms",

@@ -1,0 +1,137 @@
+version: 1
+name: hw-bitmap-draw
+description: >-
+  HARDWARE bitmaps drawn by views through Bitmap.copy(HARDWARE),
+  BitmapFactory.inPreferredConfig=HARDWARE, ImageDecoder default allocation and
+  a window-path BitmapShader render their real red/blue pixels; drawing a
+  HARDWARE bitmap or BitmapShader on an app-owned Canvas still throws the stock
+  IllegalArgumentException, and 50 repeated window shader draws keep RSS stable.
+app: fixtures/build/apps/hw-bitmap-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+  - screenshot
+animations: off
+expectation: pass
+budgets:
+  memory_mib: 512
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.hwbitmapprobe/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: btn_copy}
+      timeout_ms: 10000
+
+  - tap: {selector: {id: btn_copy}}
+  - wait_for:
+      selector: {id: status, text: {exact: "copy config=HARDWARE"}}
+      timeout_ms: 10000
+  - capture:
+      name: copy-hw
+      format: png
+      fresh: true
+  - assert_region:
+      x: 100
+      y: 500
+      w: 100
+      h: 100
+      hash: "869ed904c16375f570ddac4b544936b94dca27dda7f31eaaab814c09606a2e34"
+  - assert_region:
+      x: 780
+      y: 500
+      w: 100
+      h: 100
+      hash: "32555f5b80e6905a85aa6dd9e5f8676b10efc619bd47939547ed78f7c1375b53"
+
+  - tap: {selector: {id: btn_decode}}
+  - wait_for:
+      selector: {id: status, text: {contains: "decode config=HARDWARE"}}
+      timeout_ms: 10000
+  - capture:
+      name: decode-hw
+      format: png
+      fresh: true
+  - assert_region:
+      x: 100
+      y: 500
+      w: 100
+      h: 100
+      hash: "869ed904c16375f570ddac4b544936b94dca27dda7f31eaaab814c09606a2e34"
+  - assert_region:
+      x: 780
+      y: 500
+      w: 100
+      h: 100
+      hash: "32555f5b80e6905a85aa6dd9e5f8676b10efc619bd47939547ed78f7c1375b53"
+
+  - tap: {selector: {id: btn_decoder}}
+  - wait_for:
+      selector: {id: status, text: {exact: "decoder config=HARDWARE"}}
+      timeout_ms: 10000
+  - capture:
+      name: decoder-hw
+      format: png
+      fresh: true
+  - assert_region:
+      x: 100
+      y: 500
+      w: 100
+      h: 100
+      hash: "869ed904c16375f570ddac4b544936b94dca27dda7f31eaaab814c09606a2e34"
+  - assert_region:
+      x: 780
+      y: 500
+      w: 100
+      h: 100
+      hash: "32555f5b80e6905a85aa6dd9e5f8676b10efc619bd47939547ed78f7c1375b53"
+
+  - tap: {selector: {id: btn_shader}}
+  - wait_for:
+      selector: {id: status, text: {exact: "shader-iae window-ok"}}
+      timeout_ms: 10000
+  - assert_log:
+      tag: AcosHwBitmap
+      patterns:
+        - "^appcanvas iae Software rendering doesn't support hardware bitmaps$"
+        - "^shader iae Software rendering doesn't support hardware bitmaps$"
+        - '^window-shader ok$'
+      timeout_ms: 10000
+  - capture:
+      name: shader-window
+      format: png
+      fresh: true
+  - assert_region:
+      x: 100
+      y: 500
+      w: 100
+      h: 100
+      hash: "869ed904c16375f570ddac4b544936b94dca27dda7f31eaaab814c09606a2e34"
+  - assert_region:
+      x: 780
+      y: 500
+      w: 100
+      h: 100
+      hash: "32555f5b80e6905a85aa6dd9e5f8676b10efc619bd47939547ed78f7c1375b53"
+
+  - tap: {selector: {id: btn_leak}}
+  - assert_log:
+      tag: AcosHwBitmap
+      patterns:
+        - '^leak ok before_kb=\d+ after_kb=\d+ delta_kb=-?\d+ iterations=50$'
+      timeout_ms: 30000
+
+  - assert_no_crash: {}

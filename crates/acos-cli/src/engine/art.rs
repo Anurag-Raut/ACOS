@@ -461,6 +461,8 @@ pub struct ArtSession {
     bound_settle: Option<serde_json::Value>,
     /// P12b: deadline for the tree the next `reset` binds.
     reset_settle_timeout_ms: Option<u64>,
+    last_resolve: Option<ResolveRecord>,
+    cached_sample_at_ms: Option<u64>,
     /// SE2b: the probe sample floor for the *next* tree request. The guest's
     /// fast tree only answers with a sample strictly newer than this, so a
     /// content-settle traversal can never be the sample an earlier traversal
@@ -568,6 +570,16 @@ pub struct InputTiming {
     pub frame_seq_after: u64,
     /// Commands the engine issued itself to settle a refused input.
     pub recovery_polls: u64,
+    pub resolve_kind: Option<&'static str>,
+    pub resolve_ms: Option<u64>,
+    pub resolve_age_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ResolveRecord {
+    kind: &'static str,
+    resolve_ms: u64,
+    sample_at_ms: Option<u64>,
 }
 
 impl InputTiming {
@@ -589,10 +601,15 @@ impl InputTiming {
             "settle_estimate_ms": self.settle_estimate_ms(),
             "frame_seq_before": self.frame_seq_before,
             "frame_seq_after": self.frame_seq_after,
+            "resolve_kind": self.resolve_kind,
+            "resolve_ms": self.resolve_ms,
+            "resolve_age_ms": self.resolve_age_ms,
             "how": "guest_command_ms is the whole tap/key/type_text round trip (guest \
                      delivery + its settle window + C1 capture); input_ack_ms is the guest's \
                      own delivery ack; absorb_ms is host PNG read + tree parse; \
-                     settle_estimate_ms is the remainder",
+                     settle_estimate_ms is the remainder; resolve_kind/resolve_ms/resolve_age_ms \
+                     describe the pre-action target resolution tree and how old its sample was \
+                     when the input began",
         })
     }
 }
@@ -1773,6 +1790,24 @@ pub fn insets_mode_from_env() -> &'static str {
     }
 }
 
+fn services_request_network_real(services: &[serde_json::Value]) -> bool {
+    let mut specs = acos_services::module::ModuleSpec::parse_list(
+        &serde_json::Value::Array(services.to_vec()),
+    )
+    .unwrap_or_default();
+    if specs.is_empty() {
+        if let Ok(raw) = std::env::var("ACOS_ART_SERVICES") {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
+                specs = acos_services::module::ModuleSpec::parse_list(&value).unwrap_or_default();
+            }
+        }
+    }
+    specs.iter().any(|spec| {
+        spec.id == acos_services::modules::network::MODULE_ID
+            && spec.profile == acos_services::module::Profile::Real
+    }) || acos_services::network::spike_override()
+}
+
 impl ArtSession {
     /// Spawn `acos-art launch --apk <apk> --until activity-resumed` in its
     /// interactive mode (`ACOSLAUNCH_INTERACTIVE=1`) and wait for its ready
@@ -2019,6 +2054,21 @@ impl ArtSession {
             Some(id) if !id.is_empty() => id.to_string(),
             _ => format!("verify-{}", std::process::id()),
         };
+        if acos_art::launch::zygote_network_refusal(
+            zygote.as_ref().is_some_and(|start| start.host.enabled()),
+            services_request_network_real(services),
+        ) {
+            return Err(BackendError::Protocol {
+                code: ErrorCode::UnsupportedConfiguration,
+                detail: acos_art::launch::ZYGOTE_NETWORK_REFUSAL_MESSAGE.to_string(),
+                hint: Some(ErrorCode::UnsupportedConfiguration.hint().to_string()),
+                details: Some(serde_json::json!({
+                    "zygote": true,
+                    "network": "real",
+                    "fallback": "run without ACOS_ART_ZYGOTE=on",
+                })),
+            });
+        }
         let insets: &'static str = match acos_services::wms::parse_insets_mode(insets) {
             Some(acos_services::wms::InsetsMode::Carve) => "carve",
             Some(acos_services::wms::InsetsMode::Report) => "report",
@@ -2665,6 +2715,8 @@ impl ArtSession {
             settle_timeout_ms: None,
             bound_settle: None,
             reset_settle_timeout_ms: None,
+            last_resolve: None,
+            cached_sample_at_ms: None,
             closed: false,
             last_teardown: None,
             zygote: match (zygote_prepared, zygote_facts) {
@@ -2989,9 +3041,12 @@ impl ArtSession {
     /// `NO_FRESH_TREE`. No cached tree is used, and no sample is silently reused.
     /// The input itself still binds its own content-settled frame afterwards.
     pub(crate) fn fresh_input_tree(&mut self) -> Result<UiTree, BackendError> {
+        let started = Instant::now();
         let floor = self.last_probe_seq.unwrap_or(0);
+        self.last_resolve = None;
         self.next_min_probe_seq = Some(floor);
         let result = self.request_tree_with("fast", false);
+        let resolve_ms = started.elapsed().as_millis() as u64;
         // The floor is one-shot; never leave it armed for the next request.
         self.next_min_probe_seq = None;
         result?;
@@ -2999,22 +3054,35 @@ impl ArtSession {
             return Err(BackendError::Protocol {
                 code: ErrorCode::NoFreshFrame,
                 detail: format!(
-                    "settle content: the target-resolution traversal returned no `probe_seq`, so \
-                     it cannot be proven newer than the sample at or below {floor}; the target is \
-                     not resolved on an unproven tree"
+                    "target resolution: the fresh fast traversal returned no `probe_seq`, so \
+                     it cannot be proven newer than the sample at or below {floor}; the target \
+                     is not resolved on an unproven tree"
                 ),
                 hint: Some(
-                    "A content-mode input resolves its selector on a provably fresh traversal. \
+                    "An input resolves its selector on a provably fresh traversal. \
                      Re-run on a guest that reports `probe_seq`."
                         .to_string(),
                 ),
                 details: Some(serde_json::json!({
-                    "reason": "content_resolution_unproven",
+                    "reason": "input_resolution_unproven",
                     "min_probe_seq": floor,
                 })),
             });
         }
+        self.last_resolve = Some(ResolveRecord {
+            kind: "fresh-fast",
+            resolve_ms,
+            sample_at_ms: self.cached_sample_at_ms,
+        });
         self.require_cached_tree()
+    }
+
+    pub(crate) fn record_bound_resolution(&mut self, resolve_ms: u64) {
+        self.last_resolve = Some(ResolveRecord {
+            kind: "bound-cache",
+            resolve_ms,
+            sample_at_ms: self.cached_sample_at_ms,
+        });
     }
 
     /// The launched package (empty before the ready line).
@@ -4045,8 +4113,16 @@ impl ArtSession {
         self.last_input_settle = None;
         self.last_capability_prompts.clear();
         let started = Instant::now();
+        let resolve = self.last_resolve.take();
+        let now_ms = now_unix_ms();
         let mut timing = InputTiming {
             frame_seq_before: self.cached.as_ref().map(|frame| frame.seq).unwrap_or(0),
+            resolve_kind: resolve.as_ref().map(|r| r.kind),
+            resolve_ms: resolve.as_ref().map(|r| r.resolve_ms),
+            resolve_age_ms: resolve
+                .as_ref()
+                .and_then(|r| r.sample_at_ms)
+                .map(|at| now_ms.saturating_sub(at)),
             ..InputTiming::default()
         };
         let outcome = self.input_command_inner(request, context, started, &mut timing);
@@ -4473,6 +4549,9 @@ impl ArtSession {
         if reply.get("tree").is_some() {
             if let Some(settle) = reply.get("settle") {
                 self.bound_settle = Some(settle.clone());
+            }
+            if let Some(at_ms) = reply.get("probe_at_ms").and_then(serde_json::Value::as_u64) {
+                self.cached_sample_at_ms = Some(at_ms);
             }
         }
         let Some(tree_value) = reply.get("tree") else {
@@ -6408,6 +6487,10 @@ impl SessionBackend for ArtSession {
         ArtSession::bound_tree(self)
     }
 
+    fn record_bound_resolution(&mut self, resolve_ms: u64) {
+        ArtSession::record_bound_resolution(self, resolve_ms);
+    }
+
     fn attach_input_target(&mut self, target: serde_json::Value) {
         ArtSession::attach_input_target(self, target);
     }
@@ -6799,6 +6882,7 @@ impl SessionBackend for ArtSession {
         if self.settle_mode != "content" {
             self.bound_settle = None;
         }
+        self.last_resolve = None;
         self.input_baseline = self.cached.as_ref().map(input_baseline_from_frame);
         // SYSUI3A: the window stack the action starts from. A tap that closes
         // the window it landed on is only provable against this record: the
@@ -6881,6 +6965,7 @@ impl SessionBackend for ArtSession {
     }
 
     fn tap_text(&mut self, text: &str) -> Result<(), BackendError> {
+        let started = Instant::now();
         let tree = self.require_cached_tree()?;
         let selector = Selector::by_text(text);
         // Input resolution, not evidence resolution: the target is the node the
@@ -6911,6 +6996,7 @@ impl SessionBackend for ArtSession {
             }
         };
         let (x, y) = node.tap_point();
+        self.record_bound_resolution(started.elapsed().as_millis() as u64);
         self.tap_in_window(&node.window, x, y)
     }
 
@@ -7468,6 +7554,12 @@ impl SessionBackend for DeferredArtSession {
 
     fn bound_tree(&self) -> Option<UiTree> {
         self.session.as_ref().and_then(SessionBackend::bound_tree)
+    }
+
+    fn record_bound_resolution(&mut self, resolve_ms: u64) {
+        if let Some(session) = self.session.as_mut() {
+            SessionBackend::record_bound_resolution(session, resolve_ms);
+        }
     }
 
     fn attach_input_target(&mut self, target: serde_json::Value) {

@@ -184,6 +184,9 @@ public final class WebViewChromiumCore {
     private volatile boolean mBlockNetworkLoads;
     private volatile boolean mDomStorageEnabled = true;
     private volatile boolean mDomStorageSet;
+    private volatile boolean mSupportZoom = true;
+    private volatile boolean mBuiltInZoomControls;
+    private volatile boolean mDisplayZoomControls = true;
     private volatile int mTextZoom = 100;
     private volatile String mStandardFontFamily;
     private volatile String mFixedFontFamily;
@@ -471,6 +474,12 @@ public final class WebViewChromiumCore {
         }
         if (mDomStorageSet && !mDomStorageEnabled) {
             applySetting("domStorageEnabled", Boolean.FALSE);
+        }
+        if (!mSupportZoom) {
+            applySetting("supportZoom", Boolean.FALSE);
+        }
+        if (mBuiltInZoomControls) {
+            applySetting("builtInZoomControls", Boolean.TRUE);
         }
         if (mTextZoom != 100) {
             applySetting("textZoom", Integer.valueOf(mTextZoom));
@@ -1041,6 +1050,39 @@ public final class WebViewChromiumCore {
 
     boolean domStorageEnabled() {
         return mDomStorageEnabled;
+    }
+
+    void setSupportZoom(boolean support) {
+        mSupportZoom = support;
+        if (mCreated) {
+            applySetting("supportZoom", Boolean.valueOf(support));
+        }
+    }
+
+    boolean supportZoom() {
+        return mSupportZoom;
+    }
+
+    void setBuiltInZoomControls(boolean enable) {
+        mBuiltInZoomControls = enable;
+        if (mCreated) {
+            applySetting("builtInZoomControls", Boolean.valueOf(enable));
+        }
+    }
+
+    boolean builtInZoomControls() {
+        return mBuiltInZoomControls;
+    }
+
+    void setDisplayZoomControls(boolean display) {
+        mDisplayZoomControls = display;
+        if (mCreated) {
+            applySetting("displayZoomControls", Boolean.valueOf(display));
+        }
+    }
+
+    boolean displayZoomControls() {
+        return mDisplayZoomControls;
     }
 
     void setTextZoom(int zoom) {

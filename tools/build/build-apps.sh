@@ -298,8 +298,8 @@ build_apk native-hostile "$HOSTILE_JNI_WORK:lib"
 # sensor-probe (MODSENS), notif-perm-probe (MODNOTIF5),
 # permissioncontroller + perm-probe (SYSUI1), systemui (SYSUI2),
 # launch-extras-probe (LAUNCHEXTRAS), jobs-probe (JOBS: JobScheduler/AlarmManager).
-for app in counter tree-cap widget-gallery todo-list multi-activity two-activity finish-start form-validation settle-lab \
-           thread-heavy svg-viewbox offscreen-pager looper-wake sensor-probe \
+for app in counter tree-cap widget-gallery todo-list multi-activity two-activity finish-start form-validation settle-lab anim-hw-probe \
+           hw-bitmap-probe thread-heavy svg-viewbox offscreen-pager looper-wake sensor-probe \
            notif-perm-probe permissioncontroller perm-probe systemui \
            launcher settings settings-probe launch-extras-probe jobs-probe crash-button \
            theme-probe theme-config-probe prefs-seed; do
@@ -323,6 +323,7 @@ build_apk intent-probe
 # framework decoded from the ACOS PMS reply. It is the app-visible check that
 # `PackageInfo.writeToParcel`'s String8 arrays are encoded as String8.
 build_apk pms-parcel
+build_apk compat-calls-probe
 # a11y-probe is the ADR-0029 accessibility-module fixture: reads the real
 # AccessibilityManager state (enabled + installed/enabled lists) and sends a
 # real event through IAccessibilityManager.sendAccessibilityEvent.
@@ -411,6 +412,9 @@ build_apk touch-probe
 # https://example.com; the status code (or the exception class) goes into a
 # TextView, plus the ConnectivityManager report.
 build_apk net-check
+build_apk net-loopback-probe
+build_apk net-no-internet-probe
+build_apk battery-off-probe
 
 # --- keystore-probe ----------------------------------------------------------
 build_apk keystore-probe

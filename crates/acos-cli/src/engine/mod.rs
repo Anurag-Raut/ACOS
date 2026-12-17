@@ -471,6 +471,8 @@ pub trait SessionBackend {
         None
     }
 
+    fn record_bound_resolution(&mut self, _resolve_ms: u64) {}
+
     /// REL3E: attach the action's resolved-target/hit-test block to its delivery
     /// record, so a scenario step publishes the same `input.target` an MCP reply
     /// carries.
@@ -1041,42 +1043,36 @@ impl EngineBackend {
     }
 
     /// Resolve a selector to a screen point and the window it belongs to, from
-    /// the current tree.
-    /// SE2b: is the input rule in force the content-stable one?
-    fn input_settle_is_content(&self) -> bool {
+    /// a fresh fast traversal of the current tree.
+    fn resolve_input_tree(&mut self) -> Result<UiTree, BackendError> {
         match self {
-            EngineBackend::Session { session, .. } => session.input_settle_mode() == "content",
-            EngineBackend::Native(_) => false,
+            EngineBackend::Native(_) => unreachable!("native path forwards input"),
+            EngineBackend::Session { session, .. } => {
+                let started = std::time::Instant::now();
+                match session.fresh_input_tree() {
+                    Ok(tree) => Ok(tree),
+                    Err(error)
+                        if session.input_settle_mode() != "content"
+                            && is_no_fresh_tree(&error) =>
+                    {
+                        match session.bound_tree() {
+                            Some(tree) => {
+                                session.record_bound_resolution(
+                                    started.elapsed().as_millis() as u64,
+                                );
+                                Ok(tree)
+                            }
+                            None => session.tree(),
+                        }
+                    }
+                    Err(error) => Err(error),
+                }
+            }
         }
     }
 
     fn point_for(&mut self, selector: &Selector) -> Result<(String, i32, i32), BackendError> {
-        // SE2b: a `settle: content` input never resolves its target with a new
-        // **strict** traversal: on a screen that never goes quiet that waits the
-        // step's whole `settle_timeout_ms` (20 s on the reference screen) before
-        // the input is even injected - a strict wait that can never succeed.
-        //
-        // SE2c: it must not read the cached tree either. The content signature
-        // does not hash `bounds` (a translated view's rect drifts ~1 px per
-        // traversal), so the previous step's tree is not position evidence for
-        // this action: a layout shift between the two steps would aim at a
-        // neighbour. One fresh fast traversal, floored above every sample
-        // already consumed and with no quiet window, is the cheapest honest
-        // answer.
-        let content = match self {
-            EngineBackend::Session { .. } => self.input_settle_is_content(),
-            EngineBackend::Native(_) => false,
-        };
-        let tree = match self {
-            EngineBackend::Session { session, .. } => {
-                if content {
-                    session.fresh_input_tree()?
-                } else {
-                    session.tree()?
-                }
-            }
-            EngineBackend::Native(_) => unreachable!("native path forwards input"),
-        };
+        let tree = self.resolve_input_tree()?;
         let node = match if selector.index.is_some() {
             tree.find_input_candidates(selector).into_iter().next()
         } else {
@@ -1120,15 +1116,6 @@ impl EngineBackend {
         Ok((node.window.clone(), x, y))
     }
 
-    fn tap_node(&mut self, text: &str) -> Result<(), BackendError> {
-        match self {
-            EngineBackend::Native(_) => Err(BackendError::unsupported(
-                "input.tap_text",
-                "the native forwarding path takes selectors, not text",
-            )),
-            EngineBackend::Session { session, .. } => session.tap_text(text),
-        }
-    }
 }
 
 /// LAUNCHEXTRAS: the launch `Intent` a [`LaunchRequest`] declares.
@@ -1354,13 +1341,9 @@ impl Backend for EngineBackend {
                 // Resolve the target first: a selector traversal is not the
                 // action's frame and must not count as the action's progress.
                 enum Target {
-                    Text(String),
+                    Text { tree: UiTree, node: UiNode },
                     Point(String, i32, i32),
                 }
-                // REL3E: the tap's target/hit-test block, built from the tree the
-                // point was resolved against and attached to the action's own
-                // delivery so a verify step publishes the same evidence an MCP
-                // reply carries (`input.target`).
                 let mut tap_target: Option<serde_json::Value> = None;
                 match action {
                     InputAction::Tap { selector, x, y } => {
@@ -1381,12 +1364,35 @@ impl Backend for EngineBackend {
                                 .and_then(|text| text.exact.clone()),
                             caps.tap_text,
                         ) {
-                            Target::Text(text)
+                            let tree = self.resolve_input_tree()?;
+                            let text_selector = Selector::by_text(text.clone());
+                            let node = match tree.find_input_target(&text_selector) {
+                                Some(node) => node.clone(),
+                                None => {
+                                    if let Some(offscreen) =
+                                        tree.find_invisible(&text_selector)
+                                    {
+                                        return Err(BackendError::Failed {
+                                            code: acos_protocol::ErrorCode::ElementOffscreen,
+                                            detail: format!(
+                                                "text {text:?} matches only a node that is not visible to the user (bounds {}, visible_bounds {}); scroll it into view first",
+                                                offscreen.bounds,
+                                                offscreen.visible_bounds
+                                                    .map_or_else(|| "<none>".to_string(), |b| b.to_string())
+                                            ),
+                                        });
+                                    }
+                                    return Err(BackendError::Failed {
+                                        code: acos_protocol::ErrorCode::ElementNotFound,
+                                        detail: format!(
+                                            "no node with text {text:?} in the live ART tree"
+                                        ),
+                                    });
+                                }
+                            };
+                            Target::Text { tree, node }
                         } else {
                             let point = match (x, y) {
-                                // An explicit screen point carries no window
-                                // label: the backend falls back to the first
-                                // window's measured origin.
                                 (Some(x), Some(y)) => (String::new(), *x, *y),
                                 _ => {
                                     let selector = selector.as_ref().ok_or_else(|| {
@@ -1400,45 +1406,40 @@ impl Backend for EngineBackend {
                             };
                             Target::Point(point.0, point.1, point.2)
                         };
-                        // The action starts here; `previous` is the frame before it.
                         let previous = self.current_frame_seq();
                         let selector_json = selector
                             .as_ref()
                             .map(|selector| serde_json::json!({"selector": selector.human()}));
                         tap_target = match (&target, &*self) {
-                            (_, EngineBackend::Session { session, .. }) => {
+                            (Target::Text { tree, node }, EngineBackend::Session { .. }) => {
+                                let (cx, cy) = node.tap_point();
+                                Some(acos_protocol::ui::tap_target_json(
+                                    selector_json.as_ref(),
+                                    Some(node),
+                                    Some(tree),
+                                    cx,
+                                    cy,
+                                ))
+                            }
+                            (Target::Point(_, x, y), EngineBackend::Session { session, .. }) => {
                                 let tree = session.bound_tree();
-                                match &target {
-                                    Target::Text(text) => {
-                                        let node = tree.as_ref().and_then(|tree| {
-                                            tree.find_input_target(&Selector::by_text(text)).cloned()
-                                        });
-                                        node.map(|node| {
-                                            let (cx, cy) = node.tap_point();
-                                            acos_protocol::ui::tap_target_json(
-                                                selector_json.as_ref(),
-                                                Some(&node),
-                                                tree.as_ref(),
-                                                cx,
-                                                cy,
-                                            )
-                                        })
-                                    }
-                                    Target::Point(_window, x, y) => {
-                                        Some(acos_protocol::ui::tap_target_json(
-                                            selector_json.as_ref(),
-                                            None,
-                                            tree.as_ref(),
-                                            *x,
-                                            *y,
-                                        ))
-                                    }
-                                }
+                                Some(acos_protocol::ui::tap_target_json(
+                                    selector_json.as_ref(),
+                                    None,
+                                    tree.as_ref(),
+                                    *x,
+                                    *y,
+                                ))
                             }
                             (_, EngineBackend::Native(_)) => None,
                         };
                         match target {
-                            Target::Text(text) => self.tap_node(&text)?,
+                            Target::Text { node, .. } => {
+                                let (x, y) = node.tap_point();
+                                if let EngineBackend::Session { session, .. } = self {
+                                    session.tap_in_window(&node.window, x, y)?;
+                                }
+                            }
                             Target::Point(window, x, y) => {
                                 if let EngineBackend::Session { session, .. } = self {
                                     session.tap_in_window(&window, x, y)?;
@@ -1786,6 +1787,16 @@ impl Backend for EngineBackend {
     }
 }
 
+/// True when a fresh input traversal found no guest sample newer than the last
+/// one: the screen has not changed since that sample, so the bound tree is current.
+fn is_no_fresh_tree(error: &BackendError) -> bool {
+    matches!(
+        error,
+        BackendError::Protocol { details: Some(details), .. }
+            if details.get("art_code").and_then(serde_json::Value::as_str) == Some("NO_FRESH_TREE")
+    )
+}
+
 /// P12b: a strict settle deadline elapsed during a verifier step.
 ///
 /// The MCP/session path answers a timeout with the latest tree and
@@ -1801,6 +1812,18 @@ fn settle_timeout_error(settle: serde_json::Value, context: &str, frame_seq: u64
         .get("animating")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
+    let infinite_animators = settle
+        .get("infinite_animators")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!([]));
+    let active_view_animations = settle
+        .get("active_view_animations")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!([]));
+    let changing_regions = settle
+        .get("changing_regions")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!([]));
     BackendError::Protocol {
         code: ErrorCode::Timeout,
         detail: format!(
@@ -1809,18 +1832,23 @@ fn settle_timeout_error(settle: serde_json::Value, context: &str, frame_seq: u64
         ),
         hint: Some(
             "settle_timeout_ms changes only the deadline. In verify, a timed-out settle is a \
-             TIMEOUT failure and never a pass. For a screen that animates forever in pixels \
-             (React Native `Animated`, a custom `ValueAnimator`), `animations:off` does not \
-             help: use `settle: content` on the step (content-stable: the UI tree's text, \
-             nodes and state stop changing even while the pixels keep moving). Tree/text \
+             TIMEOUT failure and never a pass. A screen whose pixels keep moving can be read \
+             on its content-stable tree with `settle: content` on the step (the UI tree's \
+             text, nodes and state stop changing even while the pixels keep moving); tree/text \
              assertions and `wait_for` accept it too, and `wait_for`/`assert_*` fall back to it \
-             by default. The latest tree/frame is kept in the step evidence."
+             by default. For framework animations `animations: off` stops the animator scale; it \
+             does not stop app-driven loops (React Native `Animated`, custom update-listener \
+             animators), where `settle: content` is the honest rule. The latest tree/frame is \
+             kept in the step evidence."
                 .to_string(),
         ),
         details: Some(serde_json::json!({
             "settle": settle,
             "reason": reason,
             "animating": animating,
+            "infinite_animators": infinite_animators,
+            "active_view_animations": active_view_animations,
+            "changing_regions": changing_regions,
             "frame_seq": frame_seq,
             "context": context,
         })),
@@ -2954,6 +2982,7 @@ mod engine_tests {
         fresh_top: i32,
         seq: u64,
         settle_mode: &'static str,
+        no_fresh: bool,
         cached: Option<ObservedFrame>,
         calls: Arc<std::sync::Mutex<Vec<String>>>,
     }
@@ -2991,11 +3020,16 @@ mod engine_tests {
 
     impl ContentResolutionSession {
         fn new(settle_mode: &'static str) -> Self {
+            Self::with_no_fresh(settle_mode, false)
+        }
+
+        fn with_no_fresh(settle_mode: &'static str, no_fresh: bool) -> Self {
             let mut session = ContentResolutionSession {
                 cached_top: 368,
                 fresh_top: 568,
                 seq: 0,
                 settle_mode,
+                no_fresh,
                 cached: None,
                 calls: Arc::new(std::sync::Mutex::new(Vec::new())),
             };
@@ -3073,7 +3107,23 @@ mod engine_tests {
 
         fn fresh_input_tree(&mut self) -> Result<UiTree, BackendError> {
             self.record("fresh_input_tree");
+            if self.no_fresh {
+                return Err(BackendError::Protocol {
+                    code: ErrorCode::NoFreshFrame,
+                    detail: "no fresh tree".to_string(),
+                    hint: None,
+                    details: Some(serde_json::json!({"art_code": "NO_FRESH_TREE"})),
+                });
+            }
             Ok(self.publish(self.fresh_top))
+        }
+
+        fn bound_tree(&self) -> Option<UiTree> {
+            self.cached.as_ref().map(|frame| frame.tree.clone())
+        }
+
+        fn record_bound_resolution(&mut self, _resolve_ms: u64) {
+            self.record("record_bound_resolution");
         }
 
         fn input_settle_mode(&self) -> &'static str {
@@ -3096,6 +3146,12 @@ mod engine_tests {
 
         fn tap_in_window(&mut self, window: &str, x: i32, y: i32) -> Result<(), BackendError> {
             self.record(format!("tap_in_window({window},{x},{y})"));
+            self.publish(self.fresh_top);
+            Ok(())
+        }
+
+        fn long_press(&mut self, x: i32, y: i32, duration_ms: u64) -> Result<(), BackendError> {
+            self.record(format!("long_press({x},{y},{duration_ms})"));
             self.publish(self.fresh_top);
             Ok(())
         }
@@ -3134,56 +3190,128 @@ mod engine_tests {
         }
     }
 
-    /// SE2c: a `settle: content` input resolves its target on ONE fresh
-    /// traversal, never on the previous step's cached tree.
-    ///
-    /// The content signature does not hash `bounds` (a translated view's rect
-    /// drifts ~1 px per traversal), so the cached tree is not position evidence
-    /// for the next action: here it says the Increment button is at y 368-494
-    /// while every fresh traversal says 568-694. Before the fix the content path
-    /// read the cached tree and tapped (157, 431), a neighbour 200 px up.
     #[test]
-    fn a_content_input_resolves_its_target_on_a_fresh_traversal() {
-        let session = ContentResolutionSession::new("content");
-        let calls = session.calls();
-        let mut backend = EngineBackend::session(Box::new(session));
+    fn every_input_settle_mode_resolves_its_target_on_a_fresh_traversal() {
         let tap = InputAction::Tap {
             selector: Some(Selector::by_id("inc")),
             x: None,
             y: None,
         };
-        backend.input(&tap).expect("content tap");
-        let log = calls.lock().unwrap().clone();
-        assert!(
-            log.contains(&"fresh_input_tree".to_string()),
-            "a content input must resolve on a fresh traversal: {log:?}"
-        );
-        assert!(
-            log.iter()
-                .filter(|call| *call == "fresh_input_tree" || *call == "tree")
-                .count()
-                == 1,
-            "a content input resolves on exactly one fresh traversal: {log:?}"
-        );
-        assert!(
-            log.iter().any(|call| call == "tap_in_window(,157,631)"),
-            "the tap must land on the fresh bounds (157,631), not the cached (157,431): {log:?}"
-        );
+        let text_tap = InputAction::Tap {
+            selector: Some(Selector::by_text("Increment")),
+            x: None,
+            y: None,
+        };
+        let long_press = InputAction::LongPress {
+            selector: Some(Selector::by_id("inc")),
+            x: None,
+            y: None,
+            duration_ms: 600,
+        };
+        for mode in ["content", "strict", "fast"] {
+            for action in [&tap, &long_press, &text_tap] {
+                let session = ContentResolutionSession::new(mode);
+                let calls = session.calls();
+                let mut backend = EngineBackend::session(Box::new(session));
+                backend.input(action).expect("input");
+                let log = calls.lock().unwrap().clone();
+                assert!(
+                    log.contains(&"fresh_input_tree".to_string()),
+                    "{mode} input must resolve on a fresh traversal: {log:?}"
+                );
+                assert_eq!(
+                    log.iter().filter(|call| *call == "fresh_input_tree").count(),
+                    1,
+                    "{mode} input resolves on exactly one fresh traversal: {log:?}"
+                );
+                assert!(
+                    !log.iter().any(|call| call == "tap_text"),
+                    "{mode} input must not fall back to cached tap_text: {log:?}"
+                );
+                let expected = match action {
+                    InputAction::LongPress { .. } => "long_press(157,631,600)",
+                    _ => "tap_in_window(,157,631)",
+                };
+                assert!(
+                    log.iter().any(|call| call == expected),
+                    "{mode} input must land on the fresh bounds (157,631), not the cached (157,431): {log:?}"
+                );
+            }
+        }
+    }
 
-        // A strict input is unchanged: it keeps its own strict traversal.
-        let session = ContentResolutionSession::new("strict");
-        let calls = session.calls();
-        let mut backend = EngineBackend::session(Box::new(session));
-        backend.input(&tap).expect("strict tap");
-        let log = calls.lock().unwrap().clone();
-        assert!(
-            !log.iter().any(|call| call == "fresh_input_tree"),
-            "a strict input has no fresh-resolution path: {log:?}"
-        );
-        assert!(
-            log.iter().any(|call| call == "tree"),
-            "a strict input resolves on a strict traversal: {log:?}"
-        );
+    #[test]
+    fn no_fresh_tree_uses_bound_tree_for_strict_and_fast_and_errors_for_content() {
+        let tap = InputAction::Tap {
+            selector: Some(Selector::by_id("inc")),
+            x: None,
+            y: None,
+        };
+        let text_tap = InputAction::Tap {
+            selector: Some(Selector::by_text("Increment")),
+            x: None,
+            y: None,
+        };
+        for mode in ["strict", "fast"] {
+            for action in [&tap, &text_tap] {
+                let session = ContentResolutionSession::with_no_fresh(mode, true);
+                let calls = session.calls();
+                let mut backend = EngineBackend::session(Box::new(session));
+                backend.input(action).expect("bound-tree fallback input");
+                let log = calls.lock().unwrap().clone();
+                assert!(
+                    log.iter().filter(|call| *call == "fresh_input_tree").count() == 1,
+                    "{mode} input tries fresh resolution once: {log:?}"
+                );
+                assert!(
+                    !log.contains(&"tree".to_string()),
+                    "{mode} NO_FRESH_TREE fallback must use the bound tree, not a strict re-traversal: {log:?}"
+                );
+                assert!(
+                    log.iter().any(|call| call == "tap_in_window(,157,431)"),
+                    "{mode} fallback taps the bound-tree bounds (157,431): {log:?}"
+                );
+                assert!(
+                    log.iter().any(|call| call == "record_bound_resolution"),
+                    "{mode} fallback records bound-cache resolution evidence: {log:?}"
+                );
+            }
+        }
+        for action in [&tap, &text_tap] {
+            let session = ContentResolutionSession::with_no_fresh("content", true);
+            let calls = session.calls();
+            let mut backend = EngineBackend::session(Box::new(session));
+            let error = backend.input(action).expect_err("content must not use bound fallback");
+            assert!(is_no_fresh_tree(&error), "content error must stay NO_FRESH_TREE: {error:?}");
+            let log = calls.lock().unwrap().clone();
+            assert_eq!(log.iter().filter(|call| *call == "fresh_input_tree").count(), 1);
+            assert!(!log.contains(&"tree".to_string()), "content must not re-traverse: {log:?}");
+            assert!(!log.iter().any(|call| call.starts_with("tap_in_window")));
+            assert!(!log.iter().any(|call| call == "record_bound_resolution"));
+        }
+    }
+
+    #[test]
+    fn strict_timeout_diagnostics_name_animators_views_and_regions() {
+        let settle = serde_json::json!({
+            "mode": "strict",
+            "settled": false,
+            "reason": "animating",
+            "animating": true,
+            "infinite_animators": [{"kind": "value-animator", "label": "ShimmerView"}],
+            "active_view_animations": [{"kind": "view-animation", "label": "Blink"}],
+            "changing_regions": ["[0,0][1080,100]"],
+        });
+        let protocol = settle_timeout_error(settle.clone(), "tap", 42).to_protocol_error();
+        assert_eq!(protocol.code, ErrorCode::Timeout);
+        let details = protocol.details.expect("details");
+        assert_eq!(details["infinite_animators"], settle["infinite_animators"]);
+        assert_eq!(details["active_view_animations"], settle["active_view_animations"]);
+        assert_eq!(details["changing_regions"], settle["changing_regions"]);
+        assert_eq!(details["frame_seq"], 42);
+        let hint = protocol.hint;
+        assert!(hint.contains("settle: content"), "{hint}");
+        assert!(hint.contains("animations: off"), "{hint}");
     }
 
     #[test]

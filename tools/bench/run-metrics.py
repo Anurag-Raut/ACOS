@@ -544,6 +544,16 @@ def run_ab_tier(args, acos, baseline_acos, binaries, artifacts):
     }
 
 
+def report_phases(args, tier):
+    selected = ([p.strip() for p in (args.phases or "").split(",") if p.strip()]
+                if getattr(args, "phases", None) else [])
+    if selected:
+        return selected
+    if tier == "ab":
+        return ["ab"]
+    return list(tier_config(args, tier)["phases"])
+
+
 def make_report(args, tier, binaries, acoses, metrics, host_gate, provenance,
                 workload, errors, extra):
     report = {
@@ -553,6 +563,7 @@ def make_report(args, tier, binaries, acoses, metrics, host_gate, provenance,
         "branch": git_value("rev-parse", "--abbrev-ref", "HEAD"),
         "utc": benchlib.utc_now(),
         "tier": tier,
+        "phases": report_phases(args, tier),
         "host_gate": host_gate,
         "provenance": provenance,
         "workload_sha256": workload,
@@ -656,6 +667,11 @@ def publication_refusal(report, args, kind):
     if kind == "accept-baseline":
         if report.get("tier") != "release" and not args.allow_partial_baseline:
             return "accept-baseline refused: tier %s is not release" % report.get("tier")
+        if getattr(args, "phases", None) and not getattr(
+                args, "allow_partial_baseline", False):
+            return ("accept-baseline refused: --phases selects a partial run "
+                    "(phases=%s); pass --allow-partial-baseline to accept it"
+                    % ",".join(report.get("phases") or []))
     if kind == "emit-release":
         if report.get("tier") != "release":
             return "emit-release refused: tier %s is not release" % report.get("tier")
@@ -689,6 +705,7 @@ def main(argv=None):
     parser.add_argument("--fast-reps", type=int)
     parser.add_argument("--cold-reps", type=int)
     parser.add_argument("--loops", type=int)
+    parser.add_argument("--phases", help="comma-separated bench phases (e.g. cold,memory)")
     parser.add_argument("--m11-rounds", type=int, default=3)
     parser.add_argument("--m11-concurrency", type=int, default=10)
     parser.add_argument("--ab-pairs", type=int, default=3)
@@ -793,86 +810,94 @@ def main(argv=None):
             report.setdefault("comparison_summary", {}).setdefault("inconclusive", []).append(
                 "ABBA requires >= %d pairs" % benchlib.MIN_AB_PAIRS)
     else:
+        selected_phases = ([p.strip() for p in args.phases.split(",") if p.strip()]
+                           if getattr(args, "phases", None) else None)
         if args.tier == "pr":
             config = tier_config(args, "pr")
+            if selected_phases:
+                config["phases"] = selected_phases
             merged, bench_errors = run_bench_tier("pr", config, args, acos, base_artifacts)
             errors.extend(bench_errors)
             metrics.update(copy_bench_metrics(merged))
             extra["noisy_phases"] = merged.get("noisy_phases") or []
-            agent_rc, agent_doc = run_agent_efficiency(base_artifacts, acos, acos_mcp)
-            metrics.update(copy_agent_metrics({}, agent_doc))
-            extra["agent_efficiency"] = {
-                "ok": agent_doc.get("ok"),
-                "hard_ok": agent_doc.get("hard_ok"),
-                "overall_verdict": agent_doc.get("overall_verdict"),
-                "failures": agent_doc.get("failures") or [],
-                "errors": agent_doc.get("errors") or [],
-                "binary_sha256": agent_doc.get("binary_sha256"),
-                "mcp_binary_sha256": agent_doc.get("mcp_binary_sha256"),
-            }
-            if agent_rc != 0 and agent_doc.get("errors"):
-                errors.extend("agent_efficiency: %s" % e for e in agent_doc["errors"])
+            if not selected_phases:
+                agent_rc, agent_doc = run_agent_efficiency(base_artifacts, acos, acos_mcp)
+                metrics.update(copy_agent_metrics({}, agent_doc))
+                extra["agent_efficiency"] = {
+                    "ok": agent_doc.get("ok"),
+                    "hard_ok": agent_doc.get("hard_ok"),
+                    "overall_verdict": agent_doc.get("overall_verdict"),
+                    "failures": agent_doc.get("failures") or [],
+                    "errors": agent_doc.get("errors") or [],
+                    "binary_sha256": agent_doc.get("binary_sha256"),
+                    "mcp_binary_sha256": agent_doc.get("mcp_binary_sha256"),
+                }
+                if agent_rc != 0 and agent_doc.get("errors"):
+                    errors.extend("agent_efficiency: %s" % e for e in agent_doc["errors"])
             report = make_report(args, "pr", acos, acoses, metrics, host_gate,
                                  provenance, workload, errors, extra)
         else:
             config = tier_config(args, "release")
+            if selected_phases:
+                config["phases"] = selected_phases
             merged, bench_errors = run_bench_tier("release", config, args, acos, base_artifacts)
             errors.extend(bench_errors)
             metrics.update(copy_bench_metrics(merged))
             extra["noisy_phases"] = merged.get("noisy_phases") or []
-            agent_rc, agent_doc = run_agent_efficiency(base_artifacts, acos, acos_mcp)
-            metrics.update(copy_agent_metrics({}, agent_doc))
-            extra["agent_efficiency"] = {
-                "ok": agent_doc.get("ok"),
-                "hard_ok": agent_doc.get("hard_ok"),
-                "overall_verdict": agent_doc.get("overall_verdict"),
-                "failures": agent_doc.get("failures") or [],
-                "errors": agent_doc.get("errors") or [],
-                "binary_sha256": agent_doc.get("binary_sha256"),
-                "mcp_binary_sha256": agent_doc.get("mcp_binary_sha256"),
-            }
-            if agent_rc != 0 and agent_doc.get("errors"):
-                errors.extend("agent_efficiency: %s" % e for e in agent_doc["errors"])
-            suite_rc, suite_doc = run_suite(base_artifacts, acos, acos_art,
-                                            args.m11_rounds, args.m11_concurrency)
-            if suite_rc != 0:
-                errors.append("run-suite.sh exited %d" % suite_rc)
-            m11_block = suite_metric_block(suite_doc)
-            metrics["m11_tasks_per_gib_min"] = enrich_metric("m11_tasks_per_gib_min", m11_block)
-            for key, block in binary_metric_blocks(acoses).items():
-                metrics[key] = enrich_metric(key, block)
-            m11 = suite_doc.get("m11") or {}
-            summary = suite_doc.get("summary") or {}
-            m11_extract = {
-                "m11_tasks_per_gib_min": m11.get("m11_tasks_per_gib_min"),
-                "m11_median": m11.get("m11_median"),
-                "round_m11": m11.get("round_m11"),
-                "rounds": m11.get("rounds"),
-                "round_spread_pct": m11.get("round_spread_pct"),
-                "n_concurrent": m11.get("n_concurrent"),
-                "gate_eligible": m11.get("gate_eligible"),
-                "gate_eligible_reason": m11.get("gate_eligible_reason"),
-                "false_pass_count": m11.get("false_pass_count"),
-                "required_tasks_per_gib_min": m11.get("required_tasks_per_gib_min"),
-                "verdict_vs_bar": m11.get("verdict_vs_bar"),
-                "scope_check": m11.get("scope_check"),
-                "workload_sha256": suite_doc.get("workload_sha256"),
-            }
-            expressible = summary.get("tasks_expressible")
-            verified = summary.get("verified_tasks")
-            extra["m11"] = m11_extract
-            extra["correctness"] = {
-                "ok": bool(summary.get("task_ok_count") == expressible
-                           and not summary.get("false_pass_count")),
-                "false_pass_count": summary.get("false_pass_count"),
-                "false_fail_count": summary.get("false_fail_count"),
-                "verified_tasks": verified,
-                "tasks_expressible": expressible,
-                "verified_rate": (verified / expressible) if expressible and verified is not None else None,
-                "task_ok_count": summary.get("task_ok_count"),
-            }
-            if suite_doc.get("workload_sha256"):
-                workload = suite_doc["workload_sha256"]
+            if not selected_phases:
+                agent_rc, agent_doc = run_agent_efficiency(base_artifacts, acos, acos_mcp)
+                metrics.update(copy_agent_metrics({}, agent_doc))
+                extra["agent_efficiency"] = {
+                    "ok": agent_doc.get("ok"),
+                    "hard_ok": agent_doc.get("hard_ok"),
+                    "overall_verdict": agent_doc.get("overall_verdict"),
+                    "failures": agent_doc.get("failures") or [],
+                    "errors": agent_doc.get("errors") or [],
+                    "binary_sha256": agent_doc.get("binary_sha256"),
+                    "mcp_binary_sha256": agent_doc.get("mcp_binary_sha256"),
+                }
+                if agent_rc != 0 and agent_doc.get("errors"):
+                    errors.extend("agent_efficiency: %s" % e for e in agent_doc["errors"])
+                suite_rc, suite_doc = run_suite(base_artifacts, acos, acos_art,
+                                                args.m11_rounds, args.m11_concurrency)
+                if suite_rc != 0:
+                    errors.append("run-suite.sh exited %d" % suite_rc)
+                m11_block = suite_metric_block(suite_doc)
+                metrics["m11_tasks_per_gib_min"] = enrich_metric("m11_tasks_per_gib_min", m11_block)
+                for key, block in binary_metric_blocks(acoses).items():
+                    metrics[key] = enrich_metric(key, block)
+                m11 = suite_doc.get("m11") or {}
+                summary = suite_doc.get("summary") or {}
+                m11_extract = {
+                    "m11_tasks_per_gib_min": m11.get("m11_tasks_per_gib_min"),
+                    "m11_median": m11.get("m11_median"),
+                    "round_m11": m11.get("round_m11"),
+                    "rounds": m11.get("rounds"),
+                    "round_spread_pct": m11.get("round_spread_pct"),
+                    "n_concurrent": m11.get("n_concurrent"),
+                    "gate_eligible": m11.get("gate_eligible"),
+                    "gate_eligible_reason": m11.get("gate_eligible_reason"),
+                    "false_pass_count": m11.get("false_pass_count"),
+                    "required_tasks_per_gib_min": m11.get("required_tasks_per_gib_min"),
+                    "verdict_vs_bar": m11.get("verdict_vs_bar"),
+                    "scope_check": m11.get("scope_check"),
+                    "workload_sha256": suite_doc.get("workload_sha256"),
+                }
+                expressible = summary.get("tasks_expressible")
+                verified = summary.get("verified_tasks")
+                extra["m11"] = m11_extract
+                extra["correctness"] = {
+                    "ok": bool(summary.get("task_ok_count") == expressible
+                               and not summary.get("false_pass_count")),
+                    "false_pass_count": summary.get("false_pass_count"),
+                    "false_fail_count": summary.get("false_fail_count"),
+                    "verified_tasks": verified,
+                    "tasks_expressible": expressible,
+                    "verified_rate": (verified / expressible) if expressible and verified is not None else None,
+                    "task_ok_count": summary.get("task_ok_count"),
+                }
+                if suite_doc.get("workload_sha256"):
+                    workload = suite_doc["workload_sha256"]
             report = make_report(args, "release", acos, acoses, metrics, host_gate,
                                  provenance, workload, errors, extra)
             if metrics.get("m11_tasks_per_gib_min", {}).get("hard_ok") is False:
