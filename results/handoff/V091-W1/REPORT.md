@@ -155,3 +155,58 @@ numeric pixel evidence.
   `scenarios/negative/webview-late-load-wrong.yaml`,
   `tools/compat/run-app-set.py`, `tools/compat/test_run_app_set.py`, and this
   report section.
+
+## Review fix B
+
+Branch `v091/fix-b` from `origin/release/0.9.1` (`b4577c649`).
+
+| Item | Result | Evidence |
+|---|---|---|
+| 1 viewport race/bounded retries | Fixed | pending cleared under apply lock; retries capped at 8 then structured `FRAME_FAILED`; unit tests |
+| 2 `file://` isolation | Fixed | global flag removed; broker gates all resource types and fails closed; asset/res honest; fetch shim; heavy test |
+| 3 `closeWindow` scoping | Fixed | closes only calling session's popups; two-session heavy test |
+| 4 cookie controls scope + Network enabling | Verified/fixed | `Network.setCookieControls` is per target/context, not browser-global, when `Network.enable` ran; `Network.enable` only on setting change; two-session test |
+| 5 cookie parsing/generation | Fixed | HTTP-date `Expires`, `Max-Age` wins, expired `hasCookies`, IPv6 port strip, `NO_VIEW` on stale generation; unit + heavy tests |
+| 6 mixed content | Fixed | loopback IPv4/IPv6/localhost trustworthy; rules use requesting frame URL; `Document` covered while restricting doc exists; heavy loopback test |
+| 7 adoption cleanup | Fixed | rollback pending popup, detach on error, atomic replace, no premature `closed`; heavy popup tests |
+| 8 visibility honesty | Fixed | no-op retained; reply reports `engineApplied:false`, `engineVisibility:"unchanged"`; docs limitation |
+| 9 popup restore | Fixed | false→true restores `window.open` on current document; heavy test |
+| WebView suite | **90 passed, 0 failed, 0 ignored** | 18 suites with `ACOS_WEBVIEW_TEST=1` |
+| WebView scenarios | **31/31 OK** | 16 positive pass; 15 negative expected (`ASSERTION_FAILED` 12, `APP_CRASHED` 3) |
+| Joplin repro | **pass** | tree `node_count=38`; screenshot 1080x2400, md5 `4cf128580547292093fb994adb1ac3d1`; note body/full page checked by eye |
+| CLI tests | **574 passed, 0 failed** | `ACOS_ALLOW_ART_SKIP=1 cargo test -p acos-cli`, 38 suites, 30 pre-existing ignored |
+| MCP docs/guide/args + modules doc | **pass** | docs 1, documentation_args 4, guide 14; modules_doc 2/2 |
+| Layout | **pass** | `tools/verify/check-layout.sh` ok |
+
+### Implementation notes
+
+- **Viewport (1):** `ViewportState` holds current viewport + apply lock; `apply_pending_viewport_state` swaps `pending=false` under the lock before reading, `set`/`mark_pending` re-arm, transient errors retry up to `MAX_VIEWPORT_RETRIES = 8` then return `FRAME_FAILED`; `fair.rs` carries `Attempt::Failed { code, message }`.
+- **`file://` (2):** removed `--allow-file-access-from-files` from `sandbox.rs`. Broker pre-denies `android_res`, non-asset files when `allowFileAccess=false`, non-main/non-Script file subresources when `allowFileAccessFromFileURLs=false`, and asset subresources unless explicitly `Some(true)`; post-checks fulfill headers similarly; any non-fulfill `file://`/`content://` answer fails closed with `ERR_ACCESS_DENIED` (never `continue_request`). `android_asset` main docs and `Script` follow stock; `android_res` is refused honestly with `ERR_ACCESS_DENIED`. Since the pinned engine's native `fetch()` on a `file://` page requires the removed global flag, a new-document shim transports file-scheme `fetch()` over XHR; the same broker policy intercepts every request. The legacy provider path infers normal-file access from `access-control-allow-origin: *` and denies asset subresources unless explicit `true`. Heavy test covers iframe/img/fetch/XHR denial, `allowFileAccess=false`, fail-closed `file:///etc/hosts`, `android_res`, and allowed file fetch/XHR.
+- **`closeWindow` (3):** `view.closeWindow` checks the target belongs to the calling session's popups map, else `NO_VIEW`; two-session test confirms refusal and owner adoption still works.
+- **Cookies (4/5):** measured on the real engine that `Network.setCookieControls` is per target/context isolated when `Network.enable` has been called on that target; without `Network.enable` it has no effect and `Network.disable` clears it. Broker calls `Network.enable` once per view only when a network/cookie setting changes and sets cookie controls only on change. Added RFC 1123/850/asctime HTTP-date parser, `Max-Age` precedence over `Expires`, expiry filtering in `hasCookies`, bracketed IPv6 port stripping/domain normalization, and structured `NO_VIEW` on engine-generation mismatch.
+- **Mixed content (6):** `is_trustworthy_url` parses IPv4/IPv6 loopback and `localhost`/`.localhost`; restriction applies only when the requesting frame URL is `https://`/`wss://`; `frameNavigated`/`frameDetached` maintain per-frame URLs and dynamically enable mixed Fetch patterns (including `Document`) only while a restricting document exists; top-level navigation is never a mixed-content block. Existing heavy test name `mixed_content_mode_blocks_insecure_subresources` kept (so opt-out list stays valid) and now asserts loopback HTTP page loads LAN HTTP image/script in modes 0/1/2/default.
+- **Adoption/visibility/popups (7–9):** `create_view_from_target` rolls back pending popup, detaches child session on init error, inserts new view atomically and closes old via `old.close()` without pre-setting `closed`, updating `open_views` only on success. `view.setVisibility` remains a no-op and returns `requestedVisible`, `requestedWindowVisible`, `engineApplied:false`, `engineVisibility:"unchanged"`; docs state `document.visibilityState` never changes and timers are not throttled. Popup unblock restores saved `window.open` via `Runtime.evaluate` on the current document and re-blocks correctly.
+
+### Provider wire-contract coordination (Fix C)
+
+- `view.settings` already accepts optional booleans `allowFileAccess` and `allowFileAccessFromFileURLs`; no new wire op/schema change is required. Provider `ensureCreated()` should send both via `applySetting` (or the settings batch) and `setAllowFileAccess` / `setAllowFileAccessFromFileURLs` should call `applySetting` when `mCreated`, so the broker enforces exact per-view policy including asset subresources. Current provider does not send them, so broker uses the documented legacy fallback.
+- Heavy test names in new `crates/acos-webview/tests/wv_fix_b.rs` need adding to `tools/verify/test-prereq-optouts.txt` by the lead (outside this brief's file set): `cookie_controls_are_isolated_per_session`, `file_iframe_img_and_android_res_are_refused_and_continue_fails_closed`, `close_window_refuses_another_sessions_popup_target`, `cookie_ops_after_engine_restart_return_no_view`, `popup_toggle_restores_window_open_and_visibility_reply_is_honest`, `loopback_http_page_is_not_mixed_content_blocked`.
+
+### Commands run
+
+- Isolated env: `ACOS_SESSION_SOCKET=/run/user/1000/acos/fixb-session.sock ACOS_WEBVIEW_BROKER_SOCKET=/run/user/1000/acos-wv/fixb.sock ACOS_WEBVIEW_BIN=$PWD/.cache/target/debug/acos-webview ACOS_WEBVIEW_PROVIDER_APK=$PWD/fixtures/build/apps/webview-provider.apk ACOS_ART_BIN=$PWD/.cache/target/debug/acos-art ACOS_HOME=$PWD`.
+- `ACOS_WEBVIEW_TEST=1 ACOS_WEBVIEW_CACHE=$PWD/.cache/webview cargo test -p acos-webview` — 18 suites, 90 passed, 0 failed, 0 ignored; `wv_fix_b` 6/6, `wv_provider` 7/7, `wv_settings` 8/8.
+- `ACOS_ALLOW_ART_SKIP=1 cargo test -p acos-cli` — 38 suites, 574 passed, 0 failed, 30 ignored.
+- Scenarios via `tools/art-runtime/run-exclusive.sh --task fixb-scen-{pos,neg} -- tools/guard/guarded.sh --mem 12G --time 580 -- python3 ...`: each scenario ran `acos verify <yaml> --engine art --artifacts .cache/fixb-scenarios/<name> --overwrite --json`. Positives 16/16 pass; negatives 15/15 expected failures (`ASSERTION_FAILED` 12, `APP_CRASHED` 3).
+- Joplin repro under `run-exclusive.sh --task fixb-joplin -- tools/guard/guarded.sh --mem 12G --time 580 -- bash /tmp/opencode/run_joplin.sh` (adapted from `/home/Qui/Projects/acos/.cache/wt-rel91/.cache/joplin-lead/run.sh`, artifacts in `.cache/fixb-joplin/`): launch/tap/observe all `ok=true`, tree `node_count=38` with `Welcome to Joplin!` and body; `.cache/fixb-joplin/b.png` inspected by eye (full note heading, body, links, device image).
+- `cargo test -p acos-mcp --test docs --test guide --test documentation_args` — docs 1, documentation_args 4, guide 14, all pass.
+- `cargo test -p acos-services --test modules_doc` — 2/2 pass.
+- `tools/verify/check-layout.sh` — ok.
+
+### Changed files
+
+- `crates/acos-webview/src/view.rs`, `server.rs`, `broker.rs`, `sandbox.rs`, `fair.rs`
+- `crates/acos-webview/tests/wv_fix_b.rs` (new, 6 heavy tests), `tests/wv_provider.rs`
+- `docs/AGENT_GUIDE.md`, `docs/internals/decisions.md`
+- `results/handoff/V091-W1/REPORT.md`
+- Raw scenario/Joplin artifacts and `.cache/target` remain local, not committed.

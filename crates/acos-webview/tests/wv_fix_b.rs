@@ -1,0 +1,757 @@
+mod common;
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use acos_webview::gate::{BrokerSource, Gate, GateConfig};
+use acos_webview::{serve_shared, Broker, BrokerConfig, EngineCache, SharedConfig};
+use common::WireGuest;
+use serde_json::{json, Value};
+
+fn engine_test_enabled() -> bool {
+    std::env::var("ACOS_WEBVIEW_TEST").as_deref() == Ok("1")
+}
+
+fn scratch(tag: &str) -> PathBuf {
+    let base = std::env::var_os("ACOS_VIEW_TEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("acos-wvfixb-{}", std::process::id())));
+    let dir = base.join(format!("b{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch");
+    dir
+}
+
+fn gate(dir: &Path, broker_socket: &Path, bin: &Path) -> Gate {
+    Gate::start(GateConfig {
+        session_dir: dir.join("s"),
+        session_id: "wv-fixb".to_string(),
+        broker_socket: broker_socket.to_path_buf(),
+        broker: BrokerSource::Binary(bin.to_path_buf()),
+        engine_cache: std::env::var_os("ACOS_WEBVIEW_CACHE").map(PathBuf::from),
+        idle_shutdown: Some(Duration::from_secs(10)),
+        log: Some(dir.join("broker.log")),
+        spawn_wait: acos_webview::gate::SPAWN_WAIT,
+    })
+    .expect("start gate")
+}
+
+fn setup(tag: &str) -> (PathBuf, Gate, WireGuest) {
+    let root = scratch(tag);
+    let broker_socket = root.join("run").join("broker.sock");
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_acos-webview"));
+    let g = gate(&root, &broker_socket, &bin);
+    let guest = WireGuest::connect(g.socket());
+    guest.hello();
+    guest
+        .call(
+            "view.create",
+            json!({"view": 1, "width": 1080, "height": 2400, "density": 2.625}),
+        )
+        .expect("view.create");
+    (root, g, guest)
+}
+
+fn teardown(root: PathBuf, guest: WireGuest, g: Gate) {
+    guest.close();
+    drop(g);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn eval_view(guest: &WireGuest, view: i64, script: &str) -> String {
+    let reply = guest
+        .call(
+            "view.evaluateJavascript",
+            json!({"view": view, "script": script}),
+        )
+        .unwrap_or_else(|error| panic!("evaluate {script}: {error}"));
+    let value = reply["valueJson"].as_str().unwrap_or_default().to_string();
+    serde_json::from_str::<String>(&value).unwrap_or(value)
+}
+
+fn wait_eval_contains(guest: &WireGuest, view: i64, script: &str, needle: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let last = eval_view(guest, view, script);
+        if last.contains(needle) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!("timed out waiting for {needle:?} in {last:?}");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+struct ProbeServer {
+    addr: SocketAddr,
+    port: u16,
+    stop: Arc<AtomicBool>,
+    seen: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl ProbeServer {
+    fn start() -> Self {
+        let listener = TcpListener::bind("0.0.0.0:0").expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().expect("addr");
+        let port = addr.port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let thread_stop = Arc::clone(&stop);
+        let thread_seen = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            while !thread_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                        let mut buf = [0u8; 8192];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let first = request.lines().next().unwrap_or("");
+                        let path = first.split_whitespace().nth(1).unwrap_or("/").to_string();
+                        let mut cookie = String::new();
+                        for line in request.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("cookie") {
+                                    cookie = v.trim().to_string();
+                                }
+                            }
+                        }
+                        thread_seen
+                            .lock()
+                            .unwrap()
+                            .push((path.clone(), cookie));
+                        let (mime, body) = if path.starts_with("/parent") {
+                            let tag = path
+                                .split("tag=")
+                                .nth(1)
+                                .unwrap_or("x")
+                                .to_string();
+                            let html = format!(
+                                "<!doctype html><html><body><img src='http://127.0.0.1:{port}/probe?tag={tag}'></body></html>"
+                            );
+                            ("text/html", html)
+                        } else if path.starts_with("/mixed") {
+                            let host = path
+                                .split('?')
+                                .nth(1)
+                                .and_then(|q| q.split('&').find_map(|p| p.strip_prefix("host=")))
+                                .unwrap_or("127.0.0.1");
+                            let tag = path
+                                .split('?')
+                                .nth(1)
+                                .and_then(|q| q.split('&').find_map(|p| p.strip_prefix("tag=")))
+                                .unwrap_or("x");
+                            let html = format!(
+                                "<!doctype html><html><body><img src='http://{host}:{port}/probe?tag={tag}img'><script src='http://{host}:{port}/s.js?tag={tag}s'></script></body></html>"
+                            );
+                            ("text/html", html)
+                        } else if path.starts_with("/s.js") {
+                            ("application/javascript", "window.__ran = true;".to_string())
+                        } else if path.starts_with("/probe") {
+                            ("image/png", "png".to_string())
+                        } else {
+                            ("text/html", "<!doctype html><html><body>ok</body></html>".to_string())
+                        };
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            addr,
+            port,
+            stop,
+            seen,
+        }
+    }
+
+    fn wait_probe(&self, tag: &str, timeout: Duration) -> String {
+        let needle = format!("/probe?tag={tag}");
+        let deadline = Instant::now() + timeout;
+        loop {
+            let found = self
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(path, _)| path == &needle)
+                .map(|(_, cookie)| cookie.clone());
+            if let Some(cookie) = found {
+                return cookie;
+            }
+            if Instant::now() >= deadline {
+                panic!("no probe {needle}: {:?}", self.seen.lock().unwrap());
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn paths(&self) -> Vec<String> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
+}
+
+fn local_non_loopback() -> Option<String> {
+    use std::net::UdpSocket;
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("192.0.2.1:80").ok()?;
+    let ip = sock.local_addr().ok()?.ip().to_string();
+    if ip.is_empty() || ip == "0.0.0.0" || ip.starts_with("127.") {
+        None
+    } else {
+        Some(ip)
+    }
+}
+
+impl Drop for ProbeServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+    }
+}
+
+struct Shared {
+    _root: PathBuf,
+    a: WireGuest,
+    b: WireGuest,
+    broker: Arc<Broker>,
+    _handle: acos_webview::ServerHandle,
+}
+
+impl Shared {
+    fn start(tag: &str) -> Self {
+        let root = scratch(tag);
+        let cache = EngineCache::default_cache();
+        let mut cfg = BrokerConfig::new(EngineCache::new(cache.root()));
+        cfg.run_root = root.join("run");
+        cfg.idle_shutdown = Duration::from_secs(120);
+        let broker = Broker::new(cfg);
+        let socket = root.join("run").join("webview.sock");
+        let handle = serve_shared(
+            Arc::clone(&broker),
+            &socket,
+            SharedConfig { idle_exit: None },
+        )
+        .expect("serve_shared");
+        let a = WireGuest::connect_attached(&socket, "fixb-a");
+        let b = WireGuest::connect_attached(&socket, "fixb-b");
+        a.hello();
+        b.hello();
+        for guest in [&a, &b] {
+            guest
+                .call(
+                    "view.create",
+                    json!({"view": 1, "width": 1080, "height": 2400, "density": 2.625}),
+                )
+                .expect("view.create");
+        }
+        Self {
+            _root: root,
+            a,
+            b,
+            broker,
+            _handle: handle,
+        }
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        self.a.close();
+        self.b.close();
+    }
+}
+
+#[test]
+fn cookie_controls_are_isolated_per_session() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "cookie_controls_are_isolated_per_session",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let shared = Shared::start("cookie-controls");
+    let server = ProbeServer::start();
+    for guest in [&shared.a, &shared.b] {
+        guest
+            .call(
+                "cookie.set",
+                json!({
+                    "url": format!("http://127.0.0.1:{}/", server.port),
+                    "value": "tp=1; Path=/; SameSite=None; Secure"
+                }),
+            )
+            .expect("set cookie");
+    }
+    shared
+        .a
+        .call(
+            "view.settings",
+            json!({"view": 1, "settings": {"acceptThirdPartyCookies": true}}),
+        )
+        .expect("a accept true");
+    shared
+        .b
+        .call(
+            "view.settings",
+            json!({"view": 1, "settings": {"acceptThirdPartyCookies": false}}),
+        )
+        .expect("b accept false");
+    shared
+        .a
+        .call(
+            "view.loadUrl",
+            json!({"view": 1, "url": format!("http://127.0.0.2:{}/parent?tag=a1", server.port)}),
+        )
+        .expect("a load");
+    shared
+        .b
+        .call(
+            "view.loadUrl",
+            json!({"view": 1, "url": format!("http://127.0.0.2:{}/parent?tag=b1", server.port)}),
+        )
+        .expect("b load");
+    assert_eq!(
+        server.wait_probe("a1", Duration::from_secs(5)),
+        "tp=1",
+        "session a must accept third-party cookies"
+    );
+    assert!(
+        server.wait_probe("b1", Duration::from_secs(5)).is_empty(),
+        "session b must reject third-party cookies"
+    );
+
+    shared
+        .b
+        .call(
+            "view.settings",
+            json!({"view": 1, "settings": {"acceptThirdPartyCookies": true}}),
+        )
+        .expect("b accept true");
+    shared
+        .a
+        .call(
+            "view.settings",
+            json!({"view": 1, "settings": {"acceptThirdPartyCookies": false}}),
+        )
+        .expect("a accept false");
+    shared
+        .a
+        .call(
+            "view.loadUrl",
+            json!({"view": 1, "url": format!("http://127.0.0.2:{}/parent?tag=a2", server.port)}),
+        )
+        .expect("a load 2");
+    shared
+        .b
+        .call(
+            "view.loadUrl",
+            json!({"view": 1, "url": format!("http://127.0.0.2:{}/parent?tag=b2", server.port)}),
+        )
+        .expect("b load 2");
+    assert!(
+        server.wait_probe("a2", Duration::from_secs(5)).is_empty(),
+        "session a must reject third-party cookies after false"
+    );
+    assert_eq!(
+        server.wait_probe("b2", Duration::from_secs(5)),
+        "tp=1",
+        "session b must accept third-party cookies after true"
+    );
+}
+
+fn fulfill_file(guest: &WireGuest, url: &str, mime: &str, body: &str, headers: Value) {
+    guest.set_intercept_file(
+        url,
+        json!({
+            "action": "fulfill",
+            "status": 200,
+            "mime": mime,
+            "headers": headers,
+            "bodyB64": acos_webview::server::asset_body_b64(body.as_bytes()),
+        }),
+    );
+}
+
+fn intercept_urls(guest: &WireGuest) -> Vec<String> {
+    guest
+        .seen()
+        .iter()
+        .filter(|(_, msg)| msg["op"] == json!("req.intercept"))
+        .filter_map(|(_, msg)| msg["url"].as_str().map(str::to_string))
+        .collect()
+}
+
+#[test]
+fn file_iframe_img_and_android_res_are_refused_and_continue_fails_closed() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "file_iframe_img_and_android_res_are_refused_and_continue_fails_closed",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("file-isolation");
+    let page = "file:///data/user/0/app/files/page.html";
+    let secret = "file:///data/user/0/app/files/secret.html";
+    let img = "file:///data/user/0/app/files/pixel.png";
+    let script = "file:///data/user/0/app/files/app.js";
+    let denied_main = "file:///data/user/0/app/files/denied.html";
+    let res = "file:///android_res/raw/x.html";
+    fulfill_file(
+        &guest,
+        page,
+        "text/html",
+        &format!(
+            "<!doctype html><html><body><h1 id=h>file page</h1><iframe id=f src='{secret}'></iframe><img id=i src='{img}'><script src='{script}'></script><script>window.__f='pending';fetch('{img}').then(r=>r.text()).then(t=>window.__f='ok:'+t).catch(e=>window.__f='err');window.__x='pending';var x=new XMLHttpRequest();x.open('GET','{img}');x.onload=function(){{window.__x='ok:'+x.responseText}};x.onerror=function(){{window.__x='err'}};x.send();</script></body></html>"
+        ),
+        json!({}),
+    );
+    fulfill_file(&guest, secret, "text/html", "<p>secret</p>", json!({}));
+    fulfill_file(
+        &guest,
+        img,
+        "image/png",
+        "not-a-png",
+        json!({"access-control-allow-origin": "*"}),
+    );
+    fulfill_file(&guest, script, "application/javascript", "window.__ran = true;", json!({}));
+    fulfill_file(&guest, denied_main, "text/html", "<p>denied</p>", json!({}));
+    fulfill_file(&guest, res, "text/html", "<p>res</p>", json!({}));
+    let allowed = "file:///data/user/0/app/files/other.txt";
+    fulfill_file(
+        &guest,
+        allowed,
+        "text/plain",
+        "allowed data",
+        json!({"access-control-allow-origin": "*"}),
+    );
+
+    let reply = guest
+        .call(
+            "view.settings",
+            json!({"view": 1, "settings": {
+                "allowFileAccess": true,
+                "allowFileAccessFromFileURLs": false,
+                "javascriptEnabled": true
+            }}),
+        )
+        .expect("allow file settings");
+    assert_eq!(reply["rejected"], json!([]), "{reply}");
+    guest
+        .call("view.loadUrl", json!({"view": 1, "url": page}))
+        .expect("load file page");
+    wait_eval_contains(
+        &guest,
+        1,
+        "document.getElementById('h') ? document.getElementById('h').textContent : ''",
+        "file page",
+    );
+    wait_eval_contains(&guest, 1, "String(window.__ran === true)", "true");
+    wait_eval_contains(&guest, 1, "String(window.__f)", "err");
+    wait_eval_contains(&guest, 1, "String(window.__x)", "err");
+    let seen = intercept_urls(&guest);
+    assert!(seen.contains(&page.to_string()), "{seen:?}");
+    assert!(seen.contains(&script.to_string()), "{seen:?}");
+    assert!(!seen.contains(&secret.to_string()), "file iframe reached guest: {seen:?}");
+    assert!(!seen.contains(&img.to_string()), "file image reached guest: {seen:?}");
+
+    let reply = guest
+        .call(
+            "view.settings",
+            json!({"view": 1, "settings": {
+                "allowFileAccess": false,
+                "allowFileAccessFromFileURLs": true
+            }}),
+        )
+        .expect("deny file access");
+    assert_eq!(reply["rejected"], json!([]), "{reply}");
+    let err = guest
+        .call("view.loadUrl", json!({"view": 1, "url": denied_main}))
+        .expect_err("allowFileAccess=false must deny main file document");
+    assert_eq!(err["code"], json!("NAVIGATION_FAILED"), "{err}");
+    assert!(err.to_string().contains("ERR_ACCESS_DENIED"), "{err}");
+    assert!(!intercept_urls(&guest).contains(&denied_main.to_string()));
+
+    guest
+        .call(
+            "view.settings",
+            json!({"view": 1, "settings": {
+                "allowFileAccess": true,
+                "allowFileAccessFromFileURLs": true
+            }}),
+        )
+        .expect("allow file access again");
+    guest
+        .call("view.loadUrl", json!({"view": 1, "url": page}))
+        .expect("reload allowed file page");
+    wait_eval_contains(
+        &guest,
+        1,
+        "document.getElementById('h') ? document.getElementById('h').textContent : ''",
+        "file page",
+    );
+    let _ = eval_view(
+        &guest,
+        1,
+        &format!(
+            "window.__f2='pending';window.__x2='pending';fetch('{allowed}').then(r=>r.text()).then(t=>window.__f2='ok:'+t).catch(e=>window.__f2='err');var x2=new XMLHttpRequest();x2.open('GET','{allowed}');x2.onload=function(){{window.__x2='ok:'+x2.responseText}};x2.onerror=function(){{window.__x2='err'}};x2.send();'started'"
+        ),
+    );
+    wait_eval_contains(&guest, 1, "String(window.__f2)", "ok:allowed data");
+    wait_eval_contains(&guest, 1, "String(window.__x2)", "ok:allowed data");
+    let err = guest
+        .call("view.loadUrl", json!({"view": 1, "url": "file:///etc/hosts"}))
+        .expect_err("continue for file:// must fail closed");
+    assert_eq!(err["code"], json!("NAVIGATION_FAILED"), "{err}");
+    assert!(err.to_string().contains("ERR_ACCESS_DENIED"), "{err}");
+    assert!(intercept_urls(&guest).contains(&"file:///etc/hosts".to_string()));
+
+    let err = guest
+        .call("view.loadUrl", json!({"view": 1, "url": res}))
+        .expect_err("android_res is not served");
+    assert_eq!(err["code"], json!("NAVIGATION_FAILED"), "{err}");
+    assert!(err.to_string().contains("ERR_ACCESS_DENIED"), "{err}");
+    assert!(!intercept_urls(&guest).contains(&res.to_string()));
+
+    teardown(root, guest, g);
+}
+
+#[test]
+fn close_window_refuses_another_sessions_popup_target() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "close_window_refuses_another_sessions_popup_target",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let shared = Shared::start("close-window");
+    let server = ProbeServer::start();
+    shared
+        .a
+        .call(
+            "view.settings",
+            json!({"view": 1, "settings": {
+                "supportMultipleWindows": true,
+                "javascriptEnabled": true
+            }}),
+        )
+        .expect("windows on");
+    shared
+        .a
+        .call(
+            "view.loadData",
+            json!({"view": 1, "mime": "text/html", "encoding": "utf8",
+                   "data": "<!doctype html><html><body>host</body></html>"}),
+        )
+        .expect("load host");
+    let opened = eval_view(
+        &shared.a,
+        1,
+        &format!("String(window.open('http://127.0.0.1:{}/popup'))", server.port),
+    );
+    assert_eq!(opened, "[object Window]");
+    let event = shared
+        .a
+        .wait_event("newWindow", Duration::from_secs(3))
+        .expect("newWindow event");
+    let target = event["targetId"].as_str().expect("targetId").to_string();
+    let err = shared
+        .b
+        .call(
+            "view.closeWindow",
+            json!({"view": 1, "targetId": target}),
+        )
+        .expect_err("another session must not close the popup");
+    assert_eq!(err["code"], json!("NO_VIEW"), "{err}");
+    shared
+        .a
+        .call(
+            "view.create",
+            json!({"view": 2, "width": 900, "height": 420, "density": 2.625, "targetId": target}),
+        )
+        .expect("owner session can still adopt the target");
+    wait_eval_contains(
+        &shared.a,
+        2,
+        "document.body ? document.body.textContent : ''",
+        "ok",
+    );
+}
+
+#[test]
+fn cookie_ops_after_engine_restart_return_no_view() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "cookie_ops_after_engine_restart_return_no_view",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let shared = Shared::start("cookie-restart");
+    shared
+        .a
+        .call(
+            "cookie.set",
+            json!({"url": "http://example.test/", "value": "a=1; Path=/"}),
+        )
+        .expect("set cookie");
+    let gen = shared.broker.restart_now().expect("restart engine");
+    assert!(gen >= 2, "generation {gen}");
+    let err = shared
+        .a
+        .call("cookie.has", json!({}))
+        .expect_err("stale session cookie op must be refused");
+    assert_eq!(err["code"], json!("NO_VIEW"), "{err}");
+}
+
+#[test]
+fn popup_toggle_restores_window_open_and_visibility_reply_is_honest() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "popup_toggle_restores_window_open_and_visibility_reply_is_honest",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("popup-restore");
+    guest
+        .call(
+            "view.settings",
+            json!({"view": 1, "settings": {
+                "supportMultipleWindows": false,
+                "javascriptEnabled": true
+            }}),
+        )
+        .expect("windows off");
+    guest
+        .call(
+            "view.loadData",
+            json!({"view": 1, "mime": "text/html", "encoding": "utf8",
+                   "data": "<!doctype html><html><body>host</body></html>"}),
+        )
+        .expect("load host");
+    assert_eq!(
+        eval_view(&guest, 1, "String(window.open('about:blank'))"),
+        "null",
+        "windows-off must block window.open"
+    );
+    guest
+        .call(
+            "view.settings",
+            json!({"view": 1, "settings": {"supportMultipleWindows": true}}),
+        )
+        .expect("windows on");
+    assert_eq!(
+        eval_view(&guest, 1, "String(window.open('about:blank'))"),
+        "[object Window]",
+        "toggling on must restore window.open on the current document"
+    );
+    if let Some(event) = guest.wait_event("newWindow", Duration::from_secs(2)) {
+        if let Some(target) = event["targetId"].as_str() {
+            let _ = guest.call(
+                "view.closeWindow",
+                json!({"view": 1, "targetId": target}),
+            );
+        }
+    }
+    guest
+        .call(
+            "view.settings",
+            json!({"view": 1, "settings": {"supportMultipleWindows": false}}),
+        )
+        .expect("windows off again");
+    assert_eq!(
+        eval_view(&guest, 1, "String(window.open('about:blank'))"),
+        "null"
+    );
+    let reply = guest
+        .call(
+            "view.setVisibility",
+            json!({"view": 1, "visible": false, "windowVisible": true}),
+        )
+        .expect("setVisibility");
+    assert_eq!(reply["engineApplied"], json!(false), "{reply}");
+    assert_eq!(reply["engineVisibility"], json!("unchanged"), "{reply}");
+    assert!(reply.get("visible").is_none(), "{reply}");
+    assert_eq!(eval_view(&guest, 1, "document.visibilityState"), "visible");
+    teardown(root, guest, g);
+}
+
+#[test]
+fn loopback_http_page_is_not_mixed_content_blocked() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "loopback_http_page_is_not_mixed_content_blocked",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let Some(lan) = local_non_loopback() else {
+        return;
+    };
+    let (root, g, guest) = setup("mixed-loopback");
+    let server = ProbeServer::start();
+    guest
+        .call(
+            "view.settings",
+            json!({"view": 1, "settings": {"javascriptEnabled": true}}),
+        )
+        .expect("settings");
+    guest
+        .call(
+            "view.loadUrl",
+            json!({"view": 1, "url": format!(
+                "http://127.0.0.1:{}/mixed?host={lan}&tag=loop",
+                server.port
+            )}),
+        )
+        .expect("load loopback page");
+    wait_eval_contains(&guest, 1, "location.href", "/mixed");
+    wait_eval_contains(&guest, 1, "String(window.__ran === true)", "true");
+    let paths = server.paths();
+    assert!(
+        paths.iter().any(|p| p.starts_with("/probe?tag=loopimg")),
+        "loopback page image should load: {paths:?}"
+    );
+    assert!(
+        paths.iter().any(|p| p.starts_with("/s.js?tag=loops")),
+        "loopback page script should load: {paths:?}"
+    );
+    teardown(root, guest, g);
+}
+
