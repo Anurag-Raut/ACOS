@@ -204,6 +204,7 @@ public final class WebViewChromiumCore {
     private volatile boolean mSupportZoom = true;
     private volatile boolean mBuiltInZoomControls;
     private volatile boolean mDisplayZoomControls = true;
+    private volatile boolean mDisplayZoomControlsExplicit;
     private volatile int mTextZoom = 100;
     private volatile String mStandardFontFamily;
     private volatile String mFixedFontFamily;
@@ -1164,6 +1165,14 @@ public final class WebViewChromiumCore {
 
     void setBuiltInZoomControls(boolean enable) {
         mBuiltInZoomControls = enable;
+        if (enable && mDisplayZoomControls) {
+            mUi.post(() -> {
+                if (mBuiltInZoomControls && mDisplayZoomControls) {
+                    throw new UnsupportedOperationException(
+                            "ACOS WebView provider: WebSettings.setBuiltInZoomControls(true) cannot be honoured: the engine has no on-screen zoom controls");
+                }
+            });
+        }
         if (mCreated) {
             applySetting("builtInZoomControls", Boolean.valueOf(enable));
         }
@@ -1175,6 +1184,7 @@ public final class WebViewChromiumCore {
 
     void setDisplayZoomControls(boolean display) {
         mDisplayZoomControls = display;
+        mDisplayZoomControlsExplicit = display;
         if (mCreated) {
             applySetting("displayZoomControls", Boolean.valueOf(display));
         }
@@ -1182,6 +1192,10 @@ public final class WebViewChromiumCore {
 
     boolean displayZoomControls() {
         return mDisplayZoomControls;
+    }
+
+    boolean displayZoomControlsExplicit() {
+        return mDisplayZoomControlsExplicit;
     }
 
     void setTextZoom(int zoom) {
