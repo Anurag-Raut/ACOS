@@ -175,7 +175,6 @@ struct Queued {
 
 /// The attempt running now (the engine is global, so there is at most one).
 struct Running {
-    view: u64,
     prio: FramePriority,
     /// Set when a queued input pull needs the engine: the attempt abandons at
     /// its next slice.
@@ -479,7 +478,6 @@ impl FrameGate {
             st.granted = None;
             let preempted = Arc::new(AtomicBool::new(false));
             st.running = Some(Running {
-                view,
                 prio,
                 preempted: Arc::clone(&preempted),
             });

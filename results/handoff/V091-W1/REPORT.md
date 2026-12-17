@@ -252,3 +252,39 @@ Branch `v091/fix-c` from `origin/release/0.9.1` (`b4577c649`). All checks below 
 - `scenarios/webview-{windows-off,zoom,history,pinch-clamp}.yaml`
 - `scenarios/negative/webview-{windows-off-wrong,zoom-builtin-reject,zoom-controls-reject,pinch-clamp-over}.yaml`
 - `docs/AGENT_GUIDE.md`, `docs/internals/decisions.md`, and this report.
+
+## Review fix round 2 (E)
+
+Branch `v091/fix2-e` from `origin/release/0.9.1` (`bb7a90f9f`). All findings verified against the code; all 9 items fixed. Isolated broker env: `ACOS_SESSION_SOCKET=/run/user/1000/acos/fix2-e-session.sock`, `ACOS_WEBVIEW_BROKER_SOCKET=/run/user/1000/acos-wv/fix2-e.sock`, `ACOS_WEBVIEW_BIN=$PWD/.cache/target/debug/acos-webview`, `ACOS_WEBVIEW_PROVIDER_APK=$PWD/fixtures/build/apps/webview-provider.apk`, `ACOS_ART_BIN=$PWD/.cache/target/debug/acos-art`, `ACOS_HOME=$PWD`, `ACOS_FONT_DIR=/home/Qui/Projects/acos/.cache/boot/android-34/fonts`; own broker PID `1648421` killed when done.
+
+| Item | Result | Evidence |
+|---|---|---|
+| 1 NB1 file subresources | Fixed | `file_request_denied_by_policy`/`file_response_denied_by_policy` gate only script reads (`XHR`/`Fetch`/`EventSource`/`Ping`/`Other`); passive embeds, scripts and iframe documents load when the file is allowed; `android_asset` embeds always load; asset script reads require `fromFileURLs=true`; non-asset `allowFileAccess=false` still denies. `wv_fix_b::file_iframe_img_load_and_script_reads_are_denied` and unit tests flipped. New `webview-assets` scenario (CSS + SVG + WOFF font + iframe + asset fetch denial + 2 pixel hash asserts) passes; negative twin `webview-assets-fetch-served` fails expected `ASSERTION_FAILED`. Provider asset `ACAO: *` now only when `mAllowFileAccessFromFileURLs`; broker strips fulfilled-file `ACAO: *` otherwise. |
+| 2 NB2 popup escape | Fixed | `Target.setAutoAttach {autoAttach:true, waitForDebuggerOnStart:true, flatten:true}`; popup auto-attach arms `Fetch.enable *` and stores opener settings before `Runtime.runIfWaitingForDebugger`. Closed popups are killed with their request paused (never read/requested); adopted popups get a blank internal document, install Page/Runtime/DOM/Accessibility/Log + scripts (including file-fetch shim), then navigate the original URL under the view's policy; foreign file popups are failed closed. `wv_fix_b::file_popup_cannot_read_host_file_when_adopted_or_closed` passes (no host content in adopted or closed popup, `req.intercept` sees `/etc/hosts`). |
+| 3 NS2 no double load | Fixed | `wv_provider::closed_popup_does_not_hit_one_shot_url_before_same_view_load` passes: hidden popup makes 0 hit, same-view load hits `/one` exactly once; `webview-windows-off` passes (`overrides=1`, no `onCreateWindow`). |
+| 4 B-NEW-3 zoom crash | Fixed | `ensureCreated()` guards the conflicting pair; `webview-zoom` includes `zoom layout between setters=ok` and passes; negative `webview-zoom-builtin-reject` / `webview-zoom-controls-reject` still fail `APP_CRASHED` at load. |
+| 5 S-NEW-2 zoom docs/default | Fixed | `EngineSettings::default().display_zoom_controls=true`; provider `goBack`/`goForward` call `requireHonourableZoom()`; `AGENT_GUIDE` documents post-load/in-page caveat and default. |
+| 6 S-NEW-1 mixed content | Fixed | `load_url`/`load_data` arm mixed Fetch patterns synchronously for https/wss destination/base; `sandbox.rs` disables `AutoupgradeMixedContent,LocalNetworkAccessChecks`; `wv_provider::mixed_content_blocks_insecure_subresources_of_https_document` verifies mode 1 blocks image+script, mode 2 allows image and blocks script on `loadDataWithBaseURL("https://example.test/", ...)`. Loopback HTTP test keeps passing. |
+| 7 S-NEW-4 fetch shim | Fixed | Shim captures native `XMLHttpRequest`/`URL` in closure, drops enumerable `window.__acos_file_fetch`, preserves `Request.body`; `wv_fix_b::file_fetch_shim_uses_native_xhr_and_keeps_request_body` passes. |
+| 8 S-NEW-5/NS1 docs | Fixed | Provider visibility Javadoc corrected; `AGENT_GUIDE`/`decisions.md` rows updated for file policy, provider vs raw-wire `supportMultipleWindows=false`, popup pause/Fetch policy, zoom default and missing period. |
+| 9 NITs | Fixed | `open_views` only on `old.is_none()`; `unix_from_utc` year 0..=9999 + clamp negative to 0; popup `windowOpen` ordering fallback keeps user gesture (fixed 2 s wait); dead `fair.rs` `Running.view` removed; socket identity includes ctime/ctime_nsec; viewport retry keeps pending and adds 100 ms backoff. |
+
+### Commands and results
+
+- Build: `source tools/dev/agent-env.sh; export CARGO_TARGET_DIR=$PWD/.cache/target; unset TMPDIR; cargo build -p acos-art -p acos-cli -p acos-webview` (ok).
+- Fixture/generator: `ACOS_APP_ONLY=webview-probe tools/build/build-apps.sh` (webview-probe 25301 B, provider 57747 B, settings-probe 24979 B); `python3 tools/build/gen-webview-provider.py --check` -> exit 0.
+- `ACOS_WEBVIEW_TEST=1 cargo test -p acos-webview -- --test-threads=1` under `tools/art-runtime/run-exclusive.sh --task fix2e-wv-tests -- tools/guard/guarded.sh --mem 12G --time 580 -- ...`: all targets pass, 94 passed, 0 failed, 0 ignored (wv_fix_b 8/8, wv_provider 9/9, wv_settings 8/8; lib 47).
+- `ACOS_ALLOW_ART_SKIP=1 cargo test -p acos-cli`: 38 suites, 574 passed, 0 failed, 30 ignored.
+- Scenarios via `tools/art-runtime/run-exclusive.sh --task fix2e-scen-{pos,neg} -- tools/guard/guarded.sh --mem 12G --time 580 -- bash /tmp/opencode/run-fix2e-scen.sh {pos,neg}` (each `acos verify <yaml> --engine art --artifacts ... --overwrite --json`): 17/17 positive passed (including `webview-assets`, `webview-files`, `webview-windows`, `webview-windows-off`); 16/16 negatives failed with expected code (13 `ASSERTION_FAILED`, 3 `APP_CRASHED`).
+- Joplin repro (script adapted from `/home/Qui/Projects/acos/.cache/wt-rel91/.cache/joplin-lead/run.sh`; artifacts `.cache/fix2-e-joplin/`), run under `run-exclusive.sh --task fix2e-joplin -- tools/guard/guarded.sh --mem 12G --time 580 -- bash /tmp/opencode/run_joplin_fix2e.sh`: launch/tap1/tap2/observe/destroy all `ok=true` (launch 3372 ms, tap1 1286 ms, tap2 1054 ms, shot-a frame_seq 45 868120 B, shot-b frame_seq 61 1219414 B). Checked `a.png` and `b.png` by eye: `a.png` shows the Welcome note with geolocation dialog (“Save geolocation?” No/Yes); `b.png` after tapping “No” shows rendered Welcome note text, Markdown links, and the Joplin devices illustration; non-white pixels `2107806/2592000` (a) and `892217/2592000` (b).
+- Doc tests: `cargo test -p acos-mcp --test docs --test guide --test documentation_args` -> docs 1, documentation_args 4, guide 14, all pass; `cargo test -p acos-services --test modules_doc` -> 2/2 pass.
+- `tools/verify/check-layout.sh` -> `check-layout: ok`.
+
+### Changed files
+
+- `crates/acos-webview/src/view.rs`, `broker.rs`, `server.rs`, `sandbox.rs`, `fair.rs`
+- `crates/acos-webview/tests/wv_fix_b.rs`, `tests/wv_provider.rs`
+- `fixtures/apps/webview-probe/assets/{test.html,frame.html,visual.css,visual.svg}`, `scenarios/webview-assets.yaml`, `scenarios/webview-zoom.yaml`, `scenarios/negative/webview-assets-fetch-served.yaml`
+- `fixtures/apps/webview-provider/src/com/android/webview/chromium/WebViewChromiumCore.java`
+- `fixtures/apps/webview-settings-probe/src/dev/acos/fixtures/webviewsettings/MainActivity.java`
+- `docs/AGENT_GUIDE.md`, `docs/internals/decisions.md`, `results/handoff/V091-W1/REPORT.md`

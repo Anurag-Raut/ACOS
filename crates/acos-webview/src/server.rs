@@ -12,7 +12,6 @@
 
 use std::collections::HashMap;
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -52,16 +51,30 @@ pub struct ServerHandle {
     socket: PathBuf,
     /// `(st_dev, st_ino)` of the socket node bound by this server, so `Drop`
     /// never unlinks a replacement broker's socket at the same path.
-    socket_id: Option<(u64, u64)>,
+    socket_id: Option<SocketId>,
     stop: Arc<AtomicBool>,
     stop_cv: Arc<(Mutex<()>, Condvar)>,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
     broker: Arc<Broker>,
 }
 
-fn path_dev_ino(path: &Path) -> Option<(u64, u64)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SocketId {
+    dev: u64,
+    ino: u64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+fn path_dev_ino(path: &Path) -> Option<SocketId> {
+    use std::os::unix::fs::MetadataExt;
     let meta = std::fs::symlink_metadata(path).ok()?;
-    Some((meta.dev(), meta.ino()))
+    Some(SocketId {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        ctime: meta.ctime(),
+        ctime_nsec: meta.ctime_nsec(),
+    })
 }
 
 impl ServerHandle {
@@ -928,19 +941,41 @@ impl Conn {
                 )?;
                 let url = req["url"].as_str().unwrap_or("about:blank").to_string();
                 let adopted_target = req["targetId"].as_str().map(str::to_string);
-                let view = if let Some(target_id) = adopted_target.as_deref() {
+                let (view, deferred) = if let Some(target_id) = adopted_target.as_deref() {
                     self.broker
                         .create_view_from_target(session, view_id, vp, target_id)?
                 } else {
-                    self.broker.create_view(session, view_id, vp, &url)?
+                    (self.broker.create_view(session, view_id, vp, &url)?, false)
                 };
+                if deferred {
+                    if let Err(e) = view.install_deferred_view() {
+                        let _ = self.broker.destroy_view(session, view_id);
+                        return Err(e);
+                    }
+                    self.spawn_pump(&view);
+                    if let Err(e) = view.finish_deferred_init() {
+                        let _ = self.broker.destroy_view(session, view_id);
+                        return Err(e);
+                    }
+                    if let Some(url) = view.take_deferred_url() {
+                        let nav = Arc::clone(&view);
+                        std::thread::Builder::new()
+                            .name(format!("wv-popup-nav-{}", nav.id))
+                            .spawn(move || {
+                                let _ = nav.load_url(&url);
+                            })
+                            .ok();
+                    }
+                }
                 if let Some(ua) = req["userAgent"].as_str() {
                     view.set_user_agent(ua)?;
                 }
                 if let Some(enabled) = req.get("javascriptEnabled").and_then(Value::as_bool) {
                     view.apply_settings(&json!({"javascriptEnabled": enabled}))?;
                 }
-                self.spawn_pump(&view);
+                if !deferred {
+                    self.spawn_pump(&view);
+                }
                 if adopted_target.is_some() {
                     self.nudge_render(&view, "load");
                 }
@@ -1796,7 +1831,18 @@ impl Conn {
                 let mime = result["mime"]
                     .as_str()
                     .unwrap_or("application/octet-stream");
-                let _ = view.fulfill(&request_id, &bytes, status, mime, result["headers"].clone());
+                let mut headers = result["headers"].clone();
+                if url.starts_with("file://")
+                    && view.allow_file_access_from_file_urls() != Some(true)
+                {
+                    if let Some(obj) = headers.as_object_mut() {
+                        obj.retain(|k, v| {
+                            !(k.eq_ignore_ascii_case("access-control-allow-origin")
+                                && v.as_str() == Some("*"))
+                        });
+                    }
+                }
+                let _ = view.fulfill(&request_id, &bytes, status, mime, headers);
             }
             "fail" => {
                 let reason = result["reason"].as_str().unwrap_or("ERR_FAILED");
@@ -1924,6 +1970,9 @@ fn days_in_month(year: i64, month: i64) -> i64 {
 }
 
 fn unix_from_utc(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> Option<i64> {
+    if !(0..=9999).contains(&year) {
+        return None;
+    }
     if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
         return None;
     }
@@ -1936,7 +1985,7 @@ fn unix_from_utc(year: i64, month: i64, day: i64, hour: i64, minute: i64, second
     let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146097 + doe - 719468;
-    Some(days * 86400 + hour * 3600 + minute * 60 + second.min(59))
+    Some((days * 86400 + hour * 3600 + minute * 60 + second.min(59)).max(0))
 }
 
 fn parse_http_date(value: &str) -> Option<i64> {
@@ -2059,7 +2108,7 @@ fn parse_set_cookie(url: &str, value: &str) -> Result<Value> {
         }
     }
     if let Some(ts) = max_age.or(expires) {
-        cookie["expires"] = json!(ts);
+        cookie["expires"] = json!(ts.max(0.0));
     }
     Ok(cookie)
 }
@@ -2121,6 +2170,15 @@ mod tests {
             Some(784_111_777)
         );
         assert_eq!(parse_http_date("not a date"), None);
+        assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(parse_http_date("Wed, 31 Dec 1969 23:59:59 GMT"), Some(0));
+        assert_eq!(parse_http_date("Mon, 01 Jan 99999 00:00:00 GMT"), None);
+        let expired = parse_set_cookie(
+            "http://example.test/",
+            "a=1; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+        )
+        .unwrap();
+        assert_eq!(expired["expires"].as_f64(), Some(0.0));
 
         let cookie =
             parse_set_cookie("http://example.test/", "sid=abc; Expires=Wed, 21 Oct 2026 07:28:00 GMT")
