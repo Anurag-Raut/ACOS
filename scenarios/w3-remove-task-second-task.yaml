@@ -1,0 +1,34 @@
+version: 1
+name: w3-remove-task-second-task
+description: >-
+  launch a second task with NEW_TASK|MULTIPLE_TASK, call
+  finishAndRemoveTask on the top task, and assert the lower task's activity is
+  resumed and drawn again.
+app: fixtures/build/apps/compat-calls-probe.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.compatcalls/.MainActivity
+      extras: {second_task: true}
+      clear_state: true
+  - wait_for: {selector: {id: tasks_report}, timeout_ms: 20000}
+  - assert_log:
+      tag: W2Probe
+      patterns:
+        - '^second_task main resumed=1$'
+        - '^second_task second resumed$'
+        - '^second_task tasks=[1-9][0-9]*$'
+        - '^second_task finishAndRemoveTask called$'
+        - '^second_task main resumed=2$'
+        - '^second_task main drawn=[1-9][0-9]*$'
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: tasks_report}
+      text: {exact: "main resumed=2"}
+  - assert_no_crash: {}

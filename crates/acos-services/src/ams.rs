@@ -2469,7 +2469,11 @@ impl AmsState {
         /// `NEW_TASK|RESET_TASK_IF_NEEDED` (`0x10200000`), which is why the
         /// strict set below has to name it.
         const RESET_TASK_IF_NEEDED: i32 = 0x0020_0000;
-        const HONOURED: i32 = NEW_TASK | CLEAR_TOP | SINGLE_TOP | RESET_TASK_IF_NEEDED;
+        /// `Intent.FLAG_ACTIVITY_MULTIPLE_TASK`: with `NEW_TASK`, always start a
+        /// fresh task instead of bringing a matching task to the front.
+        const MULTIPLE_TASK: i32 = 0x0800_0000;
+        const HONOURED: i32 =
+            NEW_TASK | CLEAR_TOP | SINGLE_TOP | RESET_TASK_IF_NEEDED | MULTIPLE_TASK;
         if flags & !HONOURED != 0 {
             return Err(ServiceError::UnsupportedAndroidApi {
                 interface: "android.app.IActivityManager".into(),
@@ -2610,7 +2614,7 @@ impl AmsState {
         // 2. `FLAG_ACTIVITY_NEW_TASK` (e.g. Launcher tapping an already-running
         //    app): find an existing task whose root (or live) activity matches
         //    this component and bring that task to the front.
-        if flags & NEW_TASK != 0 && component.launch_mode == 0 {
+        if flags & NEW_TASK != 0 && flags & MULTIPLE_TASK == 0 && component.launch_mode == 0 {
             let found_task = self.tasks.iter().rev().find_map(|task| {
                 let root = task.activities.first().copied()?;
                 let root_matches = self.activities.iter().any(|a| {

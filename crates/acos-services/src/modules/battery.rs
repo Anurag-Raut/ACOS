@@ -40,6 +40,12 @@ pub const EXTRA_VOLTAGE: &str = "voltage";
 pub const EXTRA_TEMPERATURE: &str = "temperature";
 pub const EXTRA_TECHNOLOGY: &str = "technology";
 pub const EXTRA_SEQUENCE: &str = "seq";
+pub const EXTRA_INVALID_CHARGER: &str = "invalid_charger";
+pub const EXTRA_MAX_CHARGING_CURRENT: &str = "max_charging_current";
+pub const EXTRA_MAX_CHARGING_VOLTAGE: &str = "max_charging_voltage";
+pub const EXTRA_CHARGE_COUNTER: &str = "charge_counter";
+pub const EXTRA_CYCLE_COUNT: &str = "android.os.extra.CYCLE_COUNT";
+pub const EXTRA_CHARGING_STATUS: &str = "android.os.extra.CHARGING_STATUS";
 
 pub const BATTERY_STATUS_CHARGING: i32 = 2;
 pub const BATTERY_STATUS_DISCHARGING: i32 = 3;
@@ -260,6 +266,26 @@ impl BatteryState {
             Extra::String("Li-ion".to_string()),
         );
         intent
+            .extras
+            .insert(EXTRA_INVALID_CHARGER.to_string(), Extra::Int(0));
+        intent.extras.insert(
+            EXTRA_MAX_CHARGING_CURRENT.to_string(),
+            Extra::Int(0),
+        );
+        intent.extras.insert(
+            EXTRA_MAX_CHARGING_VOLTAGE.to_string(),
+            Extra::Int(0),
+        );
+        intent
+            .extras
+            .insert(EXTRA_CHARGE_COUNTER.to_string(), Extra::Int(0));
+        intent
+            .extras
+            .insert(EXTRA_CYCLE_COUNT.to_string(), Extra::Int(0));
+        intent
+            .extras
+            .insert(EXTRA_CHARGING_STATUS.to_string(), Extra::Int(0));
+        intent
     }
 
     #[must_use]
@@ -315,6 +341,26 @@ impl BatteryState {
             EXTRA_TECHNOLOGY.to_string(),
             Extra::String(String::new()),
         );
+        intent
+            .extras
+            .insert(EXTRA_INVALID_CHARGER.to_string(), Extra::Int(0));
+        intent.extras.insert(
+            EXTRA_MAX_CHARGING_CURRENT.to_string(),
+            Extra::Int(0),
+        );
+        intent.extras.insert(
+            EXTRA_MAX_CHARGING_VOLTAGE.to_string(),
+            Extra::Int(0),
+        );
+        intent
+            .extras
+            .insert(EXTRA_CHARGE_COUNTER.to_string(), Extra::Int(0));
+        intent
+            .extras
+            .insert(EXTRA_CYCLE_COUNT.to_string(), Extra::Int(0));
+        intent
+            .extras
+            .insert(EXTRA_CHARGING_STATUS.to_string(), Extra::Int(0));
         intent
     }
 

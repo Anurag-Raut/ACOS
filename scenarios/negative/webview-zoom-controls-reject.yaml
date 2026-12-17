@@ -2,7 +2,8 @@ version: 1
 name: webview-zoom-controls-reject
 description: >-
   On-screen zoom controls cannot be honoured, so setDisplayZoomControls(true)
-  must fail loudly with APP_CRASHED instead of silently accepting a no-op.
+  while builtInZoomControls is on must fail loudly with APP_CRASHED instead of
+  silently accepting a no-op.
 app: fixtures/build/apps/webview-settings-probe.apk
 engine: native-preferred
 fallback: report-and-escalate
