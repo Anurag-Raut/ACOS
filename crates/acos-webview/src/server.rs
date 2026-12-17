@@ -1405,10 +1405,11 @@ impl Conn {
                         url,
                         method,
                         resource_type,
+                        frame_id,
                         headers,
                         is_asset,
                     } => {
-                        if view.mixed_content_blocked(&url) {
+                        if view.mixed_content_blocked(&url, &resource_type, &frame_id) {
                             let _ = view.fail_request(&request_id, "ERR_BLOCKED_BY_CLIENT");
                             continue;
                         }

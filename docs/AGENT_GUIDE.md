@@ -1929,16 +1929,21 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   | `setStandardFontFamily`, `setFixedFontFamily`, `setSansSerifFontFamily`, `setSerifFontFamily`, `setCursiveFontFamily`, `setFantasyFontFamily` | any string, once per WebView | `Page.setFontFamilies` (CDP permits one call per target; a later different value is rejected, the same value is accepted) |
   | `setDefaultFontSize`, `setDefaultFixedFontSize` | clamped 1..72 | `Page.setFontSizes` |
   | `setDomStorageEnabled` | any bool | per-view `Page.addScriptToEvaluateOnNewDocument` (`runImmediately: true`) overriding `localStorage`/`sessionStorage` getters to `null`; re-enabling removes the script (takes effect on the next navigation) |
+  | `setSupportMultipleWindows` | any bool | `view.settings` `supportMultipleWindows`: root CDP target discovery; with `true`, `window.open` / `target=_blank` reaches the provider as a popup target and the provider calls `WebChromeClient.onCreateWindow(view, isDialog, isUserGesture, resultMsg)` with a `WebViewTransport`. Returning `false` or setting no WebView closes the target (`NO_VIEW`); setting a WebView adopts the target into that view. With `false`, popups are closed before any event |
+  | `setMixedContentMode` | `NEVER_ALLOW` (1), `COMPATIBILITY_MODE` (2) | default is `NEVER_ALLOW` (matching stock target >= 21). `1` blocks every insecure subresource of an `https`/loopback document in the Fetch intercept; `2` blocks active mixed content (everything except `Image`/`Media`). Top-level `http(s)` navigation is not a mixed-content subresource |
+  | `setAllowFileAccess` | any bool | default `false`. `true` serves canonical files under the app's own `data`/`files`/`cache` dirs through the provider intercept with the right MIME type and status 200; paths with `..` or NUL and symlink/canonical escapes are denied. `false` denies all non-asset `file://` (including `file://localhost/...`); `file:///android_asset/` is always served |
+  | `setAllowFileAccessFromFileURLs` | any bool | default `false`. Controls `XHR`/`Fetch` from served file pages to `file://`: `false` denies them, `true` allows served app files and returns `access-control-allow-origin: *`. `<script src="file://...">` loads when `setAllowFileAccess(true)`, matching stock; universal file-origin access stays refused |
+  | `setDownloadListener` | any listener | provider stores the `DownloadListener`; CDP `Browser.setDownloadBehavior` (`deny`) + `downloadWillBegin` send the broker's download event to the provider, which calls `onDownloadStart(url, userAgent, contentDisposition, mimeType, contentLength)` |
+  | `CookieManager` (singleton) | `setAcceptCookie(true)`, `setAcceptThirdPartyCookies(view, bool)`, `setCookie`, `getCookie`, `removeAllCookies`, `removeAllCookie`, `removeSessionCookies`, `removeSessionCookie`, `removeExpiredCookie`, `hasCookies`, `flush` | mapped to the session's Chromium `BrowserContext` through `Storage.*Cookies` with the context id. `setAcceptThirdPartyCookies` defaults to `false` and is applied per view. `setAcceptCookie(false)` is refused (no global cookie-disable control). The context is ephemeral, so `flush()` is a no-op that reports `persisted: false, ephemeral: true` |
+  | `canGoBack`, `canGoForward`, `goBack`, `goForward`, `copyBackForwardList` | — | `view.history` wire op over CDP `Page.getNavigationHistory` / `navigateToHistoryEntry`; the initial `about:blank` entry is hidden when real history exists |
+  | `WebViewFactoryProvider.Statics` | — | `getDefaultUserAgent` returns the shared engine UA; `findAddress` returns `null`; `setWebContentsDebuggingEnabled` accepted; `clearClientCertPreferences` runs its callback; `parseFileChooserResult` uses stock intent parsing; safe-browsing `initSafeBrowsing`/`setSafeBrowsingWhitelist` answer `false`; `getSafeBrowsingPrivacyPolicyUrl` returns a non-null policy URL. `getWebViewClassLoader` returns the provider class loader, so `WebViewFeature.isFeatureSupported` answers `false` honestly |
 
   Stored-only because the engine already behaves that way (accepted value; the opposite
-  value throws): `setAllowFileAccess(false)` (all non-asset `file://`, including
-  `file://localhost/...`, is denied in provider intercept; only `file:///android_asset/` is
-  served), `setAllowContentAccess(false)`, `setAllowFileAccessFromFileURLs(false)`,
-  `setAllowUniversalAccessFromFileURLs(false)`, `setSupportMultipleWindows(false)`,
+  value throws): `setAllowContentAccess(false)`, `setAllowUniversalAccessFromFileURLs(false)`,
   `setJavaScriptCanOpenWindowsAutomatically(false)`, `setGeolocationEnabled(false)`,
   `setSafeBrowsingEnabled(false)`, `setDisplayZoomControls(false)`, `setSupportZoom(false)`,
   `setBuiltInZoomControls(false)`, `setDatabaseEnabled(false)`,
-  `setMediaPlaybackRequiresUserGesture(true)`, `setMixedContentMode(MIXED_CONTENT_COMPATIBILITY_MODE)`,
+  `setMediaPlaybackRequiresUserGesture(true)`,
   `setLayoutAlgorithm(NORMAL)`, `setNeedInitialFocus(true)`, `setOffscreenPreRaster(false)`.
   `setDisabledActionModeMenuItems` accepts and stores any value (there is no action-mode menu
   to disable). The API-34 deprecated/no-op setters accept and store any value:
@@ -1947,18 +1952,17 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   `setDefaultZoom`.
 
   Rejected values (structured `UnsupportedOperationException` naming the setter and value):
-  the opposite polarity of the stored-only setters above (`setAllowFileAccess(true)`,
-  `setAllowContentAccess(true)`, `setAllowFileAccessFromFileURLs(true)`,
-  `setAllowUniversalAccessFromFileURLs(true)`, `setSupportMultipleWindows(true)`,
+  the opposite polarity of the stored-only setters above (`setAllowContentAccess(true)`,
+  `setAllowUniversalAccessFromFileURLs(true)`, `setJavaScriptCanOpenWindowsAutomatically(true)`,
   `setGeolocationEnabled(true)`, `setSafeBrowsingEnabled(true)`,
   `setDisplayZoomControls(true)`, `setSupportZoom(true)`, `setBuiltInZoomControls(true)`,
   `setDatabaseEnabled(true)`, `setMediaPlaybackRequiresUserGesture(false)`,
-  `setMixedContentMode(MIXED_CONTENT_ALWAYS_ALLOW|NEVER_ALLOW|other)`,
+  `setMixedContentMode(MIXED_CONTENT_ALWAYS_ALLOW|other)`,
   `setLayoutAlgorithm` other than `NORMAL`, `setNeedInitialFocus(false)`,
   `setOffscreenPreRaster(true)`); `setCacheMode` other than -1 or 2;
   `setTextZoom(<= 0)`; `setMinimumFontSize`, `setMinimumLogicalFontSize`,
-  `setDefaultTextEncodingName` (always); and a second, different font-family change after
-  `Page.setFontFamilies` was applied to that WebView.
+  `setDefaultTextEncodingName` (always); `CookieManager.setAcceptCookie(false)`; and a second,
+  different font-family change after `Page.setFontFamilies` was applied to that WebView.
 
   Engine-default getters: `getDefaultTextEncodingName() == "windows-1252"`,
   `getMinimumFontSize() == 0`, `getMinimumLogicalFontSize() == 0`,

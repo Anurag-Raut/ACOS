@@ -1,0 +1,50 @@
+version: 1
+name: webview-files-deny
+description: >-
+  With allowFileAccess=true but allowFileAccessFromFileURLs=false the app file
+  page and a sibling script load, while fetch/XHR of a sibling file are refused.
+app: fixtures/build/apps/webview-settings-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewsettings/.MainActivity
+      extras: {arm: files, allow: true, fromFileUrls: false}
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "files ready allow=true fromFileUrls=false"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "file page finished file://"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {text: {contains: "script=ran"}}
+      text: {contains: "script=ran"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {text: {contains: "xhr=denied"}}
+      text: {contains: "fetch=denied symlink=denied outside=denied traversal=denied xhr=denied"}
+      timeout_ms: 15000

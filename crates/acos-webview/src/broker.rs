@@ -390,7 +390,14 @@ fn spawn_root_router(
 ) {
     std::thread::Builder::new()
         .name("wv-root-events".into())
-        .spawn(move || loop {
+        .spawn(move || {
+            let _ = browser.cdp.call(
+                "Target.setDiscoverTargets",
+                json!({"discover": true}),
+                None,
+                browser.call_timeout,
+            );
+            loop {
             if !browser.alive() {
                 break;
             }
@@ -401,7 +408,7 @@ fn spawn_root_router(
             let method = ev.get("method").and_then(Value::as_str).unwrap_or("");
             let p = ev.get("params").cloned().unwrap_or(Value::Null);
             match method {
-                "Target.attachedToTarget" => {
+                "Target.targetCreated" => {
                     let info = &p["targetInfo"];
                     if info["type"].as_str() != Some("page") {
                         continue;
@@ -410,9 +417,6 @@ fn spawn_root_router(
                         continue;
                     };
                     let Some(target_id) = info["targetId"].as_str() else {
-                        continue;
-                    };
-                    let Some(child_session) = p["sessionId"].as_str() else {
                         continue;
                     };
                     let action = {
@@ -429,18 +433,18 @@ fn spawn_root_router(
                     };
                     if let Some((session, view)) = action {
                         if view.support_multiple_windows() {
-                            session
-                                .popups
-                                .lock()
-                                .expect("popups")
-                                .insert(target_id.to_string(), child_session.to_string());
-                            view.events.push(json!({
-                                "method": "__acos_popup__",
-                                "params": {
-                                    "targetId": target_id,
-                                    "url": info["url"].as_str().unwrap_or("")
-                                }
-                            }));
+                            let mut popups = session.popups.lock().expect("popups");
+                            if !popups.contains_key(target_id) {
+                                popups.insert(target_id.to_string(), String::new());
+                                drop(popups);
+                                view.events.push(json!({
+                                    "method": "__acos_popup__",
+                                    "params": {
+                                        "targetId": target_id,
+                                        "url": info["url"].as_str().unwrap_or("")
+                                    }
+                                }));
+                            }
                         } else {
                             let _ = browser.cdp.call(
                                 "Target.closeTarget",
@@ -448,12 +452,18 @@ fn spawn_root_router(
                                 None,
                                 Duration::from_secs(5),
                             );
-                            let _ = browser.cdp.call(
-                                "Target.detachFromTarget",
-                                json!({"sessionId": child_session}),
-                                None,
-                                Duration::from_secs(5),
-                            );
+                        }
+                    }
+                }
+                "Target.targetDestroyed" => {
+                    if let Some(target_id) = p["targetId"].as_str() {
+                        let guard = sessions.lock().expect("sessions");
+                        for session in guard.values() {
+                            session
+                                .popups
+                                .lock()
+                                .expect("popups")
+                                .remove(target_id);
                         }
                     }
                 }
@@ -485,6 +495,7 @@ fn spawn_root_router(
                     }
                 }
                 _ => {}
+            }
             }
         })
         .ok();
@@ -787,7 +798,7 @@ impl Broker {
                  re-create its views",
             ));
         }
-        let child_session = session
+        let pending = session
             .popups
             .lock()
             .expect("popups")
@@ -805,12 +816,22 @@ impl Broker {
                 .popups
                 .lock()
                 .expect("popups")
-                .insert(target_id.to_string(), child_session);
+                .insert(target_id.to_string(), pending);
             return Err(Error::proto(
                 code::INTERNAL,
                 format!("host view limit reached ({})", self.cfg.max_views),
             ));
         }
+        let attached = browser.cdp.call(
+            "Target.attachToTarget",
+            json!({"targetId": target_id, "flatten": true}),
+            None,
+            browser.call_timeout,
+        )?;
+        let child_session = attached["sessionId"]
+            .as_str()
+            .ok_or_else(|| Error::proto(code::INTERNAL, "attachToTarget: no sessionId"))?
+            .to_string();
         let view = View::create_from_target(
             Arc::clone(&browser),
             &session.context_id,

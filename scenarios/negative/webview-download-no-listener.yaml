@@ -1,0 +1,44 @@
+version: 1
+name: webview-download-no-listener
+description: >-
+  Negative twin for webview-download: without a DownloadListener the download
+  still triggers no onDownloadStart callback; expecting one fails.
+app: fixtures/build/apps/webview-settings-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 768
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewsettings/.MainActivity
+      extras: {arm: download, listener: false}
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "download page ready"}
+      timeout_ms: 12000
+  - tap:
+      selector: {text: {exact: "download note"}}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "download fired"}
+      timeout_ms: 4000

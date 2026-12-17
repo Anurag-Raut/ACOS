@@ -27,6 +27,8 @@ pub struct WireGuest {
     /// Host→guest requests the broker sends (interception, JS calls) are
     /// answered "continue"/empty: these tests never ask the page for anything.
     seen: Arc<Mutex<Vec<(String, Value)>>>,
+    events: Arc<Mutex<Vec<Value>>>,
+    intercept_files: Arc<Mutex<HashMap<String, Value>>>,
     fail_intercepts: Arc<AtomicBool>,
     next: AtomicU32,
     pub closed: Arc<AtomicBool>,
@@ -89,11 +91,15 @@ impl WireGuest {
         let pending = Arc::new(Mutex::new(HashMap::<String, SyncSender<Value>>::new()));
         let blob_waiters = Arc::new(Mutex::new(HashMap::<String, SyncSender<Blob>>::new()));
         let seen = Arc::new(Mutex::new(Vec::new()));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let intercept_files = Arc::new(Mutex::new(HashMap::new()));
         let fail_intercepts = Arc::new(AtomicBool::new(false));
         let closed = Arc::new(AtomicBool::new(false));
         {
             let pending = Arc::clone(&pending);
             let seen = Arc::clone(&seen);
+            let events = Arc::clone(&events);
+            let intercept_files = Arc::clone(&intercept_files);
             let fail_intercepts = Arc::clone(&fail_intercepts);
             let closed = Arc::clone(&closed);
             let writer = Arc::clone(&writer);
@@ -118,7 +124,15 @@ impl WireGuest {
                                         "req.intercept" if fail_intercepts.load(Ordering::SeqCst) => {
                                             json!({"action": "fail", "reason": "net::ERR_ACCESS_DENIED"})
                                         }
-                                        "req.intercept" => json!({"action": "continue"}),
+                                        "req.intercept" => {
+                                            let url = msg["url"].as_str().unwrap_or("").to_string();
+                                            intercept_files
+                                                .lock()
+                                                .unwrap()
+                                                .get(&url)
+                                                .cloned()
+                                                .unwrap_or(json!({"action": "continue"}))
+                                        }
                                         "nav.shouldOverride" => json!({"allow": true}),
                                         _ => json!({"resultJson": "null"}),
                                     };
@@ -130,6 +144,7 @@ impl WireGuest {
                                     continue;
                                 }
                                 if id.is_empty() {
+                                    events.lock().unwrap().push(msg.clone());
                                     continue; // event
                                 }
                                 expect_blob_for = Some(id.clone());
@@ -168,6 +183,8 @@ impl WireGuest {
             pending,
             blobs: blob_rx,
             seen,
+            events,
+            intercept_files,
             fail_intercepts,
             blob_waiters,
             next: AtomicU32::new(1),
@@ -258,6 +275,34 @@ impl WireGuest {
 
     pub fn seen(&self) -> Vec<(String, Value)> {
         self.seen.lock().unwrap().clone()
+    }
+
+    pub fn set_intercept_file(&self, url: &str, answer: Value) {
+        self.intercept_files.lock().unwrap().insert(url.to_string(), answer);
+    }
+
+    pub fn events(&self) -> Vec<Value> {
+        self.events.lock().unwrap().clone()
+    }
+
+    pub fn wait_event(&self, name: &str, timeout: Duration) -> Option<Value> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Some(found) = self
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|e| e["event"].as_str() == Some(name))
+                .cloned()
+            {
+                return Some(found);
+            }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     pub fn set_fail_intercepts(&self, fail: bool) {
