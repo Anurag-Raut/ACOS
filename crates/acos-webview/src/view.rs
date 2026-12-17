@@ -492,6 +492,9 @@ pub struct View {
     /// empties every session's view map (`results/handoff/WVTAIL/evidence/`). The
     /// next attempt therefore drains it first and keeps its pixels.
     pending_frame: Mutex<Option<PendingReply>>,
+    viewport_pending: AtomicBool,
+    viewport_apply: Mutex<()>,
+    screencast_started: AtomicBool,
     pub closed: AtomicBool,
     pub created: Instant,
 }
@@ -584,6 +587,9 @@ impl View {
             window_open: Mutex::new(None),
             frames: Frames::default(),
             pending_frame: Mutex::new(None),
+            viewport_pending: AtomicBool::new(true),
+            viewport_apply: Mutex::new(()),
+            screencast_started: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             created: Instant::now(),
         });
@@ -687,12 +693,16 @@ impl View {
 
     pub fn set_viewport(&self, vp: Viewport) -> Result<()> {
         *self.viewport.lock().expect("viewport") = vp;
-        // WIRE.md §4: the wire carries **device** pixels; DevTools
-        // `setDeviceMetricsOverride` takes CSS pixels and applies
-        // `deviceScaleFactor`. Passing device pixels straight through made the
-        // page 2.625x too large: a full-width heading's AX box was 2530 device
-        // px in a 900 px View (measured), so page text landed outside the View
-        // and a tap by its bounds missed. Divide here, once.
+        self.viewport_pending.store(true, Ordering::SeqCst);
+        self.apply_pending_viewport()
+    }
+
+    fn apply_pending_viewport(&self) -> Result<()> {
+        let _guard = self.viewport_apply.lock().expect("viewport apply");
+        if !self.viewport_pending.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let vp = self.viewport();
         let css_width = (vp.width as f64 / vp.density).round().max(1.0) as u32;
         let css_height = (vp.height as f64 / vp.density).round().max(1.0) as u32;
         let text_zoom = self
@@ -700,52 +710,63 @@ impl View {
             .lock()
             .expect("engine settings")
             .text_zoom;
-        self.call(
-            "Emulation.setDeviceMetricsOverride",
-            json!({
-                "width": css_width,
-                "height": css_height,
-                "deviceScaleFactor": vp.density,
-                // `mobile: true` selects Chromium's wide (980 CSS px) mobile
-                // layout viewport when a page has no `<meta viewport>`, and
-                // honours a `<meta viewport>` that is present. That is exactly
-                // `WebSettings.setUseWideViewPort(true)` (measured: with the
-                // default `false`, a full-width heading's AX box was 2530 device
-                // px in a 900 px View because `mobile: true` was on
-                // unconditionally). The default arm keeps `mobile: false`, i.e.
-                // CSS px = device px / density and `<meta viewport>` ignored.
-                "mobile": self.viewport_options().wide,
-                "textLayoutMode": if text_zoom != 100 { "mobile" } else { "default" },
-                "screenWidth": css_width,
-                "screenHeight": css_height,
-            }),
-            self.browser.call_timeout,
-        )?;
-        self.call(
-            "Emulation.setTouchEmulationEnabled",
-            json!({"enabled": true, "maxTouchPoints": 5}),
-            self.browser.call_timeout,
-        )?;
-        // Subscribe the target to the compositor's frame stream. The frames
-        // themselves are not used (they are CSS-sized like every other capture
-        // — see [`Frames`]); the subscription is what makes Chromium *produce*
-        // a frame for this target while another View is the browser's visible
-        // one (measured: without it only one of two Views ever painted).
-        let _ = self.call("Page.stopScreencast", json!({}), self.browser.call_timeout);
-        self.call(
-            "Page.startScreencast",
-            json!({
-                "format": "png",
-                "maxWidth": vp.width,
-                "maxHeight": vp.height,
-                "everyNthFrame": 1,
-            }),
-            self.browser.call_timeout,
-        )?;
-        // `loadWithOverviewMode` is a *visual* scale on top of the layout, and it
-        // depends on the layout width the call above just set.
-        self.apply_overview_scale()?;
-        Ok(())
+        let result = (|| -> Result<()> {
+            self.call(
+                "Emulation.setDeviceMetricsOverride",
+                json!({
+                    "width": css_width,
+                    "height": css_height,
+                    "deviceScaleFactor": vp.density,
+                    "mobile": self.viewport_options().wide,
+                    "textLayoutMode": if text_zoom != 100 { "mobile" } else { "default" },
+                    "screenWidth": css_width,
+                    "screenHeight": css_height,
+                }),
+                self.browser.call_timeout,
+            )?;
+            self.call(
+                "Emulation.setTouchEmulationEnabled",
+                json!({"enabled": true, "maxTouchPoints": 5}),
+                self.browser.call_timeout,
+            )?;
+            if !self.screencast_started.load(Ordering::SeqCst) {
+                let _ = self.call("Page.stopScreencast", json!({}), self.browser.call_timeout);
+                self.call(
+                    "Page.startScreencast",
+                    json!({
+                        "format": "png",
+                        "maxWidth": vp.width,
+                        "maxHeight": vp.height,
+                        "everyNthFrame": 1,
+                    }),
+                    self.browser.call_timeout,
+                )?;
+                self.screencast_started.store(true, Ordering::SeqCst);
+            }
+            self.apply_overview_scale()?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.viewport_pending.store(false, Ordering::SeqCst);
+                Ok(())
+            }
+            Err(e) if Self::is_transient_engine_error(&e.to_string()) => {
+                Ok(())
+            }
+            Err(e) => {
+                self.viewport_pending.store(false, Ordering::SeqCst);
+                Err(e)
+            }
+        }
+    }
+
+    fn retry_pending_viewport(&self) -> bool {
+        if !self.viewport_pending.load(Ordering::SeqCst) {
+            return false;
+        }
+        let _ = self.apply_pending_viewport();
+        self.viewport_pending.load(Ordering::SeqCst)
     }
 
     /// Read the document's viewport `minimum-scale`, `maximum-scale` and
@@ -837,9 +858,10 @@ impl View {
         let (final_url, title) = self
             .nav
             .wait_load(started_before, self.browser.nav_timeout)?;
+        self.retry_pending_viewport();
         // A new document lays out at its own width, so `loadWithOverviewMode`
         // re-fits it (Chromium's own `WebView` does the same on `onPageFinished`).
-        if self.viewport_options().overview {
+        if self.viewport_options().overview && !self.viewport_pending.load(Ordering::SeqCst) {
             self.apply_overview_scale()?;
         }
         Ok(json!({
@@ -1657,6 +1679,7 @@ impl View {
     /// one, or block it for the whole call timeout.
     fn begin_frame(&self, ctx: AttemptCtx<'_>) -> Attempt {
         let t0 = Instant::now();
+        self.retry_pending_viewport();
         // One `beginFrame` per view at a time, always: the request a previous
         // attempt left behind is drained (and its pixels kept) before a new one
         // is issued, because two outstanding frames for one page make the
@@ -2327,11 +2350,13 @@ impl View {
                     if url.starts_with("about:") && url != "about:blank" {
                         return None;
                     }
+                    self.viewport_pending.store(true, Ordering::SeqCst);
                     return Some(ViewEvent::NavigationCommitted { url });
                 }
                 None
             }
             "Page.loadEventFired" => {
+                self.retry_pending_viewport();
                 let (url, title, back, forward) = match self.call(
                     "Runtime.evaluate",
                     json!({
