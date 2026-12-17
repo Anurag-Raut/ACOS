@@ -42,6 +42,6 @@ steps:
       timeout_ms: 30000
   - assert_text:
       selector: {id: status}
-      text: {contains: "clamped=true"}
+      text: {regex: 'pinch result scale=(1\.[5-9][0-9]|2\.00) max=(1\.[5-9][0-9]|2\.00) increased=true clamped=true'}
       timeout_ms: 10000
   - assert_no_crash: {}

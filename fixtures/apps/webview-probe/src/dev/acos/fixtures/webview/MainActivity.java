@@ -292,12 +292,31 @@ public class MainActivity extends Activity {
             view.dispatchTouchEvent(twoPointer(
                     now, now + 80, android.view.MotionEvent.ACTION_UP, cx - 400, cy, cx + 400, cy));
             append("pinch dispatched");
-            view.postDelayed(() -> view.evaluateJavascript(
-                    "(function(){var s=(window.visualViewport?window.visualViewport.scale:1);"
-                            + "return s.toFixed(2)+' clamped='+(s<=2.0001);})()",
-                    value -> append("pinch result scale="
-                            + String.valueOf(value).replace("\"", ""))),
-                    400);
+            final double[] max = {1.0};
+            final double[] last = {1.0};
+            final int[] samples = {0};
+            final Runnable[] poll = new Runnable[1];
+            poll[0] = () -> view.evaluateJavascript(
+                    "(function(){return (window.visualViewport?window.visualViewport.scale:1).toFixed(4);})()",
+                    value -> {
+                        try {
+                            double s = Double.parseDouble(
+                                    String.valueOf(value).replace("\"", ""));
+                            last[0] = s;
+                            if (s > max[0]) {
+                                max[0] = s;
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        if (++samples[0] >= 10) {
+                            append(String.format(java.util.Locale.US,
+                                    "pinch result scale=%.2f max=%.2f increased=%s clamped=%s",
+                                    last[0], max[0], max[0] > 1.0, max[0] <= 2.0001));
+                        } else {
+                            view.postDelayed(poll[0], 100);
+                        }
+                    });
+            view.postDelayed(poll[0], 100);
         } catch (Throwable t) {
             append("pinch FAILED=" + t);
         }
