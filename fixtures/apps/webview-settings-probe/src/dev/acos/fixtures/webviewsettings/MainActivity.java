@@ -491,6 +491,7 @@ public class MainActivity extends Activity {
         s.setSupportMultipleWindows(true);
         final SettingsWebView child = new SettingsWebView(this);
         child.getSettings().setJavaScriptEnabled(true);
+        child.getSettings().setCacheMode(WebSettings.LOAD_NO_CACHE);
         child.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageFinished(WebView view, String url) {

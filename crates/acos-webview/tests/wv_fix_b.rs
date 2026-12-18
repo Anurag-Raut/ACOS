@@ -87,6 +87,39 @@ fn wait_eval_contains(guest: &WireGuest, view: i64, script: &str, needle: &str) 
     }
 }
 
+fn wait_log_contains(path: &Path, needle: &str, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if text.contains(needle) {
+                return;
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!("timed out waiting for log {needle:?} in {}", path.display());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_new_window_after(guest: &WireGuest, seen: usize, timeout: Duration) -> Value {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let events: Vec<Value> = guest
+            .events()
+            .into_iter()
+            .filter(|event| event["event"] == json!("newWindow"))
+            .collect();
+        if events.len() > seen {
+            return events[seen].clone();
+        }
+        if Instant::now() >= deadline {
+            panic!("timed out waiting for newWindow #{seen}");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 struct ProbeServer {
     addr: SocketAddr,
     port: u16,
@@ -638,6 +671,11 @@ fn file_popup_cannot_read_host_file_when_adopted_or_closed() {
     let event = guest
         .wait_event("newWindow", Duration::from_secs(5))
         .expect("newWindow for file popup");
+    assert_eq!(
+        event["url"],
+        json!("file:///etc/hosts"),
+        "newWindow must carry the paused Document URL before adoption: {event}"
+    );
     let target = event["targetId"].as_str().expect("targetId").to_string();
     let seen_before = intercept_urls(&guest);
     assert!(
@@ -1530,7 +1568,7 @@ fn closing_popup_during_document_wait_returns_no_view() {
         .wait_event("newWindow", Duration::from_secs(5))
         .expect("newWindow for popup");
     let target = event["targetId"].as_str().expect("targetId").to_string();
-    let started = Instant::now();
+    let log = root.join("broker.log");
     let result = std::thread::scope(|scope| {
         let adopt = scope.spawn(|| {
             guest.call(
@@ -1544,21 +1582,27 @@ fn closing_popup_during_document_wait_returns_no_view() {
                 }),
             )
         });
-        std::thread::sleep(Duration::from_millis(120));
+        wait_log_contains(
+            &log,
+            &format!("adoption waiting target={target}"),
+            Duration::from_secs(5),
+        );
+        let started = Instant::now();
         let closed = eval_view(
             &guest,
             1,
             "(function(){try{window.__w.close();return String(window.__w.closed);}catch(e){return 'err:'+e;}})()",
         );
         assert_eq!(closed, "true", "popup proxy must report closed");
-        adopt.join().expect("adoption thread")
+        let outcome = adopt.join().expect("adoption thread");
+        (outcome, started.elapsed())
     });
+    let (result, elapsed) = result;
     let err = result.expect_err("closed popup must not adopt");
     assert_eq!(err["code"], json!("NO_VIEW"), "{err}");
     assert!(
-        started.elapsed() < Duration::from_millis(1200),
-        "cancellation must cut the Document wait short: {:?}",
-        started.elapsed()
+        elapsed < Duration::from_millis(400),
+        "cancellation must cut the Document wait short: {elapsed:?}"
     );
     teardown(root, guest, g);
 }
@@ -1676,6 +1720,280 @@ fn initial_load_failure_reports_structured_error() {
     assert!(
         event["code"].as_str().is_some_and(|c| !c.is_empty()),
         "failure event needs a structured code: {event}"
+    );
+    teardown(root, guest, g);
+}
+
+
+#[test]
+fn closing_popup_during_adoption_with_no_cache_never_returns_internal() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "closing_popup_during_adoption_with_no_cache_never_returns_internal",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let base = std::env::var_os("ACOS_VIEW_TEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("acos-wvfixb-{}", std::process::id()))
+        });
+    let gate_file = base.join(format!(
+        "b{}-popup-late-close-release-gate.txt",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&base).expect("create scratch base");
+    std::fs::write(&gate_file, "").expect("init release gate");
+    std::env::set_var("ACOS_WEBVIEW_TEST_RELEASE_GATE", &gate_file);
+    let (root, g, guest) = setup("popup-late-close");
+    guest
+        .call(
+            "view.settings",
+            json!({"view": 1, "settings": {
+                "supportMultipleWindows": true,
+                "javascriptEnabled": true
+            }}),
+        )
+        .expect("windows on");
+    guest
+        .call(
+            "view.loadData",
+            json!({"view": 1, "mime": "text/html", "encoding": "utf8",
+                   "data": "<!doctype html><html><body><p id=o>opener</p></body></html>"}),
+        )
+        .expect("load host");
+    wait_eval_contains(
+        &guest,
+        1,
+        "document.getElementById('o') ? document.getElementById('o').textContent : ''",
+        "opener",
+    );
+    let log = root.join("broker.log");
+    let mut saw_cancelled = false;
+    for iteration in 0..6usize {
+        let seen = guest
+            .events()
+            .into_iter()
+            .filter(|event| event["event"] == json!("newWindow"))
+            .count();
+        eval_view(
+            &guest,
+            1,
+            "String(window.__w = window.open('about:blank'))",
+        );
+        let event = wait_new_window_after(&guest, seen, Duration::from_secs(5));
+        let target = event["targetId"].as_str().expect("targetId").to_string();
+        std::fs::write(&gate_file, format!("{target}\n")).expect("write release gate");
+        let outcome = std::thread::scope(|scope| {
+            let adopt = scope.spawn(|| {
+                guest.call(
+                    "view.create",
+                    json!({
+                        "view": 2,
+                        "width": 900,
+                        "height": 420,
+                        "density": 2.625,
+                        "targetId": target,
+                        "settings": {"cacheMode": 2}
+                    }),
+                )
+            });
+            wait_log_contains(
+                &log,
+                &format!("adoption release target={target}"),
+                Duration::from_secs(5),
+            );
+            if iteration % 2 == 1 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let _ = eval_view(
+                &guest,
+                1,
+                "(function(){try{window.__w.close();}catch(e){}return 'closed';})()",
+            );
+            std::thread::sleep(Duration::from_millis(50));
+            std::fs::write(&gate_file, "").expect("clear release gate");
+            adopt.join().expect("adoption thread")
+        });
+        match outcome {
+            Ok(_) => {
+                let _ = guest.call("view.destroy", json!({"view": 2}));
+            }
+            Err(err) => {
+                assert_eq!(err["code"], json!("NO_VIEW"), "{err}");
+                saw_cancelled = true;
+            }
+        }
+    }
+    std::env::remove_var("ACOS_WEBVIEW_TEST_RELEASE_GATE");
+    let _ = std::fs::remove_file(&gate_file);
+    assert!(saw_cancelled, "popup close during adoption must return NO_VIEW");
+    teardown(root, guest, g);
+}
+
+#[test]
+fn adoption_setup_validation_errors_keep_their_codes() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "adoption_setup_validation_errors_keep_their_codes",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("popup-validation");
+    guest
+        .call(
+            "view.settings",
+            json!({"view": 1, "settings": {
+                "supportMultipleWindows": true,
+                "javascriptEnabled": true
+            }}),
+        )
+        .expect("windows on");
+    guest
+        .call(
+            "view.loadData",
+            json!({"view": 1, "mime": "text/html", "encoding": "utf8",
+                   "data": "<!doctype html><html><body><p id=o>opener</p></body></html>"}),
+        )
+        .expect("load host");
+    wait_eval_contains(
+        &guest,
+        1,
+        "document.getElementById('o') ? document.getElementById('o').textContent : ''",
+        "opener",
+    );
+    let seen = guest
+        .events()
+        .into_iter()
+        .filter(|event| event["event"] == json!("newWindow"))
+        .count();
+    eval_view(
+        &guest,
+        1,
+        "String(window.__w = window.open('about:blank'))",
+    );
+    let event = wait_new_window_after(&guest, seen, Duration::from_secs(5));
+    let target = event["targetId"].as_str().expect("targetId").to_string();
+    let err = guest
+        .call(
+            "view.create",
+            json!({
+                "view": 2,
+                "width": 900,
+                "height": 420,
+                "density": 2.625,
+                "targetId": target,
+                "javascriptInterfaces": {"bad": "not-an-array"}
+            }),
+        )
+        .expect_err("malformed interfaces must fail");
+    assert_eq!(err["code"], json!("BAD_REQUEST"), "{err}");
+    let seen = guest
+        .events()
+        .into_iter()
+        .filter(|event| event["event"] == json!("newWindow"))
+        .count();
+    eval_view(
+        &guest,
+        1,
+        "String(window.__w = window.open('about:blank'))",
+    );
+    let event = wait_new_window_after(&guest, seen, Duration::from_secs(5));
+    let target = event["targetId"].as_str().expect("targetId").to_string();
+    let err = guest
+        .call(
+            "view.create",
+            json!({
+                "view": 2,
+                "width": 900,
+                "height": 420,
+                "density": 2.625,
+                "targetId": target,
+                "settings": {"cacheMode": 5}
+            }),
+        )
+        .expect_err("rejected setting must fail");
+    assert_eq!(err["code"], json!("UNSUPPORTED"), "{err}");
+    teardown(root, guest, g);
+}
+
+#[test]
+fn explicit_load_starts_promptly_behind_stalled_initial_page() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "explicit_load_starts_promptly_behind_stalled_initial_page",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("nav-stall");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind stalled server");
+    let port = listener.local_addr().expect("addr").port();
+    let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = accepted_tx.send(());
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let _ = stop_rx.recv();
+        }
+    });
+    guest
+        .call(
+            "view.create",
+            json!({
+                "view": 2,
+                "width": 900,
+                "height": 420,
+                "density": 2.625,
+                "url": format!("http://127.0.0.1:{port}/slow"),
+                "javascriptEnabled": true
+            }),
+        )
+        .expect("create with stalled initial url");
+    accepted_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("initial navigation must reach the stalled server");
+    let second = "file:///data/user/0/app/files/second.html";
+    fulfill_file(
+        &guest,
+        second,
+        "text/html",
+        "<!doctype html><html><body><h1 id=h>second page</h1></body></html>",
+        json!({}),
+    );
+    let started = Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let result = guest.call("view.loadUrl", json!({"view": 2, "url": second}));
+            let _ = tx.send(result);
+        });
+        rx.recv_timeout(Duration::from_secs(4)).ok()
+    });
+    let elapsed = started.elapsed();
+    let _ = stop_tx.send(());
+    let _ = server.join();
+    let result = result.unwrap_or_else(|| panic!("explicit load was blocked: {elapsed:?}"));
+    result.expect("explicit load");
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "explicit load waited behind the stalled page: {elapsed:?}"
+    );
+    wait_eval_contains(
+        &guest,
+        2,
+        "document.getElementById('h') ? document.getElementById('h').textContent : ''",
+        "second page",
     );
     teardown(root, guest, g);
 }
