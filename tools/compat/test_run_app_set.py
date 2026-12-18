@@ -211,7 +211,9 @@ class WebViewPixelHonestyTest(unittest.TestCase):
                 path = Path(tmp) / "sparse-stable.png"
                 write_three_band_png(path, width, 400, rect=(20, 20, 50, 40))
                 result = mod.blank_webview_outcome(nodes, path)
-            self.assertIsNone(result, "width %d: %r" % (width, result))
+            self.assertIsNotNone(result, "width %d: %r" % (width, result))
+            self.assertEqual((result[0], result[1]), ("degraded", "BLANK_WEBVIEW"),
+                             "width %d: %r" % (width, result))
 
     def test_painted_text_only_page_with_page_text_children_passes(self):
         paragraphs = [(80, 100, 1000, 320), (80, 400, 1000, 620), (80, 700, 1000, 920)]
@@ -337,13 +339,14 @@ class WebViewPixelHonestyTest(unittest.TestCase):
             result = mod.blank_webview_outcome(nodes, path)
         self.assertEqual((result[0], result[1]), ("degraded", "BLANK_WEBVIEW"))
 
-    def test_sparse_fullscreen_webview_with_short_note_passes(self):
+    def test_sparse_fullscreen_webview_with_short_note_is_blank(self):
         nodes = [{"class": "android.webkit.WebView", "bounds": "[0,0][300,400]",
                   "visible": True, "text": ""}]
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "sparse-note.png"
             write_three_band_png(path, 300, 400, rect=(20, 20, 50, 40))
-            self.assertIsNone(mod.blank_webview_outcome(nodes, path))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertEqual((result[0], result[1]), ("degraded", "BLANK_WEBVIEW"))
 
     def test_webview_present_with_no_checked_region_is_degraded(self):
         nodes = [{"class": "android.webkit.WebView", "bounds": "[-100,-100][-10,-10]",
@@ -412,8 +415,8 @@ class WebViewPixelHonestyTest(unittest.TestCase):
             path = Path(tmp) / "covered.png"
             write_three_band_png(path, 300, 400, rect=(0, 0, 300, 400))
             result = mod.blank_webview_outcome(nodes, path)
-        self.assertEqual((result[0], result[1]), ("degraded", "BLANK_WEBVIEW"))
-        self.assertIn("no unoccluded", result[2])
+        self.assertEqual((result[0], result[1]), ("degraded", "WEBVIEW_UNVERIFIED"))
+        self.assertIn("exposed", result[2])
 
     def test_native_overlay_does_not_make_blank_webview_painted(self):
         nodes = [
@@ -427,6 +430,240 @@ class WebViewPixelHonestyTest(unittest.TestCase):
             write_three_band_png(path, 300, 400, rect=(100, 100, 180, 180))
             result = mod.blank_webview_outcome(nodes, path)
         self.assertEqual((result[0], result[1]), ("degraded", "BLANK_WEBVIEW"))
+
+    def test_wrapper_does_not_suppress_inner_webview_check(self):
+        tree = {"result": {"tree": {"nodes": [{
+            "class": "com.reactnativecommunity.webview.RNCWebViewWrapper",
+            "bounds": "[0,0][300,400]",
+            "visible": True,
+            "text": "",
+            "children": [
+                {"class": "android.webkit.WebView", "bounds": "[0,0][300,400]",
+                 "visible": True, "text": "", "children": []},
+                {"class": "android.widget.ProgressBar", "bounds": "[100,100][180,180]",
+                 "visible": True, "clickable": False},
+            ],
+        }]}}}
+        nodes = mod.tree_nodes(tree)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "wrapper.png"
+            write_three_band_png(path, 300, 400, rect=(100, 100, 180, 180))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0], "degraded")
+        self.assertIn(result[1], ("BLANK_WEBVIEW", "WEBVIEW_UNVERIFIED"))
+
+    def test_spinner_child_inside_webview_is_masked(self):
+        tree = {"result": {"tree": {"nodes": [{
+            "class": "android.webkit.WebView",
+            "bounds": "[0,0][300,400]",
+            "visible": True,
+            "text": "",
+            "children": [{
+                "class": "android.widget.ProgressBar",
+                "bounds": "[100,100][180,180]",
+                "visible": True,
+                "clickable": False,
+                "children": [],
+            }],
+        }]}}}
+        nodes = mod.tree_nodes(tree)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "spinner-child.png"
+            write_three_band_png(path, 300, 400, rect=(100, 100, 180, 180))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0], "degraded")
+        self.assertIn(result[1], ("BLANK_WEBVIEW", "WEBVIEW_UNVERIFIED"))
+
+    def test_overlay_listed_first_still_masks_blank_webview(self):
+        nodes = [
+            {"class": "android.widget.ProgressBar", "bounds": "[100,100][180,180]",
+             "visible": True, "clickable": False},
+            {"class": "android.webkit.WebView", "bounds": "[0,0][300,400]",
+             "visible": True, "text": ""},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "overlay-first.png"
+            write_three_band_png(path, 300, 400, rect=(100, 100, 180, 180))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0], "degraded")
+        self.assertIn(result[1], ("BLANK_WEBVIEW", "WEBVIEW_UNVERIFIED"))
+
+    def test_shaded_perimeter_with_masked_page_text_is_blank(self):
+        tree = {"result": {"tree": {"nodes": [{
+            "class": "android.webkit.WebView",
+            "bounds": "[0,0][300,400]",
+            "visible": True,
+            "text": "",
+            "children": [{
+                "class": "android.widget.TextView",
+                "bounds": "[0,0][300,30]",
+                "visible": True,
+                "text": "Page title",
+                "children": [],
+            }],
+        }]}}}
+        nodes = mod.tree_nodes(tree)
+        def pixel(x, y):
+            if x == 0 or y == 0:
+                return (90, 90, 90, 255)
+            if x == 299 or y == 399:
+                return (200, 200, 200, 255)
+            return (255, 255, 255, 255)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "shaded-text.png"
+            write_pixels_png(path, 300, 400, pixel)
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0], "degraded")
+        self.assertIn(result[1], ("BLANK_WEBVIEW", "WEBVIEW_UNVERIFIED"))
+
+    def test_page_text_under_spinner_does_not_make_blank_webview_pass(self):
+        tree = {"result": {"tree": {"nodes": [
+            {"class": "android.webkit.WebView", "bounds": "[0,0][1080,2400]",
+             "visible": True, "text": "", "children": [{
+                 "class": "android.widget.TextView", "bounds": "[500,1170][580,1230]",
+                 "visible": True, "text": "Loading", "children": [],
+             }]},
+            {"class": "android.widget.ProgressBar", "bounds": "[492,1152][588,1248]",
+             "visible": True, "clickable": False},
+        ]}}}
+        nodes = mod.tree_nodes(tree)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "spinner-text.png"
+            write_three_band_png(path, 1080, 2400, rect=(492, 1152, 588, 1248))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0], "degraded")
+        self.assertIn(result[1], ("BLANK_WEBVIEW", "WEBVIEW_UNVERIFIED"))
+
+    def test_page_text_under_fab_does_not_make_blank_webview_pass(self):
+        tree = {"result": {"tree": {"nodes": [
+            {"class": "android.webkit.WebView", "bounds": "[0,0][1080,2400]",
+             "visible": True, "text": "", "children": [{
+                 "class": "android.widget.TextView", "bounds": "[900,2200][1060,2300]",
+                 "visible": True, "text": "Footer link", "children": [],
+             }]},
+            {"class": "android.widget.Button", "bounds": "[940,2140][1060,2260]",
+             "visible": True, "clickable": True},
+        ]}}}
+        nodes = mod.tree_nodes(tree)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fab-text.png"
+            write_three_band_png(path, 1080, 2400, rect=(940, 2140, 1060, 2260))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0], "degraded")
+        self.assertIn(result[1], ("BLANK_WEBVIEW", "WEBVIEW_UNVERIFIED"))
+
+    def test_page_text_under_spinner_with_blank_title_elsewhere_is_blank(self):
+        tree = {"result": {"tree": {"nodes": [
+            {"class": "android.webkit.WebView", "bounds": "[0,0][1080,2400]",
+             "visible": True, "text": "", "children": [
+                 {"class": "android.widget.TextView", "bounds": "[500,1170][580,1230]",
+                  "visible": True, "text": "Loading", "children": []},
+                 {"class": "android.widget.TextView", "bounds": "[100,100][300,140]",
+                  "visible": True, "text": "Title", "children": []},
+             ]},
+            {"class": "android.widget.ProgressBar", "bounds": "[492,1152][588,1248]",
+             "visible": True, "clickable": False},
+        ]}}}
+        nodes = mod.tree_nodes(tree)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "spinner-title.png"
+            write_three_band_png(path, 1080, 2400, rect=(492, 1152, 588, 1248))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0], "degraded")
+        self.assertIn(result[1], ("BLANK_WEBVIEW", "WEBVIEW_UNVERIFIED"))
+
+    def test_masked_page_text_on_painted_page_gives_neither_evidence_nor_failure(self):
+        tree = {"result": {"tree": {"nodes": [
+            {"class": "android.webkit.WebView", "bounds": "[0,0][300,400]",
+             "visible": True, "text": "", "children": [{
+                 "class": "android.widget.TextView", "bounds": "[100,200][200,280]",
+                 "visible": True, "text": "Hidden", "children": [],
+             }]},
+            {"class": "android.widget.ProgressBar", "bounds": "[90,190][210,290]",
+             "visible": True, "clickable": False},
+        ]}}}
+        nodes = mod.tree_nodes(tree)
+        def pixel(x, y):
+            if x < 100:
+                return (220, 40, 40, 255)
+            if x < 200:
+                return (40, 180, 40, 255)
+            return (40, 40, 220, 255)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "masked-text-painted.png"
+            write_pixels_png(path, 300, 400, pixel)
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertIsNone(result)
+
+    def test_mostly_masked_page_text_on_painted_page_is_ignored(self):
+        tree = {"result": {"tree": {"nodes": [
+            {"class": "android.webkit.WebView", "bounds": "[0,0][300,400]",
+             "visible": True, "text": "", "children": [{
+                 "class": "android.widget.TextView", "bounds": "[100,200][200,280]",
+                 "visible": True, "text": "Hidden", "children": [],
+             }]},
+            {"class": "android.widget.ProgressBar", "bounds": "[100,200][200,256]",
+             "visible": True, "clickable": False},
+        ]}}}
+        nodes = mod.tree_nodes(tree)
+        def pixel(x, y):
+            if x < 100:
+                return (220, 40, 40, 255)
+            if x < 200:
+                return (40, 180, 40, 255)
+            return (40, 40, 220, 255)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mostly-masked-text.png"
+            write_pixels_png(path, 300, 400, pixel)
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertIsNone(result)
+
+    def test_exposed_interior_under_quarter_is_unverified(self):
+        nodes = [
+            {"class": "android.webkit.WebView", "bounds": "[0,0][300,400]",
+             "visible": True, "text": ""},
+            {"class": "android.widget.FrameLayout", "bounds": "[0,0][300,330]",
+             "visible": True, "clickable": False},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mostly-covered.png"
+            write_three_band_png(path, 300, 400, rect=(0, 0, 300, 330))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertEqual((result[0], result[1]), ("degraded", "WEBVIEW_UNVERIFIED"))
+
+    def test_wrapper_with_painted_text_in_inner_webview_passes(self):
+        tree = {"result": {"tree": {"nodes": [{
+            "class": "com.reactnativecommunity.webview.RNCWebViewWrapper",
+            "bounds": "[0,0][300,400]",
+            "visible": True,
+            "text": "",
+            "children": [{
+                "class": "android.webkit.WebView",
+                "bounds": "[0,0][300,400]",
+                "visible": True,
+                "text": "",
+                "children": [{
+                    "class": "android.widget.TextView",
+                    "bounds": "[20,20][60,40]",
+                    "visible": True,
+                    "text": "Sparse note",
+                    "children": [],
+                }],
+            }],
+        }]}}}
+        nodes = mod.tree_nodes(tree)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "wrapper-painted.png"
+            write_three_band_png(path, 300, 400, rect=(20, 20, 60, 40))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertIsNone(result)
 
     def _two_tap_flow(self, final_result):
         calls = []
