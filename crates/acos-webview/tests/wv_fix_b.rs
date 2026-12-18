@@ -917,6 +917,308 @@ fn about_blank_popup_adopts_without_the_fixed_wait() {
 }
 
 #[test]
+fn hello_rejects_mismatched_session_and_does_not_rebind() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "hello_rejects_mismatched_session_and_does_not_rebind",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let root = scratch("session-bind");
+    let broker_socket = root.join("run").join("broker.sock");
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_acos-webview"));
+    let g = gate(&root, &broker_socket, &bin);
+    let guest = WireGuest::connect(g.socket());
+    let bad = guest
+        .call(
+            "hello",
+            json!({"proto": 2, "client": "test/1", "session": "other-session"}),
+        )
+        .expect_err("mismatched session must be rejected");
+    assert_eq!(bad["code"], json!("BAD_REQUEST"), "{bad}");
+    let ok = guest
+        .call("hello", json!({"proto": 2, "client": "test/1"}))
+        .expect("normal hello");
+    assert_eq!(ok["session"], json!("wv-fixb"), "{ok}");
+    guest
+        .call(
+            "view.create",
+            json!({"view": 1, "width": 900, "height": 420, "density": 2.625}),
+        )
+        .expect("view.create");
+    let rebind = guest
+        .call(
+            "hello",
+            json!({"proto": 2, "client": "test/1", "session": "other-session"}),
+        )
+        .expect_err("later hello must not rebind");
+    assert_eq!(rebind["code"], json!("BAD_REQUEST"), "{rebind}");
+    let again = guest
+        .call("hello", json!({"proto": 2, "client": "test/1"}))
+        .expect("repeat hello");
+    assert_eq!(again["session"], json!("wv-fixb"), "{again}");
+    assert!(guest
+        .call(
+            "view.evaluateJavascript",
+            json!({"view": 1, "script": "1+1"})
+        )
+        .is_ok());
+    teardown(root, guest, g);
+}
+
+#[test]
+fn create_initial_url_routes_through_file_policy() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "create_initial_url_routes_through_file_policy",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("create-url");
+    guest.set_fail_intercepts(true);
+    guest
+        .call(
+            "view.create",
+            json!({
+                "view": 2,
+                "width": 900,
+                "height": 420,
+                "density": 2.625,
+                "url": "file:///etc/hosts",
+                "javascriptEnabled": true,
+                "settings": {
+                    "allowFileAccess": true,
+                    "allowFileAccessFromFileURLs": true
+                }
+            }),
+        )
+        .expect("view.create with initial file url");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !intercept_urls(&guest).contains(&"file:///etc/hosts".to_string()) {
+        assert!(
+            Instant::now() < deadline,
+            "initial URL bypassed interception: {:?}",
+            intercept_urls(&guest)
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    std::thread::sleep(Duration::from_millis(150));
+    let denied_body = eval_view(&guest, 2, "document.body ? document.body.textContent : ''");
+    assert!(
+        !denied_body.contains("localhost") && !denied_body.contains("127.0.0.1"),
+        "initial file URL leaked host content: {denied_body:?}"
+    );
+
+    guest.set_fail_intercepts(false);
+    let initial = "file:///data/user/0/app/files/initial.html";
+    fulfill_file(
+        &guest,
+        initial,
+        "text/html",
+        "<!doctype html><html><body><h1 id=h>initial page</h1></body></html>",
+        json!({}),
+    );
+    guest
+        .call(
+            "view.create",
+            json!({
+                "view": 3,
+                "width": 900,
+                "height": 420,
+                "density": 2.625,
+                "url": initial,
+                "javascriptEnabled": true,
+                "settings": {
+                    "allowFileAccess": true,
+                    "allowFileAccessFromFileURLs": true
+                }
+            }),
+        )
+        .expect("view.create with fulfilled initial url");
+    wait_eval_contains(
+        &guest,
+        3,
+        "document.getElementById('h') ? document.getElementById('h').textContent : ''",
+        "initial page",
+    );
+    assert!(
+        intercept_urls(&guest).contains(&initial.to_string()),
+        "fulfilled initial URL was not intercepted: {:?}",
+        intercept_urls(&guest)
+    );
+    teardown(root, guest, g);
+}
+
+#[test]
+fn adopted_popup_has_javascript_interfaces_before_first_inline_script() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "adopted_popup_has_javascript_interfaces_before_first_inline_script",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("popup-jsi");
+    let opener_url = "file:///data/user/0/app/files/popup-opener-inline.html";
+    let popup_url = "file:///data/user/0/app/files/popup-inline.html";
+    fulfill_file(
+        &guest,
+        opener_url,
+        "text/html",
+        "<!doctype html><html><body><p id=o>opener</p></body></html>",
+        json!({}),
+    );
+    fulfill_file(
+        &guest,
+        popup_url,
+        "text/html",
+        "<!doctype html><html><body><h1 id=h>popup inline</h1><script>window.__bt=typeof window.childBridge;window.__pt=window.childBridge?typeof window.childBridge.ping:'missing';document.title='inline-ran';</script></body></html>",
+        json!({}),
+    );
+    guest
+        .call(
+            "view.settings",
+            json!({"view": 1, "settings": {
+                "supportMultipleWindows": true,
+                "allowFileAccess": true,
+                "allowFileAccessFromFileURLs": true,
+                "javascriptEnabled": true
+            }}),
+        )
+        .expect("opener settings");
+    guest
+        .call("view.loadUrl", json!({"view": 1, "url": opener_url}))
+        .expect("load opener");
+    wait_eval_contains(
+        &guest,
+        1,
+        "document.getElementById('o') ? document.getElementById('o').textContent : ''",
+        "opener",
+    );
+    eval_view(
+        &guest,
+        1,
+        &format!("String(window.open('{popup_url}'))"),
+    );
+    let event = guest
+        .wait_event("newWindow", Duration::from_secs(5))
+        .expect("newWindow for popup");
+    let target = event["targetId"].as_str().expect("targetId").to_string();
+    guest
+        .call(
+            "view.create",
+            json!({
+                "view": 2,
+                "width": 900,
+                "height": 420,
+                "density": 2.625,
+                "targetId": target,
+                "javascriptEnabled": true,
+                "settings": {
+                    "allowFileAccess": true,
+                    "allowFileAccessFromFileURLs": true
+                },
+                "javascriptInterfaces": {
+                    "childBridge": ["ping"]
+                }
+            }),
+        )
+        .expect("adopt popup with javascript interface");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let state = eval_view(
+            &guest,
+            2,
+            "(function(){return String(document.title)+'|'+String(window.__bt)+':'+String(window.__pt);})()",
+        );
+        if state == "inline-ran|object:function" {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let body = eval_view(&guest, 2, "document.body ? document.body.textContent : ''");
+            panic!("popup inline page did not load: state={state:?} body={body:?}");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        eval_view(&guest, 2, "String(window.__bt)+':'+String(window.__pt)"),
+        "object:function"
+    );
+    assert!(
+        intercept_urls(&guest).contains(&popup_url.to_string()),
+        "popup first load must be intercepted: {:?}",
+        intercept_urls(&guest)
+    );
+    teardown(root, guest, g);
+}
+
+#[test]
+fn adopting_closed_popup_target_returns_no_view() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "adopting_closed_popup_target_returns_no_view",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("popup-closed");
+    guest
+        .call(
+            "view.settings",
+            json!({"view": 1, "settings": {
+                "supportMultipleWindows": true,
+                "javascriptEnabled": true
+            }}),
+        )
+        .expect("windows on");
+    guest
+        .call(
+            "view.loadData",
+            json!({"view": 1, "mime": "text/html", "encoding": "utf8",
+                   "data": "<!doctype html><html><body><p id=o>opener</p></body></html>"}),
+        )
+        .expect("load host");
+    wait_eval_contains(
+        &guest,
+        1,
+        "document.getElementById('o') ? document.getElementById('o').textContent : ''",
+        "opener",
+    );
+    eval_view(&guest, 1, "String(window.__w = window.open('about:blank'))");
+    let event = guest
+        .wait_event("newWindow", Duration::from_secs(5))
+        .expect("newWindow for popup");
+    let target = event["targetId"].as_str().expect("targetId").to_string();
+    guest
+        .call("view.closeWindow", json!({"view": 1, "targetId": target}))
+        .expect("close popup");
+    let err = guest
+        .call(
+            "view.create",
+            json!({
+                "view": 2,
+                "width": 900,
+                "height": 420,
+                "density": 2.625,
+                "targetId": target
+            }),
+        )
+        .expect_err("closed popup must not adopt");
+    assert_eq!(err["code"], json!("NO_VIEW"), "{err}");
+    teardown(root, guest, g);
+}
+
+#[test]
 fn loopback_http_page_is_not_mixed_content_blocked() {
     if acos_test_support::require_prereq(
         engine_test_enabled(),

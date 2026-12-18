@@ -524,6 +524,7 @@ fn spawn_root_router(
                                 continue;
                             }
                         };
+                        let popup_url = info["url"].as_str().unwrap_or("").to_string();
                         let _ = browser.cdp.call(
                             "Runtime.runIfWaitingForDebugger",
                             json!({}),
@@ -537,7 +538,7 @@ fn spawn_root_router(
                                 PopupState {
                                     session: child_session.to_string(),
                                     opener: view.target_id.clone(),
-                                    url: info["url"].as_str().unwrap_or("").to_string(),
+                                    url: popup_url.clone(),
                                     settings: Some(settings),
                                     preinitialized: true,
                                 },
@@ -546,7 +547,7 @@ fn spawn_root_router(
                                 "method": "__acos_popup__",
                                 "params": {
                                     "targetId": target_id,
-                                    "url": info["url"].as_str().unwrap_or("")
+                                    "url": popup_url
                                 }
                             }));
                         }
@@ -581,7 +582,7 @@ fn spawn_root_router(
                                     .values()
                                     .find(|view| view.target_id == popup.opener)
                                 {
-                                    opener.forget_popup_opened_url(target_id);
+                                    opener.cancel_popup(target_id);
                                 }
                             }
                         }
@@ -879,7 +880,6 @@ impl Broker {
         session: &Arc<Session>,
         id: i64,
         viewport: Viewport,
-        url: &str,
     ) -> Result<Arc<View>> {
         let browser = self.browser()?;
         if browser.generation != session.generation {
@@ -895,7 +895,7 @@ impl Broker {
                 format!("host view limit reached ({})", self.cfg.max_views),
             ));
         }
-        let view = View::create(Arc::clone(&browser), &session.context_id, id, viewport, url)?;
+        let view = View::create(Arc::clone(&browser), &session.context_id, id, viewport)?;
         session.insert(Arc::clone(&view))?;
         self.open_views.fetch_add(1, Ordering::SeqCst);
         self.sync_gate_views(&browser);
@@ -994,24 +994,27 @@ impl Broker {
                     }
                     queue.wait_for(is_document_pause, Duration::from_millis(1000))
                 });
-            paused.and_then(|ev| {
-                let request_id = ev.pointer("/params/requestId")?.as_str()?.to_string();
-                let url = ev.pointer("/params/request/url")?.as_str()?.to_string();
-                let _ = browser.cdp.call(
-                    "Fetch.fulfillRequest",
-                    json!({
-                        "requestId": request_id,
-                        "responseCode": 200,
-                        "responseHeaders": [{"name": "Content-Type", "value": "text/html"}],
-                        "body": crate::view::base64_encode(
-                            b"<!doctype html><html><body></body></html>"
-                        ),
-                    }),
-                    Some(&child_session),
-                    Duration::from_secs(5),
-                );
-                Some(url)
-            })
+            paused
+                .and_then(|ev| {
+                    let request_id = ev.pointer("/params/requestId")?.as_str()?.to_string();
+                    let url = ev.pointer("/params/request/url")?.as_str()?.to_string();
+                    let _ = browser.cdp.call(
+                        "Fetch.fulfillRequest",
+                        json!({
+                            "requestId": request_id,
+                            "responseCode": 302,
+                            "responseHeaders": [{"name": "Location", "value": "about:blank"}],
+                            "body": "",
+                        }),
+                        Some(&child_session),
+                        Duration::from_secs(5),
+                    );
+                    Some(url)
+                })
+                .or_else(|| {
+                    opened_url
+                        .filter(|url| !url.is_empty() && url != "about:blank")
+                })
         } else {
             None
         };

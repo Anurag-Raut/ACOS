@@ -853,11 +853,13 @@ impl Conn {
                         ),
                     ));
                 }
-                let session_id = if sid.is_empty() {
-                    self.session_id.clone()
-                } else {
-                    sid.to_string()
-                };
+                if !sid.is_empty() && sid != self.session_id {
+                    return Err(Error::proto(
+                        crate::wire::code::BAD_REQUEST,
+                        "hello session does not match this connection's gate-assigned Session",
+                    ));
+                }
+                let session_id = self.session_id.clone();
                 let session = self.broker.open_session(&session_id)?;
                 *self.session.lock().expect("session") = Some(Arc::clone(&session));
                 self.hello.store(true, Ordering::SeqCst);
@@ -945,7 +947,7 @@ impl Conn {
                     self.broker
                         .create_view_from_target(session, view_id, vp, target_id)?
                 } else {
-                    (self.broker.create_view(session, view_id, vp, &url)?, false)
+                    (self.broker.create_view(session, view_id, vp)?, false)
                 };
                 let apply_create_settings = |view: &Arc<crate::view::View>| -> Result<()> {
                     if let Some(ua) = req["userAgent"].as_str() {
@@ -968,20 +970,57 @@ impl Conn {
                     }
                     Ok(())
                 };
+                let apply_create_interfaces = |view: &Arc<crate::view::View>| -> Result<()> {
+                    let Some(value) = req.get("javascriptInterfaces") else {
+                        return Ok(());
+                    };
+                    let map = value.as_object().ok_or_else(|| {
+                        Error::proto(
+                            code::BAD_REQUEST,
+                            "javascriptInterfaces must be an object of name -> [methods]",
+                        )
+                    })?;
+                    for (name, methods) in map {
+                        let methods = methods.as_array().ok_or_else(|| {
+                            Error::proto(
+                                code::BAD_REQUEST,
+                                format!("javascriptInterfaces[{name}] must be an array"),
+                            )
+                        })?;
+                        let mut names = Vec::with_capacity(methods.len());
+                        for method in methods {
+                            let method = method.as_str().ok_or_else(|| {
+                                Error::proto(
+                                    code::BAD_REQUEST,
+                                    format!(
+                                        "javascriptInterfaces[{name}] methods must be strings"
+                                    ),
+                                )
+                            })?;
+                            names.push(method.to_string());
+                        }
+                        view.add_javascript_interface(name, &names)?;
+                    }
+                    Ok(())
+                };
+                let setup = |view: &Arc<crate::view::View>| -> Result<()> {
+                    if deferred {
+                        view.install_deferred_view()?;
+                    }
+                    apply_create_settings(view)?;
+                    apply_create_interfaces(view)?;
+                    if deferred {
+                        view.finish_deferred_init()?;
+                    }
+                    Ok(())
+                };
+                if let Err(e) = setup(&view) {
+                    let _ = self.broker.destroy_view(session, view_id);
+                    return Err(e);
+                }
+                self.spawn_pump(&view);
                 if deferred {
-                    if let Err(e) = view.install_deferred_view() {
-                        let _ = self.broker.destroy_view(session, view_id);
-                        return Err(e);
-                    }
-                    if let Err(e) = apply_create_settings(&view) {
-                        let _ = self.broker.destroy_view(session, view_id);
-                        return Err(e);
-                    }
-                    if let Err(e) = view.finish_deferred_init() {
-                        let _ = self.broker.destroy_view(session, view_id);
-                        return Err(e);
-                    }
-                    self.spawn_pump(&view);
+                    view.release_deferred_pause();
                     if let Some(url) = view.take_deferred_url() {
                         let nav = Arc::clone(&view);
                         std::thread::Builder::new()
@@ -991,12 +1030,14 @@ impl Conn {
                             })
                             .ok();
                     }
-                } else {
-                    if let Err(e) = apply_create_settings(&view) {
-                        let _ = self.broker.destroy_view(session, view_id);
-                        return Err(e);
-                    }
-                    self.spawn_pump(&view);
+                } else if !url.is_empty() && url != "about:blank" {
+                    let nav = Arc::clone(&view);
+                    std::thread::Builder::new()
+                        .name(format!("wv-create-nav-{}", nav.id))
+                        .spawn(move || {
+                            let _ = nav.load_url(&url);
+                        })
+                        .ok();
                 }
                 if adopted_target.is_some() {
                     self.nudge_render(&view, "load");
@@ -1031,7 +1072,7 @@ impl Conn {
                                 format!("no pending window target {target_id}"),
                             ));
                         }
-                        view.forget_popup_opened_url(target_id);
+                        view.cancel_popup(target_id);
                         self.broker.close_target(target_id)?;
                         Ok(Outcome::Value(json!({
                             "view": view_id,
@@ -1441,16 +1482,18 @@ impl Conn {
                         is_dialog,
                         is_user_gesture,
                     } => {
-                        self.send_event(
-                            "newWindow",
-                            json!({
-                                "view": view.id,
-                                "targetId": target_id,
-                                "url": url,
-                                "isDialog": is_dialog,
-                                "isUserGesture": is_user_gesture
-                            }),
-                        );
+                        if !view.is_popup_cancelled(&target_id) {
+                            self.send_event(
+                                "newWindow",
+                                json!({
+                                    "view": view.id,
+                                    "targetId": target_id,
+                                    "url": url,
+                                    "isDialog": is_dialog,
+                                    "isUserGesture": is_user_gesture
+                                }),
+                            );
+                        }
                     }
                     crate::view::ViewEvent::DownloadBegin {
                         url,
