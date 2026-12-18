@@ -1415,8 +1415,9 @@ impl Conn {
         let nav = Arc::clone(view);
         let spawned = std::thread::Builder::new()
             .name(format!("wv-nav-{}", view.id))
-            .spawn(move || {
-                if let Err(e) = nav.load_url_with_ticket(&url, ticket) {
+            .spawn(move || match nav.load_url_with_ticket(&url, ticket) {
+                Ok(_) => {}
+                Err(e) => {
                     conn.send_event(
                         "navigation.failed",
                         json!({

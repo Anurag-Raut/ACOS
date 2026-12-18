@@ -582,6 +582,7 @@ public final class WebViewChromiumCore {
         boolean adopted = mAdoptTargetId != null;
         JSONObject params = params();
         sCores.put(mView, this);
+        boolean serverCreated = false;
         try {
             params.put("view", mView);
             params.put("width", mWidth);
@@ -604,10 +605,11 @@ public final class WebViewChromiumCore {
                 params.put("javascriptInterfaces", interfaces);
             }
             mTransport.call("view.create", params);
+            serverCreated = true;
             Log.i(TAG, "view.create view=" + mView + " " + mWidth + "x" + mHeight
                     + " density=" + mDensity + " js=" + mJavascriptEnabled);
             if (adopted) {
-                sendVisibility();
+                sendVisibilityOrThrow();
                 requestAxRefresh();
                 Runnable pending = mPendingNavigation;
                 mPendingNavigation = null;
@@ -617,10 +619,19 @@ public final class WebViewChromiumCore {
                 return;
             }
         } catch (Exception e) {
-            sCores.remove(mView, this);
             if (adopted && isCancelledAdoption(e)) {
+                if (serverCreated) {
+                    try {
+                        mTransport.call("view.destroy", params().put("view", mView));
+                    } catch (Exception ignored) {
+                    }
+                }
+                sCores.remove(mView, this);
                 resetCancelledAdoption();
                 return;
+            }
+            if (!serverCreated) {
+                sCores.remove(mView, this);
             }
             throw failure("view.create", e);
         }
@@ -862,14 +873,20 @@ public final class WebViewChromiumCore {
      * (WIRE.md §4.2); the engine records it without stopping rendering.
      */
     private void sendVisibility() {
+        try {
+            sendVisibilityOrThrow();
+        } catch (Exception e) {
+            Log.w(TAG, "view.setVisibility failed: " + e);
+        }
+    }
+
+    private void sendVisibilityOrThrow() throws Exception {
         if (!mCreated) {
             return;
         }
         boolean visible = mVisibility == View.VISIBLE && mWindowVisibility == View.VISIBLE;
         Boolean sent = mVisibilitySent;
         if (sent == null) {
-            // The engine starts active: the initial visible state needs no
-            // message (and sending it would freeze/unfreeze a page for nothing).
             mVisibilitySent = Boolean.valueOf(visible);
             if (visible) {
                 return;
@@ -878,18 +895,14 @@ public final class WebViewChromiumCore {
             return;
         }
         JSONObject params = params();
-        try {
-            params.put("view", mView);
-            params.put("visible", mVisibility == View.VISIBLE);
-            params.put("windowVisible", mWindowVisibility == View.VISIBLE);
-            mVisibilitySent = Boolean.valueOf(visible);
-            mTransport.call("view.setVisibility", params);
-            Log.i(TAG, "view.setVisibility view=" + mView + " visible="
-                    + (mVisibility == View.VISIBLE) + " windowVisible="
-                    + (mWindowVisibility == View.VISIBLE));
-        } catch (Exception e) {
-            Log.w(TAG, "view.setVisibility failed: " + e);
-        }
+        params.put("view", mView);
+        params.put("visible", mVisibility == View.VISIBLE);
+        params.put("windowVisible", mWindowVisibility == View.VISIBLE);
+        mVisibilitySent = Boolean.valueOf(visible);
+        mTransport.call("view.setVisibility", params);
+        Log.i(TAG, "view.setVisibility view=" + mView + " visible="
+                + (mVisibility == View.VISIBLE) + " windowVisible="
+                + (mWindowVisibility == View.VISIBLE));
     }
 
     /** The frame pull is pointless while the View cannot be seen. */

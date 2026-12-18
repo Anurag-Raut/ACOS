@@ -12,6 +12,8 @@ import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityNodeProvider;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -104,6 +106,36 @@ public class MainActivity extends Activity {
 
     private static void loadData(WebView view, String base64) {
         view.loadUrl("data:text/html;base64," + base64);
+    }
+
+    private static final class ProbeProviderView extends android.view.View {
+        ProbeProviderView(android.content.Context context) {
+            super(context);
+        }
+
+        @Override
+        public AccessibilityNodeProvider getAccessibilityNodeProvider() {
+            return new AccessibilityNodeProvider() {
+                @Override
+                public AccessibilityNodeInfo createAccessibilityNodeInfo(int virtualViewId) {
+                    AccessibilityNodeInfo info = AccessibilityNodeInfo.obtain();
+                    info.setClassName("android.widget.TextView");
+                    info.setText("non-WebView provider node");
+                    info.setBoundsInScreen(new android.graphics.Rect(0, 0, 4, 4));
+                    info.setVisibleToUser(true);
+                    info.setEnabled(true);
+                    return info;
+                }
+
+                @Override
+                public java.util.List<AccessibilityNodeInfo> findAccessibilityNodeInfosByText(
+                        String text, int virtualViewId) {
+                    java.util.ArrayList<AccessibilityNodeInfo> out = new java.util.ArrayList<>();
+                    out.add(createAccessibilityNodeInfo(1));
+                    return out;
+                }
+            };
+        }
     }
 
     private TextView status;
@@ -564,6 +596,8 @@ public class MainActivity extends Activity {
             });
             root.addView(slow, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, 60));
+            ProbeProviderView providerProbe = new ProbeProviderView(this);
+            root.addView(providerProbe, new LinearLayout.LayoutParams(4, 4));
         } catch (Throwable t) {
             StringBuilder where = new StringBuilder();
             StackTraceElement[] st = t.getStackTrace();
