@@ -651,6 +651,7 @@ fn walk_compact(
             "long_clickable",
             "checked",
             "selected",
+            "virtual",
         ] {
             if let Some(value) = map.get(key) {
                 compact.insert(key.to_string(), value.clone());

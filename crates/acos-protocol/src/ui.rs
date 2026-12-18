@@ -524,6 +524,9 @@ pub struct UiNode {
     /// Whether the node is selected (`View.isSelected()`).
     #[serde(default)]
     pub selected: bool,
+    /// true for a node from a WebView's page (AccessibilityNodeProvider virtual node), not an Android View.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub r#virtual: bool,
     /// Whether this is a password field (`AccessibilityNodeInfo.isPassword()`,
     /// i.e. the view's `inputType` carries `TYPE_TEXT_VARIATION_PASSWORD`).
     ///
@@ -639,6 +642,7 @@ impl UiNode {
             scrollable: false,
             checked: false,
             selected: false,
+            r#virtual: false,
             password: false,
             children: Vec::new(),
             package: String::new(),

@@ -5730,6 +5730,7 @@ public final class LaunchMain {
                 .append(",\"focused\":").append(focused)
                 .append(",\"checked\":").append(checked)
                 .append(",\"selected\":").append(selected)
+                .append(",\"virtual\":true")
                 .append('}');
     }
 

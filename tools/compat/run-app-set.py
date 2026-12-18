@@ -418,17 +418,15 @@ def is_webview_node(node):
     return simple.endswith("WebView")
 
 
-def _text_node_kind(node):
+def _text_node_kind(node, has_virtual=False):
     if node.get("virtual") is True:
         return "page"
-    cls = str(node.get("class") or "").strip()
-    if not cls:
-        return "ambiguous"
-    if cls.startswith("android.widget.") or cls.startswith("android.view."):
+    if has_virtual:
         return "native"
-    if cls.startswith("android."):
+    cls = str(node.get("class") or "").strip()
+    if not cls or cls.startswith("android."):
         return "ambiguous"
-    return "page"
+    return "native"
 
 
 def _inset_rect(rect):
@@ -481,6 +479,7 @@ def _text_is_uniform(stats):
 def uniform_regions(nodes, shot_path):
     image = _png_rows(shot_path)
     width, height = image[0], image[1]
+    has_virtual = any(isinstance(node, dict) and "virtual" in node for node in nodes)
     visible_webviews = []
     for index, node in enumerate(nodes):
         if not isinstance(node, dict):
@@ -522,7 +521,7 @@ def uniform_regions(nodes, shot_path):
                 continue
             if _is_descendant(nodes, other_index, index):
                 if (not is_webview_node(other) and _node_text(other)
-                        and _text_node_kind(other) == "page"):
+                        and _text_node_kind(other, has_virtual) == "page"):
                     continue
             other_rect = _raw_bounds(other)
             if other_rect is not None and _rects_intersect(other_rect, clipped):
@@ -560,7 +559,7 @@ def uniform_regions(nodes, shot_path):
                 break
             parent = nodes[parent].get("_parent")
         if owner is not None:
-            kind = _text_node_kind(node)
+            kind = _text_node_kind(node, has_virtual)
             if kind == "native":
                 continue
             if kind == "ambiguous":

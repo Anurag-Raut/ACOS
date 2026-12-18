@@ -2246,8 +2246,9 @@ thing that makes `observe` a pass:
   group, such as a React Native `ReactModalHostView` forwarding its dialog
   content from another window) and
   return `result.tree` with `nodes` (`id`, `class`, `resource_id`, `text`,
-  `content_desc`, `bounds`, `visible_bounds`, `visible`, `occluded`, `enabled`, `focused`,
-  `clickable`, `scrollable`, `checked`, `package`, `children`), `result.windows`
+  `content_desc`, `bounds`, `visible_bounds`, `visible`, `occluded`, `virtual`,
+  `enabled`, `focused`, `clickable`, `scrollable`, `checked`, `package`,
+  `children`), `result.windows`
   and `result.truncated`; `--text` adds the flat `result.text` rendering. No
   screenshot is required or taken. `bounds` are the framework's own
   `getLocationOnScreen` result, i.e. the same coordinates `uiautomator` reports.
@@ -2257,7 +2258,9 @@ thing that makes `observe` a pass:
   non-empty); `visible_bounds` is that clipped rect in display pixels (absent
   when nothing is visible). A warm-mounted but off-screen node (a pager's next
   page) therefore stays in the tree with `visible: false` and no
-  `visible_bounds`. Selector steps (`assert_visible`, `assert_text`,
+  `visible_bounds`. `virtual: true` marks a node from a WebView's page
+  (`AccessibilityNodeProvider` virtual node), not an Android View; Android
+  `View` nodes omit the field. Selector steps (`assert_visible`, `assert_text`,
   `assert_not_visible`, `state`, `wait_for`, `tap`) match only user-visible nodes
   by default (`selector.include_invisible: true` opts into invisible ones for
   diagnostics); a selector that matches only an invisible node fails with

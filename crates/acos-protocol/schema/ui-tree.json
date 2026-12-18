@@ -180,6 +180,10 @@
           "description": "Visible text (empty when absent).",
           "type": "string"
         },
+        "virtual": {
+          "description": "true for a node from a WebView's page (AccessibilityNodeProvider virtual node), not an Android View.",
+          "type": "boolean"
+        },
         "visible": {
           "description": "Whether the node is visible *to the user* (Android's `isVisibleToUser`: shown — it and all ancestors VISIBLE and attached — and its global visible rect, clipped by every ancestor and the window/display, is non-empty).",
           "type": "boolean"

@@ -429,6 +429,33 @@
             .is_empty());
     }
 
+    #[test]
+    fn tree_json_full_emits_virtual_only_when_true_and_full_compact_keep_it() {
+        let mut page = node("page", "Page text", vec![]);
+        page.r#virtual = true;
+        let native = node("native", "Native text", vec![]);
+        let value = tree_json_full(&tree(vec![page, native]));
+        assert_eq!(value["nodes"][0]["virtual"], json!(true));
+        assert!(value["nodes"][1].get("virtual").is_none());
+        let compact = acos_protocol::reply::compact_nodes(&value);
+        assert_eq!(compact[0]["virtual"], json!(true));
+        assert!(compact[1].get("virtual").is_none());
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/acos-serve-reply-tests")
+            .join(format!("{}-virtual", std::process::id()));
+        let full = shaped_tree(&dir, &tree(vec![
+            {
+                let mut page = node("page", "Page text", vec![]);
+                page.r#virtual = true;
+                page
+            },
+            node("native", "Native text", vec![]),
+        ]), 2000, &json!({"full": true}));
+        assert_eq!(full.view["nodes"][0]["virtual"], json!(true));
+        assert!(full.view["nodes"][1].get("virtual").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// FB3: `diff:false` must be the pre-FB3 reply, byte for byte; the diff is
     /// only ever an *added* key after the existing ones. REL3E adds `handled`
     /// and `handled_evidence`, and the byte-exact expectation carries them.
