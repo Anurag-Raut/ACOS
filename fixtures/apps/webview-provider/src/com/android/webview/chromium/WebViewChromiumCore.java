@@ -39,6 +39,11 @@ import android.graphics.Rect;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.ParcelFileDescriptor;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
+import android.system.StructStat;
 import android.text.Editable;
 import android.util.Base64;
 import android.util.Log;
@@ -60,7 +65,7 @@ import android.webkit.WebViewClient;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileInputStream;
+import java.io.FileDescriptor;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.Collections;
@@ -540,6 +545,30 @@ public final class WebViewChromiumCore {
         return settings;
     }
 
+    private void resetCancelledAdoption() {
+        mCreated = false;
+        mAdoptTargetId = null;
+        mFrame = null;
+        mFrameSeq++;
+        mFrameDirty = false;
+        mFrameInFlight = false;
+        mFrameDirtyDuringFlight = false;
+        mUrl = "about:blank";
+        mTitle = null;
+        mProgress = 0;
+        mVisibilitySent = null;
+        mHasEngineMetrics = false;
+        mContentWidth = 0;
+        mContentHeight = 0;
+        mEngineScrollX = 0;
+        mEngineScrollY = 0;
+        mLayoutWidth = 0;
+        mLayoutHeight = 0;
+        mLoadSeq.incrementAndGet();
+        invalidateAxSnapshot();
+        Log.i(TAG, "view.create cancelled adoption view=" + mView);
+    }
+
     private void ensureCreated() {
         if (mCreated || mWidth <= 0 || mHeight <= 0) {
             return;
@@ -562,11 +591,24 @@ public final class WebViewChromiumCore {
                 mAdoptTargetId = null;
                 params.put("settings", pendingSettings());
             }
+            JSONObject interfaces = new JSONObject();
+            for (Map.Entry<String, JavascriptInterfaceBridge> entry : mInterfaces.entrySet()) {
+                interfaces.put(entry.getKey(), new JSONArray(entry.getValue().names()));
+            }
+            if (interfaces.length() > 0) {
+                params.put("javascriptInterfaces", interfaces);
+            }
             mTransport.call("view.create", params);
             Log.i(TAG, "view.create view=" + mView + " " + mWidth + "x" + mHeight
                     + " density=" + mDensity + " js=" + mJavascriptEnabled);
         } catch (Exception e) {
             sCores.remove(mView, this);
+            if (adopted
+                    && e instanceof AcosWebViewTransport.TransportException
+                    && "NO_VIEW".equals(((AcosWebViewTransport.TransportException) e).code)) {
+                resetCancelledAdoption();
+                return;
+            }
             throw failure("view.create", e);
         }
         // v1.1: the engine must know a View that was already hidden when its
@@ -640,10 +682,6 @@ public final class WebViewChromiumCore {
         }
         if (mDefaultFixedFontSize != null) {
             applySetting("defaultFixedFontSize", mDefaultFixedFontSize);
-        }
-        // JS interfaces registered before the engine view existed.
-        for (Map.Entry<String, JavascriptInterfaceBridge> entry : mInterfaces.entrySet()) {
-            sendJavascriptInterface(entry.getKey(), entry.getValue());
         }
         // Warm the accessibility cache off the UI thread.
         requestAxRefresh();
@@ -2725,18 +2763,14 @@ public final class WebViewChromiumCore {
                             return denied(result, "net::ERR_ACCESS_DENIED");
                         }
                     }
-                    File file = new File(rest);
-                    String canonical;
-                    try {
-                        canonical = file.getCanonicalPath();
-                    } catch (IOException e) {
+                    Context ctx = mWebView != null ? mWebView.getContext() : null;
+                    if (ctx == null || ctx.getDataDir() == null) {
                         return denied(result, "net::ERR_ACCESS_DENIED");
                     }
-                    Context ctx = mWebView != null ? mWebView.getContext() : null;
-                    if (ctx == null
-                            || !(isWithin(canonical, ctx.getDataDir())
-                                    || isWithin(canonical, ctx.getFilesDir())
-                                    || isWithin(canonical, ctx.getCacheDir()))) {
+                    String root;
+                    try {
+                        root = ctx.getDataDir().getCanonicalPath();
+                    } catch (IOException e) {
                         return denied(result, "net::ERR_ACCESS_DENIED");
                     }
                     String resourceType = params.optString("resourceType", "");
@@ -2745,25 +2779,64 @@ public final class WebViewChromiumCore {
                     if (scriptAccessRequest && !mAllowFileAccessFromFileURLs) {
                         return denied(result, "net::ERR_ACCESS_DENIED");
                     }
-                    if (!file.exists() || !file.isFile()) {
-                        return denied(result, "net::ERR_FILE_NOT_FOUND");
-                    }
-                    byte[] body;
+                    String failure = null;
+                    byte[] body = new byte[0];
+                    FileDescriptor fd = null;
                     try {
-                        FileInputStream in = new FileInputStream(file);
-                        try {
-                            ByteArrayOutputStream out = new ByteArrayOutputStream();
-                            byte[] chunk = new byte[8192];
-                            int n;
-                            while ((n = in.read(chunk)) > 0) {
-                                out.write(chunk, 0, n);
-                            }
-                            body = out.toByteArray();
-                        } finally {
-                            in.close();
+                        fd = Os.open(rest, OsConstants.O_RDONLY | OsConstants.O_CLOEXEC, 0);
+                        StructStat stat = Os.fstat(fd);
+                        if ((stat.st_mode & OsConstants.S_IFMT) != OsConstants.S_IFREG) {
+                            return denied(result, "net::ERR_FILE_NOT_FOUND");
                         }
-                    } catch (IOException missing) {
-                        return denied(result, "net::ERR_FILE_NOT_FOUND");
+                        ParcelFileDescriptor dup = null;
+                        String fdPath;
+                        try {
+                            dup = ParcelFileDescriptor.dup(fd);
+                            fdPath = Os.readlink("/proc/self/fd/" + dup.getFd());
+                        } finally {
+                            if (dup != null) {
+                                try {
+                                    dup.close();
+                                } catch (IOException ignored) {
+                                }
+                            }
+                        }
+                        if (!isWithinPath(fdPath, root)) {
+                            return denied(result, "net::ERR_ACCESS_DENIED");
+                        }
+                        ByteArrayOutputStream out = new ByteArrayOutputStream();
+                        byte[] chunk = new byte[8192];
+                        while (true) {
+                            int n;
+                            try {
+                                n = Os.read(fd, chunk, 0, chunk.length);
+                            } catch (java.io.InterruptedIOException interrupted) {
+                                continue;
+                            }
+                            if (n <= 0) {
+                                break;
+                            }
+                            out.write(chunk, 0, n);
+                        }
+                        body = out.toByteArray();
+                    } catch (ErrnoException e) {
+                        if (e.errno == OsConstants.ENOENT || e.errno == OsConstants.ENOTDIR) {
+                            failure = "net::ERR_FILE_NOT_FOUND";
+                        } else {
+                            failure = "net::ERR_ACCESS_DENIED";
+                        }
+                    } catch (IOException e) {
+                        failure = "net::ERR_ACCESS_DENIED";
+                    } finally {
+                        if (fd != null) {
+                            try {
+                                Os.close(fd);
+                            } catch (ErrnoException ignored) {
+                            }
+                        }
+                    }
+                    if (failure != null) {
+                        return denied(result, failure);
                     }
                     result.put("action", "fulfill");
                     result.put("status", 200);
@@ -2804,12 +2877,11 @@ public final class WebViewChromiumCore {
             return result;
         }
 
-        private boolean isWithin(String canonical, File root) throws IOException {
-            if (root == null) {
+        private boolean isWithinPath(String path, String root) {
+            if (path == null || !path.startsWith("/")) {
                 return false;
             }
-            String base = root.getCanonicalPath();
-            return canonical.equals(base) || canonical.startsWith(base + File.separator);
+            return path.equals(root) || path.startsWith(root + "/");
         }
 
 
