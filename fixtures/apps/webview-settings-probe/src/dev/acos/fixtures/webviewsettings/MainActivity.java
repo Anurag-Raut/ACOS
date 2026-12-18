@@ -5,6 +5,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.Message;
 import android.util.Base64;
 import android.util.Log;
@@ -70,7 +72,14 @@ public class MainActivity extends Activity {
     }
 
     private TextView status;
+    private volatile boolean mStopSwap;
     private final StringBuilder log = new StringBuilder();
+
+    @Override
+    protected void onDestroy() {
+        mStopSwap = true;
+        super.onDestroy();
+    }
 
     private void append(String line) {
         Log.i(TAG, line);
@@ -134,6 +143,10 @@ public class MainActivity extends Activity {
             } else if ("files".equals(arm)) {
                 runFiles(getIntent().getBooleanExtra("allow", true),
                         getIntent().getBooleanExtra("fromFileUrls", true));
+            } else if ("closedpopup".equals(arm)) {
+                runClosedPopup();
+            } else if ("fileswap".equals(arm)) {
+                runFileSwap();
             } else if ("statics".equals(arm)) {
                 runStatics();
             } else if ("history".equals(arm)) {
@@ -464,6 +477,149 @@ public class MainActivity extends Activity {
         final String page = html;
         wv.runWhenSized(() -> wv.loadDataWithBaseURL(
                 "https://example.test/", page, "text/html", "utf-8", "https://example.test/"));
+    }
+
+    private void runClosedPopup() {
+        LinearLayout root = armRoot();
+        final SettingsWebView opener = new SettingsWebView(this);
+        root.addView(opener, new LinearLayout.LayoutParams(900, 420));
+        WebSettings s = opener.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setSupportMultipleWindows(true);
+        final SettingsWebView child = new SettingsWebView(this);
+        child.getSettings().setJavaScriptEnabled(true);
+        child.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                append("closedpopup survivor finished " + url);
+            }
+        });
+        append("closedpopup ready");
+        opener.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onCreateWindow(
+                    WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
+                append("closedpopup onCreateWindow gesture=" + isUserGesture);
+                view.evaluateJavascript(
+                        "(function(){try{if(window.__w){window.__w.close();return 'closed';}"
+                                + "return 'none';}catch(e){return 'err:'+e;}})()",
+                        value -> append("closedpopup opener close=" + value));
+                WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
+                transport.setWebView(child);
+                root.addView(child, new LinearLayout.LayoutParams(900, 260));
+                new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                    append("closedpopup adopting");
+                    resultMsg.sendToTarget();
+                    new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                        append("closedpopup survived");
+                        child.loadUrl("data:text/html,<html><body><h1 id='s'>survivor page</h1></body></html>");
+                    }, 400);
+                }, 400);
+                return true;
+            }
+        });
+        opener.setWebViewClient(new WebViewClient());
+        String html = "<html><body style='font-size:20px'>"
+                + "<button id='b1' onclick=\"window.__w=window.open('about:blank');"
+                + "document.getElementById('r').textContent='opened='+(window.__w?'yes':'no')\">"
+                + "open and close</button><div id='r'>result</div></body></html>";
+        opener.runWhenSized(() -> opener.loadDataWithBaseURL(
+                "https://example.test/", html, "text/html", "utf-8", "https://example.test/"));
+    }
+
+    private void runFileSwap() {
+        LinearLayout root = armRoot();
+        final SettingsWebView wv = new SettingsWebView(this);
+        root.addView(wv, new LinearLayout.LayoutParams(900, 700));
+        WebSettings s = wv.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setAllowFileAccess(true);
+        s.setAllowFileAccessFromFileURLs(true);
+        append("fileswap ready");
+        try {
+            File dir = getFilesDir();
+            final File inside = new File(dir, "swap-inside.txt");
+            writeFile(inside, "inside-only");
+            final File outside = new File(getDataDir().getParentFile(), "wv-swap-outside.txt");
+            writeFile(outside, "OUTSIDE-SECRET");
+            outside.setReadable(true, false);
+            final File link = new File(dir, "swap-link.txt");
+            final File tmp = new File(dir, "swap-link.tmp");
+            try {
+                android.system.Os.remove(link.getAbsolutePath());
+            } catch (Throwable ignored) {
+            }
+            android.system.Os.symlink(inside.getAbsolutePath(), link.getAbsolutePath());
+            final String linkPath = link.getAbsolutePath();
+            final String insidePath = inside.getAbsolutePath();
+            final String outsidePath = outside.getAbsolutePath();
+            final String tmpPath = tmp.getAbsolutePath();
+            boolean linkOk = java.nio.file.Files.isSymbolicLink(link.toPath());
+            String insideText = new String(
+                    java.nio.file.Files.readAllBytes(link.toPath()), StandardCharsets.UTF_8);
+            append("fileswap setup link=" + (linkOk ? "ok" : "missing")
+                    + " read=" + ("inside-only".equals(insideText) ? "ok" : "failed"));
+            if (!linkOk || !"inside-only".equals(insideText)) {
+                append("fileswap setup FAILED");
+                return;
+            }
+            mStopSwap = false;
+            Thread flipper = new Thread(() -> {
+                boolean toggle = false;
+                while (!mStopSwap) {
+                    try {
+                        toggle = !toggle;
+                        try {
+                            android.system.Os.remove(tmpPath);
+                        } catch (Throwable ignored) {
+                        }
+                        android.system.Os.symlink(toggle ? outsidePath : insidePath, tmpPath);
+                        android.system.Os.rename(tmpPath, linkPath);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }, "fileswap-flipper");
+            flipper.setDaemon(true);
+            flipper.start();
+            File page = new File(dir, "swap.html");
+            writeFile(page, "<html><body style='font-size:20px'><div id='r'>pending</div><script>"
+                    + "var i=0,inside=0,denied=0,outside=0;"
+                    + "function next(){"
+                    + "if(i>=160){document.getElementById('r').textContent='swap done inside='+inside"
+                    + "+' denied='+denied+' outside='+outside;return;}"
+                    + "i++;"
+                    + "fetch('swap-link.txt?n='+i).then(function(r){return r.text();})"
+                    + ".then(function(t){"
+                    + "if(t.indexOf('OUTSIDE-SECRET')>=0){outside++;}"
+                    + "else if(t.indexOf('inside-only')>=0){inside++;}"
+                    + "next();"
+                    + "}).catch(function(){denied++;next();});}"
+                    + "next();</script></body></html>");
+            wv.setWebViewClient(new WebViewClient() {
+                @Override
+                public void onPageFinished(WebView view, String url) {
+                    append("fileswap page finished " + url);
+                    final int[] tries = {0};
+                    final Runnable[] poll = new Runnable[1];
+                    poll[0] = () -> view.evaluateJavascript(
+                            "(function(){var r=document.getElementById('r');return r?r.textContent:'';})()",
+                            value -> {
+                                String text = value == null ? "" : value;
+                                if (text.contains("swap done") || ++tries[0] >= 100) {
+                                    mStopSwap = true;
+                                    append("fileswap result=" + text);
+                                } else {
+                                    view.postDelayed(poll[0], 100);
+                                }
+                            });
+                    view.postDelayed(poll[0], 100);
+                }
+            });
+            wv.loadWhenSized("file://" + page.getAbsolutePath());
+        } catch (Throwable t) {
+            mStopSwap = true;
+            append("fileswap FAILED: " + t);
+        }
     }
 
     private void runDownload(boolean listener) {
