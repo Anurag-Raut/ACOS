@@ -39,6 +39,10 @@ steps:
       timeout_ms: 12000
   - assert_text:
       selector: {id: status}
+      text: {contains: "files setup symlink=present target-read=ok"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
       text: {contains: "file page finished file://"}
       timeout_ms: 20000
   - assert_text:
@@ -72,4 +76,8 @@ steps:
   - assert_text:
       selector: {id: status}
       text: {contains: "traversal=denied"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "symlink error=net::ERR_ACCESS_DENIED"}
       timeout_ms: 15000

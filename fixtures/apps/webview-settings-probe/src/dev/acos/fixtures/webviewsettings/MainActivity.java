@@ -567,6 +567,16 @@ public class MainActivity extends Activity {
         append("files ready allow=" + allow + " fromFileUrls=" + fromFileUrls);
         try {
             File dir = getFilesDir();
+            File sharedDir = getDataDir().getParentFile();
+            File target = new File(sharedDir, "wv-files-target.txt");
+            final String marker = "fixture-target-readable";
+            try {
+                writeFile(target, marker);
+                target.setReadable(true, false);
+            } catch (Throwable t) {
+                append("files setup FAILED: " + t);
+                return;
+            }
             File note = new File(dir, "NoteBodyViewer.html");
             File data = new File(dir, "data.txt");
             writeFile(data, "companion data");
@@ -586,14 +596,45 @@ public class MainActivity extends Activity {
                     + "var x=new XMLHttpRequest();x.open('GET','data.txt');x.onload=function(){rec('xhr',x.responseText)};x.onerror=function(){rec('xhr','denied')};x.send();"
                     + "</script><script src='script.js'></script></body></html>");
             File link = new File(dir, "escape-link.txt");
-            if (link.exists() || link.delete()) {
-            }
+            link.delete();
+            String targetText = "";
+            String linkText = "";
+            boolean linkOk = false;
             try {
-                android.system.Os.symlink("/etc/hostname", link.getAbsolutePath());
-                append("symlink created");
+                android.system.Os.symlink(target.getAbsolutePath(), link.getAbsolutePath());
+                linkOk = java.nio.file.Files.isSymbolicLink(link.toPath());
+                targetText = new String(
+                        java.nio.file.Files.readAllBytes(target.toPath()), StandardCharsets.UTF_8);
+                linkText = new String(
+                        java.nio.file.Files.readAllBytes(link.toPath()), StandardCharsets.UTF_8);
             } catch (Throwable t) {
-                append("symlink create failed: " + t);
+                append("files setup FAILED: " + t);
             }
+            boolean targetOk = marker.equals(targetText) && marker.equals(linkText);
+            append("files setup symlink=" + (linkOk ? "present" : "missing")
+                    + " target-read=" + (targetOk ? "ok" : "failed"));
+            if (!linkOk || !targetOk) {
+                append("files setup FAILED");
+                return;
+            }
+            final SettingsWebView probe = new SettingsWebView(this);
+            root.addView(probe, new LinearLayout.LayoutParams(40, 40));
+            probe.setWebViewClient(new WebViewClient() {
+                @Override
+                public void onPageFinished(WebView view, String url) {
+                    append("symlink page finished " + url);
+                }
+                @Override
+                public void onReceivedError(
+                        WebView view, int code, String description, String url) {
+                    String reason = description == null ? "" : description;
+                    int at = reason.lastIndexOf("net::ERR_");
+                    if (at >= 0) {
+                        reason = reason.substring(at);
+                    }
+                    append("symlink error=" + reason);
+                }
+            });
             wv.setWebViewClient(new WebViewClient() {
                 @Override
                 public void onPageFinished(final WebView view, final String url) {
@@ -616,6 +657,7 @@ public class MainActivity extends Activity {
                                             && text.contains("traversal=");
                                     if (complete || ++tries[0] >= 50) {
                                         append("file results=" + text);
+                                        probe.loadWhenSized("file://" + link.getAbsolutePath());
                                     } else {
                                         view.postDelayed(poll[0], 100);
                                     }

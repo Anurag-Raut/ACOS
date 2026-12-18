@@ -434,8 +434,10 @@ fn compact_bounds_contain(outer: crate::ui::Bounds, inner: crate::ui::Bounds) ->
         && outer.bottom() >= inner.bottom()
 }
 
-fn compact_area(bounds: crate::ui::Bounds) -> i64 {
-    i64::from(bounds.width().max(0)) * i64::from(bounds.height().max(0))
+fn compact_area(bounds: crate::ui::Bounds) -> i128 {
+    let width = i128::from(bounds.width_i64().max(0));
+    let height = i128::from(bounds.height_i64().max(0));
+    width * height
 }
 
 fn first_descendant_label(
@@ -533,7 +535,7 @@ fn plan_compact_labels(
                     }
                     let c_area = compact_bounds(c_map)
                         .map(compact_area)
-                        .unwrap_or(i64::MAX);
+                        .unwrap_or(i128::MAX);
                     c_area < a_area || (c_area == a_area && other_index < index)
                 },
             );
@@ -1941,6 +1943,28 @@ mod tests {
         assert_eq!(nodes[2]["id"], "long");
         assert_eq!(nodes[2]["content_desc"], "Long press me");
         assert_eq!(nodes[2]["long_clickable"], true);
+    }
+
+    #[test]
+    fn compact_area_handles_full_range_signed_edges() {
+        let extreme = crate::ui::Bounds::new(-1, -1, i32::MAX, i32::MAX);
+        assert_eq!(compact_area(extreme), 4_611_686_018_427_387_904_i128);
+        let full = crate::ui::Bounds::new(i32::MIN, i32::MIN, i32::MAX, i32::MAX);
+        assert_eq!(compact_area(full), 18_446_744_065_119_617_025_i128);
+        let tree = json!({
+            "nodes": [
+                {"id": "leaf", "class": "android.view.View", "resource_id": "",
+                 "text": "", "content_desc": "", "bounds": "[-1,0][2147483647,10]",
+                 "visible": true, "clickable": true, "children": []},
+                {"id": "label", "class": "android.widget.TextView", "resource_id": "",
+                 "text": "Label", "content_desc": "", "bounds": "[0,0][10,10]",
+                 "visible": true, "clickable": false, "children": []}
+            ]
+        });
+        let nodes = compact_nodes(&tree);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0]["id"], "leaf");
+        assert_eq!(nodes[0]["text"], "Label");
     }
 
     #[test]

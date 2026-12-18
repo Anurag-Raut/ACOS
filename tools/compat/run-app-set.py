@@ -157,15 +157,23 @@ def classify(code, message, default):
     return default
 
 
-def collect_nodes(obj, out):
+def collect_nodes(obj, out, webview_ancestors=()):
     if isinstance(obj, dict):
         if "bounds" in obj and any(k in obj for k in ("clickable", "class", "package")):
-            out.append(obj)
+            index = len(out)
+            node = dict(obj)
+            node["_webview_ancestors"] = webview_ancestors
+            out.append(node)
+            if is_webview_node(node):
+                webview_ancestors = webview_ancestors + (index,)
+            for value in obj.values():
+                collect_nodes(value, out, webview_ancestors)
+            return
         for value in obj.values():
-            collect_nodes(value, out)
+            collect_nodes(value, out, webview_ancestors)
     elif isinstance(obj, list):
         for item in obj:
-            collect_nodes(item, out)
+            collect_nodes(item, out, webview_ancestors)
 
 
 def tree_nodes(envelope):
@@ -285,6 +293,7 @@ TEXT_MIN_DISTINCT_COLORS = 2
 MIN_NON_DOMINANT_FRACTION = 0.01
 WEBVIEW_LARGE_MIN_NON_DOMINANT_FRACTION = 0.005
 WEBVIEW_SMALL_MAX_SIDE = 200
+WEBVIEW_INSET_MAX_PX = 8
 WEBVIEW_MIN_INK_PIXELS = 400
 TEXT_MIN_INK_PIXELS = 32
 
@@ -401,59 +410,110 @@ def is_webview_node(node):
     return "webview" in str(node.get("class") or "").lower()
 
 
+def _inset_rect(rect):
+    x1, y1, x2, y2 = rect
+    width = x2 - x1
+    height = y2 - y1
+    inset_x = min(WEBVIEW_INSET_MAX_PX, (width + 19) // 20)
+    inset_y = min(WEBVIEW_INSET_MAX_PX, (height + 19) // 20)
+    x1 += inset_x
+    y1 += inset_y
+    x2 -= inset_x
+    y2 -= inset_y
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return x1, y1, x2, y2
+
+
 def uniform_regions(nodes, shot_path):
     image = _png_rows(shot_path)
     width, height = image[0], image[1]
     webviews_present = 0
     webviews_checked = 0
+    text_failures = {}
+    page_text_evidence = set()
     for index, node in enumerate(nodes):
+        if not isinstance(node, dict):
+            continue
         if node.get("visible") is False or node.get("occluded") is True:
             continue
-        is_webview = is_webview_node(node)
-        has_text = isinstance(node.get("text"), str) and bool(node.get("text").strip())
-        if is_webview:
-            webviews_present += 1
-        if not is_webview and not has_text:
+        if is_webview_node(node):
             continue
-        label = "WebView" if is_webview else "text %r" % node.get("text").strip()[:24]
+        has_text = isinstance(node.get("text"), str) and bool(node.get("text").strip())
+        if not has_text:
+            continue
+        label = "text %r" % node.get("text").strip()[:24]
+        rect = node_bounds(node)
+        if rect is None:
+            if parse_bounds(node.get("bounds")) is None and parse_bounds(node.get("visible_bounds")) is None:
+                text_failures[index] = "%s rect %r has no checkable bounds" % (label, node.get("bounds"))
+            continue
+        clipped = _clip_rect(rect, width, height)
+        if clipped is None:
+            continue
+        stats = pixel_region_stats(image, clipped)
+        if stats is None:
+            continue
+        _total, distinct, fraction, ink = stats
+        if distinct < TEXT_MIN_DISTINCT_COLORS or (
+                fraction < MIN_NON_DOMINANT_FRACTION and ink < TEXT_MIN_INK_PIXELS):
+            text_failures[index] = "%s rect %s is uniform (%d colours, %.2f%% non-dominant, %d ink px)" % (
+                label, node.get("bounds"), distinct, fraction * 100.0, ink)
+        else:
+            ancestors = node.get("_webview_ancestors") or ()
+            if ancestors:
+                page_text_evidence.add(ancestors[-1])
+    for index, node in enumerate(nodes):
+        if not isinstance(node, dict):
+            continue
+        if node.get("visible") is False or node.get("occluded") is True:
+            continue
+        if index in text_failures:
+            return text_failures[index]
+        is_webview = is_webview_node(node)
+        if not is_webview:
+            continue
+        if node.get("_webview_ancestors"):
+            continue
+        label = "WebView"
         rect = node_bounds(node)
         if rect is None:
             if parse_bounds(node.get("bounds")) is None and parse_bounds(node.get("visible_bounds")) is None:
                 return "%s rect %r has no checkable bounds" % (label, node.get("bounds"))
             continue
+        webviews_present += 1
         clipped = _clip_rect(rect, width, height)
         if clipped is None:
             continue
+        interior = _inset_rect(clipped)
+        if interior is None:
+            continue
         masks = []
-        if is_webview:
-            for other in nodes[index + 1:]:
-                if (not isinstance(other, dict) or is_webview_node(other)
-                        or other.get("visible") is False
-                        or other.get("occluded") is True):
-                    continue
-                other_rect = node_bounds(other)
-                if other_rect is not None and _rects_intersect(clipped, other_rect):
-                    masks.append(other_rect)
-        stats = pixel_region_stats(image, clipped, masks)
+        for other in nodes[index + 1:]:
+            if (not isinstance(other, dict)
+                    or other.get("_webview_ancestors")
+                    or other.get("visible") is False
+                    or other.get("occluded") is True):
+                continue
+            other_rect = node_bounds(other)
+            if other_rect is not None and _rects_intersect(interior, other_rect):
+                masks.append(other_rect)
+        stats = pixel_region_stats(image, interior, masks)
         if stats is None:
             continue
         _total, distinct, fraction, ink = stats
-        if is_webview:
-            webviews_checked += 1
-            small = (clipped[2] - clipped[0] < WEBVIEW_SMALL_MAX_SIDE
-                     or clipped[3] - clipped[1] < WEBVIEW_SMALL_MAX_SIDE)
-            if small:
-                uniform = fraction < MIN_NON_DOMINANT_FRACTION and ink < WEBVIEW_MIN_INK_PIXELS
-            else:
-                uniform = fraction < WEBVIEW_LARGE_MIN_NON_DOMINANT_FRACTION
-            if distinct < WEBVIEW_MIN_DISTINCT_COLORS or uniform:
-                return "%s rect %s is uniform (%d colours, %.2f%% non-dominant, %d ink px)" % (
-                    label, node.get("bounds"), distinct, fraction * 100.0, ink)
+        webviews_checked += 1
+        if index in page_text_evidence:
+            continue
+        small = (clipped[2] - clipped[0] < WEBVIEW_SMALL_MAX_SIDE
+                 or clipped[3] - clipped[1] < WEBVIEW_SMALL_MAX_SIDE)
+        if small:
+            uniform = fraction < MIN_NON_DOMINANT_FRACTION and ink < WEBVIEW_MIN_INK_PIXELS
         else:
-            if distinct < TEXT_MIN_DISTINCT_COLORS or (
-                    fraction < MIN_NON_DOMINANT_FRACTION and ink < TEXT_MIN_INK_PIXELS):
-                return "%s rect %s is uniform (%d colours, %.2f%% non-dominant, %d ink px)" % (
-                    label, node.get("bounds"), distinct, fraction * 100.0, ink)
+            uniform = fraction < WEBVIEW_LARGE_MIN_NON_DOMINANT_FRACTION
+        if distinct < WEBVIEW_MIN_DISTINCT_COLORS or uniform:
+            return "%s rect %s is uniform (%d colours, %.2f%% non-dominant, %d ink px)" % (
+                label, node.get("bounds"), distinct, fraction * 100.0, ink)
     if webviews_present > 0 and webviews_checked == 0:
         return "WebView present but no unoccluded on-screen region was checked"
     return None

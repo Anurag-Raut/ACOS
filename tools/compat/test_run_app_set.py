@@ -151,6 +151,96 @@ class WebViewPixelHonestyTest(unittest.TestCase):
             result = mod.blank_webview_outcome(nodes, path)
         self.assertEqual((result[0], result[1]), ("degraded", "BLANK_WEBVIEW"))
 
+    def test_multi_shade_thin_border_webview_is_degraded(self):
+        nodes = [{"class": "android.webkit.WebView", "bounds": "[0,0][300,400]",
+                  "visible": True, "text": ""}]
+        def pixel(x, y):
+            if x == 0 or y == 0:
+                return (90, 90, 90, 255)
+            if x == 299 or y == 399:
+                return (200, 200, 200, 255)
+            return (255, 255, 255, 255)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "multi-border.png"
+            write_pixels_png(path, 300, 400, pixel)
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertEqual((result[0], result[1]), ("degraded", "BLANK_WEBVIEW"))
+
+    def test_later_overlapping_webview_masks_earlier_blank_webview(self):
+        tree = {"result": {"tree": {"nodes": [
+            {"class": "android.webkit.WebView", "bounds": "[0,0][300,400]",
+             "visible": True, "text": "", "children": []},
+            {"class": "android.webkit.WebView", "bounds": "[100,100][180,180]",
+             "visible": True, "text": "", "children": []},
+        ]}}}
+        nodes = mod.tree_nodes(tree)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "two-webviews.png"
+            write_three_band_png(path, 300, 400, rect=(100, 100, 180, 180))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertEqual((result[0], result[1]), ("degraded", "BLANK_WEBVIEW"))
+
+    def test_sparse_webview_with_page_text_child_passes_at_300_and_301(self):
+        for width in (300, 301):
+            webview = {
+                "class": "android.webkit.WebView",
+                "bounds": "[0,0][%d,400]" % width,
+                "visible": True,
+                "text": "",
+                "children": [{
+                    "class": "android.widget.TextView",
+                    "bounds": "[20,20][40,40]",
+                    "visible": True,
+                    "text": "Sparse note",
+                    "children": [],
+                }],
+            }
+            nodes = mod.tree_nodes({"result": {"tree": {"nodes": [webview]}}})
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "sparse-child.png"
+                write_three_band_png(path, width, 400, rect=(20, 20, 40, 40))
+                result = mod.blank_webview_outcome(nodes, path)
+            self.assertIsNone(result, "width %d: %r" % (width, result))
+
+    def test_sparse_note_width_300_and_301_verdict_is_stable(self):
+        for width in (300, 301):
+            nodes = [{"class": "android.webkit.WebView",
+                      "bounds": "[0,0][%d,400]" % width,
+                      "visible": True, "text": ""}]
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "sparse-stable.png"
+                write_three_band_png(path, width, 400, rect=(20, 20, 50, 40))
+                result = mod.blank_webview_outcome(nodes, path)
+            self.assertIsNone(result, "width %d: %r" % (width, result))
+
+    def test_painted_text_only_page_with_page_text_children_passes(self):
+        paragraphs = [(80, 100, 1000, 320), (80, 400, 1000, 620), (80, 700, 1000, 920)]
+        children = [{
+            "class": "android.widget.TextView",
+            "bounds": "[%d,%d][%d,%d]" % rect,
+            "visible": True,
+            "text": "Paragraph %d" % index,
+            "children": [],
+        } for index, rect in enumerate(paragraphs)]
+        webview = {
+            "class": "android.webkit.WebView",
+            "bounds": "[0,0][1080,2400]",
+            "visible": True,
+            "text": "",
+            "children": children,
+        }
+        nodes = mod.tree_nodes({"result": {"tree": {"nodes": [webview]}}})
+        def pixel(x, y):
+            for x1, y1, x2, y2 in paragraphs:
+                if x1 <= x < x2 and y1 <= y < y2 and (y - y1) % 6 < 2:
+                    return (20, 20, 20, 255)
+            return (255, 255, 255, 255)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "text-page.png"
+            write_pixels_png(path, 1080, 2400, pixel)
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertIsNone(result)
+
     def test_two_colour_split_overlay_is_degraded(self):
         nodes = [{"class": "android.webkit.WebView", "bounds": "[0,0][20,20]",
                   "visible": True, "text": ""}]
