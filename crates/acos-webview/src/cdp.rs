@@ -104,6 +104,15 @@ struct Pending {
 pub struct PendingReply {
     pub id: u64,
     rx: Receiver<Result<Value, CdpError>>,
+    pending: Arc<Mutex<HashMap<u64, Pending>>>,
+}
+
+impl Drop for PendingReply {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.remove(&self.id);
+        }
+    }
 }
 
 impl PendingReply {
@@ -307,7 +316,11 @@ impl CdpClient {
                 return Err(CdpError::Io(e));
             }
         }
-        Ok(PendingReply { id, rx })
+        Ok(PendingReply {
+            id,
+            rx,
+            pending: Arc::clone(&self.pending),
+        })
     }
 
     /// Blocking request/response with a timeout.
@@ -509,5 +522,44 @@ mod spawner {
             .send(job)
             .expect("the engine spawner thread is gone");
         done_rx.recv().expect("the engine spawner dropped a spawn")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pending_reply(id: u64) -> (PendingReply, Arc<Mutex<HashMap<u64, Pending>>>) {
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, rx) = sync_channel(1);
+        pending.lock().expect("pending").insert(id, Pending { tx });
+        (
+            PendingReply {
+                id,
+                rx,
+                pending: Arc::clone(&pending),
+            },
+            pending,
+        )
+    }
+
+    #[test]
+    fn timed_out_pending_reply_unregisters_its_sender() {
+        let (reply, pending) = pending_reply(9);
+        let err = reply.wait(Duration::from_millis(10)).expect_err("timeout");
+        assert!(matches!(err, CdpError::Timeout(..)));
+        assert!(!pending.lock().expect("pending").contains_key(&9));
+    }
+
+    #[test]
+    fn shared_poll_timeout_keeps_sender_until_drop() {
+        let (reply, pending) = pending_reply(10);
+        assert!(matches!(
+            reply.wait_shared(Duration::from_millis(10)),
+            Err(CdpError::Timeout(..))
+        ));
+        assert!(pending.lock().expect("pending").contains_key(&10));
+        drop(reply);
+        assert!(!pending.lock().expect("pending").contains_key(&10));
     }
 }
