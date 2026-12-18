@@ -271,3 +271,60 @@ Full 10-app compat set (command below, under `tools/art-runtime/run-exclusive.sh
 | FluffyChat 2.11.6 | Flutter | works | - | launched, tree 7 nodes, 2 tap(s) OK |
 
 An earlier full run (`fix3-compat-full`) transiently reported Joplin `crash` with `PLACEHOLDER_CONTENT`; isolated `--only Joplin` and subsequent full runs (`fix3-compat-full2`, `fix3-compat-full3`) all returned `works`, matching the Joplin pixel/tree evidence above.
+
+## Review fix round 4 (F)
+
+Branch `v091/fix4-f` from `origin/release/0.9.1` (`ddb42d88e`).
+
+| Item | Result |
+|---|---|
+| B1 later overlapping WebView masking | Fixed in `tools/compat/run-app-set.py`: later non-descendant siblings, including WebView siblings, mask an earlier WebView; each WebView is measured on its exposed interior. New test `test_later_overlapping_webview_masks_earlier_blank_webview`. |
+| B2 shaded-frame inset | Fixed: WebView measurements use the interior after a size-bounded `min(8px, ceil(5%))` inset per side. New multi-shade 1-px border test expects `BLANK_WEBVIEW`. |
+| S1 / Opus R4-1 ancestry + page text | Fixed: `collect_nodes` records WebView ancestor indices; descendants are never masks; validated page-text nodes count as content evidence for sparse pages. Tests: sparse note with page-text child at width 300 and 301 works; no-child sparse note width 300 and 301 stable; painted 2-colour text-only page with page-text children works; all existing verdicts (including native spinner `BLANK_WEBVIEW`) unchanged. Opus R4-3 (overlay listed before WebView by elevation) not fixed: tree has no z-order/elevation field to distinguish it from an underlying sibling. |
+| B8 protocol area overflow | Fixed: `Bounds::width_i64`/`height_i64` widen edges before subtracting; `compact_area` is i128. Unit tests cover edges `-1` and `i32::MAX` (4,611,686,018,427,387,904), full `i32` range (18,446,744,065,119,617,425), and compacting a clickable leaf with `[-1,0][2147483647,10]`. |
+| B4 `webview-files` symlink setup | Fixed in `fixtures/apps/webview-settings-probe/.../MainActivity.java`, `scenarios/webview-files.yaml`, new `scenarios/negative/webview-files-symlink-missing.yaml`: fixture writes a readable non-sensitive target `/data/app-data/wv-files-target.txt` outside the app-private dir, creates the symlink, and verifies `Files.isSymbolicLink` plus control reads of both target and link outside WebView. Logs `files setup symlink=present target-read=ok` or `files setup FAILED` and refuses to load the page. A second probe WebView navigates to the symlink and logs the normalized refusal reason `symlink error=net::ERR_ACCESS_DENIED`, distinct from missing-file `ERR_FILE_NOT_FOUND`. |
+
+### Verification
+
+| Command | Result |
+|---|---|
+| `python3 tools/compat/test_run_app_set.py` | **37 tests OK** |
+| `cargo test -p acos-protocol` | lib **142 passed**; other targets **3 + 7 + 9 passed**; `scenarios` **9 passed, 1 failed** only the known `camerax-probe.apk` missing prereq. With `ACOS_ALLOW_ART_SKIP=1 cargo test -p acos-protocol --test scenarios`: **10 passed** |
+| `cargo test -p acos-mcp --test docs --test guide --test documentation_args` | **19 passed, 0 failed** (docs 1, documentation_args 4, guide 14) |
+| `cargo test -p acos-services --test modules_doc` | **2 passed, 0 failed** |
+| `tools/verify/check-layout.sh` | `check-layout: ok` |
+
+ART scenarios (`--engine art`, isolated sockets under `run-exclusive.sh` + `guarded.sh --mem 12G --time 580`):
+
+| Scenario | Result |
+|---|---|
+| `scenarios/compact-tree-interactive.yaml` | pass (5 steps) |
+| `scenarios/negative/compact-tree-interactive-wrong.yaml` | fail as expected (`ASSERTION_FAILED`) |
+| `scenarios/tap-duplicate-bounds.yaml` | pass |
+| `scenarios/negative/tap-duplicate-bounds-wrong.yaml` | fail as expected (`INPUT_NOT_HANDLED`) |
+| `scenarios/refapp-home.yaml` | pass |
+| `scenarios/negative/refapp-home-wrong.yaml` | fail as expected (`ASSERTION_FAILED`) |
+| `scenarios/webview-files.yaml` | pass (14 steps) |
+| `scenarios/webview-files-deny.yaml` | pass |
+| `scenarios/webview-files-disabled.yaml` | pass |
+| `scenarios/negative/webview-files-disabled-served.yaml` | fail as expected (`ASSERTION_FAILED`) |
+| `scenarios/negative/webview-files-fromurls-served.yaml` | fail as expected (`ASSERTION_FAILED`) |
+| `scenarios/negative/webview-files-outside-served.yaml` | fail as expected (`ASSERTION_FAILED`) |
+| `scenarios/negative/webview-files-symlink-served.yaml` | fail as expected (`ASSERTION_FAILED`) |
+| `scenarios/negative/webview-files-traversal-served.yaml` | fail as expected (`ASSERTION_FAILED`) |
+| `scenarios/negative/webview-files-symlink-missing.yaml` | fail as expected (`ASSERTION_FAILED`) |
+
+Full 10-app compat set (`python3 tools/compat/run-app-set.py --acos .cache/target/debug/acos --apk-dir /home/user/acos/.cache/compat-apks`, under `tools/art-runtime/run-exclusive.sh --task fix4f-compat-full -- tools/guard/guarded.sh --mem 12G --time 580 -- ...`, isolated sockets):
+
+| App | Framework | Result | First failure code | Cause |
+|---|---|---|---|---|
+| RefApp dev-f52df4f (control) | React Native | works | - | launched, tree 29 nodes, 2 tap(s) OK |
+| Jerboa 0.0.88 | Jetpack Compose | works | - | launched, tree 18 nodes, 2 tap(s) OK |
+| Joplin 3.7.14 | React Native | works | - | launched, tree 31 nodes, 2 tap(s) OK |
+| Breezy Weather 6.2.2 | Jetpack Compose | works | - | launched, tree 20 nodes, 2 tap(s) OK |
+| Material Files 1.7.5 | Classic XML/Kotlin | works | - | launched, tree 6 nodes, 2 tap(s) OK |
+| Tusky 33.1 | Classic XML/Kotlin | works | - | launched, tree 6 nodes, 2 tap(s) OK |
+| Fossify Gallery 1.14.3 | Classic XML/Kotlin (Glide) | works | - | launched, tree 7 nodes, 2 tap(s) OK |
+| NewPipe 0.29.3 | Classic XML/Kotlin | works | - | launched, tree 6 nodes, 2 tap(s) OK |
+| Aves 1.15.14 | Flutter | works | - | launched, tree 13 nodes, 2 tap(s) OK |
+| FluffyChat 2.11.6 | Flutter | works | - | launched, tree 7 nodes, 2 tap(s) OK |
