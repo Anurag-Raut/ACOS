@@ -2783,7 +2783,7 @@ public final class WebViewChromiumCore {
                     byte[] body = new byte[0];
                     FileDescriptor fd = null;
                     try {
-                        fd = Os.open(rest, OsConstants.O_RDONLY | OsConstants.O_CLOEXEC, 0);
+                        fd = Os.open(rest, OsConstants.O_RDONLY | OsConstants.O_CLOEXEC | OsConstants.O_NONBLOCK, 0);
                         StructStat stat = Os.fstat(fd);
                         if ((stat.st_mode & OsConstants.S_IFMT) != OsConstants.S_IFREG) {
                             return denied(result, "net::ERR_FILE_NOT_FOUND");

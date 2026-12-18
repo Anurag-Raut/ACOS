@@ -2,7 +2,7 @@ version: 1
 name: webview-files-symlink-missing
 description: >-
   Negative twin for webview-files: the symlink refusal must be an access
-  refusal distinct from a missing file; expecting ERR_FILE_NOT_FOUND fails.
+  refusal distinct from a missing file; expecting the missing-file error fails.
 app: fixtures/build/apps/webview-settings-probe.apk
 engine: native-preferred
 fallback: report-and-escalate
@@ -47,5 +47,5 @@ steps:
       timeout_ms: 15000
   - assert_text:
       selector: {id: status}
-      text: {contains: "symlink error=net::ERR_FILE_NOT_FOUND"}
+      text: {contains: "symlink error=net::ERR_FAILED"}
       timeout_ms: 8000

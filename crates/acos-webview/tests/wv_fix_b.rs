@@ -1420,3 +1420,262 @@ fn adopted_popup_applies_child_settings_before_first_navigation() {
     let _ = TcpStream::connect(("127.0.0.1", port));
     teardown(root, guest, g);
 }
+
+#[test]
+fn javascript_bridge_replies_return_to_calling_frame() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "javascript_bridge_replies_return_to_calling_frame",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("jsi-frames");
+    guest.set_js_responder(|msg| {
+        let args = msg["argsJson"].as_str().unwrap_or("");
+        let value = if args.contains("iframe") {
+            "\"iframe-ok\""
+        } else if args.contains("main") {
+            "\"main-ok\""
+        } else {
+            "\"other\""
+        };
+        json!({"resultJson": value})
+    });
+    guest
+        .call(
+            "view.create",
+            json!({
+                "view": 2,
+                "width": 900,
+                "height": 420,
+                "density": 2.625,
+                "javascriptEnabled": true,
+                "javascriptInterfaces": {"testBridge": ["ping"]}
+            }),
+        )
+        .expect("view.create with interface");
+    let html = r#"<!doctype html><html><body>
+<script>
+window.__main='pending';
+window.__frame='pending';
+window.addEventListener('message',function(e){if(e.data&&e.data.frame){window.__frame=e.data.frame;}});
+window.testBridge.ping('main').then(function(v){window.__main=v;},function(e){window.__main='err:'+e;});
+</script>
+<iframe srcdoc="<script>window.testBridge.ping('iframe').then(function(v){parent.postMessage({frame:v},'*');},function(e){parent.postMessage({frame:'err:'+e},'*');});</script>"></iframe>
+</body></html>"#;
+    guest
+        .call(
+            "view.loadData",
+            json!({"view": 2, "mime": "text/html", "encoding": "utf8", "data": html}),
+        )
+        .expect("load page with iframe");
+    wait_eval_contains(
+        &guest,
+        2,
+        "String(window.__main)+'|'+String(window.__frame)",
+        "main-ok|iframe-ok",
+    );
+    let calls = guest
+        .seen()
+        .iter()
+        .filter(|(_, msg)| msg["op"] == json!("js.call"))
+        .count();
+    assert_eq!(calls, 2, "both frames must call the bridge");
+    teardown(root, guest, g);
+}
+
+#[test]
+fn closing_popup_during_document_wait_returns_no_view() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "closing_popup_during_document_wait_returns_no_view",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("popup-wait-close");
+    guest
+        .call(
+            "view.settings",
+            json!({"view": 1, "settings": {
+                "supportMultipleWindows": true,
+                "javascriptEnabled": true
+            }}),
+        )
+        .expect("windows on");
+    guest
+        .call(
+            "view.loadData",
+            json!({"view": 1, "mime": "text/html", "encoding": "utf8",
+                   "data": "<!doctype html><html><body><p id=o>opener</p></body></html>"}),
+        )
+        .expect("load host");
+    wait_eval_contains(
+        &guest,
+        1,
+        "document.getElementById('o') ? document.getElementById('o').textContent : ''",
+        "opener",
+    );
+    eval_view(
+        &guest,
+        1,
+        "String(window.__w = window.open('data:text/html,<p>wait</p>'))",
+    );
+    let event = guest
+        .wait_event("newWindow", Duration::from_secs(5))
+        .expect("newWindow for popup");
+    let target = event["targetId"].as_str().expect("targetId").to_string();
+    let started = Instant::now();
+    let result = std::thread::scope(|scope| {
+        let adopt = scope.spawn(|| {
+            guest.call(
+                "view.create",
+                json!({
+                    "view": 2,
+                    "width": 900,
+                    "height": 420,
+                    "density": 2.625,
+                    "targetId": target
+                }),
+            )
+        });
+        std::thread::sleep(Duration::from_millis(120));
+        let closed = eval_view(
+            &guest,
+            1,
+            "(function(){try{window.__w.close();return String(window.__w.closed);}catch(e){return 'err:'+e;}})()",
+        );
+        assert_eq!(closed, "true", "popup proxy must report closed");
+        adopt.join().expect("adoption thread")
+    });
+    let err = result.expect_err("closed popup must not adopt");
+    assert_eq!(err["code"], json!("NO_VIEW"), "{err}");
+    assert!(
+        started.elapsed() < Duration::from_millis(1200),
+        "cancellation must cut the Document wait short: {:?}",
+        started.elapsed()
+    );
+    teardown(root, guest, g);
+}
+
+#[test]
+fn explicit_load_after_create_wins_over_initial_url() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "explicit_load_after_create_wins_over_initial_url",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("nav-order");
+    let first = "file:///data/user/0/app/files/first.html";
+    let second = "file:///data/user/0/app/files/second.html";
+    fulfill_file(
+        &guest,
+        first,
+        "text/html",
+        "<!doctype html><html><body><h1 id=h>first page</h1></body></html>",
+        json!({}),
+    );
+    fulfill_file(
+        &guest,
+        second,
+        "text/html",
+        "<!doctype html><html><body><h1 id=h>second page</h1></body></html>",
+        json!({}),
+    );
+    guest
+        .call(
+            "view.create",
+            json!({
+                "view": 2,
+                "width": 900,
+                "height": 420,
+                "density": 2.625,
+                "url": first,
+                "javascriptEnabled": true,
+                "settings": {
+                    "allowFileAccess": true,
+                    "allowFileAccessFromFileURLs": true
+                }
+            }),
+        )
+        .expect("view.create with initial url");
+    guest
+        .call("view.loadUrl", json!({"view": 2, "url": second}))
+        .expect("explicit load");
+    wait_eval_contains(
+        &guest,
+        2,
+        "document.getElementById('h') ? document.getElementById('h').textContent : ''",
+        "second page",
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        eval_view(
+            &guest,
+            2,
+            "document.getElementById('h') ? document.getElementById('h').textContent : ''"
+        ),
+        "second page"
+    );
+    let urls = intercept_urls(&guest);
+    let first_at = urls.iter().position(|url| url == first);
+    let second_at = urls.iter().position(|url| url == second);
+    assert!(
+        first_at.is_some() && second_at.is_some() && first_at < second_at,
+        "initial navigation must precede the explicit load: {urls:?}"
+    );
+    teardown(root, guest, g);
+}
+
+#[test]
+fn initial_load_failure_reports_structured_error() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "initial_load_failure_reports_structured_error",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("nav-fail");
+    guest
+        .call(
+            "view.create",
+            json!({
+                "view": 2,
+                "width": 900,
+                "height": 420,
+                "density": 2.625,
+                "url": "http://[",
+                "javascriptEnabled": true
+            }),
+        )
+        .expect("view.create with malformed initial url");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut failure = None;
+    while Instant::now() < deadline {
+        if let Some(event) = guest.events().into_iter().find(|event| {
+            event["event"] == json!("navigation.failed") && event["view"] == json!(2)
+        }) {
+            failure = Some(event);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let event = failure.expect("initial load failure must emit navigation.failed");
+    assert!(
+        event["code"].as_str().is_some_and(|c| !c.is_empty()),
+        "failure event needs a structured code: {event}"
+    );
+    teardown(root, guest, g);
+}

@@ -1,8 +1,8 @@
 version: 1
 name: webview-closed-popup-crashed
 description: >-
-  Negative twin for webview-closed-popup: a closed popup adoption does not throw
-  into the app; expecting a fatal adoption failure fails the assertion.
+  Negative twin for webview-closed-popup: the popup close is confirmed before
+  adoption; expecting the close-check failure fails the assertion.
 app: fixtures/build/apps/webview-settings-probe.apk
 engine: native-preferred
 fallback: report-and-escalate
@@ -38,5 +38,5 @@ steps:
   - tap: {selector: {text: {exact: "open and close"}}, settle: content, settle_timeout_ms: 12000}
   - assert_text:
       selector: {id: status}
-      text: {contains: "closedpopup fatal adoption exception"}
+      text: {contains: "closedpopup close FAILED"}
       timeout_ms: 5000
