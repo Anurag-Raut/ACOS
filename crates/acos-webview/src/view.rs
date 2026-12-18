@@ -462,21 +462,147 @@ pub struct NavState {
 
 #[derive(Default)]
 struct NavInner {
-    begun: u64,
     started: u64,
     finished: u64,
     last_url: String,
     last_title: String,
     can_go_back: bool,
     can_go_forward: bool,
-    failure: Option<(String, String)>,
     load_error: Option<(String, String)>,
+    next_waiter: u64,
+    dispatching: Option<u64>,
+    waiters: HashMap<u64, Waiter>,
+    loaders: HashMap<String, LoaderState>,
+    current_main_loader: Option<String>,
+}
+
+#[derive(Default)]
+struct Waiter {
+    loader_id: Option<String>,
+    superseded: bool,
+    dispatch_begun: bool,
+}
+
+#[derive(Default)]
+struct LoaderState {
+    started: bool,
+    url: String,
+    committed_url: Option<String>,
+    finished: Option<(String, String)>,
+    failure: Option<(String, String)>,
+    waiter: Option<u64>,
+    retired: bool,
+}
+
+enum WaitResult {
+    Loaded { url: String, title: String },
+    Superseded,
+    Failed { code: String, message: String },
 }
 
 impl NavState {
-    fn bump_begun(&self) {
+    fn register_waiter(&self) -> u64 {
         let mut g = self.inner.lock().expect("nav");
-        g.begun += 1;
+        let id = g.next_waiter;
+        g.next_waiter += 1;
+        for waiter in g.waiters.values_mut() {
+            waiter.superseded = true;
+        }
+        for loader in g.loaders.values_mut() {
+            loader.retired = true;
+        }
+        g.waiters.insert(id, Waiter::default());
+        g.dispatching = Some(id);
+        self.cv.notify_all();
+        id
+    }
+
+    fn release_waiter(&self, waiter: u64) {
+        let mut g = self.inner.lock().expect("nav");
+        if let Some(w) = g.waiters.remove(&waiter) {
+            if let Some(loader_id) = w.loader_id {
+                if let Some(loader) = g.loaders.get_mut(&loader_id) {
+                    if loader.waiter == Some(waiter) {
+                        loader.waiter = None;
+                    }
+                }
+            }
+        }
+        if g.dispatching == Some(waiter) {
+            g.dispatching = None;
+        }
+        self.cv.notify_all();
+    }
+
+    fn bind_waiter(&self, waiter: u64, loader_id: &str) {
+        let mut g = self.inner.lock().expect("nav");
+        let (superseded, previous) = match g.waiters.get_mut(&waiter) {
+            Some(w) => {
+                let previous = w.loader_id.replace(loader_id.to_string());
+                (w.superseded, previous)
+            }
+            None => return,
+        };
+        if let Some(previous) = previous {
+            if previous != loader_id {
+                if let Some(loader) = g.loaders.get_mut(&previous) {
+                    loader.retired = true;
+                }
+            }
+        }
+        let loader = g.loaders.entry(loader_id.to_string()).or_default();
+        loader.waiter = Some(waiter);
+        if superseded {
+            loader.retired = true;
+        }
+        self.cv.notify_all();
+    }
+
+    fn dispatch_begun(&self, waiter: u64) -> bool {
+        let g = self.inner.lock().expect("nav");
+        g.waiters.get(&waiter).is_some_and(|w| w.dispatch_begun)
+    }
+
+    fn started_navigating(&self, loader_id: &str, url: &str, is_main: bool) {
+        if loader_id.is_empty() {
+            return;
+        }
+        let mut g = self.inner.lock().expect("nav");
+        {
+            let state = g.loaders.entry(loader_id.to_string()).or_default();
+            state.started = true;
+            if !url.is_empty() {
+                state.url = url.to_string();
+            }
+        }
+        if is_main {
+            if let Some(id) = g.dispatching {
+                let owner = g.loaders.get(loader_id).and_then(|state| state.waiter);
+                let retired = g.loaders.get(loader_id).is_some_and(|state| state.retired);
+                let usable = !retired && owner.map_or(true, |owner| owner == id);
+                let bindable = usable
+                    && g.waiters.get(&id).is_some_and(|w| {
+                        w.loader_id
+                            .as_deref()
+                            .map_or(true, |bound| bound == loader_id)
+                    });
+                if bindable {
+                    if let Some(w) = g.waiters.get_mut(&id) {
+                        if w.loader_id.is_none() {
+                            w.loader_id = Some(loader_id.to_string());
+                        }
+                        w.dispatch_begun = true;
+                    }
+                    let superseded = g.waiters.get(&id).is_some_and(|w| w.superseded);
+                    if let Some(state) = g.loaders.get_mut(loader_id) {
+                        state.waiter = Some(id);
+                        if superseded {
+                            state.retired = true;
+                        }
+                    }
+                }
+            }
+        }
         self.cv.notify_all();
     }
 
@@ -484,50 +610,143 @@ impl NavState {
         let mut g = self.inner.lock().expect("nav");
         g.started += 1;
         g.last_url = url.to_string();
-        g.failure = None;
         self.cv.notify_all();
     }
 
-    fn bump_finished(&self, url: &str, title: &str, back: bool, forward: bool) {
+    fn commit_main(&self, loader_id: &str, url: &str) -> bool {
+        if loader_id.is_empty() {
+            return false;
+        }
         let mut g = self.inner.lock().expect("nav");
-        g.finished += 1;
+        let emit = {
+            let state = g.loaders.entry(loader_id.to_string()).or_default();
+            state.started = true;
+            state.committed_url = Some(url.to_string());
+            if !url.is_empty() {
+                state.url = url.to_string();
+            }
+            !state.retired
+        };
         g.last_url = url.to_string();
-        g.last_title = title.to_string();
-        g.can_go_back = back;
-        g.can_go_forward = forward;
+        g.current_main_loader = Some(loader_id.to_string());
         self.cv.notify_all();
+        emit
     }
 
-    fn fail(&self, code: &str, message: &str) {
+    fn loader_needs_completion(&self, loader_id: &str) -> bool {
+        let g = self.inner.lock().expect("nav");
+        g.loaders
+            .get(loader_id)
+            .is_some_and(|state| !state.retired && state.finished.is_none())
+    }
+
+    fn complete_loader(
+        &self,
+        loader_id: &str,
+        url: &str,
+        title: &str,
+        back: bool,
+        forward: bool,
+    ) -> bool {
         let mut g = self.inner.lock().expect("nav");
-        g.failure = Some((code.to_string(), message.to_string()));
+        let completed = match g.loaders.get_mut(loader_id) {
+            Some(state) if !state.retired && state.finished.is_none() => {
+                state.finished = Some((url.to_string(), title.to_string()));
+                true
+            }
+            _ => false,
+        };
+        if completed {
+            g.finished += 1;
+            g.last_url = url.to_string();
+            g.last_title = title.to_string();
+            g.can_go_back = back;
+            g.can_go_forward = forward;
+            self.cv.notify_all();
+        }
+        completed
+    }
+
+    fn fail_loader(&self, loader_id: &str, code: &str, message: &str) -> Option<String> {
+        if loader_id.is_empty() {
+            return None;
+        }
+        let mut g = self.inner.lock().expect("nav");
+        let url = {
+            let state = g.loaders.entry(loader_id.to_string()).or_default();
+            if state.retired || state.finished.is_some() || state.failure.is_some() {
+                return None;
+            }
+            state.failure = Some((code.to_string(), message.to_string()));
+            if !state.url.is_empty() {
+                state.url.clone()
+            } else if let Some(url) = &state.committed_url {
+                url.clone()
+            } else {
+                g.last_url.clone()
+            }
+        };
+        g.load_error = Some((code.to_string(), message.to_string()));
         self.cv.notify_all();
+        Some(url)
     }
 
-    fn clear_failure(&self) {
-        let mut g = self.inner.lock().expect("nav");
-        g.failure = None;
+    fn current_main_loader(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .expect("nav")
+            .current_main_loader
+            .clone()
     }
 
-    /// Wait until a load that started after `after_started` finishes (or fails).
-    fn wait_load(&self, after_started: u64, timeout: Duration) -> Result<(String, String)> {
+    fn wait_load(&self, waiter: u64, timeout: Duration) -> Result<WaitResult> {
         let deadline = Instant::now() + timeout;
         let mut g = self.inner.lock().expect("nav");
         loop {
-            if let Some((code, message)) = &g.failure {
-                return Err(Error::proto(
-                    code::NAVIGATION_FAILED,
-                    format!("{code}: {message}"),
-                ));
+            let mut terminal = None;
+            if let Some(w) = g.waiters.get(&waiter) {
+                if let Some(loader_id) = &w.loader_id {
+                    if let Some(loader) = g.loaders.get(loader_id) {
+                        if let Some((failure_code, message)) = &loader.failure {
+                            terminal = Some(WaitResult::Failed {
+                                code: failure_code.clone(),
+                                message: message.clone(),
+                            });
+                        } else if let Some((url, title)) = &loader.finished {
+                            terminal = Some(WaitResult::Loaded {
+                                url: url.clone(),
+                                title: title.clone(),
+                            });
+                        }
+                    }
+                }
+                if terminal.is_none() && w.superseded {
+                    terminal = Some(WaitResult::Superseded);
+                }
+            } else {
+                terminal = Some(WaitResult::Superseded);
             }
-            if g.finished > after_started {
-                return Ok((g.last_url.clone(), g.last_title.clone()));
+            if let Some(result) = terminal {
+                if let Some(w) = g.waiters.remove(&waiter) {
+                    if let Some(loader_id) = w.loader_id {
+                        if let Some(loader) = g.loaders.get_mut(&loader_id) {
+                            if loader.waiter == Some(waiter) {
+                                loader.waiter = None;
+                            }
+                        }
+                    }
+                }
+                if g.dispatching == Some(waiter) {
+                    g.dispatching = None;
+                }
+                self.cv.notify_all();
+                return Ok(result);
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(Error::proto(
                     code::TIMEOUT,
-                    format!("navigation to a page that started at {after_started} never finished"),
+                    format!("navigation {waiter} never finished"),
                 ));
             }
             let (next, _) = self.cv.wait_timeout(g, left).expect("nav wait");
@@ -552,6 +771,14 @@ impl NavState {
 struct NavOrder {
     next_ticket: u64,
     next_run: u64,
+}
+
+struct NavigationWait {
+    waiter: u64,
+    reply: PendingReply,
+    early: Option<std::result::Result<Value, CdpError>>,
+    t0: Instant,
+    deadline: Instant,
 }
 
 const POPUP_MATCH_TIMEOUT: Duration = Duration::from_millis(500);
@@ -592,6 +819,7 @@ struct PopupCorrelator {
     ready: VecDeque<ViewEvent>,
     evicted: VecDeque<String>,
     next_order: u64,
+    blank_uncertain_until: Option<Instant>,
 }
 
 fn concrete_popup_url(url: &str) -> bool {
@@ -609,7 +837,21 @@ impl PopupCorrelator {
             ready: VecDeque::new(),
             evicted: VecDeque::new(),
             next_order: 0,
+            blank_uncertain_until: None,
         }
+    }
+
+    fn record_blank_uncertainty(&mut self, now: Instant) {
+        let deadline = now + POPUP_MATCH_TIMEOUT;
+        self.blank_uncertain_until = Some(match self.blank_uncertain_until {
+            Some(existing) if existing > deadline => existing,
+            _ => deadline,
+        });
+    }
+
+    fn blank_uncertain(&self, now: Instant) -> bool {
+        self.blank_uncertain_until
+            .is_some_and(|deadline| now < deadline)
     }
 
     fn record_expired(&mut self, url: &str, opener: &str, now: Instant) {
@@ -647,6 +889,9 @@ impl PopupCorrelator {
             .is_some_and(|popup| popup.deadline <= now)
         {
             let popup = self.pending.pop_front().expect("pending");
+            if !concrete_popup_url(&popup.info_url) {
+                self.record_blank_uncertainty(now);
+            }
             self.finalize_unmatched(popup, now);
         }
         while self
@@ -656,9 +901,15 @@ impl PopupCorrelator {
         {
             self.expired.pop_front();
         }
+        if self
+            .blank_uncertain_until
+            .is_some_and(|deadline| deadline <= now)
+        {
+            self.blank_uncertain_until = None;
+        }
     }
 
-    fn pair(&mut self, _now: Instant) {
+    fn pair(&mut self, now: Instant) {
         loop {
             if self.opens.iter().any(|open| open.after_expired) {
                 self.opens.retain(|open| !open.after_expired);
@@ -739,6 +990,14 @@ impl PopupCorrelator {
                 self.opens.pop_front();
                 continue;
             }
+            if !popup_concrete
+                && open_head.gesture
+                && open_head.order < popup_head.order
+                && self.blank_uncertain(now)
+            {
+                self.opens.pop_front();
+                continue;
+            }
             let opener = popup_head.opener.clone();
             let target_count = self
                 .pending
@@ -766,7 +1025,8 @@ impl PopupCorrelator {
             let popup = self.pending.pop_front().expect("pending");
             let open = self.opens.pop_front().expect("open");
             let ambiguous = ambiguous || popup.ambiguous || open.ambiguous;
-            let gesture = open.gesture && !ambiguous;
+            let uncertain_blank = !concrete_popup_url(&popup.info_url) && self.blank_uncertain(now);
+            let gesture = open.gesture && !ambiguous && !uncertain_blank;
             let opened_url = if ambiguous {
                 String::new()
             } else {
@@ -861,7 +1121,11 @@ impl PopupCorrelator {
             .find(|popup| popup.target_id == target_id)
             .map(|popup| (popup.info_url.clone(), popup.opener.clone()));
         if let Some((url, opener)) = pending {
-            self.record_expired(&url, &opener, now);
+            if concrete_popup_url(&url) {
+                self.record_expired(&url, &opener, now);
+            } else {
+                self.record_blank_uncertainty(now);
+            }
         } else if let Some((url, opener)) = self.ready.iter().find_map(|event| match event {
             ViewEvent::NewWindow {
                 target_id: id, url, ..
@@ -1375,6 +1639,7 @@ impl View {
         }
         for (method, params) in [
             ("Page.enable", json!({})),
+            ("Page.setLifecycleEventsEnabled", json!({"enabled": true})),
             ("Runtime.enable", json!({})),
             ("DOM.enable", json!({})),
             ("Accessibility.enable", json!({})),
@@ -1490,6 +1755,7 @@ impl View {
     pub(crate) fn install_deferred_view(&self) -> Result<()> {
         for (method, params) in [
             ("Page.enable", json!({})),
+            ("Page.setLifecycleEventsEnabled", json!({"enabled": true})),
             ("Runtime.enable", json!({})),
             ("DOM.enable", json!({})),
             ("Accessibility.enable", json!({})),
@@ -1790,7 +2056,7 @@ impl View {
         &self,
         url: &str,
         base_url: Option<&str>,
-    ) -> Result<(u64, PendingReply, Option<std::result::Result<Value, CdpError>>, Instant, Instant)> {
+    ) -> Result<NavigationWait> {
         *self.base_url.lock().expect("base url") = base_url.filter(|b| !b.is_empty()).map(str::to_string);
         if is_restricting_document(base_url.unwrap_or(url)) {
             let mode = self.engine_settings.lock().expect("engine settings").mixed_content_mode;
@@ -1812,15 +2078,19 @@ impl View {
             )?;
             *self.page_scale.lock().expect("page scale") = 1.0;
         }
-        let started_before = self.nav.inner.lock().expect("nav").started;
-        self.nav.clear_failure();
+        let waiter = self.nav.register_waiter();
         let t0 = Instant::now();
         let deadline = t0 + self.browser.nav_timeout;
-        let begun_before = self.nav.inner.lock().expect("nav").begun;
-        let reply = self.send("Page.navigate", json!({"url": url}))?;
+        let reply = match self.send("Page.navigate", json!({"url": url})) {
+            Ok(reply) => reply,
+            Err(e) => {
+                self.nav.release_waiter(waiter);
+                return Err(e);
+            }
+        };
         let mut early = None;
         loop {
-            if self.nav.inner.lock().expect("nav").begun > begun_before {
+            if self.nav.dispatch_begun(waiter) {
                 break;
             }
             if let Some(result) = reply.try_wait() {
@@ -1832,44 +2102,80 @@ impl View {
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-        Ok((started_before, reply, early, t0, deadline))
+        Ok(NavigationWait {
+            waiter,
+            reply,
+            early,
+            t0,
+            deadline,
+        })
     }
 
-    fn finish_navigation(
-        &self,
-        (started_before, reply, early, t0, deadline): (u64, PendingReply, Option<std::result::Result<Value, CdpError>>, Instant, Instant),
-        url: &str,
-    ) -> Result<LoadOutcome> {
+    fn finish_navigation(&self, wait: NavigationWait, url: &str) -> Result<LoadOutcome> {
+        let NavigationWait {
+            waiter,
+            reply,
+            early,
+            t0,
+            deadline,
+        } = wait;
         let remaining = deadline.saturating_duration_since(Instant::now());
         let res = match early {
-            Some(result) => result?,
-            None => reply.wait(remaining)?,
+            Some(result) => result,
+            None => reply.wait(remaining),
         };
+        let res = match res {
+            Ok(value) => value,
+            Err(e) => {
+                self.nav.release_waiter(waiter);
+                return Err(e.into());
+            }
+        };
+        if let Some(loader_id) = res
+            .get("loaderId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            self.nav.bind_waiter(waiter, loader_id);
+        }
         if let Some(err) = res.get("errorText").and_then(Value::as_str) {
+            self.nav.release_waiter(waiter);
             if err.contains("ERR_ABORTED") {
                 return Ok(LoadOutcome::Aborted(format!("{url}: {err}")));
             }
-            self.nav.fail("NAVIGATION_FAILED", err);
             return Err(Error::proto(
                 code::NAVIGATION_FAILED,
                 format!("{url}: {err}"),
             ));
         }
-        let (final_url, title) = self.nav.wait_load(
-            started_before,
+        let outcome = match self.nav.wait_load(
+            waiter,
             deadline.saturating_duration_since(Instant::now()),
-        )?;
-        let _ = self.retry_pending_viewport();
-        // A new document lays out at its own width, so `loadWithOverviewMode`
-        // re-fits it (Chromium's own `WebView` does the same on `onPageFinished`).
-        if self.viewport_options().overview && !self.viewport_state.is_pending() {
-            self.apply_overview_scale()?;
+        ) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                self.nav.release_waiter(waiter);
+                return Err(e);
+            }
+        };
+        match outcome {
+            WaitResult::Loaded { url: final_url, title } => {
+                let _ = self.retry_pending_viewport();
+                if self.viewport_options().overview && !self.viewport_state.is_pending() {
+                    self.apply_overview_scale()?;
+                }
+                Ok(LoadOutcome::Loaded(json!({
+                    "url": final_url,
+                    "title": title,
+                    "loadMs": round1(t0.elapsed().as_secs_f64() * 1000.0),
+                })))
+            }
+            WaitResult::Superseded => Ok(LoadOutcome::Aborted(format!("{url}: superseded"))),
+            WaitResult::Failed { code: failure_code, message } => Err(Error::proto(
+                code::NAVIGATION_FAILED,
+                format!("{failure_code}: {message}"),
+            )),
         }
-        Ok(LoadOutcome::Loaded(json!({
-            "url": final_url,
-            "title": title,
-            "loadMs": round1(t0.elapsed().as_secs_f64() * 1000.0),
-        })))
     }
 
     pub fn load_data(
@@ -3420,6 +3726,47 @@ impl View {
             .flush(Instant::now())
     }
 
+    fn complete_loader_event(&self, loader_id: &str) -> Option<ViewEvent> {
+        if !self.nav.loader_needs_completion(loader_id) {
+            return None;
+        }
+        let _ = self.retry_pending_viewport();
+        let (url, title, back, forward) = match self.call(
+            "Runtime.evaluate",
+            json!({
+                "expression": "({u: location.href, t: document.title})",
+                "returnByValue": true,
+            }),
+            self.browser.call_timeout,
+        ) {
+            Ok(res) => (
+                res["result"]["value"]["u"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string(),
+                res["result"]["value"]["t"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string(),
+                false,
+                false,
+            ),
+            Err(_) => (String::new(), String::new(), false, false),
+        };
+        if !self
+            .nav
+            .complete_loader(loader_id, &url, &title, back, forward)
+        {
+            return None;
+        }
+        Some(ViewEvent::NavigationFinished {
+            url,
+            title,
+            can_go_back: back,
+            can_go_forward: forward,
+        })
+    }
+
     fn handle_event(&self, ev: Value) -> Option<ViewEvent> {
         let method = ev.get("method")?.as_str()?;
         let p = ev.get("params").cloned().unwrap_or(Value::Null);
@@ -3452,7 +3799,16 @@ impl View {
                 suggested_filename: p["suggestedFilename"].as_str().unwrap_or("").to_string(),
             }),
             "Page.frameStartedNavigating" => {
-                self.nav.bump_begun();
+                let frame_id = p["frameId"].as_str().unwrap_or("");
+                let loader_id = p["loaderId"].as_str().unwrap_or("");
+                let url = p["url"].as_str().unwrap_or("");
+                let is_main = self
+                    .main_frame
+                    .lock()
+                    .expect("main frame")
+                    .as_deref()
+                    .map_or(true, |id| id == frame_id);
+                self.nav.started_navigating(loader_id, url, is_main);
                 None
             }
             "Page.frameRequestedNavigation" => {
@@ -3467,6 +3823,10 @@ impl View {
             "Page.frameNavigated" => {
                 let frame = &p["frame"];
                 let url = frame["url"].as_str().unwrap_or("").to_string();
+                let loader_id = frame["loaderId"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string);
                 let id = frame["id"]
                     .as_str()
                     .filter(|id| !id.is_empty())
@@ -3478,6 +3838,7 @@ impl View {
                         .insert(id.clone());
                 }
                 let parent = frame.get("parentId").and_then(Value::as_str);
+                let mut committed = false;
                 let main_navigated = if parent.is_none() {
                     let base = self.base_url.lock().expect("base url").clone();
                     let effective = if url.starts_with("data:") {
@@ -3491,8 +3852,12 @@ impl View {
                     let mut urls = self.frame_urls.lock().expect("frame urls");
                     urls.clear();
                     if let Some(id) = &id {
-                        urls.insert(id.clone(), effective);
+                        urls.insert(id.clone(), effective.clone());
                     }
+                    committed = match loader_id.as_deref() {
+                        Some(loader_id) => self.nav.commit_main(loader_id, &effective),
+                        None => true,
+                    };
                     true
                 } else {
                     if let Some(id) = &id {
@@ -3509,7 +3874,10 @@ impl View {
                         return None;
                     }
                     self.viewport_state.mark_pending();
-                    return Some(ViewEvent::NavigationCommitted { url });
+                    if committed {
+                        return Some(ViewEvent::NavigationCommitted { url });
+                    }
+                    return None;
                 }
                 None
             }
@@ -3521,36 +3889,23 @@ impl View {
                 None
             }
             "Page.loadEventFired" => {
-                let _ = self.retry_pending_viewport();
-                let (url, title, back, forward) = match self.call(
-                    "Runtime.evaluate",
-                    json!({
-                        "expression": "({u: location.href, t: document.title})",
-                        "returnByValue": true,
-                    }),
-                    self.browser.call_timeout,
-                ) {
-                    Ok(res) => (
-                        res["result"]["value"]["u"]
-                            .as_str()
-                            .unwrap_or("")
-                            .to_string(),
-                        res["result"]["value"]["t"]
-                            .as_str()
-                            .unwrap_or("")
-                            .to_string(),
-                        false,
-                        false,
-                    ),
-                    Err(_) => (String::new(), String::new(), false, false),
-                };
-                self.nav.bump_finished(&url, &title, back, forward);
-                Some(ViewEvent::NavigationFinished {
-                    url,
-                    title,
-                    can_go_back: back,
-                    can_go_forward: forward,
-                })
+                let loader_id = self.nav.current_main_loader()?;
+                self.complete_loader_event(&loader_id)
+            }
+            "Page.lifecycleEvent" => {
+                if p["name"].as_str() != Some("load") {
+                    return None;
+                }
+                let frame_id = p["frameId"].as_str().unwrap_or("");
+                let main = self.main_frame.lock().expect("main frame").clone();
+                if main.as_deref().is_some_and(|id| id != frame_id) {
+                    return None;
+                }
+                let loader_id = p["loaderId"].as_str().unwrap_or("");
+                if loader_id.is_empty() {
+                    return None;
+                }
+                self.complete_loader_event(loader_id)
             }
             "Page.loadingFailed" => {
                 let failed = p["errorText"].as_str().unwrap_or("load failed").to_string();
@@ -3559,13 +3914,20 @@ impl View {
                 if canceled {
                     return None;
                 }
+                let frame_id = p["frameId"].as_str().unwrap_or("");
+                let main = self.main_frame.lock().expect("main frame").clone();
+                if main.as_deref().is_some_and(|id| id != frame_id) {
+                    return None;
+                }
+                let loader_id = p["loaderId"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| self.nav.current_main_loader())
+                    .unwrap_or_default();
                 let url = self
                     .nav
-                    .inner
-                    .lock()
-                    .map(|g| g.last_url.clone())
-                    .unwrap_or_default();
-                self.nav.fail("NAVIGATION_FAILED", &failed);
+                    .fail_loader(&loader_id, "NAVIGATION_FAILED", &failed)?;
                 Some(ViewEvent::NavigationFailed {
                     url,
                     code: failed,
@@ -4482,7 +4844,7 @@ mod tests {
             correlator.flush(now + Duration::from_millis(1)),
             vec![ViewEvent::NewWindow {
                 target_id: "tn".into(),
-                url: String::new(),
+                url: "https://next.test/".into(),
                 is_dialog: false,
                 is_user_gesture: false,
             }]
@@ -4532,7 +4894,84 @@ mod tests {
             correlator.flush(now + Duration::from_millis(551)),
             vec![ViewEvent::NewWindow {
                 target_id: "tb".into(),
+                url: "https://b.test/".into(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn popup_blank_cancel_late_open_does_not_take_next_target() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("ta".into(), "about:blank".into(), now);
+        correlator.cancel("ta", now);
+        assert!(correlator
+            .flush(now + Duration::from_millis(1))
+            .is_empty());
+        correlator.on_window_open("https://z.test/".into(), true, now + Duration::from_millis(50));
+        correlator.on_popup("tb".into(), "about:blank".into(), now + Duration::from_millis(60));
+        assert!(correlator
+            .flush(now + Duration::from_millis(61))
+            .is_empty());
+        correlator.on_window_open("https://b.test/".into(), false, now + Duration::from_millis(70));
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(71)),
+            vec![ViewEvent::NewWindow {
+                target_id: "tb".into(),
+                url: "https://b.test/".into(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn popup_blank_uncertain_withholds_next_gesture() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("ta".into(), "about:blank".into(), now);
+        correlator.cancel("ta", now);
+        let later = now + Duration::from_millis(100);
+        correlator.on_popup("tb".into(), "about:blank".into(), later);
+        correlator.on_window_open("https://b.test/".into(), true, later + Duration::from_millis(10));
+        assert_eq!(
+            correlator.flush(later + Duration::from_millis(11)),
+            vec![ViewEvent::NewWindow {
+                target_id: "tb".into(),
+                url: "https://b.test/".into(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn popup_blank_expiry_late_open_does_not_take_next_target() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("ta".into(), "about:blank".into(), now);
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(500)),
+            vec![ViewEvent::NewWindow {
+                target_id: "ta".into(),
                 url: String::new(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+        correlator.on_window_open("https://z.test/".into(), true, now + Duration::from_millis(550));
+        correlator.on_popup("tb".into(), "about:blank".into(), now + Duration::from_millis(550));
+        assert!(correlator
+            .flush(now + Duration::from_millis(551))
+            .is_empty());
+        correlator.on_window_open("https://b.test/".into(), false, now + Duration::from_millis(560));
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(561)),
+            vec![ViewEvent::NewWindow {
+                target_id: "tb".into(),
+                url: "https://b.test/".into(),
                 is_dialog: false,
                 is_user_gesture: false,
             }]
@@ -4713,7 +5152,7 @@ mod tests {
     }
 
     #[test]
-    fn popup_cancelled_blank_does_not_taint_next_open() {
+    fn popup_cancelled_blank_withholds_next_gesture() {
         let now = Instant::now();
         let mut correlator = PopupCorrelator::new();
         correlator.on_popup("tc".into(), "about:blank".into(), now);
@@ -4721,19 +5160,22 @@ mod tests {
         let later = now + Duration::from_millis(100);
         correlator.on_window_open("https://real.test/".into(), true, later);
         correlator.on_popup("tr".into(), "about:blank".into(), later);
+        assert!(correlator
+            .flush(later + Duration::from_millis(1))
+            .is_empty());
         assert_eq!(
-            correlator.flush(later + Duration::from_millis(1)),
+            correlator.flush(later + Duration::from_millis(500)),
             vec![ViewEvent::NewWindow {
                 target_id: "tr".into(),
-                url: "https://real.test/".into(),
+                url: String::new(),
                 is_dialog: false,
-                is_user_gesture: true,
+                is_user_gesture: false,
             }]
         );
     }
 
     #[test]
-    fn popup_expired_blank_does_not_taint_next_open() {
+    fn popup_expired_blank_withholds_next_gesture() {
         let now = Instant::now();
         let mut correlator = PopupCorrelator::new();
         correlator.on_popup("tz".into(), "about:blank".into(), now);
@@ -4749,13 +5191,16 @@ mod tests {
         let later = now + Duration::from_millis(600);
         correlator.on_window_open("https://real.test/".into(), true, later);
         correlator.on_popup("tr".into(), "about:blank".into(), later);
+        assert!(correlator
+            .flush(later + Duration::from_millis(1))
+            .is_empty());
         assert_eq!(
-            correlator.flush(later + Duration::from_millis(1)),
+            correlator.flush(later + Duration::from_millis(500)),
             vec![ViewEvent::NewWindow {
                 target_id: "tr".into(),
-                url: "https://real.test/".into(),
+                url: String::new(),
                 is_dialog: false,
-                is_user_gesture: true,
+                is_user_gesture: false,
             }]
         );
     }
@@ -4890,5 +5335,61 @@ mod tests {
         assert_eq!(key_info("Enter"), (13, Some("\r")));
         assert_eq!(key_info("a").0, 'A' as i64);
         assert_eq!(key_info("F13").1, None);
+    }
+
+    #[test]
+    fn superseded_navigation_wait_returns_only_its_own_result() {
+        let nav = NavState::default();
+        let a = nav.register_waiter();
+        nav.started_navigating("L-a", "https://a.test/", true);
+        assert!(nav.commit_main("L-a", "https://a.test/"));
+        let b = nav.register_waiter();
+        nav.started_navigating("L-b", "https://b.test/", true);
+        assert!(nav.commit_main("L-b", "https://b.test/"));
+        assert!(!nav.complete_loader("L-a", "https://a.test/", "A", false, false));
+        assert!(matches!(
+            nav.wait_load(a, Duration::from_millis(1)).expect("a"),
+            WaitResult::Superseded
+        ));
+        assert!(matches!(
+            nav.wait_load(b, Duration::from_millis(20)),
+            Err(e) if e.code() == code::TIMEOUT
+        ));
+        assert!(nav.complete_loader("L-b", "https://b.test/", "B", false, false));
+        match nav.wait_load(b, Duration::from_millis(1)).expect("b") {
+            WaitResult::Loaded { url, title } => {
+                assert_eq!(url, "https://b.test/");
+                assert_eq!(title, "B");
+            }
+            _ => panic!("expected B result"),
+        }
+    }
+
+    #[test]
+    fn navigation_failure_stays_with_its_own_waiter() {
+        let nav = Arc::new(NavState::default());
+        let a = nav.register_waiter();
+        nav.started_navigating("L-a", "https://a.test/", true);
+        nav.commit_main("L-a", "https://a.test/");
+        let waiting = {
+            let nav = Arc::clone(&nav);
+            std::thread::spawn(move || nav.wait_load(a, Duration::from_millis(500)))
+        };
+        let b = nav.register_waiter();
+        nav.started_navigating("L-b", "https://b.test/", true);
+        nav.commit_main("L-b", "https://b.test/");
+        let url = nav
+            .fail_loader("L-b", "NAVIGATION_FAILED", "net::ERR_FAILED")
+            .expect("failure url");
+        assert_eq!(url, "https://b.test/");
+        let a_result = waiting.join().expect("join").expect("a wait");
+        assert!(matches!(a_result, WaitResult::Superseded));
+        match nav.wait_load(b, Duration::from_millis(1)).expect("b") {
+            WaitResult::Failed { code: failure_code, message } => {
+                assert_eq!(failure_code, "NAVIGATION_FAILED");
+                assert!(message.contains("ERR_FAILED"));
+            }
+            _ => panic!("expected B failure"),
+        }
     }
 }

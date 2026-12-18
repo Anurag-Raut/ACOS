@@ -421,3 +421,30 @@ Branch `v091/fix7-l` from `origin/release/0.9.1` (`63e445662`). Isolated broker 
 - `fixtures/apps/webview-probe/src/dev/acos/fixtures/webview/MainActivity.java`
 - `fixtures/apps/webview-provider/src/com/android/webview/chromium/WebViewChromiumCore.java`
 - `docs/AGENT_GUIDE.md`, `results/handoff/V091-W1/REPORT.md`
+
+## Review fix round 8 (N)
+
+Branch `v091/fix8-n` from `origin/release/0.9.1` (`8ab3508ad`). Isolated broker env: `ACOS_SESSION_SOCKET=/run/user/1000/acos/fix8-n-session.sock`, `ACOS_WEBVIEW_BROKER_SOCKET=/run/user/1000/acos-wv/fix8-n.sock`, `ACOS_WEBVIEW_BIN=$PWD/.cache/target/debug/acos-webview`, `ACOS_WEBVIEW_PROVIDER_APK=$PWD/fixtures/build/apps/webview-provider.apk`, `ACOS_ART_BIN=$PWD/.cache/target/debug/acos-art`, `ACOS_HOME=$PWD`, `ACOS_FONT_DIR=/home/user/acos/.cache/boot/android-34/fonts`, `ACOS_WEBVIEW_CACHE=$PWD/.cache/webview`.
+
+| Finding | Result | Fix and evidence |
+|---|---|---|
+| A7-3 navigation completion/failure attributed to the wrong navigation | Fixed | Added a per-loader `NavState` table in `view.rs` keyed by CDP `loaderId`, association via `current_main_loader` from `Page.frameStartedNavigating`/`Page.frameNavigated`/`Page.lifecycleEvent`/`Page.loadEventFired`, and enabled `Page.setLifecycleEventsEnabled` in both Page session setup lists. Waiter retirement removes the waiter without retiring its loader so a same-loader Chromium error page can still finish; superseded waiters retire silently with `LoadOutcome::Aborted`; loader failures stay attached to their own loader. Unit tests `superseded_navigation_wait_returns_only_its_own_result` and `navigation_failure_stays_with_its_own_waiter` pass. |
+| A7-4 late blank-target gesture open takes the next target / next gesture | Fixed | Blank-target cancel or expiry with no own open now records `blank_uncertain_until` for 500 ms. While live, an arriving gesture open is skipped during pairing and the next blank-target gesture grant is forced false. Unit tests `popup_blank_cancel_late_open_does_not_take_next_target`, `popup_blank_expiry_late_open_does_not_take_next_target`, `popup_blank_uncertain_withholds_next_gesture`, `popup_cancelled_blank_withholds_next_gesture`, and `popup_expired_blank_withholds_next_gesture` pass. Optional S17 handling was not taken. |
+| A7-5 timed-out `PendingReply` leaves sender registered | Fixed | `PendingReply` now owns a shared pending map and `Drop` unregisters its sender; `wait` timeout removes the entry, while nonterminal `wait_shared` polling retains it until drop. Unit tests `timed_out_pending_reply_unregisters_its_sender` and `shared_poll_timeout_keeps_sender_until_drop` pass. |
+| A7-6 eviction worker spawn failure attempts / unbounded eviction threads | Fixed | Worker creation failure records `attempts: 0`; added `EvictionPool` with `MAX_EVICTION_WORKERS = 4` (`/// Bounds concurrent eviction workers to 4; overflow jobs wait in a FIFO queue.`), and `evict_popup` submits through the pool. Unit tests `eviction_spawn_failure_records_zero_attempts` and `eviction_pool_bounds_concurrent_workers_and_drains_queue` pass. |
+
+### Commands and results
+
+- Build: `source tools/dev/agent-env.sh; export CARGO_TARGET_DIR=$PWD/.cache/target; unset TMPDIR; cargo build -p acos-cli -p acos-webview -p acos-art` -> success.
+- Full WebView suite under isolated broker env and `tools/art-runtime/run-exclusive.sh --task fix8-n-suite -- tools/guard/guarded.sh --mem 12G --time 580 -- ...`: `ACOS_WEBVIEW_TEST=1 cargo test -p acos-webview -- --test-threads=1` -> exit 0, 0 failed (`lib` 80; `broker_build` 1 + 6 filtered; `broker_scope` 1; `engine_bare` 1; `engine_gate` 1; `engine_session_end` 1; `engine_thread_independence` 1; `fair_pulls` 2; `gate_cost` 1; `gate_engine` 1; `gate_lazy` 3; `wv8_viewport` 2; `wv_fix_b` 21; `wv_provider` 9; `wv_settings` 9).
+- `ACOS_ALLOW_ART_SKIP=1 cargo test -p acos-cli` under isolated broker env and exclusive guard -> exit 0, 39 suites, 578 passed, 0 failed, 31 ignored (first suite 423 passed).
+- `python3 tools/build/gen-webview-provider.py --check` -> exit 0 (provider unchanged).
+- WebView scenarios via `bash .cache/fix8-n/run_scens.sh {pos,neg}` under isolated broker env and exclusive guard: 19/19 `scenarios/webview*.yaml` positives PASS (`SUMMARY mode=pos total=19 failed=0`); 19/19 `scenarios/negative/webview*.yaml` fail with expected codes (16 `ASSERTION_FAILED`; 3 `APP_CRASHED` with `status=crash`: `webview-settings-reject`, `webview-zoom-builtin-reject`, `webview-zoom-controls-reject`; `SUMMARY mode=neg total=19 failed=0`).
+- Joplin repro (`.cache/fix8-n/joplin/`, launch `net.cozic.joplin_2097823.apk`, tap `1. Welcome to Joplin!`, tap `No`, observe after 8 s, isolated broker env under exclusive guard): launch/tap1/shot-a/tree-a/tap2/shot-b/logs/destroy all `ok=true`. `shot-a` frame_seq 47, 868120 B, md5 `6027d4e9b005f856a5ad4f1a1829fdea`; `shot-b` frame_seq 63, 1219414 B, md5 `751d00a1dcf08996e170c1da8da59dab`; tree has `Welcome to Joplin!` and `Joplin is a free...`; logs have 0 each of `ERR_ACCESS_DENIED`, `TransportException`, `Error loading page`. Checked `a.png` (Welcome note behind the Save geolocation? dialog) and `b.png` (full Welcome body, Markdown links, device illustration) by eye. Non-white pixels (`RGB != (255,255,255)`): `a` whole `2109197/2592000` (81.37%), body rect y=390..2400 `1687997/2170800` (77.76%); `b` whole `1037081/2592000` (40.01%), body `746173/2170800` (34.37%).
+- Doc tests (with `CARGO_TARGET_DIR=$PWD/.cache/target`): `cargo test -p acos-mcp --test docs --test guide --test documentation_args` -> docs 1, guide 14, documentation_args 4 pass; `cargo test -p acos-services --test modules_doc` -> 2 pass.
+- `tools/verify/check-layout.sh` -> `check-layout: ok`; `git diff --check` clean; no added comment lines or debug prints in edited code (only the existing eviction failure log line moved into the worker helper and one `///` bound doc comment).
+
+### Changed files
+
+- `crates/acos-webview/src/view.rs`, `cdp.rs`, `broker.rs`
+- `results/handoff/V091-W1/REPORT.md`
