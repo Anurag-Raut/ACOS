@@ -1016,28 +1016,36 @@ impl Conn {
                 };
                 if let Err(e) = setup(&view) {
                     let _ = self.broker.destroy_view(session, view_id);
+                    if let Some(target) = adopted_target.as_deref() {
+                        if session.is_target_cancelled(target) || e.is_target_loss() {
+                            return Err(Error::proto(
+                                code::NO_VIEW,
+                                format!("window target {target} was closed during adoption"),
+                            ));
+                        }
+                    }
                     return Err(e);
                 }
+                let initial_url = if deferred {
+                    view.take_deferred_url()
+                } else if !url.is_empty() && url != "about:blank" {
+                    Some(url.clone())
+                } else {
+                    None
+                };
+                let initial_ticket = initial_url
+                    .as_ref()
+                    .map(|_| view.reserve_navigation_ticket());
                 self.spawn_pump(&view);
                 if deferred {
                     view.release_deferred_pause();
-                    if let Some(url) = view.take_deferred_url() {
-                        let nav = Arc::clone(&view);
-                        std::thread::Builder::new()
-                            .name(format!("wv-popup-nav-{}", nav.id))
-                            .spawn(move || {
-                                let _ = nav.load_url(&url);
-                            })
-                            .ok();
+                }
+                if let Some(url) = initial_url {
+                    let ticket = initial_ticket.expect("initial navigation ticket");
+                    if let Err(e) = self.spawn_initial_navigation(&view, url, ticket) {
+                        let _ = self.broker.destroy_view(session, view_id);
+                        return Err(e);
                     }
-                } else if !url.is_empty() && url != "about:blank" {
-                    let nav = Arc::clone(&view);
-                    std::thread::Builder::new()
-                        .name(format!("wv-create-nav-{}", nav.id))
-                        .spawn(move || {
-                            let _ = nav.load_url(&url);
-                        })
-                        .ok();
                 }
                 if adopted_target.is_some() {
                     self.nudge_render(&view, "load");
@@ -1345,6 +1353,38 @@ impl Conn {
         }
     }
 
+    fn spawn_initial_navigation(
+        self: &Arc<Self>,
+        view: &Arc<crate::view::View>,
+        url: String,
+        ticket: u64,
+    ) -> Result<()> {
+        let conn = Arc::clone(self);
+        let nav = Arc::clone(view);
+        let spawned = std::thread::Builder::new()
+            .name(format!("wv-nav-{}", view.id))
+            .spawn(move || {
+                if let Err(e) = nav.load_url_with_ticket(&url, ticket) {
+                    conn.send_event(
+                        "navigation.failed",
+                        json!({
+                            "view": nav.id,
+                            "url": url,
+                            "code": e.code(),
+                            "message": e.to_string(),
+                        }),
+                    );
+                }
+            });
+        if spawned.is_err() {
+            return Err(Error::proto(
+                crate::wire::code::INTERNAL,
+                format!("failed to launch initial navigation for view {}", view.id),
+            ));
+        }
+        Ok(())
+    }
+
     fn view(&self, session: &Arc<Session>, id: i64) -> Result<Arc<crate::view::View>> {
         let view = session.view(id).ok_or_else(|| match session.miss(id) {
             crate::broker::ViewMiss::Unknown => {
@@ -1466,13 +1506,23 @@ impl Conn {
                             );
                         }
                     }
-                    crate::view::ViewEvent::BindingCalled { name, payload } => {
+                    crate::view::ViewEvent::BindingCalled {
+                        name,
+                        payload,
+                        execution_context_id,
+                    } => {
                         if name == "__acos_jsi" {
                             let conn = Arc::clone(self);
                             let view = Arc::clone(&view);
                             std::thread::Builder::new()
                                 .name("wv-jsi".into())
-                                .spawn(move || conn.handle_binding_call(&view, &payload))
+                                .spawn(move || {
+                                    conn.handle_binding_call(
+                                        &view,
+                                        &payload,
+                                        execution_context_id,
+                                    )
+                                })
                                 .ok();
                         }
                     }
@@ -1493,6 +1543,12 @@ impl Conn {
                                     "isUserGesture": is_user_gesture
                                 }),
                             );
+                        }
+                    }
+                    crate::view::ViewEvent::PopupEvicted { target_id } => {
+                        let session = self.session.lock().expect("session").clone();
+                        if let Some(session) = session {
+                            self.broker.evict_popup(&session, &view, &target_id);
                         }
                     }
                     crate::view::ViewEvent::DownloadBegin {
@@ -1579,7 +1635,12 @@ impl Conn {
 
     /// A page called `window.<iface>.<method>(…)`: forward as `js.call` and
     /// resolve the page-side promise with the provider's answer.
-    fn handle_binding_call(&self, view: &Arc<crate::view::View>, payload: &str) {
+    fn handle_binding_call(
+        &self,
+        view: &Arc<crate::view::View>,
+        payload: &str,
+        execution_context_id: Option<i64>,
+    ) {
         let Ok(v) = serde_json::from_str::<Value>(payload) else {
             return;
         };
@@ -1594,10 +1655,20 @@ impl Conn {
         match answer {
             Ok(a) => {
                 let result = a["resultJson"].as_str().map(str::to_string);
-                let _ = view.resolve_js_call(&call_id, result.as_deref(), a["error"].as_str());
+                let _ = view.resolve_js_call(
+                    &call_id,
+                    result.as_deref(),
+                    a["error"].as_str(),
+                    execution_context_id,
+                );
             }
             Err(e) => {
-                let _ = view.resolve_js_call(&call_id, None, Some(&e.to_string()));
+                let _ = view.resolve_js_call(
+                    &call_id,
+                    None,
+                    Some(&e.to_string()),
+                    execution_context_id,
+                );
             }
         }
     }

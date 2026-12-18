@@ -47,6 +47,15 @@ steps:
       timeout_ms: 12000
   - assert_text:
       selector: {id: status}
+      text: {contains: "closedpopup opener close=closed"}
+      timeout_ms: 12000
+  - assert_log:
+      tag: ACOSWvProvider
+      patterns:
+        - '^view\.create cancelled adoption view='
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
       text: {contains: "closedpopup survived"}
       timeout_ms: 15000
   - assert_text:

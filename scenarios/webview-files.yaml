@@ -55,11 +55,23 @@ steps:
       timeout_ms: 15000
   - assert_text:
       selector: {id: status}
+      text: {contains: "files inside control=loaded"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
       text: {contains: "file results="}
       timeout_ms: 15000
   - assert_text:
       selector: {id: status}
       text: {contains: "fetch=companion data"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "control=ok"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "fifo=denied"}
       timeout_ms: 15000
   - assert_text:
       selector: {id: status}
@@ -80,4 +92,8 @@ steps:
   - assert_text:
       selector: {id: status}
       text: {contains: "symlink error=net::ERR_ACCESS_DENIED"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "missing error=net::ERR_FAILED"}
       timeout_ms: 15000

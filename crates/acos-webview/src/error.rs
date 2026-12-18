@@ -25,6 +25,21 @@ impl Error {
         Error::Engine(msg.into())
     }
 
+    pub fn is_target_loss(&self) -> bool {
+        match self {
+            Error::Cdp(CdpError::Remote { message, .. }) => {
+                let m = message.to_ascii_lowercase();
+                m.contains("no session with given id")
+                    || m.contains("session closed")
+                    || m.contains("no target with given id")
+                    || m.contains("target closed")
+                    || m.contains("inspected target navigated or closed")
+                    || m.contains("cannot find context")
+            }
+            _ => false,
+        }
+    }
+
     pub fn proto(code: impl Into<String>, message: impl Into<String>) -> Self {
         Error::Proto {
             code: code.into(),
