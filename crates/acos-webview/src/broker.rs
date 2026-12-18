@@ -6,7 +6,7 @@
 //! per WebView (ADR-0031 item 3). The broker never exposes a target id, a
 //! session id, a pid or a port to the guest; those live only here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -326,6 +326,7 @@ pub struct Session {
     pub context_id: String,
     pub views: Mutex<HashMap<i64, Arc<View>>>,
     pub popups: Mutex<HashMap<String, PopupState>>,
+    pub cancelled_targets: Mutex<VecDeque<String>>,
     pub generation: u64,
     /// The broker generation in which the engine restarted under this session
     /// (0: never). Set by [`Session::drop_views`], read by [`Session::miss`].
@@ -336,6 +337,24 @@ pub struct Session {
 impl Session {
     pub fn view(&self, id: i64) -> Option<Arc<View>> {
         self.views.lock().expect("views").get(&id).cloned()
+    }
+
+    pub fn mark_target_cancelled(&self, target_id: &str) {
+        let mut q = self.cancelled_targets.lock().expect("cancelled targets");
+        if !q.iter().any(|id| id == target_id) {
+            q.push_back(target_id.to_string());
+            while q.len() > 64 {
+                q.pop_front();
+            }
+        }
+    }
+
+    pub fn is_target_cancelled(&self, target_id: &str) -> bool {
+        self.cancelled_targets
+            .lock()
+            .expect("cancelled targets")
+            .iter()
+            .any(|id| id == target_id)
     }
 
     /// A view id that is not in the map: which of the two facts is it?
@@ -571,18 +590,23 @@ fn spawn_root_router(
                     if let Some(target_id) = p["targetId"].as_str() {
                         let guard = sessions.lock().expect("sessions");
                         for session in guard.values() {
-                            if let Some(popup) = session
+                            session.mark_target_cancelled(target_id);
+                            let popup = session
                                 .popups
                                 .lock()
                                 .expect("popups")
-                                .remove(target_id)
-                            {
-                                let views = session.views.lock().expect("views");
-                                if let Some(opener) = views
-                                    .values()
-                                    .find(|view| view.target_id == popup.opener)
+                                .remove(target_id);
+                            let views: Vec<Arc<View>> = session
+                                .views
+                                .lock()
+                                .map(|v| v.values().cloned().collect())
+                                .unwrap_or_default();
+                            for view in views {
+                                if popup
+                                    .as_ref()
+                                    .is_none_or(|popup| popup.opener == view.target_id)
                                 {
-                                    opener.cancel_popup(target_id);
+                                    view.cancel_popup(target_id);
                                 }
                             }
                         }
@@ -840,6 +864,7 @@ impl Broker {
             context_id,
             views: Mutex::new(HashMap::new()),
             popups: Mutex::new(HashMap::new()),
+            cancelled_targets: Mutex::new(VecDeque::new()),
             generation: browser.generation,
             restarted_generation: AtomicU64::new(0),
             created: Instant::now(),
@@ -929,6 +954,23 @@ impl Broker {
                     format!("no pending window target {target_id}"),
                 )
             })?;
+        let opener = session
+            .views
+            .lock()
+            .expect("views")
+            .values()
+            .find(|view| view.target_id == pending.opener)
+            .cloned();
+        let is_cancelled = |session: &Session, opener: Option<&Arc<View>>| {
+            session.is_target_cancelled(target_id)
+                || opener.is_some_and(|view| view.is_popup_cancelled(target_id))
+        };
+        if is_cancelled(session, opener.as_ref()) {
+            return Err(Error::proto(
+                code::NO_VIEW,
+                format!("window target {target_id} was closed before adoption"),
+            ));
+        }
         let restore_popup = |pending: PopupState| {
             session
                 .popups
@@ -953,8 +995,15 @@ impl Broker {
             ) {
                 Ok(attached) => attached,
                 Err(e) => {
+                    let e: Error = e.into();
+                    if is_cancelled(session, opener.as_ref()) || e.is_target_loss() {
+                        return Err(Error::proto(
+                            code::NO_VIEW,
+                            format!("window target {target_id} was closed before adoption"),
+                        ));
+                    }
                     restore_popup(pending);
-                    return Err(e.into());
+                    return Err(e);
                 }
             };
             match attached["sessionId"].as_str() {
@@ -967,12 +1016,8 @@ impl Broker {
         } else {
             pending.session.clone()
         };
-        let opened_url = session
-            .views
-            .lock()
-            .expect("views")
-            .values()
-            .find(|view| view.target_id == pending.opener)
+        let opened_url = opener
+            .as_ref()
             .and_then(|view| view.take_popup_opened_url(target_id));
         let deferred = pending.preinitialized && !pending.session.is_empty();
         let deferred_url = if deferred {
@@ -986,38 +1031,57 @@ impl Broker {
                 Some(url) => url.is_empty() || url == "about:blank",
                 None => pending.url == "about:blank",
             };
-            let paused = queue
-                .wait_for(is_document_pause, Duration::ZERO)
-                .or_else(|| {
-                    if blank_popup {
-                        return None;
+            let paused = match queue.wait_for(is_document_pause, Duration::ZERO) {
+                Some(ev) => Some(ev),
+                None if blank_popup => None,
+                None => {
+                    let deadline = Instant::now() + Duration::from_millis(1000);
+                    loop {
+                        if is_cancelled(session, opener.as_ref()) {
+                            break None;
+                        }
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            break None;
+                        }
+                        let step = left.min(Duration::from_millis(25));
+                        if let Some(ev) = queue.wait_for(is_document_pause, step) {
+                            break Some(ev);
+                        }
                     }
-                    queue.wait_for(is_document_pause, Duration::from_millis(1000))
-                });
-            paused
-                .and_then(|ev| {
-                    let request_id = ev.pointer("/params/requestId")?.as_str()?.to_string();
-                    let url = ev.pointer("/params/request/url")?.as_str()?.to_string();
-                    let _ = browser.cdp.call(
-                        "Fetch.fulfillRequest",
-                        json!({
-                            "requestId": request_id,
-                            "responseCode": 302,
-                            "responseHeaders": [{"name": "Location", "value": "about:blank"}],
-                            "body": "",
-                        }),
-                        Some(&child_session),
-                        Duration::from_secs(5),
-                    );
-                    Some(url)
-                })
-                .or_else(|| {
-                    opened_url
-                        .filter(|url| !url.is_empty() && url != "about:blank")
-                })
+                }
+            };
+            if is_cancelled(session, opener.as_ref()) {
+                return Err(Error::proto(
+                    code::NO_VIEW,
+                    format!("window target {target_id} was closed during adoption"),
+                ));
+            }
+            paused.and_then(|ev| {
+                let request_id = ev.pointer("/params/requestId")?.as_str()?.to_string();
+                let url = ev.pointer("/params/request/url")?.as_str()?.to_string();
+                let _ = browser.cdp.call(
+                    "Fetch.fulfillRequest",
+                    json!({
+                        "requestId": request_id,
+                        "responseCode": 302,
+                        "responseHeaders": [{"name": "Location", "value": "about:blank"}],
+                        "body": "",
+                    }),
+                    Some(&child_session),
+                    Duration::from_secs(5),
+                );
+                Some(url)
+            })
         } else {
             None
         };
+        if is_cancelled(session, opener.as_ref()) {
+            return Err(Error::proto(
+                code::NO_VIEW,
+                format!("window target {target_id} was closed during adoption"),
+            ));
+        }
         let view = if deferred {
             Arc::new(View::create_from_target_deferred(
                 Arc::clone(&browser),
@@ -1047,11 +1111,24 @@ impl Broker {
                         None,
                         Duration::from_secs(5),
                     );
+                    if is_cancelled(session, opener.as_ref()) || e.is_target_loss() {
+                        return Err(Error::proto(
+                            code::NO_VIEW,
+                            format!("window target {target_id} was closed during adoption"),
+                        ));
+                    }
                     restore_popup(pending);
                     return Err(e);
                 }
             }
         };
+        if is_cancelled(session, opener.as_ref()) {
+            view.close();
+            return Err(Error::proto(
+                code::NO_VIEW,
+                format!("window target {target_id} was closed during adoption"),
+            ));
+        }
         let old = session
             .views
             .lock()
@@ -1063,6 +1140,13 @@ impl Broker {
         }
         if !replaced {
             self.open_views.fetch_add(1, Ordering::SeqCst);
+        }
+        if is_cancelled(session, opener.as_ref()) {
+            let _ = self.destroy_view(session, id);
+            return Err(Error::proto(
+                code::NO_VIEW,
+                format!("window target {target_id} was closed during adoption"),
+            ));
         }
         if !deferred {
             let _ = browser.cdp.call(
@@ -1086,6 +1170,12 @@ impl Broker {
             Duration::from_secs(10),
         )?;
         Ok(())
+    }
+
+    pub fn evict_popup(&self, session: &Session, opener: &View, target_id: &str) {
+        session.popups.lock().expect("popups").remove(target_id);
+        opener.cancel_popup(target_id);
+        let _ = self.close_target(target_id);
     }
 
     pub fn destroy_view(&self, session: &Arc<Session>, id: i64) -> Result<()> {
@@ -1217,6 +1307,7 @@ mod tests {
             context_id: "ctx".to_string(),
             views: Mutex::new(HashMap::new()),
             popups: Mutex::new(HashMap::new()),
+            cancelled_targets: Mutex::new(VecDeque::new()),
             generation,
             restarted_generation: AtomicU64::new(0),
             created: Instant::now(),

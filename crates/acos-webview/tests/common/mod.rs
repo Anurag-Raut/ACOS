@@ -29,6 +29,7 @@ pub struct WireGuest {
     seen: Arc<Mutex<Vec<(String, Value)>>>,
     events: Arc<Mutex<Vec<Value>>>,
     intercept_files: Arc<Mutex<HashMap<String, Value>>>,
+    js_responder: Arc<Mutex<Option<Box<dyn Fn(&Value) -> Value + Send>>>>,
     fail_intercepts: Arc<AtomicBool>,
     next: AtomicU32,
     pub closed: Arc<AtomicBool>,
@@ -93,6 +94,8 @@ impl WireGuest {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let events = Arc::new(Mutex::new(Vec::new()));
         let intercept_files = Arc::new(Mutex::new(HashMap::new()));
+        let js_responder: Arc<Mutex<Option<Box<dyn Fn(&Value) -> Value + Send>>>> =
+            Arc::new(Mutex::new(None));
         let fail_intercepts = Arc::new(AtomicBool::new(false));
         let closed = Arc::new(AtomicBool::new(false));
         {
@@ -100,6 +103,7 @@ impl WireGuest {
             let seen = Arc::clone(&seen);
             let events = Arc::clone(&events);
             let intercept_files = Arc::clone(&intercept_files);
+            let js_responder = Arc::clone(&js_responder);
             let fail_intercepts = Arc::clone(&fail_intercepts);
             let closed = Arc::clone(&closed);
             let writer = Arc::clone(&writer);
@@ -134,6 +138,13 @@ impl WireGuest {
                                                 .unwrap_or(json!({"action": "continue"}))
                                         }
                                         "nav.shouldOverride" => json!({"allow": true}),
+                                        "js.call" => {
+                                            let guard = js_responder.lock().unwrap();
+                                            match guard.as_ref() {
+                                                Some(respond) => respond(&msg),
+                                                None => json!({"resultJson": "null"}),
+                                            }
+                                        }
                                         _ => json!({"resultJson": "null"}),
                                     };
                                     let out = json!({"id": id, "ok": true, "result": answer});
@@ -185,6 +196,7 @@ impl WireGuest {
             seen,
             events,
             intercept_files,
+            js_responder,
             fail_intercepts,
             blob_waiters,
             next: AtomicU32::new(1),
@@ -279,6 +291,13 @@ impl WireGuest {
 
     pub fn set_intercept_file(&self, url: &str, answer: Value) {
         self.intercept_files.lock().unwrap().insert(url.to_string(), answer);
+    }
+
+    pub fn set_js_responder<F>(&self, respond: F)
+    where
+        F: Fn(&Value) -> Value + Send + 'static,
+    {
+        *self.js_responder.lock().unwrap() = Some(Box::new(respond));
     }
 
     pub fn events(&self) -> Vec<Value> {

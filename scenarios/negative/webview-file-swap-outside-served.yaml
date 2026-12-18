@@ -34,9 +34,9 @@ steps:
       timeout_ms: 8000
   - assert_text:
       selector: {id: status}
-      text: {contains: 'fileswap result="swap done'}
-      timeout_ms: 60000
+      text: {contains: "fileswap setup link=ok read=ok outside-read=ok"}
+      timeout_ms: 12000
   - assert_text:
       selector: {id: status}
-      text: {contains: "outside=1"}
-      timeout_ms: 10000
+      text: {regex: '(?m)^fileswap result="swap done inside=[0-9]+ denied=[0-9]+ outside=[1-9][0-9]* unknown=[0-9]+ total=160 outcomes=160 swapIn=[1-9][0-9]* swapOut=[1-9][0-9]* flipperErrors=0"$'}
+      timeout_ms: 60000

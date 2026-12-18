@@ -73,6 +73,9 @@ public class MainActivity extends Activity {
 
     private TextView status;
     private volatile boolean mStopSwap;
+    private volatile int mSwapInside;
+    private volatile int mSwapOutside;
+    private volatile int mSwapErrors;
     private final StringBuilder log = new StringBuilder();
 
     @Override
@@ -501,20 +504,34 @@ public class MainActivity extends Activity {
                     WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
                 append("closedpopup onCreateWindow gesture=" + isUserGesture);
                 view.evaluateJavascript(
-                        "(function(){try{if(window.__w){window.__w.close();return 'closed';}"
-                                + "return 'none';}catch(e){return 'err:'+e;}})()",
-                        value -> append("closedpopup opener close=" + value));
-                WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
-                transport.setWebView(child);
-                root.addView(child, new LinearLayout.LayoutParams(900, 260));
-                new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                    append("closedpopup adopting");
-                    resultMsg.sendToTarget();
-                    new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                        append("closedpopup survived");
-                        child.loadUrl("data:text/html,<html><body><h1 id='s'>survivor page</h1></body></html>");
-                    }, 400);
-                }, 400);
+                        "(function(){try{if(!window.__w)return 'none';"
+                                + "window.__w.close();return window.__w.closed?'closed':'still-open';}"
+                                + "catch(e){return 'err:'+e;}})()",
+                        value -> {
+                            String closeResult = value == null ? "" : value;
+                            if (closeResult.length() >= 2
+                                    && closeResult.startsWith("\"")
+                                    && closeResult.endsWith("\"")) {
+                                closeResult = closeResult.substring(1, closeResult.length() - 1);
+                            }
+                            append("closedpopup opener close=" + closeResult);
+                            if (!"closed".equals(closeResult)) {
+                                append("closedpopup close FAILED");
+                                return;
+                            }
+                            WebView.WebViewTransport transport =
+                                    (WebView.WebViewTransport) resultMsg.obj;
+                            transport.setWebView(child);
+                            root.addView(child, new LinearLayout.LayoutParams(900, 260));
+                            new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                                append("closedpopup adopting");
+                                resultMsg.sendToTarget();
+                                new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                                    append("closedpopup survived");
+                                    child.loadUrl("data:text/html,<html><body><h1 id='s'>survivor page</h1></body></html>");
+                                }, 400);
+                            }, 400);
+                        });
                 return true;
             }
         });
@@ -556,26 +573,48 @@ public class MainActivity extends Activity {
             final String tmpPath = tmp.getAbsolutePath();
             boolean linkOk = java.nio.file.Files.isSymbolicLink(link.toPath());
             String insideText = new String(
+                    java.nio.file.Files.readAllBytes(inside.toPath()), StandardCharsets.UTF_8);
+            String outsideText = new String(
+                    java.nio.file.Files.readAllBytes(outside.toPath()), StandardCharsets.UTF_8);
+            String linkText = new String(
                     java.nio.file.Files.readAllBytes(link.toPath()), StandardCharsets.UTF_8);
+            boolean insideOk = "inside-only".equals(insideText) && "inside-only".equals(linkText);
+            boolean outsideOk = "OUTSIDE-SECRET".equals(outsideText);
             append("fileswap setup link=" + (linkOk ? "ok" : "missing")
-                    + " read=" + ("inside-only".equals(insideText) ? "ok" : "failed"));
-            if (!linkOk || !"inside-only".equals(insideText)) {
+                    + " read=" + (insideOk ? "ok" : "failed")
+                    + " outside-read=" + (outsideOk ? "ok" : "failed"));
+            if (!linkOk || !insideOk || !outsideOk) {
                 append("fileswap setup FAILED");
                 return;
             }
+            mSwapInside = 0;
+            mSwapOutside = 0;
+            mSwapErrors = 0;
             mStopSwap = false;
-            Thread flipper = new Thread(() -> {
+            final Thread flipper = new Thread(() -> {
                 boolean toggle = false;
                 while (!mStopSwap) {
                     try {
                         toggle = !toggle;
                         try {
                             android.system.Os.remove(tmpPath);
-                        } catch (Throwable ignored) {
+                        } catch (android.system.ErrnoException e) {
+                            if (e.errno != android.system.OsConstants.ENOENT) {
+                                throw e;
+                            }
                         }
                         android.system.Os.symlink(toggle ? outsidePath : insidePath, tmpPath);
                         android.system.Os.rename(tmpPath, linkPath);
-                    } catch (Throwable ignored) {
+                        if (toggle) {
+                            mSwapOutside++;
+                        } else {
+                            mSwapInside++;
+                        }
+                    } catch (Throwable t) {
+                        mSwapErrors++;
+                        mStopSwap = true;
+                        append("fileswap flipper FAILED: " + t);
+                        return;
                     }
                 }
             }, "fileswap-flipper");
@@ -583,15 +622,17 @@ public class MainActivity extends Activity {
             flipper.start();
             File page = new File(dir, "swap.html");
             writeFile(page, "<html><body style='font-size:20px'><div id='r'>pending</div><script>"
-                    + "var i=0,inside=0,denied=0,outside=0;"
+                    + "var i=0,inside=0,denied=0,outside=0,unknown=0;"
                     + "function next(){"
                     + "if(i>=160){document.getElementById('r').textContent='swap done inside='+inside"
-                    + "+' denied='+denied+' outside='+outside;return;}"
+                    + "+' denied='+denied+' outside='+outside+' unknown='+unknown"
+                    + "+' total=160 outcomes='+(inside+denied+outside+unknown);return;}"
                     + "i++;"
                     + "fetch('swap-link.txt?n='+i).then(function(r){return r.text();})"
                     + ".then(function(t){"
                     + "if(t.indexOf('OUTSIDE-SECRET')>=0){outside++;}"
                     + "else if(t.indexOf('inside-only')>=0){inside++;}"
+                    + "else{unknown++;}"
                     + "next();"
                     + "}).catch(function(){denied++;next();});}"
                     + "next();</script></body></html>");
@@ -604,10 +645,24 @@ public class MainActivity extends Activity {
                     poll[0] = () -> view.evaluateJavascript(
                             "(function(){var r=document.getElementById('r');return r?r.textContent:'';})()",
                             value -> {
-                                String text = value == null ? "" : value;
+                                String raw = value == null ? "" : value;
+                                String text = raw;
+                                if (text.length() >= 2
+                                        && text.startsWith("\"")
+                                        && text.endsWith("\"")) {
+                                    text = text.substring(1, text.length() - 1);
+                                }
                                 if (text.contains("swap done") || ++tries[0] >= 100) {
                                     mStopSwap = true;
-                                    append("fileswap result=" + text);
+                                    try {
+                                        flipper.join(1000);
+                                    } catch (InterruptedException ignored) {
+                                        Thread.currentThread().interrupt();
+                                    }
+                                    append("fileswap result=\"" + text
+                                            + " swapIn=" + mSwapInside
+                                            + " swapOut=" + mSwapOutside
+                                            + " flipperErrors=" + mSwapErrors + "\"");
                                 } else {
                                     view.postDelayed(poll[0], 100);
                                 }
@@ -736,6 +791,18 @@ public class MainActivity extends Activity {
             File note = new File(dir, "NoteBodyViewer.html");
             File data = new File(dir, "data.txt");
             writeFile(data, "companion data");
+            File control = new File(dir, "control.html");
+            writeFile(control, "<html><body><div id='c'>inside-control-ok</div></body></html>");
+            File missingControl = new File(dir, "missing-control.txt");
+            missingControl.delete();
+            File fifo = new File(dir, "fifo.txt");
+            fifo.delete();
+            try {
+                android.system.Os.mkfifo(fifo.getAbsolutePath(), 0600);
+            } catch (Throwable t) {
+                append("files setup FAILED: fifo " + t);
+                return;
+            }
             writeFile(new File(dir, "script.js"),
                     "var sr=document.createElement('div');sr.id='scriptres';"
                             + "sr.textContent='script=ran';document.body.appendChild(sr);");
@@ -749,6 +816,8 @@ public class MainActivity extends Activity {
                     + "fetch('escape-link.txt').then(r=>r.text()).then(t=>rec('symlink','served:'+t.slice(0,8))).catch(e=>rec('symlink','denied'));"
                     + "fetch('file:///etc/hostname').then(r=>r.text()).then(t=>rec('outside','served')).catch(e=>rec('outside','denied'));"
                     + "fetch('../../../../etc/hostname').then(r=>r.text()).then(t=>rec('traversal','served')).catch(e=>rec('traversal','denied'));"
+                    + "fetch('fifo.txt').then(r=>r.text()).then(t=>rec('fifo','served')).catch(e=>rec('fifo','denied'));"
+                    + "fetch('control.html').then(r=>r.text()).then(t=>rec('control',t.indexOf('inside-control-ok')>=0?'ok':'bad')).catch(e=>rec('control','denied'));"
                     + "var x=new XMLHttpRequest();x.open('GET','data.txt');x.onload=function(){rec('xhr',x.responseText)};x.onerror=function(){rec('xhr','denied')};x.send();"
                     + "</script><script src='script.js'></script></body></html>");
             File link = new File(dir, "escape-link.txt");
@@ -775,10 +844,26 @@ public class MainActivity extends Activity {
             }
             final SettingsWebView probe = new SettingsWebView(this);
             root.addView(probe, new LinearLayout.LayoutParams(40, 40));
+            probe.getSettings().setJavaScriptEnabled(true);
+            probe.getSettings().setAllowFileAccess(true);
+            probe.getSettings().setAllowFileAccessFromFileURLs(true);
+            final int[] probePhase = {0};
             probe.setWebViewClient(new WebViewClient() {
                 @Override
                 public void onPageFinished(WebView view, String url) {
-                    append("symlink page finished " + url);
+                    if (probePhase[0] == 0 && url.startsWith("file://")) {
+                        probePhase[0] = 1;
+                        view.evaluateJavascript(
+                                "(function(){return document.body?document.body.textContent:'';})()",
+                                value -> {
+                                    String text = value == null ? "" : value;
+                                    boolean ok = text.contains("inside-control-ok");
+                                    append("files inside control=" + (ok ? "loaded" : "failed"));
+                                    probe.loadUrl("file://" + link.getAbsolutePath());
+                                });
+                    } else {
+                        append("probe unexpected page " + url);
+                    }
                 }
                 @Override
                 public void onReceivedError(
@@ -788,7 +873,15 @@ public class MainActivity extends Activity {
                     if (at >= 0) {
                         reason = reason.substring(at);
                     }
-                    append("symlink error=" + reason);
+                    if (probePhase[0] == 1) {
+                        append("symlink error=" + reason);
+                        probePhase[0] = 2;
+                        probe.loadUrl("file://" + missingControl.getAbsolutePath());
+                    } else if (probePhase[0] == 2) {
+                        append("missing error=" + reason);
+                    } else {
+                        append("probe unexpected error=" + reason + " url=" + url);
+                    }
                 }
             });
             wv.setWebViewClient(new WebViewClient() {
@@ -810,10 +903,12 @@ public class MainActivity extends Activity {
                                             && text.contains("xhr=")
                                             && text.contains("symlink=")
                                             && text.contains("outside=")
-                                            && text.contains("traversal=");
+                                            && text.contains("traversal=")
+                                            && text.contains("fifo=")
+                                            && text.contains("control=");
                                     if (complete || ++tries[0] >= 50) {
                                         append("file results=" + text);
-                                        probe.loadWhenSized("file://" + link.getAbsolutePath());
+                                        probe.loadWhenSized("file://" + control.getAbsolutePath());
                                     } else {
                                         view.postDelayed(poll[0], 100);
                                     }
