@@ -978,6 +978,52 @@ class WebViewPixelHonestyTest(unittest.TestCase):
             result = mod.blank_webview_outcome(nodes, path)
         self.assertIsNone(result)
 
+    def test_virtual_page_image_without_text_is_not_masked(self):
+        tree = {"result": {"tree": {"nodes": [{
+            "class": "android.webkit.WebView",
+            "bounds": "[0,0][300,400]",
+            "visible": True,
+            "text": "",
+            "children": [{
+                "class": "android.view.View",
+                "virtual": True,
+                "bounds": "[0,0][300,400]",
+                "visible": True,
+                "text": "",
+                "children": [],
+            }],
+        }]}}}
+        nodes = mod.tree_nodes(tree)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "virtual-image.png"
+            write_three_band_png(path, 300, 400, rect=(0, 0, 300, 400))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertIsNone(result)
+
+    def test_virtual_page_image_on_blank_page_is_still_blank(self):
+        tree = {"result": {"tree": {"nodes": [{
+            "class": "android.webkit.WebView",
+            "bounds": "[0,0][300,400]",
+            "visible": True,
+            "text": "",
+            "children": [{
+                "class": "android.view.View",
+                "virtual": True,
+                "bounds": "[0,0][300,400]",
+                "visible": True,
+                "text": "",
+                "children": [],
+            }],
+        }]}}}
+        nodes = mod.tree_nodes(tree)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "virtual-image-blank.png"
+            write_pixels_png(path, 300, 400, lambda x, y: (255, 255, 255, 255))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0], "degraded")
+        self.assertEqual(result[1], "BLANK_WEBVIEW")
+
     def test_native_custom_textview_child_of_blank_webview_is_not_page_text(self):
         tree = {"result": {"tree": {"nodes": [{
             "class": "android.webkit.WebView",

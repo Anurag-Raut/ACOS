@@ -520,6 +520,8 @@ def uniform_regions(nodes, shot_path):
             if other_index in ancestors:
                 continue
             if _is_descendant(nodes, other_index, index):
+                if not is_webview_node(other) and other.get("virtual") is True:
+                    continue
                 if (not is_webview_node(other) and _node_text(other)
                         and _text_node_kind(other, has_virtual) == "page"):
                     continue
