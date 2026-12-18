@@ -328,3 +328,55 @@ Full 10-app compat set (`python3 tools/compat/run-app-set.py --acos .cache/targe
 | NewPipe 0.29.3 | Classic XML/Kotlin | works | - | launched, tree 6 nodes, 2 tap(s) OK |
 | Aves 1.15.14 | Flutter | works | - | launched, tree 13 nodes, 2 tap(s) OK |
 | FluffyChat 2.11.6 | Flutter | works | - | launched, tree 7 nodes, 2 tap(s) OK |
+
+## Review fix round 5 (H)
+
+Branch `v091/fix5-h` from `origin/release/0.9.1` (`238784281`). Findings addressed: REVIEW5_ASTRA F1, F2, F4 and REVIEW5_OPUS N5-1. File set: `tools/compat/run-app-set.py`, `tools/compat/test_run_app_set.py` only.
+
+### What changed
+- **Candidates (F2):** node ancestry (`_parent`, `_has_children`) is recorded while flattening the tree. Only innermost visible WebView candidates (class contains `WebView`, no visible WebView descendant) are checked; a wrapper never suppresses the inner WebView check.
+- **Masks (F4):** for each innermost candidate, every visible leaf node that is neither an ancestor nor a descendant masks its rect in any tree order. Visible descendants without text are masked too (ProgressBar spinner, native children); text descendants are treated as page text. Non-leaf unrelated containers are not masks.
+- **Measure:** only exposed pixels (inset interior minus masks) are measured; pass requires ≥1% non-dominant pixels and ≥3 colours. The old small/large split and 400-ink exception are gone.
+- **Exposed area (rule 5):** under 25% of the inset area exposed returns `degraded / WEBVIEW_UNVERIFIED`.
+- **Page text (F1 / N5-1):** a page-text node is judged only when its box lies inside the candidate's inset interior and at least half of the box is exposed (after masks). It counts as evidence only when that box itself is non-uniform on exposed pixels; a uniform exposed box is a failure. A wholly or mostly masked box gives neither evidence nor failure. Native text outside any checked WebView keeps the earlier check.
+
+### Unit tests
+Command: `python3 -I tools/compat/test_run_app_set.py` -> **Ran 48 tests, OK (0 failures)**.
+
+Regression probes added (all fail on the old script except the third Opus case which was already `BLANK_WEBVIEW` there):
+- REVIEW5_ASTRA F1: shaded perimeter + masked page text; Opus N5-1: page text under spinner, page text under FAB, page text under spinner with blank title elsewhere; masked and mostly masked page text on a painted page.
+- REVIEW5_ASTRA F2: wrapper with white inner WebView + ProgressBar sibling; spinner child inside WebView; wrapper with painted text in inner WebView (positive).
+- REVIEW5_ASTRA F4: overlay listed first; exposed interior under 25% -> `WEBVIEW_UNVERIFIED`.
+- Fail-closed `WEBVIEW_UNVERIFIED` for a fully masked interior; bare sparse 3-band paint below 1% now `BLANK_WEBVIEW`.
+
+Old-script check: `git show HEAD:tools/compat/run-app-set.py` run with the new tests -> **Ran 48 tests, FAILED (failures=11, errors=1)** (the 12th new probe `test_page_text_under_spinner_with_blank_title_elsewhere_is_blank` was already `BLANK_WEBVIEW` before).
+
+Changed old positive cases (fail-closed, reported per brief):
+- `test_sparse_note_width_300_and_301_verdict_is_stable`: previously `works` for a bare WebView with a 30×20 three-band paint and no page text (0.55% ink, <1%); now `degraded / BLANK_WEBVIEW` at both widths. The sparse note **with page text** (`test_sparse_webview_with_page_text_child_passes_at_300_and_301`) still passes.
+- `test_sparse_fullscreen_webview_with_short_note_passes` renamed `..._is_blank`: same bare case now `degraded / BLANK_WEBVIEW`.
+- `test_fully_masked_webview_is_degraded`: previously `BLANK_WEBVIEW` ("no unoccluded"); now `degraded / WEBVIEW_UNVERIFIED` ("only 0.0% ... exposed").
+- No previously positive case changed to `WEBVIEW_UNVERIFIED`; all listed positive cases (sparse note with page text, text-only page, normal painted page) still pass.
+
+### Real apps (full 10-app set)
+Command (with isolated sockets `fix5h-session.sock` / `fix5h.sock`, `ACOS_FONT_DIR`, `ACOS_WEBVIEW_BIN`, `ACOS_WEBVIEW_PROVIDER_APK`, `ACOS_ART_BIN`, `ACOS_HOME`):
+`tools/art-runtime/run-exclusive.sh --task fix5h-compat-full -- tools/guard/guarded.sh --mem 12G --time 580 -- python3 tools/compat/run-app-set.py --acos .cache/target/debug/acos --apk-dir /home/Qui/Projects/acos/.cache/compat-apks`
+
+| App | Framework | Result | First failure code | Cause |
+|---|---|---|---|---|
+| Gaten dev-f52df4f (control) | React Native | works | - | launched, tree 29 nodes, 2 tap(s) OK |
+| Jerboa 0.0.88 | Jetpack Compose | works | - | launched, tree 18 nodes, 2 tap(s) OK |
+| Joplin 3.7.14 | React Native | works | - | launched, tree 31 nodes, 2 tap(s) OK |
+| Breezy Weather 6.2.2 | Jetpack Compose | works | - | launched, tree 20 nodes, 2 tap(s) OK |
+| Material Files 1.7.5 | Classic XML/Kotlin | works | - | launched, tree 6 nodes, 2 tap(s) OK |
+| Tusky 33.1 | Classic XML/Kotlin | works | - | launched, tree 6 nodes, 2 tap(s) OK |
+| Fossify Gallery 1.14.3 | Classic XML/Kotlin (Glide) | works | - | launched, tree 7 nodes, 2 tap(s) OK |
+| NewPipe 0.29.3 | Classic XML/Kotlin | works | - | launched, tree 6 nodes, 2 tap(s) OK |
+| Aves 1.15.14 | Flutter | works | - | launched, tree 13 nodes, 2 tap(s) OK |
+| FluffyChat 2.11.6 | Flutter | works | - | launched, tree 7 nodes, 2 tap(s) OK |
+
+No app became `WEBVIEW_UNVERIFIED`; broker PID 454369 killed by PID after the run.
+
+### Checks
+- `bash tools/verify/check-layout.sh` -> `check-layout: ok`.
+- `cargo test -p acos-mcp --test docs --test guide --test documentation_args` -> docs 1 passed, documentation_args 4 passed, guide 14 passed.
+- `cargo test -p acos-services --test modules_doc` -> 2 passed.
