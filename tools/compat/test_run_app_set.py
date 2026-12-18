@@ -189,6 +189,7 @@ class WebViewPixelHonestyTest(unittest.TestCase):
                 "text": "",
                 "children": [{
                     "class": "android.widget.TextView",
+                    "virtual": True,
                     "bounds": "[20,20][40,40]",
                     "visible": True,
                     "text": "Sparse note",
@@ -218,7 +219,7 @@ class WebViewPixelHonestyTest(unittest.TestCase):
     def test_painted_text_only_page_with_page_text_children_passes(self):
         paragraphs = [(80, 100, 1000, 320), (80, 400, 1000, 620), (80, 700, 1000, 920)]
         children = [{
-            "class": "android.widget.TextView",
+            "class": "org.chromium.ui.WebText",
             "bounds": "[%d,%d][%d,%d]" % rect,
             "visible": True,
             "text": "Paragraph %d" % index,
@@ -499,6 +500,7 @@ class WebViewPixelHonestyTest(unittest.TestCase):
             "text": "",
             "children": [{
                 "class": "android.widget.TextView",
+                "virtual": True,
                 "bounds": "[0,0][300,30]",
                 "visible": True,
                 "text": "Page title",
@@ -524,7 +526,9 @@ class WebViewPixelHonestyTest(unittest.TestCase):
         tree = {"result": {"tree": {"nodes": [
             {"class": "android.webkit.WebView", "bounds": "[0,0][1080,2400]",
              "visible": True, "text": "", "children": [{
-                 "class": "android.widget.TextView", "bounds": "[500,1170][580,1230]",
+                 "class": "android.widget.TextView",
+                 "virtual": True,
+                 "bounds": "[500,1170][580,1230]",
                  "visible": True, "text": "Loading", "children": [],
              }]},
             {"class": "android.widget.ProgressBar", "bounds": "[492,1152][588,1248]",
@@ -543,7 +547,9 @@ class WebViewPixelHonestyTest(unittest.TestCase):
         tree = {"result": {"tree": {"nodes": [
             {"class": "android.webkit.WebView", "bounds": "[0,0][1080,2400]",
              "visible": True, "text": "", "children": [{
-                 "class": "android.widget.TextView", "bounds": "[900,2200][1060,2300]",
+                 "class": "android.widget.TextView",
+                 "virtual": True,
+                 "bounds": "[900,2200][1060,2300]",
                  "visible": True, "text": "Footer link", "children": [],
              }]},
             {"class": "android.widget.Button", "bounds": "[940,2140][1060,2260]",
@@ -562,9 +568,13 @@ class WebViewPixelHonestyTest(unittest.TestCase):
         tree = {"result": {"tree": {"nodes": [
             {"class": "android.webkit.WebView", "bounds": "[0,0][1080,2400]",
              "visible": True, "text": "", "children": [
-                 {"class": "android.widget.TextView", "bounds": "[500,1170][580,1230]",
+                 {"class": "android.widget.TextView",
+                  "virtual": True,
+                  "bounds": "[500,1170][580,1230]",
                   "visible": True, "text": "Loading", "children": []},
-                 {"class": "android.widget.TextView", "bounds": "[100,100][300,140]",
+                 {"class": "android.widget.TextView",
+                  "virtual": True,
+                  "bounds": "[100,100][300,140]",
                   "visible": True, "text": "Title", "children": []},
              ]},
             {"class": "android.widget.ProgressBar", "bounds": "[492,1152][588,1248]",
@@ -583,7 +593,9 @@ class WebViewPixelHonestyTest(unittest.TestCase):
         tree = {"result": {"tree": {"nodes": [
             {"class": "android.webkit.WebView", "bounds": "[0,0][300,400]",
              "visible": True, "text": "", "children": [{
-                 "class": "android.widget.TextView", "bounds": "[100,200][200,280]",
+                 "class": "android.widget.TextView",
+                 "virtual": True,
+                 "bounds": "[100,200][200,280]",
                  "visible": True, "text": "Hidden", "children": [],
              }]},
             {"class": "android.widget.ProgressBar", "bounds": "[90,190][210,290]",
@@ -606,7 +618,9 @@ class WebViewPixelHonestyTest(unittest.TestCase):
         tree = {"result": {"tree": {"nodes": [
             {"class": "android.webkit.WebView", "bounds": "[0,0][300,400]",
              "visible": True, "text": "", "children": [{
-                 "class": "android.widget.TextView", "bounds": "[100,200][200,280]",
+                 "class": "android.widget.TextView",
+                 "virtual": True,
+                 "bounds": "[100,200][200,280]",
                  "visible": True, "text": "Hidden", "children": [],
              }]},
             {"class": "android.widget.ProgressBar", "bounds": "[100,200][200,256]",
@@ -651,6 +665,7 @@ class WebViewPixelHonestyTest(unittest.TestCase):
                 "text": "",
                 "children": [{
                     "class": "android.widget.TextView",
+                    "virtual": True,
                     "bounds": "[20,20][60,40]",
                     "visible": True,
                     "text": "Sparse note",
@@ -664,6 +679,325 @@ class WebViewPixelHonestyTest(unittest.TestCase):
             write_three_band_png(path, 300, 400, rect=(20, 20, 60, 40))
             result = mod.blank_webview_outcome(nodes, path)
         self.assertIsNone(result)
+
+    def test_webview_candidate_simple_class_name(self):
+        for name in ("android.webkit.WebView",
+                     "com.reactnativecommunity.webview.RNCWebView",
+                     "dev.acos.AcosWebView",
+                     "com.foo.Outer$SettingsWebView"):
+            self.assertTrue(mod.is_webview_node({"class": name}), name)
+        for name in ("com.example.webview.LoadingIndicator",
+                     "com.app.WebViewProgressBar",
+                     "com.reactnativecommunity.webview.RNCWebViewWrapper",
+                     "android.webkit.WebView$Inner"):
+            self.assertFalse(mod.is_webview_node({"class": name}), name)
+
+    def _overlay_case(self, webview_children, overlay_children, overlay_bounds, overlay_class):
+        tree = {"result": {"tree": {"nodes": [{
+            "class": "android.webkit.WebView",
+            "bounds": "[0,0][300,400]",
+            "visible": True,
+            "text": "",
+            "children": webview_children,
+        }, {
+            "class": overlay_class,
+            "bounds": overlay_bounds,
+            "visible": True,
+            "text": "",
+            "children": overlay_children,
+        }]}}}
+        nodes = mod.tree_nodes(tree)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "overlay.png"
+            write_three_band_png(path, 300, 400, rect=(100, 100, 180, 180))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0], "degraded")
+        self.assertIn(result[1], ("BLANK_WEBVIEW", "WEBVIEW_UNVERIFIED"))
+
+    def test_framelayout_with_image_child_over_blank_webview_is_degraded(self):
+        self._overlay_case(
+            [],
+            [{"class": "android.widget.ImageView", "bounds": "[110,110][130,130]",
+              "visible": True, "text": "", "children": []}],
+            "[100,100][180,180]", "android.widget.FrameLayout")
+
+    def test_framelayout_with_invisible_child_over_blank_webview_is_degraded(self):
+        self._overlay_case(
+            [],
+            [{"class": "android.widget.ImageView", "bounds": "[110,110][130,130]",
+              "visible": False, "text": "", "children": []}],
+            "[100,100][180,180]", "android.widget.FrameLayout")
+
+    def test_second_webview_with_painted_text_does_not_pass_blank_webview(self):
+        tree = {"result": {"tree": {"nodes": [{
+            "class": "android.webkit.WebView",
+            "bounds": "[0,0][300,400]",
+            "visible": True,
+            "text": "",
+            "children": [{
+                "class": "android.widget.ImageView",
+                "bounds": "[20,20][30,30]",
+                "visible": True,
+                "text": "",
+                "children": [],
+            }],
+        }, {
+            "class": "android.webkit.WebView",
+            "bounds": "[100,100][180,180]",
+            "visible": True,
+            "text": "",
+            "children": [{
+                "class": "android.widget.TextView",
+                "bounds": "[110,110][155,166]",
+                "visible": True,
+                "text": "Painted",
+                "children": [],
+            }],
+        }]}}}
+        nodes = mod.tree_nodes(tree)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "second-webview.png"
+            write_three_band_png(path, 300, 400, rect=(100, 100, 180, 180))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0], "degraded")
+        self.assertIn(result[1], ("BLANK_WEBVIEW", "WEBVIEW_UNVERIFIED"))
+
+    def test_native_child_with_webview_substring_is_not_candidate(self):
+        for cls in ("com.example.webview.LoadingIndicator",
+                    "com.app.WebViewProgressBar"):
+            tree = {"result": {"tree": {"nodes": [{
+                "class": "android.webkit.WebView",
+                "bounds": "[0,0][300,400]",
+                "visible": True,
+                "text": "",
+                "children": [{
+                    "class": cls,
+                    "bounds": "[100,100][120,120]",
+                    "visible": True,
+                    "text": "",
+                    "children": [],
+                }],
+            }]}}}
+            nodes = mod.tree_nodes(tree)
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "substring-child.png"
+                write_three_band_png(path, 300, 400, rect=(100, 100, 120, 120))
+                result = mod.blank_webview_outcome(nodes, path)
+            self.assertIsNotNone(result, cls)
+            self.assertEqual(result[0], "degraded", cls)
+            self.assertIn(result[1], ("BLANK_WEBVIEW", "WEBVIEW_UNVERIFIED"), cls)
+
+    def test_rnc_wrapper_with_native_loading_child_is_degraded(self):
+        tree = {"result": {"tree": {"nodes": [{
+            "class": "com.reactnativecommunity.webview.RNCWebViewWrapper",
+            "bounds": "[0,0][300,400]",
+            "visible": True,
+            "text": "",
+            "children": [{
+                "class": "android.webkit.WebView",
+                "bounds": "[0,0][300,400]",
+                "visible": True,
+                "text": "",
+                "children": [{
+                    "class": "com.example.webview.LoadingIndicator",
+                    "bounds": "[100,100][120,120]",
+                    "visible": True,
+                    "text": "",
+                    "children": [],
+                }],
+            }],
+        }]}}}
+        nodes = mod.tree_nodes(tree)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rnc-wrapper.png"
+            write_three_band_png(path, 300, 400, rect=(100, 100, 120, 120))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0], "degraded")
+        self.assertIn(result[1], ("BLANK_WEBVIEW", "WEBVIEW_UNVERIFIED"))
+
+    def _fullscreen_overlay(self, overlay_class, overlay_bounds, children, child_bounds):
+        tree = {"result": {"tree": {"nodes": [{
+            "class": "android.webkit.WebView",
+            "bounds": "[0,0][1080,2400]",
+            "visible": True,
+            "text": "",
+            "children": [],
+        }, {
+            "class": overlay_class,
+            "bounds": overlay_bounds,
+            "visible": True,
+            "text": "",
+            "children": children,
+        }]}}}
+        nodes = mod.tree_nodes(tree)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fullscreen-overlay.png"
+            write_three_band_png(path, 1080, 2400, rect=child_bounds)
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0], "degraded")
+        self.assertIn(result[1], ("BLANK_WEBVIEW", "WEBVIEW_UNVERIFIED"))
+
+    def test_snackbar_container_over_blank_webview_is_degraded(self):
+        self._fullscreen_overlay(
+            "com.google.android.material.snackbar.SnackbarLayout",
+            "[24,2180][1056,2340]",
+            [{"class": "android.widget.TextView", "bounds": "[80,2220][700,2300]",
+              "visible": True, "text": "No connection", "children": []},
+             {"class": "android.widget.Button", "bounds": "[800,2220][1020,2300]",
+              "visible": True, "text": "Retry", "children": []}],
+            (24, 2180, 1056, 2340))
+
+    def test_card_container_over_blank_webview_is_degraded(self):
+        self._fullscreen_overlay(
+            "androidx.cardview.widget.CardView",
+            "[80,200][1000,900]",
+            [{"class": "android.widget.TextView", "bounds": "[120,200][960,900]",
+              "visible": True, "text": "Card title", "children": []}],
+            (80, 200, 1000, 900))
+
+    def test_app_bar_container_over_blank_webview_is_degraded(self):
+        self._fullscreen_overlay(
+            "com.google.android.material.appbar.AppBarLayout",
+            "[0,0][1080,300]",
+            [{"class": "androidx.appcompat.widget.Toolbar",
+              "bounds": "[0,0][1080,300]", "visible": True, "text": "",
+              "children": [{"class": "android.widget.TextView",
+                            "bounds": "[100,50][600,120]", "visible": True,
+                            "text": "Title", "children": []}]}],
+            (0, 0, 1080, 300))
+
+    def test_page_text_beside_fab_shadow_halo_is_blank(self):
+        tree = {"result": {"tree": {"nodes": [{
+            "class": "android.webkit.WebView",
+            "bounds": "[0,0][1080,2400]",
+            "visible": True,
+            "text": "",
+            "children": [{
+                "class": "android.widget.TextView",
+                "virtual": True,
+                "bounds": "[880,2200][1000,2300]",
+                "visible": True,
+                "text": "Link",
+                "children": [],
+            }],
+        }, {
+            "class": "android.widget.Button",
+            "bounds": "[940,2140][1060,2260]",
+            "visible": True,
+            "clickable": True,
+            "text": "",
+        }]}}}
+        nodes = mod.tree_nodes(tree)
+        def pixel(x, y):
+            in_fab = 940 <= x < 1060 and 2140 <= y < 2260
+            in_halo = 928 <= x < 1072 and 2128 <= y < 2272
+            if in_fab:
+                return (40, 120, 220, 255)
+            if in_halo:
+                d = min(abs(x - 940), abs(x - 1059), abs(y - 2140), abs(y - 2259))
+                if d < 4:
+                    return (40, 60, 120, 255)
+                if d < 8:
+                    return (110, 130, 170, 255)
+                return (210, 220, 240, 255)
+            return (255, 255, 255, 255)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fab-halo.png"
+            write_pixels_png(path, 1080, 2400, pixel)
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0], "degraded")
+        self.assertIn(result[1], ("BLANK_WEBVIEW", "WEBVIEW_UNVERIFIED"))
+
+    def test_page_text_mask_dilation_suppresses_shadow_halo(self):
+        tree = {"result": {"tree": {"nodes": [{
+            "class": "android.webkit.WebView",
+            "bounds": "[0,0][1080,2400]",
+            "visible": True,
+            "text": "",
+            "children": [{
+                "class": "android.widget.TextView",
+                "virtual": True,
+                "bounds": "[880,2200][1000,2300]",
+                "visible": True,
+                "text": "Link",
+                "children": [],
+            }],
+        }, {
+            "class": "android.widget.ProgressBar",
+            "bounds": "[950,2250][1000,2300]",
+            "visible": True,
+            "clickable": False,
+        }]}}}
+        nodes = mod.tree_nodes(tree)
+        def pixel(x, y):
+            in_mask = 950 <= x < 1000 and 2250 <= y < 2300
+            in_halo = 938 <= x < 1012 and 2238 <= y < 2312
+            if in_mask:
+                return (40, 120, 220, 255)
+            if in_halo:
+                d = min(abs(x - 950), abs(x - 999), abs(y - 2250), abs(y - 2299))
+                if d < 4:
+                    return (40, 60, 120, 255)
+                if d < 8:
+                    return (110, 130, 170, 255)
+                return (210, 220, 240, 255)
+            return (255, 255, 255, 255)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mask-dilation.png"
+            write_pixels_png(path, 1080, 2400, pixel)
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0], "degraded")
+        self.assertIn(result[1], ("BLANK_WEBVIEW", "WEBVIEW_UNVERIFIED"))
+
+    def test_native_textview_child_of_webview_is_not_page_text(self):
+        tree = {"result": {"tree": {"nodes": [{
+            "class": "android.webkit.WebView",
+            "bounds": "[0,0][300,400]",
+            "visible": True,
+            "text": "",
+            "children": [{
+                "class": "android.widget.TextView",
+                "bounds": "[100,100][200,140]",
+                "visible": True,
+                "text": "Loading",
+                "children": [],
+            }],
+        }]}}}
+        nodes = mod.tree_nodes(tree)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "native-text-child.png"
+            write_three_band_png(path, 300, 400, rect=(100, 100, 200, 140))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0], "degraded")
+        self.assertIn(result[1], ("BLANK_WEBVIEW", "WEBVIEW_UNVERIFIED"))
+
+    def test_unclassified_text_child_of_webview_is_unverified(self):
+        tree = {"result": {"tree": {"nodes": [{
+            "class": "android.webkit.WebView",
+            "bounds": "[0,0][300,400]",
+            "visible": True,
+            "text": "",
+            "children": [{
+                "class": "",
+                "bounds": "[100,100][200,140]",
+                "visible": True,
+                "text": "Loading",
+                "children": [],
+            }],
+        }]}}}
+        nodes = mod.tree_nodes(tree)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ambiguous-text-child.png"
+            write_three_band_png(path, 300, 400, rect=(100, 100, 200, 140))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertEqual((result[0], result[1]), ("degraded", "WEBVIEW_UNVERIFIED"))
 
     def _two_tap_flow(self, final_result):
         calls = []

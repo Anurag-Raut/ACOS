@@ -380,3 +380,48 @@ No app became `WEBVIEW_UNVERIFIED`; broker PID 454369 killed by PID after the ru
 - `bash tools/verify/check-layout.sh` -> `check-layout: ok`.
 - `cargo test -p acos-mcp --test docs --test guide --test documentation_args` -> docs 1 passed, documentation_args 4 passed, guide 14 passed.
 - `cargo test -p acos-services --test modules_doc` -> 2 passed.
+
+## Review fix round 6 (J)
+
+Branch `v091/fix6-j` from `origin/release/0.9.1` (`950dd7741afd84913bc8b76a04c297dce4dd3a03`). Findings addressed: REVIEW6_ASTRA H1/H2 and REVIEW6_OPUS N6-1/N6-2/N6-3. File set: `tools/compat/run-app-set.py`, `tools/compat/test_run_app_set.py` only.
+
+### What changed
+- **Candidates (H2):** `is_webview_node` uses the simple class name (after the last `.` or `$`) and requires it to end with `WebView`. `com.example.webview.LoadingIndicator`, `com.app.WebViewProgressBar` and `RNCWebViewWrapper` are not candidates; `android.webkit.WebView`, `RNCWebView`, `AcosWebView` and `Outer$SettingsWebView` are. Innermost visible candidates containing no visible candidate descendant are checked.
+- **Masks (H1/N6-1):** every node overlapping a checked candidate, containers and leaves alike and including invisible/occluded nodes, masks its raw bounds unless it is an ancestor or a page-text descendant of the candidate. The `_has_children` exemption is gone. Non-text and native-text descendants are masked; page-text descendants are the only unmasked descendants.
+- **Page-text evidence (rule 4 / N6-2):** requires `exposed * 4 >= box_area * 3` (≥75% exposed) and is computed with each owner mask dilated by `WEBVIEW_INSET_MAX_PX` (8 px) in every direction.
+- **Native vs page text (N6-3):** tree page-text nodes are recognized only by an explicit `virtual: true` flag or a non-`android` class name. Descendants whose class is `android.widget.*` or `android.view.*` are native views: masked and never evidence. Unknown classes or other `android.*` subclasses give `degraded / WEBVIEW_UNVERIFIED` for that candidate when the WebView otherwise fails.
+- **Fixtures:** the three existing positive page-text tests now mark page text (sparse note and wrapper with `virtual: true`/`android.widget.TextView`; text-only page with non-widget `org.chromium.ui.WebText`), and the page-text-under-overlay tests use `virtual: true`. This keeps all 48 existing test verdicts; current `LaunchMain.appendVirtualNodeJson` still emits `android.widget.TextView` with no `virtual` flag, so a real sparse-text page with only widget-class text children fails closed until that marker is emitted.
+
+### Unit tests
+Command: `python3 -I tools/compat/test_run_app_set.py` -> **Ran 61 tests, OK (0 failures)**.
+
+Regression tests added (each fails against `950dd7741` `run-app-set.py`; old script run against the same 61 tests: **Ran 61 tests, FAILED (failures=12, errors=1)**):
+- H1/N6-1: FrameLayout with ImageView child; FrameLayout with invisible child; second WebView with painted text; snackbar container; card container; app-bar container. All over blank WebViews and all `degraded / BLANK_WEBVIEW` (or `WEBVIEW_UNVERIFIED`).
+- H2: native child classes with package substrings (`com.example.webview.LoadingIndicator`, `com.app.WebViewProgressBar`); RNC wrapper with native loading child; simple-class candidate classification.
+- N6-2: FAB shadow halo beside page text; 50×50 masked overlay with 12 px halo where exposed remains 79% without dilation but drops below 75% with 8 px dilation. Both `degraded`.
+- N6-3: native `android.widget.TextView("Loading")` child of a blank WebView -> `degraded / BLANK_WEBVIEW`; unclassified (`class=""`) text child -> `degraded / WEBVIEW_UNVERIFIED`.
+
+### Real apps (full 10-app set)
+Command (isolated sockets `fix6j-session.sock` / `fix6j.sock`, `ACOS_FONT_DIR`, `ACOS_WEBVIEW_BIN`, `ACOS_WEBVIEW_PROVIDER_APK`, `ACOS_ART_BIN`, `ACOS_HOME`):
+`tools/art-runtime/run-exclusive.sh --task fix6j-compat-full -- tools/guard/guarded.sh --mem 12G --time 580 -- python3 tools/compat/run-app-set.py --acos .cache/target/debug/acos --apk-dir /home/user/acos/.cache/compat-apks --keep-scratch`
+
+| App | Framework | Result | First failure code | Cause |
+|---|---|---|---|---|
+| RefApp dev-f52df4f (control) | React Native | works | - | launched, tree 29 nodes, 2 tap(s) OK |
+| Jerboa 0.0.88 | Jetpack Compose | works | - | launched, tree 18 nodes, 2 tap(s) OK |
+| Joplin 3.7.14 | React Native | works | - | launched, tree 31 nodes, 2 tap(s) OK |
+| Breezy Weather 6.2.2 | Jetpack Compose | works | - | launched, tree 20 nodes, 2 tap(s) OK |
+| Material Files 1.7.5 | Classic XML/Kotlin | works | - | launched, tree 6 nodes, 2 tap(s) OK |
+| Tusky 33.1 | Classic XML/Kotlin | works | - | launched, tree 6 nodes, 2 tap(s) OK |
+| Fossify Gallery 1.14.3 | Classic XML/Kotlin (Glide) | works | - | launched, tree 7 nodes, 2 tap(s) OK |
+| NewPipe 0.29.3 | Classic XML/Kotlin | works | - | launched, tree 6 nodes, 2 tap(s) OK |
+| Aves 1.15.14 | Flutter | works | - | launched, tree 13 nodes, 2 tap(s) OK |
+| FluffyChat 2.11.6 | Flutter | works | - | launched, tree 7 nodes, 2 tap(s) OK |
+
+No app became `WEBVIEW_UNVERIFIED`; Joplin remains `works` (tree 31 nodes, no WebView check triggered). Broker PID 22506 killed by PID after the run; scratch removed.
+
+### Checks
+- `bash tools/verify/check-layout.sh` -> `check-layout: ok`.
+- `cargo test -p acos-mcp --test docs --test guide --test documentation_args` -> docs 1 passed, documentation_args 4 passed, guide 14 passed.
+- `cargo test -p acos-services --test modules_doc` -> 2 passed.
+- `git diff --check` clean; `.cache/target` deleted.
