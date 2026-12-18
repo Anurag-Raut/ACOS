@@ -5533,6 +5533,9 @@ public final class LaunchMain {
                 .append(",\"focused\":").append(focused)
                 .append(",\"checked\":").append(checked)
                 .append(",\"selected\":").append(selected);
+        if (v instanceof android.webkit.WebView) {
+            out.append(",\"webview\":true");
+        }
         StringBuilder kids = new StringBuilder();
         boolean first = true;
         if (v instanceof ViewGroup) {

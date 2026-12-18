@@ -2183,6 +2183,10 @@ fn ui_node_from_json(value: &serde_json::Value, depth: usize) -> UiNode {
         .get("virtual")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    node.webview = value
+        .get("webview")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     // AccessibilityNodeInfo.isPassword(): the probe reports it and the platform
     // does not redact the text, so the flag is what lets an input verb mask the
     // characters it types.
@@ -2375,6 +2379,7 @@ mod tests {
         let value = serde_json::json!({
             "nodes": [{
                 "class": "android.webkit.WebView",
+                "webview": true,
                 "bounds": "[0,0][1080,2400]",
                 "visibility": 0,
                 "children": [{
@@ -2393,12 +2398,15 @@ mod tests {
         });
         let frame = FrameMeta::new(1, "2026-11-11T00:00:00Z", "req", 1080, 2400, 420, "h", true);
         let tree = ui_tree_from_json("app", frame, &value).unwrap();
+        assert!(tree.nodes[0].webview);
         let children = &tree.nodes[0].children;
         assert!(children[0].r#virtual);
         assert!(!children[1].r#virtual);
         let wire = serde_json::to_value(&tree).unwrap();
+        assert_eq!(wire["nodes"][0]["webview"], serde_json::json!(true));
         assert_eq!(wire["nodes"][0]["children"][0]["virtual"], serde_json::json!(true));
         assert!(wire["nodes"][0]["children"][1].get("virtual").is_none());
+        assert!(wire["nodes"][0]["children"][1].get("webview").is_none());
     }
 
     #[test]

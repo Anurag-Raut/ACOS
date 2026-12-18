@@ -213,9 +213,11 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> fil
    with a longer timeout; it is the packaging.
 4. **Observe before acting.** `acos_observe_tree` returns nodes with
    `resource_id`, `text`, `content_desc`, `class`, `bounds`, `virtual`,
-   `clickable/enabled/focused/scrollable`. `virtual: true` marks a node from a
-   WebView's page (`AccessibilityNodeProvider` virtual node), not an Android
-   View; Android `View` nodes omit the field. Interactive nodes (`clickable`,
+   `webview`, `clickable/enabled/focused/scrollable`. `virtual: true` marks a
+   node from a WebView's page (`AccessibilityNodeProvider` virtual node), not an
+   Android View; Android `View` nodes omit `virtual`. `webview: true` marks the
+   Android View hosting a WebView (including subclasses); other nodes omit it.
+   Interactive nodes (`clickable`,
    `long_clickable`, `scrollable`) stay in the compact tree even with no text
    of their own; an unlabeled clickable or long-clickable container takes the
    label of its first labelled descendant whose bounds it contains and that

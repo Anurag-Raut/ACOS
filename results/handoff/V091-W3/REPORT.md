@@ -481,3 +481,34 @@ Branch `v091/fix6-j2`, from `origin/v091/fix6-j` (`e72db9821`).
 | NewPipe 0.29.3 | Classic XML/Kotlin | works | - | launched, tree 6 nodes, 2 tap(s) OK |
 | Aves 1.15.14 | Flutter | works | - | launched, tree 13 nodes, 2 tap(s) OK |
 | FluffyChat 2.11.6 | Flutter | works | - | launched, tree 7 nodes, 2 tap(s) OK |
+
+## Review fix round 8 (M)
+
+Branch `v091/fix8-m`, from `origin/release/0.9.1` (`8ab3508ad`).
+
+| Item | Result |
+|---|---|
+| Producer | `LaunchMain.appendViewJson` emits `"webview":true` for every View where `v instanceof android.webkit.WebView` (subclasses and anonymous classes included, empty pages included). |
+| Protocol + schema | `UiNode` has optional `webview` (default false, `skip_serializing_if = "is_false"`); `crates/acos-protocol/schema/ui-tree.json` regenerated with `UPDATE_SCHEMA=1 ACOS_ALLOW_ART_SKIP=1 cargo test -p acos-protocol`. Parsed in `ui_node_from_json`, emitted only when true in `tree_json_full` (`serve.rs`), kept in the compact tree beside `virtual` (`reply.rs`). |
+| Docs | `docs/AGENT_GUIDE.md` and `docs/AGENT_API.md` document `webview: true` beside `virtual`. |
+| Candidates (A7-1) | `is_webview_node` is now only `webview: true`; class-name suffix logic removed. Old trees with no `webview` marker but any class containing `webview` (case-insensitive) return `WEBVIEW_UNVERIFIED`. `chromium_error_page` uses the same marker candidate set. |
+| Verdict per candidate | `works` requires (a) a visible `virtual:true` descendant with non-empty text, (b) exposed inset area >= 25% after every non-ancestor/non-own-virtual-page overlapping node is dilated by 8 px, and (c) exposed whole-page pixels non-uniform (>=3 colours, >=1% non-dominant). Failure of (b) or (a) is `WEBVIEW_UNVERIFIED`; uniform exposed pixels are `BLANK_WEBVIEW`. The old page-text pixel evidence path and ambiguous-text path were removed (whole-page masks are now dilated by 8 px too, A7-2). |
+| Compat tests | `python3 -I tools/compat/test_run_app_set.py`: **71 tests OK** (67 prior tests kept or strengthened; 4 added: three `A7-1` subclass/anonymous/old-tree blank+error cases, `A7-2` shadow ring, `A7-2` shifted FAB box, painted page with virtual text positive control). No prior probe became `works` over a blank page. |
+| Protocol / CLI / docs / layout | `ACOS_ALLOW_ART_SKIP=1 cargo test -p acos-protocol`: **176 passed, 0 failed, 0 ignored**. `ACOS_ALLOW_ART_SKIP=1 cargo test -p acos-cli`: **579 passed, 0 failed, 31 ignored**. MCP docs/guide/documentation_args: **19 passed** (docs 1, documentation_args 4, guide 14). `modules_doc`: **2 passed**. `tools/verify/check-layout.sh`: `check-layout: ok`. |
+| Fixture check | `cargo test -p acos-cli --test webview_virtual_tree -- --ignored --nocapture` under `run-exclusive.sh` + `guarded.sh`: **1 passed, 0 failed in 10.60 s**. Extended to assert `ProbeWebView` host nodes carry `webview: true`, and page/native/non-WebView provider nodes omit `webview`. |
+| WebView scenarios | All **19/19** top-level `scenarios/webview*.yaml` pass under isolated `fix8m` sockets. |
+| 10-app set | All **10/10** `works`; no app became `UNVERIFIED`. Joplin stayed `works` (tree 15 nodes, 2 taps OK; page text present). |
+| Brokers / cleanup | Own broker `/run/user/1000/acos-wv/fix8m.sock` killed by PID; `.cache/target` deleted. No other processes touched. |
+
+### Review fix round 8 (M) verification commands
+
+- `python3 -I tools/compat/test_run_app_set.py` -> 71 tests OK.
+- `UPDATE_SCHEMA=1 ACOS_ALLOW_ART_SKIP=1 cargo test -p acos-protocol` -> schema refreshed.
+- `ACOS_ALLOW_ART_SKIP=1 cargo test -p acos-protocol` -> 176 passed, 0 failed, 0 ignored.
+- `ACOS_ALLOW_ART_SKIP=1 cargo test -p acos-cli` -> 579 passed, 0 failed, 31 ignored.
+- `tools/art-runtime/run-exclusive.sh --task fix8-m -- tools/guard/guarded.sh --mem 12G --time 580 -- cargo test -p acos-cli --test webview_virtual_tree -- --ignored --nocapture` -> 1 passed, 0 failed.
+- `python3 -I tools/compat/run-app-set.py --acos .cache/target/debug/acos --apk-dir /home/user/acos/.cache/compat-apks --keep-scratch` (under `run-exclusive.sh` + `guarded.sh`) -> 10/10 works (same rows as the round 6 table above, including Joplin works).
+- `acos verify --engine art scenarios/webview*.yaml --json` (19 scenarios, under `run-exclusive.sh` + `guarded.sh`) -> 19/19 pass.
+- `cargo test -p acos-mcp --test docs --test guide --test documentation_args` -> 1/14/4 passed.
+- `cargo test -p acos-services --test modules_doc` -> 2 passed.
+- `tools/verify/check-layout.sh` -> `check-layout: ok`.
