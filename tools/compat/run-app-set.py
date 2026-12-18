@@ -157,27 +157,21 @@ def classify(code, message, default):
     return default
 
 
-def collect_nodes(obj, out, webview_ancestors=(), parent=None):
+def collect_nodes(obj, out, parent=None):
     if isinstance(obj, dict):
         if "bounds" in obj and any(k in obj for k in ("clickable", "class", "package")):
             index = len(out)
             node = dict(obj)
-            node["_webview_ancestors"] = webview_ancestors
             node["_parent"] = parent
-            node["_has_children"] = False
             out.append(node)
-            if parent is not None:
-                out[parent]["_has_children"] = True
-            if is_webview_node(node):
-                webview_ancestors = webview_ancestors + (index,)
             for value in obj.values():
-                collect_nodes(value, out, webview_ancestors, index)
+                collect_nodes(value, out, index)
             return
         for value in obj.values():
-            collect_nodes(value, out, webview_ancestors, parent)
+            collect_nodes(value, out, parent)
     elif isinstance(obj, list):
         for item in obj:
-            collect_nodes(item, out, webview_ancestors, parent)
+            collect_nodes(item, out, parent)
 
 
 def tree_nodes(envelope):
@@ -413,20 +407,17 @@ def _raw_bounds(node):
 
 
 def is_webview_node(node):
-    name = str(node.get("class") or "")
-    simple = name.rsplit(".", 1)[-1].rsplit("$", 1)[-1]
-    return simple.endswith("WebView")
+    return isinstance(node, dict) and node.get("webview") is True
 
 
-def _text_node_kind(node, has_virtual=False):
-    if node.get("virtual") is True:
-        return "page"
-    if has_virtual:
-        return "native"
-    cls = str(node.get("class") or "").strip()
-    if not cls or cls.startswith("android."):
-        return "ambiguous"
-    return "native"
+def _old_tree_webview_uncertain(nodes):
+    if any(is_webview_node(node) for node in nodes):
+        return False
+    return any(
+        isinstance(node, dict)
+        and "webview" in str(node.get("class") or "").lower()
+        for node in nodes
+    )
 
 
 def _inset_rect(rect):
@@ -479,7 +470,6 @@ def _text_is_uniform(stats):
 def uniform_regions(nodes, shot_path):
     image = _png_rows(shot_path)
     width, height = image[0], image[1]
-    has_virtual = any(isinstance(node, dict) and "virtual" in node for node in nodes)
     visible_webviews = []
     for index, node in enumerate(nodes):
         if not isinstance(node, dict):
@@ -519,26 +509,35 @@ def uniform_regions(nodes, shot_path):
                 continue
             if other_index in ancestors:
                 continue
-            if _is_descendant(nodes, other_index, index):
-                if not is_webview_node(other) and other.get("virtual") is True:
-                    continue
-                if (not is_webview_node(other) and _node_text(other)
-                        and _text_node_kind(other, has_virtual) == "page"):
-                    continue
+            if (_is_descendant(nodes, other_index, index)
+                    and other.get("virtual") is True):
+                continue
             other_rect = _raw_bounds(other)
             if other_rect is not None and _rects_intersect(other_rect, clipped):
-                masks.append(other_rect)
+                masks.append((
+                    other_rect[0] - WEBVIEW_INSET_MAX_PX,
+                    other_rect[1] - WEBVIEW_INSET_MAX_PX,
+                    other_rect[2] + WEBVIEW_INSET_MAX_PX,
+                    other_rect[3] + WEBVIEW_INSET_MAX_PX,
+                ))
+        page_text = any(
+            isinstance(other, dict)
+            and other.get("virtual") is True
+            and _node_text(other)
+            and other.get("visible") is not False
+            and other.get("occluded") is not True
+            and _is_descendant(nodes, other_index, index)
+            for other_index, other in enumerate(nodes)
+        )
         geometries[index] = {
             "rect": rect,
             "clipped": clipped,
             "interior": interior,
             "masks": masks,
+            "page_text": page_text,
         }
 
     native_failures = {}
-    page_evidence = set()
-    page_failures = {}
-    page_ambiguous = set()
     for index, node in enumerate(nodes):
         if not isinstance(node, dict):
             continue
@@ -561,60 +560,23 @@ def uniform_regions(nodes, shot_path):
                 break
             parent = nodes[parent].get("_parent")
         if owner is not None:
-            kind = _text_node_kind(node, has_virtual)
-            if kind == "native":
-                continue
-            if kind == "ambiguous":
-                page_ambiguous.add(owner)
-                continue
+            continue
         rect = node_bounds(node)
         if rect is None:
             if parse_bounds(node.get("bounds")) is None and parse_bounds(node.get("visible_bounds")) is None:
-                message = "%s rect %r has no checkable bounds" % (
+                native_failures[index] = "%s rect %r has no checkable bounds" % (
                     label, node.get("bounds"))
-                if owner is None:
-                    native_failures[index] = message
-                else:
-                    page_failures[owner] = message
             continue
-        if owner is None:
-            clipped = _clip_rect(rect, width, height)
-            if clipped is None:
-                continue
-            stats = pixel_region_stats(image, clipped)
-            if stats is None:
-                continue
-            if _text_is_uniform(stats):
-                _total, distinct, fraction, ink = stats
-                native_failures[index] = "%s rect %s is uniform (%d colours, %.2f%% non-dominant, %d ink px)" % (
-                    label, node.get("bounds"), distinct, fraction * 100.0, ink)
+        clipped = _clip_rect(rect, width, height)
+        if clipped is None:
             continue
-        geometry = geometries[owner]
-        interior = geometry["interior"]
-        masks = geometry["masks"]
-        text_masks = [
-            (m[0] - WEBVIEW_INSET_MAX_PX, m[1] - WEBVIEW_INSET_MAX_PX,
-             m[2] + WEBVIEW_INSET_MAX_PX, m[3] + WEBVIEW_INSET_MAX_PX)
-            for m in masks
-        ]
-        box = _clip_rect(rect, width, height)
-        if box is None:
-            continue
-        if not (box[0] >= interior[0] and box[1] >= interior[1]
-                and box[2] <= interior[2] and box[3] <= interior[3]):
-            continue
-        stats = pixel_region_stats(image, box, text_masks)
+        stats = pixel_region_stats(image, clipped)
         if stats is None:
             continue
-        total, distinct, fraction, ink = stats
-        box_area = (box[2] - box[0]) * (box[3] - box[1])
-        if total * 4 < box_area * 3:
-            continue
         if _text_is_uniform(stats):
-            page_failures[owner] = "%s rect %s is uniform (%d colours, %.2f%% non-dominant, %d ink px)" % (
+            _total, distinct, fraction, ink = stats
+            native_failures[index] = "%s rect %s is uniform (%d colours, %.2f%% non-dominant, %d ink px)" % (
                 label, node.get("bounds"), distinct, fraction * 100.0, ink)
-        else:
-            page_evidence.add(owner)
 
     for index, node in enumerate(nodes):
         if not isinstance(node, dict):
@@ -637,19 +599,15 @@ def uniform_regions(nodes, shot_path):
                 "WebView rect %s has only %.1f%% of its inset area exposed"
                 % (node.get("bounds"), exposed_pct))
         webviews_checked += 1
-        if index in page_failures:
-            return "BLANK_WEBVIEW", page_failures[index]
-        if index in page_evidence:
-            continue
         _total, distinct, fraction, ink = stats
         if distinct < WEBVIEW_MIN_DISTINCT_COLORS or fraction < MIN_NON_DOMINANT_FRACTION:
-            if index in page_ambiguous:
-                return "WEBVIEW_UNVERIFIED", (
-                    "WebView rect %s has ambiguous text descendants"
-                    % (node.get("bounds"),))
             return "BLANK_WEBVIEW", (
                 "WebView rect %s is uniform (%d colours, %.2f%% non-dominant, %d ink px)"
                 % (node.get("bounds"), distinct, fraction * 100.0, ink))
+        if not geometry["page_text"]:
+            return "WEBVIEW_UNVERIFIED", (
+                "WebView rect %s has no visible virtual page text"
+                % (node.get("bounds"),))
     if webviews_present > 0 and webviews_checked == 0:
         return "BLANK_WEBVIEW", "WebView present but no unoccluded on-screen region was checked"
     return None
@@ -709,6 +667,9 @@ def chromium_error_page(nodes):
 
 
 def blank_webview_outcome(nodes, shot_path):
+    if _old_tree_webview_uncertain(nodes):
+        return "degraded", "WEBVIEW_UNVERIFIED", (
+            "tree has WebView-like classes without the webview marker")
     error_text = chromium_error_page(nodes)
     if error_text is not None:
         return "degraded", "CHROMIUM_ERROR_PAGE", "Chromium error page text %r" % error_text

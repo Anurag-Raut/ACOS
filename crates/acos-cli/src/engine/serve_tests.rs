@@ -456,6 +456,19 @@
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn tree_json_full_emits_webview_only_when_true_and_compact_keeps_it() {
+        let mut host = node("host", "Host", vec![]);
+        host.webview = true;
+        let plain = node("plain", "Plain", vec![]);
+        let value = tree_json_full(&tree(vec![host, plain]));
+        assert_eq!(value["nodes"][0]["webview"], json!(true));
+        assert!(value["nodes"][1].get("webview").is_none());
+        let compact = acos_protocol::reply::compact_nodes(&value);
+        assert_eq!(compact[0]["webview"], json!(true));
+        assert!(compact[1].get("webview").is_none());
+    }
+
     /// FB3: `diff:false` must be the pre-FB3 reply, byte for byte; the diff is
     /// only ever an *added* key after the existing ones. REL3E adds `handled`
     /// and `handled_evidence`, and the byte-exact expectation carries them.

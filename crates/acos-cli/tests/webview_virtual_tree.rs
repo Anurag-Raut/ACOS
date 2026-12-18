@@ -91,6 +91,7 @@ fn webview_page_nodes_carry_virtual_and_native_views_do_not() {
     let mut page_nodes = 0usize;
     let mut native_nodes = 0usize;
     let mut non_webview_nodes = 0usize;
+    let mut webview_hosts = 0usize;
     let tree_dir = artifacts.join("tree");
     for entry in std::fs::read_dir(&tree_dir).expect("tree artifacts") {
         let path = entry.expect("tree entry").path();
@@ -101,20 +102,29 @@ fn webview_page_nodes_carry_virtual_and_native_views_do_not() {
         let value: Value = serde_json::from_slice(&bytes).expect("parse tree");
         for node in tree_nodes(&value) {
             let text = node.get("text").and_then(Value::as_str).unwrap_or("");
+            let class = node.get("class").and_then(Value::as_str).unwrap_or("");
+            if class.ends_with("ProbeWebView") {
+                assert_eq!(node.get("webview"), Some(&Value::Bool(true)), "{path:?}");
+                webview_hosts += 1;
+            }
             if text == "acos asset page" {
                 assert_eq!(node.get("virtual"), Some(&Value::Bool(true)), "{path:?}");
+                assert!(node.get("webview").is_none(), "{path:?}");
                 page_nodes += 1;
             }
             if text.contains("WebView created:") {
                 assert!(node.get("virtual").is_none(), "{path:?}");
+                assert!(node.get("webview").is_none(), "{path:?}");
                 native_nodes += 1;
             }
             if text == "non-WebView provider node" {
                 assert!(node.get("virtual").is_none(), "{path:?}");
+                assert!(node.get("webview").is_none(), "{path:?}");
                 non_webview_nodes += 1;
             }
         }
     }
+    assert!(webview_hosts > 0, "no WebView host node in webview trees");
     assert!(page_nodes > 0, "no page text node in webview trees");
     assert!(native_nodes > 0, "no native status node in webview trees");
     assert!(

@@ -652,6 +652,7 @@ fn walk_compact(
             "checked",
             "selected",
             "virtual",
+            "webview",
         ] {
             if let Some(value) = map.get(key) {
                 compact.insert(key.to_string(), value.clone());
