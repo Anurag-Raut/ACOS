@@ -2179,6 +2179,10 @@ fn ui_node_from_json(value: &serde_json::Value, depth: usize) -> UiNode {
         .get("selected")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    node.r#virtual = value
+        .get("virtual")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     // AccessibilityNodeInfo.isPassword(): the probe reports it and the platform
     // does not redact the text, so the flag is what lets an input verb mask the
     // characters it types.
@@ -2364,6 +2368,37 @@ mod tests {
             .find_one(&Selector::by_text("Increment"))
             .expect("inc node");
         assert!(inc.clickable);
+    }
+
+    #[test]
+    fn ui_tree_carries_the_virtual_page_marker() {
+        let value = serde_json::json!({
+            "nodes": [{
+                "class": "android.webkit.WebView",
+                "bounds": "[0,0][1080,2400]",
+                "visibility": 0,
+                "children": [{
+                    "class": "android.widget.TextView",
+                    "text": "Page",
+                    "virtual": true,
+                    "bounds": "[0,0][1080,100]",
+                    "visibility": 0
+                }, {
+                    "class": "android.widget.TextView",
+                    "text": "Native",
+                    "bounds": "[0,100][1080,200]",
+                    "visibility": 0
+                }]
+            }]
+        });
+        let frame = FrameMeta::new(1, "2026-11-11T00:00:00Z", "req", 1080, 2400, 420, "h", true);
+        let tree = ui_tree_from_json("app", frame, &value).unwrap();
+        let children = &tree.nodes[0].children;
+        assert!(children[0].r#virtual);
+        assert!(!children[1].r#virtual);
+        let wire = serde_json::to_value(&tree).unwrap();
+        assert_eq!(wire["nodes"][0]["children"][0]["virtual"], serde_json::json!(true));
+        assert!(wire["nodes"][0]["children"][1].get("virtual").is_none());
     }
 
     #[test]

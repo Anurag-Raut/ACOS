@@ -220,6 +220,7 @@ class WebViewPixelHonestyTest(unittest.TestCase):
         paragraphs = [(80, 100, 1000, 320), (80, 400, 1000, 620), (80, 700, 1000, 920)]
         children = [{
             "class": "org.chromium.ui.WebText",
+            "virtual": True,
             "bounds": "[%d,%d][%d,%d]" % rect,
             "visible": True,
             "text": "Paragraph %d" % index,
@@ -954,6 +955,100 @@ class WebViewPixelHonestyTest(unittest.TestCase):
         self.assertIsNotNone(result)
         self.assertEqual(result[0], "degraded")
         self.assertIn(result[1], ("BLANK_WEBVIEW", "WEBVIEW_UNVERIFIED"))
+
+    def test_virtual_page_text_on_blank_background_is_evidence(self):
+        tree = {"result": {"tree": {"nodes": [{
+            "class": "android.webkit.WebView",
+            "bounds": "[0,0][300,400]",
+            "visible": True,
+            "text": "",
+            "children": [{
+                "class": "android.widget.TextView",
+                "virtual": True,
+                "bounds": "[20,20][60,40]",
+                "visible": True,
+                "text": "Sparse note",
+                "children": [],
+            }],
+        }]}}}
+        nodes = mod.tree_nodes(tree)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "virtual-blank.png"
+            write_three_band_png(path, 300, 400, rect=(20, 20, 60, 40))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertIsNone(result)
+
+    def test_native_custom_textview_child_of_blank_webview_is_not_page_text(self):
+        tree = {"result": {"tree": {"nodes": [{
+            "class": "android.webkit.WebView",
+            "bounds": "[0,0][300,400]",
+            "visible": True,
+            "text": "",
+            "children": [{
+                "class": "com.example.MyTextView",
+                "bounds": "[100,100][200,140]",
+                "visible": True,
+                "text": "Loading",
+                "children": [],
+            }],
+        }]}}}
+        nodes = mod.tree_nodes(tree)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "native-custom-child.png"
+            write_three_band_png(path, 300, 400, rect=(100, 100, 200, 140))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0], "degraded")
+        self.assertIn(result[1], ("BLANK_WEBVIEW", "WEBVIEW_UNVERIFIED"))
+
+    def test_virtual_page_text_covered_by_native_overlay_is_masked(self):
+        tree = {"result": {"tree": {"nodes": [
+            {"class": "android.webkit.WebView",
+             "bounds": "[0,0][300,400]",
+             "visible": True,
+             "text": "",
+             "children": [{
+                 "class": "android.widget.TextView",
+                 "virtual": True,
+                 "bounds": "[100,100][200,140]",
+                 "visible": True,
+                 "text": "Loading",
+                 "children": [],
+             }]},
+            {"class": "android.widget.ProgressBar",
+             "bounds": "[90,90][210,150]",
+             "visible": True,
+             "clickable": False},
+        ]}}}
+        nodes = mod.tree_nodes(tree)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "virtual-covered.png"
+            write_three_band_png(path, 300, 400, rect=(90, 90, 210, 150))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0], "degraded")
+        self.assertIn(result[1], ("BLANK_WEBVIEW", "WEBVIEW_UNVERIFIED"))
+
+    def test_old_tree_android_page_text_is_unverified(self):
+        tree = {"result": {"tree": {"nodes": [{
+            "class": "android.webkit.WebView",
+            "bounds": "[0,0][300,400]",
+            "visible": True,
+            "text": "",
+            "children": [{
+                "class": "android.widget.TextView",
+                "bounds": "[20,20][60,40]",
+                "visible": True,
+                "text": "Sparse note",
+                "children": [],
+            }],
+        }]}}}
+        nodes = mod.tree_nodes(tree)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "old-android-page-text.png"
+            write_three_band_png(path, 300, 400, rect=(20, 20, 60, 40))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertEqual((result[0], result[1]), ("degraded", "WEBVIEW_UNVERIFIED"))
 
     def test_native_textview_child_of_webview_is_not_page_text(self):
         tree = {"result": {"tree": {"nodes": [{

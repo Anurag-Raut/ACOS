@@ -425,3 +425,59 @@ No app became `WEBVIEW_UNVERIFIED`; Joplin remains `works` (tree 31 nodes, no We
 - `cargo test -p acos-mcp --test docs --test guide --test documentation_args` -> docs 1 passed, documentation_args 4 passed, guide 14 passed.
 - `cargo test -p acos-services --test modules_doc` -> 2 passed.
 - `git diff --check` clean; `.cache/target` deleted.
+
+## Review fix round 6 (J2)
+
+Branch `v091/fix6-j2`, from `origin/v091/fix6-j` (`e72db9821`).
+
+| Item | Result |
+|---|---|
+| Guest marker | `LaunchMain.appendVirtualNodeJson` emits `"virtual":true` on every WebView page node; normal View nodes keep omitting the field. |
+| Protocol + schema | `UiNode` has optional `virtual` (default false, `skip_serializing_if = "is_false"`); `crates/acos-protocol/schema/ui-tree.json` regenerated with `UPDATE_SCHEMA=1 cargo test -p acos-protocol --test schemas`. Parsed in `ui_node_from_json`, emitted by `tree_json_full` only when true, and kept by the compact tree alongside `selected`/`checked`. |
+| Docs | `docs/AGENT_GUIDE.md` and `docs/AGENT_API.md` tree field lists now describe `virtual: true` as a WebView page node (`AccessibilityNodeProvider` virtual node), not an Android View. |
+| `_text_node_kind` | `virtual: true` -> `page` (evidence, never masked). With a virtual marker in the tree, any non-virtual node under a WebView -> `native` (masked, not evidence). With no virtual marker anywhere (old build), Android-class or empty-class text under a WebView -> `ambiguous` (`WEBVIEW_UNVERIFIED` when otherwise blank); other non-virtual under-WebView text is native. |
+| Compat tests | `python3 -I tools/compat/test_run_app_set.py`: **65 tests OK** (4 new cases: virtual page text on blank background is evidence; native `com.example.MyTextView` child of a blank WebView is not `works`; virtual page text covered by a native overlay is masked; old tree Android-class page text is `WEBVIEW_UNVERIFIED`). The existing painted text-only page fixture now marks its page nodes `virtual: true`. |
+| Protocol / CLI / docs / layout | `cargo test -p acos-protocol`: **176 passed, 0 failed, 0 ignored**. `ACOS_ALLOW_ART_SKIP=1 cargo test -p acos-cli`: **578 passed, 0 failed, 31 ignored**. MCP docs/guide/documentation_args: **19 passed** (docs 1, documentation_args 4, guide 14). `modules_doc`: **2 passed**. `tools/verify/check-layout.sh`: `check-layout: ok`. |
+| Fixture check | `cargo test -p acos-cli --test webview_virtual_tree -- --ignored --nocapture` under `run-exclusive.sh` + `guarded.sh`: **1 passed, 0 failed in 6.62 s**. It runs `scenarios/webview-probe.yaml`, reads the saved full `tree/*.json` artifacts, asserts the `"acos asset page"` node carries `virtual: true` and the native `"WebView created:"` node omits `virtual`. |
+| WebView scenarios | All **19/19** top-level `scenarios/webview*.yaml` pass (table below). |
+| 10-app compat set | All **10/10** `works` (table below). Joplin full saved tree `tree/51.json` in the kept scratch session: visible `RNCWebView` `[0,386][1080,2337]`; **270** nodes under the WebView, **270** with `virtual: true`, **0** non-virtual text descendants, **0** virtual nodes outside a WebView. Example page nodes: `android.widget.TextView` `"Welcome to Joplin!"` `[42,420][1037,536]` visible, `virtual: true`; `"Joplin is divided into three parts"` `[42,2192][1037,2279]` visible, `virtual: true`. Native React Native nodes omit the field. |
+| Brokers | Own brokers (`j2.sock` PID 416895, `j2-compat.sock` PID 979862) killed by PID; no other processes touched. |
+
+### WebView scenarios (`acos verify --engine art <scenario> --json`)
+
+| Scenario | Result |
+|---|---|
+| `webview-assets` | pass |
+| `webview-closed-popup` | pass |
+| `webview-cookies` | pass |
+| `webview-download` | pass |
+| `webview-early-load` | pass |
+| `webview-fair` | pass |
+| `webview-files-deny` | pass |
+| `webview-files-disabled` | pass |
+| `webview-file-swap` | pass |
+| `webview-files` | pass |
+| `webview-history` | pass |
+| `webview-late-load` | pass |
+| `webview-pinch-clamp` | pass |
+| `webview-probe` | pass |
+| `webview-settings` | pass |
+| `webview-statics` | pass |
+| `webview-windows-off` | pass |
+| `webview-windows` | pass |
+| `webview-zoom` | pass |
+
+### 10-app set (`python3 -I tools/compat/run-app-set.py --acos .cache/target/debug/acos --apk-dir /home/Qui/Projects/acos/.cache/compat-apks --keep-scratch`)
+
+| App | Framework | Result | First failure code | Cause |
+|---|---|---|---|---|
+| Gaten dev-f52df4f (control) | React Native | works | - | launched, tree 29 nodes, 2 tap(s) OK |
+| Jerboa 0.0.88 | Jetpack Compose | works | - | launched, tree 18 nodes, 2 tap(s) OK |
+| Joplin 3.7.14 | React Native | works | - | launched, tree 15 nodes, 2 tap(s) OK |
+| Breezy Weather 6.2.2 | Jetpack Compose | works | - | launched, tree 20 nodes, 2 tap(s) OK |
+| Material Files 1.7.5 | Classic XML/Kotlin | works | - | launched, tree 6 nodes, 2 tap(s) OK |
+| Tusky 33.1 | Classic XML/Kotlin | works | - | launched, tree 6 nodes, 2 tap(s) OK |
+| Fossify Gallery 1.14.3 | Classic XML/Kotlin (Glide) | works | - | launched, tree 7 nodes, 2 tap(s) OK |
+| NewPipe 0.29.3 | Classic XML/Kotlin | works | - | launched, tree 6 nodes, 2 tap(s) OK |
+| Aves 1.15.14 | Flutter | works | - | launched, tree 13 nodes, 2 tap(s) OK |
+| FluffyChat 2.11.6 | Flutter | works | - | launched, tree 7 nodes, 2 tap(s) OK |
