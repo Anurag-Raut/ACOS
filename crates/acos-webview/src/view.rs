@@ -73,7 +73,7 @@ pub struct ViewportOptions {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct EngineSettings {
+pub struct EngineSettings {
     cache_mode: i64,
     loads_images: bool,
     block_network_image: bool,
@@ -542,16 +542,41 @@ impl NavState {
     }
 }
 
+const POPUP_MATCH_TIMEOUT: Duration = Duration::from_millis(500);
+const MAX_POPUP_QUEUE: usize = 16;
+const MAX_POPUP_RETAINED: usize = 64;
+
 struct PendingPopup {
     target_id: String,
     info_url: String,
     deadline: Instant,
+    order: u64,
+}
+
+struct PendingOpen {
+    url: String,
+    gesture: bool,
+    deadline: Instant,
+    order: u64,
+}
+
+struct ExpiredPopup {
+    url: String,
+    deadline: Instant,
 }
 
 struct PopupCorrelator {
-    opens: VecDeque<(String, bool)>,
+    opens: VecDeque<PendingOpen>,
     pending: VecDeque<PendingPopup>,
-    resolved: HashMap<String, String>,
+    resolved: VecDeque<(String, String)>,
+    expired: VecDeque<ExpiredPopup>,
+    cancelled: VecDeque<String>,
+    ready: VecDeque<ViewEvent>,
+    next_order: u64,
+}
+
+fn concrete_popup_url(url: &str) -> bool {
+    !url.is_empty() && url != "about:blank"
 }
 
 impl PopupCorrelator {
@@ -559,64 +584,191 @@ impl PopupCorrelator {
         Self {
             opens: VecDeque::new(),
             pending: VecDeque::new(),
-            resolved: HashMap::new(),
+            resolved: VecDeque::new(),
+            expired: VecDeque::new(),
+            cancelled: VecDeque::new(),
+            ready: VecDeque::new(),
+            next_order: 0,
         }
     }
 
-    fn on_window_open(&mut self, url: String, gesture: bool) {
-        self.opens.push_back((url, gesture));
+    fn record_expired(&mut self, url: &str, now: Instant) {
+        if !concrete_popup_url(url) {
+            return;
+        }
+        self.expired.push_back(ExpiredPopup {
+            url: url.to_string(),
+            deadline: now + POPUP_MATCH_TIMEOUT,
+        });
+        while self.expired.len() > MAX_POPUP_RETAINED {
+            self.expired.pop_front();
+        }
     }
 
-    fn on_popup(&mut self, target_id: String, info_url: String, now: Instant) -> Option<ViewEvent> {
-        if let Some((opened_url, gesture)) = self.opens.pop_front() {
-            self.resolved.insert(target_id.clone(), opened_url.clone());
-            return Some(Self::new_window_event(
-                target_id,
-                info_url,
-                opened_url,
-                gesture,
-            ));
+    fn finalize_unmatched(&mut self, popup: PendingPopup, now: Instant) {
+        self.record_expired(&popup.info_url, now);
+        self.ready.push_back(Self::new_window_event(
+            popup.target_id,
+            popup.info_url,
+            String::new(),
+            false,
+        ));
+    }
+
+    fn expire(&mut self, now: Instant) {
+        while self.opens.front().is_some_and(|open| open.deadline <= now) {
+            self.opens.pop_front();
         }
+        while self
+            .pending
+            .front()
+            .is_some_and(|popup| popup.deadline <= now)
+        {
+            let popup = self.pending.pop_front().expect("pending");
+            self.finalize_unmatched(popup, now);
+        }
+        while self
+            .expired
+            .front()
+            .is_some_and(|expired| expired.deadline <= now)
+        {
+            self.expired.pop_front();
+        }
+    }
+
+    fn pair(&mut self, now: Instant) {
+        loop {
+            if self.pending.is_empty() || self.opens.is_empty() {
+                return;
+            }
+            let mut url_match = None;
+            'search: for (pi, popup) in self.pending.iter().enumerate() {
+                if !concrete_popup_url(&popup.info_url) {
+                    continue;
+                }
+                for (oi, open) in self.opens.iter().enumerate() {
+                    if popup.info_url == open.url {
+                        url_match = Some((pi, oi));
+                        break 'search;
+                    }
+                }
+            }
+            if let Some((pi, oi)) = url_match {
+                let popup = self.pending.remove(pi).expect("pending");
+                let open = self.opens.remove(oi).expect("open");
+                self.emit_pair(popup, open);
+                continue;
+            }
+            let popup_head = &self.pending[0];
+            let open_head = &self.opens[0];
+            let compatible = match (
+                concrete_popup_url(&popup_head.info_url),
+                concrete_popup_url(&open_head.url),
+            ) {
+                (true, true) => popup_head.info_url == open_head.url,
+                _ => true,
+            };
+            if compatible {
+                let popup = self.pending.pop_front().expect("pending");
+                let open = self.opens.pop_front().expect("open");
+                self.emit_pair(popup, open);
+                continue;
+            }
+            if popup_head.order <= open_head.order {
+                let popup = self.pending.pop_front().expect("pending");
+                self.finalize_unmatched(popup, now);
+            } else {
+                self.opens.pop_front();
+            }
+        }
+    }
+
+    fn emit_pair(&mut self, popup: PendingPopup, open: PendingOpen) {
+        self.resolved
+            .push_back((popup.target_id.clone(), open.url.clone()));
+        while self.resolved.len() > MAX_POPUP_RETAINED {
+            self.resolved.pop_front();
+        }
+        self.ready.push_back(Self::new_window_event(
+            popup.target_id,
+            popup.info_url,
+            open.url,
+            open.gesture,
+        ));
+    }
+
+    fn on_window_open(&mut self, url: String, gesture: bool, now: Instant) {
+        self.expire(now);
+        if concrete_popup_url(&url) && self.expired.iter().any(|expired| expired.url == url) {
+            return;
+        }
+        let order = self.next_order;
+        self.next_order += 1;
+        self.opens.push_back(PendingOpen {
+            url,
+            gesture,
+            deadline: now + POPUP_MATCH_TIMEOUT,
+            order,
+        });
+        while self.opens.len() > MAX_POPUP_QUEUE {
+            self.opens.pop_front();
+        }
+        self.pair(now);
+    }
+
+    fn on_popup(&mut self, target_id: String, info_url: String, now: Instant) {
+        if self.cancelled.iter().any(|cancelled| cancelled == &target_id) {
+            return;
+        }
+        self.expire(now);
+        let order = self.next_order;
+        self.next_order += 1;
         self.pending.push_back(PendingPopup {
             target_id,
             info_url,
-            deadline: now + Duration::from_millis(500),
+            deadline: now + POPUP_MATCH_TIMEOUT,
+            order,
         });
-        None
+        while self.pending.len() > MAX_POPUP_QUEUE {
+            self.pending.pop_front();
+        }
+        self.pair(now);
+    }
+
+    fn cancel(&mut self, target_id: &str) {
+        self.pending.retain(|popup| popup.target_id != target_id);
+        self.ready.retain(|event| {
+            !matches!(
+                event,
+                ViewEvent::NewWindow { target_id: id, .. } if id == target_id
+            )
+        });
+        self.resolved.retain(|(id, _)| id != target_id);
+        if !self.cancelled.iter().any(|cancelled| cancelled == target_id) {
+            self.cancelled.push_front(target_id.to_string());
+            while self.cancelled.len() > MAX_POPUP_RETAINED {
+                self.cancelled.pop_back();
+            }
+        }
+    }
+
+    fn is_cancelled(&self, target_id: &str) -> bool {
+        self.cancelled.iter().any(|cancelled| cancelled == target_id)
+    }
+
+    fn take_opened_url(&mut self, target_id: &str) -> Option<String> {
+        let pos = self
+            .resolved
+            .iter()
+            .position(|(id, _)| id == target_id)?;
+        self.resolved.remove(pos).map(|(_, url)| url)
     }
 
     fn flush(&mut self, now: Instant) -> Vec<ViewEvent> {
-        let mut out = Vec::new();
-        loop {
-            if self.opens.is_empty() || self.pending.is_empty() {
-                if self
-                    .pending
-                    .front()
-                    .is_some_and(|popup| popup.deadline <= now)
-                {
-                    let popup = self.pending.pop_front().expect("pending");
-                    out.push(Self::new_window_event(
-                        popup.target_id,
-                        popup.info_url,
-                        String::new(),
-                        false,
-                    ));
-                    continue;
-                }
-                break;
-            }
-            let popup = self.pending.pop_front().expect("pending");
-            let (opened_url, gesture) = self.opens.pop_front().expect("open");
-            self.resolved
-                .insert(popup.target_id.clone(), opened_url.clone());
-            out.push(Self::new_window_event(
-                popup.target_id,
-                popup.info_url,
-                opened_url,
-                gesture,
-            ));
-        }
-        out
+        self.pair(now);
+        self.expire(now);
+        self.pair(now);
+        self.ready.drain(..).collect()
     }
 
     fn new_window_event(
@@ -868,6 +1020,7 @@ pub struct View {
     /// navigation; this keeps that contract (measured: the page's button ran
     /// its JS but `window.acosBridge.report(...)` was gone after the load).
     pub interfaces: Mutex<HashMap<String, Vec<String>>>,
+    jsi_script: Mutex<Option<String>>,
     pub main_frame: Mutex<Option<String>>,
     frame_ids: Mutex<std::collections::HashSet<String>>,
     frame_urls: Mutex<HashMap<String, String>>,
@@ -901,12 +1054,11 @@ impl View {
         context_id: &str,
         id: i64,
         viewport: Viewport,
-        url: &str,
     ) -> Result<Arc<Self>> {
         let cdp = &browser.cdp;
         let target = cdp.call(
             "Target.createTarget",
-            json!({"url": url, "browserContextId": context_id}),
+            json!({"url": "about:blank", "browserContextId": context_id}),
             None,
             browser.call_timeout,
         )?;
@@ -927,7 +1079,7 @@ impl View {
         Self::init_view(browser, context_id, id, viewport, target_id, session, None)
     }
 
-    pub fn create_from_target(
+    pub(crate) fn create_from_target(
         browser: Arc<Browser>,
         context_id: &str,
         id: i64,
@@ -979,6 +1131,7 @@ impl View {
             seq: AtomicU64::new(0),
             bindings: Mutex::new(Vec::new()),
             interfaces: Mutex::new(HashMap::new()),
+            jsi_script: Mutex::new(None),
             main_frame: Mutex::new(None),
             frame_ids: Mutex::new(std::collections::HashSet::new()),
             frame_urls: Mutex::new(HashMap::new()),
@@ -1036,6 +1189,7 @@ impl View {
             seq: AtomicU64::new(0),
             bindings: Mutex::new(Vec::new()),
             interfaces: Mutex::new(HashMap::new()),
+            jsi_script: Mutex::new(None),
             main_frame: Mutex::new(None),
             frame_ids: Mutex::new(std::collections::HashSet::new()),
             frame_urls: Mutex::new(HashMap::new()),
@@ -1198,20 +1352,38 @@ impl View {
         self.deferred_url.lock().expect("deferred url").take()
     }
 
+    pub(crate) fn release_deferred_pause(&self) {
+        let _ = self.browser.cdp.call(
+            "Runtime.runIfWaitingForDebugger",
+            json!({}),
+            Some(&self.cdp_session),
+            Duration::from_secs(5),
+        );
+    }
+
     pub(crate) fn take_popup_opened_url(&self, target_id: &str) -> Option<String> {
         self.popups
             .lock()
             .expect("popups")
-            .resolved
-            .remove(target_id)
+            .take_opened_url(target_id)
     }
 
-    pub(crate) fn forget_popup_opened_url(&self, target_id: &str) {
+    pub(crate) fn cancel_popup(&self, target_id: &str) {
+        self.events.drain_matching(|ev| {
+            ev.get("method").and_then(Value::as_str) == Some("__acos_popup__")
+                && ev.pointer("/params/targetId").and_then(Value::as_str) == Some(target_id)
+        });
         self.popups
             .lock()
             .expect("popups")
-            .resolved
-            .remove(target_id);
+            .cancel(target_id);
+    }
+
+    pub(crate) fn is_popup_cancelled(&self, target_id: &str) -> bool {
+        self.popups
+            .lock()
+            .expect("popups")
+            .is_cancelled(target_id)
     }
 
     fn refresh_fetch_patterns(&self) {
@@ -2193,8 +2365,7 @@ impl View {
         self.install_javascript_interface(name, methods)
     }
 
-    /// Install (or re-install after a navigation) one interface's binding+shim.
-    fn install_javascript_interface(&self, name: &str, methods: &[String]) -> Result<()> {
+    fn install_javascript_interface(&self, _name: &str, _methods: &[String]) -> Result<()> {
         let needs_binding = !self
             .bindings
             .lock()
@@ -2212,32 +2383,47 @@ impl View {
                 bindings.push("__acos_jsi".to_string());
             }
         }
-        // The shim helper itself is document state too; re-evaluate it before
-        // installing the interface on a new document.
-        self.evaluate(JSI_SHIM, self.browser.call_timeout, false)?;
-        let methods_json = serde_json::to_string(methods)
-            .map_err(|e| Error::proto(code::INTERNAL, e.to_string()))?;
-        let script = format!(
-            "window.__acos_jsi_install({}, {})",
-            serde_json::to_string(name).map_err(|e| Error::proto(code::INTERNAL, e.to_string()))?,
-            methods_json
-        );
-        self.evaluate(&script, self.browser.call_timeout, false)?;
-        let mut bindings = self.bindings.lock().expect("bindings");
-        if !bindings.iter().any(|b| b == name) {
-            bindings.push(name.to_string());
-        }
-        Ok(())
+        self.sync_javascript_interfaces_script()
     }
 
-    /// A document loaded: every registered interface must exist in it again.
-    fn reinstall_javascript_interfaces(&self) {
+    fn sync_javascript_interfaces_script(&self) -> Result<()> {
+        let mut source = String::from(JSI_SHIM);
         let interfaces = self.interfaces.lock().expect("interfaces").clone();
-        for (name, methods) in interfaces {
-            if let Err(e) = self.install_javascript_interface(&name, &methods) {
-                eprintln!("wv-jsi: reinstall {name} failed: {e}");
+        for (name, methods) in &interfaces {
+            let name_json = serde_json::to_string(name)
+                .map_err(|e| Error::proto(code::INTERNAL, e.to_string()))?;
+            let methods_json = serde_json::to_string(methods)
+                .map_err(|e| Error::proto(code::INTERNAL, e.to_string()))?;
+            source.push_str(&format!(
+                "\nwindow.__acos_jsi_install({name_json}, {methods_json});"
+            ));
+        }
+        if let Some(id) = self.jsi_script.lock().expect("jsi script").take() {
+            let _ = self.call(
+                "Page.removeScriptToEvaluateOnNewDocument",
+                json!({"identifier": id}),
+                self.browser.call_timeout,
+            );
+        }
+        let mut bindings = self.bindings.lock().expect("bindings");
+        bindings.retain(|b| b == "__acos_jsi");
+        for name in interfaces.keys() {
+            if !bindings.iter().any(|b| b == name) {
+                bindings.push(name.clone());
             }
         }
+        drop(bindings);
+        if interfaces.is_empty() {
+            return Ok(());
+        }
+        let res = self.call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({"runImmediately": true, "source": source}),
+            self.browser.call_timeout,
+        )?;
+        *self.jsi_script.lock().expect("jsi script") =
+            res["identifier"].as_str().map(str::to_string);
+        Ok(())
     }
 
     pub fn remove_javascript_interface(&self, name: &str) -> Result<()> {
@@ -2246,12 +2432,8 @@ impl View {
             serde_json::to_string(name).map_err(|e| Error::proto(code::INTERNAL, e.to_string()))?
         );
         let _ = self.evaluate(&script, self.browser.call_timeout, false);
-        self.bindings
-            .lock()
-            .expect("bindings")
-            .retain(|b| b != name);
         self.interfaces.lock().expect("interfaces").remove(name);
-        Ok(())
+        self.sync_javascript_interfaces_script()
     }
 
     /// Resolve (or reject) a page-side pending call created by the shim.
@@ -2974,7 +3156,8 @@ impl View {
                 self.popups
                     .lock()
                     .expect("popups")
-                    .on_popup(target_id, info_url, Instant::now())
+                    .on_popup(target_id, info_url, Instant::now());
+                None
             }
             "Page.windowOpen" => {
                 let url = p["url"].as_str().unwrap_or("").to_string();
@@ -2982,7 +3165,7 @@ impl View {
                 self.popups
                     .lock()
                     .expect("popups")
-                    .on_window_open(url, gesture);
+                    .on_window_open(url, gesture, Instant::now());
                 None
             }
             "__acos_download__" => Some(ViewEvent::DownloadBegin {
@@ -3079,9 +3262,6 @@ impl View {
                     Err(_) => (String::new(), String::new(), false, false),
                 };
                 self.nav.bump_finished(&url, &title, back, forward);
-                // A new document dropped the JS-interface shim; re-install it
-                // before the guest hears `navigation.finished`.
-                self.reinstall_javascript_interfaces();
                 Some(ViewEvent::NavigationFinished {
                     url,
                     title,
@@ -3795,11 +3975,11 @@ mod tests {
     fn popup_correlation_does_not_block_and_keeps_gesture() {
         let now = Instant::now();
         let mut correlator = PopupCorrelator::new();
-        assert_eq!(
-            correlator.on_popup("t1".into(), "https://example.test/".into(), now),
-            None
-        );
-        correlator.on_window_open("https://example.test/".into(), true);
+        correlator.on_popup("t1".into(), "https://example.test/".into(), now);
+        assert!(correlator
+            .flush(now + Duration::from_millis(1))
+            .is_empty());
+        correlator.on_window_open("https://example.test/".into(), true, now);
         let events = correlator.flush(now + Duration::from_millis(1));
         assert_eq!(
             events,
@@ -3811,20 +3991,23 @@ mod tests {
             }]
         );
 
-        correlator.on_window_open("https://example.test/blank".into(), true);
-        let immediate = correlator.on_popup("t2".into(), "about:blank".into(), now);
+        correlator.on_window_open("https://example.test/blank".into(), true, now);
+        correlator.on_popup("t2".into(), "about:blank".into(), now);
+        let immediate = correlator.flush(now + Duration::from_millis(1));
         assert_eq!(
             immediate,
-            Some(ViewEvent::NewWindow {
+            vec![ViewEvent::NewWindow {
                 target_id: "t2".into(),
                 url: "https://example.test/blank".into(),
                 is_dialog: false,
                 is_user_gesture: true,
-            })
+            }]
         );
 
-        assert_eq!(correlator.on_popup("t3".into(), "https://slow.test/".into(), now), None);
-        assert!(correlator.flush(now + Duration::from_millis(499)).is_empty());
+        correlator.on_popup("t3".into(), "https://slow.test/".into(), now);
+        assert!(correlator
+            .flush(now + Duration::from_millis(499))
+            .is_empty());
         let expired = correlator.flush(now + Duration::from_millis(600));
         assert_eq!(
             expired,
@@ -3835,6 +4018,143 @@ mod tests {
                 is_user_gesture: false,
             }]
         );
+    }
+
+    #[test]
+    fn popup_correlation_pairs_heads_in_interleaved_four_event_order() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("ta".into(), "https://a.test/".into(), now);
+        correlator.on_window_open("https://a.test/".into(), true, now);
+        correlator.on_popup("tb".into(), "https://b.test/".into(), now);
+        correlator.on_window_open("https://b.test/".into(), false, now);
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(1)),
+            vec![
+                ViewEvent::NewWindow {
+                    target_id: "ta".into(),
+                    url: "https://a.test/".into(),
+                    is_dialog: false,
+                    is_user_gesture: true,
+                },
+                ViewEvent::NewWindow {
+                    target_id: "tb".into(),
+                    url: "https://b.test/".into(),
+                    is_dialog: false,
+                    is_user_gesture: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn popup_correlation_matches_url_before_order() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_window_open("https://ad.test/landing".into(), true, now);
+        correlator.on_window_open("https://app.test/real".into(), false, now);
+        correlator.on_popup("t1".into(), "https://app.test/real".into(), now);
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(1)),
+            vec![ViewEvent::NewWindow {
+                target_id: "t1".into(),
+                url: "https://app.test/real".into(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+        correlator.on_popup("t2".into(), "about:blank".into(), now);
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(1)),
+            vec![ViewEvent::NewWindow {
+                target_id: "t2".into(),
+                url: "https://ad.test/landing".into(),
+                is_dialog: false,
+                is_user_gesture: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn popup_correlation_expires_orphan_open_and_late_open() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_window_open("https://ad.test/landing".into(), true, now);
+        correlator.on_window_open("https://app.test/real".into(), false, now);
+        correlator.on_popup("t1".into(), "https://app.test/real".into(), now);
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(1)),
+            vec![ViewEvent::NewWindow {
+                target_id: "t1".into(),
+                url: "https://app.test/real".into(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+        assert!(correlator
+            .flush(now + Duration::from_millis(600))
+            .is_empty());
+
+        let late = now + Duration::from_secs(1);
+        correlator.on_popup("t2".into(), "https://late.test/".into(), late);
+        assert_eq!(
+            correlator.flush(late + Duration::from_millis(500)),
+            vec![ViewEvent::NewWindow {
+                target_id: "t2".into(),
+                url: "https://late.test/".into(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+        correlator.on_window_open("https://late.test/".into(), true, late + Duration::from_millis(550));
+        correlator.on_window_open("https://next.test/".into(), false, late + Duration::from_millis(550));
+        correlator.on_popup("t3".into(), "about:blank".into(), late + Duration::from_millis(550));
+        assert_eq!(
+            correlator.flush(late + Duration::from_millis(551)),
+            vec![ViewEvent::NewWindow {
+                target_id: "t3".into(),
+                url: "https://next.test/".into(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn popup_correlation_discards_incompatible_older_target_and_cancels() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("old".into(), "https://old.test/".into(), now);
+        correlator.on_window_open("https://new.test/".into(), true, now);
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(1)),
+            vec![ViewEvent::NewWindow {
+                target_id: "old".into(),
+                url: "https://old.test/".into(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+        correlator.on_popup("new".into(), "https://new.test/".into(), now);
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(2)),
+            vec![ViewEvent::NewWindow {
+                target_id: "new".into(),
+                url: "https://new.test/".into(),
+                is_dialog: false,
+                is_user_gesture: true,
+            }]
+        );
+
+        correlator.cancel("cancelled");
+        correlator.on_popup("cancelled".into(), "about:blank".into(), now);
+        assert!(correlator.is_cancelled("cancelled"));
+        correlator.on_popup("live".into(), "https://live.test/".into(), now);
+        correlator.on_window_open("https://live.test/".into(), true, now);
+        correlator.cancel("live");
+        assert!(correlator
+            .flush(now + Duration::from_secs(2))
+            .is_empty());
     }
 
     #[test]
