@@ -462,6 +462,7 @@ pub struct NavState {
 
 #[derive(Default)]
 struct NavInner {
+    begun: u64,
     started: u64,
     finished: u64,
     last_url: String,
@@ -473,6 +474,12 @@ struct NavInner {
 }
 
 impl NavState {
+    fn bump_begun(&self) {
+        let mut g = self.inner.lock().expect("nav");
+        g.begun += 1;
+        self.cv.notify_all();
+    }
+
     fn bump_started(&self, url: &str) {
         let mut g = self.inner.lock().expect("nav");
         g.started += 1;
@@ -553,30 +560,34 @@ const MAX_POPUP_RETAINED: usize = 64;
 
 struct PendingPopup {
     target_id: String,
+    opener: String,
     info_url: String,
     deadline: Instant,
     order: u64,
+    ambiguous: bool,
 }
 
 struct PendingOpen {
     url: String,
+    opener: String,
     gesture: bool,
     deadline: Instant,
     order: u64,
     after_expired: bool,
+    ambiguous: bool,
 }
 
 struct ExpiredPopup {
     url: String,
+    opener: String,
     deadline: Instant,
 }
 
 struct PopupCorrelator {
     opens: VecDeque<PendingOpen>,
     pending: VecDeque<PendingPopup>,
-    resolved: VecDeque<(String, String)>,
+    resolved: VecDeque<(String, String, String)>,
     expired: VecDeque<ExpiredPopup>,
-    blank_expired: VecDeque<Instant>,
     cancelled: VecDeque<String>,
     ready: VecDeque<ViewEvent>,
     evicted: VecDeque<String>,
@@ -594,7 +605,6 @@ impl PopupCorrelator {
             pending: VecDeque::new(),
             resolved: VecDeque::new(),
             expired: VecDeque::new(),
-            blank_expired: VecDeque::new(),
             cancelled: VecDeque::new(),
             ready: VecDeque::new(),
             evicted: VecDeque::new(),
@@ -602,26 +612,23 @@ impl PopupCorrelator {
         }
     }
 
-    fn record_expired(&mut self, url: &str, now: Instant) {
+    fn record_expired(&mut self, url: &str, opener: &str, now: Instant) {
+        if !concrete_popup_url(url) {
+            return;
+        }
         let deadline = now + POPUP_MATCH_TIMEOUT;
-        if concrete_popup_url(url) {
-            self.expired.push_back(ExpiredPopup {
-                url: url.to_string(),
-                deadline,
-            });
-            while self.expired.len() > MAX_POPUP_RETAINED {
-                self.expired.pop_front();
-            }
-        } else {
-            self.blank_expired.push_back(deadline);
-            while self.blank_expired.len() > MAX_POPUP_RETAINED {
-                self.blank_expired.pop_front();
-            }
+        self.expired.push_back(ExpiredPopup {
+            url: url.to_string(),
+            opener: opener.to_string(),
+            deadline,
+        });
+        while self.expired.len() > MAX_POPUP_RETAINED {
+            self.expired.pop_front();
         }
     }
 
     fn finalize_unmatched(&mut self, popup: PendingPopup, now: Instant) {
-        self.record_expired(&popup.info_url, now);
+        self.record_expired(&popup.info_url, &popup.opener, now);
         self.ready.push_back(Self::new_window_event(
             popup.target_id,
             popup.info_url,
@@ -649,50 +656,79 @@ impl PopupCorrelator {
         {
             self.expired.pop_front();
         }
-        while self
-            .blank_expired
-            .front()
-            .is_some_and(|deadline| *deadline <= now)
-        {
-            self.blank_expired.pop_front();
-        }
     }
 
     fn pair(&mut self, _now: Instant) {
         loop {
+            if self.opens.iter().any(|open| open.after_expired) {
+                self.opens.retain(|open| !open.after_expired);
+            }
             if self.pending.is_empty() || self.opens.is_empty() {
                 return;
             }
+            while self.opens.front().is_some_and(|open| {
+                !self.pending.iter().any(|popup| popup.opener == open.opener)
+            }) {
+                self.opens.pop_front();
+            }
+            if self.opens.is_empty() {
+                return;
+            }
             let mut url_match = None;
-            let mut match_count = 0usize;
-            'search: for (pi, popup) in self.pending.iter().enumerate() {
+            for (pi, popup) in self.pending.iter().enumerate() {
                 if !concrete_popup_url(&popup.info_url) {
                     continue;
                 }
-                for (oi, open) in self.opens.iter().enumerate() {
-                    if popup.info_url == open.url {
-                        match_count += 1;
-                        if url_match.is_none() {
-                            url_match = Some((pi, oi));
+                if let Some(oi) = self.opens.iter().position(|open| {
+                    open.opener == popup.opener && open.url == popup.info_url
+                }) {
+                    url_match = Some((pi, oi, popup.info_url.clone(), popup.opener.clone()));
+                    break;
+                }
+            }
+            if let Some((pi, _oi, url, opener)) = url_match {
+                let target_count = self
+                    .pending
+                    .iter()
+                    .filter(|popup| popup.opener == opener && popup.info_url == url)
+                    .count();
+                let open_count = self
+                    .opens
+                    .iter()
+                    .filter(|open| open.opener == opener && open.url == url)
+                    .count();
+                if target_count > 1 || open_count > 1 {
+                    for popup in self.pending.iter_mut() {
+                        if popup.opener == opener && popup.info_url == url {
+                            popup.ambiguous = true;
+                        }
+                    }
+                    for open in self.opens.iter_mut() {
+                        if open.opener == opener && open.url == url {
+                            open.ambiguous = true;
                         }
                     }
                 }
-                if url_match.is_some() {
-                    break 'search;
-                }
-            }
-            if let Some((pi, oi)) = url_match {
                 let popup = self.pending.remove(pi).expect("pending");
+                let oi = self
+                    .opens
+                    .iter()
+                    .position(|open| open.opener == popup.opener && open.url == popup.info_url)
+                    .expect("open");
                 let open = self.opens.remove(oi).expect("open");
-                let gesture = open.gesture && match_count == 1;
-                self.emit_pair(popup, open, gesture);
+                let gesture = open.gesture && !open.ambiguous && !popup.ambiguous;
+                let opened_url = open.url.clone();
+                self.emit_pair(popup, gesture, opened_url);
                 continue;
             }
             let popup_head = &self.pending[0];
             let open_head = &self.opens[0];
+            if popup_head.opener != open_head.opener {
+                self.opens.pop_front();
+                continue;
+            }
             let popup_concrete = concrete_popup_url(&popup_head.info_url);
-            let open_concrete = concrete_popup_url(&open_head.url);
-            if popup_concrete && open_concrete && popup_head.info_url != open_head.url {
+            if popup_concrete && popup_head.info_url != open_head.url {
                 if popup_head.order < open_head.order {
                     return;
                 }
@@ -703,36 +739,72 @@ impl PopupCorrelator {
                 self.opens.pop_front();
                 continue;
             }
-            let ambiguous = self.opens.len() > 1;
+            let opener = popup_head.opener.clone();
+            let target_count = self
+                .pending
+                .iter()
+                .filter(|popup| popup.opener == opener && !concrete_popup_url(&popup.info_url))
+                .count();
+            let open_count = self
+                .opens
+                .iter()
+                .filter(|open| open.opener == opener)
+                .count();
+            let ambiguous = target_count > 1 || open_count > 1;
+            if ambiguous {
+                for popup in self.pending.iter_mut() {
+                    if popup.opener == opener && !concrete_popup_url(&popup.info_url) {
+                        popup.ambiguous = true;
+                    }
+                }
+                for open in self.opens.iter_mut() {
+                    if open.opener == opener {
+                        open.ambiguous = true;
+                    }
+                }
+            }
             let popup = self.pending.pop_front().expect("pending");
             let open = self.opens.pop_front().expect("open");
+            let ambiguous = ambiguous || popup.ambiguous || open.ambiguous;
             let gesture = open.gesture && !ambiguous;
-            self.emit_pair(popup, open, gesture);
+            let opened_url = if ambiguous {
+                String::new()
+            } else {
+                open.url.clone()
+            };
+            self.emit_pair(popup, gesture, opened_url);
         }
     }
 
-    fn emit_pair(&mut self, popup: PendingPopup, open: PendingOpen, gesture: bool) {
-        self.resolved
-            .push_back((popup.target_id.clone(), open.url.clone()));
+    fn emit_pair(&mut self, popup: PendingPopup, gesture: bool, opened_url: String) {
+        self.resolved.push_back((
+            popup.target_id.clone(),
+            opened_url.clone(),
+            popup.opener.clone(),
+        ));
         while self.resolved.len() > MAX_POPUP_RETAINED {
             self.resolved.pop_front();
         }
         self.ready.push_back(Self::new_window_event(
             popup.target_id,
             popup.info_url,
-            open.url,
+            opened_url,
             gesture,
         ));
     }
 
+    #[cfg(test)]
     fn on_window_open(&mut self, url: String, gesture: bool, now: Instant) {
+        self.on_window_open_from("", url, gesture, now);
+    }
+
+    fn on_window_open_from(&mut self, opener: &str, url: String, gesture: bool, now: Instant) {
         self.expire(now);
         let mut after_expired = false;
-        if self.blank_expired.pop_front().is_some() {
-            after_expired = true;
-        }
         if concrete_popup_url(&url) {
-            if let Some(pos) = self.expired.iter().position(|expired| expired.url == url) {
+            if let Some(pos) = self.expired.iter().position(|expired| {
+                expired.url == url && (expired.opener.is_empty() || expired.opener == opener)
+            }) {
                 self.expired.remove(pos);
                 after_expired = true;
             }
@@ -741,10 +813,12 @@ impl PopupCorrelator {
         self.next_order += 1;
         self.opens.push_back(PendingOpen {
             url,
+            opener: opener.to_string(),
             gesture,
             deadline: now + POPUP_MATCH_TIMEOUT,
             order,
             after_expired,
+            ambiguous: false,
         });
         while self.opens.len() > MAX_POPUP_QUEUE {
             self.opens.pop_front();
@@ -752,7 +826,12 @@ impl PopupCorrelator {
         self.pair(now);
     }
 
+    #[cfg(test)]
     fn on_popup(&mut self, target_id: String, info_url: String, now: Instant) {
+        self.on_popup_from("", target_id, info_url, now);
+    }
+
+    fn on_popup_from(&mut self, opener: &str, target_id: String, info_url: String, now: Instant) {
         if self.cancelled.iter().any(|cancelled| cancelled == &target_id) {
             return;
         }
@@ -761,9 +840,11 @@ impl PopupCorrelator {
         self.next_order += 1;
         self.pending.push_back(PendingPopup {
             target_id,
+            opener: opener.to_string(),
             info_url,
             deadline: now + POPUP_MATCH_TIMEOUT,
             order,
+            ambiguous: false,
         });
         while self.pending.len() > MAX_POPUP_QUEUE {
             if let Some(evicted) = self.pending.pop_front() {
@@ -774,20 +855,27 @@ impl PopupCorrelator {
     }
 
     fn cancel(&mut self, target_id: &str, now: Instant) {
-        let pending_url = self
+        let pending = self
             .pending
             .iter()
             .find(|popup| popup.target_id == target_id)
-            .map(|popup| popup.info_url.clone());
-        if let Some(url) = pending_url {
-            self.record_expired(&url, now);
-        } else if let Some(url) = self.ready.iter().find_map(|event| match event {
+            .map(|popup| (popup.info_url.clone(), popup.opener.clone()));
+        if let Some((url, opener)) = pending {
+            self.record_expired(&url, &opener, now);
+        } else if let Some((url, opener)) = self.ready.iter().find_map(|event| match event {
             ViewEvent::NewWindow {
                 target_id: id, url, ..
-            } if id == target_id => Some(url.clone()),
+            } if id == target_id => Some((
+                url.clone(),
+                self.resolved
+                    .iter()
+                    .find(|(resolved_id, _, _)| resolved_id == target_id)
+                    .map(|(_, _, opener)| opener.clone())
+                    .unwrap_or_default(),
+            )),
             _ => None,
         }) {
-            self.record_expired(&url, now);
+            self.record_expired(&url, &opener, now);
         }
         self.pending.retain(|popup| popup.target_id != target_id);
         self.ready.retain(|event| {
@@ -796,7 +884,7 @@ impl PopupCorrelator {
                 ViewEvent::NewWindow { target_id: id, .. } if id == target_id
             )
         });
-        self.resolved.retain(|(id, _)| id != target_id);
+        self.resolved.retain(|(id, _, _)| id != target_id);
         if !self.cancelled.iter().any(|cancelled| cancelled == target_id) {
             self.cancelled.push_front(target_id.to_string());
             while self.cancelled.len() > MAX_POPUP_RETAINED {
@@ -813,8 +901,8 @@ impl PopupCorrelator {
         let pos = self
             .resolved
             .iter()
-            .position(|(id, _)| id == target_id)?;
-        self.resolved.remove(pos).map(|(_, url)| url)
+            .position(|(id, _, _)| id == target_id)?;
+        self.resolved.remove(pos).map(|(_, url, _)| url)
     }
 
     fn flush(&mut self, now: Instant) -> Vec<ViewEvent> {
@@ -834,7 +922,7 @@ impl PopupCorrelator {
         opened_url: String,
         gesture: bool,
     ) -> ViewEvent {
-        let url = if info_url.is_empty() || info_url == "about:blank" {
+        let url = if !concrete_popup_url(&info_url) {
             opened_url
         } else {
             info_url
@@ -1425,13 +1513,13 @@ impl View {
         self.deferred_url.lock().expect("deferred url").take()
     }
 
-    pub(crate) fn release_deferred_pause(&self) {
-        let _ = self.browser.cdp.call(
+    pub(crate) fn release_deferred_pause(&self) -> Result<()> {
+        self.call(
             "Runtime.runIfWaitingForDebugger",
             json!({}),
-            Some(&self.cdp_session),
             Duration::from_secs(5),
-        );
+        )?;
+        Ok(())
     }
 
     pub(crate) fn take_popup_opened_url(&self, target_id: &str) -> Option<String> {
@@ -1644,9 +1732,9 @@ impl View {
         ticket
     }
 
-    fn run_navigation_ticket<F>(&self, ticket: u64, f: F) -> Result<Value>
+    fn run_navigation_ticket<F, T>(&self, ticket: u64, f: F) -> Result<T>
     where
-        F: FnOnce() -> Result<Value>,
+        F: FnOnce() -> Result<T>,
     {
         let mut g = self.nav_order.lock().expect("nav order");
         while g.next_run != ticket {
@@ -1679,7 +1767,8 @@ impl View {
     }
 
     pub(crate) fn load_url_with_ticket(&self, url: &str, ticket: u64) -> Result<Value> {
-        self.run_navigation_ticket(ticket, || self.navigate(url, None))
+        let wait = self.run_navigation_ticket(ticket, || self.begin_navigation(url, None))?;
+        self.finish_navigation(wait, url)
     }
 
     pub fn load_url(&self, url: &str) -> Result<Value> {
@@ -1687,7 +1776,11 @@ impl View {
         self.load_url_with_ticket(url, ticket)
     }
 
-    fn navigate(&self, url: &str, base_url: Option<&str>) -> Result<Value> {
+    fn begin_navigation(
+        &self,
+        url: &str,
+        base_url: Option<&str>,
+    ) -> Result<(u64, PendingReply, Option<std::result::Result<Value, CdpError>>, Instant)> {
         *self.base_url.lock().expect("base url") = base_url.filter(|b| !b.is_empty()).map(str::to_string);
         if is_restricting_document(base_url.unwrap_or(url)) {
             let mode = self.engine_settings.lock().expect("engine settings").mixed_content_mode;
@@ -1711,19 +1804,45 @@ impl View {
         }
         let started_before = self.nav.inner.lock().expect("nav").started;
         self.nav.clear_failure();
-        let res = self.call(
-            "Page.navigate",
-            json!({"url": url}),
-            self.browser.nav_timeout,
-        )?;
+        let t0 = Instant::now();
+        let begun_before = self.nav.inner.lock().expect("nav").begun;
+        let reply = self.send("Page.navigate", json!({"url": url}))?;
+        let mut early = None;
+        let deadline = Instant::now() + self.browser.nav_timeout;
+        loop {
+            if self.nav.inner.lock().expect("nav").begun > begun_before {
+                break;
+            }
+            if let Some(result) = reply.try_wait() {
+                early = Some(result);
+                break;
+            }
+            if self.closed.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok((started_before, reply, early, t0))
+    }
+
+    fn finish_navigation(
+        &self,
+        (started_before, reply, early, t0): (u64, PendingReply, Option<std::result::Result<Value, CdpError>>, Instant),
+        url: &str,
+    ) -> Result<Value> {
+        let res = match early {
+            Some(result) => result?,
+            None => reply.wait(self.browser.nav_timeout)?,
+        };
         if let Some(err) = res.get("errorText").and_then(Value::as_str) {
-            self.nav.fail("NAVIGATION_FAILED", err);
+            if !err.contains("ERR_ABORTED") {
+                self.nav.fail("NAVIGATION_FAILED", err);
+            }
             return Err(Error::proto(
                 code::NAVIGATION_FAILED,
                 format!("{url}: {err}"),
             ));
         }
-        let t0 = Instant::now();
         let (final_url, title) = self
             .nav
             .wait_load(started_before, self.browser.nav_timeout)?;
@@ -1761,7 +1880,8 @@ impl View {
             }
         };
         let ticket = self.reserve_navigation_ticket();
-        self.run_navigation_ticket(ticket, || self.navigate(&url, base_url))
+        let wait = self.run_navigation_ticket(ticket, || self.begin_navigation(&url, base_url))?;
+        self.finish_navigation(wait, &url)
     }
 
     pub fn reload(&self) -> Result<()> {
@@ -3292,11 +3412,12 @@ impl View {
                 if target_id.is_empty() {
                     return None;
                 }
+                let opener = p["opener"].as_str().unwrap_or(&self.target_id);
                 let info_url = p["url"].as_str().unwrap_or("").to_string();
                 self.popups
                     .lock()
                     .expect("popups")
-                    .on_popup(target_id, info_url, Instant::now());
+                    .on_popup_from(opener, target_id, info_url, Instant::now());
                 None
             }
             "Page.windowOpen" => {
@@ -3305,13 +3426,17 @@ impl View {
                 self.popups
                     .lock()
                     .expect("popups")
-                    .on_window_open(url, gesture, Instant::now());
+                    .on_window_open_from(&self.target_id, url, gesture, Instant::now());
                 None
             }
             "__acos_download__" => Some(ViewEvent::DownloadBegin {
                 url: p["url"].as_str().unwrap_or("").to_string(),
                 suggested_filename: p["suggestedFilename"].as_str().unwrap_or("").to_string(),
             }),
+            "Page.frameStartedNavigating" => {
+                self.nav.bump_begun();
+                None
+            }
             "Page.frameRequestedNavigation" => {
                 let url = p["url"].as_str().unwrap_or("").to_string();
                 let is_redirect = p["reason"].as_str() == Some("redirect");
@@ -3411,13 +3536,17 @@ impl View {
             }
             "Page.loadingFailed" => {
                 let failed = p["errorText"].as_str().unwrap_or("load failed").to_string();
+                let canceled = p["canceled"].as_bool().unwrap_or(false)
+                    || failed.contains("ERR_ABORTED");
                 let url = self
                     .nav
                     .inner
                     .lock()
                     .map(|g| g.last_url.clone())
                     .unwrap_or_default();
-                self.nav.fail("NAVIGATION_FAILED", &failed);
+                if !canceled {
+                    self.nav.fail("NAVIGATION_FAILED", &failed);
+                }
                 Some(ViewEvent::NavigationFailed {
                     url,
                     code: failed,
@@ -4334,7 +4463,7 @@ mod tests {
             correlator.flush(now + Duration::from_millis(1)),
             vec![ViewEvent::NewWindow {
                 target_id: "tn".into(),
-                url: "https://next.test/".into(),
+                url: String::new(),
                 is_dialog: false,
                 is_user_gesture: false,
             }]
@@ -4384,7 +4513,7 @@ mod tests {
             correlator.flush(now + Duration::from_millis(551)),
             vec![ViewEvent::NewWindow {
                 target_id: "tb".into(),
-                url: "https://b.test/".into(),
+                url: String::new(),
                 is_dialog: false,
                 is_user_gesture: false,
             }]
@@ -4392,7 +4521,7 @@ mod tests {
     }
 
     #[test]
-    fn popup_immediate_same_url_retry_keeps_gesture() {
+    fn popup_stale_same_url_open_after_expiry_is_withheld() {
         let now = Instant::now();
         let mut correlator = PopupCorrelator::new();
         correlator.on_popup("t1".into(), "https://retry.test/".into(), now);
@@ -4407,11 +4536,205 @@ mod tests {
         );
         correlator.on_window_open("https://retry.test/".into(), true, now + Duration::from_millis(600));
         correlator.on_popup("t2".into(), "https://retry.test/".into(), now + Duration::from_millis(600));
+        assert!(correlator
+            .flush(now + Duration::from_millis(601))
+            .is_empty());
         assert_eq!(
-            correlator.flush(now + Duration::from_millis(601)),
+            correlator.flush(now + Duration::from_millis(1200)),
             vec![ViewEvent::NewWindow {
                 target_id: "t2".into(),
                 url: "https://retry.test/".into(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn popup_same_url_retry_after_expiry_window_keeps_gesture() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("t1".into(), "https://retry.test/".into(), now);
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(500)),
+            vec![ViewEvent::NewWindow {
+                target_id: "t1".into(),
+                url: "https://retry.test/".into(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+        let later = now + Duration::from_millis(1100);
+        correlator.on_window_open("https://retry.test/".into(), true, later);
+        correlator.on_popup("t2".into(), "https://retry.test/".into(), later);
+        assert_eq!(
+            correlator.flush(later + Duration::from_millis(1)),
+            vec![ViewEvent::NewWindow {
+                target_id: "t2".into(),
+                url: "https://retry.test/".into(),
+                is_dialog: false,
+                is_user_gesture: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn popup_ambiguous_targets_withhold_gesture_for_every_member() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("ta".into(), "https://same.test/".into(), now);
+        correlator.on_popup("tb".into(), "https://same.test/".into(), now);
+        correlator.on_window_open("https://same.test/".into(), true, now);
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(1)),
+            vec![ViewEvent::NewWindow {
+                target_id: "ta".into(),
+                url: "https://same.test/".into(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(500)),
+            vec![ViewEvent::NewWindow {
+                target_id: "tb".into(),
+                url: "https://same.test/".into(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn popup_ambiguous_opens_withhold_gesture_for_last_survivor() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_window_open("https://same.test/".into(), false, now);
+        correlator.on_window_open("https://same.test/".into(), true, now);
+        correlator.on_popup("ta".into(), "https://same.test/".into(), now);
+        correlator.on_popup("tb".into(), "https://same.test/".into(), now);
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(1)),
+            vec![
+                ViewEvent::NewWindow {
+                    target_id: "ta".into(),
+                    url: "https://same.test/".into(),
+                    is_dialog: false,
+                    is_user_gesture: false,
+                },
+                ViewEvent::NewWindow {
+                    target_id: "tb".into(),
+                    url: "https://same.test/".into(),
+                    is_dialog: false,
+                    is_user_gesture: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn popup_stale_cancelled_open_does_not_grant_late_gesture() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("ta".into(), "https://late.test/".into(), now);
+        correlator.cancel("ta", now);
+        correlator.on_window_open("https://late.test/".into(), true, now);
+        correlator.on_popup("tb".into(), "https://late.test/".into(), now);
+        assert!(correlator
+            .flush(now + Duration::from_millis(1))
+            .is_empty());
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(500)),
+            vec![ViewEvent::NewWindow {
+                target_id: "tb".into(),
+                url: "https://late.test/".into(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn popup_ambiguous_blank_target_keeps_no_url() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_window_open("https://ad.test/landing".into(), true, now);
+        correlator.on_window_open("https://app.test/real".into(), false, now);
+        correlator.on_popup("t1".into(), "about:blank".into(), now);
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(1)),
+            vec![ViewEvent::NewWindow {
+                target_id: "t1".into(),
+                url: String::new(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+        assert_eq!(correlator.take_opened_url("t1"), Some(String::new()));
+    }
+
+    #[test]
+    fn popup_different_opener_never_pairs() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup_from("o1", "t1".into(), "https://same.test/".into(), now);
+        correlator.on_window_open_from("o2", "https://same.test/".into(), true, now);
+        assert!(correlator
+            .flush(now + Duration::from_millis(1))
+            .is_empty());
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(600)),
+            vec![ViewEvent::NewWindow {
+                target_id: "t1".into(),
+                url: "https://same.test/".into(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn popup_cancelled_blank_does_not_taint_next_open() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("tc".into(), "about:blank".into(), now);
+        correlator.cancel("tc", now);
+        let later = now + Duration::from_millis(100);
+        correlator.on_window_open("https://real.test/".into(), true, later);
+        correlator.on_popup("tr".into(), "about:blank".into(), later);
+        assert_eq!(
+            correlator.flush(later + Duration::from_millis(1)),
+            vec![ViewEvent::NewWindow {
+                target_id: "tr".into(),
+                url: "https://real.test/".into(),
+                is_dialog: false,
+                is_user_gesture: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn popup_expired_blank_does_not_taint_next_open() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("tz".into(), "about:blank".into(), now);
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(500)),
+            vec![ViewEvent::NewWindow {
+                target_id: "tz".into(),
+                url: String::new(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+        let later = now + Duration::from_millis(600);
+        correlator.on_window_open("https://real.test/".into(), true, later);
+        correlator.on_popup("tr".into(), "about:blank".into(), later);
+        assert_eq!(
+            correlator.flush(later + Duration::from_millis(1)),
+            vec![ViewEvent::NewWindow {
+                target_id: "tr".into(),
+                url: "https://real.test/".into(),
                 is_dialog: false,
                 is_user_gesture: true,
             }]

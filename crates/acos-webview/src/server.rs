@@ -1014,17 +1014,32 @@ impl Conn {
                     }
                     Ok(())
                 };
+                let is_adoption_cancelled = |session: &Arc<Session>,
+                                             view: &Arc<crate::view::View>,
+                                             target: &str| {
+                    session.is_target_cancelled(target)
+                        || view.is_popup_cancelled(target)
+                        || matches!(self.broker.target_exists(target), Some(false))
+                };
+                let classify = |session: &Arc<Session>,
+                                view: &Arc<crate::view::View>,
+                                target: &str,
+                                e: Error| {
+                    let cancelled = is_adoption_cancelled(session, view, target);
+                    let exists = if e.is_target_loss() {
+                        self.broker.target_exists(target)
+                    } else {
+                        None
+                    };
+                    classify_adoption_error(e, target, cancelled, exists)
+                };
                 if let Err(e) = setup(&view) {
+                    let classified = match adopted_target.as_deref() {
+                        Some(target) => classify(session, &view, target, e),
+                        None => e,
+                    };
                     let _ = self.broker.destroy_view(session, view_id);
-                    if let Some(target) = adopted_target.as_deref() {
-                        if session.is_target_cancelled(target) || e.is_target_loss() {
-                            return Err(Error::proto(
-                                code::NO_VIEW,
-                                format!("window target {target} was closed during adoption"),
-                            ));
-                        }
-                    }
-                    return Err(e);
+                    return Err(classified);
                 }
                 let initial_url = if deferred {
                     view.take_deferred_url()
@@ -1038,16 +1053,53 @@ impl Conn {
                     .map(|_| view.reserve_navigation_ticket());
                 self.spawn_pump(&view);
                 if deferred {
-                    view.release_deferred_pause();
+                    if let Some(target) = adopted_target.as_deref() {
+                        eprintln!("acos-webview: adoption release target={target}");
+                        #[cfg(debug_assertions)]
+                        if let Ok(gate) = std::env::var("ACOS_WEBVIEW_TEST_RELEASE_GATE") {
+                            let deadline = Instant::now() + Duration::from_secs(10);
+                            while Instant::now() < deadline {
+                                let held = std::fs::read_to_string(&gate)
+                                    .map(|text| text.lines().any(|line| line.trim() == target))
+                                    .unwrap_or(false);
+                                if !held {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                        }
+                    }
+                    if let Err(e) = view.release_deferred_pause() {
+                        let classified = match adopted_target.as_deref() {
+                            Some(target) => classify(session, &view, target, e),
+                            None => e,
+                        };
+                        let _ = self.broker.destroy_view(session, view_id);
+                        return Err(classified);
+                    }
+                }
+                if let Some(target) = adopted_target.as_deref() {
+                    if is_adoption_cancelled(session, &view, target) {
+                        let _ = self.broker.destroy_view(session, view_id);
+                        return Err(cancelled_adoption(target));
+                    }
                 }
                 if let Some(url) = initial_url {
                     let ticket = initial_ticket.expect("initial navigation ticket");
                     if let Err(e) = self.spawn_initial_navigation(&view, url, ticket) {
+                        let classified = match adopted_target.as_deref() {
+                            Some(target) => classify(session, &view, target, e),
+                            None => e,
+                        };
                         let _ = self.broker.destroy_view(session, view_id);
-                        return Err(e);
+                        return Err(classified);
                     }
                 }
-                if adopted_target.is_some() {
+                if let Some(target) = adopted_target.as_deref() {
+                    if is_adoption_cancelled(session, &view, target) {
+                        let _ = self.broker.destroy_view(session, view_id);
+                        return Err(cancelled_adoption(target));
+                    }
                     self.nudge_render(&view, "load");
                 }
                 Ok(Outcome::Value(json!({
@@ -1528,11 +1580,19 @@ impl Conn {
                     }
                     crate::view::ViewEvent::NewWindow {
                         target_id,
-                        url,
+                        mut url,
                         is_dialog,
                         is_user_gesture,
                     } => {
                         if !view.is_popup_cancelled(&target_id) {
+                            let session = self.session.lock().expect("session").clone();
+                            if let Some(session) = session {
+                                if let Some(known) =
+                                    self.broker.popup_document_url(&session, &target_id)
+                                {
+                                    url = known;
+                                }
+                            }
                             self.send_event(
                                 "newWindow",
                                 json!({
@@ -1996,6 +2056,40 @@ impl Conn {
     }
 }
 
+fn cancelled_adoption(target: &str) -> Error {
+    Error::proto(
+        crate::wire::code::NO_VIEW,
+        format!("window target {target} was closed during adoption"),
+    )
+}
+
+fn classify_adoption_error(
+    e: Error,
+    target: &str,
+    cancelled: bool,
+    exists: Option<bool>,
+) -> Error {
+    if e.code() == crate::wire::code::BAD_REQUEST
+        || e.code() == crate::wire::code::UNSUPPORTED
+    {
+        return e;
+    }
+    let lost = if e.is_target_loss() {
+        match exists {
+            Some(false) => true,
+            Some(true) => false,
+            None => cancelled,
+        }
+    } else {
+        false
+    };
+    if cancelled || lost {
+        cancelled_adoption(target)
+    } else {
+        e
+    }
+}
+
 fn cookie_is_expired(cookie: &Value, now: f64) -> bool {
     cookie["expires"]
         .as_f64()
@@ -2443,5 +2537,37 @@ mod tests {
             self.read_line(out)
         }
     }
-}
 
+    #[test]
+    fn adoption_errors_classify_before_cleanup_and_keep_validation() {
+        let bad = Error::proto(crate::wire::code::BAD_REQUEST, "bad interface");
+        let classified = classify_adoption_error(bad, "t1", true, Some(false));
+        assert_eq!(classified.code(), crate::wire::code::BAD_REQUEST);
+
+        let unsupported = Error::proto(crate::wire::code::UNSUPPORTED, "bad setting");
+        let classified = classify_adoption_error(unsupported, "t1", true, Some(false));
+        assert_eq!(classified.code(), crate::wire::code::UNSUPPORTED);
+
+        let loss = Error::Cdp(crate::cdp::CdpError::Remote {
+            method: "Runtime.evaluate".to_string(),
+            message: "Cannot find context with specified id".to_string(),
+        });
+        let classified = classify_adoption_error(loss, "t1", false, Some(true));
+        assert_eq!(classified.code(), crate::wire::code::INTERNAL);
+
+        let loss = Error::Cdp(crate::cdp::CdpError::Remote {
+            method: "Runtime.evaluate".to_string(),
+            message: "No target with given id".to_string(),
+        });
+        let classified = classify_adoption_error(loss, "t1", false, Some(false));
+        assert_eq!(classified.code(), crate::wire::code::NO_VIEW);
+
+        let other = Error::proto(crate::wire::code::INTERNAL, "engine refused");
+        let classified = classify_adoption_error(other, "t1", true, None);
+        assert_eq!(classified.code(), crate::wire::code::NO_VIEW);
+
+        let other = Error::proto(crate::wire::code::INTERNAL, "engine refused");
+        let classified = classify_adoption_error(other, "t1", false, None);
+        assert_eq!(classified.code(), crate::wire::code::INTERNAL);
+    }
+}

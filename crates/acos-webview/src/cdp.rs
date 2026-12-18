@@ -16,7 +16,7 @@ use std::os::unix::io::{FromRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -68,6 +68,11 @@ impl EventQueue {
         }
     }
 
+    pub fn peek(&self, pred: impl Fn(&Value) -> bool) -> Option<Value> {
+        let guard = self.inner.lock().expect("event queue");
+        guard.iter().find(|event| pred(event)).cloned()
+    }
+
     pub fn drain_matching(&self, pred: impl Fn(&Value) -> bool) -> Vec<Value> {
         let mut guard = self.inner.lock().expect("event queue");
         let mut out = Vec::new();
@@ -112,6 +117,14 @@ impl PendingReply {
                 Err(CdpError::Timeout(timeout, format!("request {}", self.id)))
             }
             Err(RecvTimeoutError::Disconnected) => Err(CdpError::PipeClosed),
+        }
+    }
+
+    pub fn try_wait(&self) -> Option<Result<Value, CdpError>> {
+        match self.rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err(CdpError::PipeClosed)),
         }
     }
 

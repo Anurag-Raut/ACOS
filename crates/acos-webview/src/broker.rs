@@ -566,6 +566,7 @@ fn spawn_root_router(
                                 "method": "__acos_popup__",
                                 "params": {
                                     "targetId": target_id,
+                                    "opener": view.target_id,
                                     "url": popup_url
                                 }
                             }));
@@ -652,6 +653,73 @@ struct Inner {
     last_activity: Instant,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EvictionFailure {
+    pub target_id: String,
+    pub attempts: u32,
+    pub error: String,
+}
+
+fn retry_close_target<F>(target_id: &str, attempts: u32, delay: Duration, mut close: F) -> Result<u32>
+where
+    F: FnMut(&str) -> Result<()>,
+{
+    let mut last = None;
+    for attempt in 1..=attempts.max(1) {
+        match close(target_id) {
+            Ok(()) => return Ok(attempt),
+            Err(e) => {
+                if e.is_target_loss() {
+                    return Ok(attempt);
+                }
+                last = Some(e);
+                if attempt < attempts.max(1) && !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| Error::proto(code::INTERNAL, "close attempts exhausted")))
+}
+
+fn spawn_eviction_worker<F>(
+    target_id: String,
+    attempts: u32,
+    delay: Duration,
+    close: F,
+    failures: Arc<Mutex<VecDeque<EvictionFailure>>>,
+) -> std::thread::JoinHandle<()>
+where
+    F: FnMut(&str) -> Result<()> + Send + 'static,
+{
+    std::thread::Builder::new()
+        .name("wv-evict".into())
+        .spawn(move || match retry_close_target(&target_id, attempts, delay, close) {
+            Ok(_) => {
+                failures
+                    .lock()
+                    .expect("eviction failures")
+                    .retain(|failure| failure.target_id != target_id);
+            }
+            Err(e) => {
+                eprintln!(
+                    "acos-webview: eviction close failed target={target_id} after {attempts} attempts: {e}"
+                );
+                let mut guard = failures.lock().expect("eviction failures");
+                guard.retain(|failure| failure.target_id != target_id);
+                guard.push_back(EvictionFailure {
+                    target_id,
+                    attempts,
+                    error: e.to_string(),
+                });
+                while guard.len() > 16 {
+                    guard.pop_front();
+                }
+            }
+        })
+        .expect("spawn eviction worker")
+}
+
 /// What the watcher thread should broadcast after a tick.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Tick {
@@ -669,6 +737,7 @@ pub struct Broker {
     restarts: AtomicU32,
     open_views: AtomicUsize,
     stop: AtomicBool,
+    eviction_failures: Arc<Mutex<VecDeque<EvictionFailure>>>,
 }
 
 impl Broker {
@@ -684,6 +753,7 @@ impl Broker {
             restarts: AtomicU32::new(0),
             open_views: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
+            eviction_failures: Arc::new(Mutex::new(VecDeque::new())),
         })
     }
 
@@ -1035,6 +1105,7 @@ impl Broker {
                 Some(ev) => Some(ev),
                 None if blank_popup => None,
                 None => {
+                    eprintln!("acos-webview: adoption waiting target={target_id}");
                     let deadline = Instant::now() + Duration::from_millis(1000);
                     loop {
                         if is_cancelled(session, opener.as_ref()) {
@@ -1161,6 +1232,46 @@ impl Broker {
         Ok((view, deferred))
     }
 
+    pub fn target_exists(&self, target_id: &str) -> Option<bool> {
+        let browser = self.browser().ok()?;
+        match browser.cdp.call(
+            "Target.getTargetInfo",
+            json!({"targetId": target_id}),
+            None,
+            browser.call_timeout,
+        ) {
+            Ok(_) => Some(true),
+            Err(e) => {
+                let e: Error = e.into();
+                if e.is_target_loss() {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    pub fn popup_document_url(&self, session: &Session, target_id: &str) -> Option<String> {
+        let child = session
+            .popups
+            .lock()
+            .expect("popups")
+            .get(target_id)?
+            .session
+            .clone();
+        let browser = self.browser().ok()?;
+        let event = browser.cdp.queue(&child).peek(|event| {
+            event.get("method").and_then(Value::as_str) == Some("Fetch.requestPaused")
+                && event.pointer("/params/resourceType").and_then(Value::as_str) == Some("Document")
+        })?;
+        event
+            .pointer("/params/request/url")
+            .and_then(Value::as_str)
+            .filter(|url| !url.is_empty())
+            .map(str::to_string)
+    }
+
     pub fn close_target(&self, target_id: &str) -> Result<()> {
         let browser = self.browser()?;
         browser.cdp.call(
@@ -1172,10 +1283,28 @@ impl Broker {
         Ok(())
     }
 
-    pub fn evict_popup(&self, session: &Session, opener: &View, target_id: &str) {
+    pub fn evict_popup(self: &Arc<Self>, session: &Session, opener: &View, target_id: &str) {
         session.popups.lock().expect("popups").remove(target_id);
         opener.cancel_popup(target_id);
-        let _ = self.close_target(target_id);
+        let broker = Arc::clone(self);
+        let target = target_id.to_string();
+        let failures = Arc::clone(&self.eviction_failures);
+        spawn_eviction_worker(
+            target_id.to_string(),
+            3,
+            Duration::from_millis(150),
+            move |_| broker.close_target(&target),
+            failures,
+        );
+    }
+
+    pub fn eviction_failures(&self) -> Vec<EvictionFailure> {
+        self.eviction_failures
+            .lock()
+            .expect("eviction failures")
+            .iter()
+            .cloned()
+            .collect()
     }
 
     pub fn destroy_view(&self, session: &Arc<Session>, id: i64) -> Result<()> {
@@ -1234,6 +1363,7 @@ impl Broker {
             "openViews": self.open_views(),
             "idleShutdownInMs": idle_left,
             "frames": frames,
+            "evictionFailures": self.eviction_failures(),
             "engine": browser.as_ref().map(|(v, up, pid)| json!({
                 "pid": pid,
                 "product": v.product,
@@ -1372,5 +1502,70 @@ mod tests {
         // `drop_views` records for the miss answer.
         live.drop_views();
         assert!(matches!(live.miss(1), ViewMiss::EngineRestarted { .. }));
+    }
+
+    #[test]
+    fn eviction_close_retries_and_reports_failed_targets() {
+        let calls = std::cell::Cell::new(0u32);
+        let ok = retry_close_target("t1", 3, Duration::ZERO, |_| {
+            calls.set(calls.get() + 1);
+            if calls.get() < 2 {
+                Err(Error::proto(code::INTERNAL, "close failed"))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(ok.expect("second attempt succeeds"), 2);
+
+        let calls = std::cell::Cell::new(0u32);
+        let failed = retry_close_target("t2", 3, Duration::ZERO, |_| {
+            calls.set(calls.get() + 1);
+            Err(Error::proto(code::INTERNAL, "close failed"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(calls.get(), 3);
+
+        let calls = std::cell::Cell::new(0u32);
+        let gone = retry_close_target("t3", 3, Duration::ZERO, |_| {
+            calls.set(calls.get() + 1);
+            Err(Error::Cdp(crate::cdp::CdpError::Remote {
+                method: "Target.closeTarget".to_string(),
+                message: "No target with given id".to_string(),
+            }))
+        });
+        assert_eq!(gone.expect("closed target counts as closed"), 1);
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn eviction_worker_is_off_pump_and_retains_failures() {
+        let failures = Arc::new(Mutex::new(VecDeque::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let calls_thread = Arc::clone(&calls);
+        let started = Instant::now();
+        let handle = spawn_eviction_worker(
+            "t9".to_string(),
+            3,
+            Duration::ZERO,
+            move |_| {
+                calls_thread.fetch_add(1, Ordering::SeqCst);
+                let _ = release_rx.lock().expect("release").recv();
+                Err(Error::proto(code::INTERNAL, "close failed"))
+            },
+            Arc::clone(&failures),
+        );
+        assert!(started.elapsed() < Duration::from_millis(100));
+        for _ in 0..3 {
+            release_tx.send(()).expect("release worker");
+        }
+        handle.join().expect("eviction worker");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let recorded = failures.lock().expect("failures").clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].target_id, "t9");
+        assert_eq!(recorded[0].attempts, 3);
+        assert!(recorded[0].error.contains("close failed"));
     }
 }
