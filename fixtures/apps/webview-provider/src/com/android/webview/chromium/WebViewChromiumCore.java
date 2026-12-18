@@ -545,6 +545,11 @@ public final class WebViewChromiumCore {
         return settings;
     }
 
+    private static boolean isCancelledAdoption(Exception e) {
+        return e instanceof AcosWebViewTransport.TransportException
+                && "NO_VIEW".equals(((AcosWebViewTransport.TransportException) e).code);
+    }
+
     private void resetCancelledAdoption() {
         mCreated = false;
         mAdoptTargetId = null;
@@ -601,11 +606,19 @@ public final class WebViewChromiumCore {
             mTransport.call("view.create", params);
             Log.i(TAG, "view.create view=" + mView + " " + mWidth + "x" + mHeight
                     + " density=" + mDensity + " js=" + mJavascriptEnabled);
+            if (adopted) {
+                sendVisibility();
+                requestAxRefresh();
+                Runnable pending = mPendingNavigation;
+                mPendingNavigation = null;
+                if (pending != null) {
+                    pending.run();
+                }
+                return;
+            }
         } catch (Exception e) {
             sCores.remove(mView, this);
-            if (adopted
-                    && e instanceof AcosWebViewTransport.TransportException
-                    && "NO_VIEW".equals(((AcosWebViewTransport.TransportException) e).code)) {
+            if (adopted && isCancelledAdoption(e)) {
                 resetCancelledAdoption();
                 return;
             }
