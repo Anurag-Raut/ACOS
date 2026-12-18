@@ -669,7 +669,7 @@ where
         match close(target_id) {
             Ok(()) => return Ok(attempt),
             Err(e) => {
-                if e.is_target_loss() {
+                if e.is_target_loss() || matches!(e, Error::Cdp(crate::cdp::CdpError::PipeClosed)) {
                     return Ok(attempt);
                 }
                 last = Some(e);
@@ -688,27 +688,29 @@ fn spawn_eviction_worker<F>(
     delay: Duration,
     close: F,
     failures: Arc<Mutex<VecDeque<EvictionFailure>>>,
-) -> std::thread::JoinHandle<()>
+) -> std::io::Result<std::thread::JoinHandle<()>>
 where
     F: FnMut(&str) -> Result<()> + Send + 'static,
 {
-    std::thread::Builder::new()
+    let worker_target = target_id.clone();
+    let worker_failures = Arc::clone(&failures);
+    let spawned = std::thread::Builder::new()
         .name("wv-evict".into())
-        .spawn(move || match retry_close_target(&target_id, attempts, delay, close) {
+        .spawn(move || match retry_close_target(&worker_target, attempts, delay, close) {
             Ok(_) => {
-                failures
+                worker_failures
                     .lock()
                     .expect("eviction failures")
-                    .retain(|failure| failure.target_id != target_id);
+                    .retain(|failure| failure.target_id != worker_target);
             }
             Err(e) => {
                 eprintln!(
-                    "acos-webview: eviction close failed target={target_id} after {attempts} attempts: {e}"
+                    "acos-webview: eviction close failed target={worker_target} after {attempts} attempts: {e}"
                 );
-                let mut guard = failures.lock().expect("eviction failures");
-                guard.retain(|failure| failure.target_id != target_id);
+                let mut guard = worker_failures.lock().expect("eviction failures");
+                guard.retain(|failure| failure.target_id != worker_target);
                 guard.push_back(EvictionFailure {
-                    target_id,
+                    target_id: worker_target,
                     attempts,
                     error: e.to_string(),
                 });
@@ -716,8 +718,23 @@ where
                     guard.pop_front();
                 }
             }
-        })
-        .expect("spawn eviction worker")
+        });
+    match spawned {
+        Ok(handle) => Ok(handle),
+        Err(e) => {
+            let mut guard = failures.lock().expect("eviction failures");
+            guard.retain(|failure| failure.target_id != target_id);
+            guard.push_back(EvictionFailure {
+                target_id,
+                attempts,
+                error: format!("spawn eviction worker: {e}"),
+            });
+            while guard.len() > 16 {
+                guard.pop_front();
+            }
+            Err(e)
+        }
+    }
 }
 
 /// What the watcher thread should broadcast after a tick.
@@ -1283,17 +1300,42 @@ impl Broker {
         Ok(())
     }
 
+    fn live_browser(&self) -> Option<Arc<Browser>> {
+        let inner = self.inner.lock().expect("broker");
+        inner
+            .browser
+            .as_ref()
+            .filter(|browser| browser.alive())
+            .map(Arc::clone)
+    }
+
+    fn close_target_without_spawn(&self, target_id: &str) -> Result<()> {
+        let Some(browser) = self.live_browser() else {
+            return Ok(());
+        };
+        match browser.cdp.call(
+            "Target.closeTarget",
+            json!({"targetId": target_id}),
+            None,
+            Duration::from_secs(10),
+        ) {
+            Ok(_) => Ok(()),
+            Err(crate::cdp::CdpError::PipeClosed) => Ok(()),
+            Err(e) => Err(Error::from(e)),
+        }
+    }
+
     pub fn evict_popup(self: &Arc<Self>, session: &Session, opener: &View, target_id: &str) {
         session.popups.lock().expect("popups").remove(target_id);
         opener.cancel_popup(target_id);
         let broker = Arc::clone(self);
         let target = target_id.to_string();
         let failures = Arc::clone(&self.eviction_failures);
-        spawn_eviction_worker(
+        let _ = spawn_eviction_worker(
             target_id.to_string(),
             3,
             Duration::from_millis(150),
-            move |_| broker.close_target(&target),
+            move |_| broker.close_target_without_spawn(&target),
             failures,
         );
     }
@@ -1535,6 +1577,47 @@ mod tests {
         });
         assert_eq!(gone.expect("closed target counts as closed"), 1);
         assert_eq!(calls.get(), 1);
+
+        let calls = std::cell::Cell::new(0u32);
+        let pipe = retry_close_target("t4", 3, Duration::ZERO, |_| {
+            calls.set(calls.get() + 1);
+            Err(Error::Cdp(crate::cdp::CdpError::PipeClosed))
+        });
+        assert_eq!(pipe.expect("closed pipe counts as closed"), 1);
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn eviction_close_does_not_spawn_an_engine() {
+        let root = std::env::temp_dir().join(format!("acos-wv-evict-{}", std::process::id()));
+        let cfg = BrokerConfig::new(EngineCache::new(&root));
+        let broker = Broker::new(cfg);
+        broker
+            .close_target_without_spawn("missing-target")
+            .expect("a down engine has no target to close");
+        assert!(broker.live_browser().is_none());
+        assert_eq!(broker.restarts(), 0);
+        assert!(broker
+            .inner
+            .lock()
+            .expect("broker")
+            .browser
+            .is_none());
+        let failures = Arc::new(Mutex::new(VecDeque::new()));
+        let worker_broker = Arc::clone(&broker);
+        let handle = spawn_eviction_worker(
+            "missing-target".to_string(),
+            3,
+            Duration::ZERO,
+            move |target| worker_broker.close_target_without_spawn(target),
+            Arc::clone(&failures),
+        )
+        .expect("spawn eviction worker");
+        handle.join().expect("eviction worker");
+        assert_eq!(broker.restarts(), 0);
+        assert!(broker.inner.lock().expect("broker").browser.is_none());
+        assert!(failures.lock().expect("failures").is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1555,7 +1638,8 @@ mod tests {
                 Err(Error::proto(code::INTERNAL, "close failed"))
             },
             Arc::clone(&failures),
-        );
+        )
+        .expect("spawn eviction worker");
         assert!(started.elapsed() < Duration::from_millis(100));
         for _ in 0..3 {
             release_tx.send(()).expect("release worker");

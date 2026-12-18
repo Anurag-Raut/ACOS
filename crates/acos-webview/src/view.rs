@@ -1137,6 +1137,11 @@ where
     }
 }
 
+pub(crate) enum LoadOutcome {
+    Loaded(Value),
+    Aborted(String),
+}
+
 /// One target = one WebView instance.
 pub struct View {
     /// The guest's id for this view (`render {view}`); unique per session only.
@@ -1766,21 +1771,26 @@ impl View {
         result
     }
 
-    pub(crate) fn load_url_with_ticket(&self, url: &str, ticket: u64) -> Result<Value> {
+    pub(crate) fn load_url_with_ticket(&self, url: &str, ticket: u64) -> Result<LoadOutcome> {
         let wait = self.run_navigation_ticket(ticket, || self.begin_navigation(url, None))?;
         self.finish_navigation(wait, url)
     }
 
     pub fn load_url(&self, url: &str) -> Result<Value> {
         let ticket = self.reserve_navigation_ticket();
-        self.load_url_with_ticket(url, ticket)
+        match self.load_url_with_ticket(url, ticket)? {
+            LoadOutcome::Loaded(value) => Ok(value),
+            LoadOutcome::Aborted(message) => {
+                Err(Error::proto(code::NAVIGATION_FAILED, message))
+            }
+        }
     }
 
     fn begin_navigation(
         &self,
         url: &str,
         base_url: Option<&str>,
-    ) -> Result<(u64, PendingReply, Option<std::result::Result<Value, CdpError>>, Instant)> {
+    ) -> Result<(u64, PendingReply, Option<std::result::Result<Value, CdpError>>, Instant, Instant)> {
         *self.base_url.lock().expect("base url") = base_url.filter(|b| !b.is_empty()).map(str::to_string);
         if is_restricting_document(base_url.unwrap_or(url)) {
             let mode = self.engine_settings.lock().expect("engine settings").mixed_content_mode;
@@ -1805,10 +1815,10 @@ impl View {
         let started_before = self.nav.inner.lock().expect("nav").started;
         self.nav.clear_failure();
         let t0 = Instant::now();
+        let deadline = t0 + self.browser.nav_timeout;
         let begun_before = self.nav.inner.lock().expect("nav").begun;
         let reply = self.send("Page.navigate", json!({"url": url}))?;
         let mut early = None;
-        let deadline = Instant::now() + self.browser.nav_timeout;
         loop {
             if self.nav.inner.lock().expect("nav").begun > begun_before {
                 break;
@@ -1822,41 +1832,44 @@ impl View {
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-        Ok((started_before, reply, early, t0))
+        Ok((started_before, reply, early, t0, deadline))
     }
 
     fn finish_navigation(
         &self,
-        (started_before, reply, early, t0): (u64, PendingReply, Option<std::result::Result<Value, CdpError>>, Instant),
+        (started_before, reply, early, t0, deadline): (u64, PendingReply, Option<std::result::Result<Value, CdpError>>, Instant, Instant),
         url: &str,
-    ) -> Result<Value> {
+    ) -> Result<LoadOutcome> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
         let res = match early {
             Some(result) => result?,
-            None => reply.wait(self.browser.nav_timeout)?,
+            None => reply.wait(remaining)?,
         };
         if let Some(err) = res.get("errorText").and_then(Value::as_str) {
-            if !err.contains("ERR_ABORTED") {
-                self.nav.fail("NAVIGATION_FAILED", err);
+            if err.contains("ERR_ABORTED") {
+                return Ok(LoadOutcome::Aborted(format!("{url}: {err}")));
             }
+            self.nav.fail("NAVIGATION_FAILED", err);
             return Err(Error::proto(
                 code::NAVIGATION_FAILED,
                 format!("{url}: {err}"),
             ));
         }
-        let (final_url, title) = self
-            .nav
-            .wait_load(started_before, self.browser.nav_timeout)?;
+        let (final_url, title) = self.nav.wait_load(
+            started_before,
+            deadline.saturating_duration_since(Instant::now()),
+        )?;
         let _ = self.retry_pending_viewport();
         // A new document lays out at its own width, so `loadWithOverviewMode`
         // re-fits it (Chromium's own `WebView` does the same on `onPageFinished`).
         if self.viewport_options().overview && !self.viewport_state.is_pending() {
             self.apply_overview_scale()?;
         }
-        Ok(json!({
+        Ok(LoadOutcome::Loaded(json!({
             "url": final_url,
             "title": title,
             "loadMs": round1(t0.elapsed().as_secs_f64() * 1000.0),
-        }))
+        })))
     }
 
     pub fn load_data(
@@ -1881,7 +1894,12 @@ impl View {
         };
         let ticket = self.reserve_navigation_ticket();
         let wait = self.run_navigation_ticket(ticket, || self.begin_navigation(&url, base_url))?;
-        self.finish_navigation(wait, &url)
+        match self.finish_navigation(wait, &url)? {
+            LoadOutcome::Loaded(value) => Ok(value),
+            LoadOutcome::Aborted(message) => {
+                Err(Error::proto(code::NAVIGATION_FAILED, message))
+            }
+        }
     }
 
     pub fn reload(&self) -> Result<()> {
@@ -3538,15 +3556,16 @@ impl View {
                 let failed = p["errorText"].as_str().unwrap_or("load failed").to_string();
                 let canceled = p["canceled"].as_bool().unwrap_or(false)
                     || failed.contains("ERR_ABORTED");
+                if canceled {
+                    return None;
+                }
                 let url = self
                     .nav
                     .inner
                     .lock()
                     .map(|g| g.last_url.clone())
                     .unwrap_or_default();
-                if !canceled {
-                    self.nav.fail("NAVIGATION_FAILED", &failed);
-                }
+                self.nav.fail("NAVIGATION_FAILED", &failed);
                 Some(ViewEvent::NavigationFailed {
                     url,
                     code: failed,

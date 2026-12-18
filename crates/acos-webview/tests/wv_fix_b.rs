@@ -1947,6 +1947,7 @@ fn explicit_load_starts_promptly_behind_stalled_initial_page() {
             let _ = stop_rx.recv();
         }
     });
+    let initial_url = format!("http://127.0.0.1:{port}/slow");
     guest
         .call(
             "view.create",
@@ -1955,7 +1956,7 @@ fn explicit_load_starts_promptly_behind_stalled_initial_page() {
                 "width": 900,
                 "height": 420,
                 "density": 2.625,
-                "url": format!("http://127.0.0.1:{port}/slow"),
+                "url": initial_url,
                 "javascriptEnabled": true
             }),
         )
@@ -1994,6 +1995,18 @@ fn explicit_load_starts_promptly_behind_stalled_initial_page() {
         2,
         "document.getElementById('h') ? document.getElementById('h').textContent : ''",
         "second page",
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    let failures: Vec<Value> = guest
+        .events()
+        .into_iter()
+        .filter(|event| {
+            event["event"] == json!("navigation.failed") && event["url"] == json!(initial_url)
+        })
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "superseded initial load must not report navigation.failed: {failures:?}"
     );
     teardown(root, guest, g);
 }

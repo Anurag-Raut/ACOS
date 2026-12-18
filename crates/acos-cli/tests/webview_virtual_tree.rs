@@ -90,6 +90,7 @@ fn webview_page_nodes_carry_virtual_and_native_views_do_not() {
     assert_eq!(envelope["status"], Value::String("pass".into()), "{envelope}");
     let mut page_nodes = 0usize;
     let mut native_nodes = 0usize;
+    let mut non_webview_nodes = 0usize;
     let tree_dir = artifacts.join("tree");
     for entry in std::fs::read_dir(&tree_dir).expect("tree artifacts") {
         let path = entry.expect("tree entry").path();
@@ -108,9 +109,17 @@ fn webview_page_nodes_carry_virtual_and_native_views_do_not() {
                 assert!(node.get("virtual").is_none(), "{path:?}");
                 native_nodes += 1;
             }
+            if text == "non-WebView provider node" {
+                assert!(node.get("virtual").is_none(), "{path:?}");
+                non_webview_nodes += 1;
+            }
         }
     }
     assert!(page_nodes > 0, "no page text node in webview trees");
     assert!(native_nodes > 0, "no native status node in webview trees");
+    assert!(
+        non_webview_nodes > 0,
+        "no non-WebView provider node in webview trees"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

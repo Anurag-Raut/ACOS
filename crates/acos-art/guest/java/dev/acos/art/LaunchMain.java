@@ -5729,9 +5729,11 @@ public final class LaunchMain {
                 .append(",\"enabled\":").append(enabled)
                 .append(",\"focused\":").append(focused)
                 .append(",\"checked\":").append(checked)
-                .append(",\"selected\":").append(selected)
-                .append(",\"virtual\":true")
-                .append('}');
+                .append(",\"selected\":").append(selected);
+        if (host instanceof android.webkit.WebView) {
+            out.append(",\"virtual\":true");
+        }
+        out.append('}');
     }
 
     static String jesc(String s) {
