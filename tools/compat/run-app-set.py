@@ -401,6 +401,10 @@ def pixel_region_stats(image, rect, masks=None):
 def node_bounds(node):
     if node.get("visible") is False or node.get("occluded") is True:
         return None
+    return _raw_bounds(node)
+
+
+def _raw_bounds(node):
     for key in ("visible_bounds", "bounds"):
         rect = parse_bounds(node.get(key))
         if rect is not None:
@@ -409,7 +413,22 @@ def node_bounds(node):
 
 
 def is_webview_node(node):
-    return "webview" in str(node.get("class") or "").lower()
+    name = str(node.get("class") or "")
+    simple = name.rsplit(".", 1)[-1].rsplit("$", 1)[-1]
+    return simple.endswith("WebView")
+
+
+def _text_node_kind(node):
+    if node.get("virtual") is True:
+        return "page"
+    cls = str(node.get("class") or "").strip()
+    if not cls:
+        return "ambiguous"
+    if cls.startswith("android.widget.") or cls.startswith("android.view."):
+        return "native"
+    if cls.startswith("android."):
+        return "ambiguous"
+    return "page"
 
 
 def _inset_rect(rect):
@@ -499,20 +518,14 @@ def uniform_regions(nodes, shot_path):
         for other_index, other in enumerate(nodes):
             if other_index == index or not isinstance(other, dict):
                 continue
-            if other.get("visible") is False or other.get("occluded") is True:
-                continue
-            if _is_descendant(nodes, other_index, index):
-                if not _node_text(other):
-                    other_rect = node_bounds(other)
-                    if other_rect is not None:
-                        masks.append(other_rect)
-                continue
             if other_index in ancestors:
                 continue
-            if other.get("_has_children"):
-                continue
-            other_rect = node_bounds(other)
-            if other_rect is not None:
+            if _is_descendant(nodes, other_index, index):
+                if (not is_webview_node(other) and _node_text(other)
+                        and _text_node_kind(other) == "page"):
+                    continue
+            other_rect = _raw_bounds(other)
+            if other_rect is not None and _rects_intersect(other_rect, clipped):
                 masks.append(other_rect)
         geometries[index] = {
             "rect": rect,
@@ -524,6 +537,7 @@ def uniform_regions(nodes, shot_path):
     native_failures = {}
     page_evidence = set()
     page_failures = {}
+    page_ambiguous = set()
     for index, node in enumerate(nodes):
         if not isinstance(node, dict):
             continue
@@ -545,6 +559,13 @@ def uniform_regions(nodes, shot_path):
                 owner = parent
                 break
             parent = nodes[parent].get("_parent")
+        if owner is not None:
+            kind = _text_node_kind(node)
+            if kind == "native":
+                continue
+            if kind == "ambiguous":
+                page_ambiguous.add(owner)
+                continue
         rect = node_bounds(node)
         if rect is None:
             if parse_bounds(node.get("bounds")) is None and parse_bounds(node.get("visible_bounds")) is None:
@@ -570,18 +591,23 @@ def uniform_regions(nodes, shot_path):
         geometry = geometries[owner]
         interior = geometry["interior"]
         masks = geometry["masks"]
+        text_masks = [
+            (m[0] - WEBVIEW_INSET_MAX_PX, m[1] - WEBVIEW_INSET_MAX_PX,
+             m[2] + WEBVIEW_INSET_MAX_PX, m[3] + WEBVIEW_INSET_MAX_PX)
+            for m in masks
+        ]
         box = _clip_rect(rect, width, height)
         if box is None:
             continue
         if not (box[0] >= interior[0] and box[1] >= interior[1]
                 and box[2] <= interior[2] and box[3] <= interior[3]):
             continue
-        stats = pixel_region_stats(image, box, masks)
+        stats = pixel_region_stats(image, box, text_masks)
         if stats is None:
             continue
         total, distinct, fraction, ink = stats
         box_area = (box[2] - box[0]) * (box[3] - box[1])
-        if total * 2 < box_area:
+        if total * 4 < box_area * 3:
             continue
         if _text_is_uniform(stats):
             page_failures[owner] = "%s rect %s is uniform (%d colours, %.2f%% non-dominant, %d ink px)" % (
@@ -616,6 +642,10 @@ def uniform_regions(nodes, shot_path):
             continue
         _total, distinct, fraction, ink = stats
         if distinct < WEBVIEW_MIN_DISTINCT_COLORS or fraction < MIN_NON_DOMINANT_FRACTION:
+            if index in page_ambiguous:
+                return "WEBVIEW_UNVERIFIED", (
+                    "WebView rect %s has ambiguous text descendants"
+                    % (node.get("bounds"),))
             return "BLANK_WEBVIEW", (
                 "WebView rect %s is uniform (%d colours, %.2f%% non-dominant, %d ink px)"
                 % (node.get("bounds"), distinct, fraction * 100.0, ink))
