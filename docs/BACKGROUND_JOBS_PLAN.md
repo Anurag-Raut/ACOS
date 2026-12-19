@@ -1,6 +1,6 @@
 # Deterministic background job controls (WorkManager / JobScheduler / AlarmManager)
 
-Status: owner decisions D1-D6 recorded in section 9 (2026-12-01); slices J1a-J2 implemented first on `feat/jobs-core`, module slices follow. Roadmap item: Tier 2 #6.
+Status: owner decisions D1-D6 recorded in section 9 (2026-12-01); slices J1a-J10 are implemented on `feat/jobs-*` and integrated into `release/0.10.0`. Slice J (`v0100/battery-events`) adds the real-ART transition-receiver acceptance proof. Roadmap item: Tier 2 #6.
 
 > **Decided scope (read this first).** One `system.jobs` module owns `jobscheduler` + `alarm` (D1=A). It is
 > **scripted only**: nothing runs unless the agent says so (D2=A). There is **no virtual clock, no
@@ -145,7 +145,7 @@ JobScheduler pending as ACOS reports it                                         
    | Constraint | Source today | Source with this plan |
    |---|---|---|
    | network any / unmetered / not roaming | `ConnectivityState` default-network up flag + `VALIDATED` bit (`network` module `real` adds it; `offline` removes the network and fires `onLost`) | same, read live; never overridden silently |
-   | charging, battery-not-low, storage-not-low, idle | none (no battery service, no sticky store, `power` says not idle) | read from the new `system.battery` module (D4=B), whose state the agent sets; label `battery-module` (when that module is off: `unknown`, treated as unsatisfied) |
+   | charging, battery-not-low, storage-not-low, idle | none (no battery service, no sticky store, `power` says not idle) | read from the new `system.battery` module (D4=B), whose state the agent sets; label `battery-module` (when that module is off: `unknown`, treated as unsatisfied). Scripted `idle` feeds `system.jobs` only; `PowerManager` keeps its mains-powered answers (parity deferred) |
    | content URI trigger | `ContentObserver` exists in the content module | out of MVP; reported as `unsupported_constraint` if present |
    | minimum latency, deadline, backoff, period | n/a | compared against the real clock and reported in `list`; the agent decides when to `run` |
 
@@ -226,7 +226,7 @@ a feasibility spike (D5).
 
 ### 4.5 Honesty labels (zero false passes)
 
-Every control result and the verdict notes carry:
+Every control result carries:
 
 ```
 profile: scripted
@@ -236,9 +236,12 @@ constraints: {satisfied: [...], unsatisfied: [...], unknown: [...], forced: [...
 Rules:
 1. `run` without `force` on an unsatisfied constraint returns a structured error
    (`CONSTRAINT_UNSATISFIED`, lists the constraints), never a pass. This is AOSP's `CMD_ERR_CONSTRAINTS`.
-2. `force: [..]` names exactly which constraints were bypassed; the verdict note shows
-   `jobs:scripted forced=[connectivity]`. A scenario can assert `forced: []` to demand honest satisfaction.
-3. Battery/idle/storage values come from the `system.battery` module and are labelled as such; with that module off they are `unknown`, never silently `satisfied`.
+2. `force: [..]` names exactly which constraints were bypassed. The `run` reply
+   carries the per-job `forced` list (and `constraints.forced`), and each job
+   `events` entry carries the same `forced` list. A generic verdict note cannot
+   establish per-job constraints. A scenario asserts per-job `forced` on `run`
+   and `events`, and `forced: []` demands honest satisfaction.
+3. Battery/idle/storage values come from the `system.battery` module and are labelled as such; with that module off they are `unknown`, never silently `satisfied`. Scripted `idle` feeds `system.jobs` constraint evaluation only; `PowerManager` parity and new verdict fields are deferred.
 4. A job that never acknowledges `startJob` within its timeout is `JOB_START_TIMEOUT`, not success;
    `onStartJob` returning `false` counts as finished; an exception in `onStartJob` is reported with the
    stack, and AOSP's reschedule-on-crash rule applies (backoff, attempt+1).
@@ -275,16 +278,17 @@ Attach: `hot`, profiles `off`, `scripted`. Declared budget about 2 MiB / 5 ms.
 |---|---|---|
 | `status` | none | profile, counts, battery source (`system.battery` attached or not), connectivity source |
 | `list` | `{kind?: jobs\|alarms, package?}` | every job (`id`, `namespace`, `package`, `service`, `constraints`, `blocked_by`, `earliest_at_ms`, `deadline_at_ms`, `attempt`, `work_spec_id?`) and alarm (`id`, `type`, `trigger_at_ms`, `due`, `exact`, `idle_ok`, `repeat_ms`, `delivery: pending_intent\|listener\|alarm_clock`) |
-| `run` | `{job_id, namespace?, package?, force?: [constraints] \| true}` | runs one job now like `JobServiceContext`; result `{ran, outcome: finished\|rescheduled\|timeout\|crashed, reschedule_in_ms?, constraints, forced}` (a reschedule is recorded and listed, not simulated) |
-| `fire` | `{alarm_id}` or `{package, request_code}` | delivers one alarm now (PendingIntent send or `doAlarm`); `{delivered, early_by_ms, via}` |
+| `run` | `{job_id, namespace?, package?, force?: [constraints] \| true}` | runs one job now like `JobServiceContext`; result `{ran, outcome: finished\|rescheduled\|timeout\|crashed, reschedule_in_ms?, constraints, forced}` where per-job `forced` lists the bypassed constraint names (a reschedule is recorded and listed, not simulated) |
+| `fire` | `{alarm_id?, package?, tag?}` (optional filters; exactly one alarm must match; `tag` matches a listener alarm tag) | delivers one alarm now (PendingIntent send or `doAlarm`); `{delivered, early_by_ms, via}` |
 | `stop` | `{job_id}` | `IJobService.stopJob` with a reason; reschedule rule recorded |
 | `cancel_all` | `{package?}` | clears records (same as the app calling `cancelAll`) |
-| `events` | `{limit?}` | history of runs/fires/reschedules with labels (what a verdict cites) |
+| `events` | `{limit?}` | history of job runs, stops, alarm fires, repeating re-arms, and bulk cancels; each job event lists per-job `forced` constraints (what a verdict cites) |
 | `reset` | none | clears history (not the app's jobs) |
 
 `system.battery` (separate module, D4=B): `status`, `set {charging?, level?, idle?, storage_low?}` (the agent sets
 the state; broadcasts `ACTION_BATTERY_CHANGED` sticky, `ACTION_BATTERY_LOW/OKAY`, `ACTION_POWER_CONNECTED/DISCONNECTED`,
 `DEVICE_STORAGE_LOW/OK`), `reset`. The jobs module reads it; with it off, battery constraints are `unknown`.
+Scripted `idle` feeds `system.jobs` only; `PowerManager` parity and new verdict fields are deferred.
 
 Closed-schema discipline: unknown args are rejected (`ModuleRejected`), like the other modules.
 
@@ -301,24 +305,27 @@ Positive (under `scenarios/`):
 | Scenario | Services | Steps and assertions |
 |---|---|---|
 | `jobs-pending-roundtrip` (J1, module off) | none | launch; schedule A/B; text `pending=2`; `getPendingJob(1)` present; cancel B -> `pending=1`; `schedule` to a service without `BIND_JOB_SERVICE` -> text `IllegalArgumentException`. Proves the core honesty fixes with no module |
-| `jobs-run-scripted` | `system.jobs: scripted` | `service_ctl list` -> 1 job (A) and 1 alarm; `jobs_ran=0` still true after 3 s; `run {job_id: 1}` (no network constraint) -> `ran: true`, text `jobs_ran=1`; `fire {alarm D}` -> text `alarms_fired=1` and `early_by_ms` > 0 |
+| `jobs-run-scripted` | `system.jobs: scripted` | `service_ctl list` -> job A and ongoing job; `jobs_ran=0` still true after 3 s; `run {job_id: 1}` (no network constraint) -> `ran: true`, text `jobs_ran=1`; ongoing job runs then `stop` -> `jobs_stopped=1` |
+| `jobs-alarm-fire` | `system.jobs: scripted` | alarm D (RTC +1 h PendingIntent): `list` shows it, `fire {package}` delivers it with `via: pending_intent`, `early_by_ms` > 0, `alarms_fired=1`, and `events` records it |
 | `jobs-constraints-labelled` | `system.jobs: scripted` | job B: `run` -> error `CONSTRAINT_UNSATISFIED` with `[connectivity]`; `run {force: [connectivity]}` -> `ran: true`, `forced: [connectivity]`, `getNetwork()` shown as `null` on screen; `system.battery set {charging: true}` then charging job: `run` -> satisfied without `forced`, `battery` source named in the result |
 | `jobs-retry-backoff` | `system.jobs: scripted` | job C fails: `run` -> `outcome: rescheduled`, `reschedule_in_ms: 10000`, attempt 1 shown in `list`; a second `run` -> attempt 2 listed with `reschedule_in_ms: 20000` (linear: initial x attempts, formula of `getRescheduleJobForFailureLocked`); nothing is simulated or waited |
 | `jobs-offline-sync` (`needs_env: [pasta]`) | `network: real`, `system.jobs: scripted` | `acos_net offline`; schedule sync job B; `list` -> `blocked_by: [connectivity]`; `network online`; `list` -> eligible; `run` runs it, `forced: []`, text `synced=1` |
 | `jobs-alarm-listener` | `system.jobs: scripted` | listener alarm E: `fire` -> real `OnAlarmListener.onAlarm` runs (text), completion node answered |
+| `battery-transitions` | `system.battery: scripted` | jobs-probe dynamically registers a receiver before changing state; `set {charging: true}` -> `power_connected=1`; `set {charging: false, level: 15, storage_low: true}` -> `power_disconnected=1`, `battery_low=1`, `storage_low=1`; unchanged repeat broadcasts no transition and adds no counter; `set {level: 16, storage_low: false}` -> `battery_okay=1`, `storage_ok=1` |
 
 Local-only oracles (real Google/third-party jars from the Gradle cache, never committed):
 `wm-probe` against the modules: WorkManager `retry` work succeeds after its real 10 s minimum backoff; `net` work ENQUEUED -> `network online` (needs `pasta`) -> `SUCCEEDED`
 without `force`. Results in `results/handoff/<TASK>/REPORT.md` with the log lines.
 
-Negative (under `scenarios/negative/`, each `expectation: fail` and must be `fail`, never `pass`):
+Negative (under `scenarios/negative/`, declared `expectation: fail` or `non_pass` and must never `pass`):
 
 | Scenario | What it asserts wrongly |
 |---|---|
 | `jobs-run-unsatisfied-wrong` | after plain `run` of the network job with `network` off, asserts `ran: true` and `jobs_ran=1` (proves ACOS does not pretend a constraint was met) |
 | `jobs-forced-not-labelled-wrong` | after a forced run, asserts `forced: []` (proves the label cannot be dropped) |
 | `jobs-alarm-early-wrong` | asserts the alarm fired with no `fire` (proves nothing runs by itself in `scripted`) |
-| `jobs-off-wrong` | module off: asserts `service_ctl system.jobs list` returns `ok: true` (must be the `module is off` rejection); and that `getAllPendingJobs` is empty after schedule (proves the core round trip) |
+| `jobs-off-wrong` | `non_pass` pinned to `INVALID_ARGUMENT` (underlying `SERVICE_MODULE_REJECTED`): with `system.jobs` off, asserts `service_ctl system.jobs list` returns `ok: true` and `alarms: []` (the `module is off` rejection, never fake success) |
+| `battery-transitions-wrong` | after an unchanged repeat of the low-battery state, expects a second `ACTION_BATTERY_LOW` callback (`battery_low=2`) and must fail with `ASSERTION_FAILED` |
 
 Unit tests (crate level, not scenarios): backoff formula table (linear/exponential, floor, cap, default),
 `JobInfo` codec round trip against bytes captured from the image, `AlarmClockInfo` codec, constraint
@@ -342,7 +349,7 @@ Common: `source tools/dev/agent-env.sh; export CARGO_TARGET_DIR=$PWD/.cache/targ
 | J2 | **Implemented in `feat/jobs-core`.** Fixture `jobs-probe` + `build-apps.sh` entry + scenario shells | `fixtures/apps/jobs-probe`, `tools/build/build-apps.sh`, `scenarios/` | APK builds; `jobs-pending-roundtrip` runs green |
 | J3a | Sticky-broadcast store in AMS + module `system.battery` (manifest, `status`, `set`, `reset`, `BatteryManager` properties, conformance kit) | `ams.rs`, `modules/battery.rs`, `modules/mod.rs`, `registry.rs`, `docs/MODULES.md` | `registerReceiver(null, ACTION_BATTERY_CHANGED)` returns the sticky intent; modules doc green |
 | J3b | Module `system.jobs` skeleton: manifest, profiles `off`/`scripted`, hand-over of core state, `status`, `list`, `reset`; conformance kit (detach removes everything) | `modules/jobs.rs`, `modules/mod.rs`, `module.rs`, `registry.rs`, `docs/MODULES.md` | `modules_doc` green; `off` byte-identical to J1 behaviour; `list` shows jobs and alarms |
-| J4 | Alarm firing: `fire` for PendingIntent alarms via `send_pending_intent_with_fill_in` (+`EXTRA_ALARM_COUNT`), repeating and `early_by_ms` | `modules/jobs.rs`, `ams.rs` (call only) | `jobs-run-scripted` alarm half and `jobs-alarm-early-wrong` |
+| J4 | Alarm firing: `fire` for PendingIntent alarms via `send_pending_intent_with_fill_in` (+`EXTRA_ALARM_COUNT`), repeating and `early_by_ms` | `modules/jobs.rs`, `ams.rs` (call only) | `jobs-alarm-fire` and `jobs-alarm-early-wrong` |
 | J5 | Job execution: `JobParameters` codec, system->app bind (a11y_bind pattern), host `IJobCallback` node, `run`, `stop`, timeouts, result labels | `modules/jobs.rs`, `job_bind.rs` (new), `parcelable.rs` | `jobs-run-scripted` job half; timeout case returns `JOB_START_TIMEOUT` |
 | J6 | Constraint evaluator + connectivity and battery readers; `CONSTRAINT_UNSATISFIED`; force labels | `modules/jobs.rs`, `connectivity.rs` (read accessor) | `jobs-constraints-labelled`, `jobs-run-unsatisfied-wrong`, `jobs-forced-not-labelled-wrong` |
 | J7 | Backoff bookkeeping (record attempt, compute and list `eligible_at_ms`, periodic re-arm record; no simulation) | `modules/jobs.rs` | `jobs-retry-backoff`; backoff unit table |

@@ -31,8 +31,17 @@ public class MainActivity extends Activity {
     static volatile int alarmsFired;
     static volatile int listenerFired;
     static volatile int nextAlarmChanged;
+    static volatile int powerConnected;
+    static volatile int powerDisconnected;
+    static volatile int batteryLow;
+    static volatile int batteryOkay;
+    static volatile int storageLow;
+    static volatile int storageOkay;
     static volatile String lastJobStatus = "job_status=none";
     private static volatile MainActivity active;
+
+    private BroadcastReceiver nextAlarmReceiver;
+    private BroadcastReceiver transitionReceiver;
 
     static void notifyCountersChanged() {
         MainActivity a = active;
@@ -57,7 +66,13 @@ public class MainActivity extends Activity {
                 "jobs_ran=" + jobsRan + " alarms_fired=" + alarmsFired
                         + " listener_fired=" + listenerFired
                         + " next_alarm_changed=" + nextAlarmChanged
-                        + (jobsStopped > 0 ? " jobs_stopped=" + jobsStopped : ""));
+                        + (jobsStopped > 0 ? " jobs_stopped=" + jobsStopped : "")
+                        + " power_connected=" + powerConnected
+                        + " power_disconnected=" + powerDisconnected
+                        + " battery_low=" + batteryLow
+                        + " battery_okay=" + batteryOkay
+                        + " storage_low=" + storageLow
+                        + " storage_ok=" + storageOkay);
         ((TextView) findViewById(R.id.job_status)).setText(lastJobStatus);
     }
 
@@ -76,6 +91,14 @@ public class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        if (transitionReceiver != null) {
+            unregisterReceiver(transitionReceiver);
+            transitionReceiver = null;
+        }
+        if (nextAlarmReceiver != null) {
+            unregisterReceiver(nextAlarmReceiver);
+            nextAlarmReceiver = null;
+        }
         if (active == this) {
             active = null;
         }
@@ -90,12 +113,44 @@ public class MainActivity extends Activity {
         am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
         jobService = new ComponentName(this, ProbeJobService.class);
 
-        registerReceiver(new BroadcastReceiver() {
+        nextAlarmReceiver = new BroadcastReceiver() {
             @Override public void onReceive(Context c, Intent i) {
                 nextAlarmChanged++;
                 refreshCounters();
             }
-        }, new IntentFilter(AlarmManager.ACTION_NEXT_ALARM_CLOCK_CHANGED), Context.RECEIVER_NOT_EXPORTED);
+        };
+        registerReceiver(nextAlarmReceiver,
+                new IntentFilter(AlarmManager.ACTION_NEXT_ALARM_CLOCK_CHANGED),
+                Context.RECEIVER_NOT_EXPORTED);
+
+        IntentFilter transitions = new IntentFilter();
+        transitions.addAction(Intent.ACTION_POWER_CONNECTED);
+        transitions.addAction(Intent.ACTION_POWER_DISCONNECTED);
+        transitions.addAction(Intent.ACTION_BATTERY_LOW);
+        transitions.addAction(Intent.ACTION_BATTERY_OKAY);
+        transitions.addAction(Intent.ACTION_DEVICE_STORAGE_LOW);
+        transitions.addAction(Intent.ACTION_DEVICE_STORAGE_OK);
+        transitionReceiver = new BroadcastReceiver() {
+            @Override public void onReceive(Context c, Intent i) {
+                String action = i.getAction();
+                Log.i(TAG, "TRANSITION " + action);
+                if (Intent.ACTION_POWER_CONNECTED.equals(action)) {
+                    powerConnected++;
+                } else if (Intent.ACTION_POWER_DISCONNECTED.equals(action)) {
+                    powerDisconnected++;
+                } else if (Intent.ACTION_BATTERY_LOW.equals(action)) {
+                    batteryLow++;
+                } else if (Intent.ACTION_BATTERY_OKAY.equals(action)) {
+                    batteryOkay++;
+                } else if (Intent.ACTION_DEVICE_STORAGE_LOW.equals(action)) {
+                    storageLow++;
+                } else if (Intent.ACTION_DEVICE_STORAGE_OK.equals(action)) {
+                    storageOkay++;
+                }
+                notifyCountersChanged();
+            }
+        };
+        registerReceiver(transitionReceiver, transitions, Context.RECEIVER_NOT_EXPORTED);
 
         findViewById(R.id.sched_a).setOnClickListener(v -> show("schedule_a=" + js.schedule(
                 new JobInfo.Builder(1, jobService).setMinimumLatency(3_600_000L).build())));
