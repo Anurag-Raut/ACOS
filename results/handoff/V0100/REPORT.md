@@ -298,3 +298,70 @@ Positive verdict `gms_probed`: total `17` (packages `com.google.android.gms` x13
 `com.google.android.gms.common.internal.service.START` x1,
 `com.google.iid.TOKEN_REQUEST` x1), `answered: absent`, one `info_only` capability prompt
 with trigger `gms_probed`.
+
+## P1a · `v0100/broadcast-identity`
+
+| Item | Value |
+|---|---|
+| Branch | `v0100/broadcast-identity` |
+| Base | `0cc274637` (`release/0.10.0`) |
+| Scope | Authenticated broadcast sender plumbing, PendingIntent creator validation, protected-action gate, sticky sender storage |
+| Files | `crates/acos-runtime/src/ams_java.rs`, `crates/acos-services/src/{ams.rs,ams_tests.rs,atms.rs,host.rs,pending_intent.rs,permissions.rs,registry.rs}`, `crates/acos-services/tests/{modnotif4_notifications.rs,procuid_pending_intent.rs}` |
+| Policy boundary | Receiver permission, export, and flag policy stays P1b |
+
+### Changes
+
+- Added `BroadcastSender { uid, package }` and `StickyBroadcast { intent, sender }`. Guest sends resolve the sender from the calling UID through the shared UID table, then the manifest table when the UID table has no entry. Ambiguous or unknown UIDs use an empty package. System UID 0 and 1000 normalize to UID 1000, package `android`.
+- Added `sender` to `PendingReceiver`, `PendingManifestReceiver`, and `PendingIntentRecord`. Dynamic `performReceive` keeps `sendingUser = 0` and adds no sender fields. Manifest `scheduleReceiver` sets `sentFromUid` and `sentFromPackage` only when `share_identity` is true. Otherwise it sends `-1` and null.
+- Parsed `android:broadcast.flags` with `FLAG_SHARE_IDENTITY = 1 << 4` from options at wire index 9 for `broadcastIntent` and index 12 for `broadcastIntentWithFeature`. Missing options mean false.
+- Added PendingIntent creator validation before record mutation. UID 0 and 1000 pass as system. Isolated app IDs 99000 through 99999 fail with `EX_SECURITY`. Other callers must name a non-empty package that resolves to the same app ID through UID grants or manifest records. The record keeps that sender through fill-in and replay.
+- Protected battery and storage actions use the explicit sender before sticky mutation, removal, queueing, or replay. Non-system senders return `EX_SECURITY`.
+- Kept `Host::broadcast_intent` and `AtmsService::inject_broadcast` as system wrappers. Added restricted crate-level `broadcast_from` and `inject_broadcast_from` entries. Sticky compatibility wrappers use the system sender.
+- Published PMS UID grants into the shared permission table from the PMS factory. Added `PermissionStore::package_for_uid` and `PermissionStore::uid_for_package` with unique-match rejection.
+- Adapted the frozen `acos-runtime` caller with `BroadcastSender::system()` only. No broadcast queue counts or ordinary routing changed.
+
+### Tests Added
+
+Seven new tests in `crates/acos-services/src/ams_tests.rs`:
+
+- `broadcast_sender_resolves_from_uid_not_destination_or_ambiguous_package`
+- `broadcast_options_share_identity_on_both_wire_layouts`
+- `pending_intent_creator_validation_uses_uid_grants_or_manifest_fallback`
+- `get_intent_sender_rejects_forged_creator_before_mutating_both_layouts`
+- `pending_intent_replay_preserves_creator_sender_through_fill_in`
+- `protected_broadcast_uses_explicit_sender_for_state_and_host_wrappers`
+- `sticky_replay_keeps_original_sender_and_dynamic_wire_user_zero`
+
+Updated existing direct call sites and `procuid_pending_intent` UID grants.
+
+### Verification
+
+| Command | Result |
+|---|---|
+| `release_guard cargo check -p acos-runtime` | Check passed |
+| `release_guard cargo test -p acos-services --lib` | `464 passed; 0 failed; 0 ignored; 0 measured` |
+| `release_guard cargo test -p acos-services --test binderpid_identity --test mproc_intents --test battery_module` | `7 + 6 + 9 = 22 passed; 0 failed` |
+| `release_guard cargo test -p acos-services --test procuid_pending_intent --test modnotif4_notifications --test w28_intent_filter` | `3 + 5 + 12 = 20 passed; 0 failed` |
+| `release_build` (`cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview`) | Build succeeded |
+| `ACOS_APP_ONLY="jobs-probe battery-off-probe" release_guard tools/build/build-apps.sh` | Selected APKs built |
+| `release_scenarios 'scenario:battery-*,scenario:negative/battery-*,scenario:negative/system-battery-*,scenario:jobs-alarm-fire,scenario:negative/jobs-alarm-early-wrong'` | `total=8 passed=4 pinned_failed=4 failed=0 skipped=0 false_pass=0 expectation_mismatch=0` |
+| `release_docs` (`acos-mcp docs/guide/documentation_args`, `acos-services modules_doc`, `check-layout.sh`) | `1 + 14 + 4 = 19` MCP tests passed, `2` modules doc tests passed, `check-layout: ok` |
+
+Selected real-ART scenarios (`fidelity=art-reference`, report `.cache/verify/workability-20261219T150017Z.json`):
+
+| Scenario | Expected | Result |
+|---|---|---|
+| `scenarios/battery-off-unsupported.yaml` | `pass` | `pass` |
+| `scenarios/battery-sticky.yaml` | `pass` | `pass` |
+| `scenarios/battery-transitions.yaml` | `pass` | `pass` |
+| `scenarios/jobs-alarm-fire.yaml` | `pass` | `pass` |
+| `scenarios/negative/battery-off-unsupported-wrong.yaml` | `fail` (`ASSERTION_FAILED`) | `FAIL(pinned)` |
+| `scenarios/negative/battery-transitions-wrong.yaml` | `fail` (`ASSERTION_FAILED`) | `FAIL(pinned)` |
+| `scenarios/negative/jobs-alarm-early-wrong.yaml` | `fail` (`ASSERTION_FAILED`) | `FAIL(pinned)` |
+| `scenarios/negative/system-battery-off-wrong.yaml` | `fail` (`ASSERTION_FAILED`) | `FAIL(pinned)` |
+
+### Skipped or Deferred
+
+- Receiver permission, exported state, and registration flag enforcement are P1b scope. P1a does not enforce `Component.permission`, `ReceiverRegistration.uid`, required permission, or export checks.
+- No FCM scenario proof was added. P1a used the existing battery transition pair and sticky controls for real-ART regression coverage.
+- `cargo fmt` was not run per worktree rules.
