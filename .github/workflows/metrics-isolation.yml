@@ -1,0 +1,37 @@
+name: metrics isolation checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  bench-unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check shell and Python syntax
+        run: |
+          bash -n tools/bench/isolated/run.sh tools/bench/isolated/entrypoint.sh
+          python3 -m py_compile \
+            tools/bench/benchlib.py \
+            tools/bench/acos_bench.py \
+            tools/bench/agent_efficiency.py \
+            tools/bench/run-metrics.py \
+            tools/bench/render_metrics_md.py \
+            tools/bench/isolated/systemd-run
+
+      - name: Run metrics and isolation unit tests
+        run: |
+          python3 tools/tests/test-benchlib.py
+          python3 tools/bench/test_run_metrics.py
+          python3 tools/tests/test-metrics-compare.py
+          python3 tools/tests/test-agent-efficiency.py

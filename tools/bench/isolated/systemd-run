@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Minimal systemd-run --user --scope emulator for the isolated metrics container.
+
+Only the scope creation ACOS uses is supported. It creates a real cgroup v2
+scope under $ACOS_CGROUP_BASE (a delegated parent inside the container), applies
+the requested memory/PID/OOM limits, moves the command into that scope, and
+waits for it. Unknown flags or properties fail closed.
+"""
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+
+BASE = Path(os.environ.get("ACOS_CGROUP_BASE", "/sys/fs/cgroup/bench"))
+SIZES = {"K": 1024, "M": 1024 ** 2, "G": 1024 ** 3, "T": 1024 ** 4}
+
+
+def parse_size(text):
+    s = text.strip()
+    if not s:
+        raise ValueError("empty size")
+    mul = 1
+    if s[-1].upper() in SIZES:
+        mul = SIZES[s[-1].upper()]
+        s = s[:-1]
+    n = int(s)
+    if n < 0:
+        raise ValueError("negative size")
+    return n * mul
+
+
+def apply_property(scope, key, value):
+    key = key.strip()
+    value = value.strip()
+    if key == "MemoryMax":
+        if value == "infinity":
+            data = "max"
+        else:
+            data = str(parse_size(value))
+        (scope / "memory.max").write_text(data + "\n")
+        if (scope / "memory.max").read_text().strip() != data:
+            raise RuntimeError("memory.max write did not take")
+    elif key == "MemorySwapMax":
+        data = "max" if value == "infinity" else str(parse_size(value))
+        (scope / "memory.swap.max").write_text(data + "\n")
+    elif key == "TasksMax":
+        data = "max" if value in ("infinity", "max") else str(int(value))
+        (scope / "pids.max").write_text(data + "\n")
+    elif key == "MemoryOOMGroup":
+        data = "1" if value.lower() in ("yes", "true", "1", "on") else "0"
+        (scope / "memory.oom.group").write_text(data + "\n")
+    else:
+        raise ValueError("unsupported systemd property %s=%s" % (key, value))
+
+
+def main(argv):
+    props = []
+    cmd = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--":
+            cmd = argv[i + 1:]
+            break
+        if a in ("--user", "--scope", "-q", "--quiet", "--same-dir", "--collect"):
+            i += 1
+            continue
+        if a in ("-p", "--property"):
+            if i + 1 >= len(argv):
+                sys.stderr.write("systemd-run-shim: missing property value\n")
+                return 2
+            props.append(argv[i + 1])
+            i += 2
+            continue
+        if a.startswith("--property="):
+            props.append(a.split("=", 1)[1])
+            i += 1
+            continue
+        cmd = argv[i:]
+        break
+    if not cmd:
+        sys.stderr.write("systemd-run-shim: no command\n")
+        return 2
+
+    BASE.mkdir(parents=True, exist_ok=True)
+    pid = os.getpid()
+    scope = None
+    for n in range(10000):
+        cand = BASE / ("run-p%d-i%d.scope" % (pid, n))
+        try:
+            cand.mkdir()
+            scope = cand
+            break
+        except FileExistsError:
+            continue
+    if scope is None:
+        sys.stderr.write("systemd-run-shim: cannot allocate a scope name\n")
+        return 1
+
+    try:
+        for prop in props:
+            if "=" not in prop:
+                raise ValueError("malformed property %r" % prop)
+            k, v = prop.split("=", 1)
+            apply_property(scope, k, v)
+    except Exception as exc:
+        sys.stderr.write("systemd-run-shim: %s\n" % exc)
+        try:
+            scope.rmdir()
+        except OSError:
+            pass
+        return 1
+
+    r, w = os.pipe()
+    child = os.fork()
+    if child == 0:
+        os.close(w)
+        try:
+            os.read(r, 1)
+        finally:
+            os.close(r)
+        try:
+            os.execvpe(cmd[0], cmd, os.environ)
+        except OSError as exc:
+            sys.stderr.write("systemd-run-shim: exec %s: %s\n" % (cmd[0], exc))
+            os._exit(127)
+
+    os.close(r)
+    moved = False
+    try:
+        (scope / "cgroup.procs").write_text("%d\n" % child)
+        moved = True
+    except OSError as exc:
+        sys.stderr.write("systemd-run-shim: cannot move child into %s: %s\n"
+                         % (scope, exc))
+        os.kill(child, signal.SIGKILL)
+        os.close(w)
+        os.waitpid(child, 0)
+        try:
+            scope.rmdir()
+        except OSError:
+            pass
+        return 1
+    os.write(w, b"1")
+    os.close(w)
+
+    def forward(signum, _frame):
+        try:
+            os.kill(child, signum)
+        except OSError:
+            pass
+
+    signal.signal(signal.SIGTERM, forward)
+    signal.signal(signal.SIGINT, forward)
+    while True:
+        try:
+            _pid, status = os.waitpid(child, 0)
+            break
+        except InterruptedError:
+            continue
+    if os.WIFEXITED(status):
+        return os.WEXITSTATUS(status)
+    if os.WIFSIGNALED(status):
+        return 128 + os.WTERMSIG(status)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
