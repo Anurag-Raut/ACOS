@@ -7,13 +7,14 @@ use acos_services::ams::{IntentFacts, PackageRecord};
 use acos_services::module::{Module, ModuleConfig, Profile, SessionModules};
 use acos_services::modules::gms::{
     synthetic_manifest, GmsModule, ACTION_C2DM_RECEIVE, ACTION_C2DM_REGISTER, FCM_SERVICE,
-    GMS_VERSION_CODE, GMS_VERSION_NAME, MAX_TOKEN_BYTES, MODULE_ID, SEND_PERMISSION,
-    SYNTHETIC_PACKAGE,
+    GMS_VERSION_CODE, GMS_VERSION_NAME, MAX_TOKEN_BYTES, MESSENGER_DESCRIPTOR, MODULE_ID,
+    SEND_PERMISSION, SYNTHETIC_PACKAGE,
 };
 use acos_services::parcelable;
 use acos_services::permissions::{
     PermissionStore, PERMISSION_DENIED, PERMISSION_GRANTED,
 };
+use acos_services::service_bind::{BoundService, ServiceConnection, BIND_AUTO_CREATE};
 use acos_services::pms::{
     AppInfo, InstalledPackage, PmsState, ServiceInfo, FIXTURE_UID, GET_SIGNING_CERTIFICATES,
     LAST_APPLICATION_UID, SIGNATURE_FIRST_NOT_SIGNED, SIGNATURE_NEITHER_SIGNED,
@@ -299,6 +300,238 @@ fn proc_counts() -> ProcCounts {
         threads: count("/proc/self/task"),
         fds: count("/proc/self/fd"),
     }
+}
+
+
+
+const GMS_PROBE_APK: &str = "fixtures/build/apps/gms-probe.apk";
+const GMS_PROBE_PACKAGE: &str = "dev.acos.fixtures.gmsprobe";
+const GMS_PROBE_ECHO: &str = "dev.acos.fixtures.gmsprobe.EchoService";
+const GMS_PROBE_ECHO_ACTION: &str = "dev.acos.fixtures.gmsprobe.ECHO";
+const AM_DESCRIPTOR: &str = "android.app.IActivityManager";
+
+fn guest_binder(tag: u32, wire: u32) -> BinderId {
+    BinderId((1u64 << 32) | (u64::from(tag) << 34) | u64::from(wire))
+}
+
+fn activity_binder(host: &mut ServiceHost) -> BinderId {
+    host.check_service("activity")
+        .expect("activity lookup")
+        .expect("activity service is registered")
+}
+
+fn warm_activity(session: &mut SessionModules) {
+    let host = session.host_mut();
+    let _ = activity_binder(host);
+    let _ = host
+        .ensure("android.app.IActivityTaskManager")
+        .expect("activity task service");
+    let _ = host.take_deliveries();
+    let _ = host.take_released_binders();
+}
+
+fn invoke_activity(host: &mut ServiceHost, method: &str, args: &[WireValue]) -> Vec<WireValue> {
+    let binder = activity_binder(host);
+    host.invoke(binder, AM_DESCRIPTOR, method, args)
+        .unwrap_or_else(|error| panic!("{method}: {error}"))
+}
+
+fn implicit_register_intent() -> WireValue {
+    WireValue::NamedParcelable(acos_services::client_transaction::intent_payload(
+        Some(ACTION_C2DM_REGISTER),
+        None,
+        0,
+        Some(SYNTHETIC_PACKAGE),
+        None,
+        &[],
+        None,
+    ))
+}
+
+fn explicit_fcm_intent() -> WireValue {
+    WireValue::NamedParcelable(acos_services::client_transaction::intent_payload(
+        None,
+        None,
+        0,
+        None,
+        Some((SYNTHETIC_PACKAGE, FCM_SERVICE)),
+        &[],
+        None,
+    ))
+}
+
+fn bind_args(
+    method: &str,
+    intent: WireValue,
+    connection: Option<BinderId>,
+    flags: i64,
+) -> Vec<WireValue> {
+    let mut args = vec![
+        WireValue::Binder(Some(guest_binder(0, 1))),
+        WireValue::Binder(None),
+        intent,
+        WireValue::Str(None),
+        WireValue::Binder(connection),
+        WireValue::Long(flags),
+        WireValue::Str(Some(GMS_PROBE_PACKAGE.to_string())),
+    ];
+    if method == "bindServiceInstance" {
+        args.push(WireValue::Str(None));
+    }
+    args.push(WireValue::Int(0));
+    args
+}
+
+fn invoke_bind(
+    host: &mut ServiceHost,
+    method: &str,
+    intent: WireValue,
+    connection: Option<BinderId>,
+    flags: i64,
+) -> i32 {
+    let reply = invoke_activity(host, method, &bind_args(method, intent, connection, flags));
+    assert_eq!(reply.len(), 1, "{method} answers one int: {reply:?}");
+    reply[0].as_int().expect("bind reply int")
+}
+
+fn invoke_unbind(host: &mut ServiceHost, connection: BinderId) -> bool {
+    let reply = invoke_activity(
+        host,
+        "unbindService",
+        &[WireValue::Binder(Some(connection))],
+    );
+    assert_eq!(reply.len(), 1, "unbindService answers one bool: {reply:?}");
+    reply[0].as_bool().expect("unbind reply bool")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ConnectedCallback {
+    package: String,
+    class: String,
+    service: BinderId,
+    dead: i32,
+}
+
+fn decode_connected(delivery: &acos_services::host::PendingDelivery) -> ConnectedCallback {
+    assert_eq!(delivery.interface, "android.app.IServiceConnection");
+    assert_eq!(delivery.code, 1);
+    assert_eq!(delivery.method, "connected");
+    let mut parcel = delivery.data.clone();
+    parcel.set_data_position(0);
+    parcel
+        .enforce_interface("android.app.IServiceConnection")
+        .expect("connected interface token");
+    assert_eq!(parcel.read_int32().expect("component presence"), 1);
+    let package = parcel
+        .read_string16()
+        .expect("component package")
+        .expect("non-null component package");
+    let class = parcel
+        .read_string16()
+        .expect("component class")
+        .expect("non-null component class");
+    let service = parcel
+        .read_strong_binder()
+        .expect("service binder")
+        .expect("non-null service binder");
+    let dead = parcel.read_int32().expect("dead flag");
+    assert_eq!(parcel.remaining(), 0, "connected payload has no trailing bytes");
+    ConnectedCallback {
+        package,
+        class,
+        service,
+        dead,
+    }
+}
+
+fn take_single_connected(host: &mut ServiceHost, connection: BinderId) -> ConnectedCallback {
+    let deliveries = host.take_deliveries();
+    assert_eq!(
+        deliveries.len(),
+        1,
+        "expected one connected delivery to {connection:?}: {deliveries:?}"
+    );
+    let delivery = &deliveries[0];
+    assert_eq!(delivery.target, connection);
+    decode_connected(delivery)
+}
+
+fn host_owned_records(session: &mut SessionModules) -> Vec<BoundService> {
+    with_atms(session, |state| {
+        state
+            .ams
+            .host_services
+            .services
+            .iter()
+            .filter(|record| record.host_owned)
+            .cloned()
+            .collect()
+    })
+}
+
+fn assert_host_owned_record(
+    session: &mut SessionModules,
+    node: BinderId,
+    connections: &[(u64, bool)],
+) -> BoundService {
+    let all = with_atms(session, |state| {
+        state.ams.host_services.services.clone()
+    });
+    assert!(
+        all.iter().all(|record| record.host_owned),
+        "synthetic binding must not create guest service records: {all:?}"
+    );
+    assert_eq!(all.len(), 1, "one shared host-owned record: {all:?}");
+    let record = all[0].clone();
+    assert_eq!(record.package, SYNTHETIC_PACKAGE);
+    assert_eq!(record.class, FCM_SERVICE);
+    assert_eq!(record.token, 0);
+    assert_eq!(record.owner_tag, None);
+    assert_eq!(record.app_thread, 0);
+    assert!(record.created && record.bound && record.published);
+    assert_eq!(record.binder, node.0);
+    let expected: Vec<ServiceConnection> = connections
+        .iter()
+        .map(|(binder, auto_create)| ServiceConnection {
+            binder: *binder,
+            auto_create: *auto_create,
+        })
+        .collect();
+    assert_eq!(record.connections, expected);
+    record
+}
+
+fn assert_zero_guest_work(session: &mut SessionModules) {
+    assert!(
+        session.host().pending_guest_commands().is_empty(),
+        "synthetic binding queued a guest command"
+    );
+    assert_eq!(session.host().pending_notifications(), 0);
+    let spawn = with_atms(session, |state| state.ams.take_spawn_requests());
+    assert!(spawn.is_empty(), "synthetic binding requested a spawn: {spawn:?}");
+    let (guest_services, pending_binds, pending_receivers, pending_manifest, processes, pending_calls, starts_idle, starts_events, retired) =
+        with_atms(session, |state| {
+            (
+                state.ams.services.keys().cloned().collect::<Vec<_>>(),
+                state.ams.pending_binds.len(),
+                state.ams.pending_receivers.len(),
+                state.ams.pending_manifest_receivers.len(),
+                state.processes.len(),
+                state.pending_app_thread_calls.len(),
+                state.ams.host_services.starts.is_idle(),
+                state.ams.host_services.starts.events().len(),
+                state.ams.host_services.take_retired_tokens(),
+            )
+        });
+    assert!(guest_services.is_empty(), "guest service records: {guest_services:?}");
+    assert_eq!(pending_binds, 0, "pending guest binds");
+    assert_eq!(pending_receivers, 0);
+    assert_eq!(pending_manifest, 0);
+    assert_eq!(processes, 0, "guest process records");
+    assert_eq!(pending_calls, 0, "pending app-thread calls");
+    assert!(starts_idle, "service start table is not idle");
+    assert_eq!(starts_events, 0, "service start events");
+    assert!(retired.is_empty(), "retired guest service tokens: {retired:?}");
 }
 
 #[test]
@@ -1622,4 +1855,908 @@ fn gms_two_cycle_returns_to_baseline_in_a_quiet_process() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
+}
+
+#[test]
+fn implicit_and_explicit_synthetic_binds_deliver_decoded_messenger_callbacks() {
+    for host_side in [false, true] {
+        let mut session = core_session();
+        if host_side {
+            session.host_mut().set_host_side_services(true);
+        }
+        let baseline_dynamic = session.host_mut().dynamic_objects();
+        attach_gms(&mut session, Profile::Scripted, &module_config(&json!({})))
+            .expect("attach gms");
+        let node = session
+            .host_mut()
+            .binder_for_descriptor(MESSENGER_DESCRIPTOR)
+            .expect("messenger node registered");
+        assert_eq!(
+            session.host_mut().descriptor_of(node),
+            Some(MESSENGER_DESCRIPTOR)
+        );
+        assert_eq!(
+            session
+                .host_mut()
+                .check_service(MESSENGER_DESCRIPTOR)
+                .expect("name lookup"),
+            None,
+            "messenger node has no ServiceManager name"
+        );
+        assert_eq!(
+            session.host_mut().dynamic_objects(),
+            baseline_dynamic + 1
+        );
+
+        let implicit_connection = guest_binder(3, 1);
+        assert_eq!(
+            invoke_bind(
+                session.host_mut(),
+                "bindService",
+                implicit_register_intent(),
+                Some(implicit_connection),
+                BIND_AUTO_CREATE,
+            ),
+            1
+        );
+        let callback = take_single_connected(session.host_mut(), implicit_connection);
+        assert_eq!(callback.package, SYNTHETIC_PACKAGE);
+        assert_eq!(callback.class, FCM_SERVICE);
+        assert_eq!(callback.service, node);
+        assert_eq!(callback.dead, 0);
+        assert_eq!(session.host_mut().held_refs(implicit_connection), 1);
+        assert!(session.host_mut().take_released_binders().is_empty());
+        assert_host_owned_record(
+            &mut session,
+            node,
+            &[(implicit_connection.0, true)],
+        );
+        assert_zero_guest_work(&mut session);
+
+        let explicit_connection = guest_binder(4, 2);
+        assert_eq!(
+            invoke_bind(
+                session.host_mut(),
+                "bindService",
+                explicit_fcm_intent(),
+                Some(explicit_connection),
+                0,
+            ),
+            1
+        );
+        let callback = take_single_connected(session.host_mut(), explicit_connection);
+        assert_eq!(callback.package, SYNTHETIC_PACKAGE);
+        assert_eq!(callback.class, FCM_SERVICE);
+        assert_eq!(callback.service, node);
+        assert_eq!(callback.dead, 0);
+        assert_eq!(session.host_mut().held_refs(implicit_connection), 1);
+        assert_eq!(session.host_mut().held_refs(explicit_connection), 1);
+        assert!(session.host_mut().take_released_binders().is_empty());
+        assert_host_owned_record(
+            &mut session,
+            node,
+            &[
+                (implicit_connection.0, true),
+                (explicit_connection.0, false),
+            ],
+        );
+        assert_zero_guest_work(&mut session);
+
+        assert!(invoke_unbind(session.host_mut(), explicit_connection));
+        assert!(session.host_mut().take_deliveries().is_empty());
+        assert_eq!(session.host_mut().held_refs(explicit_connection), 0);
+        assert_eq!(session.host_mut().held_refs(implicit_connection), 1);
+        assert_eq!(
+            session.host_mut().take_released_binders(),
+            vec![explicit_connection]
+        );
+        assert_host_owned_record(&mut session, node, &[(implicit_connection.0, true)]);
+        assert_eq!(
+            session.host_mut().binder_for_descriptor(MESSENGER_DESCRIPTOR),
+            Some(node)
+        );
+        assert_zero_guest_work(&mut session);
+
+        assert!(invoke_unbind(session.host_mut(), implicit_connection));
+        assert!(session.host_mut().take_deliveries().is_empty());
+        assert_eq!(session.host_mut().held_refs(implicit_connection), 0);
+        assert_eq!(
+            session.host_mut().take_released_binders(),
+            vec![implicit_connection]
+        );
+        assert!(host_owned_records(&mut session).is_empty());
+        assert_eq!(
+            session.host_mut().binder_for_descriptor(MESSENGER_DESCRIPTOR),
+            Some(node)
+        );
+        assert_zero_guest_work(&mut session);
+    }
+}
+
+#[test]
+fn bind_service_instance_and_repeated_binds_preserve_flags_without_double_retention() {
+    let mut session = core_session();
+    attach_gms(&mut session, Profile::Scripted, &module_config(&json!({})))
+        .expect("attach gms");
+    let node = session
+        .host_mut()
+        .binder_for_descriptor(MESSENGER_DESCRIPTOR)
+        .expect("messenger node");
+    let connection = guest_binder(5, 3);
+
+    assert_eq!(
+        invoke_bind(
+            session.host_mut(),
+            "bindServiceInstance",
+            explicit_fcm_intent(),
+            Some(connection),
+            0,
+        ),
+        1
+    );
+    let callback = take_single_connected(session.host_mut(), connection);
+    assert_eq!(callback.service, node);
+    assert_eq!(callback.package, SYNTHETIC_PACKAGE);
+    assert_eq!(callback.class, FCM_SERVICE);
+    assert_eq!(session.host_mut().held_refs(connection), 1);
+    assert!(session.host_mut().take_released_binders().is_empty());
+    assert_host_owned_record(&mut session, node, &[(connection.0, false)]);
+    assert_zero_guest_work(&mut session);
+
+    assert_eq!(
+        invoke_bind(
+            session.host_mut(),
+            "bindService",
+            implicit_register_intent(),
+            Some(connection),
+            BIND_AUTO_CREATE,
+        ),
+        1
+    );
+    assert!(session.host_mut().take_deliveries().is_empty());
+    assert!(session.host_mut().take_released_binders().is_empty());
+    assert_eq!(session.host_mut().held_refs(connection), 1);
+    assert_host_owned_record(&mut session, node, &[(connection.0, true)]);
+    assert_zero_guest_work(&mut session);
+
+    assert_eq!(
+        invoke_bind(
+            session.host_mut(),
+            "bindService",
+            explicit_fcm_intent(),
+            Some(connection),
+            0,
+        ),
+        1
+    );
+    assert!(session.host_mut().take_deliveries().is_empty());
+    assert!(session.host_mut().take_released_binders().is_empty());
+    assert_eq!(session.host_mut().held_refs(connection), 1);
+    assert_host_owned_record(&mut session, node, &[(connection.0, true)]);
+    assert_zero_guest_work(&mut session);
+
+    assert!(invoke_unbind(session.host_mut(), connection));
+    assert!(session.host_mut().take_deliveries().is_empty());
+    assert_eq!(session.host_mut().held_refs(connection), 0);
+    assert_eq!(
+        session.host_mut().take_released_binders(),
+        vec![connection]
+    );
+    assert!(host_owned_records(&mut session).is_empty());
+    assert_eq!(
+        session.host_mut().binder_for_descriptor(MESSENGER_DESCRIPTOR),
+        Some(node)
+    );
+    assert_zero_guest_work(&mut session);
+}
+
+#[test]
+fn two_clients_share_one_record_and_unbind_drops_only_callers_callback_and_ref() {
+    let mut session = core_session();
+    attach_gms(&mut session, Profile::Scripted, &module_config(&json!({})))
+        .expect("attach gms");
+    let node = session
+        .host_mut()
+        .binder_for_descriptor(MESSENGER_DESCRIPTOR)
+        .expect("messenger node");
+    let c1 = guest_binder(1, 7);
+    let c2 = guest_binder(2, 8);
+
+    assert_eq!(
+        invoke_bind(
+            session.host_mut(),
+            "bindService",
+            implicit_register_intent(),
+            Some(c1),
+            BIND_AUTO_CREATE,
+        ),
+        1
+    );
+    assert_eq!(
+        invoke_bind(
+            session.host_mut(),
+            "bindService",
+            implicit_register_intent(),
+            Some(c2),
+            BIND_AUTO_CREATE,
+        ),
+        1
+    );
+    assert_eq!(session.host_mut().held_refs(c1), 1);
+    assert_eq!(session.host_mut().held_refs(c2), 1);
+    assert_host_owned_record(
+        &mut session,
+        node,
+        &[(c1.0, true), (c2.0, true)],
+    );
+
+    assert!(invoke_unbind(session.host_mut(), c1));
+    assert_eq!(session.host_mut().held_refs(c1), 0);
+    assert_eq!(session.host_mut().held_refs(c2), 1);
+    assert_eq!(session.host_mut().take_released_binders(), vec![c1]);
+    let callback = take_single_connected(session.host_mut(), c2);
+    assert_eq!(callback.package, SYNTHETIC_PACKAGE);
+    assert_eq!(callback.class, FCM_SERVICE);
+    assert_eq!(callback.service, node);
+    assert_eq!(callback.dead, 0);
+    assert_host_owned_record(&mut session, node, &[(c2.0, true)]);
+    assert_eq!(
+        session.host_mut().binder_for_descriptor(MESSENGER_DESCRIPTOR),
+        Some(node)
+    );
+    assert_zero_guest_work(&mut session);
+
+    let unknown = guest_binder(9, 9);
+    assert!(!invoke_unbind(session.host_mut(), unknown));
+    assert!(session.host_mut().take_deliveries().is_empty());
+    assert!(session.host_mut().take_released_binders().is_empty());
+    assert_host_owned_record(&mut session, node, &[(c2.0, true)]);
+
+    assert_eq!(
+        invoke_bind(
+            session.host_mut(),
+            "bindService",
+            explicit_fcm_intent(),
+            Some(c1),
+            BIND_AUTO_CREATE,
+        ),
+        1
+    );
+    let callback = take_single_connected(session.host_mut(), c1);
+    assert_eq!(callback.package, SYNTHETIC_PACKAGE);
+    assert_eq!(callback.class, FCM_SERVICE);
+    assert_eq!(callback.service, node);
+    assert_eq!(callback.dead, 0);
+    assert_eq!(session.host_mut().held_refs(c1), 1);
+    assert_eq!(session.host_mut().held_refs(c2), 1);
+    assert!(session.host_mut().take_released_binders().is_empty());
+    assert_host_owned_record(
+        &mut session,
+        node,
+        &[(c2.0, true), (c1.0, true)],
+    );
+
+    assert_eq!(
+        invoke_bind(
+            session.host_mut(),
+            "bindService",
+            implicit_register_intent(),
+            Some(c2),
+            BIND_AUTO_CREATE,
+        ),
+        1
+    );
+    assert!(session.host_mut().take_deliveries().is_empty());
+    assert_eq!(session.host_mut().held_refs(c2), 1);
+    assert!(session.host_mut().take_released_binders().is_empty());
+    assert_host_owned_record(
+        &mut session,
+        node,
+        &[(c2.0, true), (c1.0, true)],
+    );
+    assert_zero_guest_work(&mut session);
+
+    assert!(invoke_unbind(session.host_mut(), c2));
+    assert!(session.host_mut().take_deliveries().is_empty());
+    assert_eq!(session.host_mut().held_refs(c2), 0);
+    assert_eq!(session.host_mut().take_released_binders(), vec![c2]);
+    assert_host_owned_record(&mut session, node, &[(c1.0, true)]);
+
+    assert!(invoke_unbind(session.host_mut(), c1));
+    assert!(session.host_mut().take_deliveries().is_empty());
+    assert_eq!(session.host_mut().held_refs(c1), 0);
+    assert_eq!(session.host_mut().take_released_binders(), vec![c1]);
+    assert!(host_owned_records(&mut session).is_empty());
+    assert_eq!(
+        session.host_mut().binder_for_descriptor(MESSENGER_DESCRIPTOR),
+        Some(node)
+    );
+    assert_zero_guest_work(&mut session);
+}
+
+#[test]
+fn client_death_cleans_only_dead_clients_callbacks_and_refs() {
+    for host_side in [false, true] {
+        let mut session = core_session();
+        attach_gms(&mut session, Profile::Scripted, &module_config(&json!({})))
+            .expect("attach gms");
+        if host_side {
+            session.host_mut().set_host_side_services(true);
+        }
+        let node = session
+            .host_mut()
+            .binder_for_descriptor(MESSENGER_DESCRIPTOR)
+            .expect("messenger node");
+        let tag_a = 5;
+        let tag_b = 6;
+        let c_a = guest_binder(tag_a, 10);
+        let c_b = guest_binder(tag_b, 11);
+
+        assert_eq!(
+            invoke_bind(
+                session.host_mut(),
+                "bindService",
+                implicit_register_intent(),
+                Some(c_a),
+                BIND_AUTO_CREATE,
+            ),
+            1
+        );
+        assert_eq!(
+            invoke_bind(
+                session.host_mut(),
+                "bindService",
+                explicit_fcm_intent(),
+                Some(c_b),
+                BIND_AUTO_CREATE,
+            ),
+            1
+        );
+        assert_eq!(session.host_mut().held_refs(c_a), 1);
+        assert_eq!(session.host_mut().held_refs(c_b), 1);
+        assert_host_owned_record(
+            &mut session,
+            node,
+            &[(c_a.0, true), (c_b.0, true)],
+        );
+
+        session.host_mut().service_process_died(tag_a);
+        assert_eq!(session.host_mut().held_refs(c_a), 0);
+        assert_eq!(session.host_mut().held_refs(c_b), 1);
+        assert_eq!(session.host_mut().take_released_binders(), vec![c_a]);
+        let callback = take_single_connected(session.host_mut(), c_b);
+        assert_eq!(callback.package, SYNTHETIC_PACKAGE);
+        assert_eq!(callback.class, FCM_SERVICE);
+        assert_eq!(callback.service, node);
+        assert_eq!(callback.dead, 0);
+        assert_host_owned_record(&mut session, node, &[(c_b.0, true)]);
+        assert_eq!(
+            session.host_mut().binder_for_descriptor(MESSENGER_DESCRIPTOR),
+            Some(node)
+        );
+        assert_zero_guest_work(&mut session);
+
+        let c_a2 = guest_binder(tag_a, 12);
+        assert_eq!(
+            invoke_bind(
+                session.host_mut(),
+                "bindService",
+                implicit_register_intent(),
+                Some(c_a2),
+                BIND_AUTO_CREATE,
+            ),
+            1
+        );
+        let callback = take_single_connected(session.host_mut(), c_a2);
+        assert_eq!(callback.service, node);
+        assert_eq!(session.host_mut().held_refs(c_a2), 1);
+        assert_eq!(session.host_mut().held_refs(c_b), 1);
+        assert_host_owned_record(
+            &mut session,
+            node,
+            &[(c_b.0, true), (c_a2.0, true)],
+        );
+
+        session.host_mut().service_process_died(tag_b);
+        assert_eq!(session.host_mut().held_refs(c_b), 0);
+        assert_eq!(session.host_mut().held_refs(c_a2), 1);
+        assert_eq!(session.host_mut().take_released_binders(), vec![c_b]);
+        assert!(session.host_mut().take_deliveries().is_empty());
+        assert_host_owned_record(&mut session, node, &[(c_a2.0, true)]);
+        assert_eq!(
+            session.host_mut().binder_for_descriptor(MESSENGER_DESCRIPTOR),
+            Some(node)
+        );
+        assert_zero_guest_work(&mut session);
+
+        assert!(invoke_unbind(session.host_mut(), c_a2));
+        assert!(session.host_mut().take_deliveries().is_empty());
+        assert_eq!(session.host_mut().held_refs(c_a2), 0);
+        assert_eq!(session.host_mut().take_released_binders(), vec![c_a2]);
+        assert!(host_owned_records(&mut session).is_empty());
+        assert_eq!(
+            session.host_mut().binder_for_descriptor(MESSENGER_DESCRIPTOR),
+            Some(node)
+        );
+        assert_zero_guest_work(&mut session);
+    }
+}
+
+#[test]
+fn null_connection_and_absent_messenger_node_are_rejected_without_side_effects() {
+    let mut session = core_session();
+    attach_gms(&mut session, Profile::Scripted, &module_config(&json!({})))
+        .expect("attach gms");
+    let node = session
+        .host_mut()
+        .binder_for_descriptor(MESSENGER_DESCRIPTOR)
+        .expect("messenger node");
+
+    let activity = activity_binder(session.host_mut());
+    let error = session
+        .host_mut()
+        .invoke(
+            activity,
+            AM_DESCRIPTOR,
+            "bindService",
+            &bind_args(
+                "bindService",
+                implicit_register_intent(),
+                None,
+                BIND_AUTO_CREATE,
+            ),
+        )
+        .expect_err("null connection is rejected");
+    assert!(
+        matches!(error, ServiceError::BadRequest { .. }),
+        "unexpected error: {error:?}"
+    );
+    assert!(
+        error.to_string().contains("null IServiceConnection"),
+        "{error}"
+    );
+    assert!(session.host_mut().take_deliveries().is_empty());
+    assert!(session.host_mut().take_released_binders().is_empty());
+    assert!(host_owned_records(&mut session).is_empty());
+    assert_eq!(
+        session.host_mut().binder_for_descriptor(MESSENGER_DESCRIPTOR),
+        Some(node)
+    );
+    assert_zero_guest_work(&mut session);
+
+    assert!(session.host_mut().drop_dynamic_node(node));
+    assert_eq!(
+        session.host_mut().binder_for_descriptor(MESSENGER_DESCRIPTOR),
+        None
+    );
+    let connection = guest_binder(3, 4);
+    assert_eq!(
+        invoke_bind(
+            session.host_mut(),
+            "bindService",
+            implicit_register_intent(),
+            Some(connection),
+            BIND_AUTO_CREATE,
+        ),
+        0
+    );
+    assert!(session.host_mut().take_deliveries().is_empty());
+    assert_eq!(session.host_mut().held_refs(connection), 0);
+    assert!(session.host_mut().take_released_binders().is_empty());
+    assert!(host_owned_records(&mut session).is_empty());
+    assert_zero_guest_work(&mut session);
+}
+
+#[test]
+fn bind_matches_only_live_synthetic_uid_and_exact_register_service() {
+    {
+        let mut session = core_session();
+        attach_gms(&mut session, Profile::Scripted, &module_config(&json!({})))
+            .expect("attach gms");
+        let node = session
+            .host_mut()
+            .binder_for_descriptor(MESSENGER_DESCRIPTOR)
+            .expect("messenger node");
+        with_atms(&mut session, |state| {
+            state
+                .ams
+                .manifests
+                .synthetic_packages
+                .remove(SYNTHETIC_PACKAGE);
+        });
+        let connection = guest_binder(1, 1);
+        assert_eq!(
+            invoke_bind(
+                session.host_mut(),
+                "bindService",
+                implicit_register_intent(),
+                Some(connection),
+                BIND_AUTO_CREATE,
+            ),
+            0
+        );
+        assert!(session.host_mut().take_deliveries().is_empty());
+        assert_eq!(session.host_mut().held_refs(connection), 0);
+        assert!(session.host_mut().take_released_binders().is_empty());
+        assert!(host_owned_records(&mut session).is_empty());
+        assert_eq!(
+            session.host_mut().binder_for_descriptor(MESSENGER_DESCRIPTOR),
+            Some(node)
+        );
+        assert_zero_guest_work(&mut session);
+    }
+
+    {
+        let mut session = core_session();
+        attach_gms(&mut session, Profile::Scripted, &module_config(&json!({})))
+            .expect("attach gms");
+        let node = session
+            .host_mut()
+            .binder_for_descriptor(MESSENGER_DESCRIPTOR)
+            .expect("messenger node");
+        with_pms(&mut session, |state| {
+            let record = state
+                .packages
+                .iter_mut()
+                .find(|record| record.package.package_name == SYNTHETIC_PACKAGE)
+                .expect("synthetic package record");
+            record.app.uid += 1;
+        });
+        let connection = guest_binder(1, 2);
+        assert_eq!(
+            invoke_bind(
+                session.host_mut(),
+                "bindService",
+                explicit_fcm_intent(),
+                Some(connection),
+                BIND_AUTO_CREATE,
+            ),
+            0
+        );
+        assert!(session.host_mut().take_deliveries().is_empty());
+        assert_eq!(session.host_mut().held_refs(connection), 0);
+        assert!(session.host_mut().take_released_binders().is_empty());
+        assert!(host_owned_records(&mut session).is_empty());
+        assert_eq!(
+            session.host_mut().binder_for_descriptor(MESSENGER_DESCRIPTOR),
+            Some(node)
+        );
+        assert_zero_guest_work(&mut session);
+    }
+
+    {
+        let mut session = core_session();
+        attach_gms(&mut session, Profile::Scripted, &module_config(&json!({})))
+            .expect("attach gms");
+        let node = session
+            .host_mut()
+            .binder_for_descriptor(MESSENGER_DESCRIPTOR)
+            .expect("messenger node");
+        with_atms(&mut session, |state| {
+            let record = state
+                .ams
+                .manifests
+                .packages
+                .iter_mut()
+                .find(|record| record.package == SYNTHETIC_PACKAGE)
+                .expect("synthetic manifest");
+            record.services[0].filters.clear();
+        });
+        let connection = guest_binder(1, 3);
+        assert_eq!(
+            invoke_bind(
+                session.host_mut(),
+                "bindService",
+                explicit_fcm_intent(),
+                Some(connection),
+                BIND_AUTO_CREATE,
+            ),
+            0
+        );
+        assert!(session.host_mut().take_deliveries().is_empty());
+        assert_eq!(session.host_mut().held_refs(connection), 0);
+        assert!(session.host_mut().take_released_binders().is_empty());
+        assert!(host_owned_records(&mut session).is_empty());
+        assert_eq!(
+            session.host_mut().binder_for_descriptor(MESSENGER_DESCRIPTOR),
+            Some(node)
+        );
+        assert_zero_guest_work(&mut session);
+    }
+}
+
+#[test]
+fn unrelated_service_keeps_the_normal_bind_path() {
+    let mut session = core_session();
+    let apk = fixture(GMS_PROBE_APK);
+    let manifest = acos_apk::Apk::open(&apk)
+        .expect("open gms-probe.apk")
+        .manifest()
+        .expect("parse gms-probe manifest");
+    session
+        .host_mut()
+        .install_package_from_apk_as(&apk, Some("/data/app/gms-probe.apk"))
+        .expect("install gms-probe primary");
+    with_atms(&mut session, |state| {
+        state.ams.manifests.add_manifest(&manifest, FIXTURE_UID);
+    });
+    warm_activity(&mut session);
+    assert!(session.host_mut().take_deliveries().is_empty());
+    assert!(session.host_mut().take_released_binders().is_empty());
+    attach_gms(&mut session, Profile::Scripted, &module_config(&json!({})))
+        .expect("attach gms");
+    let node = session
+        .host_mut()
+        .binder_for_descriptor(MESSENGER_DESCRIPTOR)
+        .expect("messenger node");
+    let connection = guest_binder(1, 1);
+    let intent = WireValue::NamedParcelable(acos_services::client_transaction::intent_payload(
+        Some(GMS_PROBE_ECHO_ACTION),
+        None,
+        0,
+        Some(GMS_PROBE_PACKAGE),
+        None,
+        &[],
+        None,
+    ));
+    assert_eq!(
+        invoke_bind(
+            session.host_mut(),
+            "bindService",
+            intent,
+            Some(connection),
+            BIND_AUTO_CREATE,
+        ),
+        1
+    );
+    assert!(
+        session.host_mut().take_deliveries().is_empty(),
+        "normal bind must not receive a host-owned callback"
+    );
+    assert_eq!(session.host_mut().held_refs(connection), 0);
+    assert!(session.host_mut().take_released_binders().is_empty());
+    assert!(host_owned_records(&mut session).is_empty());
+    assert_eq!(
+        session.host_mut().binder_for_descriptor(MESSENGER_DESCRIPTOR),
+        Some(node)
+    );
+    let spawn = with_atms(&mut session, |state| state.ams.take_spawn_requests());
+    assert!(
+        spawn
+            .iter()
+            .all(|request| request.package == GMS_PROBE_PACKAGE),
+        "unexpected synthetic spawn: {spawn:?}"
+    );
+    assert_eq!(spawn.len(), 1);
+    let (services, pending) = with_atms(&mut session, |state| {
+        (
+            state.ams.services.keys().cloned().collect::<Vec<_>>(),
+            state.ams.pending_binds.clone(),
+        )
+    });
+    assert_eq!(
+        services,
+        vec![format!("{GMS_PROBE_PACKAGE}/{GMS_PROBE_ECHO}")]
+    );
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].package, GMS_PROBE_PACKAGE);
+    assert_eq!(pending[0].class, GMS_PROBE_ECHO);
+    assert_eq!(pending[0].connection, connection.0);
+}
+
+#[test]
+fn detach_before_drain_clears_callbacks_refs_and_reattach_installs_a_new_node() {
+    let mut session = core_session();
+    warm_activity(&mut session);
+    let baseline = snapshot(session.host_mut());
+    let baseline_dynamic = session.host_mut().dynamic_objects();
+    assert!(session.host_mut().take_deliveries().is_empty());
+    assert!(session.host_mut().take_released_binders().is_empty());
+
+    attach_gms(&mut session, Profile::Scripted, &module_config(&json!({})))
+        .expect("attach gms");
+    let node1 = session
+        .host_mut()
+        .binder_for_descriptor(MESSENGER_DESCRIPTOR)
+        .expect("first messenger node");
+    assert_eq!(session.host_mut().dynamic_objects(), baseline_dynamic + 1);
+    let c1 = guest_binder(1, 1);
+    let c2 = guest_binder(2, 2);
+    assert_eq!(
+        invoke_bind(
+            session.host_mut(),
+            "bindService",
+            implicit_register_intent(),
+            Some(c1),
+            BIND_AUTO_CREATE,
+        ),
+        1
+    );
+    assert_eq!(
+        invoke_bind(
+            session.host_mut(),
+            "bindService",
+            explicit_fcm_intent(),
+            Some(c2),
+            0,
+        ),
+        1
+    );
+    assert_eq!(session.host_mut().held_refs(c1), 1);
+    assert_eq!(session.host_mut().held_refs(c2), 1);
+    assert_host_owned_record(&mut session, node1, &[(c1.0, true), (c2.0, false)]);
+
+    session.detach_live(MODULE_ID).expect("detach gms before drain");
+    let deliveries = session.host_mut().take_deliveries();
+    assert!(
+        deliveries.is_empty(),
+        "queued callbacks must not survive detach: {deliveries:?}"
+    );
+    assert_eq!(session.host_mut().held_refs(c1), 0);
+    assert_eq!(session.host_mut().held_refs(c2), 0);
+    assert_eq!(
+        session.host_mut().take_released_binders(),
+        vec![c1, c2]
+    );
+    assert!(host_owned_records(&mut session).is_empty());
+    assert_eq!(
+        session.host_mut().binder_for_descriptor(MESSENGER_DESCRIPTOR),
+        None
+    );
+    assert_eq!(session.host_mut().descriptor_of(node1), None);
+    assert_zero_guest_work(&mut session);
+    assert_eq!(snapshot(session.host_mut()), baseline);
+
+    attach_gms(&mut session, Profile::Stub, &ModuleConfig::default())
+        .expect("reattach gms");
+    let node2 = session
+        .host_mut()
+        .binder_for_descriptor(MESSENGER_DESCRIPTOR)
+        .expect("reattached messenger node");
+    assert_eq!(
+        session.host_mut().descriptor_of(node2),
+        Some(MESSENGER_DESCRIPTOR)
+    );
+    assert_eq!(session.host_mut().dynamic_objects(), baseline_dynamic + 1);
+    let c3 = guest_binder(3, 3);
+    assert_eq!(
+        invoke_bind(
+            session.host_mut(),
+            "bindService",
+            implicit_register_intent(),
+            Some(c3),
+            BIND_AUTO_CREATE,
+        ),
+        1
+    );
+    let callback = take_single_connected(session.host_mut(), c3);
+    assert_eq!(callback.package, SYNTHETIC_PACKAGE);
+    assert_eq!(callback.class, FCM_SERVICE);
+    assert_eq!(callback.service, node2);
+    assert_eq!(callback.dead, 0);
+    assert_eq!(session.host_mut().held_refs(c3), 1);
+    assert!(session.host_mut().take_released_binders().is_empty());
+    assert_host_owned_record(&mut session, node2, &[(c3.0, true)]);
+    assert_zero_guest_work(&mut session);
+
+    session.detach_live(MODULE_ID).expect("detach gms again");
+    assert!(session.host_mut().take_deliveries().is_empty());
+    assert_eq!(session.host_mut().held_refs(c3), 0);
+    assert_eq!(session.host_mut().take_released_binders(), vec![c3]);
+    assert!(host_owned_records(&mut session).is_empty());
+    assert_eq!(
+        session.host_mut().binder_for_descriptor(MESSENGER_DESCRIPTOR),
+        None
+    );
+    assert_eq!(session.host_mut().descriptor_of(node2), None);
+    assert_zero_guest_work(&mut session);
+    assert_eq!(snapshot(session.host_mut()), baseline);
+}
+
+#[test]
+fn failed_reattach_clears_host_owned_records_callbacks_refs_and_node() {
+    let mut session = core_session();
+    warm_activity(&mut session);
+    let baseline_dynamic = session.host_mut().dynamic_objects();
+    assert!(session.host_mut().take_deliveries().is_empty());
+    assert!(session.host_mut().take_released_binders().is_empty());
+    attach_gms(&mut session, Profile::Scripted, &module_config(&json!({})))
+        .expect("attach gms");
+    let node = session
+        .host_mut()
+        .binder_for_descriptor(MESSENGER_DESCRIPTOR)
+        .expect("messenger node");
+    let connection = guest_binder(1, 1);
+    assert_eq!(
+        invoke_bind(
+            session.host_mut(),
+            "bindService",
+            implicit_register_intent(),
+            Some(connection),
+            BIND_AUTO_CREATE,
+        ),
+        1
+    );
+    assert_eq!(session.host_mut().held_refs(connection), 1);
+    assert_host_owned_record(&mut session, node, &[(connection.0, true)]);
+
+    with_pms(&mut session, |state| {
+        let record = crafted_record("dev.acos.fixtures.collision", 10194);
+        state.packages.push(record);
+        state
+            .uid_packages
+            .push((10194, "dev.acos.fixtures.collision".to_string()));
+    });
+    let error = expect_module_rejected(
+        attach_gms(&mut session, Profile::Scripted, &module_config(&json!({}))),
+        "failed reattach",
+    );
+    assert!(!error.is_empty());
+    assert_eq!(session.registry().profile(MODULE_ID), Some(Profile::Off));
+    let deliveries = session.host_mut().take_deliveries();
+    assert!(
+        deliveries.is_empty(),
+        "failed attach must drop queued callbacks: {deliveries:?}"
+    );
+    assert_eq!(session.host_mut().held_refs(connection), 0);
+    assert_eq!(
+        session.host_mut().take_released_binders(),
+        vec![connection]
+    );
+    assert!(host_owned_records(&mut session).is_empty());
+    assert_eq!(
+        session.host_mut().binder_for_descriptor(MESSENGER_DESCRIPTOR),
+        None
+    );
+    assert_eq!(session.host_mut().descriptor_of(node), None);
+    assert_eq!(session.host_mut().dynamic_objects(), baseline_dynamic);
+    assert_zero_guest_work(&mut session);
+
+    with_pms(&mut session, |state| {
+        assert!(state.remove_package("dev.acos.fixtures.collision"));
+    });
+    attach_gms(&mut session, Profile::Scripted, &module_config(&json!({})))
+        .expect("reattach after collision removed");
+    let node2 = session
+        .host_mut()
+        .binder_for_descriptor(MESSENGER_DESCRIPTOR)
+        .expect("new messenger node");
+    assert_eq!(
+        session.host_mut().descriptor_of(node2),
+        Some(MESSENGER_DESCRIPTOR)
+    );
+    assert_eq!(
+        invoke_bind(
+            session.host_mut(),
+            "bindService",
+            explicit_fcm_intent(),
+            Some(connection),
+            BIND_AUTO_CREATE,
+        ),
+        1
+    );
+    let callback = take_single_connected(session.host_mut(), connection);
+    assert_eq!(callback.service, node2);
+    assert_eq!(callback.package, SYNTHETIC_PACKAGE);
+    assert_eq!(callback.class, FCM_SERVICE);
+    assert_eq!(callback.dead, 0);
+    assert_eq!(session.host_mut().held_refs(connection), 1);
+    assert!(session.host_mut().take_released_binders().is_empty());
+    assert_host_owned_record(&mut session, node2, &[(connection.0, true)]);
+    assert_zero_guest_work(&mut session);
+
+    session.detach_live(MODULE_ID).expect("detach after reattach");
+    assert!(session.host_mut().take_deliveries().is_empty());
+    assert_eq!(session.host_mut().held_refs(connection), 0);
+    assert_eq!(
+        session.host_mut().take_released_binders(),
+        vec![connection]
+    );
+    assert!(host_owned_records(&mut session).is_empty());
+    assert_eq!(
+        session.host_mut().binder_for_descriptor(MESSENGER_DESCRIPTOR),
+        None
+    );
+    assert_eq!(session.host_mut().dynamic_objects(), baseline_dynamic);
+    assert_zero_guest_work(&mut session);
 }
