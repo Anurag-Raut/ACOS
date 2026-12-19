@@ -161,6 +161,16 @@ impl HttpServer {
                                 "text/html",
                                 "<!doctype html><html><body><h1>page two</h1></body></html>".to_string(),
                             )
+                        } else if path == "/history-a" {
+                            (
+                                "text/html",
+                                "<!doctype html><html><head><title>History A</title></head><body><h1>history a</h1></body></html>".to_string(),
+                            )
+                        } else if path == "/history-b" {
+                            (
+                                "text/html",
+                                "<!doctype html><html><head><title>History B</title></head><body><h1>history b</h1></body></html>".to_string(),
+                            )
                         } else if path == "/popup" {
                             (
                                 "text/html",
@@ -773,5 +783,186 @@ fn provider_settings_surface_is_applied_and_typed() {
         )
         .expect_err("wrong type");
     assert_eq!(bad["code"], "BAD_REQUEST", "{bad}");
+    teardown(root, guest, g);
+}
+
+#[test]
+fn renderer_history_same_and_cross_document_wire_events() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "renderer_history_same_and_cross_document_wire_events",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("history-wire");
+    let server = HttpServer::start();
+    let a_url = server.url("/history-a");
+    let b_url = server.url("/history-b");
+    let pushed_url = server.url("/history-a/pushed");
+    let replaced_url = server.url("/history-a/replaced");
+    let hash_url = format!("{replaced_url}#section");
+    let nav_events = |from: usize| -> Vec<Value> {
+        guest
+            .events()
+            .into_iter()
+            .skip(from)
+            .filter(|ev| {
+                ev["view"] == json!(1)
+                    && ev["event"]
+                        .as_str()
+                        .is_some_and(|name| name.starts_with("navigation."))
+            })
+            .collect()
+    };
+    let wait_finished = |from: usize, url: &str, title: &str| {
+        wait_for(
+            &format!("finished {url} ({title})"),
+            Duration::from_secs(5),
+            || {
+                guest.events().into_iter().skip(from).any(|ev| {
+                    ev["event"] == json!("navigation.finished")
+                        && ev["view"] == json!(1)
+                        && ev["url"] == json!(url)
+                        && ev["title"] == json!(title)
+                })
+            },
+        );
+    };
+    let reply = guest
+        .call("view.loadUrl", json!({"view": 1, "url": a_url}))
+        .expect("load history a");
+    assert_eq!(reply["url"], json!(a_url), "{reply}");
+    assert_eq!(reply["title"], json!("History A"), "{reply}");
+    wait_finished(0, &a_url, "History A");
+
+    let before_push = guest.events().len();
+    eval(&guest, "history.pushState(null, '', '/history-a/pushed'); 'pushed'");
+    wait_finished(before_push, &pushed_url, "History A");
+    let pushed = nav_events(before_push);
+    let finished: Vec<Value> = pushed
+        .iter()
+        .filter(|ev| ev["event"] == json!("navigation.finished"))
+        .cloned()
+        .collect();
+    assert_eq!(finished.len(), 1, "{pushed:?}");
+    assert_eq!(finished[0]["url"], json!(pushed_url), "{finished:?}");
+    assert_eq!(finished[0]["title"], json!("History A"), "{finished:?}");
+    assert!(
+        pushed.iter().all(|ev| {
+            !matches!(
+                ev["event"].as_str().unwrap_or(""),
+                "navigation.started" | "navigation.committed" | "navigation.failed"
+            )
+        }),
+        "same-document pushState must only finish: {pushed:?}"
+    );
+
+    let before_replace = guest.events().len();
+    eval(
+        &guest,
+        "history.replaceState(null, '', '/history-a/replaced'); 'replaced'",
+    );
+    wait_finished(before_replace, &replaced_url, "History A");
+    let replaced = nav_events(before_replace);
+    let finished: Vec<Value> = replaced
+        .iter()
+        .filter(|ev| ev["event"] == json!("navigation.finished"))
+        .cloned()
+        .collect();
+    assert_eq!(finished.len(), 1, "{replaced:?}");
+    assert_eq!(finished[0]["url"], json!(replaced_url), "{finished:?}");
+    assert!(replaced
+        .iter()
+        .all(|ev| ev["event"] == json!("navigation.finished")));
+
+    let before_hash = guest.events().len();
+    eval(&guest, "location.hash = 'section'; 'hash'");
+    wait_finished(before_hash, &hash_url, "History A");
+    let hashed = nav_events(before_hash);
+    let finished: Vec<Value> = hashed
+        .iter()
+        .filter(|ev| ev["event"] == json!("navigation.finished"))
+        .cloned()
+        .collect();
+    assert_eq!(finished.len(), 1, "{hashed:?}");
+    assert_eq!(finished[0]["url"], json!(hash_url), "{finished:?}");
+    assert_eq!(finished[0]["title"], json!("History A"), "{finished:?}");
+    assert!(hashed
+        .iter()
+        .all(|ev| ev["event"] == json!("navigation.finished")));
+
+    let before_back = guest.events().len();
+    eval(&guest, "history.back(); 'back'");
+    wait_finished(before_back, &replaced_url, "History A");
+    let backed = nav_events(before_back);
+    let finished: Vec<Value> = backed
+        .iter()
+        .filter(|ev| ev["event"] == json!("navigation.finished"))
+        .cloned()
+        .collect();
+    assert_eq!(finished.len(), 1, "{backed:?}");
+    assert_eq!(finished[0]["url"], json!(replaced_url), "{finished:?}");
+    assert!(backed
+        .iter()
+        .all(|ev| ev["event"] == json!("navigation.finished")));
+    assert_eq!(eval(&guest, "location.href"), replaced_url);
+
+    let before_load_b = guest.events().len();
+    let reply = guest
+        .call("view.loadUrl", json!({"view": 1, "url": b_url}))
+        .expect("load history b");
+    assert_eq!(reply["url"], json!(b_url), "{reply}");
+    assert_eq!(reply["title"], json!("History B"), "{reply}");
+    wait_finished(before_load_b, &b_url, "History B");
+    let before_cross_back = guest.events().len();
+    eval(&guest, "history.back(); 'back'");
+    wait_finished(before_cross_back, &replaced_url, "History A");
+    let cross_back = nav_events(before_cross_back);
+    let committed: Vec<Value> = cross_back
+        .iter()
+        .filter(|ev| ev["event"] == json!("navigation.committed"))
+        .cloned()
+        .collect();
+    assert!(
+        committed
+            .iter()
+            .any(|ev| ev["url"] == json!(replaced_url)),
+        "{cross_back:?}"
+    );
+    let finished: Vec<Value> = cross_back
+        .iter()
+        .filter(|ev| ev["event"] == json!("navigation.finished"))
+        .cloned()
+        .collect();
+    assert_eq!(finished.len(), 1, "{cross_back:?}");
+    assert_eq!(finished[0]["url"], json!(replaced_url), "{finished:?}");
+    assert!(
+        cross_back
+            .iter()
+            .all(|ev| ev["event"] != json!("navigation.failed")),
+        "{cross_back:?}"
+    );
+    let before_cross_forward = guest.events().len();
+    eval(&guest, "history.forward(); 'forward'");
+    wait_finished(before_cross_forward, &b_url, "History B");
+    let cross_forward = nav_events(before_cross_forward);
+    let finished: Vec<Value> = cross_forward
+        .iter()
+        .filter(|ev| ev["event"] == json!("navigation.finished"))
+        .cloned()
+        .collect();
+    assert_eq!(finished.len(), 1, "{cross_forward:?}");
+    assert_eq!(finished[0]["url"], json!(b_url), "{finished:?}");
+    assert_eq!(finished[0]["title"], json!("History B"), "{finished:?}");
+    assert!(
+        cross_forward
+            .iter()
+            .all(|ev| ev["event"] != json!("navigation.failed")),
+        "{cross_forward:?}"
+    );
+    assert_eq!(eval(&guest, "location.href"), b_url);
     teardown(root, guest, g);
 }
