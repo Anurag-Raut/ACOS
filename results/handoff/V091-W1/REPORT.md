@@ -448,3 +448,30 @@ Branch `v091/fix8-n` from `origin/release/0.9.1` (`8ab3508ad`). Isolated broker 
 
 - `crates/acos-webview/src/view.rs`, `cdp.rs`, `broker.rs`
 - `results/handoff/V091-W1/REPORT.md`
+
+## Review fix round 9 (Q)
+
+Branch `v091/fix9-q` from `origin/release/0.9.1` (`712bdcf01`). Isolated broker env: `ACOS_SESSION_SOCKET=/run/user/1000/acos/fix9-q-session.sock`, `ACOS_WEBVIEW_BROKER_SOCKET=/run/user/1000/acos-wv/fix9-q.sock`, `ACOS_WEBVIEW_BIN=$PWD/.cache/target/debug/acos-webview`, `ACOS_WEBVIEW_PROVIDER_APK=$PWD/fixtures/build/apps/webview-provider.apk`, `ACOS_ART_BIN=$PWD/.cache/target/debug/acos-art`, `ACOS_HOME=$PWD`, `ACOS_FONT_DIR=/home/Qui/Projects/acos/.cache/boot/android-34/fonts`, `ACOS_WEBVIEW_CACHE=$PWD/.cache/webview`.
+
+| Finding | Result | Fix and evidence |
+|---|---|---|
+| A8-5 loader table and URL payloads retained indefinitely | Fixed | `view.rs` keeps only loaders with a live waiter/provisional binding, the current main loader, and a bounded 8-entry history; subframe starts are ignored; payloads are cleared once no waiter/current navigation needs them; registration no longer scans every loader. Unit test `loader_table_stays_bounded_with_large_urls_and_subframes` runs 128 completed 32 KiB data-URL main navigations with a subframe start each and asserts bounded table size, no subframe entries, and bounded retained URL bytes. |
+| A8-4 missing IDs, same-document, supersession and loader-specific completion | Fixed | Added explicit `Page.navigatedWithinDocument` completion for the issuing waiter; `Page.navigate` replies now bind a provisional committed loader or close future binding; registration/release/reply/commit paths supersede or retire correctly, including stale commits from errored navigations; supersession is checked before timeout/error in `wait_load`, reply errors, and error text; completion URL/title come from each loader record (title read from `document.title` only for the current main loader and stored per loader). New NavState tests cover all four Astra table rows: `explicit_navigation_reply_after_completion_returns_its_final_url`, `same_document_fragment_reuses_last_loader_without_reply_id`, `no_id_reply_binds_committed_loader_completed_before_reply`, `no_id_reply_binds_loader_committed_after_reply_without_start`, `no_id_reply_closes_binding_against_later_start`, `replacement_without_waiter_supersedes_and_keeps_own_completion_url`, `released_waiter_loader_ignores_late_commit`, `completion_uses_loader_record_not_global_navigation_state`, `superseded_waiter_retires_before_failure_or_timeout`; existing navigation/popup tests updated. |
+| A8-6 late open survives the uncertainty deadline | Fixed | `PendingOpen` records `uncertain` at arrival inside the blank uncertainty window for its whole queue lifetime; blank targets discard uncertain opens so neither URL nor gesture can pair. Added exact order tests `popup_uncertain_open_expiry_order_does_not_take_next_target` (0/450/510/520 ms) and `popup_uncertain_open_reverse_order_does_not_take_next_target` (50/60/70 ms); affected conservative-hold tests updated to expect unmatched expiry. |
+| A8-7 spawn-failure test bypasses production eviction pool | Fixed | `EvictionPool` now owns the spawner; production uses the thread spawner and tests inject a first-spawn failure through `EvictionPool::with_spawner`. Deleted test-only `spawn_eviction_worker_inner`/`spawn_eviction_worker`; rewrote eviction tests to submit through the pool. `eviction_spawn_failure_records_zero_attempts` records zero attempts for the failed target and verifies a later job drains (`active == 0`). |
+
+### Commands and results
+
+- Build: `source tools/dev/agent-env.sh; export CARGO_TARGET_DIR=$PWD/.cache/target; unset TMPDIR; cargo build -p acos-cli -p acos-webview -p acos-art` -> success.
+- Full WebView suite under isolated broker env and `tools/art-runtime/run-exclusive.sh --task fix9-q-suite3 -- tools/guard/guarded.sh --mem 12G --time 580 -- ...`: `ACOS_WEBVIEW_TEST=1 cargo test -p acos-webview -- --test-threads=1` -> exit 0, 153 passed, 0 failed (`lib` 92; `broker_build` 1 + 7 filtered = 8; `broker_scope` 1; `engine_bare` 1; `engine_gate` 1; `engine_session_end` 1; `engine_thread_independence` 1; `fair_pulls` 2; `gate_cost` 1; `gate_engine` 1; `gate_lazy` 3; `wv8_viewport` 2; `wv_fix_b` 21; `wv_provider` 9; `wv_settings` 9).
+- WebView scenarios via `bash .cache/fix9-q/run_scens.sh {pos,neg}` under isolated broker env and `tools/art-runtime/run-exclusive.sh` + `tools/guard/guarded.sh --mem 12G --time 580`: positives 19/19 `PASS` (`SUMMARY mode=pos total=19 failed=0`); negatives 19/19 as expected (`SUMMARY mode=neg total=19 failed=0`: 16 `ASSERTION_FAILED`, 3 `APP_CRASHED` with `status=crash`: `webview-settings-reject`, `webview-zoom-builtin-reject`, `webview-zoom-controls-reject`).
+- Joplin repro (`.cache/fix9-q/joplin/`, `net.cozic.joplin_2097823.apk`, tap `1. Welcome to Joplin!`, tap `No`, isolated broker env under exclusive guard): launch/tap1/shot-a/tap2/shot-b/logs/destroy all `ok=true`. `a.png` 889828 B md5 `590fcd470d8e46ebe46cc24aae844a50`; `b.png` 1059423 B md5 `eab04e1b754413a61e91a27ab650163e`; logs contain 0 each of `ERR_ACCESS_DENIED`, `TransportException`, `Error loading page`; non-white pixels (`RGB != (255,255,255)`): `a` whole `2109197/2592000` (81.37%), `b` whole `1127923/2592000` (43.52%); checked `b.png` by eye: Joplin shows the `Welcome!` note and Privacy Policy note body.
+- Doc tests: `cargo test -p acos-mcp --test docs --test guide --test documentation_args` -> docs 1, guide 14, documentation_args 4, all pass; `cargo test -p acos-services --test modules_doc` -> 2/2 pass.
+- `tools/verify/check-layout.sh` -> `check-layout: ok`; `git diff --check` clean.
+
+### Changed files
+
+- `crates/acos-webview/src/view.rs`, `crates/acos-webview/src/broker.rs`
+- `results/handoff/V091-W1/REPORT.md`
+
+Skipped items: none. Completion `title` is still read from `document.title` for the current main loader at completion and stored in that loader's record; late completions for other loaders use only their own stored record.
