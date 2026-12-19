@@ -3057,6 +3057,32 @@ impl AtmsService {
         state.ams.manifests.remove_package(package)
     }
 
+    /// Refuse a synthetic host manifest that collides in the activity table.
+    pub fn check_synthetic_manifest(
+        &mut self,
+        manifest: &acos_apk::manifest::Manifest,
+        uid: i32,
+    ) -> Result<()> {
+        let state = self.state.lock().unwrap();
+        state.ams.manifests.check_synthetic_manifest(manifest, uid)
+    }
+
+    /// Seed a synthetic host manifest in the activity manifest table.
+    pub fn seed_synthetic_manifest(
+        &mut self,
+        manifest: &acos_apk::manifest::Manifest,
+        uid: i32,
+    ) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        state.ams.manifests.add_synthetic_manifest(manifest, uid)
+    }
+
+    /// Remove a synthetic manifest only when its uid matches.
+    pub fn remove_synthetic_manifest(&mut self, package: &str, uid: i32) -> bool {
+        let mut state = self.state.lock().unwrap();
+        state.ams.manifests.remove_package_if_uid(package, uid)
+    }
+
     /// Replay a previously missed intent saved by `CapabilityPromptState`
     /// once the missing module (e.g. `system.settings`) has been attached.
     pub fn replay_saved_intent(&mut self, intent_id: u64) -> Result<i32> {

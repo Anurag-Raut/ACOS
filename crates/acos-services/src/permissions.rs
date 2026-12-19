@@ -475,6 +475,9 @@ impl PermissionStore {
         permission: &str,
         declared: &[acos_apk::manifest::DeclaredPermission],
     ) -> bool {
+        if permission == crate::modules::gms::SEND_PERMISSION {
+            return false;
+        }
         if let Some(level) = permission_catalog::platform_protection_level(permission) {
             return (level & 0x0f) == 0;
         }
@@ -773,6 +776,18 @@ impl PermissionStore {
         }
         if is_isolated_uid(uid) {
             return PERMISSION_DENIED;
+        }
+        if permission == crate::modules::gms::SEND_PERMISSION {
+            let synthetic_grant = self.uid_grants.iter().any(|(owner, package, grants)| {
+                *owner == uid as i32
+                    && package == crate::modules::gms::SYNTHETIC_PACKAGE
+                    && grants.iter().any(|name| name == permission)
+            });
+            return if synthetic_grant {
+                PERMISSION_GRANTED
+            } else {
+                PERMISSION_DENIED
+            };
         }
         let owned: Vec<&(i32, String, Vec<String>)> = self
             .uid_grants

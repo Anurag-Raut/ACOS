@@ -7,6 +7,7 @@ pub mod biometric;
 pub mod camera;
 pub mod camera_metadata;
 pub mod bluetooth;
+pub mod gms;
 pub mod jobs;
 pub mod keystore;
 pub mod launcher;
