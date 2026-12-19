@@ -65,7 +65,10 @@ pub const BATTERY_PROPERTY_CAPACITY: i32 = 4;
 pub const BATTERY_PROPERTY_ENERGY_COUNTER: i32 = 5;
 pub const BATTERY_PROPERTY_STATUS: i32 = 6;
 
-pub const BATTERY_LOW_THRESHOLD: i32 = 15;
+pub const BATTERY_LOW_WARNING_LEVEL: i32 = 20;
+pub const BATTERY_LOW_CLOSE_WARNING_BUMP: i32 = 5;
+pub const BATTERY_LOW_CLOSE_WARNING_LEVEL: i32 =
+    BATTERY_LOW_WARNING_LEVEL + BATTERY_LOW_CLOSE_WARNING_BUMP;
 pub const DEFAULT_BATTERY_LEVEL: i32 = 80;
 const FLAG_RECEIVER_REPLACE_PENDING: i32 = 0x2000_0000;
 const FLAG_RECEIVER_REGISTERED_ONLY_BEFORE_BOOT: i32 = 0x0400_0000;
@@ -99,11 +102,11 @@ const BROADCASTS: &[&str] = &[
 const CONTROL_OPS: [ControlOp; 3] = [
     ControlOp {
         name: "status",
-        args: "none — current charging, level, idle, storage_low state and sticky broadcast status",
+        args: "none — current charging, level, battery_low, sent_low, idle, storage_low state and sticky broadcast status",
     },
     ControlOp {
         name: "set",
-        args: "{charging?: bool, level?: 0..=100, idle?: bool, storage_low?: bool} — update scripted battery/idle/storage state, refresh sticky ACTION_BATTERY_CHANGED and dispatch transition broadcasts",
+        args: "{charging?: bool, level?: 0..=100, idle?: bool, storage_low?: bool} — update scripted battery/idle/storage state (battery_low enters unplugged at level <= 20, clears on plug or level >= 25), refresh sticky ACTION_BATTERY_CHANGED and dispatch transition broadcasts",
     },
     ControlOp {
         name: "reset",
@@ -146,8 +149,43 @@ pub struct BatteryState {
     pub level: i32,
     pub idle: bool,
     pub storage_low: bool,
+    pub low: bool,
+    pub sent_low: bool,
     pub sticky_published: bool,
     pub sequence: i32,
+}
+
+pub fn next_battery_level_low(
+    was_low: bool,
+    plugged: bool,
+    status: i32,
+    level: i32,
+    force: bool,
+) -> bool {
+    if !was_low {
+        !plugged && status != BATTERY_STATUS_UNKNOWN && level <= BATTERY_LOW_WARNING_LEVEL
+    } else if plugged {
+        false
+    } else if level >= BATTERY_LOW_CLOSE_WARNING_LEVEL {
+        false
+    } else if force && level >= BATTERY_LOW_WARNING_LEVEL {
+        false
+    } else {
+        true
+    }
+}
+
+pub fn should_send_battery_low(
+    plugged: bool,
+    status: i32,
+    level: i32,
+    previous_plugged: bool,
+    previous_level: i32,
+) -> bool {
+    !plugged
+        && status != BATTERY_STATUS_UNKNOWN
+        && level <= BATTERY_LOW_WARNING_LEVEL
+        && (previous_plugged || previous_level > BATTERY_LOW_WARNING_LEVEL)
 }
 
 impl Default for BatteryState {
@@ -157,6 +195,8 @@ impl Default for BatteryState {
             level: DEFAULT_BATTERY_LEVEL,
             idle: false,
             storage_low: false,
+            low: false,
+            sent_low: false,
             sticky_published: false,
             sequence: 1,
         }
@@ -171,7 +211,17 @@ impl BatteryState {
 
     #[must_use]
     pub fn battery_low(&self) -> bool {
-        !self.charging && self.level <= BATTERY_LOW_THRESHOLD
+        self.low
+    }
+
+    fn update_low_state(&mut self, force: bool) {
+        self.low = next_battery_level_low(
+            self.low,
+            self.charging,
+            self.battery_status(),
+            self.level,
+            force,
+        );
     }
 
     #[must_use]
@@ -244,7 +294,7 @@ impl BatteryState {
             .insert(EXTRA_LEVEL.to_string(), Extra::Int(self.level));
         intent
             .extras
-            .insert(EXTRA_BATTERY_LOW.to_string(), Extra::Bool(self.battery_low()));
+            .insert(EXTRA_BATTERY_LOW.to_string(), Extra::Bool(self.sent_low));
         intent
             .extras
             .insert(EXTRA_SCALE.to_string(), Extra::Int(100));
@@ -295,6 +345,8 @@ impl BatteryState {
             level: 0,
             idle: false,
             storage_low: false,
+            low: false,
+            sent_low: false,
             sticky_published: false,
             sequence: 1,
         }
@@ -384,6 +436,7 @@ impl BatteryState {
             "charging": self.charging,
             "level": self.level,
             "battery_low": self.battery_low(),
+            "sent_low": self.sent_low,
             "idle": self.idle,
             "storage_low": self.storage_low,
             "status": self.battery_status(),
@@ -482,15 +535,47 @@ fn make_transition_intent(action: &str, sequence: i32, flags: i32) -> IntentFact
     intent
 }
 
+#[derive(Debug, Clone, Copy)]
+struct BatterySnapshot {
+    charging: bool,
+    level: i32,
+    storage_low: bool,
+}
+
+fn snapshot_of(state: &BatteryState) -> BatterySnapshot {
+    BatterySnapshot {
+        charging: state.charging,
+        level: state.level,
+        storage_low: state.storage_low,
+    }
+}
+
 fn publish_state_and_transitions(
     host: &mut ServiceHost,
     state: &mut BatteryState,
-    prev_charging: Option<bool>,
-    prev_battery_low: Option<bool>,
-    prev_storage_low: Option<bool>,
+    previous: Option<BatterySnapshot>,
 ) -> Result<(Vec<String>, i32)> {
     let mut dispatched = Vec::new();
     let mut matched_total = 0i32;
+
+    state.update_low_state(false);
+
+    let mut low_transition = None;
+    if let Some(previous) = previous {
+        if should_send_battery_low(
+            state.charging,
+            state.battery_status(),
+            state.level,
+            previous.charging,
+            previous.level,
+        ) {
+            state.sent_low = true;
+            low_transition = Some(ACTION_BATTERY_LOW);
+        } else if state.sent_low && state.level >= BATTERY_LOW_CLOSE_WARNING_LEVEL {
+            state.sent_low = false;
+            low_transition = Some(ACTION_BATTERY_OKAY);
+        }
+    }
 
     if !host.has_activity_manager() {
         state.sticky_published = false;
@@ -503,8 +588,8 @@ fn publish_state_and_transitions(
     matched_total += host.broadcast_intent(&battery_intent)?;
     dispatched.push(ACTION_BATTERY_CHANGED.to_string());
 
-    if let Some(was_charging) = prev_charging {
-        if state.charging != was_charging {
+    if let Some(previous) = previous {
+        if state.charging != previous.charging {
             let action = if state.charging {
                 ACTION_POWER_CONNECTED
             } else {
@@ -520,24 +605,17 @@ fn publish_state_and_transitions(
         }
     }
 
-    let now_low = state.battery_low();
-    if let Some(was_low) = prev_battery_low {
-        if now_low != was_low {
-            let action = if now_low {
-                ACTION_BATTERY_LOW
-            } else {
-                ACTION_BATTERY_OKAY
-            };
-            let intent = make_transition_intent(
-                action,
-                state.sequence,
-                FLAG_RECEIVER_REGISTERED_ONLY_BEFORE_BOOT,
-            );
-            matched_total += host.broadcast_intent(&intent)?;
-            dispatched.push(action.to_string());
-        }
+    if let Some(action) = low_transition {
+        let intent = make_transition_intent(
+            action,
+            state.sequence,
+            FLAG_RECEIVER_REGISTERED_ONLY_BEFORE_BOOT,
+        );
+        matched_total += host.broadcast_intent(&intent)?;
+        dispatched.push(action.to_string());
     }
 
+    let prev_storage_low = previous.map(|previous| previous.storage_low);
     if state.storage_low {
         if prev_storage_low != Some(true) {
             let low_intent = state.to_storage_low_intent();
@@ -744,6 +822,14 @@ impl Module for BatteryModule {
         if let Some(map) = config.to_json().as_object() {
             apply_fields(&mut initial, map)?;
         }
+        initial.low = next_battery_level_low(
+            false,
+            initial.charging,
+            initial.battery_status(),
+            initial.level,
+            false,
+        );
+        initial.sent_low = initial.low;
         let state = Arc::new(Mutex::new(initial));
         host.register_dynamic_named(
             BATTERY_PROPERTIES_SERVICE,
@@ -765,7 +851,7 @@ impl Module for BatteryModule {
         host.set_battery_state(Some(Arc::clone(&state)));
         {
             let mut guard = state_of(&state);
-            let _ = publish_state_and_transitions(host, &mut guard, None, None, None)?;
+            let _ = publish_state_and_transitions(host, &mut guard, None)?;
         }
         self.state = Some(state);
         self.profile = profile;
@@ -805,18 +891,11 @@ impl Module for BatteryModule {
                 };
                 let (snapshot, dispatched, matched_receivers) = {
                     let mut state = state_of(&shared);
-                    let prev_charging = state.charging;
-                    let prev_battery_low = state.battery_low();
-                    let prev_storage_low = state.storage_low;
+                    let previous = snapshot_of(&state);
                     apply_fields(&mut state, map)?;
                     state.sequence = state.sequence.saturating_add(1);
-                    let (dispatched, matched_receivers) = publish_state_and_transitions(
-                        host,
-                        &mut state,
-                        Some(prev_charging),
-                        Some(prev_battery_low),
-                        Some(prev_storage_low),
-                    )?;
+                    let (dispatched, matched_receivers) =
+                        publish_state_and_transitions(host, &mut state, Some(previous))?;
                     (state.to_json(), dispatched, matched_receivers)
                 };
                 let mut out = snapshot;
@@ -830,21 +909,16 @@ impl Module for BatteryModule {
                 ensure_empty_args("reset", args)?;
                 let (snapshot, dispatched, matched_receivers) = {
                     let mut state = state_of(&shared);
-                    let prev_charging = state.charging;
-                    let prev_battery_low = state.battery_low();
-                    let prev_storage_low = state.storage_low;
+                    let previous = snapshot_of(&state);
                     let next_seq = state.sequence.saturating_add(1);
                     *state = BatteryState {
                         sequence: next_seq,
+                        low: state.low,
+                        sent_low: state.sent_low,
                         ..BatteryState::default()
                     };
-                    let (dispatched, matched_receivers) = publish_state_and_transitions(
-                        host,
-                        &mut state,
-                        Some(prev_charging),
-                        Some(prev_battery_low),
-                        Some(prev_storage_low),
-                    )?;
+                    let (dispatched, matched_receivers) =
+                        publish_state_and_transitions(host, &mut state, Some(previous))?;
                     (state.to_json(), dispatched, matched_receivers)
                 };
                 let mut out = snapshot;
