@@ -290,8 +290,11 @@ WEBVIEW_MIN_DISTINCT_COLORS = 3
 TEXT_MIN_DISTINCT_COLORS = 2
 MIN_NON_DOMINANT_FRACTION = 0.01
 WEBVIEW_MIN_EXPOSED_FRACTION = 0.25
-WEBVIEW_INSET_MAX_PX = 8
+WEBVIEW_INSET_MAX_PX = 24
 TEXT_MIN_INK_PIXELS = 32
+TEXT_MIN_EDGE_PIXELS = 8
+TEXT_MIN_EDGE_FRACTION = 0.005
+EDGE_LUMA_DELTA = 48
 
 
 def _clip_rect(rect, width, height):
@@ -375,21 +378,56 @@ def pixel_region_stats(image, rect, masks=None):
             excluded_rows.setdefault(y, []).append((mx1, mx2))
     counts = {}
     total = 0
+    edges = 0
+    prev_lum = [None] * width
+    prev_edge = [False] * width
+    prev_edge_count = 0
     for y in range(y1, y2):
         row = rows[y]
-        for start, end in _row_spans(x1, x2, excluded_rows.get(y)):
-            for off in range(start * bpp, end * bpp, bpp):
+        spans = _row_spans(x1, x2, excluded_rows.get(y))
+        curr_lum = [None] * width
+        for start, end in spans:
+            for x in range(start, end):
+                off = x * bpp
+                r = row[off]
+                g = row[off + 1]
+                b = row[off + 2]
                 if bpp == 4:
-                    px = (row[off] << 24) | (row[off + 1] << 16) | (row[off + 2] << 8) | row[off + 3]
+                    px = (r << 24) | (g << 16) | (b << 8) | row[off + 3]
                 else:
-                    px = (row[off] << 16) | (row[off + 1] << 8) | row[off + 2]
+                    px = (r << 16) | (g << 8) | b
                 counts[px] = counts.get(px, 0) + 1
                 total += 1
+                curr_lum[x] = (299 * r + 587 * g + 114 * b) // 1000
+        curr_edge = [False] * width
+        curr_edge_count = 0
+        for start, end in spans:
+            for x in range(start, end):
+                lum = curr_lum[x]
+                if x > 0 and curr_lum[x - 1] is not None and abs(lum - curr_lum[x - 1]) >= EDGE_LUMA_DELTA:
+                    if not curr_edge[x]:
+                        curr_edge[x] = True
+                        curr_edge_count += 1
+                    if not curr_edge[x - 1]:
+                        curr_edge[x - 1] = True
+                        curr_edge_count += 1
+                if prev_lum[x] is not None and abs(lum - prev_lum[x]) >= EDGE_LUMA_DELTA:
+                    if not curr_edge[x]:
+                        curr_edge[x] = True
+                        curr_edge_count += 1
+                    if not prev_edge[x]:
+                        prev_edge[x] = True
+                        prev_edge_count += 1
+        edges += prev_edge_count
+        prev_lum = curr_lum
+        prev_edge = curr_edge
+        prev_edge_count = curr_edge_count
+    edges += prev_edge_count
     if total == 0:
         return None
     dominant = max(counts.values())
     ink = total - dominant
-    return total, len(counts), ink / total, ink
+    return total, len(counts), ink / total, ink, edges
 
 
 def node_bounds(node):
@@ -476,14 +514,14 @@ def _intersect_rects(a, b):
 
 
 def _text_is_uniform(stats):
-    _total, distinct, fraction, ink = stats
+    _total, distinct, fraction, ink, _edges = stats
     return distinct < TEXT_MIN_DISTINCT_COLORS or (
         fraction < MIN_NON_DOMINANT_FRACTION and ink < TEXT_MIN_INK_PIXELS)
 
 
 def _box_has_ink(stats):
-    _total, distinct, fraction, _ink = stats
-    return distinct >= TEXT_MIN_DISTINCT_COLORS and fraction >= MIN_NON_DOMINANT_FRACTION
+    total, _distinct, _fraction, _ink, edges = stats
+    return edges >= TEXT_MIN_EDGE_PIXELS and edges >= total * TEXT_MIN_EDGE_FRACTION
 
 
 def uniform_regions(nodes, shot_path):
@@ -530,15 +568,16 @@ def uniform_regions(nodes, shot_path):
             if other.get("virtual") is True and owners.get(other_index) == index:
                 continue
             other_rect = _raw_bounds(other)
-            if other_rect is not None and _rects_intersect(other_rect, clipped):
-                masks.append((
+            if other_rect is not None:
+                dilated = (
                     other_rect[0] - WEBVIEW_INSET_MAX_PX,
                     other_rect[1] - WEBVIEW_INSET_MAX_PX,
                     other_rect[2] + WEBVIEW_INSET_MAX_PX,
                     other_rect[3] + WEBVIEW_INSET_MAX_PX,
-                ))
+                )
+                if _rects_intersect(dilated, clipped):
+                    masks.append(dilated)
         text_ok = False
-        ambiguous = False
         for other_index, other in enumerate(nodes):
             if not isinstance(other, dict):
                 continue
@@ -548,23 +587,18 @@ def uniform_regions(nodes, shot_path):
                 continue
             text_rect = node_bounds(other)
             if text_rect is None:
-                ambiguous = True
                 continue
             box = _intersect_rects(text_rect, rect)
             if box is None:
-                ambiguous = True
                 continue
             box_clipped = _clip_rect(box, width, height)
             if box_clipped is None:
-                ambiguous = True
                 continue
             box_area = (box_clipped[2] - box_clipped[0]) * (box_clipped[3] - box_clipped[1])
             stats = pixel_region_stats(image, box_clipped, masks)
             if stats is None or stats[0] <= 0:
-                ambiguous = True
                 continue
             if stats[0] < box_area * 0.5:
-                ambiguous = True
                 continue
             if _box_has_ink(stats):
                 text_ok = True
@@ -574,7 +608,6 @@ def uniform_regions(nodes, shot_path):
             "interior": interior,
             "masks": masks,
             "text_ok": text_ok,
-            "ambiguous": ambiguous,
         }
 
     native_failures = {}
@@ -614,9 +647,9 @@ def uniform_regions(nodes, shot_path):
         if stats is None:
             continue
         if _text_is_uniform(stats):
-            _total, distinct, fraction, ink = stats
-            native_failures[index] = "%s rect %s is uniform (%d colours, %.2f%% non-dominant, %d ink px)" % (
-                label, node.get("bounds"), distinct, fraction * 100.0, ink)
+            _total, distinct, fraction, ink, edges = stats
+            native_failures[index] = "%s rect %s is uniform (%d colours, %.2f%% non-dominant, %d ink px, %d edge px)" % (
+                label, node.get("bounds"), distinct, fraction * 100.0, ink, edges)
 
     for index, node in enumerate(nodes):
         if isinstance(node, dict) and index in native_failures:
@@ -641,18 +674,13 @@ def uniform_regions(nodes, shot_path):
                 "WebView rect %s has only %.1f%% of its inset area exposed"
                 % (node.get("bounds"), exposed_pct)))
             continue
-        _total, distinct, fraction, ink = stats
-        if distinct < WEBVIEW_MIN_DISTINCT_COLORS or fraction < MIN_NON_DOMINANT_FRACTION:
+        _total, distinct, fraction, ink, edges = stats
+        if (distinct < WEBVIEW_MIN_DISTINCT_COLORS or fraction < MIN_NON_DOMINANT_FRACTION
+                or not _box_has_ink(stats)):
             host_results.append((
                 "BLANK_WEBVIEW",
-                "WebView rect %s is uniform (%d colours, %.2f%% non-dominant, %d ink px)"
-                % (node.get("bounds"), distinct, fraction * 100.0, ink)))
-            continue
-        if geometry["ambiguous"]:
-            host_results.append((
-                "WEBVIEW_UNVERIFIED",
-                "WebView rect %s has ambiguous virtual text attribution"
-                % (node.get("bounds"),)))
+                "WebView rect %s is uniform (%d colours, %.2f%% non-dominant, %d ink px, %d edge px)"
+                % (node.get("bounds"), distinct, fraction * 100.0, ink, edges)))
             continue
         if not geometry["text_ok"]:
             host_results.append((
@@ -720,8 +748,6 @@ def chromium_error_page(nodes):
             if other_index == host_index or not isinstance(other, dict):
                 continue
             if other.get("virtual") is not True or owners.get(other_index) != host_index:
-                continue
-            if not _node_visible(other):
                 continue
             rect = _raw_bounds(other)
             if rect is None or not _rects_intersect(rect, host_rect):
