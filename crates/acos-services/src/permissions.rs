@@ -704,6 +704,37 @@ impl PermissionStore {
         self.uid_grants = grants;
     }
 
+    /// Resolve the single package that owns `uid` in the published UID table.
+    #[must_use]
+    pub fn package_for_uid(&self, uid: u32) -> Option<String> {
+        let owner = i32::try_from(uid).ok()?;
+        let mut packages = self
+            .uid_grants
+            .iter()
+            .filter(|(entry_uid, _, _)| *entry_uid == owner)
+            .map(|(_, package, _)| package);
+        let first = packages.next()?.clone();
+        if packages.any(|package| package != &first) {
+            return None;
+        }
+        Some(first)
+    }
+
+    /// Resolve the single UID that owns `package` in the published UID table.
+    #[must_use]
+    pub fn uid_for_package(&self, package: &str) -> Option<u32> {
+        let mut uids = self
+            .uid_grants
+            .iter()
+            .filter(|(_, name, _)| name == package)
+            .map(|(uid, _, _)| *uid);
+        let first = uids.next()?;
+        if uids.any(|uid| uid != first) {
+            return None;
+        }
+        u32::try_from(first).ok()
+    }
+
     /// `IPermissionManager.checkUidPermission(int uid, String permission, int
     /// deviceId)`: the grant **for a uid**, which is the question
     /// `Context.checkCallingPermission`/`Context.checkPermission` ask through
