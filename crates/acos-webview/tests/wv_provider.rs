@@ -89,6 +89,23 @@ fn wait_for<F: FnMut() -> bool>(what: &str, timeout: Duration, mut f: F) {
     }
 }
 
+fn wait_event_where<F: Fn(&Value) -> bool>(
+    guest: &WireGuest,
+    timeout: Duration,
+    matches: F,
+) -> Option<Value> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(found) = guest.events().into_iter().find(|event| matches(event)) {
+            return Some(found);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn wait_eval_contains(guest: &WireGuest, view: i64, script: &str, needle: &str) {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut last = String::new();
@@ -391,6 +408,43 @@ fn popup_target_created_emits_new_window_and_adopts_or_closes() {
         .expect_err("closed target cannot be adopted");
     assert_eq!(closed["code"], "NO_VIEW", "{closed}");
 
+    let click_html = format!(
+        "<!doctype html><html><body style='margin:0'><button id=b style='position:fixed;left:0;top:0;width:300px;height:200px;font-size:32px' onclick=\"window.__w=window.open('{popup_url}');document.title=window.__w?'opened':'blocked'\">open</button></body></html>"
+    );
+    guest
+        .call(
+            "view.loadData",
+            json!({"view": 1, "mime": "text/html", "encoding": "utf8", "data": click_html}),
+        )
+        .expect("load click opener");
+    wait_for("popup click button ready", Duration::from_secs(5), || {
+        eval(&guest, "!!document.getElementById('b')") == "true"
+    });
+    guest
+        .call("input.tap", json!({"view": 1, "x": 200, "y": 150}))
+        .expect("tap popup opener");
+    let click_event = wait_event_where(&guest, Duration::from_secs(5), |event| {
+        event["event"] == json!("newWindow")
+            && event["view"] == json!(1)
+            && event["url"] == json!(popup_url)
+            && event["isUserGesture"] == json!(true)
+            && event["targetId"]
+                .as_str()
+                .is_some_and(|id| id != target && id != second_target)
+    })
+    .expect("newWindow for real click");
+    let click_target = click_event["targetId"]
+        .as_str()
+        .expect("click targetId")
+        .to_string();
+    guest
+        .call(
+            "view.create",
+            json!({"view": 4, "width": 900, "height": 420, "density": 2.625, "targetId": click_target}),
+        )
+        .expect("adopt real-click popup");
+    wait_eval_contains(&guest, 4, "document.body ? document.body.textContent : ''", "popup page");
+
     teardown(root, guest, g);
 }
 
@@ -407,6 +461,8 @@ fn support_multiple_windows_false_blocks_popups() {
     }
     let (root, g, guest) = setup("windows-off");
     let server = HttpServer::start();
+    let blocked_url = server.url("/one");
+    let allowed_url = server.url("/popup");
     let reply = guest
         .call(
             "view.settings",
@@ -414,19 +470,78 @@ fn support_multiple_windows_false_blocks_popups() {
         )
         .expect("settings");
     assert_eq!(reply["rejected"], json!([]), "{reply}");
+    let blocked_html = format!(
+        "<!doctype html><html><body style='margin:0'><button id=b style='position:fixed;left:0;top:0;width:300px;height:200px' onclick=\"window.__b=window.open('{blocked_url}');document.title=window.__b?'opened':'blocked'\">blocked</button></body></html>"
+    );
     guest
         .call(
             "view.loadData",
-            json!({"view": 1, "mime": "text/html", "encoding": "utf8", "data": "<html><body>host</body></html>"}),
+            json!({"view": 1, "mime": "text/html", "encoding": "utf8", "data": blocked_html}),
         )
-        .expect("load host");
-    let opened = eval(&guest, &format!("String(window.open('{}'))", server.url("/popup")));
-    assert_eq!(opened, "null");
-    std::thread::sleep(Duration::from_millis(400));
+        .expect("load blocked host");
+    wait_for("blocked control ready", Duration::from_secs(5), || {
+        eval(&guest, "!!document.getElementById('b')") == "true"
+    });
+    guest
+        .call("input.tap", json!({"view": 1, "x": 200, "y": 150}))
+        .expect("tap blocked opener");
+    wait_eval_contains(&guest, 1, "document.title", "blocked");
+
+    guest
+        .call(
+            "view.create",
+            json!({"view": 2, "width": 900, "height": 420, "density": 2.625}),
+        )
+        .expect("create allowed view");
+    let reply = guest
+        .call(
+            "view.settings",
+            json!({"view": 2, "settings": {"supportMultipleWindows": true, "javascriptEnabled": true}}),
+        )
+        .expect("enable allowed windows");
+    assert_eq!(reply["rejected"], json!([]), "{reply}");
+    let allowed_html = format!(
+        "<!doctype html><html><body style='margin:0'><button id=b style='position:fixed;left:0;top:0;width:300px;height:200px' onclick=\"window.__b=window.open('{allowed_url}');document.title=window.__b?'opened':'blocked'\">allowed</button></body></html>"
+    );
+    guest
+        .call(
+            "view.loadData",
+            json!({"view": 2, "mime": "text/html", "encoding": "utf8", "data": allowed_html}),
+        )
+        .expect("load allowed host");
+    wait_for("allowed control ready", Duration::from_secs(5), || {
+        eval_view(&guest, 2, "!!document.getElementById('b')") == "true"
+    });
+    guest
+        .call("input.tap", json!({"view": 2, "x": 200, "y": 150}))
+        .expect("tap allowed opener");
+    let event = guest
+        .wait_event("newWindow", Duration::from_secs(5))
+        .expect("newWindow for allowed real click");
+    assert_eq!(event["view"], json!(2), "{event}");
+    assert_eq!(event["url"], json!(allowed_url), "{event}");
+    assert_eq!(event["isUserGesture"], json!(true), "{event}");
+
+    for path in ["/two", "/history-b"] {
+        let barrier_url = server.url(path);
+        guest
+            .call("view.loadUrl", json!({"view": 1, "url": barrier_url}))
+            .expect("blocked view pump barrier load");
+        wait_event_where(&guest, Duration::from_secs(5), |event| {
+            event["event"] == json!("navigation.finished")
+                && event["view"] == json!(1)
+                && event["url"] == json!(barrier_url)
+        })
+        .expect("blocked view pump barrier");
+    }
+    let blocked_windows: Vec<_> = guest
+        .events()
+        .into_iter()
+        .filter(|e| e["event"] == json!("newWindow") && e["view"] == json!(1))
+        .collect();
     assert!(
-        guest.events().iter().all(|e| e["event"] != json!("newWindow")),
-        "flag off must not emit newWindow: {:?}",
-        guest.events()
+        blocked_windows.is_empty(),
+        "flag off must not emit newWindow: {blocked_windows:?}"
     );
     teardown(root, guest, g);
 }
