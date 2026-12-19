@@ -1787,6 +1787,190 @@ impl ServiceHost {
     /// arm only *records* and *queues*: the reply the guest sees is the activity
     /// manager's own (a `bindService` boolean), and the app-side work is a
     /// delivery to the process that must perform it.
+    fn handle_synthetic_gms_bind(
+        &mut self,
+        method: &acos_aidl::MethodInfo,
+        args: &[crate::value::Value],
+    ) -> Result<Option<bool>> {
+        let Some(parcel) = args
+            .get(2)
+            .and_then(crate::value::Value::as_parcelable)
+        else {
+            return Ok(None);
+        };
+        let mut intent = crate::ams::IntentFacts::from_parcelable(parcel);
+        if intent.component.is_none() && intent.mime_type.is_none() {
+            intent.mime_type = args
+                .get(3)
+                .and_then(crate::value::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+        let Some(state) = self.atms() else {
+            return Ok(None);
+        };
+        let Some(resolved) = ({
+            let state = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.ams.manifests.find_service(&intent)
+        }) else {
+            return Ok(None);
+        };
+        if resolved.package != crate::modules::gms::SYNTHETIC_PACKAGE
+            || resolved.class != crate::modules::gms::FCM_SERVICE
+        {
+            return Ok(None);
+        }
+        let connection = args
+            .get(4)
+            .and_then(crate::value::Value::as_binder)
+            .map(|b| b.0)
+            .unwrap_or(0);
+        if connection == 0 {
+            return Err(ServiceError::BadRequest {
+                interface: "android.app.IActivityManager".into(),
+                method: method.name.clone(),
+                detail: "a null IServiceConnection cannot be bound".into(),
+            });
+        }
+        let manifest_uid = {
+            let state = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let manifests = &state.ams.manifests;
+            if !manifests.synthetic_packages.contains(crate::modules::gms::SYNTHETIC_PACKAGE) {
+                None
+            } else {
+                manifests
+                    .package(crate::modules::gms::SYNTHETIC_PACKAGE)
+                    .and_then(|record| {
+                        let service = record.services.iter().any(|component| {
+                            component.class == crate::modules::gms::FCM_SERVICE
+                                && component.filters.iter().any(|filter| {
+                                    filter.actions.iter().any(|action| {
+                                        action == crate::modules::gms::ACTION_C2DM_REGISTER
+                                    })
+                                })
+                        });
+                        (record.package == crate::modules::gms::SYNTHETIC_PACKAGE
+                            && record.package == resolved.package
+                            && service
+                            && record.uid > 0)
+                            .then_some(record.uid)
+                    })
+            }
+        };
+        let Some(manifest_uid) = manifest_uid else {
+            return Ok(Some(false));
+        };
+        let live_synthetic = self
+            .pms_state()
+            .map(|pms| {
+                let state = pms
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(record) = state.lookup(Some(crate::modules::gms::SYNTHETIC_PACKAGE))
+                else {
+                    return false;
+                };
+                let mappings = state
+                    .uid_packages
+                    .iter()
+                    .filter(|(_, name)| name == crate::modules::gms::SYNTHETIC_PACKAGE)
+                    .count();
+                mappings == 1
+                    && state.uid_packages.iter().any(|(uid, name)| {
+                        *uid == manifest_uid
+                            && name == crate::modules::gms::SYNTHETIC_PACKAGE
+                    })
+                    && record.app.uid == manifest_uid
+                    && record.app.package_name == crate::modules::gms::SYNTHETIC_PACKAGE
+                    && record.package.package_name == crate::modules::gms::SYNTHETIC_PACKAGE
+                    && record.package.signatures.is_empty()
+                    && record.package.signature_scheme == 0
+                    && record.apk_path.as_os_str().is_empty()
+                    && record.services.iter().any(|service| {
+                        service.name == crate::modules::gms::FCM_SERVICE
+                            && service.package_name == crate::modules::gms::SYNTHETIC_PACKAGE
+                            && service.enabled
+                            && service.exported
+                    })
+            })
+            .unwrap_or(false);
+        if !live_synthetic {
+            return Ok(Some(false));
+        }
+        let Some(node) = self.binder_for_descriptor(crate::modules::gms::MESSENGER_DESCRIPTOR) else {
+            return Ok(Some(false));
+        };
+        let auto_create = args
+            .get(5)
+            .and_then(crate::value::Value::as_long)
+            .unwrap_or(0)
+            & crate::service_bind::BIND_AUTO_CREATE
+            != 0;
+        let (deliveries, newly_held) = {
+            let mut state = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let was_held = state.ams.host_services.holds_connection(connection);
+            let deliveries = state.ams.host_services.bind_host_owned(
+                &resolved,
+                connection,
+                &intent,
+                auto_create,
+                node.0,
+            )?;
+            let now_held = state.ams.host_services.holds_connection(connection);
+            (deliveries, !was_held && now_held)
+        };
+        if newly_held {
+            self.retain_binder(BinderId(connection));
+        }
+        self.deliveries.extend(deliveries);
+        Ok(Some(true))
+    }
+
+    fn handle_synthetic_gms_unbind(
+        &mut self,
+        args: &[crate::value::Value],
+        reply: &mut Vec<crate::value::Value>,
+    ) {
+        let connection = args
+            .first()
+            .and_then(crate::value::Value::as_binder)
+            .map(|b| b.0)
+            .unwrap_or(0);
+        if connection == 0 {
+            return;
+        }
+        let Some(state) = self.atms() else {
+            return;
+        };
+        let (released, still_held) = {
+            let mut state = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let released = state.ams.host_services.release_host_owned(connection);
+            let still_held = state.ams.host_services.holds_connection(connection);
+            (released, still_held)
+        };
+        if !released {
+            return;
+        }
+        self.deliveries
+            .retain(|delivery| delivery.target.0 != connection);
+        if !still_held {
+            self.release_binder(BinderId(connection));
+        }
+        if let Some(first) = reply.first_mut() {
+            *first = crate::value::Value::Bool(true);
+        } else {
+            reply.push(crate::value::Value::Bool(true));
+        }
+    }
+
     fn host_service_hook(&mut self, method: &str, args: &[crate::value::Value]) {
         match method {
             "bindService" | "bindServiceInstance" => {
@@ -2088,15 +2272,44 @@ impl ServiceHost {
             }
         }
         if !self.host_side_services {
+            let Some(state) = self.atms() else {
+                return;
+            };
+            let (host_owned, released) = {
+                let mut state = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let host_owned =
+                    state.ams.host_services.release_host_owned_client_died(tag);
+                let released: Vec<u64> = host_owned
+                    .iter()
+                    .copied()
+                    .filter(|connection| {
+                        !state.ams.host_services.holds_connection(*connection)
+                    })
+                    .collect();
+                (host_owned, released)
+            };
+            if !host_owned.is_empty() {
+                self.deliveries.retain(|delivery| {
+                    !host_owned
+                        .iter()
+                        .any(|connection| BinderId(*connection) == delivery.target)
+                });
+            }
+            for connection in released {
+                self.release_binder(BinderId(connection));
+            }
             return;
         }
         let Some(state) = self.ams_state() else {
             return;
         };
-        let (deliveries, released, effects, retired) = {
+        let (host_owned, deliveries, released, effects, retired) = {
             let mut state = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let host_owned = state.ams.host_services.release_host_owned_client_died(tag);
             state.ams.host_services.starts_process_died(tag);
             state.ams.drop_binds_of_client(tag);
             let died = match state.ams.host_services.process_died(tag) {
@@ -2106,8 +2319,23 @@ impl ServiceHost {
             state.ams.drop_stopped_started_services();
             let effects = state.ams.host_services.starts.take_effects();
             let retired = state.ams.host_services.take_retired_tokens();
-            (died.0, died.1, effects, retired)
+            let mut released = died.1;
+            released.extend(host_owned.iter().copied());
+            released.sort_unstable();
+            released.dedup();
+            let released: Vec<u64> = released
+                .into_iter()
+                .filter(|connection| !state.ams.host_services.holds_connection(*connection))
+                .collect();
+            (host_owned, died.0, released, effects, retired)
         };
+        if !host_owned.is_empty() {
+            self.deliveries.retain(|delivery| {
+                !host_owned
+                    .iter()
+                    .any(|connection| BinderId(*connection) == delivery.target)
+            });
+        }
         for token in retired {
             self.drop_dynamic_node(BinderId(token));
         }
@@ -3277,6 +3505,35 @@ impl ServiceHost {
         removed_pms || removed_atms
     }
 
+    /// Drop host-owned synthetic bind records, queued callbacks and connection refs.
+    pub fn clear_host_owned_binds_for(&mut self, package: &str) {
+        let Some(state) = self.atms() else {
+            return;
+        };
+        let (removed, released) = {
+            let mut state = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let removed = state.ams.host_services.clear_host_owned(package);
+            let released: Vec<u64> = removed
+                .iter()
+                .copied()
+                .filter(|connection| !state.ams.host_services.holds_connection(*connection))
+                .collect();
+            (removed, released)
+        };
+        if !removed.is_empty() {
+            self.deliveries.retain(|delivery| {
+                !removed
+                    .iter()
+                    .any(|connection| BinderId(*connection) == delivery.target)
+            });
+        }
+        for connection in released {
+            self.release_binder(BinderId(connection));
+        }
+    }
+
     /// Remove a hot-detached extra system package from both PMS and ATMS
     /// (`ManifestDb`).
     pub fn remove_extra_package(&mut self, package: &str) -> bool {
@@ -3887,6 +4144,31 @@ impl ServiceHost {
         };
         let args_summary = trace::summary_args(&args);
 
+        if descriptor == "android.app.IActivityManager"
+            && matches!(method.name.as_str(), "bindService" | "bindServiceInstance")
+        {
+            if let Some(bound) = self.handle_synthetic_gms_bind(method, &args)? {
+                let result = crate::value::Value::Int(i32::from(bound));
+                if !oneway {
+                    reply.reset();
+                    write_no_exception(reply);
+                    codec::write_reply(
+                        reply,
+                        &method.reply,
+                        std::slice::from_ref(&result),
+                        &descriptor,
+                        &method.name,
+                    )?;
+                }
+                return Ok(CallInfo {
+                    interface: descriptor,
+                    method: method.name.clone(),
+                    args: args_summary,
+                    reply: format!("synthetic gms bind {bound}"),
+                });
+            }
+        }
+
         let object = self.ensure_for_binder(binder, &descriptor)?;
         let mut call = object.call(&descriptor, method, &args)?;
         // The reference model is the same on both dispatch paths: a handler
@@ -3903,6 +4185,9 @@ impl ServiceHost {
         }
         for id in released.drain(..) {
             self.release_binder(id);
+        }
+        if descriptor == "android.app.IActivityManager" && method.name == "unbindService" {
+            self.handle_synthetic_gms_unbind(&args, &mut call.reply);
         }
 
         // MODA11Y2: two system services are wired here rather than inside a

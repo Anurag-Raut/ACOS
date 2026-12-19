@@ -8,7 +8,7 @@
 use serde_json::{json, Value};
 
 use crate::error::{Result, ServiceError};
-use crate::host::ServiceHost;
+use crate::host::{CallResult, ServiceHost, ServiceObject};
 use crate::module::{
     AttachMode, Budget, ControlOp, Module, ModuleConfig, ModuleManifest, ModuleReport, Profile,
     SecurityClass,
@@ -19,6 +19,7 @@ pub const SYNTHETIC_PACKAGE: &str = "com.google.android.gms";
 pub const SEND_PERMISSION: &str = "com.google.android.c2dm.permission.SEND";
 pub const ACTION_C2DM_RECEIVE: &str = "com.google.android.c2dm.intent.RECEIVE";
 pub const ACTION_C2DM_REGISTER: &str = "com.google.android.c2dm.intent.REGISTER";
+pub const MESSENGER_DESCRIPTOR: &str = "android.os.IMessenger";
 pub const FCM_SERVICE: &str = "com.google.android.gms.fcm.AcosFcmService";
 pub const GMS_VERSION_CODE: i32 = 230_000_000;
 pub const GMS_VERSION_NAME: &str = "23.0.0";
@@ -206,6 +207,34 @@ fn ensure_empty_args(op: &str, args: &Value) -> Result<()> {
     }
 }
 
+struct GmsMessengerNode;
+
+impl ServiceObject for GmsMessengerNode {
+    fn call(
+        &mut self,
+        interface: &str,
+        method: &acos_aidl::MethodInfo,
+        _args: &[crate::value::Value],
+    ) -> Result<CallResult> {
+        Err(ServiceError::UnsupportedAndroidApi {
+            interface: interface.to_string(),
+            code: method.code,
+            method: method.name.clone(),
+        })
+    }
+
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        code: u32,
+        _data: &mut acos_parcel::Parcel,
+        _reply: &mut acos_parcel::Parcel,
+    ) -> Result<bool> {
+        let _ = (interface, code);
+        Ok(false)
+    }
+}
+
 /// The optional synthetic GMS module.
 pub struct GmsModule {
     profile: Profile,
@@ -292,10 +321,12 @@ impl Module for GmsModule {
         let uid = match host.install_synthetic_package(&manifest) {
             Ok(uid) => uid,
             Err(error) => {
+                host.clear_host_owned_binds_for(SYNTHETIC_PACKAGE);
                 self.reset();
                 return Err(error);
             }
         };
+        host.register_dynamic(MESSENGER_DESCRIPTOR, Box::new(GmsMessengerNode));
         self.profile = profile;
         self.token = token;
         self.synthetic_uid = Some(uid);
@@ -306,6 +337,7 @@ impl Module for GmsModule {
     }
 
     fn detach(&mut self, host: &mut ServiceHost) -> Result<()> {
+        host.clear_host_owned_binds_for(SYNTHETIC_PACKAGE);
         if let Some(uid) = self.synthetic_uid.take() {
             let _ = host.remove_synthetic_package(SYNTHETIC_PACKAGE, uid);
         }

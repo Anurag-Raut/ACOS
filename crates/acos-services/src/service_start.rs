@@ -754,6 +754,7 @@ impl HostServices {
                     app_thread: 0,
                     bind_seq: 0,
                     intent_filter: BoundIntentFilter::default(),
+                    host_owned: false,
                 }
             }
         };
