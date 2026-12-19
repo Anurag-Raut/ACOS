@@ -161,7 +161,7 @@ impl HttpServer {
                                 "text/html",
                                 "<!doctype html><html><body><h1>page two</h1></body></html>".to_string(),
                             )
-                        } else if path == "/history-a" {
+                        } else if path.starts_with("/history-a") {
                             (
                                 "text/html",
                                 "<!doctype html><html><head><title>History A</title></head><body><h1>history a</h1></body></html>".to_string(),

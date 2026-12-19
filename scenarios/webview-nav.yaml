@@ -5,7 +5,8 @@ description: >-
   asset page, a second asset page whose inline script changes the route and
   title during load, an explicit same-document fragment, and a genuine missing
   asset error. Assert one finish for each real completion with the final route
-  and title, no error for the fragment, and the attempted URL on the error.
+  and title, no error for the fragment, and the stock failed-load order: one
+  error, then one finish, both carrying the attempted URL.
 app: fixtures/build/apps/webview-probe.apk
 engine: native-preferred
 fallback: report-and-escalate
@@ -53,7 +54,11 @@ steps:
       timeout_ms: 20000
   - assert_text:
       selector: {id: status}
-      text: {contains: "nav summary finishes=3 errors=1"}
+      text: {contains: "nav finish#4 url=file:///android_asset/nav-missing.html"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "nav summary finishes=4 errors=1"}
       timeout_ms: 20000
   - assert_text:
       selector: {id: status}
