@@ -67,6 +67,11 @@ impl OrderedReply {
             let _ = tx.send(outcome);
         }
     }
+
+    /// Take a reply for the pump, which owns settlement through `NavState`.
+    pub fn take_outcome(self) -> Result<Value, CdpError> {
+        self.outcome
+    }
 }
 
 /// Per-CDP-session event queue (flattened sessions get their own queue;
@@ -467,6 +472,11 @@ impl CdpClient {
         })
     }
 
+    /// Reserve a command id before the caller registers its navigation waiter.
+    pub fn reserve_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::SeqCst)
+    }
+
     /// Send a navigation command whose reply is ordered with protocol events
     /// in the session queue. A fence is queued before the command is written so
     /// events already queued stay before it.
@@ -479,7 +489,22 @@ impl CdpClient {
         if self.is_dead() {
             return Err(CdpError::PipeClosed);
         }
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let id = self.reserve_id();
+        self.send_ordered_with_id(id, method, params, session)
+    }
+
+    /// Send an ordered navigation command with an id reserved before waiter
+    /// registration, so a fast reply cannot arrive before the caller owns it.
+    pub fn send_ordered_with_id(
+        &self,
+        id: u64,
+        method: &str,
+        params: Value,
+        session: Option<&str>,
+    ) -> Result<PendingOrderedReply, CdpError> {
+        if self.is_dead() {
+            return Err(CdpError::PipeClosed);
+        }
         let reply = register_ordered(&self.pending, &self.queues, id, method, session);
         let mut msg = json!({"id": id, "method": method, "params": params});
         if let Some(s) = session {
