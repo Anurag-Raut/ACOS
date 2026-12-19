@@ -6,7 +6,7 @@
 //! per WebView (ADR-0031 item 3). The broker never exposes a target id, a
 //! session id, a pid or a port to the guest; those live only here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -312,10 +312,21 @@ pub enum ViewMiss {
 }
 
 /// One browser context = one ACOS session's WebViews.
+#[derive(Clone)]
+pub struct PopupState {
+    pub session: String,
+    pub opener: String,
+    pub url: String,
+    pub settings: Option<crate::view::EngineSettings>,
+    pub preinitialized: bool,
+}
+
 pub struct Session {
     pub id: String,
     pub context_id: String,
     pub views: Mutex<HashMap<i64, Arc<View>>>,
+    pub popups: Mutex<HashMap<String, PopupState>>,
+    pub cancelled_targets: Mutex<VecDeque<String>>,
     pub generation: u64,
     /// The broker generation in which the engine restarted under this session
     /// (0: never). Set by [`Session::drop_views`], read by [`Session::miss`].
@@ -326,6 +337,24 @@ pub struct Session {
 impl Session {
     pub fn view(&self, id: i64) -> Option<Arc<View>> {
         self.views.lock().expect("views").get(&id).cloned()
+    }
+
+    pub fn mark_target_cancelled(&self, target_id: &str) {
+        let mut q = self.cancelled_targets.lock().expect("cancelled targets");
+        if !q.iter().any(|id| id == target_id) {
+            q.push_back(target_id.to_string());
+            while q.len() > 64 {
+                q.pop_front();
+            }
+        }
+    }
+
+    pub fn is_target_cancelled(&self, target_id: &str) -> bool {
+        self.cancelled_targets
+            .lock()
+            .expect("cancelled targets")
+            .iter()
+            .any(|id| id == target_id)
     }
 
     /// A view id that is not in the map: which of the two facts is it?
@@ -383,10 +412,422 @@ impl Session {
     }
 }
 
+fn spawn_root_router(
+    browser: Arc<Browser>,
+    sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
+) {
+    std::thread::Builder::new()
+        .name("wv-root-events".into())
+        .spawn(move || {
+            let _ = browser.cdp.call(
+                "Target.setDiscoverTargets",
+                json!({"discover": true}),
+                None,
+                browser.call_timeout,
+            );
+            let _ = browser.cdp.call(
+                "Target.setAutoAttach",
+                json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}),
+                None,
+                browser.call_timeout,
+            );
+            loop {
+            if !browser.alive() {
+                break;
+            }
+            let queue = browser.cdp.queue("");
+            let Some(ev) = queue.wait_for(|_| true, Duration::from_millis(200)) else {
+                continue;
+            };
+            let method = ev.get("method").and_then(Value::as_str).unwrap_or("");
+            let p = ev.get("params").cloned().unwrap_or(Value::Null);
+            match method {
+                "Target.attachedToTarget" => {
+                    if p["waitingForDebugger"].as_bool() != Some(true) {
+                        continue;
+                    }
+                    let child_session = p["sessionId"].as_str().unwrap_or("");
+                    let info = &p["targetInfo"];
+                    let target_id = info["targetId"].as_str().unwrap_or("");
+                    if child_session.is_empty() || target_id.is_empty() {
+                        continue;
+                    }
+                    if info["type"].as_str() != Some("page") {
+                        let _ = browser.cdp.call(
+                            "Runtime.runIfWaitingForDebugger",
+                            json!({}),
+                            Some(child_session),
+                            Duration::from_secs(5),
+                        );
+                        let _ = browser.cdp.call(
+                            "Target.detachFromTarget",
+                            json!({"sessionId": child_session}),
+                            None,
+                            Duration::from_secs(5),
+                        );
+                        continue;
+                    }
+                    let opener = info["openerId"].as_str().unwrap_or("");
+                    if opener.is_empty() {
+                        let _ = browser.cdp.call(
+                            "Runtime.runIfWaitingForDebugger",
+                            json!({}),
+                            Some(child_session),
+                            Duration::from_secs(5),
+                        );
+                        let _ = browser.cdp.call(
+                            "Target.detachFromTarget",
+                            json!({"sessionId": child_session}),
+                            None,
+                            Duration::from_secs(5),
+                        );
+                        continue;
+                    }
+                    let already_adopted = {
+                        let guard = sessions.lock().expect("sessions");
+                        guard.values().any(|session| {
+                            session
+                                .views
+                                .lock()
+                                .expect("views")
+                                .values()
+                                .any(|view| view.target_id == target_id)
+                        })
+                    };
+                    if already_adopted {
+                        let _ = browser.cdp.call(
+                            "Target.detachFromTarget",
+                            json!({"sessionId": child_session}),
+                            None,
+                            Duration::from_secs(5),
+                        );
+                        continue;
+                    }
+                    let action = {
+                        let guard = sessions.lock().expect("sessions");
+                        let mut found = None;
+                        for session in guard.values() {
+                            let views = session.views.lock().expect("views");
+                            if let Some(view) = views.values().find(|v| v.target_id == opener) {
+                                found = Some((Arc::clone(session), Arc::clone(view)));
+                                break;
+                            }
+                        }
+                        found
+                    };
+                    let Some((session, view)) = action else {
+                        let _ = browser.cdp.call(
+                            "Target.closeTarget",
+                            json!({"targetId": target_id}),
+                            None,
+                            Duration::from_secs(5),
+                        );
+                        continue;
+                    };
+                    if view.support_multiple_windows() {
+                        let settings = match view.arm_popup_paused(child_session) {
+                            Ok(settings) => settings,
+                            Err(_) => {
+                                let _ = browser.cdp.call(
+                                    "Runtime.runIfWaitingForDebugger",
+                                    json!({}),
+                                    Some(child_session),
+                                    Duration::from_secs(5),
+                                );
+                                let _ = browser.cdp.call(
+                                    "Target.closeTarget",
+                                    json!({"targetId": target_id}),
+                                    None,
+                                    Duration::from_secs(5),
+                                );
+                                continue;
+                            }
+                        };
+                        let popup_url = info["url"].as_str().unwrap_or("").to_string();
+                        let _ = browser.cdp.call(
+                            "Runtime.runIfWaitingForDebugger",
+                            json!({}),
+                            Some(child_session),
+                            Duration::from_secs(5),
+                        );
+                        let mut popups = session.popups.lock().expect("popups");
+                        if !popups.contains_key(target_id) {
+                            popups.insert(
+                                target_id.to_string(),
+                                PopupState {
+                                    session: child_session.to_string(),
+                                    opener: view.target_id.clone(),
+                                    url: popup_url.clone(),
+                                    settings: Some(settings),
+                                    preinitialized: true,
+                                },
+                            );
+                            view.events.push(json!({
+                                "method": "__acos_popup__",
+                                "params": {
+                                    "targetId": target_id,
+                                    "opener": view.target_id,
+                                    "url": popup_url
+                                }
+                            }));
+                        }
+                    } else {
+                        let _ = view.arm_popup_paused(child_session);
+                        let _ = browser.cdp.call(
+                            "Runtime.runIfWaitingForDebugger",
+                            json!({}),
+                            Some(child_session),
+                            Duration::from_secs(5),
+                        );
+                        let _ = browser.cdp.call(
+                            "Target.closeTarget",
+                            json!({"targetId": target_id}),
+                            None,
+                            Duration::from_secs(5),
+                        );
+                    }
+                }
+                "Target.targetDestroyed" => {
+                    if let Some(target_id) = p["targetId"].as_str() {
+                        let guard = sessions.lock().expect("sessions");
+                        for session in guard.values() {
+                            session.mark_target_cancelled(target_id);
+                            let popup = session
+                                .popups
+                                .lock()
+                                .expect("popups")
+                                .remove(target_id);
+                            let views: Vec<Arc<View>> = session
+                                .views
+                                .lock()
+                                .map(|v| v.values().cloned().collect())
+                                .unwrap_or_default();
+                            for view in views {
+                                if popup
+                                    .as_ref()
+                                    .is_none_or(|popup| popup.opener == view.target_id)
+                                {
+                                    view.cancel_popup(target_id);
+                                }
+                            }
+                        }
+                    }
+                }
+                "Browser.downloadWillBegin" => {
+                    let frame_id = p["frameId"].as_str().unwrap_or("");
+                    let target_view = {
+                        let guard = sessions.lock().expect("sessions");
+                        let mut found = None;
+                        'search: for session in guard.values() {
+                            let views = session.views.lock().expect("views");
+                            for view in views.values() {
+                                if view.owns_frame(frame_id) {
+                                    found = Some(Arc::clone(view));
+                                    break 'search;
+                                }
+                            }
+                        }
+                        found
+                    };
+                    if let Some(view) = target_view {
+                        view.events.push(json!({
+                            "method": "__acos_download__",
+                            "params": {
+                                "url": p["url"].clone(),
+                                "suggestedFilename": p["suggestedFilename"].clone(),
+                                "guid": p["guid"].clone()
+                            }
+                        }));
+                    }
+                }
+                _ => {}
+            }
+            }
+        })
+        .ok();
+}
+
 struct Inner {
     browser: Option<Arc<Browser>>,
     generation: u64,
     last_activity: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EvictionFailure {
+    pub target_id: String,
+    pub attempts: u32,
+    pub error: String,
+}
+
+fn retry_close_target<F>(target_id: &str, attempts: u32, delay: Duration, mut close: F) -> Result<u32>
+where
+    F: FnMut(&str) -> Result<()>,
+{
+    let mut last = None;
+    for attempt in 1..=attempts.max(1) {
+        match close(target_id) {
+            Ok(()) => return Ok(attempt),
+            Err(e) => {
+                if e.is_target_loss() || matches!(e, Error::Cdp(crate::cdp::CdpError::PipeClosed)) {
+                    return Ok(attempt);
+                }
+                last = Some(e);
+                if attempt < attempts.max(1) && !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| Error::proto(code::INTERNAL, "close attempts exhausted")))
+}
+
+fn record_eviction_failure(
+    failures: &Arc<Mutex<VecDeque<EvictionFailure>>>,
+    target_id: String,
+    attempts: u32,
+    error: String,
+) {
+    let mut guard = failures.lock().expect("eviction failures");
+    guard.retain(|failure| failure.target_id != target_id);
+    guard.push_back(EvictionFailure {
+        target_id,
+        attempts,
+        error,
+    });
+    while guard.len() > 16 {
+        guard.pop_front();
+    }
+}
+
+fn handle_eviction_result(
+    target_id: String,
+    attempts: u32,
+    result: Result<u32>,
+    failures: &Arc<Mutex<VecDeque<EvictionFailure>>>,
+) {
+    match result {
+        Ok(_) => {
+            failures
+                .lock()
+                .expect("eviction failures")
+                .retain(|failure| failure.target_id != target_id);
+        }
+        Err(e) => {
+            eprintln!(
+                "acos-webview: eviction close failed target={target_id} after {attempts} attempts: {e}"
+            );
+            record_eviction_failure(failures, target_id, attempts, e.to_string());
+        }
+    }
+}
+
+type EvictionSpawner = Arc<
+    dyn Fn(Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>>
+        + Send
+        + Sync,
+>;
+
+const MAX_EVICTION_WORKERS: usize = 4;
+
+struct EvictionJob {
+    target_id: String,
+    attempts: u32,
+    delay: Duration,
+    close: Box<dyn FnMut(&str) -> Result<()> + Send>,
+}
+
+#[derive(Default)]
+struct EvictionPoolState {
+    active: usize,
+    queue: VecDeque<EvictionJob>,
+}
+
+/// Bounds concurrent eviction workers to 4; overflow jobs wait in a FIFO queue.
+struct EvictionPool {
+    state: Mutex<EvictionPoolState>,
+    spawner: EvictionSpawner,
+}
+
+impl EvictionPool {
+    fn new() -> Arc<Self> {
+        Self::with_spawner(Arc::new(|run| {
+            std::thread::Builder::new().name("wv-evict".into()).spawn(run)
+        }))
+    }
+
+    fn with_spawner(spawner: EvictionSpawner) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(EvictionPoolState::default()),
+            spawner,
+        })
+    }
+
+    fn submit(
+        self: &Arc<Self>,
+        job: EvictionJob,
+        failures: &Arc<Mutex<VecDeque<EvictionFailure>>>,
+    ) {
+        self.state.lock().expect("eviction pool").queue.push_back(job);
+        self.spawn_ready(failures);
+    }
+
+    fn spawn_ready(
+        self: &Arc<Self>,
+        failures: &Arc<Mutex<VecDeque<EvictionFailure>>>,
+    ) {
+        loop {
+            let (job, target_id) = {
+                let mut state = self.state.lock().expect("eviction pool");
+                if state.active >= MAX_EVICTION_WORKERS || state.queue.is_empty() {
+                    return;
+                }
+                let job = state.queue.pop_front().expect("queued eviction");
+                let target_id = job.target_id.clone();
+                state.active += 1;
+                (job, target_id)
+            };
+            let pool = Arc::clone(self);
+            let worker_failures = Arc::clone(failures);
+            let run: Box<dyn FnOnce() + Send> = Box::new(move || {
+                let mut job = job;
+                loop {
+                    let EvictionJob {
+                        target_id,
+                        attempts,
+                        delay,
+                        mut close,
+                    } = job;
+                    let result = retry_close_target(&target_id, attempts, delay, |target| {
+                        close(target)
+                    });
+                    handle_eviction_result(target_id, attempts, result, &worker_failures);
+                    let next = {
+                        let mut state = pool.state.lock().expect("eviction pool");
+                        if let Some(next) = state.queue.pop_front() {
+                            Some(next)
+                        } else {
+                            state.active -= 1;
+                            None
+                        }
+                    };
+                    match next {
+                        Some(next) => job = next,
+                        None => return,
+                    }
+                }
+            });
+            if let Err(e) = (self.spawner)(run) {
+                self.state.lock().expect("eviction pool").active -= 1;
+                record_eviction_failure(
+                    failures,
+                    target_id,
+                    0,
+                    format!("spawn eviction worker: {e}"),
+                );
+            }
+        }
+    }
 }
 
 /// What the watcher thread should broadcast after a tick.
@@ -402,10 +843,12 @@ pub enum Tick {
 pub struct Broker {
     cfg: BrokerConfig,
     inner: Mutex<Inner>,
-    sessions: Mutex<HashMap<String, Arc<Session>>>,
+    sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
     restarts: AtomicU32,
     open_views: AtomicUsize,
     stop: AtomicBool,
+    eviction_failures: Arc<Mutex<VecDeque<EvictionFailure>>>,
+    eviction_pool: Arc<EvictionPool>,
 }
 
 impl Broker {
@@ -417,10 +860,12 @@ impl Broker {
                 generation: 0,
                 last_activity: Instant::now(),
             }),
-            sessions: Mutex::new(HashMap::new()),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
             restarts: AtomicU32::new(0),
             open_views: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
+            eviction_failures: Arc::new(Mutex::new(VecDeque::new())),
+            eviction_pool: EvictionPool::new(),
         })
     }
 
@@ -485,6 +930,8 @@ impl Broker {
         inner.generation = gen;
         inner.browser = Some(Arc::clone(&browser));
         inner.last_activity = Instant::now();
+        drop(inner);
+        spawn_root_router(Arc::clone(&browser), Arc::clone(&self.sessions));
         Ok(browser)
     }
 
@@ -558,8 +1005,11 @@ impl Broker {
         }
         inner.generation += 1;
         let gen = inner.generation;
-        inner.browser = Some(Browser::spawn(&self.cfg, gen)?);
+        let browser = Browser::spawn(&self.cfg, gen)?;
+        inner.browser = Some(Arc::clone(&browser));
         inner.last_activity = Instant::now();
+        drop(inner);
+        spawn_root_router(browser, Arc::clone(&self.sessions));
         Ok(gen)
     }
 
@@ -581,10 +1031,22 @@ impl Broker {
             return Ok(Arc::clone(s));
         }
         let context_id = browser.create_context()?;
+        let _ = browser.cdp.call(
+            "Browser.setDownloadBehavior",
+            json!({
+                "behavior": "deny",
+                "browserContextId": context_id,
+                "eventsEnabled": true
+            }),
+            None,
+            browser.call_timeout,
+        );
         let session = Arc::new(Session {
             id: id.to_string(),
             context_id,
             views: Mutex::new(HashMap::new()),
+            popups: Mutex::new(HashMap::new()),
+            cancelled_targets: Mutex::new(VecDeque::new()),
             generation: browser.generation,
             restarted_generation: AtomicU64::new(0),
             created: Instant::now(),
@@ -625,7 +1087,6 @@ impl Broker {
         session: &Arc<Session>,
         id: i64,
         viewport: Viewport,
-        url: &str,
     ) -> Result<Arc<View>> {
         let browser = self.browser()?;
         if browser.generation != session.generation {
@@ -641,12 +1102,351 @@ impl Broker {
                 format!("host view limit reached ({})", self.cfg.max_views),
             ));
         }
-        let view = View::create(Arc::clone(&browser), &session.context_id, id, viewport, url)?;
+        let view = View::create(Arc::clone(&browser), &session.context_id, id, viewport)?;
         session.insert(Arc::clone(&view))?;
         self.open_views.fetch_add(1, Ordering::SeqCst);
         self.sync_gate_views(&browser);
         self.touch();
         Ok(view)
+    }
+
+    pub fn create_view_from_target(
+        &self,
+        session: &Arc<Session>,
+        id: i64,
+        viewport: Viewport,
+        target_id: &str,
+    ) -> Result<(Arc<View>, bool)> {
+        let browser = self.browser()?;
+        if browser.generation != session.generation {
+            return Err(Error::proto(
+                code::NO_VIEW,
+                "the engine restarted; the session's context is gone and the provider must \
+                 re-create its views",
+            ));
+        }
+        let pending = session
+            .popups
+            .lock()
+            .expect("popups")
+            .remove(target_id)
+            .ok_or_else(|| {
+                Error::proto(
+                    code::NO_VIEW,
+                    format!("no pending window target {target_id}"),
+                )
+            })?;
+        let opener = session
+            .views
+            .lock()
+            .expect("views")
+            .values()
+            .find(|view| view.target_id == pending.opener)
+            .cloned();
+        let is_cancelled = |session: &Session, opener: Option<&Arc<View>>| {
+            session.is_target_cancelled(target_id)
+                || opener.is_some_and(|view| view.is_popup_cancelled(target_id))
+        };
+        if is_cancelled(session, opener.as_ref()) {
+            return Err(Error::proto(
+                code::NO_VIEW,
+                format!("window target {target_id} was closed before adoption"),
+            ));
+        }
+        let restore_popup = |pending: PopupState| {
+            session
+                .popups
+                .lock()
+                .expect("popups")
+                .insert(target_id.to_string(), pending);
+        };
+        let existing = session.view(id).is_some();
+        if !existing && self.open_views() >= self.cfg.max_views {
+            restore_popup(pending);
+            return Err(Error::proto(
+                code::INTERNAL,
+                format!("host view limit reached ({})", self.cfg.max_views),
+            ));
+        }
+        let child_session = if pending.session.is_empty() {
+            let attached = match browser.cdp.call(
+                "Target.attachToTarget",
+                json!({"targetId": target_id, "flatten": true}),
+                None,
+                browser.call_timeout,
+            ) {
+                Ok(attached) => attached,
+                Err(e) => {
+                    let e: Error = e.into();
+                    if is_cancelled(session, opener.as_ref()) || e.is_target_loss() {
+                        return Err(Error::proto(
+                            code::NO_VIEW,
+                            format!("window target {target_id} was closed before adoption"),
+                        ));
+                    }
+                    restore_popup(pending);
+                    return Err(e);
+                }
+            };
+            match attached["sessionId"].as_str() {
+                Some(session_id) => session_id.to_string(),
+                None => {
+                    restore_popup(pending);
+                    return Err(Error::proto(code::INTERNAL, "attachToTarget: no sessionId"));
+                }
+            }
+        } else {
+            pending.session.clone()
+        };
+        let opened_url = opener
+            .as_ref()
+            .and_then(|view| view.take_popup_opened_url(target_id));
+        let deferred = pending.preinitialized && !pending.session.is_empty();
+        let deferred_url = if deferred {
+            let queue = browser.cdp.queue(&child_session);
+            let is_document_pause = |ev: &Value| {
+                ev.get("method").and_then(Value::as_str) == Some("Fetch.requestPaused")
+                    && ev.pointer("/params/resourceType").and_then(Value::as_str)
+                        == Some("Document")
+            };
+            let blank_popup = match opened_url.as_deref() {
+                Some(url) => url.is_empty() || url == "about:blank",
+                None => pending.url == "about:blank",
+            };
+            let paused = match queue.wait_for(is_document_pause, Duration::ZERO) {
+                Some(ev) => Some(ev),
+                None if blank_popup => None,
+                None => {
+                    eprintln!("acos-webview: adoption waiting target={target_id}");
+                    let deadline = Instant::now() + Duration::from_millis(1000);
+                    loop {
+                        if is_cancelled(session, opener.as_ref()) {
+                            break None;
+                        }
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            break None;
+                        }
+                        let step = left.min(Duration::from_millis(25));
+                        if let Some(ev) = queue.wait_for(is_document_pause, step) {
+                            break Some(ev);
+                        }
+                    }
+                }
+            };
+            if is_cancelled(session, opener.as_ref()) {
+                return Err(Error::proto(
+                    code::NO_VIEW,
+                    format!("window target {target_id} was closed during adoption"),
+                ));
+            }
+            paused.and_then(|ev| {
+                let request_id = ev.pointer("/params/requestId")?.as_str()?.to_string();
+                let url = ev.pointer("/params/request/url")?.as_str()?.to_string();
+                let _ = browser.cdp.call(
+                    "Fetch.fulfillRequest",
+                    json!({
+                        "requestId": request_id,
+                        "responseCode": 302,
+                        "responseHeaders": [{"name": "Location", "value": "about:blank"}],
+                        "body": "",
+                    }),
+                    Some(&child_session),
+                    Duration::from_secs(5),
+                );
+                Some(url)
+            })
+        } else {
+            None
+        };
+        if is_cancelled(session, opener.as_ref()) {
+            return Err(Error::proto(
+                code::NO_VIEW,
+                format!("window target {target_id} was closed during adoption"),
+            ));
+        }
+        let view = if deferred {
+            Arc::new(View::create_from_target_deferred(
+                Arc::clone(&browser),
+                &session.context_id,
+                id,
+                viewport,
+                target_id,
+                &child_session,
+                pending.settings.clone(),
+                deferred_url,
+            ))
+        } else {
+            match View::create_from_target(
+                Arc::clone(&browser),
+                &session.context_id,
+                id,
+                viewport,
+                target_id,
+                &child_session,
+                pending.settings.clone(),
+            ) {
+                Ok(view) => view,
+                Err(e) => {
+                    let _ = browser.cdp.call(
+                        "Target.detachFromTarget",
+                        json!({"sessionId": child_session}),
+                        None,
+                        Duration::from_secs(5),
+                    );
+                    if is_cancelled(session, opener.as_ref()) || e.is_target_loss() {
+                        return Err(Error::proto(
+                            code::NO_VIEW,
+                            format!("window target {target_id} was closed during adoption"),
+                        ));
+                    }
+                    restore_popup(pending);
+                    return Err(e);
+                }
+            }
+        };
+        if is_cancelled(session, opener.as_ref()) {
+            view.close();
+            return Err(Error::proto(
+                code::NO_VIEW,
+                format!("window target {target_id} was closed during adoption"),
+            ));
+        }
+        let old = session
+            .views
+            .lock()
+            .expect("views")
+            .insert(id, Arc::clone(&view));
+        let replaced = old.is_some();
+        if let Some(old) = old {
+            old.close();
+        }
+        if !replaced {
+            self.open_views.fetch_add(1, Ordering::SeqCst);
+        }
+        if is_cancelled(session, opener.as_ref()) {
+            let _ = self.destroy_view(session, id);
+            return Err(Error::proto(
+                code::NO_VIEW,
+                format!("window target {target_id} was closed during adoption"),
+            ));
+        }
+        if !deferred {
+            let _ = browser.cdp.call(
+                "Runtime.runIfWaitingForDebugger",
+                json!({}),
+                Some(&child_session),
+                Duration::from_secs(5),
+            );
+        }
+        self.sync_gate_views(&browser);
+        self.touch();
+        Ok((view, deferred))
+    }
+
+    pub fn target_exists(&self, target_id: &str) -> Option<bool> {
+        let browser = self.browser().ok()?;
+        match browser.cdp.call(
+            "Target.getTargetInfo",
+            json!({"targetId": target_id}),
+            None,
+            browser.call_timeout,
+        ) {
+            Ok(_) => Some(true),
+            Err(e) => {
+                let e: Error = e.into();
+                if e.is_target_loss() {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    pub fn popup_document_url(&self, session: &Session, target_id: &str) -> Option<String> {
+        let child = session
+            .popups
+            .lock()
+            .expect("popups")
+            .get(target_id)?
+            .session
+            .clone();
+        let browser = self.browser().ok()?;
+        let event = browser.cdp.queue(&child).peek(|event| {
+            event.get("method").and_then(Value::as_str) == Some("Fetch.requestPaused")
+                && event.pointer("/params/resourceType").and_then(Value::as_str) == Some("Document")
+        })?;
+        event
+            .pointer("/params/request/url")
+            .and_then(Value::as_str)
+            .filter(|url| !url.is_empty())
+            .map(str::to_string)
+    }
+
+    pub fn close_target(&self, target_id: &str) -> Result<()> {
+        let browser = self.browser()?;
+        browser.cdp.call(
+            "Target.closeTarget",
+            json!({"targetId": target_id}),
+            None,
+            Duration::from_secs(10),
+        )?;
+        Ok(())
+    }
+
+    fn live_browser(&self) -> Option<Arc<Browser>> {
+        let inner = self.inner.lock().expect("broker");
+        inner
+            .browser
+            .as_ref()
+            .filter(|browser| browser.alive())
+            .map(Arc::clone)
+    }
+
+    fn close_target_without_spawn(&self, target_id: &str) -> Result<()> {
+        let Some(browser) = self.live_browser() else {
+            return Ok(());
+        };
+        match browser.cdp.call(
+            "Target.closeTarget",
+            json!({"targetId": target_id}),
+            None,
+            Duration::from_secs(10),
+        ) {
+            Ok(_) => Ok(()),
+            Err(crate::cdp::CdpError::PipeClosed) => Ok(()),
+            Err(e) => Err(Error::from(e)),
+        }
+    }
+
+    pub fn evict_popup(self: &Arc<Self>, session: &Session, opener: &View, target_id: &str) {
+        session.popups.lock().expect("popups").remove(target_id);
+        opener.cancel_popup(target_id);
+        let broker = Arc::downgrade(self);
+        let target = target_id.to_string();
+        let failures = Arc::clone(&self.eviction_failures);
+        self.eviction_pool.submit(
+            EvictionJob {
+                target_id: target_id.to_string(),
+                attempts: 3,
+                delay: Duration::from_millis(150),
+                close: Box::new(move |_| match broker.upgrade() {
+                    Some(broker) => broker.close_target_without_spawn(&target),
+                    None => Ok(()),
+                }),
+            },
+            &failures,
+        );
+    }
+
+    pub fn eviction_failures(&self) -> Vec<EvictionFailure> {
+        self.eviction_failures
+            .lock()
+            .expect("eviction failures")
+            .iter()
+            .cloned()
+            .collect()
     }
 
     pub fn destroy_view(&self, session: &Arc<Session>, id: i64) -> Result<()> {
@@ -705,6 +1505,7 @@ impl Broker {
             "openViews": self.open_views(),
             "idleShutdownInMs": idle_left,
             "frames": frames,
+            "evictionFailures": self.eviction_failures(),
             "engine": browser.as_ref().map(|(v, up, pid)| json!({
                 "pid": pid,
                 "product": v.product,
@@ -777,6 +1578,8 @@ mod tests {
             id: "wv".to_string(),
             context_id: "ctx".to_string(),
             views: Mutex::new(HashMap::new()),
+            popups: Mutex::new(HashMap::new()),
+            cancelled_targets: Mutex::new(VecDeque::new()),
             generation,
             restarted_generation: AtomicU64::new(0),
             created: Instant::now(),
@@ -842,4 +1645,243 @@ mod tests {
         live.drop_views();
         assert!(matches!(live.miss(1), ViewMiss::EngineRestarted { .. }));
     }
+
+    #[test]
+    fn eviction_close_retries_and_reports_failed_targets() {
+        let calls = std::cell::Cell::new(0u32);
+        let ok = retry_close_target("t1", 3, Duration::ZERO, |_| {
+            calls.set(calls.get() + 1);
+            if calls.get() < 2 {
+                Err(Error::proto(code::INTERNAL, "close failed"))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(ok.expect("second attempt succeeds"), 2);
+
+        let calls = std::cell::Cell::new(0u32);
+        let failed = retry_close_target("t2", 3, Duration::ZERO, |_| {
+            calls.set(calls.get() + 1);
+            Err(Error::proto(code::INTERNAL, "close failed"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(calls.get(), 3);
+
+        let calls = std::cell::Cell::new(0u32);
+        let gone = retry_close_target("t3", 3, Duration::ZERO, |_| {
+            calls.set(calls.get() + 1);
+            Err(Error::Cdp(crate::cdp::CdpError::Remote {
+                method: "Target.closeTarget".to_string(),
+                message: "No target with given id".to_string(),
+            }))
+        });
+        assert_eq!(gone.expect("closed target counts as closed"), 1);
+        assert_eq!(calls.get(), 1);
+
+        let calls = std::cell::Cell::new(0u32);
+        let pipe = retry_close_target("t4", 3, Duration::ZERO, |_| {
+            calls.set(calls.get() + 1);
+            Err(Error::Cdp(crate::cdp::CdpError::PipeClosed))
+        });
+        assert_eq!(pipe.expect("closed pipe counts as closed"), 1);
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn eviction_close_does_not_spawn_an_engine() {
+        let root = std::env::temp_dir().join(format!("acos-wv-evict-{}", std::process::id()));
+        let cfg = BrokerConfig::new(EngineCache::new(&root));
+        let broker = Broker::new(cfg);
+        broker
+            .close_target_without_spawn("missing-target")
+            .expect("a down engine has no target to close");
+        assert!(broker.live_browser().is_none());
+        assert_eq!(broker.restarts(), 0);
+        assert!(broker
+            .inner
+            .lock()
+            .expect("broker")
+            .browser
+            .is_none());
+        let failures = Arc::new(Mutex::new(VecDeque::new()));
+        let pool = EvictionPool::new();
+        let done = Arc::new(AtomicBool::new(false));
+        let worker_broker = Arc::clone(&broker);
+        let done_worker = Arc::clone(&done);
+        pool.submit(
+            EvictionJob {
+                target_id: "missing-target".to_string(),
+                attempts: 3,
+                delay: Duration::ZERO,
+                close: Box::new(move |target| {
+                    let result = worker_broker.close_target_without_spawn(target);
+                    done_worker.store(true, Ordering::SeqCst);
+                    result
+                }),
+            },
+            &failures,
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !done.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(done.load(Ordering::SeqCst));
+        assert_eq!(broker.restarts(), 0);
+        assert!(broker.inner.lock().expect("broker").browser.is_none());
+        assert!(failures.lock().expect("failures").is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn eviction_worker_is_off_pump_and_retains_failures() {
+        let failures = Arc::new(Mutex::new(VecDeque::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let calls_thread = Arc::clone(&calls);
+        let pool = EvictionPool::new();
+        let started = Instant::now();
+        pool.submit(
+            EvictionJob {
+                target_id: "t9".to_string(),
+                attempts: 3,
+                delay: Duration::ZERO,
+                close: Box::new(move |_| {
+                    calls_thread.fetch_add(1, Ordering::SeqCst);
+                    let _ = release_rx.lock().expect("release").recv();
+                    Err(Error::proto(code::INTERNAL, "close failed"))
+                }),
+            },
+            &failures,
+        );
+        assert!(started.elapsed() < Duration::from_millis(100));
+        for _ in 0..3 {
+            release_tx.send(()).expect("release worker");
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while failures.lock().expect("failures").is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let recorded = failures.lock().expect("failures").clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].target_id, "t9");
+        assert_eq!(recorded[0].attempts, 3);
+        assert!(recorded[0].error.contains("close failed"));
+    }
+
+    #[test]
+    fn eviction_spawn_failure_records_zero_attempts() {
+        let failures = Arc::new(Mutex::new(VecDeque::new()));
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let spawn_counter = Arc::clone(&spawns);
+        let spawner: EvictionSpawner = Arc::new(move |run| {
+            if spawn_counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "no worker",
+                ));
+            }
+            std::thread::Builder::new()
+                .name("wv-evict-test".into())
+                .spawn(run)
+        });
+        let pool = EvictionPool::with_spawner(spawner);
+        pool.submit(
+            EvictionJob {
+                target_id: "t1".to_string(),
+                attempts: 3,
+                delay: Duration::ZERO,
+                close: Box::new(|_| Ok(())),
+            },
+            &failures,
+        );
+        let recorded = failures.lock().expect("failures").clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].target_id, "t1");
+        assert_eq!(recorded[0].attempts, 0);
+        assert!(recorded[0].error.contains("spawn eviction worker"));
+        let drained = Arc::new(AtomicBool::new(false));
+        let drained_worker = Arc::clone(&drained);
+        pool.submit(
+            EvictionJob {
+                target_id: "t2".to_string(),
+                attempts: 1,
+                delay: Duration::ZERO,
+                close: Box::new(move |_| {
+                    drained_worker.store(true, Ordering::SeqCst);
+                    Ok(())
+                }),
+            },
+            &failures,
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !drained.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(drained.load(Ordering::SeqCst));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pool.state.lock().expect("eviction pool").active != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(pool.state.lock().expect("eviction pool").active, 0);
+        let recorded = failures.lock().expect("failures").clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].target_id, "t1");
+    }
+
+    #[test]
+    fn eviction_pool_bounds_concurrent_workers_and_drains_queue() {
+        let pool = EvictionPool::new();
+        let failures = Arc::new(Mutex::new(VecDeque::new()));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        for i in 0..8 {
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            let done = Arc::clone(&done);
+            let rx = Arc::clone(&release_rx);
+            pool.submit(
+                EvictionJob {
+                    target_id: format!("t{i}"),
+                    attempts: 1,
+                    delay: Duration::ZERO,
+                    close: Box::new(move |_| {
+                        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        let _ = rx.lock().expect("release").recv();
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        done.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    }),
+                },
+                &failures,
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while active.load(Ordering::SeqCst) < MAX_EVICTION_WORKERS && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(active.load(Ordering::SeqCst), MAX_EVICTION_WORKERS);
+        assert!(peak.load(Ordering::SeqCst) <= MAX_EVICTION_WORKERS);
+        for _ in 0..8 {
+            release_tx.send(()).expect("release");
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while done.load(Ordering::SeqCst) < 8 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(done.load(Ordering::SeqCst), 8);
+        assert_eq!(peak.load(Ordering::SeqCst), MAX_EVICTION_WORKERS);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while active.load(Ordering::SeqCst) != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert!(failures.lock().expect("failures").is_empty());
+    }
+
 }

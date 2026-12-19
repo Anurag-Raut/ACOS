@@ -4,7 +4,18 @@ package android.webkit;
 // COMPILE-TIME ONLY: the image's boot classpath supplies the real class at
 // runtime, so this source is never dexed into the provider APK.
 public interface WebViewFactoryProvider {
-    public interface Statics {}
+    public interface Statics {
+    java.lang.String findAddress(java.lang.String p0);
+    java.lang.String getDefaultUserAgent(android.content.Context p0);
+    void freeMemoryForTests();
+    void setWebContentsDebuggingEnabled(boolean p0);
+    void clearClientCertPreferences(java.lang.Runnable p0);
+    void enableSlowWholeDocumentDraw();
+    android.net.Uri[] parseFileChooserResult(int p0, android.content.Intent p1);
+    void initSafeBrowsing(android.content.Context p0, android.webkit.ValueCallback p1);
+    void setSafeBrowsingWhitelist(java.util.List p0, android.webkit.ValueCallback p1);
+    android.net.Uri getSafeBrowsingPrivacyPolicyUrl();
+    }
     android.webkit.PacProcessor createPacProcessor();
     android.webkit.WebViewProvider createWebView(android.webkit.WebView p0, android.webkit.WebView.PrivateAccess p1);
     android.webkit.CookieManager getCookieManager();

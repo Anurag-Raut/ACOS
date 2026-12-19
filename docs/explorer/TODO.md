@@ -3,7 +3,7 @@
 `docs/explorer/explorer.html` is ONE hand-maintained, self-contained offline file (zero external CDNs/scripts, no generator, no build step, no server).
 Structure: header comment, `<style>`, 3-pane Obsidian-style Architecture Explorer markup, `<script type="application/json" id="app-data">` (DATA), and one `<script>` containing the `<canvas>` 2D hierarchical Tree + optional Force graph engine, flow animator, and reading-pane renderer. Opens directly via `file://`.
 
-## Current Snapshot (ACOS `v0.9.0`)
+## Current Snapshot (ACOS `v0.9.1`)
 - **Zero file/crate/symbol bloat:** Keeps lightweight, non-drillable `repo_refs` (`Where it lives in code`) only as quiet monospace pointers inside Component/Concept notes and Flow stages — no raw `.rs` file trees or symbol dumps.
 - **3-level conceptual hierarchy (`Tree` default, `Force` optional):**
   - `L0 · System`: 8 active Domains across 4 labeled architectural layers (`Layer 1 · Entry & Contract` → `Layer 2 · Prepare & Verify` → `Layer 3 · Session & Guest` → `Layer 4 · OS Bridge & Host-Shared`) with optional `Flat Components`, `Show Frozen (Rust VM)`, and `Show Deferred` toggles in `⚙`.

@@ -3,7 +3,7 @@
 ACOS runs real Android apps on Google's real ART (API 34, x86_64) inside an
 unprivileged `bwrap` sandbox and reports what actually happened: a launch ladder,
 a live UI tree, frames, logs, and an evidence-backed verdict. Agents are the
-only users. This file is the complete operating guide; the MCP tool
+only users. This is the full operating guide; the MCP tool
 `acos_help` returns a short skeleton of it, `acos_help {"topic": ...}` one
 section and `acos_help {"topic": "all"}` writes `guide_path`.
 
@@ -34,8 +34,8 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> ver
 3. `acos_launch {"apk": ...}` — boot it (**absolute** paths only), read
    `reached_stage`; the first non-ok rung carries the blocker. The launch reply
    is compact (`tree_path` = full tree). Idle sessions expire after 600 s.
-4. `acos_observe_tree` — visible text/desc nodes with `id`/`bounds`/`clickable`;
-   long lists page with `cursor`.
+4. `acos_observe_tree` — text/desc and interactive nodes with
+   `id`/`bounds`/`clickable`; long lists page with `cursor`.
 5. `acos_tap` / `acos_text` / `acos_key` / `acos_swipe` — then re-observe.
 6. `acos_logs` — the app's own words; `launched`/`stage_reached` included.
 7. `acos_verify {"apk","scenario"}` — the verdict and its artifacts are the
@@ -48,7 +48,7 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> ver
 
 `acos_help {"topic": "<name>"}` returns one section; `"all"` names `guide_path`.
 
-* `overview` — this page: the three rules, the loop in ten lines, the topic list.
+* `overview` — this page: the rules, the loop, the topic list.
 * `mcp` — every MCP tool: arguments, an example call, what it returns.
 * `workflow` — the loop step by step, plus screenshot / type / find / prove-a-
   flow recipes.
@@ -59,7 +59,7 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> ver
 * `all` — the complete guide in one reply (largest; ask for a section when you
   can).
 
-Call `acos_help {"topic": "workflow"}` next if you are about to run an app.
+Call `acos_help {"topic": "workflow"}` next before running an app.
 
 <!-- /topic:overview -->
 
@@ -212,9 +212,19 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> fil
    `native_lib_check.warnings` names it statically. Do not retry the same APK
    with a longer timeout; it is the packaging.
 4. **Observe before acting.** `acos_observe_tree` returns nodes with
-   `resource_id`, `text`, `content_desc`, `class`, `bounds`,
-   `clickable/enabled/focused/scrollable`. Use those bounds and ids for the
-   next step. `max_nodes` caps the visible compact nodes after filtering (so
+   `resource_id`, `text`, `content_desc`, `class`, `bounds`, `virtual`,
+   `webview`, `clickable/enabled/focused/scrollable`. `virtual: true` marks a
+   node from a WebView's page (`AccessibilityNodeProvider` virtual node), not an
+   Android View; Android `View` nodes omit `virtual`. `webview: true` marks the
+   Android View hosting a WebView (including subclasses); other nodes omit it.
+   Interactive nodes (`clickable`,
+   `long_clickable`, `scrollable`) stay in the compact tree even with no text
+   of their own; an unlabeled clickable or long-clickable container takes the
+   label of its first labelled descendant whose bounds it contains and that
+   label does not appear twice. A purely scrollable container never takes a
+   descendant label, so list headers stay visible, and absorbing a label never
+   drops that node's visible child rows. Use those bounds
+   and ids for the next step. `max_nodes` caps the visible compact nodes after filtering (so
    `max_nodes: 1` returns the first visible node, never zero because of
    structural wrappers); `tree.complete` is `false` and `tree.truncated_by` is
    `"max_nodes"` when the cap omitted visible nodes, or `"guest"` when the guest
@@ -960,7 +970,7 @@ unsupported-property status `-22` (so `BatteryManager` returns `MIN_VALUE`),
 `batterystats` is a tombstone, and AOSP's no-battery sticky
 `ACTION_BATTERY_CHANGED` is published with `present=false` (status/health
 unknown, level 0, scale 100, plugged 0, voltage/temp 0, empty technology,
-`seq=1`). Example:
+the six stock zero extras, `seq=1`). Example:
 `acos_service_ctl {"module": "system.battery", "op": "set", "args": {"charging": true, "level": 80}}`.
 
 **Constraint labels, `force` honesty, and backoff bookkeeping.**
@@ -1866,11 +1876,24 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   (`BatteryManager.getIntProperty`/`getLongProperty` return `MIN_VALUE`),
   AOSP's no-battery sticky `ACTION_BATTERY_CHANGED` is published with
   `present=false` (health/status unknown, level 0, scale 100, plugged 0,
-  voltage/temp 0, empty technology, sequence 1), and `batterystats` is a
-  tombstone. WebView zoom:
+  voltage/temp 0, empty technology, the six stock zero extras, sequence 1), and
+  `batterystats` is a tombstone. WebView zoom:
   `setSupportZoom`/`setBuiltInZoomControls` are honoured via CDP page-scale
-  pinch; `setDisplayZoomControls(true)` is refused with
-  `UnsupportedOperationException` (no on-screen zoom controls).
+  pinch clamped to the page's `minimum-scale`/`maximum-scale` and
+  `user-scalable=no`. `setBuiltInZoomControls` and `setDisplayZoomControls` store
+  their values and never throw, like stock. The effective state
+  `builtInZoomControls && displayZoomControls` is refused with a synchronous
+  `UnsupportedOperationException` from the page-load entry points
+  (`WebView.loadUrl`, `loadData`, `loadDataWithBaseURL`, `reload`) and from
+  `goBack`/`goForward`, so the stock/React Native sequence
+  `setBuiltInZoomControls(true); setDisplayZoomControls(false)` before a load works
+  (including when layout runs between the setters), and a caller's `try/catch`
+  around the load sees the refusal. `setDisplayZoomControls(true)` with built-in
+  controls off is accepted (nothing can show); changing settings to the conflicting
+  state on an already-loaded WebView is not refused until the next load or
+  `goBack`/`goForward`, and in-page link navigation does not re-check the conflict
+  (it stays unhonoured until a guarded entry point). The broker's raw-wire default
+  is `displayZoomControls=true`.
   A `real` module's declared system APK missing from
   the host refuses launch with `SYSTEM_APK_MISSING` naming the module, package,
   file and staging command. A module at `stub`/`scripted` is a documented
@@ -1931,16 +1954,30 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   | `setStandardFontFamily`, `setFixedFontFamily`, `setSansSerifFontFamily`, `setSerifFontFamily`, `setCursiveFontFamily`, `setFantasyFontFamily` | any string, once per WebView | `Page.setFontFamilies` (CDP permits one call per target; a later different value is rejected, the same value is accepted) |
   | `setDefaultFontSize`, `setDefaultFixedFontSize` | clamped 1..72 | `Page.setFontSizes` |
   | `setDomStorageEnabled` | any bool | per-view `Page.addScriptToEvaluateOnNewDocument` (`runImmediately: true`) overriding `localStorage`/`sessionStorage` getters to `null`; re-enabling removes the script (takes effect on the next navigation) |
+  | `setSupportMultipleWindows` | any bool | provider `setSupportMultipleWindows(true)`: `window.open` / `target=_blank` reaches `WebChromeClient.onCreateWindow(view, isDialog, isUserGesture, resultMsg)` with a `WebViewTransport`; returning `false`, setting no WebView, or adopting a target the opener already destroyed closes the popup target (`NO_VIEW`, handled as a cancelled adoption that resets the child without throwing into the app), setting a live WebView adopts it. The broker auto-attaches popup targets and resumes them with `Fetch.enable` armed from the opener's file policy; concrete popups pause at their first Document request, so a closed popup never loads its URL and a file/content popup cannot read the Host filesystem. A blank/`about:blank` popup is not held before the guest decides, so inline content written into it by the opener can run before `onCreateWindow` returns; avoid relying on a closed blank popup never executing inline script. A popup pairs with a `window.open` only from the same opener target within the 500 ms window; when more than one target or open is eligible, the gesture is withheld for every member and an ambiguous blank popup carries no URL. An expired or cancelled blank popup clears its claim immediately, while a concrete target's URL claim is guarded for the window. When the popup's paused Document URL is already known, the broker supplies it for the `newWindow` event before the provider decides. An adopted popup applies the child WebView's `view.create` settings (user agent, JavaScript, and `javascriptInterfaces`) once on the server before starting its first navigation (the provider does not replay them); a target lost anywhere in adoption is a cancelled adoption (`NO_VIEW` resets the child without throwing into the app), while validation errors keep `BAD_REQUEST`/`UNSUPPORTED` even if cleanup destroys the target. The paused Document request is redirected to `about:blank` and re-navigated, so a form POST body and its `Referer` are not replayed on that first navigation. Evicting the oldest popup clears it from the opener pump and closes its target on a worker with retries; failed closes are retained and reported in `engineStatus.evictionFailures`. With the stock default `setSupportMultipleWindows(false)`, the provider closes the paused target, runs `WebViewClient.shouldOverrideUrlLoading`, and calls `loadUrl` in the same WebView; `onCreateWindow` is never called. Raw wire `view.settings {supportMultipleWindows:false}` instead installs `POPUP_BLOCK_SOURCE` (restored on `true`), closes popup targets, and emits no `newWindow`. Non-gesture popups are closed without navigation or callback (`setJavaScriptCanOpenWindowsAutomatically(true)` stays refused). |
+  | `setMixedContentMode` | `ALWAYS_ALLOW` (0), `NEVER_ALLOW` (1), `COMPATIBILITY_MODE` (2) | default is `NEVER_ALLOW` (matching stock target >= 21). `0` allows insecure subresources; `1` blocks every insecure subresource of an `https`/`wss` document in the Fetch intercept; `2` blocks active mixed content (everything except `Image`/`Media`). Blocking follows the requesting frame's URL (tracked per frame from `frameNavigated`), including an `https` iframe inside an `http` page; `http(s)` subframe `Document` requests are paused while a restricting document is present (top-level navigation is never a mixed-content subresource). Loopback `http` pages (`localhost`, `127.0.0.0/8`, `::1`) are not restricting documents, matching Chromium, so they load insecure subresources |
+  | `setAllowFileAccess` | any bool | default `false` for every app regardless of its `targetSdkVersion`; stock defaults to `true` when the app targets API 29 (Q) or below and `false` for API 30+ (R+). With `true`, ACOS serves regular files only under the app's own `getDataDir()` (the files and cache directories are derived from it) through the provider intercept with the right MIME type and status 200: the provider opens the path once with `Os.open` using `O_NONBLOCK` before `fstat`, validates the opened descriptor's `/proc/self/fd` real path and regular-file status, and reads from that same descriptor; paths with `..` or NUL, symlink/canonical escapes and a symlink swapped after canonicalisation are denied, and the trusted root is recomputed from the app's mutable data-directory path, so a guest that replaces its own package directory with a symlink can redirect reads only to files it could already read (no Host or cross-Session escape). It refuses with `net::ERR_ACCESS_DENIED` (the same error as `false`): `getExternalFilesDir()`/`getExternalCacheDir()`, `getObbDir()`, shared/external storage (`/sdcard`, `/storage`, `/mnt/...`) and every other path outside the app data directory — stock with `allowFileAccess=true` serves any file the app can read. `false` denies all non-asset `file://` (including `file://localhost/...`); `file:///android_asset/` is always served, while `file:///android_res/` is not implemented and is refused honestly with `ERR_ACCESS_DENIED`. Files are read whole without a size cap or `Range` support (a large file can hit the wire/frame limit). An optional initial `url` on `view.create` is navigated after the view's settings and interception policy are installed, so it follows the same `file://` policy and is never loaded directly by the engine target creation. The broker enforces `file://` per view, fails closed on any non-fulfill file answer, and has no global `--allow-file-access-from-files` flag. `fetch()` on a `file://` page is transported over XHR by a new-document shim that captures native `XMLHttpRequest`/`URL` and preserves `Request` bodies; the same per-view policy gates every request. |
+  | `setAllowFileAccessFromFileURLs` | any bool | default `false`. Controls script-initiated cross-origin `file://` reads: `false` refuses `XHR`/`Fetch`/`EventSource`/`Ping`/`Other` requests in the broker (the fetch shim sends `fetch` over XHR), `true` allows served app files and asset script reads. Images, stylesheets, fonts, media, scripts and iframe documents load normally when the file itself is allowed (`allowFileAccess=true` or `file:///android_asset/`), matching stock; `android_asset` embeds are served regardless of `allowFileAccess`. `Access-Control-Allow-Origin: *` is added only when `allowFileAccessFromFileURLs=true` and is stripped from fulfilled file responses otherwise. The wire `view.settings` accepts `allowFileAccess` and `allowFileAccessFromFileURLs`; for an older provider that does not send them the broker infers script-read access from `access-control-allow-origin: *`; universal file-origin access stays refused. |
+  | `setDownloadListener` | any listener | provider stores the `DownloadListener`; CDP `Browser.setDownloadBehavior` (`deny`) + `downloadWillBegin` send the broker's download event to the provider, which calls `onDownloadStart(url, userAgent, contentDisposition, mimeType, contentLength)` |
+  | `CookieManager` (singleton) | `setAcceptCookie(true)`, `setAcceptThirdPartyCookies(view, bool)`, `setCookie`, `getCookie`, `removeAllCookies`, `removeAllCookie`, `removeSessionCookies`, `removeSessionCookie`, `removeExpiredCookie`, `hasCookies`, `flush` | mapped to the session's Chromium `BrowserContext` through `Storage.*Cookies` with the context id. `setAcceptThirdPartyCookies` defaults to `false` and is applied per view/target (measured isolated across two Sessions on one shared engine with `Network.setCookieControls`; `Network.enable` is called once per view only when a network/cookie setting needs it). `setCookie` parses RFC 1123/850/asctime HTTP-date `Expires=` with `Max-Age` taking precedence; `hasCookies` ignores expired cookies; `parse_cookie_url` strips ports from bracketed IPv6 hosts; cookie ops on a stale engine generation return `NO_VIEW`. `setAcceptCookie(false)` is refused (no global cookie-disable control). The context is ephemeral, so `flush()` is a no-op that reports `persisted: false, ephemeral: true` |
+  | `canGoBack`, `canGoForward`, `goBack`, `goForward`, `copyBackForwardList` | — | `view.history` wire op over CDP `Page.getNavigationHistory` / `navigateToHistoryEntry`; the initial `about:blank` entry is hidden when real history exists. `copyBackForwardList()` returns a read-only `WebBackForwardList` of the engine entries (URL, title, current index and item; out-of-range `getItemAtIndex` returns `null`; `getOriginalUrl` returns the entry URL and `getFavicon` returns `null`) |
+  | `getProgress` | — | progress is `0` while loading and `100` after the engine reports `navigation.finished`; `loadUrl`/`loadData` before layout are queued until `view.create` (never `NO_VIEW`); navigation tickets order only the `Page.navigate` command dispatch, not the load-completion wait, so a later explicit load starts promptly behind a stalled initial popup or `view.create` URL and wins, while two app `loadUrl`/`loadData` calls stay serialised as in stock WebView |
+  | `WebViewFactoryProvider.Statics` | — | `getDefaultUserAgent` returns the shared engine UA; `findAddress` returns `null`; `setWebContentsDebuggingEnabled` accepted; `clearClientCertPreferences` runs its callback; `parseFileChooserResult` uses stock intent parsing; safe-browsing `initSafeBrowsing`/`setSafeBrowsingWhitelist` answer `false`; `getSafeBrowsingPrivacyPolicyUrl` returns a non-null policy URL. `getWebViewClassLoader` returns the provider class loader, so `WebViewFeature.isFeatureSupported` answers `false` honestly |
+
+  The guest wire `hello` is bound to the connection's gate-assigned Session: a
+  non-empty `session` that differs is rejected with `BAD_REQUEST` and a later
+  greeting cannot rebind the connection; omitting `session` (or repeating the
+  same connection's greeting) still works. `view.create` accepts an optional
+  `javascriptInterfaces` object (`{name: [method,…]}`) so pre-registered
+  interfaces are installed on the new document before the first popup page or
+  initial navigation runs.
 
   Stored-only because the engine already behaves that way (accepted value; the opposite
-  value throws): `setAllowFileAccess(false)` (all non-asset `file://`, including
-  `file://localhost/...`, is denied in provider intercept; only `file:///android_asset/` is
-  served), `setAllowContentAccess(false)`, `setAllowFileAccessFromFileURLs(false)`,
-  `setAllowUniversalAccessFromFileURLs(false)`, `setSupportMultipleWindows(false)`,
+  value throws): `setAllowContentAccess(false)`, `setAllowUniversalAccessFromFileURLs(false)`,
   `setJavaScriptCanOpenWindowsAutomatically(false)`, `setGeolocationEnabled(false)`,
-  `setSafeBrowsingEnabled(false)`, `setDisplayZoomControls(false)`, `setSupportZoom(false)`,
-  `setBuiltInZoomControls(false)`, `setDatabaseEnabled(false)`,
-  `setMediaPlaybackRequiresUserGesture(true)`, `setMixedContentMode(MIXED_CONTENT_COMPATIBILITY_MODE)`,
+  `setSafeBrowsingEnabled(false)`,
+  `setDatabaseEnabled(false)`,
+  `setMediaPlaybackRequiresUserGesture(true)`,
   `setLayoutAlgorithm(NORMAL)`, `setNeedInitialFocus(true)`, `setOffscreenPreRaster(false)`.
   `setDisabledActionModeMenuItems` accepts and stores any value (there is no action-mode menu
   to disable). The API-34 deprecated/no-op setters accept and store any value:
@@ -1949,18 +1986,16 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   `setDefaultZoom`.
 
   Rejected values (structured `UnsupportedOperationException` naming the setter and value):
-  the opposite polarity of the stored-only setters above (`setAllowFileAccess(true)`,
-  `setAllowContentAccess(true)`, `setAllowFileAccessFromFileURLs(true)`,
-  `setAllowUniversalAccessFromFileURLs(true)`, `setSupportMultipleWindows(true)`,
+  the opposite polarity of the stored-only setters above (`setAllowContentAccess(true)`,
+  `setAllowUniversalAccessFromFileURLs(true)`, `setJavaScriptCanOpenWindowsAutomatically(true)`,
   `setGeolocationEnabled(true)`, `setSafeBrowsingEnabled(true)`,
-  `setDisplayZoomControls(true)`, `setSupportZoom(true)`, `setBuiltInZoomControls(true)`,
   `setDatabaseEnabled(true)`, `setMediaPlaybackRequiresUserGesture(false)`,
-  `setMixedContentMode(MIXED_CONTENT_ALWAYS_ALLOW|NEVER_ALLOW|other)`,
+  `setMixedContentMode` other than 0, 1 or 2,
   `setLayoutAlgorithm` other than `NORMAL`, `setNeedInitialFocus(false)`,
   `setOffscreenPreRaster(true)`); `setCacheMode` other than -1 or 2;
   `setTextZoom(<= 0)`; `setMinimumFontSize`, `setMinimumLogicalFontSize`,
-  `setDefaultTextEncodingName` (always); and a second, different font-family change after
-  `Page.setFontFamilies` was applied to that WebView.
+  `setDefaultTextEncodingName` (always); `CookieManager.setAcceptCookie(false)`; and a second,
+  different font-family change after `Page.setFontFamilies` was applied to that WebView.
 
   Engine-default getters: `getDefaultTextEncodingName() == "windows-1252"`,
   `getMinimumFontSize() == 0`, `getMinimumLogicalFontSize() == 0`,
@@ -1972,6 +2007,13 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   cannot restore it; another same-origin WebView with DOM storage enabled is unaffected, but
   cross-window `storage` events from it are not suppressed; re-enabling takes effect only on
   the next navigation.
+
+  Visibility is provider-side only: hiding a WebView stops the provider pulling frames, and
+  the broker's `view.setVisibility` changes no engine state. Its reply reports
+  `engineApplied: false` and `engineVisibility: "unchanged"` (never echoes the request as
+  applied). `document.visibilityState` stays `visible`, `visibilitychange` never fires, and
+  JS timers are not throttled; page lifecycle freeze/resume is not emulated (the pinned
+  engine leaves its compositor stuck after `Page.setWebLifecycleState` frozen/active).
 
 * **Started services run like AOSP's `ActiveServices`; a few things are reported, not modelled.**
   `Context.startService` / `startForegroundService` to a service of any installed package

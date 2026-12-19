@@ -124,6 +124,7 @@ pub fn engine_args(profile: &Path) -> Vec<String> {
         "--touch-events=enabled",
         "--no-pings",
         "--font-render-hinting=none",
+        "--disable-features=AutoupgradeMixedContent,LocalNetworkAccessChecks",
         // No TCP listener for DevTools: fd 3/4 only.
         "--remote-debugging-pipe",
     ]
@@ -231,6 +232,7 @@ mod tests {
         assert!(argv[sep..]
             .iter()
             .any(|a| a == "--enable-begin-frame-control"));
+        assert!(!argv.iter().any(|a| a == "--allow-file-access-from-files"));
     }
 
     #[test]

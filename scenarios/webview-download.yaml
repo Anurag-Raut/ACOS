@@ -1,0 +1,59 @@
+version: 1
+name: webview-download
+description: >-
+  A DownloadListener registered through setDownloadListener is invoked with
+  onDownloadStart(url, userAgent, contentDisposition, mimeType, contentLength)
+  when a link triggers a download; the engine denies the download itself.
+app: fixtures/build/apps/webview-settings-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewsettings/.MainActivity
+      extras: {arm: download, listener: true}
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "download page ready"}
+      timeout_ms: 12000
+  - wait_for:
+      selector: {text: {exact: "download note"}}
+      timeout_ms: 12000
+  - tap: {selector: {text: {exact: "download note"}}, settle: content, settle_timeout_ms: 8000}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "download fired url=data:text/plain,hello%20download"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "ua=Mozilla/5.0"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "disposition=attachment; filename=\"note.txt\""}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "mime=text/plain length=-1"}
+      timeout_ms: 12000

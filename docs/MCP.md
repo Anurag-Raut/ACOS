@@ -770,10 +770,15 @@ Every MCP tool and the CLI's `--json` output obey one rule (REL3C). A
 tree-bearing reply is **not** a dump of the hierarchy:
 
 * the default `tree` is the **compact screen**: every visible node with a
-  non-empty `text` or `content_desc`, in document (reading) order, carrying its
-  tree `id`, Android `resource_id`, `class`, `bounds`, `text`/`content_desc`,
-  `clickable`, `window` and `package`. Structural wrappers (a `DecorView`, a
-  `FrameLayout` with no words) carry no answer and are omitted;
+  non-empty `text` or `content_desc`, plus every visible interactive node
+  (`clickable`, `long_clickable` or `scrollable`) even when it has no text, in
+  document (reading) order, carrying its tree `id`, Android `resource_id`,
+  `class`, `bounds`, `text`/`content_desc`, `clickable`, `window` and `package`.
+  An interactive node with no label of its own takes the label of its first
+  labelled descendant (or, for a flat virtual-provider tree, its first
+  contained labelled sibling); the absorbed label node is not repeated in the
+  compact tree. Structural wrappers (a `DecorView`, a `FrameLayout` with no
+  words) carry no answer and are omitted;
 * the compact list is **paged**, never head/tail-cut. The first page carries
   `next_cursor` (also `tree_next_cursor`); pass `{"cursor": N}` to read the next
   page. A middle-of-screen row is on page 3, not lost in the middle. An
@@ -781,8 +786,8 @@ tree-bearing reply is **not** a dump of the hierarchy:
   `cursor_out_of_range: true` and `returned: 0` (`next_cursor` absent), and still
   preserves `tree_path`;
 * `max_nodes` caps the **visible compact nodes after filtering** (so
-  `max_nodes: 1` returns the first visible text/content_desc node, not zero
-  because of structural wrappers), then the result is paged with `cursor`. The
+  `max_nodes: 1` returns the first visible compact node, not zero because of
+  structural wrappers), then the result is paged with `cursor`. The
   reply carries `tree.complete` (`true` only when neither `max_nodes` nor the
   guest probe omitted nodes) and `tree.truncated_by` (`"max_nodes"`, `"guest"`,
   or `null`), with the same facts at `result.tree_complete` /

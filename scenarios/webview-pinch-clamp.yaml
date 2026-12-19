@@ -1,0 +1,47 @@
+version: 1
+name: webview-pinch-clamp
+description: >-
+  Two-finger pinch out on a page whose viewport declares maximum-scale=2 is
+  clamped to the page's maximum scale instead of zooming past it.
+app: fixtures/build/apps/webview-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+expectation: pass
+budgets:
+  memory_mib: 768
+  wall_ms: 150000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webview/.MainActivity
+      extras:
+        pinch: true
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "pinch page finished"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "pinch result scale="}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: status}
+      text: {regex: 'pinch result scale=(1\.[5-9][0-9]|2\.00) max=(1\.[5-9][0-9]|2\.00) increased=true clamped=true'}
+      timeout_ms: 10000
+  - assert_no_crash: {}

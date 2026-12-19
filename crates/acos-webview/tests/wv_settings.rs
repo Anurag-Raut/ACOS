@@ -658,3 +658,41 @@ fn javascript_user_agent_override_and_unknown_settings() {
 
     teardown(root, guest, g);
 }
+
+#[test]
+fn zoom_pair_is_validated_by_final_state_regardless_of_key_order() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "zoom_pair_is_validated_by_final_state_regardless_of_key_order",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test (the release gate runs it with the env set; see tools/verify/test-prereq-optouts.txt)",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("zoom-pair");
+    let reply = set_settings(
+        &guest,
+        json!({"builtInZoomControls": true, "displayZoomControls": false}),
+    );
+    assert_eq!(keys(&reply["applied"]).len(), 2, "{reply}");
+    assert_eq!(reply["rejected"], json!([]), "{reply}");
+
+    let reply = set_settings(
+        &guest,
+        json!({"builtInZoomControls": false, "displayZoomControls": true}),
+    );
+    assert_eq!(keys(&reply["applied"]).len(), 2, "{reply}");
+    assert_eq!(reply["rejected"], json!([]), "{reply}");
+
+    let reply = set_settings(
+        &guest,
+        json!({"builtInZoomControls": true, "displayZoomControls": true}),
+    );
+    assert_eq!(reply["applied"], json!([]), "{reply}");
+    let rejected = keys(&reply["rejected"]);
+    assert!(rejected.contains(&"builtInZoomControls".to_string()), "{reply}");
+    assert!(rejected.contains(&"displayZoomControls".to_string()), "{reply}");
+
+    teardown(root, guest, g);
+}

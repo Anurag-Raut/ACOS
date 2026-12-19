@@ -429,6 +429,46 @@
             .is_empty());
     }
 
+    #[test]
+    fn tree_json_full_emits_virtual_only_when_true_and_full_compact_keep_it() {
+        let mut page = node("page", "Page text", vec![]);
+        page.r#virtual = true;
+        let native = node("native", "Native text", vec![]);
+        let value = tree_json_full(&tree(vec![page, native]));
+        assert_eq!(value["nodes"][0]["virtual"], json!(true));
+        assert!(value["nodes"][1].get("virtual").is_none());
+        let compact = acos_protocol::reply::compact_nodes(&value);
+        assert_eq!(compact[0]["virtual"], json!(true));
+        assert!(compact[1].get("virtual").is_none());
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/acos-serve-reply-tests")
+            .join(format!("{}-virtual", std::process::id()));
+        let full = shaped_tree(&dir, &tree(vec![
+            {
+                let mut page = node("page", "Page text", vec![]);
+                page.r#virtual = true;
+                page
+            },
+            node("native", "Native text", vec![]),
+        ]), 2000, &json!({"full": true}));
+        assert_eq!(full.view["nodes"][0]["virtual"], json!(true));
+        assert!(full.view["nodes"][1].get("virtual").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tree_json_full_emits_webview_only_when_true_and_compact_keeps_it() {
+        let mut host = node("host", "Host", vec![]);
+        host.webview = true;
+        let plain = node("plain", "Plain", vec![]);
+        let value = tree_json_full(&tree(vec![host, plain]));
+        assert_eq!(value["nodes"][0]["webview"], json!(true));
+        assert!(value["nodes"][1].get("webview").is_none());
+        let compact = acos_protocol::reply::compact_nodes(&value);
+        assert_eq!(compact[0]["webview"], json!(true));
+        assert!(compact[1].get("webview").is_none());
+    }
+
     /// FB3: `diff:false` must be the pre-FB3 reply, byte for byte; the diff is
     /// only ever an *added* key after the existing ones. REL3E adds `handled`
     /// and `handled_evidence`, and the byte-exact expectation carries them.
@@ -903,7 +943,7 @@
             "next_cursor": null,
             "windows": [],
             "nodes": nodes,
-            "note": "compact view: visible text/content_desc nodes in reading order; full tree: /run/user/1000/acos/art-sessions/s_budget-0123456789abcdef/tree/1.json"
+            "note": "compact view: visible text/content_desc and interactive nodes in reading order; full tree: /run/user/1000/acos/art-sessions/s_budget-0123456789abcdef/tree/1.json"
         })
     }
 

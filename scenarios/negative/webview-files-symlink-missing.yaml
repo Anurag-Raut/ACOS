@@ -1,0 +1,51 @@
+version: 1
+name: webview-files-symlink-missing
+description: >-
+  Negative twin for webview-files: the symlink refusal must be an access
+  refusal distinct from a missing file; expecting the missing-file error fails.
+app: fixtures/build/apps/webview-settings-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 768
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewsettings/.MainActivity
+      extras: {arm: files, allow: true, fromFileUrls: true}
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "files ready allow=true fromFileUrls=true"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "files setup symlink=present target-read=ok"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "file results="}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "symlink error=net::ERR_FAILED"}
+      timeout_ms: 8000

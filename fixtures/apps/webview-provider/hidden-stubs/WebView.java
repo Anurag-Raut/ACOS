@@ -35,4 +35,10 @@ public class WebView extends android.view.View {
     public interface FindListener {}
     public interface PictureListener {}
     public class HitTestResult {}
+    public class WebViewTransport {
+        private WebView mWebview;
+        public WebViewTransport() {}
+        public synchronized void setWebView(WebView webview) { mWebview = webview; }
+        public synchronized WebView getWebView() { return mWebview; }
+    }
 }

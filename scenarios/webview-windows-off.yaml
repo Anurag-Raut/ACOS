@@ -1,0 +1,63 @@
+version: 1
+name: webview-windows-off
+description: >-
+  With setSupportMultipleWindows(false) (the stock default), window.open(url)
+  and target=_blank links navigate the same WebView in place through
+  shouldOverrideUrlLoading, and WebChromeClient.onCreateWindow is never called.
+app: fixtures/build/apps/webview-settings-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewsettings/.MainActivity
+      extras: {arm: windows, support: false}
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "windows ready support=false"}
+      timeout_ms: 12000
+  - wait_for:
+      selector: {text: {exact: "open js same"}}
+      timeout_ms: 12000
+  - tap: {selector: {text: {exact: "open js same"}}, settle: content, settle_timeout_ms: 12000}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: 'same view text="same view page" calls=0 overrides=1'}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {text: {exact: "same view page"}}
+      text: {contains: "same view page"}
+      timeout_ms: 12000
+  - wait_for:
+      selector: {text: {exact: "open blank same"}}
+      timeout_ms: 12000
+  - tap: {selector: {text: {exact: "open blank same"}}, settle: content, settle_timeout_ms: 12000}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: 'same view text="blank same view" calls=0 overrides=2'}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {text: {exact: "blank same view"}}
+      text: {contains: "blank same view"}
+      timeout_ms: 12000

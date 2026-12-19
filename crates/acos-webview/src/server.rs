@@ -12,7 +12,6 @@
 
 use std::collections::HashMap;
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -52,16 +51,30 @@ pub struct ServerHandle {
     socket: PathBuf,
     /// `(st_dev, st_ino)` of the socket node bound by this server, so `Drop`
     /// never unlinks a replacement broker's socket at the same path.
-    socket_id: Option<(u64, u64)>,
+    socket_id: Option<SocketId>,
     stop: Arc<AtomicBool>,
     stop_cv: Arc<(Mutex<()>, Condvar)>,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
     broker: Arc<Broker>,
 }
 
-fn path_dev_ino(path: &Path) -> Option<(u64, u64)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SocketId {
+    dev: u64,
+    ino: u64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+fn path_dev_ino(path: &Path) -> Option<SocketId> {
+    use std::os::unix::fs::MetadataExt;
     let meta = std::fs::symlink_metadata(path).ok()?;
-    Some((meta.dev(), meta.ino()))
+    Some(SocketId {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        ctime: meta.ctime(),
+        ctime_nsec: meta.ctime_nsec(),
+    })
 }
 
 impl ServerHandle {
@@ -840,11 +853,13 @@ impl Conn {
                         ),
                     ));
                 }
-                let session_id = if sid.is_empty() {
-                    self.session_id.clone()
-                } else {
-                    sid.to_string()
-                };
+                if !sid.is_empty() && sid != self.session_id {
+                    return Err(Error::proto(
+                        crate::wire::code::BAD_REQUEST,
+                        "hello session does not match this connection's gate-assigned Session",
+                    ));
+                }
+                let session_id = self.session_id.clone();
                 let session = self.broker.open_session(&session_id)?;
                 *self.session.lock().expect("session") = Some(Arc::clone(&session));
                 self.hello.store(true, Ordering::SeqCst);
@@ -902,6 +917,9 @@ impl Conn {
                     .ok_or_else(|| {
                         Error::proto(crate::wire::code::INTERNAL, "no session; send hello first")
                     })?;
+                if op.starts_with("cookie.") {
+                    return self.handle_cookie_op(op, req, &session);
+                }
                 self.handle_view_op(op, req, &session)
             }
         }
@@ -924,14 +942,166 @@ impl Conn {
                     req["density"].as_f64().unwrap_or(0.0),
                 )?;
                 let url = req["url"].as_str().unwrap_or("about:blank").to_string();
-                let view = self.broker.create_view(session, view_id, vp, &url)?;
-                if let Some(ua) = req["userAgent"].as_str() {
-                    view.set_user_agent(ua)?;
+                let adopted_target = req["targetId"].as_str().map(str::to_string);
+                let (view, deferred) = if let Some(target_id) = adopted_target.as_deref() {
+                    self.broker
+                        .create_view_from_target(session, view_id, vp, target_id)?
+                } else {
+                    (self.broker.create_view(session, view_id, vp)?, false)
+                };
+                let apply_create_settings = |view: &Arc<crate::view::View>| -> Result<()> {
+                    if let Some(ua) = req["userAgent"].as_str() {
+                        view.set_user_agent(ua)?;
+                    }
+                    if let Some(enabled) = req.get("javascriptEnabled").and_then(Value::as_bool) {
+                        view.apply_settings(&json!({"javascriptEnabled": enabled}))?;
+                    }
+                    if let Some(settings) = req.get("settings") {
+                        let (_applied, rejected) = view.apply_settings(settings)?;
+                        if !rejected.is_empty() {
+                            return Err(Error::proto(
+                                code::UNSUPPORTED,
+                                format!(
+                                    "view.create settings rejected: {}",
+                                    rejected.join(", ")
+                                ),
+                            ));
+                        }
+                    }
+                    Ok(())
+                };
+                let apply_create_interfaces = |view: &Arc<crate::view::View>| -> Result<()> {
+                    let Some(value) = req.get("javascriptInterfaces") else {
+                        return Ok(());
+                    };
+                    let map = value.as_object().ok_or_else(|| {
+                        Error::proto(
+                            code::BAD_REQUEST,
+                            "javascriptInterfaces must be an object of name -> [methods]",
+                        )
+                    })?;
+                    for (name, methods) in map {
+                        let methods = methods.as_array().ok_or_else(|| {
+                            Error::proto(
+                                code::BAD_REQUEST,
+                                format!("javascriptInterfaces[{name}] must be an array"),
+                            )
+                        })?;
+                        let mut names = Vec::with_capacity(methods.len());
+                        for method in methods {
+                            let method = method.as_str().ok_or_else(|| {
+                                Error::proto(
+                                    code::BAD_REQUEST,
+                                    format!(
+                                        "javascriptInterfaces[{name}] methods must be strings"
+                                    ),
+                                )
+                            })?;
+                            names.push(method.to_string());
+                        }
+                        view.add_javascript_interface(name, &names)?;
+                    }
+                    Ok(())
+                };
+                let setup = |view: &Arc<crate::view::View>| -> Result<()> {
+                    if deferred {
+                        view.install_deferred_view()?;
+                    }
+                    apply_create_settings(view)?;
+                    apply_create_interfaces(view)?;
+                    if deferred {
+                        view.finish_deferred_init()?;
+                    }
+                    Ok(())
+                };
+                let is_adoption_cancelled = |session: &Arc<Session>,
+                                             view: &Arc<crate::view::View>,
+                                             target: &str| {
+                    session.is_target_cancelled(target)
+                        || view.is_popup_cancelled(target)
+                        || matches!(self.broker.target_exists(target), Some(false))
+                };
+                let classify = |session: &Arc<Session>,
+                                view: &Arc<crate::view::View>,
+                                target: &str,
+                                e: Error| {
+                    let cancelled = is_adoption_cancelled(session, view, target);
+                    let exists = if e.is_target_loss() {
+                        self.broker.target_exists(target)
+                    } else {
+                        None
+                    };
+                    classify_adoption_error(e, target, cancelled, exists)
+                };
+                if let Err(e) = setup(&view) {
+                    let classified = match adopted_target.as_deref() {
+                        Some(target) => classify(session, &view, target, e),
+                        None => e,
+                    };
+                    let _ = self.broker.destroy_view(session, view_id);
+                    return Err(classified);
                 }
-                if let Some(enabled) = req.get("javascriptEnabled").and_then(Value::as_bool) {
-                    view.apply_settings(&json!({"javascriptEnabled": enabled}))?;
-                }
+                let initial_url = if deferred {
+                    view.take_deferred_url()
+                } else if !url.is_empty() && url != "about:blank" {
+                    Some(url.clone())
+                } else {
+                    None
+                };
+                let initial_ticket = initial_url
+                    .as_ref()
+                    .map(|_| view.reserve_navigation_ticket());
                 self.spawn_pump(&view);
+                if deferred {
+                    if let Some(target) = adopted_target.as_deref() {
+                        eprintln!("acos-webview: adoption release target={target}");
+                        #[cfg(debug_assertions)]
+                        if let Ok(gate) = std::env::var("ACOS_WEBVIEW_TEST_RELEASE_GATE") {
+                            let deadline = Instant::now() + Duration::from_secs(10);
+                            while Instant::now() < deadline {
+                                let held = std::fs::read_to_string(&gate)
+                                    .map(|text| text.lines().any(|line| line.trim() == target))
+                                    .unwrap_or(false);
+                                if !held {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                        }
+                    }
+                    if let Err(e) = view.release_deferred_pause() {
+                        let classified = match adopted_target.as_deref() {
+                            Some(target) => classify(session, &view, target, e),
+                            None => e,
+                        };
+                        let _ = self.broker.destroy_view(session, view_id);
+                        return Err(classified);
+                    }
+                }
+                if let Some(target) = adopted_target.as_deref() {
+                    if is_adoption_cancelled(session, &view, target) {
+                        let _ = self.broker.destroy_view(session, view_id);
+                        return Err(cancelled_adoption(target));
+                    }
+                }
+                if let Some(url) = initial_url {
+                    let ticket = initial_ticket.expect("initial navigation ticket");
+                    if let Err(e) = self.spawn_initial_navigation(&view, url, ticket) {
+                        let classified = match adopted_target.as_deref() {
+                            Some(target) => classify(session, &view, target, e),
+                            None => e,
+                        };
+                        let _ = self.broker.destroy_view(session, view_id);
+                        return Err(classified);
+                    }
+                }
+                if let Some(target) = adopted_target.as_deref() {
+                    if is_adoption_cancelled(session, &view, target) {
+                        let _ = self.broker.destroy_view(session, view_id);
+                        return Err(cancelled_adoption(target));
+                    }
+                    self.nudge_render(&view, "load");
+                }
                 Ok(Outcome::Value(json!({
                     "view": view_id,
                     "width": vp.width,
@@ -946,6 +1116,30 @@ impl Conn {
             _ => {
                 let view = self.view(session, view_id)?;
                 match op {
+                    "view.closeWindow" => {
+                        let target_id = req["targetId"].as_str().ok_or_else(|| {
+                            Error::proto(code::BAD_REQUEST, "view.closeWindow needs targetId")
+                        })?;
+                        if session
+                            .popups
+                            .lock()
+                            .expect("popups")
+                            .remove(target_id)
+                            .is_none()
+                        {
+                            return Err(Error::proto(
+                                code::NO_VIEW,
+                                format!("no pending window target {target_id}"),
+                            ));
+                        }
+                        view.cancel_popup(target_id);
+                        self.broker.close_target(target_id)?;
+                        Ok(Outcome::Value(json!({
+                            "view": view_id,
+                            "targetId": target_id,
+                            "closed": true
+                        })))
+                    }
                     "view.setViewport" => {
                         let vp = Viewport::new(
                             req["width"].as_u64().unwrap_or(0) as u32,
@@ -999,7 +1193,11 @@ impl Conn {
                         let window_visible = req["windowVisible"].as_bool().unwrap_or(true);
                         view.set_visibility(visible, window_visible)?;
                         Ok(Outcome::Value(json!({
-                            "view": view_id, "visible": visible, "windowVisible": window_visible
+                            "view": view_id,
+                            "requestedVisible": visible,
+                            "requestedWindowVisible": window_visible,
+                            "engineApplied": false,
+                            "engineVisibility": "unchanged"
                         })))
                     }
                     "view.settings" => {
@@ -1207,6 +1405,39 @@ impl Conn {
         }
     }
 
+    fn spawn_initial_navigation(
+        self: &Arc<Self>,
+        view: &Arc<crate::view::View>,
+        url: String,
+        ticket: u64,
+    ) -> Result<()> {
+        let conn = Arc::clone(self);
+        let nav = Arc::clone(view);
+        let spawned = std::thread::Builder::new()
+            .name(format!("wv-nav-{}", view.id))
+            .spawn(move || match nav.load_url_with_ticket(&url, ticket) {
+                Ok(_) => {}
+                Err(e) => {
+                    conn.send_event(
+                        "navigation.failed",
+                        json!({
+                            "view": nav.id,
+                            "url": url,
+                            "code": e.code(),
+                            "message": e.to_string(),
+                        }),
+                    );
+                }
+            });
+        if spawned.is_err() {
+            return Err(Error::proto(
+                crate::wire::code::INTERNAL,
+                format!("failed to launch initial navigation for view {}", view.id),
+            ));
+        }
+        Ok(())
+    }
+
     fn view(&self, session: &Arc<Session>, id: i64) -> Result<Arc<crate::view::View>> {
         let view = session.view(id).ok_or_else(|| match session.miss(id) {
             crate::broker::ViewMiss::Unknown => {
@@ -1328,28 +1559,109 @@ impl Conn {
                             );
                         }
                     }
-                    crate::view::ViewEvent::BindingCalled { name, payload } => {
+                    crate::view::ViewEvent::BindingCalled {
+                        name,
+                        payload,
+                        execution_context_id,
+                    } => {
                         if name == "__acos_jsi" {
                             let conn = Arc::clone(self);
                             let view = Arc::clone(&view);
                             std::thread::Builder::new()
                                 .name("wv-jsi".into())
-                                .spawn(move || conn.handle_binding_call(&view, &payload))
+                                .spawn(move || {
+                                    conn.handle_binding_call(
+                                        &view,
+                                        &payload,
+                                        execution_context_id,
+                                    )
+                                })
                                 .ok();
                         }
+                    }
+                    crate::view::ViewEvent::NewWindow {
+                        target_id,
+                        mut url,
+                        is_dialog,
+                        is_user_gesture,
+                    } => {
+                        if !view.is_popup_cancelled(&target_id) {
+                            let session = self.session.lock().expect("session").clone();
+                            if let Some(session) = session {
+                                if let Some(known) =
+                                    self.broker.popup_document_url(&session, &target_id)
+                                {
+                                    url = known;
+                                }
+                            }
+                            self.send_event(
+                                "newWindow",
+                                json!({
+                                    "view": view.id,
+                                    "targetId": target_id,
+                                    "url": url,
+                                    "isDialog": is_dialog,
+                                    "isUserGesture": is_user_gesture
+                                }),
+                            );
+                        }
+                    }
+                    crate::view::ViewEvent::PopupEvicted { target_id } => {
+                        let session = self.session.lock().expect("session").clone();
+                        if let Some(session) = session {
+                            self.broker.evict_popup(&session, &view, &target_id);
+                        }
+                    }
+                    crate::view::ViewEvent::DownloadBegin {
+                        url,
+                        suggested_filename,
+                    } => {
+                        let disposition = if suggested_filename.is_empty() {
+                            String::new()
+                        } else {
+                            format!("attachment; filename=\"{}\"", suggested_filename.replace('"', "\\\""))
+                        };
+                        self.send_event(
+                            "download.start",
+                            json!({
+                                "view": view.id,
+                                "url": url,
+                                "userAgent": view.user_agent_string(),
+                                "contentDisposition": disposition,
+                                "mimeType": mime_from_filename(&suggested_filename),
+                                "contentLength": -1
+                            }),
+                        );
                     }
                     crate::view::ViewEvent::RequestPaused {
                         request_id,
                         url,
                         method,
                         resource_type,
+                        frame_id,
                         headers,
                         is_asset,
                     } => {
+                        if view.mixed_content_blocked(&url, &resource_type, &frame_id) {
+                            let _ = view.fail_request(&request_id, "ERR_BLOCKED_BY_CLIENT");
+                            continue;
+                        }
                         if (url.starts_with("http://") || url.starts_with("https://"))
                             && view.blocks_network_loads()
                         {
                             let _ = view.fail_request(&request_id, "ERR_BLOCKED_BY_CLIENT");
+                            continue;
+                        }
+                        let guest_scheme = url.starts_with("file://")
+                            || url.starts_with("content://");
+                        if guest_scheme
+                            && view.file_request_denied(&url, &resource_type, &frame_id)
+                        {
+                            let _ = view.fail_request(&request_id, "ERR_ACCESS_DENIED");
+                            continue;
+                        }
+                        if !guest_scheme && !view.intercepts_all() {
+                            let _ = view.continue_request(&request_id);
                             continue;
                         }
                         if self.intercepts.fetch_add(1, Ordering::SeqCst) >= MAX_INTERCEPTS {
@@ -1368,8 +1680,10 @@ impl Conn {
                                     url,
                                     method,
                                     resource_type,
+                                    frame_id,
                                     headers,
                                     is_asset,
+                                    guest_scheme,
                                 );
                                 conn.intercepts.fetch_sub(1, Ordering::SeqCst);
                             })
@@ -1382,7 +1696,12 @@ impl Conn {
 
     /// A page called `window.<iface>.<method>(…)`: forward as `js.call` and
     /// resolve the page-side promise with the provider's answer.
-    fn handle_binding_call(&self, view: &Arc<crate::view::View>, payload: &str) {
+    fn handle_binding_call(
+        &self,
+        view: &Arc<crate::view::View>,
+        payload: &str,
+        execution_context_id: Option<i64>,
+    ) {
         let Ok(v) = serde_json::from_str::<Value>(payload) else {
             return;
         };
@@ -1397,10 +1716,20 @@ impl Conn {
         match answer {
             Ok(a) => {
                 let result = a["resultJson"].as_str().map(str::to_string);
-                let _ = view.resolve_js_call(&call_id, result.as_deref(), a["error"].as_str());
+                let _ = view.resolve_js_call(
+                    &call_id,
+                    result.as_deref(),
+                    a["error"].as_str(),
+                    execution_context_id,
+                );
             }
             Err(e) => {
-                let _ = view.resolve_js_call(&call_id, None, Some(&e.to_string()));
+                let _ = view.resolve_js_call(
+                    &call_id,
+                    None,
+                    Some(&e.to_string()),
+                    execution_context_id,
+                );
             }
         }
     }
@@ -1430,6 +1759,220 @@ impl Conn {
         }
     }
 
+    fn handle_cookie_op(
+        &self,
+        op: &str,
+        req: &Value,
+        session: &Arc<Session>,
+    ) -> Result<Outcome> {
+        use crate::wire::code;
+        let browser = self.broker.browser()?;
+        if browser.generation != session.generation {
+            return Err(Error::proto(
+                code::NO_VIEW,
+                format!(
+                    "cookie op {op} belongs to an engine generation that restarted; re-create the view"
+                ),
+            ));
+        }
+        let ctx = session.context_id.clone();
+        match op {
+            "cookie.get" => {
+                let url = req["url"].as_str().ok_or_else(|| {
+                    Error::proto(code::BAD_REQUEST, "cookie.get needs url")
+                })?;
+                let Some((scheme, host, req_path)) = parse_cookie_url(url) else {
+                    return Ok(Outcome::Value(json!({"value": Value::Null})));
+                };
+                let res = browser.cdp.call(
+                    "Storage.getCookies",
+                    json!({"browserContextId": ctx}),
+                    None,
+                    browser.call_timeout,
+                )?;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0);
+                let mut parts = Vec::new();
+                for cookie in res["cookies"].as_array().cloned().unwrap_or_default() {
+                    if cookie_is_expired(&cookie, now) {
+                        continue;
+                    }
+                    if cookie["secure"].as_bool().unwrap_or(false) && scheme != "https" {
+                        continue;
+                    }
+                    let domain = cookie["domain"].as_str().unwrap_or("");
+                    if !cookie_domain_matches(&host, domain) {
+                        continue;
+                    }
+                    let cpath = cookie["path"].as_str().unwrap_or("/");
+                    if !cookie_path_matches(&req_path, cpath) {
+                        continue;
+                    }
+                    if let (Some(name), Some(value)) =
+                        (cookie["name"].as_str(), cookie["value"].as_str())
+                    {
+                        parts.push(format!("{name}={value}"));
+                    }
+                }
+                let value = if parts.is_empty() {
+                    Value::Null
+                } else {
+                    Value::String(parts.join("; "))
+                };
+                Ok(Outcome::Value(json!({"value": value})))
+            }
+            "cookie.set" => {
+                let url = req["url"].as_str().ok_or_else(|| {
+                    Error::proto(code::BAD_REQUEST, "cookie.set needs url")
+                })?;
+                let value = req["value"].as_str().ok_or_else(|| {
+                    Error::proto(code::BAD_REQUEST, "cookie.set needs value")
+                })?;
+                let cookie = parse_set_cookie(url, value)?;
+                browser.cdp.call(
+                    "Storage.setCookies",
+                    json!({"cookies": [cookie], "browserContextId": ctx}),
+                    None,
+                    browser.call_timeout,
+                )?;
+                Ok(Outcome::Value(json!({"ok": true})))
+            }
+            "cookie.removeAll" => {
+                browser.cdp.call(
+                    "Storage.clearCookies",
+                    json!({"browserContextId": ctx}),
+                    None,
+                    browser.call_timeout,
+                )?;
+                Ok(Outcome::Value(json!({"ok": true})))
+            }
+            "cookie.removeSession" | "cookie.removeExpired" => {
+                let res = browser.cdp.call(
+                    "Storage.getCookies",
+                    json!({"browserContextId": ctx}),
+                    None,
+                    browser.call_timeout,
+                )?;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0);
+                let cookies = res["cookies"].as_array().cloned().unwrap_or_default();
+                let remove_session = op == "cookie.removeSession";
+                let mut removed = 0usize;
+                for cookie in cookies {
+                    let session_cookie = cookie["session"].as_bool().unwrap_or(false)
+                        || !cookie["expires"].as_f64().map(|e| e >= 0.0).unwrap_or(false);
+                    let expired = cookie_is_expired(&cookie, now);
+                    let matches = if remove_session { session_cookie } else { expired };
+                    if !matches {
+                        continue;
+                    }
+                    self.delete_cookie(&browser, session, &cookie)?;
+                    removed += 1;
+                }
+                Ok(Outcome::Value(json!({"ok": true, "removed": removed})))
+            }
+            "cookie.has" => {
+                let res = browser.cdp.call(
+                    "Storage.getCookies",
+                    json!({"browserContextId": ctx}),
+                    None,
+                    browser.call_timeout,
+                )?;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0);
+                let count = res["cookies"]
+                    .as_array()
+                    .map(|cookies| {
+                        cookies
+                            .iter()
+                            .filter(|cookie| !cookie_is_expired(cookie, now))
+                            .count()
+                    })
+                    .unwrap_or(0);
+                Ok(Outcome::Value(json!({"has": count > 0})))
+            }
+            "cookie.flush" => Ok(Outcome::Value(json!({
+                "persisted": false,
+                "ephemeral": true
+            }))),
+            _ => Err(Error::proto(
+                code::BAD_REQUEST,
+                format!("unknown cookie op {op}"),
+            )),
+        }
+    }
+
+    fn delete_cookie(
+        &self,
+        browser: &Arc<crate::broker::Browser>,
+        session: &Arc<Session>,
+        cookie: &Value,
+    ) -> Result<()> {
+        let existing_session = session
+            .views
+            .lock()
+            .expect("views")
+            .values()
+            .next()
+            .map(|v| v.cdp_session.clone());
+        let (cdp_session, temp_target) = match existing_session {
+            Some(s) => (s, None),
+            None => {
+                let target = browser.cdp.call(
+                    "Target.createTarget",
+                    json!({"url": "about:blank", "browserContextId": session.context_id}),
+                    None,
+                    browser.call_timeout,
+                )?;
+                let target_id = target["targetId"]
+                    .as_str()
+                    .ok_or_else(|| {
+                        Error::proto(crate::wire::code::INTERNAL, "deleteCookie: no targetId")
+                    })?
+                    .to_string();
+                let attached = browser.cdp.call(
+                    "Target.attachToTarget",
+                    json!({"targetId": target_id, "flatten": true}),
+                    None,
+                    browser.call_timeout,
+                )?;
+                let sid = attached["sessionId"]
+                    .as_str()
+                    .ok_or_else(|| {
+                        Error::proto(crate::wire::code::INTERNAL, "deleteCookie: no sessionId")
+                    })?
+                    .to_string();
+                (sid, Some(target_id))
+            }
+        };
+        let result = browser.cdp.call(
+            "Network.deleteCookies",
+            json!({
+                "name": cookie["name"],
+                "domain": cookie["domain"],
+                "path": cookie["path"]
+            }),
+            Some(&cdp_session),
+            browser.call_timeout,
+        );
+        if let Some(target_id) = temp_target {
+            let _ = browser.cdp.call(
+                "Target.closeTarget",
+                json!({"targetId": target_id}),
+                None,
+                Duration::from_secs(5),
+            );
+        }
+        result?;
+        Ok(())
+    }
+
     /// A request paused by `Fetch`: the guest serves `file:///android_asset` and
     /// `content://` (and `*` when interception is opted in), or lets it through.
     fn handle_intercept(
@@ -1439,8 +1982,10 @@ impl Conn {
         url: String,
         method: String,
         resource_type: String,
+        frame_id: String,
         headers: Value,
         is_asset: bool,
+        guest_scheme: bool,
     ) {
         let answer = self.host_request(
             "req.intercept",
@@ -1464,6 +2009,17 @@ impl Conn {
         };
         match result["action"].as_str().unwrap_or("continue") {
             "fulfill" => {
+                if url.starts_with("file://")
+                    && view.file_response_denied(
+                        &url,
+                        &resource_type,
+                        &frame_id,
+                        &result["headers"],
+                    )
+                {
+                    let _ = view.fail_request(&request_id, "ERR_ACCESS_DENIED");
+                    return;
+                }
                 let body = result["bodyB64"].as_str().unwrap_or("");
                 let Some(bytes) = crate::view::base64_decode(body) else {
                     let _ = view.fail_request(&request_id, "ERR_INVALID_RESPONSE");
@@ -1473,16 +2029,335 @@ impl Conn {
                 let mime = result["mime"]
                     .as_str()
                     .unwrap_or("application/octet-stream");
-                let _ = view.fulfill(&request_id, &bytes, status, mime, result["headers"].clone());
+                let mut headers = result["headers"].clone();
+                if url.starts_with("file://")
+                    && view.allow_file_access_from_file_urls() != Some(true)
+                {
+                    if let Some(obj) = headers.as_object_mut() {
+                        obj.retain(|k, v| {
+                            !(k.eq_ignore_ascii_case("access-control-allow-origin")
+                                && v.as_str() == Some("*"))
+                        });
+                    }
+                }
+                let _ = view.fulfill(&request_id, &bytes, status, mime, headers);
             }
             "fail" => {
                 let reason = result["reason"].as_str().unwrap_or("ERR_FAILED");
                 let _ = view.fail_request(&request_id, reason);
             }
             _ => {
-                let _ = view.continue_request(&request_id);
+                if guest_scheme {
+                    let _ = view.fail_request(&request_id, "ERR_ACCESS_DENIED");
+                } else {
+                    let _ = view.continue_request(&request_id);
+                }
             }
         }
+    }
+}
+
+fn cancelled_adoption(target: &str) -> Error {
+    Error::proto(
+        crate::wire::code::NO_VIEW,
+        format!("window target {target} was closed during adoption"),
+    )
+}
+
+fn classify_adoption_error(
+    e: Error,
+    target: &str,
+    cancelled: bool,
+    exists: Option<bool>,
+) -> Error {
+    if e.code() == crate::wire::code::BAD_REQUEST
+        || e.code() == crate::wire::code::UNSUPPORTED
+    {
+        return e;
+    }
+    let lost = if e.is_target_loss() {
+        match exists {
+            Some(false) => true,
+            Some(true) => false,
+            None => cancelled,
+        }
+    } else {
+        false
+    };
+    if cancelled || lost {
+        cancelled_adoption(target)
+    } else {
+        e
+    }
+}
+
+fn cookie_is_expired(cookie: &Value, now: f64) -> bool {
+    cookie["expires"]
+        .as_f64()
+        .map(|expires| expires >= 0.0 && expires < now)
+        .unwrap_or(false)
+}
+
+fn parse_cookie_url(url: &str) -> Option<(String, String, String)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let host = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let host = if host.starts_with('[') {
+        match host.find(']') {
+            Some(end) => host[..=end].to_ascii_lowercase(),
+            None => host.to_ascii_lowercase(),
+        }
+    } else {
+        host.split(':').next().unwrap_or(host).to_ascii_lowercase()
+    };
+    let path = path.split(['?', '#']).next().unwrap_or("/").to_string();
+    if host.is_empty() {
+        return None;
+    }
+    Some((scheme, host, path))
+}
+
+fn cookie_domain_matches(host: &str, domain: &str) -> bool {
+    let host_norm = host.trim_start_matches('[').trim_end_matches(']');
+    let d = domain
+        .trim_start_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if d.is_empty() {
+        return false;
+    }
+    if host_norm == d {
+        return true;
+    }
+    domain.starts_with('.') && host_norm.ends_with(&format!(".{d}"))
+}
+
+fn cookie_path_matches(req_path: &str, cookie_path: &str) -> bool {
+    if req_path == cookie_path {
+        return true;
+    }
+    if !req_path.starts_with(cookie_path) {
+        return false;
+    }
+    cookie_path.ends_with('/')
+        || req_path.as_bytes().get(cookie_path.len()) == Some(&b'/')
+}
+
+fn parse_http_month(name: &str) -> Option<i64> {
+    match name.to_ascii_lowercase().as_str() {
+        "jan" => Some(1),
+        "feb" => Some(2),
+        "mar" => Some(3),
+        "apr" => Some(4),
+        "may" => Some(5),
+        "jun" => Some(6),
+        "jul" => Some(7),
+        "aug" => Some(8),
+        "sep" => Some(9),
+        "oct" => Some(10),
+        "nov" => Some(11),
+        "dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_http_time(time: &str) -> Option<(i64, i64, i64)> {
+    let mut parts = time.split(':');
+    let hour = parts.next()?.parse::<i64>().ok()?;
+    let minute = parts.next()?.parse::<i64>().ok()?;
+    let second = parts.next()?.parse::<i64>().ok()?;
+    if parts.next().is_some()
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+    Some((hour, minute, second.min(59)))
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn unix_from_utc(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> Option<i64> {
+    if !(0..=9999).contains(&year) {
+        return None;
+    }
+    if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
+        return None;
+    }
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
+        return None;
+    }
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some((days * 86400 + hour * 3600 + minute * 60 + second.min(59)).max(0))
+}
+
+fn parse_http_date(value: &str) -> Option<i64> {
+    let text = value.trim();
+    if let Some((_, rest)) = text.split_once(',') {
+        let rest = rest.trim();
+        if rest.contains('-') {
+            let mut parts = rest.split_whitespace();
+            let date = parts.next()?;
+            let time = parts.next()?;
+            let mut d = date.split('-');
+            let day = d.next()?.parse::<i64>().ok()?;
+            let month = parse_http_month(d.next()?)?;
+            let raw_year = d.next()?.parse::<i64>().ok()?;
+            if d.next().is_some() {
+                return None;
+            }
+            let year = if raw_year < 100 {
+                if raw_year >= 70 {
+                    1900 + raw_year
+                } else {
+                    2000 + raw_year
+                }
+            } else {
+                raw_year
+            };
+            let (hour, minute, second) = parse_http_time(time)?;
+            return unix_from_utc(year, month, day, hour, minute, second);
+        }
+        let mut parts = rest.split_whitespace();
+        let day = parts.next()?.parse::<i64>().ok()?;
+        let month = parse_http_month(parts.next()?)?;
+        let year = parts.next()?.parse::<i64>().ok()?;
+        let (hour, minute, second) = parse_http_time(parts.next()?)?;
+        return unix_from_utc(year, month, day, hour, minute, second);
+    }
+    let mut parts = text.split_whitespace();
+    let _weekday = parts.next()?;
+    let month = parse_http_month(parts.next()?)?;
+    let day = parts.next()?.parse::<i64>().ok()?;
+    let (hour, minute, second) = parse_http_time(parts.next()?)?;
+    let year = parts.next()?.parse::<i64>().ok()?;
+    unix_from_utc(year, month, day, hour, minute, second)
+}
+
+fn parse_cookie_expires(value: &str) -> Option<f64> {
+    parse_http_date(value)
+        .map(|seconds| seconds as f64)
+        .or_else(|| value.trim().parse::<f64>().ok())
+}
+
+fn parse_set_cookie(url: &str, value: &str) -> Result<Value> {
+    use crate::wire::code;
+    let mut parts = value.split(';');
+    let first = parts.next().unwrap_or("").trim();
+    let Some((name, val)) = first.split_once('=') else {
+        return Err(Error::proto(
+            code::BAD_REQUEST,
+            "cookie value must be name=value",
+        ));
+    };
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(Error::proto(code::BAD_REQUEST, "cookie name is empty"));
+    }
+    let mut cookie = json!({
+        "name": name,
+        "value": val.trim(),
+        "url": url
+    });
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let mut max_age: Option<f64> = None;
+    let mut expires: Option<f64> = None;
+    for part in parts {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (attr, v) = part.split_once('=').unwrap_or((part, ""));
+        let attr = attr.trim().to_ascii_lowercase();
+        let v = v.trim();
+        match attr.as_str() {
+            "path" if !v.is_empty() => {
+                cookie["path"] = json!(v);
+            }
+            "domain" if !v.is_empty() => {
+                cookie["domain"] = json!(v);
+            }
+            "secure" => {
+                cookie["secure"] = json!(true);
+            }
+            "httponly" => {
+                cookie["httpOnly"] = json!(true);
+            }
+            "max-age" => {
+                if let Ok(secs) = v.parse::<f64>() {
+                    if secs.is_finite() {
+                        max_age = Some(now + secs);
+                    }
+                }
+            }
+            "expires" => {
+                if let Some(ts) = parse_cookie_expires(v) {
+                    expires = Some(ts);
+                }
+            }
+            "samesite" => {
+                let s = match v.to_ascii_lowercase().as_str() {
+                    "strict" => "Strict",
+                    "lax" => "Lax",
+                    "none" => "None",
+                    _ => continue,
+                };
+                cookie["sameSite"] = json!(s);
+            }
+            _ => {}
+        }
+    }
+    if let Some(ts) = max_age.or(expires) {
+        cookie["expires"] = json!(ts.max(0.0));
+    }
+    Ok(cookie)
+}
+
+fn mime_from_filename(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    let ext = lower.rsplit('.').next().unwrap_or("");
+    match ext {
+        "html" | "htm" => "text/html",
+        "txt" => "text/plain",
+        "json" => "application/json",
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
     }
 }
 
@@ -1510,6 +2385,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch");
         dir
+    }
+
+    #[test]
+    fn http_dates_and_cookie_expires_parse() {
+        assert_eq!(
+            parse_http_date("Wed, 21 Oct 2026 07:28:00 GMT"),
+            Some(1_792_567_680)
+        );
+        assert_eq!(
+            parse_http_date("Wednesday, 06-Nov-94 08:49:37 GMT"),
+            Some(784_111_777)
+        );
+        assert_eq!(
+            parse_http_date("Sun Nov  6 08:49:37 1994"),
+            Some(784_111_777)
+        );
+        assert_eq!(parse_http_date("not a date"), None);
+        assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(parse_http_date("Wed, 31 Dec 1969 23:59:59 GMT"), Some(0));
+        assert_eq!(parse_http_date("Mon, 01 Jan 99999 00:00:00 GMT"), None);
+        let expired = parse_set_cookie(
+            "http://example.test/",
+            "a=1; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+        )
+        .unwrap();
+        assert_eq!(expired["expires"].as_f64(), Some(0.0));
+
+        let cookie =
+            parse_set_cookie("http://example.test/", "sid=abc; Expires=Wed, 21 Oct 2026 07:28:00 GMT")
+                .unwrap();
+        assert_eq!(cookie["expires"], json!(1_792_567_680.0));
+        let epoch =
+            parse_set_cookie("http://example.test/", "sid=; Expires=Thu, 01 Jan 1970 00:00:00 GMT")
+                .unwrap();
+        assert_eq!(epoch["expires"], json!(0.0));
+
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let both = parse_set_cookie(
+            "http://example.test/",
+            "sid=abc; Max-Age=3600; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+        )
+        .unwrap();
+        let expires = both["expires"].as_f64().expect("expires");
+        assert!(expires >= before + 3500.0, "Max-Age must win: {both}");
+    }
+
+    #[test]
+    fn cookie_url_strips_ipv6_port_and_domains_match() {
+        assert_eq!(
+            parse_cookie_url("http://[::1]:8080/path?x=1"),
+            Some(("http".to_string(), "[::1]".to_string(), "/path".to_string()))
+        );
+        assert_eq!(
+            parse_cookie_url("https://user@[2001:DB8::1]/a"),
+            Some(("https".to_string(), "[2001:db8::1]".to_string(), "/a".to_string()))
+        );
+        assert!(cookie_domain_matches("[::1]", "::1"));
+        assert!(cookie_domain_matches("[::1]", "[::1]"));
+        assert!(cookie_domain_matches("sub.example.test", ".example.test"));
+        assert!(cookie_domain_matches("example.test", ".example.test"));
+        assert!(!cookie_domain_matches("notexample.test", ".example.test"));
+        assert!(!cookie_domain_matches("example.test", "sub.example.test"));
+    }
+
+    #[test]
+    fn expired_cookies_are_not_counted() {
+        assert!(cookie_is_expired(&json!({"expires": 10.0}), 20.0));
+        assert!(!cookie_is_expired(&json!({"expires": 30.0}), 20.0));
+        assert!(!cookie_is_expired(&json!({"expires": -1.0}), 20.0));
+        assert!(!cookie_is_expired(&json!({}), 20.0));
     }
 
     #[test]
@@ -1590,5 +2538,37 @@ mod tests {
             self.read_line(out)
         }
     }
-}
 
+    #[test]
+    fn adoption_errors_classify_before_cleanup_and_keep_validation() {
+        let bad = Error::proto(crate::wire::code::BAD_REQUEST, "bad interface");
+        let classified = classify_adoption_error(bad, "t1", true, Some(false));
+        assert_eq!(classified.code(), crate::wire::code::BAD_REQUEST);
+
+        let unsupported = Error::proto(crate::wire::code::UNSUPPORTED, "bad setting");
+        let classified = classify_adoption_error(unsupported, "t1", true, Some(false));
+        assert_eq!(classified.code(), crate::wire::code::UNSUPPORTED);
+
+        let loss = Error::Cdp(crate::cdp::CdpError::Remote {
+            method: "Runtime.evaluate".to_string(),
+            message: "Cannot find context with specified id".to_string(),
+        });
+        let classified = classify_adoption_error(loss, "t1", false, Some(true));
+        assert_eq!(classified.code(), crate::wire::code::INTERNAL);
+
+        let loss = Error::Cdp(crate::cdp::CdpError::Remote {
+            method: "Runtime.evaluate".to_string(),
+            message: "No target with given id".to_string(),
+        });
+        let classified = classify_adoption_error(loss, "t1", false, Some(false));
+        assert_eq!(classified.code(), crate::wire::code::NO_VIEW);
+
+        let other = Error::proto(crate::wire::code::INTERNAL, "engine refused");
+        let classified = classify_adoption_error(other, "t1", true, None);
+        assert_eq!(classified.code(), crate::wire::code::NO_VIEW);
+
+        let other = Error::proto(crate::wire::code::INTERNAL, "engine refused");
+        let classified = classify_adoption_error(other, "t1", false, None);
+        assert_eq!(classified.code(), crate::wire::code::INTERNAL);
+    }
+}

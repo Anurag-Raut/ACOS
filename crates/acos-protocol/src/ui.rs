@@ -64,6 +64,16 @@ impl Bounds {
         self.0[3] - self.0[1]
     }
 
+    /// Width in pixels widened to i64 before subtraction.
+    pub const fn width_i64(self) -> i64 {
+        self.0[2] as i64 - self.0[0] as i64
+    }
+
+    /// Height in pixels widened to i64 before subtraction.
+    pub const fn height_i64(self) -> i64 {
+        self.0[3] as i64 - self.0[1] as i64
+    }
+
     /// True when the rectangle has non-negative width/height.
     pub const fn is_valid(self) -> bool {
         self.0[0] <= self.0[2] && self.0[1] <= self.0[3]
@@ -514,6 +524,12 @@ pub struct UiNode {
     /// Whether the node is selected (`View.isSelected()`).
     #[serde(default)]
     pub selected: bool,
+    /// true for a node from a WebView's page (AccessibilityNodeProvider virtual node), not an Android View.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub r#virtual: bool,
+    /// true for the Android View hosting a WebView (including subclasses), not its page nodes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub webview: bool,
     /// Whether this is a password field (`AccessibilityNodeInfo.isPassword()`,
     /// i.e. the view's `inputType` carries `TYPE_TEXT_VARIATION_PASSWORD`).
     ///
@@ -629,6 +645,8 @@ impl UiNode {
             scrollable: false,
             checked: false,
             selected: false,
+            r#virtual: false,
+            webview: false,
             password: false,
             children: Vec::new(),
             package: String::new(),
@@ -1371,6 +1389,11 @@ mod tests {
         assert_eq!("[42,317][231,368]".parse::<Bounds>().unwrap(), b);
         assert_eq!(b.width(), 189);
         assert_eq!(b.height(), 51);
+        assert_eq!(b.width_i64(), 189);
+        assert_eq!(b.height_i64(), 51);
+        let extreme = Bounds::new(-1, 0, i32::MAX, i32::MAX);
+        assert_eq!(extreme.width_i64(), 2_147_483_648);
+        assert_eq!(extreme.height_i64(), i64::from(i32::MAX));
         assert_eq!(b.center(), (136, 342));
         assert!(b.is_valid());
         assert!(!Bounds::new(10, 0, 5, 1).is_valid());

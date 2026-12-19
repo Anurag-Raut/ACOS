@@ -1,0 +1,48 @@
+version: 1
+name: webview-file-swap
+description: >-
+  The provider serves file:// reads from the opened descriptor after validating
+  its real path against the app data directory; a symlink repeatedly swapped
+  between an app-private file and a readable outside file must never serve the
+  outside content.
+app: fixtures/build/apps/webview-settings-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewsettings/.MainActivity
+      extras: {arm: fileswap}
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "fileswap ready"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "fileswap setup link=ok read=ok outside-read=ok"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {regex: '(?m)^fileswap result="swap done inside=[1-9][0-9]* denied=[1-9][0-9]* outside=0 unknown=0 total=160 outcomes=160 swapIn=[1-9][0-9]* swapOut=[1-9][0-9]* flipperErrors=0"$'}
+      timeout_ms: 60000
