@@ -512,3 +512,40 @@ Branch `v091/fix8-m`, from `origin/release/0.9.1` (`8ab3508ad`).
 - `cargo test -p acos-mcp --test docs --test guide --test documentation_args` -> 1/14/4 passed.
 - `cargo test -p acos-services --test modules_doc` -> 2 passed.
 - `tools/verify/check-layout.sh` -> `check-layout: ok`.
+
+## Review fix round 9 (P)
+
+Branch `v091/fix9-p`, from `origin/release/0.9.1` (`712bdcf01`). File set: `tools/compat/**`.
+
+| Item | Result |
+|---|---|
+| A8-1 text-box ink | Every visible `webview:true` host now needs at least one owned visible `virtual:true` text node whose box, clipped to the host's visible bounds and screen and minus the host's 8 px dilated masks, is >=50% exposed and has >=2 colours and >=1% non-dominant pixels. Whole-page gates stay. Paint elsewhere, including a 12 px sibling-button ramp or an ancestor FrameLayout foreground, cannot satisfy the text-box requirement. |
+| A8-2 host ownership | Every visible marked host is checked, not only innermost hosts. Virtual nodes belong only to their nearest marked ancestor; on an outer host nested marked hosts and their whole subtrees are ordinary masks. Any host `BLANK_WEBVIEW` -> `BLANK_WEBVIEW`; otherwise any host `WEBVIEW_UNVERIFIED` -> `WEBVIEW_UNVERIFIED`; only all hosts `works` -> `works`. |
+| A8-3 clipped error | `chromium_error_page` now checks each visible marked host's own error text and owned visible virtual nodes whose box intersects that host's visible bounds (ownership plus intersection, not full containment). Evidence uses the same ownership and clipping. |
+| Ambiguity | Missing bounds, zero-size visible area, or an owned text box less than 50% exposed (mask covers most) yields `WEBVIEW_UNVERIFIED`, never `works`. |
+| Tests | Added Astra's probes: A8-1 sibling button 12 px ramp (with and without full-size virtual ImageView), A8-1 ancestor-foreground variant, A8-2 nested `com.app.Browser` and `com.app.CustomWebview`, A8-3 clipped Chromium error (clip at 10 and 0). Added positive control: two genuinely painted nested WebViews stays `works`. Existing tests strengthened: masked/mostly-masked page text on a painted page now `WEBVIEW_UNVERIFIED`; offscreen WebView with no visible area now `WEBVIEW_UNVERIFIED`; Chromium error subtree test updated to a properly owned virtual child (still `CHROMIUM_ERROR_PAGE`). |
+
+### Verification
+
+- `python3 -I tools/compat/test_run_app_set.py` -> **76 tests OK** (71 prior + 5 added).
+- 10-app set under `run-exclusive.sh --task fix9-p` + `guarded.sh --mem 12G --time 580` with isolated `fix9-p` session/broker sockets:
+
+| App | Framework | Result | First failure code | Cause |
+|---|---|---|---|---|
+| RefApp dev-f52df4f (control) | React Native | works | - | launched, tree 29 nodes, 2 tap(s) OK |
+| Jerboa 0.0.88 | Jetpack Compose | works | - | launched, tree 18 nodes, 2 tap(s) OK |
+| Joplin 3.7.14 | React Native | works | - | launched, tree 15 nodes, 2 tap(s) OK |
+| Breezy Weather 6.2.2 | Jetpack Compose | works | - | launched, tree 20 nodes, 2 tap(s) OK |
+| Material Files 1.7.5 | Classic XML/Kotlin | works | - | launched, tree 6 nodes, 2 tap(s) OK |
+| Tusky 33.1 | Classic XML/Kotlin | works | - | launched, tree 6 nodes, 2 tap(s) OK |
+| Fossify Gallery 1.14.3 | Classic XML/Kotlin (Glide) | works | - | launched, tree 7 nodes, 2 tap(s) OK |
+| NewPipe 0.29.3 | Classic XML/Kotlin | works | - | launched, tree 6 nodes, 2 tap(s) OK |
+| Aves 1.15.14 | Flutter | works | - | launched, tree 13 nodes, 2 tap(s) OK |
+| FluffyChat 2.11.6 | Flutter | works | - | launched, tree 7 nodes, 2 tap(s) OK |
+
+No app changed verdict; Joplin stayed `works`.
+- `tools/verify/check-layout.sh` -> `check-layout: ok`.
+- `cargo test -p acos-mcp --test docs --test guide --test documentation_args` -> **19 passed** (docs 1, documentation_args 4, guide 14).
+- `cargo test -p acos-services --test modules_doc` -> **2 passed**.
+- Skipped: `cargo test -p acos-protocol` (no `acos-protocol` or docs changes in this brief).
+- Cleanup: own WebView broker PID 53094 killed by PID; `.cache/target` deleted.

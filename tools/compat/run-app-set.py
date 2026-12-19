@@ -450,15 +450,29 @@ def _ancestors(nodes, index):
     return result
 
 
-def _is_descendant(nodes, child, ancestor):
-    parent = nodes[child].get("_parent")
+def _webview_owner(nodes, index):
+    parent = nodes[index].get("_parent")
     seen = set()
     while isinstance(parent, int) and 0 <= parent < len(nodes) and parent not in seen:
-        if parent == ancestor:
-            return True
         seen.add(parent)
+        if is_webview_node(nodes[parent]):
+            return parent
         parent = nodes[parent].get("_parent")
-    return False
+    return None
+
+
+def _node_visible(node):
+    return node.get("visible") is not False and node.get("occluded") is not True
+
+
+def _intersect_rects(a, b):
+    x1 = max(a[0], b[0])
+    y1 = max(a[1], b[1])
+    x2 = min(a[2], b[2])
+    y2 = min(a[3], b[3])
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return x1, y1, x2, y2
 
 
 def _text_is_uniform(stats):
@@ -467,40 +481,44 @@ def _text_is_uniform(stats):
         fraction < MIN_NON_DOMINANT_FRACTION and ink < TEXT_MIN_INK_PIXELS)
 
 
+def _box_has_ink(stats):
+    _total, distinct, fraction, _ink = stats
+    return distinct >= TEXT_MIN_DISTINCT_COLORS and fraction >= MIN_NON_DOMINANT_FRACTION
+
+
 def uniform_regions(nodes, shot_path):
     image = _png_rows(shot_path)
     width, height = image[0], image[1]
-    visible_webviews = []
-    for index, node in enumerate(nodes):
-        if not isinstance(node, dict):
-            continue
-        if node.get("visible") is False or node.get("occluded") is True:
-            continue
-        if is_webview_node(node):
-            visible_webviews.append(index)
-    innermost = [
-        index for index in visible_webviews
-        if not any(other != index and _is_descendant(nodes, other, index)
-                   for other in visible_webviews)
+    owners = {
+        index: _webview_owner(nodes, index)
+        for index, node in enumerate(nodes)
+        if isinstance(node, dict) and node.get("virtual") is True
+    }
+    visible_webviews = [
+        index for index, node in enumerate(nodes)
+        if isinstance(node, dict) and is_webview_node(node) and _node_visible(node)
     ]
     geometries = {}
-    candidate_errors = {}
-    webviews_present = 0
-    webviews_checked = 0
-    for index in innermost:
+    host_failures = {}
+    for index in visible_webviews:
         node = nodes[index]
         rect = node_bounds(node)
         if rect is None:
-            if parse_bounds(node.get("bounds")) is None and parse_bounds(node.get("visible_bounds")) is None:
-                candidate_errors[index] = "WebView rect %r has no checkable bounds" % (
-                    node.get("bounds"),)
+            host_failures[index] = (
+                "WEBVIEW_UNVERIFIED",
+                "WebView rect %r has no checkable bounds" % (node.get("bounds"),))
             continue
-        webviews_present += 1
         clipped = _clip_rect(rect, width, height)
         if clipped is None:
+            host_failures[index] = (
+                "WEBVIEW_UNVERIFIED",
+                "WebView present but no unoccluded on-screen region was checked")
             continue
         interior = _inset_rect(clipped)
         if interior is None:
+            host_failures[index] = (
+                "WEBVIEW_UNVERIFIED",
+                "WebView present but no unoccluded on-screen region was checked")
             continue
         ancestors = _ancestors(nodes, index)
         masks = []
@@ -509,8 +527,7 @@ def uniform_regions(nodes, shot_path):
                 continue
             if other_index in ancestors:
                 continue
-            if (_is_descendant(nodes, other_index, index)
-                    and other.get("virtual") is True):
+            if other.get("virtual") is True and owners.get(other_index) == index:
                 continue
             other_rect = _raw_bounds(other)
             if other_rect is not None and _rects_intersect(other_rect, clipped):
@@ -520,28 +537,51 @@ def uniform_regions(nodes, shot_path):
                     other_rect[2] + WEBVIEW_INSET_MAX_PX,
                     other_rect[3] + WEBVIEW_INSET_MAX_PX,
                 ))
-        page_text = any(
-            isinstance(other, dict)
-            and other.get("virtual") is True
-            and _node_text(other)
-            and other.get("visible") is not False
-            and other.get("occluded") is not True
-            and _is_descendant(nodes, other_index, index)
-            for other_index, other in enumerate(nodes)
-        )
+        text_ok = False
+        ambiguous = False
+        for other_index, other in enumerate(nodes):
+            if not isinstance(other, dict):
+                continue
+            if other.get("virtual") is not True or owners.get(other_index) != index:
+                continue
+            if not _node_visible(other) or not _node_text(other):
+                continue
+            text_rect = node_bounds(other)
+            if text_rect is None:
+                ambiguous = True
+                continue
+            box = _intersect_rects(text_rect, rect)
+            if box is None:
+                ambiguous = True
+                continue
+            box_clipped = _clip_rect(box, width, height)
+            if box_clipped is None:
+                ambiguous = True
+                continue
+            box_area = (box_clipped[2] - box_clipped[0]) * (box_clipped[3] - box_clipped[1])
+            stats = pixel_region_stats(image, box_clipped, masks)
+            if stats is None or stats[0] <= 0:
+                ambiguous = True
+                continue
+            if stats[0] < box_area * 0.5:
+                ambiguous = True
+                continue
+            if _box_has_ink(stats):
+                text_ok = True
         geometries[index] = {
             "rect": rect,
             "clipped": clipped,
             "interior": interior,
             "masks": masks,
-            "page_text": page_text,
+            "text_ok": text_ok,
+            "ambiguous": ambiguous,
         }
 
     native_failures = {}
     for index, node in enumerate(nodes):
         if not isinstance(node, dict):
             continue
-        if node.get("visible") is False or node.get("occluded") is True:
+        if not _node_visible(node):
             continue
         if is_webview_node(node):
             continue
@@ -579,13 +619,14 @@ def uniform_regions(nodes, shot_path):
                 label, node.get("bounds"), distinct, fraction * 100.0, ink)
 
     for index, node in enumerate(nodes):
-        if not isinstance(node, dict):
-            continue
-        if index in native_failures:
+        if isinstance(node, dict) and index in native_failures:
             return "BLANK_WEBVIEW", native_failures[index]
-        if index in candidate_errors:
-            return "BLANK_WEBVIEW", candidate_errors[index]
-        if index not in geometries:
+
+    host_results = []
+    for index in visible_webviews:
+        node = nodes[index]
+        if index in host_failures:
+            host_results.append(host_failures[index])
             continue
         geometry = geometries[index]
         interior = geometry["interior"]
@@ -595,23 +636,38 @@ def uniform_regions(nodes, shot_path):
         interior_area = (interior[2] - interior[0]) * (interior[3] - interior[1])
         if total < interior_area * WEBVIEW_MIN_EXPOSED_FRACTION:
             exposed_pct = (total * 100.0 / interior_area) if interior_area else 0.0
-            return "WEBVIEW_UNVERIFIED", (
+            host_results.append((
+                "WEBVIEW_UNVERIFIED",
                 "WebView rect %s has only %.1f%% of its inset area exposed"
-                % (node.get("bounds"), exposed_pct))
-        webviews_checked += 1
+                % (node.get("bounds"), exposed_pct)))
+            continue
         _total, distinct, fraction, ink = stats
         if distinct < WEBVIEW_MIN_DISTINCT_COLORS or fraction < MIN_NON_DOMINANT_FRACTION:
-            return "BLANK_WEBVIEW", (
+            host_results.append((
+                "BLANK_WEBVIEW",
                 "WebView rect %s is uniform (%d colours, %.2f%% non-dominant, %d ink px)"
-                % (node.get("bounds"), distinct, fraction * 100.0, ink))
-        if not geometry["page_text"]:
-            return "WEBVIEW_UNVERIFIED", (
-                "WebView rect %s has no visible virtual page text"
-                % (node.get("bounds"),))
-    if webviews_present > 0 and webviews_checked == 0:
-        return "BLANK_WEBVIEW", "WebView present but no unoccluded on-screen region was checked"
+                % (node.get("bounds"), distinct, fraction * 100.0, ink)))
+            continue
+        if geometry["ambiguous"]:
+            host_results.append((
+                "WEBVIEW_UNVERIFIED",
+                "WebView rect %s has ambiguous virtual text attribution"
+                % (node.get("bounds"),)))
+            continue
+        if not geometry["text_ok"]:
+            host_results.append((
+                "WEBVIEW_UNVERIFIED",
+                "WebView rect %s has no exposed inked virtual page text"
+                % (node.get("bounds"),)))
+            continue
+        host_results.append(("WORKS", None))
+    for code, reason in host_results:
+        if code == "BLANK_WEBVIEW":
+            return code, reason
+    for code, reason in host_results:
+        if code == "WEBVIEW_UNVERIFIED":
+            return code, reason
     return None
-
 
 CHROMIUM_ERROR_MARKERS = (
     "webpage not available",
@@ -627,44 +683,53 @@ CHROMIUM_ERROR_MARKERS = (
 CHROMIUM_ERROR_RE = re.compile(r"(?:net::)?\berr_[a-z0-9_]+\b|\bdns_probe_[a-z0-9_]+\b", re.IGNORECASE)
 
 
-def chromium_error_page(nodes):
-    has_webview = any(isinstance(n, dict) and is_webview_node(n) for n in nodes)
-    if not has_webview:
-        return None
-    webview_rects = []
-    for node in nodes:
-        if not isinstance(node, dict) or not is_webview_node(node):
+def _chromium_error_text(node):
+    for key in ("text", "content_desc"):
+        value = node.get(key)
+        if not isinstance(value, str):
             continue
-        rect = node_bounds(node)
-        if rect is None:
-            rect = parse_bounds(node.get("visible_bounds")) or parse_bounds(node.get("bounds"))
-        if rect is not None:
-            webview_rects.append(rect)
-    for node in nodes:
-        if not isinstance(node, dict):
+        stripped = value.strip()
+        if not stripped:
             continue
-        if not is_webview_node(node):
-            rect = node_bounds(node)
-            if rect is None or not any(
-                rect[0] >= outer[0]
-                and rect[1] >= outer[1]
-                and rect[2] <= outer[2]
-                and rect[3] <= outer[3]
-                for outer in webview_rects
-            ):
-                continue
-        for key in ("text", "content_desc"):
-            value = node.get(key)
-            if not isinstance(value, str):
-                continue
-            stripped = value.strip()
-            if not stripped:
-                continue
-            lowered = stripped.lower()
-            if any(marker in lowered for marker in CHROMIUM_ERROR_MARKERS) or CHROMIUM_ERROR_RE.search(stripped):
-                return stripped[:120]
+        lowered = stripped.lower()
+        if any(marker in lowered for marker in CHROMIUM_ERROR_MARKERS) or CHROMIUM_ERROR_RE.search(stripped):
+            return stripped[:120]
     return None
 
+
+def chromium_error_page(nodes):
+    if not any(isinstance(node, dict) and is_webview_node(node) for node in nodes):
+        return None
+    owners = {
+        index: _webview_owner(nodes, index)
+        for index, node in enumerate(nodes)
+        if isinstance(node, dict) and node.get("virtual") is True
+    }
+    for host_index, host in enumerate(nodes):
+        if not isinstance(host, dict) or not is_webview_node(host):
+            continue
+        if not _node_visible(host):
+            continue
+        found = _chromium_error_text(host)
+        if found:
+            return found
+        host_rect = _raw_bounds(host)
+        if host_rect is None:
+            continue
+        for other_index, other in enumerate(nodes):
+            if other_index == host_index or not isinstance(other, dict):
+                continue
+            if other.get("virtual") is not True or owners.get(other_index) != host_index:
+                continue
+            if not _node_visible(other):
+                continue
+            rect = _raw_bounds(other)
+            if rect is None or not _rects_intersect(rect, host_rect):
+                continue
+            found = _chromium_error_text(other)
+            if found:
+                return found
+    return None
 
 def blank_webview_outcome(nodes, shot_path):
     if _old_tree_webview_uncertain(nodes):
