@@ -876,6 +876,8 @@ pub struct DeclaredComponent {
     pub class: String,
     /// `android:exported`.
     pub exported: bool,
+    /// Effective `android:permission` (application permission inherited).
+    pub permission: Option<String>,
     /// `android:launchMode` (`standard`=0, `singleTop`=1, ...).
     pub launch_mode: i32,
     /// Intent filters.
@@ -891,6 +893,7 @@ impl DeclaredComponent {
             // `PackageParser`: an omitted `android:exported` is true exactly
             // when the component declares an intent filter.
             exported: c.exported.unwrap_or(!c.intent_filters.is_empty()),
+            permission: c.permission.clone(),
             launch_mode: launch_mode_code(c.launch_mode.as_deref()),
             filters: c.intent_filters.iter().map(Filter::from_apk).collect(),
         }
@@ -917,6 +920,8 @@ pub struct PackageRecord {
     pub package: String,
     /// uid.
     pub uid: i32,
+    /// Manifest `targetSdkVersion`, when known.
+    pub target_sdk: Option<u32>,
     /// Declared activities.
     pub activities: Vec<DeclaredComponent>,
     /// Declared services.
@@ -934,6 +939,7 @@ impl PackageRecord {
         Self {
             package: manifest.package.clone(),
             uid,
+            target_sdk: manifest.target_sdk,
             activities: manifest
                 .activities
                 .iter()
@@ -1793,10 +1799,34 @@ pub struct ReceiverRecord {
     pub receiver: u64,
     /// Owning package (empty when the registering caller did not name one).
     pub package: String,
+    /// Authenticated registering UID.
+    pub uid: u32,
+    /// Sender permission required by the registration.
+    pub required_permission: Option<String>,
     /// The `IntentFilter` facts the broadcast is matched on.
     pub filter: ReceiverFilter,
     /// `registerReceiver` flags.
     pub flags: i32,
+}
+
+/// One skipped broadcast candidate. Diagnostics stay internal to AMS and
+/// never include intent extras.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BroadcastSkipDiagnostic {
+    /// Why the candidate was skipped.
+    pub reason: String,
+    /// Intent action, when present.
+    pub action: Option<String>,
+    /// Authenticated sender UID.
+    pub sender_uid: u32,
+    /// Receiver owner UID.
+    pub receiver_uid: Option<u32>,
+    /// Receiver package.
+    pub receiver_package: String,
+    /// Manifest receiver class, when applicable.
+    pub receiver_class: Option<String>,
+    /// Permission that failed the check, when applicable.
+    pub permission: Option<String>,
 }
 
 /// One published content provider.
@@ -2040,6 +2070,8 @@ pub struct AmsState {
     /// class (`IApplicationThread.scheduleReceiver`), it is not an
     /// `IIntentReceiver` delivery.
     pub pending_manifest_receivers: Vec<PendingManifestReceiver>,
+    /// Internal skip diagnostics for policy-filtered broadcast candidates.
+    pub broadcast_skips: Vec<BroadcastSkipDiagnostic>,
     /// The session's one runtime-permission table (MODNOTIF2). Only the
     /// permission-controller request path in [`dispatch`] reads it; `None` in a
     /// bare unit-test state, where a request resolves as unsupported.
@@ -2180,6 +2212,243 @@ impl AmsState {
                 .is_some_and(|mapped| mapped % 100_000 == target_app_id)
     }
 
+    fn component_permission(
+        &self,
+        permission: Option<&str>,
+        uid: u32,
+        owning_uid: Option<u32>,
+        exported: bool,
+    ) -> i32 {
+        if let Some(store) = self.runtime_permissions.clone() {
+            let store = store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            store.check_component_permission(permission, uid, owning_uid, exported)
+        } else {
+            crate::permissions::PermissionStore::default()
+                .check_component_permission(permission, uid, owning_uid, exported)
+        }
+    }
+
+    fn validate_dynamic_registration(
+        &self,
+        uid: u32,
+        package: &str,
+        filter: &ReceiverFilter,
+        flags: i32,
+        receiver_is_null: bool,
+    ) -> Result<()> {
+        if crate::permissions::is_isolated_uid(uid) {
+            return Err(ServiceError::Android {
+                code: crate::exception::EX_SECURITY,
+                message: format!("Permission Denial: registerReceiver from isolated uid {uid}"),
+            });
+        }
+        if !caller_is_system(uid) && package != "android" && !self.package_matches_uid(package, uid)
+        {
+            return Err(ServiceError::Android {
+                code: crate::exception::EX_SECURITY,
+                message: format!(
+                    "Permission Denial: package {package} does not belong to uid {uid}"
+                ),
+            });
+        }
+        let explicit_export_state = flags & (RECEIVER_EXPORTED | RECEIVER_NOT_EXPORTED);
+        if explicit_export_state == (RECEIVER_EXPORTED | RECEIVER_NOT_EXPORTED) {
+            return Err(ServiceError::Android {
+                code: crate::exception::EX_ILLEGAL_ARGUMENT,
+                message: "Receiver can't specify both RECEIVER_EXPORTED and RECEIVER_NOT_EXPORTEDflag"
+                    .into(),
+            });
+        }
+        let change_applies = self
+            .manifests
+            .package(package)
+            .and_then(|record| record.target_sdk)
+            .is_some_and(|sdk| sdk >= 34);
+        if change_applies
+            && flags & RECEIVER_VISIBLE_TO_INSTANT_APPS != 0
+            && flags & RECEIVER_NOT_EXPORTED != 0
+        {
+            return Err(ServiceError::Android {
+                code: crate::exception::EX_ILLEGAL_ARGUMENT,
+                message: "Receiver can't specify both RECEIVER_VISIBLE_TO_INSTANT_APPS and RECEIVER_NOT_EXPORTED flag"
+                    .into(),
+            });
+        }
+        if !receiver_is_null && explicit_export_state == 0 && change_applies {
+            if let Some(protected) = framework_protected_broadcasts() {
+                let only_protected = !filter.actions.is_empty()
+                    && filter.actions.iter().all(|action| protected.contains(action));
+                if !only_protected {
+                    return Err(ServiceError::Android {
+                        code: crate::exception::EX_SECURITY,
+                        message: format!(
+                            "{package}: One of RECEIVER_EXPORTED or RECEIVER_NOT_EXPORTED should be specified when a receiver isn't being registered exclusively for system broadcasts"
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn skip_dynamic_receiver(
+        &mut self,
+        receiver: &ReceiverRecord,
+        sender: &BroadcastSender,
+        action: Option<&str>,
+    ) -> bool {
+        let permission = receiver.required_permission.as_deref();
+        if self.component_permission(permission, sender.uid, None, true)
+            != crate::permissions::PERMISSION_GRANTED
+        {
+            self.broadcast_skips.push(BroadcastSkipDiagnostic {
+                reason: if permission.is_some() {
+                    "required sender permission".to_string()
+                } else if crate::permissions::is_isolated_uid(sender.uid) {
+                    "isolated sender".to_string()
+                } else {
+                    "sender not allowed".to_string()
+                },
+                action: action.map(str::to_string),
+                sender_uid: sender.uid,
+                receiver_uid: Some(receiver.uid),
+                receiver_package: receiver.package.clone(),
+                receiver_class: None,
+                permission: permission.map(str::to_string),
+            });
+            return true;
+        }
+        if self.component_permission(
+            None,
+            sender.uid,
+            Some(receiver.uid),
+            receiver_exported(receiver.flags),
+        ) != crate::permissions::PERMISSION_GRANTED
+        {
+            self.broadcast_skips.push(BroadcastSkipDiagnostic {
+                reason: if crate::permissions::is_isolated_uid(sender.uid) {
+                    "isolated sender".to_string()
+                } else {
+                    "not exported".to_string()
+                },
+                action: action.map(str::to_string),
+                sender_uid: sender.uid,
+                receiver_uid: Some(receiver.uid),
+                receiver_package: receiver.package.clone(),
+                receiver_class: None,
+                permission: None,
+            });
+            return true;
+        }
+        false
+    }
+
+    fn skip_manifest_receiver(
+        &mut self,
+        component: &DeclaredComponent,
+        sender: &BroadcastSender,
+        action: Option<&str>,
+    ) -> bool {
+        let owner_uid = self
+            .manifests
+            .package(&component.package)
+            .and_then(|record| u32::try_from(record.uid).ok());
+        let Some(owner_uid) = owner_uid else {
+            self.broadcast_skips.push(BroadcastSkipDiagnostic {
+                reason: "unknown receiver owner".to_string(),
+                action: action.map(str::to_string),
+                sender_uid: sender.uid,
+                receiver_uid: None,
+                receiver_package: component.package.clone(),
+                receiver_class: Some(component.class.clone()),
+                permission: component.permission.clone(),
+            });
+            return true;
+        };
+        if self.component_permission(
+            component.permission.as_deref(),
+            sender.uid,
+            Some(owner_uid),
+            component.exported,
+        ) != crate::permissions::PERMISSION_GRANTED
+        {
+            let reason = if crate::permissions::is_isolated_uid(sender.uid) {
+                "isolated sender".to_string()
+            } else if !component.exported {
+                "not exported".to_string()
+            } else if let Some(permission) = component.permission.as_deref() {
+                format!("requires {permission}")
+            } else {
+                "sender not allowed".to_string()
+            };
+            self.broadcast_skips.push(BroadcastSkipDiagnostic {
+                reason,
+                action: action.map(str::to_string),
+                sender_uid: sender.uid,
+                receiver_uid: Some(owner_uid),
+                receiver_package: component.package.clone(),
+                receiver_class: Some(component.class.clone()),
+                permission: component.permission.clone(),
+            });
+            return true;
+        }
+        false
+    }
+
+    /// Validate and install one dynamic receiver registration. A null receiver
+    /// performs the sticky query without creating a record.
+    pub fn install_dynamic_receiver(
+        &mut self,
+        receiver: u64,
+        package: &str,
+        uid: u32,
+        required_permission: Option<String>,
+        filter: ReceiverFilter,
+        flags: i32,
+    ) -> Result<Option<IntentFacts>> {
+        let required_permission = required_permission.filter(|permission| !permission.is_empty());
+        self.validate_dynamic_registration(uid, package, &filter, flags, receiver == 0)?;
+        let stickies = self.matching_sticky_broadcast_records(&filter);
+        if receiver == 0 {
+            return Ok(stickies.into_iter().next().map(|sticky| sticky.intent));
+        }
+        let candidate = ReceiverRecord {
+            receiver,
+            package: package.to_string(),
+            uid,
+            required_permission: required_permission.clone(),
+            filter: filter.clone(),
+            flags,
+        };
+        let mut allowed = Vec::new();
+        for sticky in stickies {
+            if !self.skip_dynamic_receiver(
+                &candidate,
+                &sticky.sender,
+                sticky.intent.action.as_deref(),
+            ) {
+                allowed.push(sticky);
+            }
+        }
+        self.receivers.retain(|record| record.receiver != receiver);
+        self.receivers.push(candidate);
+        let reply = allowed.first().map(|sticky| sticky.intent.clone());
+        for sticky in allowed {
+            self.pending_receivers.push(PendingReceiver {
+                receiver,
+                intent: sticky.intent,
+                sender: sticky.sender,
+                result_code: 0,
+                result_data: None,
+                ordered: false,
+                initial_sticky: true,
+            });
+        }
+        Ok(reply)
+    }
+
     fn sender_for_pending_intent_creator(
         &self,
         uid: u32,
@@ -2188,8 +2457,7 @@ impl AmsState {
         if caller_is_system(uid) {
             return Ok(BroadcastSender::system());
         }
-        let app_id = uid % 100_000;
-        if (99_000..100_000).contains(&app_id) {
+        if crate::permissions::is_isolated_uid(uid) {
             return Err(ServiceError::Android {
                 code: crate::exception::EX_SECURITY,
                 message: format!(
@@ -3657,10 +3925,12 @@ impl AmsState {
         );
     }
 
-    pub fn register_receiver_with_filter(
+    pub fn install_accepted_receiver(
         &mut self,
         receiver: u64,
         package: &str,
+        uid: u32,
+        required_permission: Option<String>,
         filter: ReceiverFilter,
         flags: i32,
     ) {
@@ -3672,9 +3942,21 @@ impl AmsState {
         self.receivers.push(ReceiverRecord {
             receiver,
             package: package.to_string(),
+            uid,
+            required_permission: required_permission.filter(|permission| !permission.is_empty()),
             filter,
             flags,
         });
+    }
+
+    pub fn register_receiver_with_filter(
+        &mut self,
+        receiver: u64,
+        package: &str,
+        filter: ReceiverFilter,
+        flags: i32,
+    ) {
+        self.install_accepted_receiver(receiver, package, 0, None, filter, flags);
     }
 
     pub fn set_sticky_broadcast(&mut self, intent: IntentFacts) {
@@ -3846,6 +4128,7 @@ impl AmsState {
         // from `registerReceiver` (a null Intent) rather than a fabricated one.
         let registered_only = intent.flags & FLAG_RECEIVER_REGISTERED_ONLY != 0;
         let target = intent.package.as_deref().filter(|p| !p.is_empty());
+        let action = intent.action.as_deref();
         let mut matched = 0;
 
         if !registered_only {
@@ -3854,6 +4137,9 @@ impl AmsState {
                     if component.package != target {
                         continue;
                     }
+                }
+                if self.skip_manifest_receiver(&component, sender, action) {
+                    continue;
                 }
                 self.pending_manifest_receivers.push(PendingManifestReceiver {
                     package: component.package.clone(),
@@ -3866,7 +4152,7 @@ impl AmsState {
             }
         }
 
-        let mut dynamic: Vec<u64> = Vec::new();
+        let mut dynamic: Vec<ReceiverRecord> = Vec::new();
         if intent.component.is_none() {
             for receiver in &self.receivers {
                 if let Some(target) = target {
@@ -3875,13 +4161,16 @@ impl AmsState {
                     }
                 }
                 if receiver.filter.matches(intent) {
-                    dynamic.push(receiver.receiver);
+                    dynamic.push(receiver.clone());
                 }
             }
         }
         for receiver in dynamic {
+            if self.skip_dynamic_receiver(&receiver, sender, action) {
+                continue;
+            }
             self.pending_receivers.push(PendingReceiver {
-                receiver,
+                receiver: receiver.receiver,
                 intent: intent.clone(),
                 sender: sender.clone(),
                 result_code,
@@ -4078,6 +4367,9 @@ pub fn dispatch(
 /// into tag 0 record the caller rather than pretending tag 0 asked itself).
 pub const BROADCAST_OPTION_FLAGS: &str = "android:broadcast.flags";
 pub const BROADCAST_FLAG_SHARE_IDENTITY: i32 = 1 << 4;
+pub const RECEIVER_VISIBLE_TO_INSTANT_APPS: i32 = 0x1;
+pub const RECEIVER_EXPORTED: i32 = 0x2;
+pub const RECEIVER_NOT_EXPORTED: i32 = 0x4;
 
 const PROTECTED_BROADCAST_ACTIONS: &[&str] = &[
     "android.intent.action.BATTERY_CHANGED",
@@ -4093,6 +4385,25 @@ const PROTECTED_BROADCAST_ACTIONS: &[&str] = &[
 
 fn caller_is_system(uid: u32) -> bool {
     uid == 0 || uid == crate::permissions::SYSTEM_UID
+}
+
+fn receiver_exported(flags: i32) -> bool {
+    flags & RECEIVER_NOT_EXPORTED == 0
+}
+
+fn framework_protected_broadcasts() -> Option<&'static BTreeSet<String>> {
+    static PROTECTED: std::sync::OnceLock<Option<BTreeSet<String>>> = std::sync::OnceLock::new();
+    PROTECTED
+        .get_or_init(|| {
+            let path = crate::workspace_path(".cache/boot/android-34/framework-res.apk")?;
+            let apk = acos_apk::Apk::open(path).ok()?;
+            let manifest = apk.manifest().ok()?;
+            if manifest.protected_broadcasts.is_empty() {
+                return None;
+            }
+            Some(manifest.protected_broadcasts.into_iter().collect())
+        })
+        .as_ref()
 }
 
 fn broadcast_shares_identity(options: Option<&Bundle>) -> bool {
@@ -4310,31 +4621,32 @@ pub fn dispatch_with_caller(
                 4
             };
             let filter_index = receiver_index + 1;
+            let package = value(1)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
             let receiver = value(receiver_index)
                 .and_then(Value::as_binder)
                 .map(|b| b.0)
                 .unwrap_or(0);
-            let filter = receiver_filter_from_parcelable(value(filter_index).and_then(Value::as_parcelable));
+            let filter = receiver_filter_from_parcelable(
+                value(filter_index).and_then(Value::as_parcelable),
+            );
+            let required_permission = value(filter_index + 1)
+                .and_then(Value::as_str)
+                .map(str::to_string);
             let flags = value(filter_index + 3).and_then(Value::as_int).unwrap_or(0);
-            let stickies = state.matching_sticky_broadcast_records(&filter);
-            let reply_intent = stickies
-                .first()
-                .map(|sticky| sticky.intent.to_parcelable())
+            let sticky = state.install_dynamic_receiver(
+                receiver,
+                &package,
+                acos_parcel::calling_uid(),
+                required_permission,
+                filter,
+                flags,
+            )?;
+            let reply_intent = sticky
+                .map(|intent| intent.to_parcelable())
                 .unwrap_or(Parcelable::Null);
-            if receiver != 0 {
-                state.register_receiver_with_filter(receiver, "", filter, flags);
-                for sticky in stickies {
-                    state.pending_receivers.push(PendingReceiver {
-                        receiver,
-                        intent: sticky.intent,
-                        sender: sticky.sender,
-                        result_code: 0,
-                        result_data: None,
-                        ordered: false,
-                        initial_sticky: true,
-                    });
-                }
-            }
             vec![Value::TypedObject(reply_intent)]
         }
         "unregisterReceiver" => {

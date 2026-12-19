@@ -178,6 +178,7 @@ mod tests {
             services: Vec::new(),
             receivers: Vec::new(),
             providers: Vec::new(),
+            protected_broadcasts: Vec::new(),
         }
     }
 

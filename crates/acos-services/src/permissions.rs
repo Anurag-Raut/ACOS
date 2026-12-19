@@ -57,6 +57,18 @@ pub const PERMISSION_GRANTED: i32 = 0;
 /// `PackageManager.PERMISSION_DENIED`.
 pub const PERMISSION_DENIED: i32 = -1;
 
+/// True for Android isolated and app-zygote isolated app ids.
+#[must_use]
+pub fn is_isolated_uid(uid: u32) -> bool {
+    (90_000..100_000).contains(&(uid % 100_000))
+}
+
+/// Per-user app id (`UserHandle.getAppId`).
+#[must_use]
+pub fn app_id(uid: u32) -> u32 {
+    uid % 100_000
+}
+
 /// `PackageManager.ACTION_REQUEST_PERMISSIONS`
 /// (`base/core/java/android/content/pm/PackageManager.java:4998`).
 pub const ACTION_REQUEST_PERMISSIONS: &str = "android.content.pm.action.REQUEST_PERMISSIONS";
@@ -759,9 +771,7 @@ impl PermissionStore {
         if app_id == AID_ROOT || app_id == AID_SYSTEM {
             return PERMISSION_GRANTED;
         }
-        // Isolated processes (`AID_ISOLATED_START`..`AID_ISOLATED_END`) get no
-        // permissions.
-        if (99000..100000).contains(&app_id) {
+        if is_isolated_uid(uid) {
             return PERMISSION_DENIED;
         }
         let owned: Vec<&(i32, String, Vec<String>)> = self
@@ -790,6 +800,39 @@ impl PermissionStore {
             }
         }
         PERMISSION_DENIED
+    }
+
+    /// `ActivityManager.checkComponentPermission`: root/system pass, isolated
+    /// uids get nothing, the owning app always passes, a private component
+    /// denies other callers, and an optional required permission is checked
+    /// against the uid's grants.
+    #[must_use]
+    pub fn check_component_permission(
+        &self,
+        permission: Option<&str>,
+        uid: u32,
+        owning_uid: Option<u32>,
+        exported: bool,
+    ) -> i32 {
+        let app = app_id(uid);
+        if app == 0 || app == SYSTEM_UID {
+            return PERMISSION_GRANTED;
+        }
+        if is_isolated_uid(uid) {
+            return PERMISSION_DENIED;
+        }
+        if let Some(owner) = owning_uid {
+            if app == app_id(owner) {
+                return PERMISSION_GRANTED;
+            }
+        }
+        if !exported {
+            return PERMISSION_DENIED;
+        }
+        match permission.filter(|name| !name.is_empty()) {
+            None => PERMISSION_GRANTED,
+            Some(permission) => self.check_uid_permission(uid, permission),
+        }
     }
 
     /// `checkPermission`: the runtime table wins over the manifest.
@@ -1171,6 +1214,90 @@ mod tests {
         assert_eq!(
             uid_store.check_uid_permission(99_001, "android.permission.UPDATE_DEVICE_STATS"),
             PERMISSION_DENIED
+        );
+    }
+
+    #[test]
+    fn component_permission_follows_aosp_uid_owner_export_and_grant_rules() {
+        const PERM: &str = "com.acos.permission.RECEIVE";
+        let mut store = PermissionStore::for_package("com.acos.primary", &[]);
+        store.set_uid_grants(vec![
+            (0, "root".into(), vec![]),
+            (1000, "system".into(), vec![]),
+            (10_200, "com.acos.receiver".into(), vec![]),
+            (10_300, "com.acos.granted".into(), vec![PERM.into()]),
+            (10_301, "com.acos.denied".into(), vec![]),
+            (10_400, "com.acos.shared.one".into(), vec![PERM.into()]),
+            (10_400, "com.acos.shared.two".into(), vec![]),
+            (90_001, "com.acos.isolated".into(), vec![PERM.into()]),
+            (99_001, "com.acos.zygote".into(), vec![PERM.into()]),
+        ]);
+
+        for uid in [0, 100_000, 1000, 1_001_000] {
+            assert_eq!(
+                store.check_component_permission(Some("missing"), uid, Some(10_200), false),
+                PERMISSION_GRANTED,
+                "root/system app id {uid} passes"
+            );
+        }
+        for uid in [90_001, 99_001, 100_000 + 90_001, 100_000 + 99_001] {
+            assert_eq!(
+                store.check_component_permission(Some(PERM), uid, Some(uid), true),
+                PERMISSION_DENIED,
+                "isolated/app-zygote uid {uid} is denied even as owner"
+            );
+        }
+        assert_eq!(
+            store.check_component_permission(Some("missing"), 10_200, Some(10_200), false),
+            PERMISSION_GRANTED,
+            "owning app id passes private and unpermissioned checks"
+        );
+        assert_eq!(
+            store.check_component_permission(None, 110_200, Some(10_200), false),
+            PERMISSION_GRANTED,
+            "same app id in another user passes"
+        );
+        for permission in [None, Some(""), Some(PERM), Some("missing")] {
+            assert_eq!(
+                store.check_component_permission(permission, 10_300, Some(10_200), false),
+                PERMISSION_DENIED,
+                "private receiver denies a different app id"
+            );
+        }
+        assert_eq!(
+            store.check_component_permission(None, 10_301, Some(10_200), true),
+            PERMISSION_GRANTED,
+            "exported receiver without permission is open"
+        );
+        assert_eq!(
+            store.check_component_permission(Some(""), 10_301, Some(10_200), true),
+            PERMISSION_GRANTED,
+            "empty permission is treated as absent"
+        );
+        assert_eq!(
+            store.check_component_permission(Some(PERM), 10_300, Some(10_200), true),
+            PERMISSION_GRANTED,
+            "exported receiver accepts a holder of its permission"
+        );
+        assert_eq!(
+            store.check_component_permission(Some(PERM), 10_301, Some(10_200), true),
+            PERMISSION_DENIED,
+            "exported receiver denies a sender without the permission"
+        );
+        assert_eq!(
+            store.check_component_permission(Some(PERM), 10_400, Some(10_200), true),
+            PERMISSION_GRANTED,
+            "any package grant on a shared uid satisfies the check"
+        );
+        assert_eq!(
+            store.check_component_permission(Some("missing"), 10_400, Some(10_200), true),
+            PERMISSION_DENIED,
+            "a shared uid does not inherit another permission"
+        );
+        assert_eq!(
+            store.check_component_permission(Some(PERM), 10_500, Some(10_200), true),
+            PERMISSION_DENIED,
+            "unknown uid without a grant is denied"
         );
     }
 }

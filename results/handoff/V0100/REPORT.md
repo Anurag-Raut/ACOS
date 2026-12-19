@@ -365,3 +365,86 @@ Selected real-ART scenarios (`fidelity=art-reference`, report `.cache/verify/wor
 - Receiver permission, exported state, and registration flag enforcement are P1b scope. P1a does not enforce `Component.permission`, `ReceiverRegistration.uid`, required permission, or export checks.
 - No FCM scenario proof was added. P1a used the existing battery transition pair and sticky controls for real-ART regression coverage.
 - `cargo fmt` was not run per worktree rules.
+
+## P1b · `v0100/broadcast-policy`
+
+| Item | Value |
+|---|---|
+| Branch | `v0100/broadcast-policy` |
+| Base | `4328dc8ed` (merge of P1a into `release/0.10.0`) |
+| Scope | Manifest and dynamic receiver policy checks and actual queued delivery counts |
+| Files | `crates/acos-apk/src/manifest.rs`, `crates/acos-apk/tests/w31_manifest_flags.rs`, `crates/acos-services/src/{ams.rs,ams_tests.rs,atms.rs,host.rs,permissions.rs}`, `crates/acos-services/src/{modules/auto_attach.rs,pms.rs,service_bind.rs,service_start.rs}`, `crates/acos-services/tests/{launch_origin.rs,multiwindow_module.rs,sysui1_permission_dialog.rs,tier1_deeplinks_picker.rs,w35_start_activity.rs}` |
+| Policy boundary | Complete BroadcastQueue, AppOps, firewall, cold-start behavior, and the ordered-broadcast limitation stay out of scope |
+
+### Changes
+
+- Parsed `application android:permission` inheritance into components, including explicit empty component permission clearing. Parsed root `protected-broadcast` declarations. Retained effective `DeclaredComponent.permission` and `PackageRecord.target_sdk`.
+- Added `PermissionStore::check_component_permission` with AOSP order: root and system pass, isolated and app-zygote UIDs fail, same app ID passes, private components deny other callers, and an optional declared permission checks shared UID grants. Reused the PMS UID grant table without a second cache.
+- Extended dynamic registration to store Binder UID, verified package, required permission, and flags on both registration messages. Non-system callers must name a package mapped to their UID; empty or forged packages and isolated callers fail with `EX_SECURITY`.
+- Validated `RECEIVER_EXPORTED`, `RECEIVER_NOT_EXPORTED`, and `RECEIVER_VISIBLE_TO_INSTANT_APPS` in legacy and feature signatures. Conflicting export bits fail with `EX_ILLEGAL_ARGUMENT`. Visible private receivers on target SDK 34+ fail with `EX_ILLEGAL_ARGUMENT`.
+- Enforced missing export flags only for non-null target SDK 34+ receivers whose filter is not known to contain only protected broadcasts. Classification uses cached `protected-broadcast` declarations from `.cache/boot/android-34/framework-res.apk`. Registration stays accepted when classification is unavailable; absent flags never become private. Null receiver registrations perform the sticky query without creating a record.
+- Applied manifest checks before queueing using effective permission, export state, and owner UID from the manifest record. Applied dynamic checks using sender permission with no owner exemption, then private export against the owner UID. Checked stickies with their original sender on registration, return, and replay. Recorded internal skip diagnostics with reason, action, UIDs, package, class, and permission, without extras.
+- Preserved eligible delivery order, package and component routing, registered-only behavior, sticky semantics, result handling, and ordinary counts. Kept the matched-count API and added `BroadcastOutcome.queued`.
+- Split only the current send's new dynamic and manifest matches under the AMS lock. The host encoded the manifest batch after releasing the lock with the reused manifest encoder. Older pending deliveries stay untouched. Manifest candidates without a live app thread count as matched but not queued.
+
+### Tests Added
+
+Two new tests in `crates/acos-apk/src/manifest.rs`:
+
+- `application_permission_is_inherited_and_empty_component_permission_clears_it`
+- `protected_broadcast_children_are_parsed_from_manifest_root`
+
+One new test in `crates/acos-services/src/permissions.rs`:
+
+- `component_permission_follows_aosp_uid_owner_export_and_grant_rules`
+
+Seven new tests in `crates/acos-services/src/ams_tests.rs`:
+
+- `dynamic_registration_validates_package_flags_and_target_sdk`
+- `manifest_receiver_policy_enforces_inherited_override_export_and_owner`
+- `dynamic_policy_checks_permission_export_sticky_identity_and_revocation`
+- `both_registration_signatures_store_authenticated_fields`
+- `broadcast_policy_preserves_target_component_routing_and_registered_only`
+- `host_broadcast_from_reports_actual_queued_deliveries`
+- `host_broadcast_from_leaves_older_pending_deliveries_untouched`
+
+Updated the P1a sticky replay fixture package and UID grant for the stricter package check, plus mechanical struct field updates at call sites.
+
+### Verification
+
+| Command | Result |
+|---|---|
+| `release_guard cargo test -p acos-apk --lib` | `42 passed; 0 failed; 0 ignored` |
+| `ACOS_APP_ONLY="jobs-probe battery-off-probe gms-probe" release_guard tools/build/build-apps.sh` | Selected APKs built |
+| `ACOS_APP_ONLY="counter service-provider hello-views launcher"` and `"proc-a proc-b"` fixture builds | Additional fixture prerequisites for full crate tests built |
+| `release_guard cargo test -p acos-services --lib` | `472 passed; 0 failed; 0 ignored; 0 measured` |
+| `release_guard cargo test -p acos-services --test mproc_intents --test binderpid_identity --test mproc8_service_bind --test battery_module` | `6 + 7 + 7 + 9 = 29 passed; 0 failed` |
+| `release_guard cargo test -p acos-services --test w28_intent_filter --test procuid_pending_intent --test modnotif4_notifications` | `12 + 3 + 5 = 20 passed; 0 failed` |
+| `release_guard cargo check -p acos-runtime` | Check passed |
+| `release_build` (`cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview`) | Build succeeded |
+| `release_scenarios 'scenario:battery-*,scenario:negative/battery-*,scenario:negative/system-battery-*,scenario:jobs-alarm-fire,scenario:negative/jobs-alarm-early-wrong,scenario:same-package-bind,scenario:negative/same-package-bind-wrong'` | `total=10 passed=5 pinned_failed=5 failed=0 skipped=0 false_pass=0 expectation_mismatch=0` |
+| `release_docs` (`acos-mcp docs/guide/documentation_args`, `acos-services modules_doc`, `check-layout.sh`) | `1 + 14 + 4 = 19` MCP tests passed, `2` modules doc tests passed, `check-layout: ok` |
+| `git diff --check` | Clean |
+
+Selected real-ART scenarios (`fidelity=art-reference`, report `.cache/verify/workability-20261219T154602Z.json`):
+
+| Scenario | Expected | Result |
+|---|---|---|
+| `scenarios/battery-off-unsupported.yaml` | `pass` | `pass` |
+| `scenarios/battery-sticky.yaml` | `pass` | `pass` |
+| `scenarios/battery-transitions.yaml` | `pass` | `pass` |
+| `scenarios/jobs-alarm-fire.yaml` | `pass` | `pass` |
+| `scenarios/negative/battery-off-unsupported-wrong.yaml` | `fail` (`ASSERTION_FAILED`) | `FAIL(pinned)` |
+| `scenarios/negative/battery-transitions-wrong.yaml` | `fail` (`ASSERTION_FAILED`) | `FAIL(pinned)` |
+| `scenarios/negative/jobs-alarm-early-wrong.yaml` | `fail` (`ASSERTION_FAILED`) | `FAIL(pinned)` |
+| `scenarios/negative/same-package-bind-wrong.yaml` | `fail` (`ASSERTION_FAILED`) | `FAIL(pinned)` |
+| `scenarios/negative/system-battery-off-wrong.yaml` | `fail` (`ASSERTION_FAILED`) | `FAIL(pinned)` |
+| `scenarios/same-package-bind.yaml` | `pass` | `pass` |
+
+The target 34 registration test confirmed the cached framework protected-broadcast set was available, contained `android.intent.action.BATTERY_CHANGED`, and did not contain its custom `dev.ACTION`.
+
+### Skipped or Deferred
+
+- Scope stays at the reviewed P1 checks. The ordered-broadcast limitation is preserved.
+- No cross-package G3 proof pair was added. G3 supplies the genuine second UID evidence.
+- `cargo fmt` was not run per worktree rules.

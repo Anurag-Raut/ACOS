@@ -257,6 +257,7 @@ fn host_with_two_activity_app() -> (ServiceHost, Arc<Mutex<WmsState>>, ModuleReg
         exported: true,
         launch_mode: 0,
         filters: Vec::new(),
+        permission: None,
     };
     atms.ams.manifests.packages.push(acos_services::ams::PackageRecord {
         package: PKG.to_string(),
@@ -545,6 +546,7 @@ fn add_alias(host: &ServiceHost, alias: &str, target: &str) {
             exported: true,
             launch_mode: 0,
             filters: Vec::new(),
+            permission: None,
         });
 }
 

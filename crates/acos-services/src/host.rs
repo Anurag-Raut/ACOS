@@ -920,6 +920,12 @@ impl Default for ServiceHost {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct BroadcastOutcome {
+    pub matched: i32,
+    pub queued: i32,
+}
+
 pub(crate) fn manifest_schedule_receiver_args(
     receiver: &crate::ams::PendingManifestReceiver,
     intent: &crate::ams::IntentFacts,
@@ -3056,6 +3062,7 @@ impl ServiceHost {
     /// matched count says what happened.
     pub fn broadcast_intent(&mut self, intent: &crate::ams::IntentFacts) -> Result<i32> {
         self.broadcast_from(&crate::ams::BroadcastSender::system(), intent)
+            .map(|outcome| outcome.matched)
     }
 
     /// Deliver a broadcast with an authenticated sender from a host module.
@@ -3063,7 +3070,7 @@ impl ServiceHost {
         &mut self,
         sender: &crate::ams::BroadcastSender,
         intent: &crate::ams::IntentFacts,
-    ) -> Result<i32> {
+    ) -> Result<BroadcastOutcome> {
         let object = self.ensure("android.app.IActivityManager")?;
         let service = object
             .as_any_mut()
@@ -3071,9 +3078,17 @@ impl ServiceHost {
             .ok_or_else(|| {
                 ServiceError::Internal("activity service is not an AtmsService".into())
             })?;
-        let (matched, deliveries) = service.inject_broadcast_from(sender, intent)?;
-        self.deliveries.extend(deliveries);
-        Ok(matched)
+        let injected = service.inject_broadcast_from(sender, intent)?;
+        let matched = injected.matched;
+        let dynamic_queued = injected.deliveries.len() as i32;
+        self.deliveries.extend(injected.deliveries);
+        let manifest_deliveries = self.encode_manifest_receiver_deliveries(injected.manifest_receivers);
+        let manifest_queued = manifest_deliveries.len() as i32;
+        self.deliveries.extend(manifest_deliveries);
+        Ok(BroadcastOutcome {
+            matched,
+            queued: dynamic_queued + manifest_queued,
+        })
     }
 
     #[must_use]
@@ -4290,6 +4305,13 @@ impl ServiceHost {
             .and_then(|any| any.downcast_mut::<crate::atms::AtmsService>())
             .map(crate::atms::AtmsService::take_manifest_receiver_matches)
             .unwrap_or_default();
+        self.encode_manifest_receiver_deliveries(matches)
+    }
+
+    fn encode_manifest_receiver_deliveries(
+        &mut self,
+        matches: Vec<crate::ams::PendingManifestReceiver>,
+    ) -> Vec<PendingDelivery> {
         if std::env::var_os("ACOS_ATMS_TRACE").is_some() {
             eprintln!(
                 "ACOSATMS manifest-matches drained={} ({:?})",
@@ -4320,7 +4342,6 @@ impl ServiceHost {
                 .and_then(|object| object.as_any_mut())
                 .and_then(|any| any.downcast_mut::<crate::atms::AtmsService>())
                 .and_then(|service| service.app_thread_for_package(&receiver.package));
-            // A match with no process was already reported by the ATMS drain.
             let Some(thread) = thread else {
                 eprintln!("ACOSATMS scheduleReceiver: no app thread for {}", receiver.package);
                 continue;
@@ -4332,9 +4353,6 @@ impl ServiceHost {
                 );
                 continue;
             };
-            // `BroadcastQueue` delivers a **copy** with the receiver's
-            // component set; `ActivityThread.handleReceiver` reads it to name
-            // the class it instantiates (`data.intent.getComponent()`).
             let args = manifest_schedule_receiver_args(&receiver, &receiver.intent, &info);
             match crate::codec::build_request("android.app.IApplicationThread", &method, &args) {
                 Ok(data) => {
@@ -4347,12 +4365,12 @@ impl ServiceHost {
                         );
                     }
                     out.push(PendingDelivery {
-                    target: acos_parcel::BinderId(thread),
-                    interface: "android.app.IApplicationThread".into(),
-                    code: method.code,
-                    method: method.name.clone(),
-                    data,
-                })
+                        target: acos_parcel::BinderId(thread),
+                        interface: "android.app.IApplicationThread".into(),
+                        code: method.code,
+                        method: method.name.clone(),
+                        data,
+                    })
                 }
                 Err(error) => eprintln!(
                     "acos-services: scheduleReceiver for {}/{} not encodable: {error}",
