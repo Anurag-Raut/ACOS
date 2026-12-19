@@ -4658,6 +4658,7 @@ mod tests {
             level: 10,
             idle: false,
             storage_low: true,
+            low: true,
             ..BatteryState::default()
         };
         let e_bat_unsat = evaluate_job_constraints(

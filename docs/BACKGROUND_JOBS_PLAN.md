@@ -287,7 +287,10 @@ Attach: `hot`, profiles `off`, `scripted`. Declared budget about 2 MiB / 5 ms.
 
 `system.battery` (separate module, D4=B): `status`, `set {charging?, level?, idle?, storage_low?}` (the agent sets
 the state; broadcasts `ACTION_BATTERY_CHANGED` sticky, `ACTION_BATTERY_LOW/OKAY`, `ACTION_POWER_CONNECTED/DISCONNECTED`,
-`DEVICE_STORAGE_LOW/OK`), `reset`. The jobs module reads it; with it off, battery constraints are `unknown`.
+`DEVICE_STORAGE_LOW/OK`), `reset`. `battery_low` follows AOSP `BatteryService`: it enters when unplugged at
+level <= 20 (`config_lowBatteryWarningLevel`), leaves on plug or level >= 25 (`config_lowBatteryWarningLevel` +
+`config_lowBatteryCloseWarningBump`, 5), and `ACTION_BATTERY_OKAY` fires only after a sent low at close level.
+The jobs module reads it; with it off, battery constraints are `unknown`.
 Scripted `idle` feeds `system.jobs` only; `PowerManager` parity and new verdict fields are deferred.
 
 Closed-schema discipline: unknown args are rejected (`ModuleRejected`), like the other modules.
@@ -311,7 +314,7 @@ Positive (under `scenarios/`):
 | `jobs-retry-backoff` | `system.jobs: scripted` | job C fails: `run` -> `outcome: rescheduled`, `reschedule_in_ms: 10000`, attempt 1 shown in `list`; a second `run` -> attempt 2 listed with `reschedule_in_ms: 20000` (linear: initial x attempts, formula of `getRescheduleJobForFailureLocked`); nothing is simulated or waited |
 | `jobs-offline-sync` (`needs_env: [pasta]`) | `network: real`, `system.jobs: scripted` | `acos_net offline`; schedule sync job B; `list` -> `blocked_by: [connectivity]`; `network online`; `list` -> eligible; `run` runs it, `forced: []`, text `synced=1` |
 | `jobs-alarm-listener` | `system.jobs: scripted` | listener alarm E: `fire` -> real `OnAlarmListener.onAlarm` runs (text), completion node answered |
-| `battery-transitions` | `system.battery: scripted` | jobs-probe dynamically registers a receiver before changing state; `set {charging: true}` -> `power_connected=1`; `set {charging: false, level: 15, storage_low: true}` -> `power_disconnected=1`, `battery_low=1`, `storage_low=1`; unchanged repeat broadcasts no transition and adds no counter; `set {level: 16, storage_low: false}` -> `battery_okay=1`, `storage_ok=1` |
+| `battery-transitions` | `system.battery: scripted` | jobs-probe dynamically registers a receiver before changing state; `set {charging: true}` -> `power_connected=1`; `set {charging: false, level: 20, storage_low: true}` -> `power_disconnected=1`, `battery_low=1`, `storage_low=1`; unchanged repeat and `set {level: 21}` broadcast no transition and add no counter (no battery-okay at warning+1); `set {level: 25, storage_low: false}` -> `battery_okay=1`, `storage_ok=1` |
 
 Local-only oracles (real Google/third-party jars from the Gradle cache, never committed):
 `wm-probe` against the modules: WorkManager `retry` work succeeds after its real 10 s minimum backoff; `net` work ENQUEUED -> `network online` (needs `pasta`) -> `SUCCEEDED`
