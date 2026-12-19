@@ -511,9 +511,95 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void runNav() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        status = new TextView(this);
+        status.setId(R.id.status);
+        status.setTextSize(11f);
+        status.setGravity(Gravity.START);
+        status.setText("uid=" + Process.myUid() + " pid=" + Process.myPid() + "\n");
+        root.addView(status, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 760));
+        final ProbeWebView wv = new ProbeWebView(
+                this, "nav", "file:///android_asset/test.html");
+        wv.setId(R.id.webview);
+        wv.getSettings().setJavaScriptEnabled(true);
+        wv.setWebViewClient(new WebViewClient() {
+            private int started;
+            private int finished;
+            private int errors;
+            private boolean secondRequested;
+            private boolean fragmentRequested;
+            private boolean missingRequested;
+            private boolean summaryPosted;
+
+            private String titleOf(WebView view) {
+                String title = view.getTitle();
+                return title == null ? "" : title;
+            }
+
+            private void scheduleSummary() {
+                if (summaryPosted) {
+                    return;
+                }
+                summaryPosted = true;
+                new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
+                    append("nav summary finishes=" + finished + " errors=" + errors
+                            + " started=" + started);
+                    append("nav done");
+                }, 1500);
+            }
+
+            @Override
+            public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                started++;
+                append("nav start#" + started + " url=" + url + " title=" + titleOf(view));
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                finished++;
+                append("nav finish#" + finished + " url=" + url + " title=" + titleOf(view));
+                if (!secondRequested && url.endsWith("/test.html")) {
+                    secondRequested = true;
+                    append("nav step: load second file:///android_asset/nav.html");
+                    view.loadUrl("file:///android_asset/nav.html");
+                } else if (url.startsWith("file:///android_asset/nav.html")
+                        && !url.contains("#detail") && !fragmentRequested) {
+                    fragmentRequested = true;
+                    append("nav step: load fragment file:///android_asset/nav.html#detail");
+                    view.loadUrl("file:///android_asset/nav.html#detail");
+                } else if (url.startsWith("file:///android_asset/nav.html#detail")
+                        && !missingRequested) {
+                    missingRequested = true;
+                    append("nav step: load missing file:///android_asset/nav-missing.html");
+                    view.loadUrl("file:///android_asset/nav-missing.html");
+                }
+            }
+
+            @Override
+            public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) {
+                errors++;
+                append("nav error#" + errors + " url=" + failingUrl + " code=" + errorCode
+                        + " message=" + description);
+                if (missingRequested) {
+                    scheduleSummary();
+                }
+            }
+        });
+        root.addView(wv, new LinearLayout.LayoutParams(900, 560));
+        append("nav step: load first file:///android_asset/test.html");
+        setContentView(root);
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (getIntent() != null && "nav".equals(getIntent().getStringExtra("arm"))) {
+            runNav();
+            return;
+        }
         if (getIntent() != null && getIntent().getBooleanExtra("pinch", false)) {
             LinearLayout pinchRoot = new LinearLayout(this);
             pinchRoot.setOrientation(LinearLayout.VERTICAL);
