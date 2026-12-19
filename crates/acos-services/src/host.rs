@@ -920,6 +920,38 @@ impl Default for ServiceHost {
     }
 }
 
+pub(crate) fn manifest_schedule_receiver_args(
+    receiver: &crate::ams::PendingManifestReceiver,
+    intent: &crate::ams::IntentFacts,
+    info: &crate::value::Parcelable,
+) -> [crate::value::Value; 12] {
+    const PROCESS_STATE_RECEIVER: i32 = 11;
+    let mut intent = intent.clone();
+    intent.component = Some((receiver.package.clone(), receiver.class.clone()));
+    let (sent_from_uid, sent_from_package) = if receiver.share_identity {
+        (
+            receiver.sender.uid as i32,
+            (!receiver.sender.package.is_empty()).then(|| receiver.sender.package.clone()),
+        )
+    } else {
+        (-1, None)
+    };
+    [
+        crate::value::Value::Parcelable(intent.to_parcelable()),
+        crate::value::Value::Parcelable(info.clone()),
+        crate::value::Value::Parcelable(crate::a11y_bind::default_compat_info()),
+        crate::value::Value::Int(0),
+        crate::value::Value::Str(None),
+        crate::value::Value::Parcelable(crate::value::Parcelable::Null),
+        crate::value::Value::Bool(false),
+        crate::value::Value::Bool(false),
+        crate::value::Value::Int(0),
+        crate::value::Value::Int(PROCESS_STATE_RECEIVER),
+        crate::value::Value::Int(sent_from_uid),
+        crate::value::Value::Str(sent_from_package),
+    ]
+}
+
 impl ServiceHost {
     /// An empty host. Call [`ServiceHost::install_standard`] to register the
     /// ACOS service set.
@@ -3023,6 +3055,15 @@ impl ServiceHost {
     /// app registered no receiver for is not an error (Android's own rule); the
     /// matched count says what happened.
     pub fn broadcast_intent(&mut self, intent: &crate::ams::IntentFacts) -> Result<i32> {
+        self.broadcast_from(&crate::ams::BroadcastSender::system(), intent)
+    }
+
+    /// Deliver a broadcast with an authenticated sender from a host module.
+    pub(crate) fn broadcast_from(
+        &mut self,
+        sender: &crate::ams::BroadcastSender,
+        intent: &crate::ams::IntentFacts,
+    ) -> Result<i32> {
         let object = self.ensure("android.app.IActivityManager")?;
         let service = object
             .as_any_mut()
@@ -3030,7 +3071,7 @@ impl ServiceHost {
             .ok_or_else(|| {
                 ServiceError::Internal("activity service is not an AtmsService".into())
             })?;
-        let (matched, deliveries) = service.inject_broadcast(intent)?;
+        let (matched, deliveries) = service.inject_broadcast_from(sender, intent)?;
         self.deliveries.extend(deliveries);
         Ok(matched)
     }
@@ -4241,9 +4282,6 @@ impl ServiceHost {
     /// device would start it, and starting processes is the launcher's
     /// decision — the ATMS reports that case instead of fabricating a receiver).
     fn take_manifest_receiver_deliveries(&mut self) -> Vec<PendingDelivery> {
-        /// `ActivityManager.PROCESS_STATE_RECEIVER` (11): the state a
-        /// process is reported at while a broadcast receiver runs.
-        const PROCESS_STATE_RECEIVER: i32 = 11;
         let matches = self
             .entries
             .get_mut("android.app.IActivityManager")
@@ -4297,24 +4335,7 @@ impl ServiceHost {
             // `BroadcastQueue` delivers a **copy** with the receiver's
             // component set; `ActivityThread.handleReceiver` reads it to name
             // the class it instantiates (`data.intent.getComponent()`).
-            let mut intent = receiver.intent;
-            intent.component = Some((receiver.package.clone(), receiver.class.clone()));
-            let args = [
-                crate::value::Value::Parcelable(intent.to_parcelable()),
-                crate::value::Value::Parcelable(info),
-                crate::value::Value::Parcelable(crate::a11y_bind::default_compat_info()),
-                crate::value::Value::Int(0),      // resultCode
-                crate::value::Value::Str(None),    // data
-                crate::value::Value::Parcelable(crate::value::Parcelable::Null), // extras
-                crate::value::Value::Bool(false), // sync (serialized ordered broadcast)
-                crate::value::Value::Bool(false), // assumeDelivered
-                crate::value::Value::Int(0),      // sendingUser (Process.SYSTEM_UID)
-                crate::value::Value::Int(PROCESS_STATE_RECEIVER),
-                crate::value::Value::Int(0),      // sendingUid
-                crate::value::Value::Str(
-                    (!receiver.sending_package.is_empty()).then(|| receiver.sending_package.clone()),
-                ),
-            ];
+            let args = manifest_schedule_receiver_args(&receiver, &receiver.intent, &info);
             match crate::codec::build_request("android.app.IApplicationThread", &method, &args) {
                 Ok(data) => {
                     if std::env::var_os("ACOS_ATMS_TRACE").is_some() {

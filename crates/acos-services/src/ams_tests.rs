@@ -492,7 +492,9 @@
         );
         let intent = IntentFacts::action("dev.acos.fixtures.svcprovider.ECHO")
             .with_string_extra("payload", "hi");
-        let count = state.broadcast(&intent, 0, 0, None).expect("broadcast");
+        let count = state
+            .broadcast(&intent, 0, 0, None, &BroadcastSender::system())
+            .expect("broadcast");
         assert_eq!(count, 2, "one manifest + one dynamic receiver");
         let deliveries = state.take_pending_receivers();
         assert_eq!(deliveries.len(), 1, "the dynamic receiver's performReceive");
@@ -519,7 +521,13 @@
         state.manifests = db_with_fixture();
         let intent = IntentFacts::action("dev.acos.fixtures.svcprovider.ECHO");
         let err = state
-            .broadcast(&intent, 0x99, 7, Some("done".into()))
+            .broadcast(
+                &intent,
+                0x99,
+                7,
+                Some("done".into()),
+                &BroadcastSender::system(),
+            )
             .expect_err("ordered delivery is not modelled");
         assert!(matches!(err, ServiceError::UnsupportedAndroidApi { .. }));
         assert!(
@@ -726,7 +734,9 @@
 
         let mut targeted = IntentFacts::action("a.ACTION");
         targeted.package = Some("com.example.one".into());
-        let count = state.broadcast(&targeted, 0, 0, None).unwrap();
+        let count = state
+            .broadcast(&targeted, 0, 0, None, &BroadcastSender::system())
+            .unwrap();
         let delivered: Vec<u64> = state
             .take_pending_receivers()
             .iter()
@@ -741,13 +751,17 @@
 
         let mut registered_only = IntentFacts::action("dev.acos.fixtures.svcprovider.ECHO");
         registered_only.flags = FLAG_RECEIVER_REGISTERED_ONLY;
-        state.broadcast(&registered_only, 0, 0, None).unwrap();
+        state
+            .broadcast(&registered_only, 0, 0, None, &BroadcastSender::system())
+            .unwrap();
         assert!(
             state.take_pending_manifest_receivers().is_empty(),
             "REGISTERED_ONLY never instantiates a manifest receiver"
         );
         let plain = IntentFacts::action("dev.acos.fixtures.svcprovider.ECHO");
-        state.broadcast(&plain, 0, 0, None).unwrap();
+        state
+            .broadcast(&plain, 0, 0, None, &BroadcastSender::system())
+            .unwrap();
         assert_eq!(state.take_pending_manifest_receivers().len(), 1);
     }
 
@@ -1226,6 +1240,7 @@
         let mut receiver = PendingReceiver {
             receiver: 7,
             intent: IntentFacts::action("android.intent.action.BATTERY_CHANGED"),
+            sender: BroadcastSender::system(),
             result_code: 0,
             result_data: None,
             ordered: false,
@@ -1907,10 +1922,585 @@
             0,
         );
         let explicit = IntentFacts::explicit("dev.acos.probe", "dev.acos.probe.AlarmReceiver");
-        let count = state.broadcast(&explicit, 0, 0, None).unwrap();
+        let count = state
+            .broadcast(&explicit, 0, 0, None, &BroadcastSender::system())
+            .unwrap();
         assert_eq!(count, 1);
         assert!(state.take_pending_receivers().is_empty());
         let manifest = state.take_pending_manifest_receivers();
         assert_eq!(manifest.len(), 1);
         assert_eq!(manifest[0].class, "dev.acos.probe.AlarmReceiver");
+    }
+
+    fn state_with_uid_grants(grants: &[(i32, &str)]) -> AmsState {
+        let mut store = crate::permissions::PermissionStore::default();
+        store.set_uid_grants(
+            grants
+                .iter()
+                .map(|(uid, package)| (*uid, (*package).to_string(), Vec::new()))
+                .collect(),
+        );
+        let mut state = AmsState::new();
+        state.runtime_permissions = Some(std::sync::Arc::new(std::sync::Mutex::new(store)));
+        state
+    }
+
+    fn broadcast_args(
+        intent: &IntentFacts,
+        options: Option<Bundle>,
+        sticky: bool,
+    ) -> Vec<Value> {
+        let mut args = vec![Value::Int(0); 13];
+        args[1] = Value::Parcelable(intent.to_parcelable());
+        if let Some(options) = options {
+            args[9] = Value::Bundle(Some(options));
+        }
+        args[11] = Value::Bool(sticky);
+        args
+    }
+
+    fn broadcast_feature_args(
+        intent: &IntentFacts,
+        options: Option<Bundle>,
+        sticky: bool,
+    ) -> Vec<Value> {
+        let mut args = vec![Value::Int(0); 16];
+        args[2] = Value::Parcelable(intent.to_parcelable());
+        if let Some(options) = options {
+            args[12] = Value::Bundle(Some(options));
+        }
+        args[14] = Value::Bool(sticky);
+        args
+    }
+
+    fn intent_sender_args(
+        with_feature: bool,
+        package: &str,
+        request_code: i32,
+        flags: i32,
+        intent: &IntentFacts,
+    ) -> Vec<Value> {
+        let base = usize::from(with_feature);
+        let mut args = vec![Value::Int(0); 10 + base];
+        args[0] = Value::Int(crate::pending_intent::TYPE_BROADCAST);
+        args[1] = Value::Str(Some(package.to_string()));
+        if with_feature {
+            args[2] = Value::Str(None);
+        }
+        args[2 + base] = Value::Binder(None);
+        args[3 + base] = Value::Str(None);
+        args[4 + base] = Value::Int(request_code);
+        args[5 + base] = Value::List(Some(vec![Value::Parcelable(intent.to_parcelable())]));
+        args[6 + base] = Value::StringArray(None);
+        args[7 + base] = Value::Int(flags);
+        args[8 + base] = Value::Bundle(None);
+        args[9 + base] = Value::Int(0);
+        args
+    }
+
+    fn dispatch_ok(
+        state: &mut AmsState,
+        method: &str,
+        args: &[Value],
+    ) -> Vec<Value> {
+        dispatch(
+            state,
+            "android.app.IActivityManager",
+            &ams_method(method),
+            args,
+        )
+        .expect("dispatch")
+        .expect("handled")
+        .reply
+    }
+
+    fn reply_binder(reply: &[Value]) -> u64 {
+        match reply {
+            [Value::Binder(Some(binder))] => binder.0,
+            other => panic!("expected one binder, got {other:?}"),
+        }
+    }
+
+    fn manifest_receiver_state(package: &str, uid: i32, action: &str) -> AmsState {
+        let mut state = AmsState::new();
+        state.manifests.packages.push(PackageRecord {
+            package: package.to_string(),
+            uid,
+            activities: vec![],
+            services: vec![],
+            receivers: vec![DeclaredComponent {
+                package: package.to_string(),
+                class: format!("{package}.Receiver"),
+                exported: false,
+                launch_mode: 0,
+                filters: vec![Filter {
+                    actions: vec![action.to_string()],
+                    ..Filter::default()
+                }],
+            }],
+            providers: vec![],
+        });
+        state
+    }
+
+    #[test]
+    fn broadcast_sender_resolves_from_uid_not_destination_or_ambiguous_package() {
+        let mut state = state_with_uid_grants(&[
+            (10_110, "real.sender"),
+            (10_111, "amb.one"),
+            (10_111, "amb.two"),
+        ]);
+        state.register_receiver_with_filter(
+            0x55,
+            "dest.pkg",
+            ReceiverFilter {
+                actions: vec!["a.ACTION".into()],
+                ..ReceiverFilter::default()
+            },
+            0,
+        );
+        let mut intent = IntentFacts::action("a.ACTION");
+        intent.package = Some("dest.pkg".into());
+        let args = broadcast_args(&intent, None, false);
+
+        acos_parcel::registry::push_calling_identity(10_110, 51);
+        let reply = dispatch_ok(&mut state, "broadcastIntent", &args);
+        acos_parcel::registry::pop_calling_identity();
+        assert_eq!(reply, vec![Value::Int(1)]);
+        let pending = state.take_pending_receivers();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0].sender,
+            BroadcastSender {
+                uid: 10_110,
+                package: "real.sender".into(),
+            }
+        );
+
+        acos_parcel::registry::push_calling_identity(10_111, 52);
+        dispatch_ok(&mut state, "broadcastIntent", &args);
+        acos_parcel::registry::pop_calling_identity();
+        assert_eq!(
+            state.take_pending_receivers()[0].sender,
+            BroadcastSender {
+                uid: 10_111,
+                package: String::new(),
+            }
+        );
+
+        acos_parcel::registry::push_calling_identity(10_222, 53);
+        dispatch_ok(&mut state, "broadcastIntent", &args);
+        acos_parcel::registry::pop_calling_identity();
+        assert_eq!(
+            state.take_pending_receivers()[0].sender,
+            BroadcastSender {
+                uid: 10_222,
+                package: String::new(),
+            }
+        );
+
+        acos_parcel::registry::push_calling_identity(1000, 54);
+        dispatch_ok(&mut state, "broadcastIntent", &args);
+        acos_parcel::registry::pop_calling_identity();
+        assert_eq!(
+            state.take_pending_receivers()[0].sender,
+            BroadcastSender::system()
+        );
+    }
+
+    #[test]
+    fn broadcast_options_share_identity_on_both_wire_layouts() {
+        let mut state = manifest_receiver_state("dest.pkg", 10_160, "opt.ACTION");
+        let intent = IntentFacts::action("opt.ACTION");
+        let mut sharing = Bundle::new();
+        sharing.put(
+            BROADCAST_OPTION_FLAGS,
+            Value::Int(BROADCAST_FLAG_SHARE_IDENTITY),
+        );
+        let mut other_flags = Bundle::new();
+        other_flags.put(BROADCAST_OPTION_FLAGS, Value::Int(1 << 3));
+
+        for with_feature in [false, true] {
+            let method = if with_feature {
+                "broadcastIntentWithFeature"
+            } else {
+                "broadcastIntent"
+            };
+            for (options, expected) in [
+                (Some(sharing.clone()), true),
+                (Some(other_flags.clone()), false),
+                (None, false),
+            ] {
+                let args = if with_feature {
+                    broadcast_feature_args(&intent, options, false)
+                } else {
+                    broadcast_args(&intent, options, false)
+                };
+                acos_parcel::registry::push_calling_identity(1000, 61);
+                dispatch_ok(&mut state, method, &args);
+                acos_parcel::registry::pop_calling_identity();
+                let manifest = state.take_pending_manifest_receivers();
+                assert_eq!(manifest.len(), 1, "{method}");
+                assert_eq!(manifest[0].share_identity, expected, "{method}");
+                assert_eq!(manifest[0].sender, BroadcastSender::system(), "{method}");
+            }
+        }
+
+        let sender = BroadcastSender {
+            uid: 10_170,
+            package: "sender.pkg".into(),
+        };
+        let mut receiver = PendingManifestReceiver {
+            package: "dest.pkg".into(),
+            class: "dest.pkg.Receiver".into(),
+            intent: intent.clone(),
+            sender: sender.clone(),
+            share_identity: true,
+        };
+        let args = crate::host::manifest_schedule_receiver_args(
+            &receiver,
+            &receiver.intent,
+            &Parcelable::Null,
+        );
+        let scheduled =
+            IntentFacts::from_parcelable(args[0].as_parcelable().expect("intent arg"));
+        assert_eq!(
+            scheduled.component,
+            Some(("dest.pkg".into(), "dest.pkg.Receiver".into()))
+        );
+        assert_eq!(args[8], Value::Int(0));
+        assert_eq!(args[9], Value::Int(11));
+        assert_eq!(args[10], Value::Int(sender.uid as i32));
+        assert_eq!(args[11], Value::Str(Some(sender.package.clone())));
+
+        receiver.share_identity = false;
+        let hidden = crate::host::manifest_schedule_receiver_args(
+            &receiver,
+            &receiver.intent,
+            &Parcelable::Null,
+        );
+        assert_eq!(hidden[8], Value::Int(0));
+        assert_eq!(hidden[10], Value::Int(-1));
+        assert_eq!(hidden[11], Value::Str(None));
+
+        receiver.share_identity = true;
+        receiver.sender.package.clear();
+        let no_package = crate::host::manifest_schedule_receiver_args(
+            &receiver,
+            &receiver.intent,
+            &Parcelable::Null,
+        );
+        assert_eq!(no_package[10], Value::Int(sender.uid as i32));
+        assert_eq!(no_package[11], Value::Str(None));
+    }
+
+    #[test]
+    fn pending_intent_creator_validation_uses_uid_grants_or_manifest_fallback() {
+        let state = state_with_uid_grants(&[
+            (10_120, "app.one"),
+            (10_121, "app.two"),
+            (10_122, "conflict.pkg"),
+            (10_123, "conflict.pkg"),
+            (10_124, "shared.one"),
+            (10_124, "shared.two"),
+            (99_001, "isolated.pkg"),
+        ]);
+        assert_eq!(
+            state
+                .sender_for_pending_intent_creator(10_120, "app.one")
+                .expect("owner package"),
+            BroadcastSender {
+                uid: 10_120,
+                package: "app.one".into(),
+            }
+        );
+        assert_eq!(
+            state
+                .sender_for_pending_intent_creator(10_124, "shared.one")
+                .expect("shared uid package"),
+            BroadcastSender {
+                uid: 10_124,
+                package: "shared.one".into(),
+            }
+        );
+        assert_eq!(state.sender_for_uid(10_124).package, "");
+        for (uid, package) in [
+            (10_120, "app.two"),
+            (10_122, "conflict.pkg"),
+            (99_001, "isolated.pkg"),
+            (10_120, ""),
+            (10_200, "unknown.pkg"),
+        ] {
+            let err = state
+                .sender_for_pending_intent_creator(uid, package)
+                .expect_err("forged or ambiguous creator must fail");
+            assert_eq!(err.exception_code(), crate::exception::EX_SECURITY);
+        }
+        for uid in [0, 1000] {
+            assert_eq!(
+                state
+                    .sender_for_pending_intent_creator(uid, "")
+                    .expect("system bypass"),
+                BroadcastSender::system()
+            );
+        }
+
+        let mut manifest_state = AmsState::new();
+        manifest_state.manifests.packages.push(PackageRecord {
+            package: "manifest.pkg".into(),
+            uid: 10_130,
+            activities: vec![],
+            services: vec![],
+            receivers: vec![],
+            providers: vec![],
+        });
+        assert_eq!(
+            manifest_state
+                .sender_for_pending_intent_creator(10_130, "manifest.pkg")
+                .expect("manifest fallback"),
+            BroadcastSender {
+                uid: 10_130,
+                package: "manifest.pkg".into(),
+            }
+        );
+        assert_eq!(
+            manifest_state.sender_for_uid(10_130).package,
+            "manifest.pkg"
+        );
+        let err = manifest_state
+            .sender_for_pending_intent_creator(10_130, "other.pkg")
+            .expect_err("manifest mismatch");
+        assert_eq!(err.exception_code(), crate::exception::EX_SECURITY);
+    }
+
+    #[test]
+    fn get_intent_sender_rejects_forged_creator_before_mutating_both_layouts() {
+        let mut state = state_with_uid_grants(&[(10_120, "app.one"), (10_121, "app.two")]);
+        state.intent_senders.bind_nodes(vec![710, 711]);
+        let intent = IntentFacts::action("pi.ACTION");
+
+        acos_parcel::registry::push_calling_identity(10_120, 71);
+        let first = dispatch_ok(
+            &mut state,
+            "getIntentSender",
+            &intent_sender_args(false, "app.one", 9, 0, &intent),
+        );
+        acos_parcel::registry::pop_calling_identity();
+        let binder = reply_binder(&first);
+        assert_eq!(
+            state
+                .intent_senders
+                .record(binder)
+                .expect("record")
+                .sender,
+            BroadcastSender {
+                uid: 10_120,
+                package: "app.one".into(),
+            }
+        );
+
+        acos_parcel::registry::push_calling_identity(10_121, 72);
+        let denied = dispatch(
+            &mut state,
+            "android.app.IActivityManager",
+            &ams_method("getIntentSenderWithFeature"),
+            &intent_sender_args(
+                true,
+                "app.one",
+                9,
+                crate::pending_intent::FLAG_CANCEL_CURRENT,
+                &intent,
+            ),
+        );
+        acos_parcel::registry::pop_calling_identity();
+        let err = denied.expect_err("forged creator");
+        assert_eq!(err.exception_code(), crate::exception::EX_SECURITY);
+        let record = state.intent_senders.record(binder).expect("record kept");
+        assert!(!record.cancelled);
+        assert_eq!(record.sender.uid, 10_120);
+        assert_eq!(state.intent_senders.list().len(), 1);
+
+        acos_parcel::registry::push_calling_identity(10_121, 73);
+        let second = dispatch_ok(
+            &mut state,
+            "getIntentSenderWithFeature",
+            &intent_sender_args(true, "app.two", 9, 0, &intent),
+        );
+        acos_parcel::registry::pop_calling_identity();
+        let second_binder = reply_binder(&second);
+        assert_ne!(second_binder, binder);
+        assert_eq!(
+            state
+                .intent_senders
+                .record(second_binder)
+                .expect("record")
+                .sender,
+            BroadcastSender {
+                uid: 10_121,
+                package: "app.two".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn pending_intent_replay_preserves_creator_sender_through_fill_in() {
+        let mut state = state_with_uid_grants(&[(10_120, "app.one"), (10_121, "app.two")]);
+        state.intent_senders.bind_nodes(vec![720, 721]);
+        state.register_receiver_with_filter(
+            0x88,
+            "dest.pkg",
+            ReceiverFilter {
+                actions: vec!["pi.ACTION".into()],
+                ..ReceiverFilter::default()
+            },
+            0,
+        );
+        let intent = IntentFacts::action("pi.ACTION");
+        acos_parcel::registry::push_calling_identity(10_120, 74);
+        let binder = reply_binder(&dispatch_ok(
+            &mut state,
+            "getIntentSender",
+            &intent_sender_args(false, "app.one", 3, 0, &intent),
+        ));
+        acos_parcel::registry::pop_calling_identity();
+
+        let fill_in = IntentFacts::action("pi.ACTION").with_string_extra("fix", "42");
+        acos_parcel::registry::push_calling_identity(10_121, 75);
+        let evidence = state
+            .send_pending_intent_with_fill_in(
+                binder,
+                0,
+                crate::pending_intent::FillIn::Intent(&fill_in),
+            )
+            .expect("send");
+        acos_parcel::registry::pop_calling_identity();
+        assert!(evidence.outcome.is_ok(), "{evidence:?}");
+        assert_eq!(
+            evidence.intent.extras.get("fix"),
+            Some(&Extra::String("42".into()))
+        );
+        let pending = state.take_pending_receivers();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0].sender,
+            BroadcastSender {
+                uid: 10_120,
+                package: "app.one".into(),
+            }
+        );
+        assert_eq!(
+            pending[0].intent.extras.get("fix"),
+            Some(&Extra::String("42".into()))
+        );
+    }
+
+    #[test]
+    fn protected_broadcast_uses_explicit_sender_for_state_and_host_wrappers() {
+        let intent = IntentFacts::action("android.intent.action.BATTERY_CHANGED");
+        let forged = BroadcastSender {
+            uid: 10_140,
+            package: "app.sender".into(),
+        };
+        let mut state = AmsState::new();
+        let err = state
+            .broadcast(&intent, 0, 0, None, &forged)
+            .expect_err("non-system protected broadcast");
+        assert_eq!(err.exception_code(), crate::exception::EX_SECURITY);
+        assert!(state
+            .broadcast(&intent, 0, 0, None, &BroadcastSender::system())
+            .is_ok());
+
+        let mut host = crate::ServiceHost::new();
+        crate::registry::install(&mut host);
+        assert_eq!(host.broadcast_intent(&intent).expect("system wrapper"), 0);
+        let err = host
+            .broadcast_from(&forged, &intent)
+            .expect_err("restricted module sender");
+        assert_eq!(err.exception_code(), crate::exception::EX_SECURITY);
+
+        let mut protected_state = state_with_uid_grants(&[(10_140, "app.sender")]);
+        protected_state.set_sticky_broadcast(intent.clone());
+        let unbroadcast_args = vec![
+            Value::Int(0),
+            Value::Parcelable(intent.to_parcelable()),
+            Value::Int(0),
+        ];
+        acos_parcel::registry::push_calling_identity(10_140, 76);
+        let err = dispatch(
+            &mut protected_state,
+            "android.app.IActivityManager",
+            &ams_method("unbroadcastIntent"),
+            &unbroadcast_args,
+        )
+        .expect_err("non-system removal");
+        acos_parcel::registry::pop_calling_identity();
+        assert_eq!(err.exception_code(), crate::exception::EX_SECURITY);
+        let mut filter = ReceiverFilter::default();
+        filter.actions.push("android.intent.action.BATTERY_CHANGED".into());
+        assert_eq!(
+            protected_state.matching_sticky_broadcasts(&filter),
+            vec![intent.clone()]
+        );
+    }
+
+    #[test]
+    fn sticky_replay_keeps_original_sender_and_dynamic_wire_user_zero() {
+        let mut state = state_with_uid_grants(&[(10_150, "sticky.app")]);
+        let mut sticky = IntentFacts::action("sticky.ACTION");
+        sticky.extras.insert("v".into(), Extra::Int(1));
+        acos_parcel::registry::push_calling_identity(10_150, 81);
+        dispatch_ok(
+            &mut state,
+            "broadcastIntent",
+            &broadcast_args(&sticky, None, true),
+        );
+        acos_parcel::registry::pop_calling_identity();
+        let filter = ReceiverFilter {
+            actions: vec!["sticky.ACTION".into()],
+            ..ReceiverFilter::default()
+        };
+        let records = state.matching_sticky_broadcast_records(&filter);
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0].sender,
+            BroadcastSender {
+                uid: 10_150,
+                package: "sticky.app".into(),
+            }
+        );
+
+        let mut register_args = vec![Value::Int(0); 7];
+        register_args[2] = Value::Binder(Some(acos_parcel::BinderId(0x999)));
+        register_args[3] = Value::Parcelable(Parcelable::ordered(
+            "android.content.IntentFilter",
+            vec![Value::StringArray(Some(vec![Some("sticky.ACTION".into())]))],
+        ));
+        register_args[6] = Value::Int(0);
+        acos_parcel::registry::push_calling_identity(10_151, 82);
+        dispatch_ok(&mut state, "registerReceiver", &register_args);
+        acos_parcel::registry::pop_calling_identity();
+        let pending = state.take_pending_receivers();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].initial_sticky);
+        assert_eq!(
+            pending[0].sender,
+            BroadcastSender {
+                uid: 10_150,
+                package: "sticky.app".into(),
+            }
+        );
+
+        let mut parcel = pending[0].receiver_delivery().expect("delivery").data;
+        parcel.set_data_position(0);
+        parcel
+            .enforce_interface("android.content.IIntentReceiver")
+            .expect("token");
+        assert_eq!(parcel.read_int32().expect("intent marker"), 1);
+        crate::parcelable::read_payload("android.content.Intent", &mut parcel).expect("intent");
+        parcel.read_int32().expect("result code");
+        parcel.read_string16().expect("result data");
+        parcel.read_int32().expect("extras");
+        parcel.read_int32().expect("ordered");
+        assert_eq!(parcel.read_int32().expect("sticky"), 1);
+        assert_eq!(parcel.read_int32().expect("sendingUser"), 0);
     }

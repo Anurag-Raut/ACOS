@@ -3075,8 +3075,17 @@ impl AtmsService {
         &mut self,
         intent: &crate::ams::IntentFacts,
     ) -> Result<(i32, Vec<crate::host::PendingDelivery>)> {
+        self.inject_broadcast_from(&crate::ams::BroadcastSender::system(), intent)
+    }
+
+    /// Deliver a broadcast with an explicit authenticated sender.
+    pub(crate) fn inject_broadcast_from(
+        &mut self,
+        sender: &crate::ams::BroadcastSender,
+        intent: &crate::ams::IntentFacts,
+    ) -> Result<(i32, Vec<crate::host::PendingDelivery>)> {
         let mut state = self.state.lock().unwrap();
-        let matched = state.ams.broadcast(intent, 0, 0, None)?;
+        let matched = state.ams.broadcast(intent, 0, 0, None, sender)?;
         let deliveries = take_receiver_deliveries(&mut state);
         Ok((matched, deliveries))
     }
@@ -3466,17 +3475,20 @@ impl ServiceObject for AtmsService {
                     filter,
                 );
                 let parsed_filter = filter_facts(&registration);
-                let stickies = state.ams.matching_sticky_broadcasts(&parsed_filter);
+                let stickies = state
+                    .ams
+                    .matching_sticky_broadcast_records(&parsed_filter);
                 let reply_intent = stickies
                     .first()
-                    .map(crate::ams::IntentFacts::to_parcelable)
+                    .map(|sticky| sticky.intent.to_parcelable())
                     .unwrap_or(Parcelable::Null);
                 if receiver != 0 {
                     state.register_receiver(registration);
                     for sticky in stickies {
                         state.ams.pending_receivers.push(crate::ams::PendingReceiver {
                             receiver,
-                            intent: sticky,
+                            intent: sticky.intent,
+                            sender: sticky.sender,
                             result_code: 0,
                             result_data: None,
                             ordered: false,

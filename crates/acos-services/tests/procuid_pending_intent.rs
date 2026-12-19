@@ -40,6 +40,14 @@ const UID_B: i32 = 10193;
 fn installed_host() -> ServiceHost {
     let mut host = ServiceHost::new();
     acos_services::registry::install(&mut host);
+    host.permission_store()
+        .expect("permission store")
+        .lock()
+        .unwrap()
+        .set_uid_grants(vec![
+            (UID_A, PACKAGE_A.to_string(), Vec::new()),
+            (UID_B, PACKAGE_B.to_string(), Vec::new()),
+        ]);
     host
 }
 
