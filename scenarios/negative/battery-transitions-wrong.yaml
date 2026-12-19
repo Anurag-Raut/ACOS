@@ -1,0 +1,79 @@
+version: 1
+name: negative-battery-transitions-wrong
+description: >-
+  Negative twin of battery-transitions: repeating the unchanged low-battery
+  state delivers no second ACTION_BATTERY_LOW callback, so demanding
+  battery_low=2 must fail with ASSERTION_FAILED instead of passing.
+app: fixtures/build/apps/jobs-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: system.battery
+    profile: scripted
+expectation: fail
+expect_error:
+  code: ASSERTION_FAILED
+budgets:
+  memory_mib: 512
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.jobsprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: report}
+      timeout_ms: 20000
+  - service_ctl:
+      module: system.battery
+      op: set
+      args: {charging: true}
+      expect:
+        ok: true
+        op: set
+        value:
+          charging: true
+  - wait_for:
+      selector:
+        id: counters
+        text: {contains: "power_connected=1"}
+      timeout_ms: 8000
+  - service_ctl:
+      module: system.battery
+      op: set
+      args: {charging: false, level: 20, storage_low: true}
+      expect:
+        ok: true
+        op: set
+        value:
+          battery_low: true
+          storage_low: true
+  - wait_for:
+      selector:
+        id: counters
+        text: {contains: "battery_low=1"}
+      timeout_ms: 8000
+  - service_ctl:
+      module: system.battery
+      op: set
+      args: {charging: false, level: 20, storage_low: true}
+      expect:
+        ok: true
+        op: set
+        value:
+          battery_low: true
+  - wait: {ms: 1000}
+  - assert_text:
+      selector: {id: counters}
+      text: {exact: "jobs_ran=0 alarms_fired=0 listener_fired=0 next_alarm_changed=0 power_connected=1 power_disconnected=1 battery_low=2 battery_okay=0 storage_low=1 storage_ok=0"}

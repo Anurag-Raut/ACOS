@@ -8,7 +8,7 @@
         android:orientation="vertical"
         android:padding="16dp">
         <TextView android:id="@+id/counters" android:layout_width="match_parent"
-            android:layout_height="wrap_content" android:text="jobs_ran=0 alarms_fired=0 listener_fired=0 next_alarm_changed=0"
+            android:layout_height="wrap_content" android:text="jobs_ran=0 alarms_fired=0 listener_fired=0 next_alarm_changed=0 power_connected=0 power_disconnected=0 battery_low=0 battery_okay=0 storage_low=0 storage_ok=0"
             android:textSize="14sp" />
         <TextView android:id="@+id/report" android:layout_width="match_parent"
             android:layout_height="wrap_content" android:text="ready" android:textSize="14sp" />

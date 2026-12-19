@@ -162,8 +162,8 @@ At launch the session also auto-attaches `system.permissions` (`real`) when the 
 | `system.jobs` | `cancel_all` | {package?} — cancel matching pending jobs and alarms |
 | `system.jobs` | `events` | {limit?} — history of job runs, alarm fires, and bulk cancels |
 | `system.jobs` | `reset` | none — clear module event history without wiping scheduled jobs or alarms |
-| `system.battery` | `status` | none — current charging, level, idle, storage_low state and sticky broadcast status |
-| `system.battery` | `set` | {charging?: bool, level?: 0..=100, idle?: bool, storage_low?: bool} — update scripted battery/idle/storage state, refresh sticky ACTION_BATTERY_CHANGED and dispatch transition broadcasts |
+| `system.battery` | `status` | none — current charging, level, battery_low, sent_low, idle, storage_low state and sticky broadcast status |
+| `system.battery` | `set` | {charging?: bool, level?: 0..=100, idle?: bool, storage_low?: bool} — update scripted battery/idle/storage state (battery_low enters unplugged at level <= 20, clears on plug or level >= 25), refresh sticky ACTION_BATTERY_CHANGED and dispatch transition broadcasts |
 | `system.battery` | `reset` | none — reset to scripted defaults (charging=false, level=80, idle=false, storage_low=false) and update sticky broadcast |
 
 ## Names with no module attached
