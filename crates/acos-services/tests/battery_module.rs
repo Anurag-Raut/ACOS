@@ -8,9 +8,20 @@ use acos_services::modules::battery::{
     BATTERY_PROPERTIES_SERVICE, BATTERY_PROPERTY_CAPACITY, BATTERY_PROPERTY_CHARGE_COUNTER,
     BATTERY_PROPERTY_CURRENT_NOW, BATTERY_PROPERTY_STATUS, BATTERY_STATS_DESCRIPTOR,
     BATTERY_STATS_SERVICE, BATTERY_STATUS_CHARGING, BATTERY_STATUS_DISCHARGING,
-    BATTERY_STATUS_FULL, EXTRA_BATTERY_LOW, EXTRA_HEALTH, EXTRA_LEVEL, EXTRA_PLUGGED,
-    EXTRA_PRESENT, EXTRA_SCALE, EXTRA_STATUS, EXTRA_TEMPERATURE, EXTRA_VOLTAGE, MODULE_ID,
+    BATTERY_STATUS_FULL, EXTRA_BATTERY_LOW, EXTRA_CHARGE_COUNTER, EXTRA_CHARGING_STATUS,
+    EXTRA_CYCLE_COUNT, EXTRA_HEALTH, EXTRA_INVALID_CHARGER, EXTRA_LEVEL,
+    EXTRA_MAX_CHARGING_CURRENT, EXTRA_MAX_CHARGING_VOLTAGE, EXTRA_PLUGGED, EXTRA_PRESENT,
+    EXTRA_SCALE, EXTRA_STATUS, EXTRA_TEMPERATURE, EXTRA_VOLTAGE, MODULE_ID,
 };
+
+const STOCK_ZERO_EXTRAS: [&str; 6] = [
+    EXTRA_INVALID_CHARGER,
+    EXTRA_MAX_CHARGING_CURRENT,
+    EXTRA_MAX_CHARGING_VOLTAGE,
+    EXTRA_CHARGE_COUNTER,
+    EXTRA_CYCLE_COUNT,
+    EXTRA_CHARGING_STATUS,
+];
 use acos_services::parcelable::read_payload;
 use acos_services::{ServiceError, ServiceHost};
 use serde_json::json;
@@ -196,6 +207,13 @@ fn off_by_default_publishes_missing_battery_sticky_intent() {
     );
     assert_eq!(sticky.extras.get(EXTRA_LEVEL), Some(&Extra::Int(0)));
     assert_eq!(sticky.extras.get(EXTRA_SCALE), Some(&Extra::Int(100)));
+    for key in STOCK_ZERO_EXTRAS {
+        assert_eq!(
+            sticky.extras.get(key),
+            Some(&Extra::Int(0)),
+            "stock BatteryService always puts {key}"
+        );
+    }
     assert!(
         host.receiver_registrations().is_empty(),
         "null receiver must not record a ReceiverRegistration"
@@ -258,6 +276,13 @@ fn scripted_battery_publishes_sticky_intent_properties_and_transitions() {
         sticky.extras.get(EXTRA_TEMPERATURE),
         Some(Extra::Int(t)) if *t > 0
     ));
+    for key in STOCK_ZERO_EXTRAS {
+        assert_eq!(
+            sticky.extras.get(key),
+            Some(&Extra::Int(0)),
+            "stock BatteryService always puts {key}"
+        );
+    }
     assert!(
         host.receiver_registrations().is_empty(),
         "registerReceiver(null, ...) must not add a registration"

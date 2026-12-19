@@ -12,6 +12,8 @@ import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityNodeProvider;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -72,6 +74,24 @@ public class MainActivity extends Activity {
             + "while(performance.now()-t<1900){}},0);"
             + "},0);</script></body></html>";
 
+    private static final String PINCH_PAGE =
+            "<!doctype html><html><head><meta charset='utf-8'>"
+            + "<meta name='viewport' content='width=device-width, initial-scale=1, maximum-scale=2'>"
+            + "<title>acos pinch page</title></head>"
+            + "<body style='font:18px sans-serif'><h1 id=h>acos pinch page</h1></body></html>";
+
+    private static final String PINCH_PAGE_B64;
+    static {
+        String b64 = "";
+        try {
+            b64 = android.util.Base64.encodeToString(
+                    PINCH_PAGE.getBytes("UTF-8"), android.util.Base64.NO_WRAP);
+        } catch (Exception e) {
+            b64 = "";
+        }
+        PINCH_PAGE_B64 = b64;
+    }
+
     private static final String SLOW_PAGE_B64;
     static {
         String b64 = "";
@@ -86,6 +106,36 @@ public class MainActivity extends Activity {
 
     private static void loadData(WebView view, String base64) {
         view.loadUrl("data:text/html;base64," + base64);
+    }
+
+    private static final class ProbeProviderView extends android.view.View {
+        ProbeProviderView(android.content.Context context) {
+            super(context);
+        }
+
+        @Override
+        public AccessibilityNodeProvider getAccessibilityNodeProvider() {
+            return new AccessibilityNodeProvider() {
+                @Override
+                public AccessibilityNodeInfo createAccessibilityNodeInfo(int virtualViewId) {
+                    AccessibilityNodeInfo info = AccessibilityNodeInfo.obtain();
+                    info.setClassName("android.widget.TextView");
+                    info.setText("non-WebView provider node");
+                    info.setBoundsInScreen(new android.graphics.Rect(0, 0, 4, 4));
+                    info.setVisibleToUser(true);
+                    info.setEnabled(true);
+                    return info;
+                }
+
+                @Override
+                public java.util.List<AccessibilityNodeInfo> findAccessibilityNodeInfosByText(
+                        String text, int virtualViewId) {
+                    java.util.ArrayList<AccessibilityNodeInfo> out = new java.util.ArrayList<>();
+                    out.add(createAccessibilityNodeInfo(1));
+                    return out;
+                }
+            };
+        }
     }
 
     private TextView status;
@@ -237,6 +287,73 @@ public class MainActivity extends Activity {
      * canvas (no page handler there — the point is the frame pull the guest's
      * own input dispatch and the provider's invalidate set off, not a click).
      */
+    private static android.view.MotionEvent twoPointer(
+            long down, long event, int action, float x0, float y0, float x1, float y1) {
+        android.view.MotionEvent.PointerProperties[] props =
+                new android.view.MotionEvent.PointerProperties[2];
+        for (int i = 0; i < 2; i++) {
+            props[i] = new android.view.MotionEvent.PointerProperties();
+            props[i].id = i;
+            props[i].toolType = android.view.MotionEvent.TOOL_TYPE_FINGER;
+        }
+        android.view.MotionEvent.PointerCoords[] coords =
+                new android.view.MotionEvent.PointerCoords[2];
+        coords[0] = new android.view.MotionEvent.PointerCoords();
+        coords[0].x = x0;
+        coords[0].y = y0;
+        coords[0].pressure = 1f;
+        coords[0].size = 1f;
+        coords[1] = new android.view.MotionEvent.PointerCoords();
+        coords[1].x = x1;
+        coords[1].y = y1;
+        coords[1].pressure = 1f;
+        coords[1].size = 1f;
+        return android.view.MotionEvent.obtain(
+                down, event, action, 2, props, coords, 0, 0, 1f, 1f, 0, 0, 0, 0);
+    }
+
+    private void runPinch(WebView view) {
+        try {
+            long now = android.os.SystemClock.uptimeMillis();
+            float cx = 450f;
+            float cy = 280f;
+            view.dispatchTouchEvent(twoPointer(
+                    now, now, android.view.MotionEvent.ACTION_DOWN, cx - 50, cy, cx + 50, cy));
+            view.dispatchTouchEvent(twoPointer(
+                    now, now + 40, android.view.MotionEvent.ACTION_MOVE, cx - 400, cy, cx + 400, cy));
+            view.dispatchTouchEvent(twoPointer(
+                    now, now + 80, android.view.MotionEvent.ACTION_UP, cx - 400, cy, cx + 400, cy));
+            append("pinch dispatched");
+            final double[] max = {1.0};
+            final double[] last = {1.0};
+            final int[] samples = {0};
+            final Runnable[] poll = new Runnable[1];
+            poll[0] = () -> view.evaluateJavascript(
+                    "(function(){return (window.visualViewport?window.visualViewport.scale:1).toFixed(4);})()",
+                    value -> {
+                        try {
+                            double s = Double.parseDouble(
+                                    String.valueOf(value).replace("\"", ""));
+                            last[0] = s;
+                            if (s > max[0]) {
+                                max[0] = s;
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        if (++samples[0] >= 10) {
+                            append(String.format(java.util.Locale.US,
+                                    "pinch result scale=%.2f max=%.2f increased=%s clamped=%s",
+                                    last[0], max[0], max[0] > 1.0, max[0] <= 2.0001));
+                        } else {
+                            view.postDelayed(poll[0], 100);
+                        }
+                    });
+            view.postDelayed(poll[0], 100);
+        } catch (Throwable t) {
+            append("pinch FAILED=" + t);
+        }
+    }
+
     private void touchSlowView() {
         final ProbeWebView view = mSlowView;
         if (view == null) {
@@ -397,6 +514,33 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (getIntent() != null && getIntent().getBooleanExtra("pinch", false)) {
+            LinearLayout pinchRoot = new LinearLayout(this);
+            pinchRoot.setOrientation(LinearLayout.VERTICAL);
+            status = new TextView(this);
+            status.setId(R.id.status);
+            status.setTextSize(11f);
+            pinchRoot.addView(status, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 520));
+            ProbeWebView wv = new ProbeWebView(
+                    this, "P", "data:text/html;base64," + PINCH_PAGE_B64);
+            wv.setId(R.id.webview);
+            WebSettings settings = wv.getSettings();
+            settings.setDisplayZoomControls(false);
+            settings.setBuiltInZoomControls(true);
+            settings.setSupportZoom(true);
+            settings.setUseWideViewPort(true);
+            wv.setWebViewClient(new WebViewClient() {
+                @Override
+                public void onPageFinished(WebView view, String url) {
+                    append("pinch page finished");
+                    view.postDelayed(() -> runPinch(view), 100);
+                }
+            });
+            pinchRoot.addView(wv, new LinearLayout.LayoutParams(900, 560));
+            setContentView(pinchRoot);
+            return;
+        }
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         status = new TextView(this);
@@ -452,6 +596,8 @@ public class MainActivity extends Activity {
             });
             root.addView(slow, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, 60));
+            ProbeProviderView providerProbe = new ProbeProviderView(this);
+            root.addView(providerProbe, new LinearLayout.LayoutParams(4, 4));
         } catch (Throwable t) {
             StringBuilder where = new StringBuilder();
             StackTraceElement[] st = t.getStackTrace();

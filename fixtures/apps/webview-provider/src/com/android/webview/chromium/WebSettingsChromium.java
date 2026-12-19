@@ -9,11 +9,8 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
         mCore = core;
     }
     private volatile boolean mMediaPlaybackRequiresUserGesture = true;
-    private volatile boolean mAllowFileAccess = false;
     private volatile boolean mAllowContentAccess = false;
-    private volatile boolean mSupportMultipleWindows = false;
     private volatile boolean mAllowUniversalAccessFromFileURLs = false;
-    private volatile boolean mAllowFileAccessFromFileURLs = false;
     private volatile boolean mDatabaseEnabled = false;
     private volatile boolean mJavaScriptCanOpenWindowsAutomatically = false;
     private volatile boolean mSafeBrowsingEnabled = false;
@@ -32,8 +29,6 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     private volatile String mDefaultTextEncodingName = "windows-1252";
     private volatile android.webkit.WebSettings.RenderPriority mRenderPriority =
             android.webkit.WebSettings.RenderPriority.NORMAL;
-    private volatile int mMixedContentMode =
-            android.webkit.WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE;
     private volatile int mDisabledActionModeMenuItems = 0;
     private volatile android.webkit.WebSettings.ZoomDensity mDefaultZoom =
             android.webkit.WebSettings.ZoomDensity.MEDIUM;
@@ -68,10 +63,6 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public void setDisplayZoomControls(boolean p0) {
-        if (p0) {
-            throw new UnsupportedOperationException(
-                    "ACOS WebView provider: WebSettings.setDisplayZoomControls(" + p0 + ") cannot be honoured: the engine has no on-screen zoom controls");
-        }
         mCore.setDisplayZoomControls(p0);
     }
     @Override
@@ -80,15 +71,11 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public void setAllowFileAccess(boolean p0) {
-        if (p0) {
-            throw new UnsupportedOperationException(
-                    "ACOS WebView provider: WebSettings.setAllowFileAccess(" + p0 + ") cannot be honoured: only file:///android_asset is served");
-        }
-        this.mAllowFileAccess = p0;
+        mCore.setAllowFileAccess(p0);
     }
     @Override
     public boolean getAllowFileAccess() {
-        return this.mAllowFileAccess;
+        return mCore.allowFileAccess();
     }
     @Override
     public void setAllowContentAccess(boolean p0) {
@@ -172,15 +159,11 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public void setSupportMultipleWindows(boolean p0) {
-        if (p0) {
-            throw new UnsupportedOperationException(
-                    "ACOS WebView provider: WebSettings.setSupportMultipleWindows(" + p0 + ") cannot be honoured: ACOS has one engine view per WebView and no WebView multi-window support");
-        }
-        this.mSupportMultipleWindows = p0;
+        mCore.setSupportMultipleWindows(p0);
     }
     @Override
     public boolean supportMultipleWindows() {
-        return this.mSupportMultipleWindows;
+        return mCore.supportMultipleWindows();
     }
     @Override
     public void setLayoutAlgorithm(android.webkit.WebSettings.LayoutAlgorithm p0) {
@@ -314,11 +297,7 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public void setAllowFileAccessFromFileURLs(boolean p0) {
-        if (p0) {
-            throw new UnsupportedOperationException(
-                    "ACOS WebView provider: WebSettings.setAllowFileAccessFromFileURLs(" + p0 + ") cannot be honoured: file-URL access is not served");
-        }
-        this.mAllowFileAccessFromFileURLs = p0;
+        mCore.setAllowFileAccessFromFileURLs(p0);
     }
     @Override
     public void setPluginState(android.webkit.WebSettings.PluginState p0) {
@@ -373,7 +352,7 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public boolean getAllowFileAccessFromFileURLs() {
-        return this.mAllowFileAccessFromFileURLs;
+        return mCore.fileAccessFromFileURLs();
     }
     @Override
     public android.webkit.WebSettings.PluginState getPluginState() {
@@ -433,15 +412,15 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public void setMixedContentMode(int p0) {
-        if (p0 != android.webkit.WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE) {
+        if (p0 != android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW && p0 != android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW && p0 != android.webkit.WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE) {
             throw new UnsupportedOperationException(
-                    "ACOS WebView provider: WebSettings.setMixedContentMode(" + p0 + ") cannot be honoured: only MIXED_CONTENT_COMPATIBILITY_MODE (the pinned engine's policy) is supported");
+                    "ACOS WebView provider: WebSettings.setMixedContentMode(" + p0 + ") cannot be honoured: only MIXED_CONTENT_ALWAYS_ALLOW (0), MIXED_CONTENT_NEVER_ALLOW (1) and MIXED_CONTENT_COMPATIBILITY_MODE (2) are supported");
         }
-        this.mMixedContentMode = p0;
+        mCore.setMixedContentMode(p0);
     }
     @Override
     public int getMixedContentMode() {
-        return this.mMixedContentMode;
+        return mCore.mixedContentMode();
     }
     @Override
     public void setOffscreenPreRaster(boolean p0) {

@@ -140,6 +140,12 @@ steps:
       timeout_ms: 12000
   - capture:
       name: webview-tapped-frame
+  - assert_region:
+      x: 0
+      y: 695
+      w: 900
+      h: 560
+      min_distinct_colors: 4
   # WV8 viewport arms, asserted from the page's own JS (`clientWidth` and
   # `visualViewport.scale`). They run **after** the input steps on purpose: the
   # fixture starts them from the page's own `window.acosBridge.report("tapped")`,

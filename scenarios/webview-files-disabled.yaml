@@ -1,0 +1,46 @@
+version: 1
+name: webview-files-disabled
+description: >-
+  With allowFileAccess=false the provider refuses a file:// page inside the app
+  data dir with net::ERR_ACCESS_DENIED.
+app: fixtures/build/apps/webview-settings-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewsettings/.MainActivity
+      extras: {arm: files, allow: false, fromFileUrls: true}
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "files ready allow=false fromFileUrls=true"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "net::ERR_ACCESS_DENIED"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "file page finished chrome-error://chromewebdata/"}
+      timeout_ms: 20000

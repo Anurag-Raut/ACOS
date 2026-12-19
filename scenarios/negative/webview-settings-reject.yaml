@@ -1,7 +1,7 @@
 version: 1
 name: webview-settings-reject
 description: >-
-  A WebSettings value ACOS cannot honour (setMixedContentMode(ALWAYS_ALLOW))
+  A WebSettings value ACOS cannot honour (setAllowContentAccess(true))
   must fail loudly: the setter throws UnsupportedOperationException naming the
   setter and value and the app crashes with APP_CRASHED carrying the fatal
   exception, never a silent pass.

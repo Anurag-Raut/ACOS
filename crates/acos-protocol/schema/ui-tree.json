@@ -180,6 +180,10 @@
           "description": "Visible text (empty when absent).",
           "type": "string"
         },
+        "virtual": {
+          "description": "true for a node from a WebView's page (AccessibilityNodeProvider virtual node), not an Android View.",
+          "type": "boolean"
+        },
         "visible": {
           "description": "Whether the node is visible *to the user* (Android's `isVisibleToUser`: shown — it and all ancestors VISIBLE and attached — and its global visible rect, clipped by every ancestor and the window/display, is non-empty).",
           "type": "boolean"
@@ -194,6 +198,10 @@
             }
           ],
           "description": "The part of `bounds` the user can actually see: `bounds` clipped by every ancestor (scroll/pager clip) and by the window/display bounds, in screen pixels. `None` when the engine does not report it (older probes); use [`UiNode::visible_rect`] for the rect a tap may use."
+        },
+        "webview": {
+          "description": "true for the Android View hosting a WebView (including subclasses), not its page nodes.",
+          "type": "boolean"
         },
         "window": {
           "default": "",

@@ -49,6 +49,18 @@ Load path (see `../LOG.md` §1): `WebViewFactory.getProvider()` →
   getWebViewClassLoader : ()Ljava/lang/ClassLoader;
   getWebViewDatabase : (Landroid/content/Context;)Landroid/webkit/WebViewDatabase;
 
+=== Landroid/webkit/WebViewFactoryProvider$Statics
+  findAddress : (Ljava/lang/String;)Ljava/lang/String;
+  getDefaultUserAgent : (Landroid/content/Context;)Ljava/lang/String;
+  freeMemoryForTests : ()V
+  setWebContentsDebuggingEnabled : (Z)V
+  clearClientCertPreferences : (Ljava/lang/Runnable;)V
+  enableSlowWholeDocumentDraw : ()V
+  parseFileChooserResult : (ILandroid/content/Intent;)[Landroid/net/Uri;
+  initSafeBrowsing : (Landroid/content/Context;Landroid/webkit/ValueCallback;)V
+  setSafeBrowsingWhitelist : (Ljava/util/List;Landroid/webkit/ValueCallback;)V
+  getSafeBrowsingPrivacyPolicyUrl : ()Landroid/net/Uri;
+
 === Landroid/webkit/WebViewProvider$ScrollDelegate
   computeHorizontalScrollOffset : ()I
   computeHorizontalScrollRange : ()I

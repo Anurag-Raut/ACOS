@@ -5,8 +5,8 @@
 //! JavaScript both ways, deterministic frames, input, request-interception
 //! pauses and the accessibility tree exported in **display coordinates**.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -73,7 +73,7 @@ pub struct ViewportOptions {
 }
 
 #[derive(Debug, Clone)]
-struct EngineSettings {
+pub struct EngineSettings {
     cache_mode: i64,
     loads_images: bool,
     block_network_image: bool,
@@ -88,7 +88,221 @@ struct EngineSettings {
     font_families_applied: bool,
     font_sizes: HashMap<String, i64>,
     text_zoom_script: Option<String>,
+    mixed_content_mode: i64,
+    support_multiple_windows: bool,
+    popup_block_script: Option<String>,
+    allow_file_access: Option<bool>,
+    allow_file_access_from_file_urls: Option<bool>,
+    accept_third_party_cookies: Option<bool>,
+    network_enabled: bool,
 }
+
+
+fn is_trustworthy_url(url: &str) -> bool {
+    if url.starts_with("https://") || url.starts_with("wss://") {
+        return true;
+    }
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let host = if let Some(bracketed) = host.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        host.split(':').next().unwrap_or(host)
+    }
+    .to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    host.parse::<std::net::Ipv4Addr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+        || host
+            .parse::<std::net::Ipv6Addr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+}
+
+fn is_restricting_document(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("wss://")
+}
+
+fn mixed_content_blocked_by(
+    mode: i64,
+    url: &str,
+    resource_type: &str,
+    frame_url: &str,
+    is_main_doc: bool,
+) -> bool {
+    if mode == 0 || !url.starts_with("http://") || is_trustworthy_url(url) {
+        return false;
+    }
+    if !is_restricting_document(frame_url) {
+        return false;
+    }
+    if resource_type == "Document" && is_main_doc {
+        return false;
+    }
+    if mode == 1 {
+        return true;
+    }
+    !matches!(resource_type, "Image" | "Media")
+}
+
+fn is_android_asset(url: &str) -> bool {
+    url.starts_with("file:///android_asset/")
+}
+
+fn is_android_res(url: &str) -> bool {
+    url.starts_with("file:///android_res/")
+}
+
+fn is_script_read_resource(resource_type: &str) -> bool {
+    matches!(resource_type, "XHR" | "Fetch" | "EventSource" | "Ping" | "Other")
+}
+
+fn file_request_denied_by_policy(
+    allow_file_access: Option<bool>,
+    from_file_urls: Option<bool>,
+    url: &str,
+    resource_type: &str,
+    is_main_doc: bool,
+) -> bool {
+    if is_android_res(url) {
+        return true;
+    }
+    if !url.starts_with("file://") {
+        return false;
+    }
+    let asset = is_android_asset(url);
+    if !asset && allow_file_access == Some(false) {
+        return true;
+    }
+    if is_main_doc {
+        return false;
+    }
+    if is_script_read_resource(resource_type) {
+        if asset {
+            return from_file_urls != Some(true);
+        }
+        return from_file_urls == Some(false);
+    }
+    false
+}
+
+fn response_allows_file_origin(headers: &Value) -> bool {
+    headers
+        .as_object()
+        .map(|obj| {
+            obj.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("access-control-allow-origin") && v.as_str() == Some("*")
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn file_response_denied_by_policy(
+    allow_file_access: Option<bool>,
+    from_file_urls: Option<bool>,
+    url: &str,
+    resource_type: &str,
+    is_main_doc: bool,
+    headers: &Value,
+) -> bool {
+    if !url.starts_with("file://") {
+        return false;
+    }
+    if is_android_res(url) {
+        return true;
+    }
+    let asset = is_android_asset(url);
+    if !asset && allow_file_access == Some(false) {
+        return true;
+    }
+    if is_main_doc {
+        return false;
+    }
+    if is_script_read_resource(resource_type) {
+        if asset {
+            return from_file_urls != Some(true);
+        }
+        return match from_file_urls {
+            Some(true) => false,
+            Some(false) => true,
+            None => !response_allows_file_origin(headers),
+        };
+    }
+    false
+}
+
+const POPUP_BLOCK_SOURCE: &str = "(function(){if(window.__acos_popup_orig_open)return;var o=window.open;window.__acos_popup_orig_open=o;window.open=function(){try{var w=o.apply(window,arguments);if(w){w.close();}}catch(e){}return null;};})();";
+const POPUP_RESTORE_SOURCE: &str = "(()=>{if(window.__acos_popup_orig_open){try{window.open=window.__acos_popup_orig_open;}catch(e){}try{delete window.__acos_popup_orig_open;}catch(e){}}})();";
+const FILE_FETCH_SHIM_SOURCE: &str = r#"
+(() => {
+  if (location.protocol !== 'file:' || !window.fetch) return;
+  const nativeFetch = window.fetch;
+  const NativeXHR = window.XMLHttpRequest;
+  const NativeURL = window.URL;
+  window.fetch = function (input, init) {
+    const raw = typeof input === 'string' ? input : (input && input.url) ? input.url : String(input);
+    let target;
+    try { target = new NativeURL(raw, document.baseURI); } catch (e) { return nativeFetch.apply(this, arguments); }
+    if (target.protocol !== 'file:') return nativeFetch.apply(this, arguments);
+    const opts = init || {};
+    const method = (opts.method || (input && input.method) || 'GET').toUpperCase();
+    const headers = new Headers(opts.headers || (input && input.headers) || undefined);
+    const xhr = new NativeXHR();
+    xhr.open(method, target.href, true);
+    xhr.responseType = 'arraybuffer';
+    try { headers.forEach((v, k) => xhr.setRequestHeader(k, v)); } catch (e) {}
+    if (opts.credentials === 'include') xhr.withCredentials = true;
+    const signal = opts.signal || (input && input.signal);
+    if (signal) {
+      if (signal.aborted) return Promise.reject(new DOMException('The operation was aborted.', 'AbortError'));
+      signal.addEventListener('abort', () => xhr.abort(), { once: true });
+    }
+    const readBody = () => {
+      if (opts.body !== undefined) return Promise.resolve(opts.body);
+      if (input && typeof input !== 'string' && input.body !== undefined && input.body !== null) {
+        if (typeof input.arrayBuffer === 'function') return input.arrayBuffer();
+        if (typeof input.text === 'function') return input.text();
+        return Promise.resolve(input.body);
+      }
+      return Promise.resolve(undefined);
+    };
+    return readBody().catch(() => undefined).then((body) => new Promise((resolve, reject) => {
+      xhr.onload = () => {
+        const status = xhr.status || 200;
+        const h = new Headers();
+        String(xhr.getAllResponseHeaders() || '').trim().split(/[\r\n]+/).forEach((line) => {
+          const i = line.indexOf(':');
+          if (i > 0) {
+            try { h.append(line.slice(0, i).trim(), line.slice(i + 1).trim()); } catch (e) {}
+          }
+        });
+        const buf = xhr.response || new ArrayBuffer(0);
+        const allowBody = status >= 200 && status !== 204 && status !== 205 && status !== 304;
+        try {
+          const response = new Response(allowBody ? buf : null, { status, statusText: xhr.statusText || '', headers: h });
+          try { Object.defineProperty(response, 'url', { value: target.href }); } catch (e) {}
+          resolve(response);
+        } catch (e) {
+          reject(new TypeError('Failed to fetch'));
+        }
+      };
+      xhr.onerror = () => reject(new TypeError('Failed to fetch'));
+      xhr.onabort = () => reject(new DOMException('The operation was aborted.', 'AbortError'));
+      xhr.ontimeout = () => reject(new TypeError('Failed to fetch'));
+      try { xhr.send(body === undefined ? null : body); } catch (e) { reject(e); }
+    }));
+  };
+})();
+"#;
 
 const DOM_STORAGE_DISABLE_SOURCE: &str = "(()=>{for(const k of ['localStorage','sessionStorage']){try{Object.defineProperty(window,k,{get:()=>null,enumerable:true,configurable:false});}catch(e){}}})();";
 
@@ -103,14 +317,35 @@ impl Default for EngineSettings {
             dom_storage_script: None,
             support_zoom: true,
             built_in_zoom_controls: false,
-            display_zoom_controls: false,
+            display_zoom_controls: true,
             text_zoom: 100,
             font_families: HashMap::new(),
             font_families_applied: false,
             font_sizes: HashMap::new(),
             text_zoom_script: None,
+            mixed_content_mode: 1,
+            support_multiple_windows: false,
+            popup_block_script: None,
+            allow_file_access: None,
+            allow_file_access_from_file_urls: None,
+            accept_third_party_cookies: None,
+            network_enabled: false,
         }
     }
+}
+
+fn resolve_zoom_settings(
+    current_built_in: bool,
+    current_display: bool,
+    built_in: Option<bool>,
+    display: Option<bool>,
+) -> (Option<bool>, Option<bool>, bool) {
+    let final_built_in = built_in.unwrap_or(current_built_in);
+    let final_display = display.unwrap_or(current_display);
+    if final_built_in && final_display {
+        return (None, None, false);
+    }
+    (built_in, display, true)
 }
 
 impl EngineSettings {
@@ -227,6 +462,7 @@ pub struct NavState {
 
 #[derive(Default)]
 struct NavInner {
+    begun: u64,
     started: u64,
     finished: u64,
     last_url: String,
@@ -238,6 +474,12 @@ struct NavInner {
 }
 
 impl NavState {
+    fn bump_begun(&self) {
+        let mut g = self.inner.lock().expect("nav");
+        g.begun += 1;
+        self.cv.notify_all();
+    }
+
     fn bump_started(&self, url: &str) {
         let mut g = self.inner.lock().expect("nav");
         g.started += 1;
@@ -307,6 +549,393 @@ impl NavState {
     }
 }
 
+struct NavOrder {
+    next_ticket: u64,
+    next_run: u64,
+}
+
+const POPUP_MATCH_TIMEOUT: Duration = Duration::from_millis(500);
+const MAX_POPUP_QUEUE: usize = 16;
+const MAX_POPUP_RETAINED: usize = 64;
+
+struct PendingPopup {
+    target_id: String,
+    opener: String,
+    info_url: String,
+    deadline: Instant,
+    order: u64,
+    ambiguous: bool,
+}
+
+struct PendingOpen {
+    url: String,
+    opener: String,
+    gesture: bool,
+    deadline: Instant,
+    order: u64,
+    after_expired: bool,
+    ambiguous: bool,
+}
+
+struct ExpiredPopup {
+    url: String,
+    opener: String,
+    deadline: Instant,
+}
+
+struct PopupCorrelator {
+    opens: VecDeque<PendingOpen>,
+    pending: VecDeque<PendingPopup>,
+    resolved: VecDeque<(String, String, String)>,
+    expired: VecDeque<ExpiredPopup>,
+    cancelled: VecDeque<String>,
+    ready: VecDeque<ViewEvent>,
+    evicted: VecDeque<String>,
+    next_order: u64,
+}
+
+fn concrete_popup_url(url: &str) -> bool {
+    !url.is_empty() && url != "about:blank"
+}
+
+impl PopupCorrelator {
+    fn new() -> Self {
+        Self {
+            opens: VecDeque::new(),
+            pending: VecDeque::new(),
+            resolved: VecDeque::new(),
+            expired: VecDeque::new(),
+            cancelled: VecDeque::new(),
+            ready: VecDeque::new(),
+            evicted: VecDeque::new(),
+            next_order: 0,
+        }
+    }
+
+    fn record_expired(&mut self, url: &str, opener: &str, now: Instant) {
+        if !concrete_popup_url(url) {
+            return;
+        }
+        let deadline = now + POPUP_MATCH_TIMEOUT;
+        self.expired.push_back(ExpiredPopup {
+            url: url.to_string(),
+            opener: opener.to_string(),
+            deadline,
+        });
+        while self.expired.len() > MAX_POPUP_RETAINED {
+            self.expired.pop_front();
+        }
+    }
+
+    fn finalize_unmatched(&mut self, popup: PendingPopup, now: Instant) {
+        self.record_expired(&popup.info_url, &popup.opener, now);
+        self.ready.push_back(Self::new_window_event(
+            popup.target_id,
+            popup.info_url,
+            String::new(),
+            false,
+        ));
+    }
+
+    fn expire(&mut self, now: Instant) {
+        while self.opens.front().is_some_and(|open| open.deadline <= now) {
+            self.opens.pop_front();
+        }
+        while self
+            .pending
+            .front()
+            .is_some_and(|popup| popup.deadline <= now)
+        {
+            let popup = self.pending.pop_front().expect("pending");
+            self.finalize_unmatched(popup, now);
+        }
+        while self
+            .expired
+            .front()
+            .is_some_and(|expired| expired.deadline <= now)
+        {
+            self.expired.pop_front();
+        }
+    }
+
+    fn pair(&mut self, _now: Instant) {
+        loop {
+            if self.opens.iter().any(|open| open.after_expired) {
+                self.opens.retain(|open| !open.after_expired);
+            }
+            if self.pending.is_empty() || self.opens.is_empty() {
+                return;
+            }
+            while self.opens.front().is_some_and(|open| {
+                !self.pending.iter().any(|popup| popup.opener == open.opener)
+            }) {
+                self.opens.pop_front();
+            }
+            if self.opens.is_empty() {
+                return;
+            }
+            let mut url_match = None;
+            for (pi, popup) in self.pending.iter().enumerate() {
+                if !concrete_popup_url(&popup.info_url) {
+                    continue;
+                }
+                if let Some(oi) = self.opens.iter().position(|open| {
+                    open.opener == popup.opener && open.url == popup.info_url
+                }) {
+                    url_match = Some((pi, oi, popup.info_url.clone(), popup.opener.clone()));
+                    break;
+                }
+            }
+            if let Some((pi, _oi, url, opener)) = url_match {
+                let target_count = self
+                    .pending
+                    .iter()
+                    .filter(|popup| popup.opener == opener && popup.info_url == url)
+                    .count();
+                let open_count = self
+                    .opens
+                    .iter()
+                    .filter(|open| open.opener == opener && open.url == url)
+                    .count();
+                if target_count > 1 || open_count > 1 {
+                    for popup in self.pending.iter_mut() {
+                        if popup.opener == opener && popup.info_url == url {
+                            popup.ambiguous = true;
+                        }
+                    }
+                    for open in self.opens.iter_mut() {
+                        if open.opener == opener && open.url == url {
+                            open.ambiguous = true;
+                        }
+                    }
+                }
+                let popup = self.pending.remove(pi).expect("pending");
+                let oi = self
+                    .opens
+                    .iter()
+                    .position(|open| open.opener == popup.opener && open.url == popup.info_url)
+                    .expect("open");
+                let open = self.opens.remove(oi).expect("open");
+                let gesture = open.gesture && !open.ambiguous && !popup.ambiguous;
+                let opened_url = open.url.clone();
+                self.emit_pair(popup, gesture, opened_url);
+                continue;
+            }
+            let popup_head = &self.pending[0];
+            let open_head = &self.opens[0];
+            if popup_head.opener != open_head.opener {
+                self.opens.pop_front();
+                continue;
+            }
+            let popup_concrete = concrete_popup_url(&popup_head.info_url);
+            if popup_concrete && popup_head.info_url != open_head.url {
+                if popup_head.order < open_head.order {
+                    return;
+                }
+                self.opens.pop_front();
+                continue;
+            }
+            if open_head.after_expired {
+                self.opens.pop_front();
+                continue;
+            }
+            let opener = popup_head.opener.clone();
+            let target_count = self
+                .pending
+                .iter()
+                .filter(|popup| popup.opener == opener && !concrete_popup_url(&popup.info_url))
+                .count();
+            let open_count = self
+                .opens
+                .iter()
+                .filter(|open| open.opener == opener)
+                .count();
+            let ambiguous = target_count > 1 || open_count > 1;
+            if ambiguous {
+                for popup in self.pending.iter_mut() {
+                    if popup.opener == opener && !concrete_popup_url(&popup.info_url) {
+                        popup.ambiguous = true;
+                    }
+                }
+                for open in self.opens.iter_mut() {
+                    if open.opener == opener {
+                        open.ambiguous = true;
+                    }
+                }
+            }
+            let popup = self.pending.pop_front().expect("pending");
+            let open = self.opens.pop_front().expect("open");
+            let ambiguous = ambiguous || popup.ambiguous || open.ambiguous;
+            let gesture = open.gesture && !ambiguous;
+            let opened_url = if ambiguous {
+                String::new()
+            } else {
+                open.url.clone()
+            };
+            self.emit_pair(popup, gesture, opened_url);
+        }
+    }
+
+    fn emit_pair(&mut self, popup: PendingPopup, gesture: bool, opened_url: String) {
+        self.resolved.push_back((
+            popup.target_id.clone(),
+            opened_url.clone(),
+            popup.opener.clone(),
+        ));
+        while self.resolved.len() > MAX_POPUP_RETAINED {
+            self.resolved.pop_front();
+        }
+        self.ready.push_back(Self::new_window_event(
+            popup.target_id,
+            popup.info_url,
+            opened_url,
+            gesture,
+        ));
+    }
+
+    #[cfg(test)]
+    fn on_window_open(&mut self, url: String, gesture: bool, now: Instant) {
+        self.on_window_open_from("", url, gesture, now);
+    }
+
+    fn on_window_open_from(&mut self, opener: &str, url: String, gesture: bool, now: Instant) {
+        self.expire(now);
+        let mut after_expired = false;
+        if concrete_popup_url(&url) {
+            if let Some(pos) = self.expired.iter().position(|expired| {
+                expired.url == url && (expired.opener.is_empty() || expired.opener == opener)
+            }) {
+                self.expired.remove(pos);
+                after_expired = true;
+            }
+        }
+        let order = self.next_order;
+        self.next_order += 1;
+        self.opens.push_back(PendingOpen {
+            url,
+            opener: opener.to_string(),
+            gesture,
+            deadline: now + POPUP_MATCH_TIMEOUT,
+            order,
+            after_expired,
+            ambiguous: false,
+        });
+        while self.opens.len() > MAX_POPUP_QUEUE {
+            self.opens.pop_front();
+        }
+        self.pair(now);
+    }
+
+    #[cfg(test)]
+    fn on_popup(&mut self, target_id: String, info_url: String, now: Instant) {
+        self.on_popup_from("", target_id, info_url, now);
+    }
+
+    fn on_popup_from(&mut self, opener: &str, target_id: String, info_url: String, now: Instant) {
+        if self.cancelled.iter().any(|cancelled| cancelled == &target_id) {
+            return;
+        }
+        self.expire(now);
+        let order = self.next_order;
+        self.next_order += 1;
+        self.pending.push_back(PendingPopup {
+            target_id,
+            opener: opener.to_string(),
+            info_url,
+            deadline: now + POPUP_MATCH_TIMEOUT,
+            order,
+            ambiguous: false,
+        });
+        while self.pending.len() > MAX_POPUP_QUEUE {
+            if let Some(evicted) = self.pending.pop_front() {
+                self.evicted.push_back(evicted.target_id);
+            }
+        }
+        self.pair(now);
+    }
+
+    fn cancel(&mut self, target_id: &str, now: Instant) {
+        let pending = self
+            .pending
+            .iter()
+            .find(|popup| popup.target_id == target_id)
+            .map(|popup| (popup.info_url.clone(), popup.opener.clone()));
+        if let Some((url, opener)) = pending {
+            self.record_expired(&url, &opener, now);
+        } else if let Some((url, opener)) = self.ready.iter().find_map(|event| match event {
+            ViewEvent::NewWindow {
+                target_id: id, url, ..
+            } if id == target_id => Some((
+                url.clone(),
+                self.resolved
+                    .iter()
+                    .find(|(resolved_id, _, _)| resolved_id == target_id)
+                    .map(|(_, _, opener)| opener.clone())
+                    .unwrap_or_default(),
+            )),
+            _ => None,
+        }) {
+            self.record_expired(&url, &opener, now);
+        }
+        self.pending.retain(|popup| popup.target_id != target_id);
+        self.ready.retain(|event| {
+            !matches!(
+                event,
+                ViewEvent::NewWindow { target_id: id, .. } if id == target_id
+            )
+        });
+        self.resolved.retain(|(id, _, _)| id != target_id);
+        if !self.cancelled.iter().any(|cancelled| cancelled == target_id) {
+            self.cancelled.push_front(target_id.to_string());
+            while self.cancelled.len() > MAX_POPUP_RETAINED {
+                self.cancelled.pop_back();
+            }
+        }
+    }
+
+    fn is_cancelled(&self, target_id: &str) -> bool {
+        self.cancelled.iter().any(|cancelled| cancelled == target_id)
+    }
+
+    fn take_opened_url(&mut self, target_id: &str) -> Option<String> {
+        let pos = self
+            .resolved
+            .iter()
+            .position(|(id, _, _)| id == target_id)?;
+        self.resolved.remove(pos).map(|(_, url, _)| url)
+    }
+
+    fn flush(&mut self, now: Instant) -> Vec<ViewEvent> {
+        self.pair(now);
+        self.expire(now);
+        self.pair(now);
+        let mut out: Vec<ViewEvent> = self.ready.drain(..).collect();
+        for target_id in self.evicted.drain(..) {
+            out.push(ViewEvent::PopupEvicted { target_id });
+        }
+        out
+    }
+
+    fn new_window_event(
+        target_id: String,
+        info_url: String,
+        opened_url: String,
+        gesture: bool,
+    ) -> ViewEvent {
+        let url = if !concrete_popup_url(&info_url) {
+            opened_url
+        } else {
+            info_url
+        };
+        ViewEvent::NewWindow {
+            target_id,
+            url,
+            is_dialog: false,
+            is_user_gesture: gesture,
+        }
+    }
+}
+
 /// One derived event, produced by [`View::pump_once`] and sent to the guest by
 /// the connection that owns the view.
 #[derive(Debug, Clone, PartialEq)]
@@ -342,12 +971,27 @@ pub enum ViewEvent {
         url: String,
         method: String,
         resource_type: String,
+        frame_id: String,
         headers: Value,
         is_asset: bool,
     },
     BindingCalled {
         name: String,
         payload: String,
+        execution_context_id: Option<i64>,
+    },
+    NewWindow {
+        target_id: String,
+        url: String,
+        is_dialog: bool,
+        is_user_gesture: bool,
+    },
+    PopupEvicted {
+        target_id: String,
+    },
+    DownloadBegin {
+        url: String,
+        suggested_filename: String,
     },
 }
 
@@ -403,6 +1047,101 @@ const JSI_SHIM: &str = r#"
 })()
 "#;
 
+const MAX_VIEWPORT_RETRIES: u32 = 8;
+
+struct ViewportState {
+    current: Mutex<Viewport>,
+    apply: Mutex<()>,
+    pending: AtomicBool,
+    transient_failures: AtomicU32,
+    next_retry: Mutex<Option<std::time::Instant>>,
+}
+
+impl ViewportState {
+    fn new(viewport: Viewport) -> Self {
+        Self {
+            current: Mutex::new(viewport),
+            apply: Mutex::new(()),
+            pending: AtomicBool::new(true),
+            transient_failures: AtomicU32::new(0),
+            next_retry: Mutex::new(None),
+        }
+    }
+
+    fn set(&self, viewport: Viewport) {
+        *self.current.lock().expect("viewport") = viewport;
+        self.pending.store(true, Ordering::SeqCst);
+        self.transient_failures.store(0, Ordering::SeqCst);
+        *self.next_retry.lock().expect("viewport retry") = None;
+    }
+
+    fn mark_pending(&self) {
+        self.pending.store(true, Ordering::SeqCst);
+        self.transient_failures.store(0, Ordering::SeqCst);
+        *self.next_retry.lock().expect("viewport retry") = None;
+    }
+
+    fn get(&self) -> Viewport {
+        *self.current.lock().expect("viewport")
+    }
+
+    fn is_pending(&self) -> bool {
+        self.pending.load(Ordering::SeqCst)
+    }
+}
+
+fn apply_pending_viewport_state<F, T>(
+    state: &ViewportState,
+    apply: F,
+    transient: T,
+) -> Result<()>
+where
+    F: FnOnce(Viewport) -> Result<()>,
+    T: Fn(&Error) -> bool,
+{
+    let _guard = state.apply.lock().expect("viewport apply");
+    if let Some(until) = *state.next_retry.lock().expect("viewport retry") {
+        if std::time::Instant::now() < until {
+            return Ok(());
+        }
+        *state.next_retry.lock().expect("viewport retry") = None;
+    }
+    if !state.pending.swap(false, Ordering::SeqCst) {
+        return Ok(());
+    }
+    let vp = state.get();
+    match apply(vp) {
+        Ok(()) => {
+            state.transient_failures.store(0, Ordering::SeqCst);
+            Ok(())
+        }
+        Err(e) if transient(&e) => {
+            let n = state.transient_failures.fetch_add(1, Ordering::SeqCst) + 1;
+            if n >= MAX_VIEWPORT_RETRIES {
+                state.transient_failures.store(0, Ordering::SeqCst);
+                state.pending.store(true, Ordering::SeqCst);
+                *state.next_retry.lock().expect("viewport retry") =
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(100));
+                Err(Error::proto(
+                    code::FRAME_FAILED,
+                    format!(
+                        "viewport apply failed after {n} transient engine errors: {e}"
+                    ),
+                ))
+            } else {
+                state.pending.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) enum LoadOutcome {
+    Loaded(Value),
+    Aborted(String),
+}
+
 /// One target = one WebView instance.
 pub struct View {
     /// The guest's id for this view (`render {view}`); unique per session only.
@@ -416,15 +1155,19 @@ pub struct View {
     pub target_id: String,
     pub cdp_session: String,
     pub events: Arc<crate::cdp::EventQueue>,
-    pub viewport: Mutex<Viewport>,
+    viewport_state: ViewportState,
     /// The `WebSettings` viewport switches (`useWideViewPort`,
     /// `loadWithOverviewMode`); both default to Android's `false`.
     pub viewport_options: Mutex<ViewportOptions>,
     engine_settings: Mutex<EngineSettings>,
     page_scale: Mutex<f64>,
     pinch_last: Mutex<Option<f64>>,
+    pinch_limits: Mutex<PageScaleLimits>,
     intercept_all: AtomicBool,
+    mixed_patterns: AtomicBool,
     pub nav: Arc<NavState>,
+    nav_order: Mutex<NavOrder>,
+    nav_cv: Condvar,
     pub seq: AtomicU64,
     pub bindings: Mutex<Vec<String>>,
     /// Registered JS interfaces, re-installed on every navigation: the page
@@ -433,7 +1176,15 @@ pub struct View {
     /// navigation; this keeps that contract (measured: the page's button ran
     /// its JS but `window.acosBridge.report(...)` was gone after the load).
     pub interfaces: Mutex<HashMap<String, Vec<String>>>,
+    jsi_script: Mutex<Option<String>>,
     pub main_frame: Mutex<Option<String>>,
+    frame_ids: Mutex<std::collections::HashSet<String>>,
+    frame_urls: Mutex<HashMap<String, String>>,
+    user_agent: Mutex<Option<String>>,
+    main_url: Mutex<String>,
+    base_url: Mutex<Option<String>>,
+    deferred_url: Mutex<Option<String>>,
+    popups: Mutex<PopupCorrelator>,
     /// The newest painted frame (see [`Frames`]).
     pub frames: Frames,
     /// A `beginFrame` this view issued whose reply nobody waits on any more (the
@@ -446,6 +1197,7 @@ pub struct View {
     /// empties every session's view map (`results/handoff/WVTAIL/evidence/`). The
     /// next attempt therefore drains it first and keeps its pixels.
     pending_frame: Mutex<Option<PendingReply>>,
+    screencast_started: AtomicBool,
     pub closed: AtomicBool,
     pub created: Instant,
 }
@@ -458,12 +1210,11 @@ impl View {
         context_id: &str,
         id: i64,
         viewport: Viewport,
-        url: &str,
     ) -> Result<Arc<Self>> {
         let cdp = &browser.cdp;
         let target = cdp.call(
             "Target.createTarget",
-            json!({"url": url, "browserContextId": context_id}),
+            json!({"url": "about:blank", "browserContextId": context_id}),
             None,
             browser.call_timeout,
         )?;
@@ -481,6 +1232,103 @@ impl View {
             .as_str()
             .ok_or_else(|| Error::proto(code::INTERNAL, "attachToTarget: no sessionId"))?
             .to_string();
+        Self::init_view(browser, context_id, id, viewport, target_id, session, None)
+    }
+
+    pub(crate) fn create_from_target(
+        browser: Arc<Browser>,
+        context_id: &str,
+        id: i64,
+        viewport: Viewport,
+        target_id: &str,
+        session: &str,
+        initial_settings: Option<EngineSettings>,
+    ) -> Result<Arc<Self>> {
+        Self::init_view(
+            browser,
+            context_id,
+            id,
+            viewport,
+            target_id.to_string(),
+            session.to_string(),
+            initial_settings,
+        )
+    }
+
+    pub(crate) fn create_from_target_deferred(
+        browser: Arc<Browser>,
+        context_id: &str,
+        id: i64,
+        viewport: Viewport,
+        target_id: &str,
+        session: &str,
+        initial_settings: Option<EngineSettings>,
+        deferred_url: Option<String>,
+    ) -> Self {
+        let cdp = &browser.cdp;
+        let events = cdp.queue(session);
+        let view = Self {
+            id,
+            uid: NEXT_UID.fetch_add(1, Ordering::SeqCst),
+            browser,
+            context_id: context_id.to_string(),
+            target_id: target_id.to_string(),
+            cdp_session: session.to_string(),
+            events,
+            viewport_state: ViewportState::new(viewport),
+            viewport_options: Mutex::new(ViewportOptions::default()),
+            engine_settings: Mutex::new(EngineSettings::default()),
+            page_scale: Mutex::new(1.0),
+            pinch_last: Mutex::new(None),
+            pinch_limits: Mutex::new(PageScaleLimits::default()),
+            intercept_all: AtomicBool::new(false),
+            mixed_patterns: AtomicBool::new(false),
+            nav: Arc::new(NavState::default()),
+            nav_order: Mutex::new(NavOrder {
+                next_ticket: 0,
+                next_run: 0,
+            }),
+            nav_cv: Condvar::new(),
+            seq: AtomicU64::new(0),
+            bindings: Mutex::new(Vec::new()),
+            interfaces: Mutex::new(HashMap::new()),
+            jsi_script: Mutex::new(None),
+            main_frame: Mutex::new(None),
+            frame_ids: Mutex::new(std::collections::HashSet::new()),
+            frame_urls: Mutex::new(HashMap::new()),
+            user_agent: Mutex::new(None),
+            main_url: Mutex::new(String::new()),
+            base_url: Mutex::new(None),
+            deferred_url: Mutex::new(deferred_url),
+            popups: Mutex::new(PopupCorrelator::new()),
+            frames: Frames::default(),
+            pending_frame: Mutex::new(None),
+            screencast_started: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            created: Instant::now(),
+        };
+        if let Some(settings) = initial_settings {
+            *view.engine_settings.lock().expect("engine settings") = settings;
+        }
+        view
+    }
+
+    pub fn finish_deferred_init(&self) -> Result<()> {
+        self.set_viewport(self.viewport())?;
+        self.apply_fetch_patterns()?;
+        Ok(())
+    }
+
+    fn init_view(
+        browser: Arc<Browser>,
+        context_id: &str,
+        id: i64,
+        viewport: Viewport,
+        target_id: String,
+        session: String,
+        initial_settings: Option<EngineSettings>,
+    ) -> Result<Arc<Self>> {
+        let cdp = &browser.cdp;
         let events = cdp.queue(&session);
         let view = Arc::new(Self {
             id,
@@ -490,22 +1338,41 @@ impl View {
             target_id,
             cdp_session: session,
             events,
-            viewport: Mutex::new(viewport),
+            viewport_state: ViewportState::new(viewport),
             viewport_options: Mutex::new(ViewportOptions::default()),
             engine_settings: Mutex::new(EngineSettings::default()),
             page_scale: Mutex::new(1.0),
             pinch_last: Mutex::new(None),
+            pinch_limits: Mutex::new(PageScaleLimits::default()),
             intercept_all: AtomicBool::new(false),
+            mixed_patterns: AtomicBool::new(false),
             nav: Arc::new(NavState::default()),
+            nav_order: Mutex::new(NavOrder {
+                next_ticket: 0,
+                next_run: 0,
+            }),
+            nav_cv: Condvar::new(),
             seq: AtomicU64::new(0),
             bindings: Mutex::new(Vec::new()),
             interfaces: Mutex::new(HashMap::new()),
+            jsi_script: Mutex::new(None),
             main_frame: Mutex::new(None),
+            frame_ids: Mutex::new(std::collections::HashSet::new()),
+            frame_urls: Mutex::new(HashMap::new()),
+            user_agent: Mutex::new(None),
+            main_url: Mutex::new(String::new()),
+            base_url: Mutex::new(None),
+            deferred_url: Mutex::new(None),
+            popups: Mutex::new(PopupCorrelator::new()),
             frames: Frames::default(),
             pending_frame: Mutex::new(None),
+            screencast_started: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             created: Instant::now(),
         });
+        if let Some(settings) = initial_settings {
+            *view.engine_settings.lock().expect("engine settings") = settings;
+        }
         for (method, params) in [
             ("Page.enable", json!({})),
             ("Runtime.enable", json!({})),
@@ -513,19 +1380,46 @@ impl View {
             ("Accessibility.enable", json!({})),
             ("Log.enable", json!({})),
         ] {
-            // A page that refuses a domain (a crashed target) is a real error,
-            // not something to paper over.
             view.call(method, params, browser.call_timeout)?;
         }
-        // Pause asset/content schemes only: `file:///android_asset` and
-        // `content://` are served by the guest over the wire (WIRE.md §4.3).
-        // `http(s)` interception is opt-in per view (`set_intercept_all`).
         view.apply_fetch_patterns()?;
         view.set_viewport(viewport)?;
+        let res = view.call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({"runImmediately": true, "source": POPUP_BLOCK_SOURCE}),
+            browser.call_timeout,
+        )?;
+        view.engine_settings.lock().expect("engine settings").popup_block_script =
+            res["identifier"].as_str().map(str::to_string);
+        view.call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({"runImmediately": true, "source": FILE_FETCH_SHIM_SOURCE}),
+            browser.call_timeout,
+        )?;
         Ok(view)
     }
 
-    fn fetch_patterns(&self) -> Vec<Value> {
+    fn mixed_content_patterns_needed(&self) -> bool {
+        if self
+            .engine_settings
+            .lock()
+            .expect("engine settings")
+            .mixed_content_mode
+            == 0
+        {
+            return false;
+        }
+        if is_restricting_document(&self.main_url.lock().expect("main url")) {
+            return true;
+        }
+        self.frame_urls
+            .lock()
+            .expect("frame urls")
+            .values()
+            .any(|url| is_restricting_document(url))
+    }
+
+    fn fetch_patterns_with(&self, force_mixed: bool) -> Vec<Value> {
         if self.intercept_all.load(Ordering::SeqCst) {
             return vec![json!({"urlPattern": "*", "requestStage": "Request"})];
         }
@@ -533,25 +1427,141 @@ impl View {
             json!({"urlPattern": "file://*", "requestStage": "Request"}),
             json!({"urlPattern": "content://*", "requestStage": "Request"}),
         ];
-        if self
-            .engine_settings
-            .lock()
-            .expect("engine settings")
-            .block_network_loads
-        {
+        let settings = self.engine_settings.lock().expect("engine settings");
+        let block_loads = settings.block_network_loads;
+        let mode = settings.mixed_content_mode;
+        drop(settings);
+        let block_mixed = (force_mixed && mode != 0) || self.mixed_content_patterns_needed();
+        const TYPES: &[&str] = &[
+            "Document", "Stylesheet", "Image", "Media", "Font", "Script", "XHR", "Fetch",
+            "EventSource", "Ping", "CSPViolationReport", "Other",
+        ];
+        if block_loads {
             patterns.push(json!({"urlPattern": "http://*", "requestStage": "Request"}));
             patterns.push(json!({"urlPattern": "https://*", "requestStage": "Request"}));
+        } else if block_mixed {
+            for t in TYPES {
+                patterns.push(json!({"urlPattern": "http://*", "resourceType": t, "requestStage": "Request"}));
+            }
         }
         patterns
     }
 
     fn apply_fetch_patterns(&self) -> Result<()> {
+        self.apply_fetch_patterns_with(false)
+    }
+
+    fn apply_fetch_patterns_with(&self, force_mixed: bool) -> Result<()> {
+        let patterns = self.fetch_patterns_with(force_mixed);
         self.call(
             "Fetch.enable",
-            json!({"patterns": self.fetch_patterns()}),
+            json!({"patterns": patterns}),
+            self.browser.call_timeout,
+        )?;
+        let mode = self.engine_settings.lock().expect("engine settings").mixed_content_mode;
+        self.mixed_patterns.store(
+            (force_mixed && mode != 0) || self.mixed_content_patterns_needed(),
+            Ordering::SeqCst,
+        );
+        Ok(())
+    }
+
+    pub(crate) fn popup_initial_settings(&self) -> EngineSettings {
+        let prev = self.engine_settings.lock().expect("engine settings");
+        EngineSettings {
+            allow_file_access: prev.allow_file_access,
+            allow_file_access_from_file_urls: prev.allow_file_access_from_file_urls,
+            mixed_content_mode: prev.mixed_content_mode,
+            ..EngineSettings::default()
+        }
+    }
+
+    pub(crate) fn arm_popup_paused(&self, session: &str) -> Result<EngineSettings> {
+        let settings = self.popup_initial_settings();
+        self.browser.cdp.call(
+            "Fetch.enable",
+            json!({"patterns": [{"urlPattern": "*", "requestStage": "Request"}]}),
+            Some(session),
+            self.browser.call_timeout,
+        )?;
+        Ok(settings)
+    }
+
+    pub(crate) fn install_deferred_view(&self) -> Result<()> {
+        for (method, params) in [
+            ("Page.enable", json!({})),
+            ("Runtime.enable", json!({})),
+            ("DOM.enable", json!({})),
+            ("Accessibility.enable", json!({})),
+            ("Log.enable", json!({})),
+        ] {
+            self.call(method, params, self.browser.call_timeout)?;
+        }
+        let res = self.call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({"runImmediately": true, "source": POPUP_BLOCK_SOURCE}),
+            self.browser.call_timeout,
+        )?;
+        self.engine_settings
+            .lock()
+            .expect("engine settings")
+            .popup_block_script = res["identifier"].as_str().map(str::to_string);
+        self.call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({"runImmediately": true, "source": FILE_FETCH_SHIM_SOURCE}),
             self.browser.call_timeout,
         )?;
         Ok(())
+    }
+
+    pub(crate) fn take_deferred_url(&self) -> Option<String> {
+        self.deferred_url.lock().expect("deferred url").take()
+    }
+
+    pub(crate) fn release_deferred_pause(&self) -> Result<()> {
+        self.call(
+            "Runtime.runIfWaitingForDebugger",
+            json!({}),
+            Duration::from_secs(5),
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn take_popup_opened_url(&self, target_id: &str) -> Option<String> {
+        self.popups
+            .lock()
+            .expect("popups")
+            .take_opened_url(target_id)
+    }
+
+    pub(crate) fn cancel_popup(&self, target_id: &str) {
+        self.events.drain_matching(|ev| {
+            ev.get("method").and_then(Value::as_str) == Some("__acos_popup__")
+                && ev.pointer("/params/targetId").and_then(Value::as_str) == Some(target_id)
+        });
+        self.popups
+            .lock()
+            .expect("popups")
+            .cancel(target_id, Instant::now());
+    }
+
+    pub(crate) fn is_popup_cancelled(&self, target_id: &str) -> bool {
+        self.popups
+            .lock()
+            .expect("popups")
+            .is_cancelled(target_id)
+    }
+
+    fn refresh_fetch_patterns(&self) {
+        if self.intercept_all.load(Ordering::SeqCst)
+            || self.blocks_network_loads()
+        {
+            return;
+        }
+        let wanted = self.mixed_content_patterns_needed();
+        if wanted != self.mixed_patterns.load(Ordering::SeqCst) {
+            let _ = self.apply_fetch_patterns();
+        }
     }
 
     pub fn blocks_network_loads(&self) -> bool {
@@ -577,7 +1587,7 @@ impl View {
     }
 
     pub fn viewport(&self) -> Viewport {
-        *self.viewport.lock().expect("viewport")
+        self.viewport_state.get()
     }
 
     /// The `WebSettings` viewport switches in force.
@@ -591,14 +1601,24 @@ impl View {
         self.apply_fetch_patterns()
     }
 
+    pub fn intercepts_all(&self) -> bool {
+        self.intercept_all.load(Ordering::SeqCst)
+    }
+
     pub fn set_viewport(&self, vp: Viewport) -> Result<()> {
-        *self.viewport.lock().expect("viewport") = vp;
-        // WIRE.md §4: the wire carries **device** pixels; DevTools
-        // `setDeviceMetricsOverride` takes CSS pixels and applies
-        // `deviceScaleFactor`. Passing device pixels straight through made the
-        // page 2.625x too large: a full-width heading's AX box was 2530 device
-        // px in a 900 px View (measured), so page text landed outside the View
-        // and a tap by its bounds missed. Divide here, once.
+        self.viewport_state.set(vp);
+        self.apply_pending_viewport()
+    }
+
+    fn apply_pending_viewport(&self) -> Result<()> {
+        apply_pending_viewport_state(
+            &self.viewport_state,
+            |vp| self.apply_viewport_cdp(vp),
+            |e| Self::is_transient_engine_error(&e.to_string()),
+        )
+    }
+
+    fn apply_viewport_cdp(&self, vp: Viewport) -> Result<()> {
         let css_width = (vp.width as f64 / vp.density).round().max(1.0) as u32;
         let css_height = (vp.height as f64 / vp.density).round().max(1.0) as u32;
         let text_zoom = self
@@ -612,14 +1632,6 @@ impl View {
                 "width": css_width,
                 "height": css_height,
                 "deviceScaleFactor": vp.density,
-                // `mobile: true` selects Chromium's wide (980 CSS px) mobile
-                // layout viewport when a page has no `<meta viewport>`, and
-                // honours a `<meta viewport>` that is present. That is exactly
-                // `WebSettings.setUseWideViewPort(true)` (measured: with the
-                // default `false`, a full-width heading's AX box was 2530 device
-                // px in a 900 px View because `mobile: true` was on
-                // unconditionally). The default arm keeps `mobile: false`, i.e.
-                // CSS px = device px / density and `<meta viewport>` ignored.
                 "mobile": self.viewport_options().wide,
                 "textLayoutMode": if text_zoom != 100 { "mobile" } else { "default" },
                 "screenWidth": css_width,
@@ -632,26 +1644,51 @@ impl View {
             json!({"enabled": true, "maxTouchPoints": 5}),
             self.browser.call_timeout,
         )?;
-        // Subscribe the target to the compositor's frame stream. The frames
-        // themselves are not used (they are CSS-sized like every other capture
-        // — see [`Frames`]); the subscription is what makes Chromium *produce*
-        // a frame for this target while another View is the browser's visible
-        // one (measured: without it only one of two Views ever painted).
-        let _ = self.call("Page.stopScreencast", json!({}), self.browser.call_timeout);
-        self.call(
-            "Page.startScreencast",
-            json!({
-                "format": "png",
-                "maxWidth": vp.width,
-                "maxHeight": vp.height,
-                "everyNthFrame": 1,
-            }),
-            self.browser.call_timeout,
-        )?;
-        // `loadWithOverviewMode` is a *visual* scale on top of the layout, and it
-        // depends on the layout width the call above just set.
+        if !self.screencast_started.load(Ordering::SeqCst) {
+            let _ = self.call("Page.stopScreencast", json!({}), self.browser.call_timeout);
+            self.call(
+                "Page.startScreencast",
+                json!({
+                    "format": "png",
+                    "maxWidth": vp.width,
+                    "maxHeight": vp.height,
+                    "everyNthFrame": 1,
+                }),
+                self.browser.call_timeout,
+            )?;
+            self.screencast_started.store(true, Ordering::SeqCst);
+        }
         self.apply_overview_scale()?;
         Ok(())
+    }
+
+    fn retry_pending_viewport(&self) -> Result<bool> {
+        if self.closed.load(Ordering::SeqCst) {
+            self.viewport_state.pending.store(false, Ordering::SeqCst);
+            return Ok(false);
+        }
+        if !self.viewport_state.is_pending() {
+            return Ok(false);
+        }
+        self.apply_pending_viewport()?;
+        Ok(self.viewport_state.is_pending())
+    }
+
+    /// Read the document's viewport `minimum-scale`, `maximum-scale` and
+    /// `user-scalable` through `Runtime.evaluate` and parse them for pinch
+    /// clamping.
+    fn read_page_scale_limits(&self) -> PageScaleLimits {
+        let script = "(function(){var m=document.querySelector('meta[name=\"viewport\"]');return m?(m.getAttribute('content')||''):'';})()";
+        let content = self
+            .call(
+                "Runtime.evaluate",
+                json!({"expression": script, "returnByValue": true}),
+                self.browser.call_timeout,
+            )
+            .ok()
+            .and_then(|res| res["result"]["value"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        parse_viewport_scale_limits(&content)
     }
 
     /// `WebSettings.setLoadWithOverviewMode`: zoom the page out so its whole
@@ -693,7 +1730,74 @@ impl View {
 
     // --- navigation --------------------------------------------------------
 
+    pub(crate) fn reserve_navigation_ticket(&self) -> u64 {
+        let mut g = self.nav_order.lock().expect("nav order");
+        let ticket = g.next_ticket;
+        g.next_ticket += 1;
+        ticket
+    }
+
+    fn run_navigation_ticket<F, T>(&self, ticket: u64, f: F) -> Result<T>
+    where
+        F: FnOnce() -> Result<T>,
+    {
+        let mut g = self.nav_order.lock().expect("nav order");
+        while g.next_run != ticket {
+            if self.closed.load(Ordering::SeqCst) {
+                if ticket == g.next_run {
+                    g.next_run = ticket + 1;
+                    self.nav_cv.notify_all();
+                }
+                return Err(Error::proto(code::NO_VIEW, "the view is closed"));
+            }
+            let (next, _) = self
+                .nav_cv
+                .wait_timeout(g, Duration::from_millis(50))
+                .expect("nav order wait");
+            g = next;
+        }
+        if self.closed.load(Ordering::SeqCst) {
+            g.next_run = ticket + 1;
+            self.nav_cv.notify_all();
+            return Err(Error::proto(code::NO_VIEW, "the view is closed"));
+        }
+        drop(g);
+        let result = f();
+        let mut g = self.nav_order.lock().expect("nav order");
+        if ticket == g.next_run {
+            g.next_run = ticket + 1;
+        }
+        self.nav_cv.notify_all();
+        result
+    }
+
+    pub(crate) fn load_url_with_ticket(&self, url: &str, ticket: u64) -> Result<LoadOutcome> {
+        let wait = self.run_navigation_ticket(ticket, || self.begin_navigation(url, None))?;
+        self.finish_navigation(wait, url)
+    }
+
     pub fn load_url(&self, url: &str) -> Result<Value> {
+        let ticket = self.reserve_navigation_ticket();
+        match self.load_url_with_ticket(url, ticket)? {
+            LoadOutcome::Loaded(value) => Ok(value),
+            LoadOutcome::Aborted(message) => {
+                Err(Error::proto(code::NAVIGATION_FAILED, message))
+            }
+        }
+    }
+
+    fn begin_navigation(
+        &self,
+        url: &str,
+        base_url: Option<&str>,
+    ) -> Result<(u64, PendingReply, Option<std::result::Result<Value, CdpError>>, Instant, Instant)> {
+        *self.base_url.lock().expect("base url") = base_url.filter(|b| !b.is_empty()).map(str::to_string);
+        if is_restricting_document(base_url.unwrap_or(url)) {
+            let mode = self.engine_settings.lock().expect("engine settings").mixed_content_mode;
+            if mode != 0 && !self.intercept_all.load(Ordering::SeqCst) && !self.blocks_network_loads() && !self.mixed_patterns.load(Ordering::SeqCst) {
+                self.apply_fetch_patterns_with(true)?;
+            }
+        }
         // A page scale left over from the previous document would be the *initial*
         // scale of the next one, and with `mobile: true` Chromium then lays the new
         // document out at `viewport / scale` instead of at the page's own layout
@@ -710,32 +1814,62 @@ impl View {
         }
         let started_before = self.nav.inner.lock().expect("nav").started;
         self.nav.clear_failure();
-        let res = self.call(
-            "Page.navigate",
-            json!({"url": url}),
-            self.browser.nav_timeout,
-        )?;
+        let t0 = Instant::now();
+        let deadline = t0 + self.browser.nav_timeout;
+        let begun_before = self.nav.inner.lock().expect("nav").begun;
+        let reply = self.send("Page.navigate", json!({"url": url}))?;
+        let mut early = None;
+        loop {
+            if self.nav.inner.lock().expect("nav").begun > begun_before {
+                break;
+            }
+            if let Some(result) = reply.try_wait() {
+                early = Some(result);
+                break;
+            }
+            if self.closed.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok((started_before, reply, early, t0, deadline))
+    }
+
+    fn finish_navigation(
+        &self,
+        (started_before, reply, early, t0, deadline): (u64, PendingReply, Option<std::result::Result<Value, CdpError>>, Instant, Instant),
+        url: &str,
+    ) -> Result<LoadOutcome> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let res = match early {
+            Some(result) => result?,
+            None => reply.wait(remaining)?,
+        };
         if let Some(err) = res.get("errorText").and_then(Value::as_str) {
+            if err.contains("ERR_ABORTED") {
+                return Ok(LoadOutcome::Aborted(format!("{url}: {err}")));
+            }
             self.nav.fail("NAVIGATION_FAILED", err);
             return Err(Error::proto(
                 code::NAVIGATION_FAILED,
                 format!("{url}: {err}"),
             ));
         }
-        let t0 = Instant::now();
-        let (final_url, title) = self
-            .nav
-            .wait_load(started_before, self.browser.nav_timeout)?;
+        let (final_url, title) = self.nav.wait_load(
+            started_before,
+            deadline.saturating_duration_since(Instant::now()),
+        )?;
+        let _ = self.retry_pending_viewport();
         // A new document lays out at its own width, so `loadWithOverviewMode`
         // re-fits it (Chromium's own `WebView` does the same on `onPageFinished`).
-        if self.viewport_options().overview {
+        if self.viewport_options().overview && !self.viewport_state.is_pending() {
             self.apply_overview_scale()?;
         }
-        Ok(json!({
+        Ok(LoadOutcome::Loaded(json!({
             "url": final_url,
             "title": title,
             "loadMs": round1(t0.elapsed().as_secs_f64() * 1000.0),
-        }))
+        })))
     }
 
     pub fn load_data(
@@ -758,8 +1892,14 @@ impl View {
                 ))
             }
         };
-        let _ = base_url; // data URLs have no base; kept for wire compatibility
-        self.load_url(&url)
+        let ticket = self.reserve_navigation_ticket();
+        let wait = self.run_navigation_ticket(ticket, || self.begin_navigation(&url, base_url))?;
+        match self.finish_navigation(wait, &url)? {
+            LoadOutcome::Loaded(value) => Ok(value),
+            LoadOutcome::Aborted(message) => {
+                Err(Error::proto(code::NAVIGATION_FAILED, message))
+            }
+        }
     }
 
     pub fn reload(&self) -> Result<()> {
@@ -778,23 +1918,112 @@ impl View {
             json!({"userAgent": ua}),
             self.browser.call_timeout,
         )?;
+        *self.user_agent.lock().expect("user agent") = Some(ua.to_string());
         Ok(())
+    }
+
+    pub fn user_agent_string(&self) -> String {
+        self.user_agent
+            .lock()
+            .expect("user agent")
+            .clone()
+            .unwrap_or_else(|| self.browser.version.user_agent.clone())
+    }
+
+    pub fn support_multiple_windows(&self) -> bool {
+        self.engine_settings
+            .lock()
+            .expect("engine settings")
+            .support_multiple_windows
+    }
+
+    pub fn allow_file_access(&self) -> Option<bool> {
+        self.engine_settings
+            .lock()
+            .expect("engine settings")
+            .allow_file_access
+    }
+
+    pub fn allow_file_access_from_file_urls(&self) -> Option<bool> {
+        self.engine_settings
+            .lock()
+            .expect("engine settings")
+            .allow_file_access_from_file_urls
+    }
+
+    pub fn is_main_frame(&self, frame_id: &str) -> bool {
+        self.main_frame
+            .lock()
+            .expect("main frame")
+            .as_deref()
+            .map_or(true, |main| main == frame_id)
+    }
+
+    pub fn file_request_denied(&self, url: &str, resource_type: &str, frame_id: &str) -> bool {
+        let is_main_doc = resource_type == "Document" && self.is_main_frame(frame_id);
+        file_request_denied_by_policy(
+            self.allow_file_access(),
+            self.allow_file_access_from_file_urls(),
+            url,
+            resource_type,
+            is_main_doc,
+        )
+    }
+
+    pub fn file_response_denied(
+        &self,
+        url: &str,
+        resource_type: &str,
+        frame_id: &str,
+        headers: &Value,
+    ) -> bool {
+        let is_main_doc = resource_type == "Document" && self.is_main_frame(frame_id);
+        file_response_denied_by_policy(
+            self.allow_file_access(),
+            self.allow_file_access_from_file_urls(),
+            url,
+            resource_type,
+            is_main_doc,
+            headers,
+        )
+    }
+
+    pub fn mixed_content_blocked(&self, url: &str, resource_type: &str, frame_id: &str) -> bool {
+        let mode = self
+            .engine_settings
+            .lock()
+            .expect("engine settings")
+            .mixed_content_mode;
+        if mode == 0 || !url.starts_with("http://") || is_trustworthy_url(url) {
+            return false;
+        }
+        let main_url = self.main_url.lock().expect("main url").clone();
+        let frame_url = self
+            .frame_urls
+            .lock()
+            .expect("frame urls")
+            .get(frame_id)
+            .cloned()
+            .unwrap_or(main_url);
+        let is_main_doc = resource_type == "Document" && self.is_main_frame(frame_id);
+        mixed_content_blocked_by(mode, url, resource_type, &frame_url, is_main_doc)
+    }
+
+    pub fn owns_frame(&self, frame_id: &str) -> bool {
+        self.frame_ids
+            .lock()
+            .expect("frame ids")
+            .contains(frame_id)
     }
 
     // --- v1.1: visibility, settings, engine scroll -------------------------
 
-    /// `view.setVisibility`: a hidden View stops the renderer. DevTools has no
-    /// visibility message; `Page.setWebLifecycleState` is the closest real
-    /// engine action (the page is frozen while hidden, active again when shown,
-    /// and `document.visibilityState` reports hidden). The broker never claims
-    /// more than that.
+    /// `view.setVisibility`: the provider stops pulling frames while hidden.
+    /// `Page.setWebLifecycleState` frozen/active is not used because the pinned
+    /// engine leaves its compositor stuck after the transition (measured: Joplin's
+    /// startup hide/show blanked every later frame).
     pub fn set_visibility(&self, visible: bool, window_visible: bool) -> Result<()> {
-        let show = visible && window_visible;
-        self.call(
-            "Page.setWebLifecycleState",
-            json!({"state": if show { "active" } else { "frozen" }}),
-            self.browser.call_timeout,
-        )?;
+        let _ = (visible, window_visible);
         Ok(())
     }
 
@@ -825,6 +2054,10 @@ impl View {
         let mut fonts_changed = false;
         let mut sizes_changed = false;
         let mut fetch_changed = false;
+        let mut popup_changed = false;
+        let mut accept_third_party: Option<bool> = None;
+        let mut built_in_zoom: Option<bool> = None;
+        let mut display_zoom: Option<bool> = None;
         for (key, value) in map {
             match key.as_str() {
                 "javascriptEnabled" => {
@@ -903,6 +2136,54 @@ impl View {
                     network_changed = true;
                     applied.push(key.clone());
                 }
+                "supportMultipleWindows" => {
+                    let on = value.as_bool().ok_or_else(|| {
+                        Error::proto(code::BAD_REQUEST, "supportMultipleWindows must be a boolean")
+                    })?;
+                    if next.support_multiple_windows != on {
+                        popup_changed = true;
+                    }
+                    next.support_multiple_windows = on;
+                    applied.push(key.clone());
+                }
+                "mixedContentMode" => {
+                    let mode = value.as_i64().ok_or_else(|| {
+                        Error::proto(code::BAD_REQUEST, "mixedContentMode must be an integer")
+                    })?;
+                    if (0..=2).contains(&mode) {
+                        if next.mixed_content_mode != mode {
+                            fetch_changed = true;
+                        }
+                        next.mixed_content_mode = mode;
+                        applied.push(key.clone());
+                    } else {
+                        rejected.push(key.clone());
+                    }
+                }
+                "acceptThirdPartyCookies" => {
+                    let on = value.as_bool().ok_or_else(|| {
+                        Error::proto(code::BAD_REQUEST, "acceptThirdPartyCookies must be a boolean")
+                    })?;
+                    accept_third_party = Some(on);
+                    applied.push(key.clone());
+                }
+                "allowFileAccess" => {
+                    let on = value.as_bool().ok_or_else(|| {
+                        Error::proto(code::BAD_REQUEST, "allowFileAccess must be a boolean")
+                    })?;
+                    next.allow_file_access = Some(on);
+                    applied.push(key.clone());
+                }
+                "allowFileAccessFromFileURLs" => {
+                    let on = value.as_bool().ok_or_else(|| {
+                        Error::proto(
+                            code::BAD_REQUEST,
+                            "allowFileAccessFromFileURLs must be a boolean",
+                        )
+                    })?;
+                    next.allow_file_access_from_file_urls = Some(on);
+                    applied.push(key.clone());
+                }
                 "domStorageEnabled" => {
                     let on = value.as_bool().ok_or_else(|| {
                         Error::proto(code::BAD_REQUEST, "domStorageEnabled must be a boolean")
@@ -924,19 +2205,13 @@ impl View {
                     let on = value.as_bool().ok_or_else(|| {
                         Error::proto(code::BAD_REQUEST, "builtInZoomControls must be a boolean")
                     })?;
-                    next.built_in_zoom_controls = on;
-                    applied.push(key.clone());
+                    built_in_zoom = Some(on);
                 }
                 "displayZoomControls" => {
                     let on = value.as_bool().ok_or_else(|| {
                         Error::proto(code::BAD_REQUEST, "displayZoomControls must be a boolean")
                     })?;
-                    if on {
-                        rejected.push(key.clone());
-                    } else {
-                        next.display_zoom_controls = false;
-                        applied.push(key.clone());
-                    }
+                    display_zoom = Some(on);
                 }
                 "textZoom" => {
                     let zoom = value.as_i64().ok_or_else(|| {
@@ -994,8 +2269,35 @@ impl View {
                 _ => rejected.push(key.clone()),
             }
         }
-        if cache_changed || network_changed {
+        let (accepted_built_in, accepted_display, valid_zoom) = resolve_zoom_settings(
+            next.built_in_zoom_controls,
+            next.display_zoom_controls,
+            built_in_zoom,
+            display_zoom,
+        );
+        if !valid_zoom {
+            if built_in_zoom.is_some() {
+                rejected.push("builtInZoomControls".to_string());
+            }
+            if display_zoom.is_some() {
+                rejected.push("displayZoomControls".to_string());
+            }
+        } else {
+            if let Some(on) = accepted_built_in {
+                next.built_in_zoom_controls = on;
+                applied.push("builtInZoomControls".to_string());
+            }
+            if let Some(on) = accepted_display {
+                next.display_zoom_controls = on;
+                applied.push("displayZoomControls".to_string());
+            }
+        }
+        let cookie_changed = accept_third_party
+            .map(|accept| prev.accept_third_party_cookies != Some(accept))
+            .unwrap_or(false);
+        if (cache_changed || network_changed || cookie_changed) && !next.network_enabled {
             self.call("Network.enable", json!({}), self.browser.call_timeout)?;
+            next.network_enabled = true;
         }
         if cache_changed {
             self.call(
@@ -1066,6 +2368,40 @@ impl View {
             *self.viewport_options.lock().expect("viewport options") = viewport;
         }
         let reset_zoom = support_zoom_changed && !next.support_zoom;
+        if popup_changed {
+            if let Some(id) = prev.popup_block_script.as_deref() {
+                let _ = self.call(
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                    json!({"identifier": id}),
+                    self.browser.call_timeout,
+                );
+                next.popup_block_script = None;
+            }
+            if !next.support_multiple_windows {
+                let res = self.call(
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    json!({"runImmediately": true, "source": POPUP_BLOCK_SOURCE}),
+                    self.browser.call_timeout,
+                )?;
+                next.popup_block_script = res["identifier"].as_str().map(str::to_string);
+            } else {
+                let _ = self.call(
+                    "Runtime.evaluate",
+                    json!({"expression": POPUP_RESTORE_SOURCE}),
+                    self.browser.call_timeout,
+                );
+            }
+        }
+        if let Some(accept) = accept_third_party {
+            if cookie_changed {
+                self.call(
+                    "Network.setCookieControls",
+                    json!({"enableThirdPartyCookieRestriction": !accept}),
+                    self.browser.call_timeout,
+                )?;
+                next.accept_third_party_cookies = Some(accept);
+            }
+        }
         *self.engine_settings.lock().expect("engine settings") = next;
         if fetch_changed {
             self.apply_fetch_patterns()?;
@@ -1174,7 +2510,34 @@ impl View {
         Ok(res["result"]["value"].clone())
     }
 
+    fn navigation_history(&self) -> Result<(Vec<Value>, i64)> {
+        let hist = self.call(
+            "Page.getNavigationHistory",
+            json!({}),
+            self.browser.call_timeout,
+        )?;
+        let mut entries = hist["entries"].as_array().cloned().unwrap_or_default();
+        let mut current = hist["currentIndex"].as_i64().unwrap_or(0);
+        if entries.len() > 1
+            && current > 0
+            && entries[0]["url"].as_str() == Some("about:blank")
+        {
+            entries.remove(0);
+            current -= 1;
+        }
+        Ok((entries, current))
+    }
+
     pub fn history(&self, action: &str) -> Result<Value> {
+        if action == "state" {
+            let (entries, current) = self.navigation_history()?;
+            return Ok(json!({
+                "index": current,
+                "canGoBack": current > 0,
+                "canGoForward": current + 1 < entries.len() as i64,
+                "entries": entries,
+            }));
+        }
         let delta = match action {
             "back" => -1i64,
             "forward" => 1,
@@ -1192,14 +2555,8 @@ impl View {
                 ))
             }
         };
-        let hist = self.call(
-            "Page.getNavigationHistory",
-            json!({}),
-            self.browser.call_timeout,
-        )?;
-        let current = hist["currentIndex"].as_i64().unwrap_or(0);
+        let (entries, current) = self.navigation_history()?;
         let target = current + delta;
-        let entries = hist["entries"].as_array().cloned().unwrap_or_default();
         if target < 0 || target as usize >= entries.len() {
             return Err(Error::proto(
                 code::NAVIGATION_FAILED,
@@ -1218,15 +2575,29 @@ impl View {
     // --- javascript -------------------------------------------------------
 
     pub fn evaluate(&self, script: &str, timeout: Duration, user_gesture: bool) -> Result<Value> {
+        self.evaluate_in_context(script, timeout, user_gesture, None)
+    }
+
+    fn evaluate_in_context(
+        &self,
+        script: &str,
+        timeout: Duration,
+        user_gesture: bool,
+        context_id: Option<i64>,
+    ) -> Result<Value> {
+        let mut params = json!({
+            "expression": script,
+            "returnByValue": true,
+            "awaitPromise": true,
+            "userGesture": user_gesture,
+            "timeout": timeout.as_millis() as u64,
+        });
+        if let Some(id) = context_id {
+            params["contextId"] = json!(id);
+        }
         let res = self.call(
             "Runtime.evaluate",
-            json!({
-                "expression": script,
-                "returnByValue": true,
-                "awaitPromise": true,
-                "userGesture": user_gesture,
-                "timeout": timeout.as_millis() as u64,
-            }),
+            params,
             timeout + Duration::from_secs(1),
         )?;
         if let Some(exc) = res.get("exceptionDetails") {
@@ -1266,8 +2637,7 @@ impl View {
         self.install_javascript_interface(name, methods)
     }
 
-    /// Install (or re-install after a navigation) one interface's binding+shim.
-    fn install_javascript_interface(&self, name: &str, methods: &[String]) -> Result<()> {
+    fn install_javascript_interface(&self, _name: &str, _methods: &[String]) -> Result<()> {
         let needs_binding = !self
             .bindings
             .lock()
@@ -1285,32 +2655,47 @@ impl View {
                 bindings.push("__acos_jsi".to_string());
             }
         }
-        // The shim helper itself is document state too; re-evaluate it before
-        // installing the interface on a new document.
-        self.evaluate(JSI_SHIM, self.browser.call_timeout, false)?;
-        let methods_json = serde_json::to_string(methods)
-            .map_err(|e| Error::proto(code::INTERNAL, e.to_string()))?;
-        let script = format!(
-            "window.__acos_jsi_install({}, {})",
-            serde_json::to_string(name).map_err(|e| Error::proto(code::INTERNAL, e.to_string()))?,
-            methods_json
-        );
-        self.evaluate(&script, self.browser.call_timeout, false)?;
-        let mut bindings = self.bindings.lock().expect("bindings");
-        if !bindings.iter().any(|b| b == name) {
-            bindings.push(name.to_string());
-        }
-        Ok(())
+        self.sync_javascript_interfaces_script()
     }
 
-    /// A document loaded: every registered interface must exist in it again.
-    fn reinstall_javascript_interfaces(&self) {
+    fn sync_javascript_interfaces_script(&self) -> Result<()> {
+        let mut source = String::from(JSI_SHIM);
         let interfaces = self.interfaces.lock().expect("interfaces").clone();
-        for (name, methods) in interfaces {
-            if let Err(e) = self.install_javascript_interface(&name, &methods) {
-                eprintln!("wv-jsi: reinstall {name} failed: {e}");
+        for (name, methods) in &interfaces {
+            let name_json = serde_json::to_string(name)
+                .map_err(|e| Error::proto(code::INTERNAL, e.to_string()))?;
+            let methods_json = serde_json::to_string(methods)
+                .map_err(|e| Error::proto(code::INTERNAL, e.to_string()))?;
+            source.push_str(&format!(
+                "\nwindow.__acos_jsi_install({name_json}, {methods_json});"
+            ));
+        }
+        if let Some(id) = self.jsi_script.lock().expect("jsi script").take() {
+            let _ = self.call(
+                "Page.removeScriptToEvaluateOnNewDocument",
+                json!({"identifier": id}),
+                self.browser.call_timeout,
+            );
+        }
+        let mut bindings = self.bindings.lock().expect("bindings");
+        bindings.retain(|b| b == "__acos_jsi");
+        for name in interfaces.keys() {
+            if !bindings.iter().any(|b| b == name) {
+                bindings.push(name.clone());
             }
         }
+        drop(bindings);
+        if interfaces.is_empty() {
+            return Ok(());
+        }
+        let res = self.call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({"runImmediately": true, "source": source}),
+            self.browser.call_timeout,
+        )?;
+        *self.jsi_script.lock().expect("jsi script") =
+            res["identifier"].as_str().map(str::to_string);
+        Ok(())
     }
 
     pub fn remove_javascript_interface(&self, name: &str) -> Result<()> {
@@ -1319,12 +2704,8 @@ impl View {
             serde_json::to_string(name).map_err(|e| Error::proto(code::INTERNAL, e.to_string()))?
         );
         let _ = self.evaluate(&script, self.browser.call_timeout, false);
-        self.bindings
-            .lock()
-            .expect("bindings")
-            .retain(|b| b != name);
         self.interfaces.lock().expect("interfaces").remove(name);
-        Ok(())
+        self.sync_javascript_interfaces_script()
     }
 
     /// Resolve (or reject) a page-side pending call created by the shim.
@@ -1333,6 +2714,7 @@ impl View {
         call_id: &str,
         result_json: Option<&str>,
         error: Option<&str>,
+        execution_context_id: Option<i64>,
     ) -> Result<()> {
         let cid = serde_json::to_string(call_id)
             .map_err(|e| Error::proto(code::INTERNAL, e.to_string()))?;
@@ -1354,7 +2736,12 @@ impl View {
             }
             (None, None) => format!("window.__acos_jsi_resolve({cid}, 'null', null)"),
         };
-        self.evaluate(&script, self.browser.call_timeout, false)?;
+        self.evaluate_in_context(
+            &script,
+            self.browser.call_timeout,
+            false,
+            execution_context_id,
+        )?;
         Ok(())
     }
 
@@ -1416,6 +2803,12 @@ impl View {
     /// one, or block it for the whole call timeout.
     fn begin_frame(&self, ctx: AttemptCtx<'_>) -> Attempt {
         let t0 = Instant::now();
+        if let Err(e) = self.retry_pending_viewport() {
+            return Attempt::Failed {
+                code: e.code().to_string(),
+                message: format!("view {}: {e}", self.uid),
+            };
+        }
         // One `beginFrame` per view at a time, always: the request a previous
         // attempt left behind is drained (and its pixels kept) before a new one
         // is issued, because two outstanding frames for one page make the
@@ -1761,6 +3154,7 @@ impl View {
         };
         if pinch_distance.is_none() {
             *self.pinch_last.lock().expect("pinch") = None;
+            *self.pinch_limits.lock().expect("pinch limits") = PageScaleLimits::default();
         } else {
             let enabled = {
                 let s = self.engine_settings.lock().expect("engine settings");
@@ -1768,12 +3162,14 @@ impl View {
             };
             if !enabled {
                 *self.pinch_last.lock().expect("pinch") = None;
+                *self.pinch_limits.lock().expect("pinch limits") = PageScaleLimits::default();
             } else if kind == "touchMove" {
                 let distance = pinch_distance.unwrap_or(0.0);
                 let prev = self.pinch_last.lock().expect("pinch").replace(distance);
                 if let Some(old) = prev {
+                    let limits = *self.pinch_limits.lock().expect("pinch limits");
                     let current = *self.page_scale.lock().expect("page scale");
-                    if let Some(next) = zoomed_page_scale(current, old, distance) {
+                    if let Some(next) = zoomed_page_scale(current, old, distance, limits) {
                         self.call(
                             "Emulation.setPageScaleFactor",
                             json!({"pageScaleFactor": next}),
@@ -1783,6 +3179,7 @@ impl View {
                     }
                 }
             } else {
+                *self.pinch_limits.lock().expect("pinch limits") = self.read_page_scale_limits();
                 *self.pinch_last.lock().expect("pinch") = pinch_distance;
             }
         }
@@ -1995,10 +3392,13 @@ impl View {
     /// Returns the derived events; navigation state is advanced here because
     /// this is the only consumer of the queue.
     pub fn pump_once(&self, wait: Duration) -> Vec<ViewEvent> {
-        let mut out = Vec::new();
+        let mut out = self.flush_pending_popups();
         let first = match self.events.wait_for(|_| true, wait) {
             Some(ev) => ev,
-            None => return out,
+            None => {
+                out.extend(self.flush_pending_popups());
+                return out;
+            }
         };
         let mut batch = vec![first];
         // Coalesce everything already queued so a burst of asset pauses does
@@ -2009,7 +3409,15 @@ impl View {
                 out.push(derived);
             }
         }
+        out.extend(self.flush_pending_popups());
         out
+    }
+
+    fn flush_pending_popups(&self) -> Vec<ViewEvent> {
+        self.popups
+            .lock()
+            .expect("popups")
+            .flush(Instant::now())
     }
 
     fn handle_event(&self, ev: Value) -> Option<ViewEvent> {
@@ -2017,6 +3425,36 @@ impl View {
         let p = ev.get("params").cloned().unwrap_or(Value::Null);
         match method {
             "__pipe_closed__" => None,
+            "__acos_popup__" => {
+                let target_id = p["targetId"].as_str().unwrap_or("").to_string();
+                if target_id.is_empty() {
+                    return None;
+                }
+                let opener = p["opener"].as_str().unwrap_or(&self.target_id);
+                let info_url = p["url"].as_str().unwrap_or("").to_string();
+                self.popups
+                    .lock()
+                    .expect("popups")
+                    .on_popup_from(opener, target_id, info_url, Instant::now());
+                None
+            }
+            "Page.windowOpen" => {
+                let url = p["url"].as_str().unwrap_or("").to_string();
+                let gesture = p["userGesture"].as_bool().unwrap_or(false);
+                self.popups
+                    .lock()
+                    .expect("popups")
+                    .on_window_open_from(&self.target_id, url, gesture, Instant::now());
+                None
+            }
+            "__acos_download__" => Some(ViewEvent::DownloadBegin {
+                url: p["url"].as_str().unwrap_or("").to_string(),
+                suggested_filename: p["suggestedFilename"].as_str().unwrap_or("").to_string(),
+            }),
+            "Page.frameStartedNavigating" => {
+                self.nav.bump_begun();
+                None
+            }
             "Page.frameRequestedNavigation" => {
                 let url = p["url"].as_str().unwrap_or("").to_string();
                 let is_redirect = p["reason"].as_str() == Some("redirect");
@@ -2029,19 +3467,61 @@ impl View {
             "Page.frameNavigated" => {
                 let frame = &p["frame"];
                 let url = frame["url"].as_str().unwrap_or("").to_string();
+                let id = frame["id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string);
+                if let Some(id) = &id {
+                    self.frame_ids
+                        .lock()
+                        .expect("frame ids")
+                        .insert(id.clone());
+                }
                 let parent = frame.get("parentId").and_then(Value::as_str);
-                let mut main = self.main_frame.lock().expect("main frame");
-                if parent.is_none() {
-                    *main = frame["id"].as_str().map(str::to_string);
-                    drop(main);
+                let main_navigated = if parent.is_none() {
+                    let base = self.base_url.lock().expect("base url").clone();
+                    let effective = if url.starts_with("data:") {
+                        base.unwrap_or_else(|| url.clone())
+                    } else {
+                        self.base_url.lock().expect("base url").take();
+                        url.clone()
+                    };
+                    *self.main_url.lock().expect("main url") = effective.clone();
+                    *self.main_frame.lock().expect("main frame") = id.clone();
+                    let mut urls = self.frame_urls.lock().expect("frame urls");
+                    urls.clear();
+                    if let Some(id) = &id {
+                        urls.insert(id.clone(), effective);
+                    }
+                    true
+                } else {
+                    if let Some(id) = &id {
+                        self.frame_urls
+                            .lock()
+                            .expect("frame urls")
+                            .insert(id.clone(), url.clone());
+                    }
+                    false
+                };
+                self.refresh_fetch_patterns();
+                if main_navigated {
                     if url.starts_with("about:") && url != "about:blank" {
                         return None;
                     }
+                    self.viewport_state.mark_pending();
                     return Some(ViewEvent::NavigationCommitted { url });
                 }
                 None
             }
+            "Page.frameDetached" => {
+                if let Some(id) = p["frameId"].as_str() {
+                    self.frame_urls.lock().expect("frame urls").remove(id);
+                }
+                self.refresh_fetch_patterns();
+                None
+            }
             "Page.loadEventFired" => {
+                let _ = self.retry_pending_viewport();
                 let (url, title, back, forward) = match self.call(
                     "Runtime.evaluate",
                     json!({
@@ -2065,9 +3545,6 @@ impl View {
                     Err(_) => (String::new(), String::new(), false, false),
                 };
                 self.nav.bump_finished(&url, &title, back, forward);
-                // A new document dropped the JS-interface shim; re-install it
-                // before the guest hears `navigation.finished`.
-                self.reinstall_javascript_interfaces();
                 Some(ViewEvent::NavigationFinished {
                     url,
                     title,
@@ -2077,6 +3554,11 @@ impl View {
             }
             "Page.loadingFailed" => {
                 let failed = p["errorText"].as_str().unwrap_or("load failed").to_string();
+                let canceled = p["canceled"].as_bool().unwrap_or(false)
+                    || failed.contains("ERR_ABORTED");
+                if canceled {
+                    return None;
+                }
                 let url = self
                     .nav
                     .inner
@@ -2119,7 +3601,12 @@ impl View {
             "Runtime.bindingCalled" => {
                 let name = p["name"].as_str().unwrap_or("").to_string();
                 let payload = p["payload"].as_str().unwrap_or("").to_string();
-                Some(ViewEvent::BindingCalled { name, payload })
+                let execution_context_id = p["executionContextId"].as_i64();
+                Some(ViewEvent::BindingCalled {
+                    name,
+                    payload,
+                    execution_context_id,
+                })
             }
             "Fetch.requestPaused" => {
                 let url = p["request"]["url"].as_str().unwrap_or("").to_string();
@@ -2130,6 +3617,7 @@ impl View {
                     url,
                     method: p["request"]["method"].as_str().unwrap_or("GET").to_string(),
                     resource_type: p["resourceType"].as_str().unwrap_or("Other").to_string(),
+                    frame_id: p["frameId"].as_str().unwrap_or("").to_string(),
                     headers: p["request"]["headers"].clone(),
                 })
             }
@@ -2148,6 +3636,7 @@ impl View {
             None,
             Duration::from_secs(10),
         );
+        self.nav_cv.notify_all();
     }
 }
 
@@ -2191,16 +3680,120 @@ pub(crate) fn truncate(s: &str, max: usize) -> String {
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-fn zoomed_page_scale(current: f64, old_distance: f64, new_distance: f64) -> Option<f64> {
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PageScaleLimits {
+    min: f64,
+    max: f64,
+    scalable: bool,
+}
+
+impl Default for PageScaleLimits {
+    fn default() -> Self {
+        Self {
+            min: 0.25,
+            max: 5.0,
+            scalable: true,
+        }
+    }
+}
+
+/// Parse a viewport meta content string into pinch scale limits: tokens are
+/// split on commas, semicolons and whitespace, `key = value` spacing is joined,
+/// each key is lowercased, and the result defaults to 0.25..=5.0 scalable.
+fn parse_viewport_scale_limits(content: &str) -> PageScaleLimits {
+    let mut limits = PageScaleLimits::default();
+    let mut saw_min = false;
+    let mut saw_max = false;
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for ch in content.chars() {
+        if ch == ',' || ch == ';' || ch.is_whitespace() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    let mut clauses: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        let mut clause = tokens[index].clone();
+        index += 1;
+        if clause.ends_with('=') {
+            if index < tokens.len() {
+                clause.push_str(&tokens[index]);
+                index += 1;
+            }
+        } else if index < tokens.len() && tokens[index] == "=" {
+            index += 1;
+            if index < tokens.len() {
+                clause.push('=');
+                clause.push_str(&tokens[index]);
+                index += 1;
+            }
+        }
+        clauses.push(clause);
+    }
+    for part in clauses {
+        let mut kv = part.splitn(2, '=');
+        let key = kv.next().unwrap_or("").trim().to_ascii_lowercase();
+        let raw = kv.next().unwrap_or("").trim().to_ascii_lowercase();
+        match key.as_str() {
+            "user-scalable" => {
+                let numeric_zero = raw.parse::<f64>().map(|v| v == 0.0).unwrap_or(false);
+                if raw == "no" || raw == "0" || numeric_zero {
+                    limits.scalable = false;
+                }
+            }
+            "minimum-scale" => {
+                if let Ok(v) = raw.parse::<f64>() {
+                    if v.is_finite() && v > 0.0 {
+                        limits.min = v;
+                        saw_min = true;
+                    }
+                }
+            }
+            "maximum-scale" => {
+                if let Ok(v) = raw.parse::<f64>() {
+                    if v.is_finite() && v > 0.0 {
+                        limits.max = v;
+                        saw_max = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if limits.min > limits.max {
+        if saw_min && !saw_max {
+            limits.max = limits.min;
+        } else {
+            limits.min = limits.max;
+        }
+    }
+    limits
+}
+
+fn zoomed_page_scale(
+    current: f64,
+    old_distance: f64,
+    new_distance: f64,
+    limits: PageScaleLimits,
+) -> Option<f64> {
     if !(current.is_finite()
         && old_distance.is_finite()
         && new_distance.is_finite()
         && old_distance > 0.0
-        && new_distance > 0.0)
+        && new_distance > 0.0
+        && limits.scalable)
     {
         return None;
     }
-    let next = (current * new_distance / old_distance).clamp(0.25, 5.0);
+    let next = (current * new_distance / old_distance).clamp(limits.min, limits.max);
     if (next - current).abs() > 0.0001 {
         Some(next)
     } else {
@@ -2300,6 +3893,355 @@ mod tests {
     use super::*;
 
     #[test]
+    fn viewport_update_during_apply_is_not_lost() {
+        let w1 = Viewport::new(1080, 2400, 2.625).unwrap();
+        let w2 = Viewport::new(720, 1280, 2.0).unwrap();
+        let state = Arc::new(ViewportState::new(w1));
+        let applied = Arc::new(Mutex::new(Vec::new()));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker_state = Arc::clone(&state);
+        let worker_applied = Arc::clone(&applied);
+        let handle = std::thread::spawn(move || {
+            apply_pending_viewport_state(
+                &worker_state,
+                |vp| {
+                    worker_applied.lock().unwrap().push(vp);
+                    if vp == w1 {
+                        started_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                    }
+                    Ok(())
+                },
+                |_| false,
+            )
+        });
+        started_rx.recv().unwrap();
+        state.set(w2);
+        release_tx.send(()).unwrap();
+        handle.join().unwrap().unwrap();
+        assert!(state.is_pending(), "newer viewport must remain pending");
+        apply_pending_viewport_state(
+            &state,
+            |vp| {
+                applied.lock().unwrap().push(vp);
+                Ok(())
+            },
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(*applied.lock().unwrap(), vec![w1, w2]);
+        assert!(!state.is_pending());
+    }
+
+    #[test]
+    fn viewport_transient_retries_are_bounded() {
+        let state = ViewportState::new(Viewport::new(1080, 2400, 2.625).unwrap());
+        for attempt in 1..=MAX_VIEWPORT_RETRIES {
+            let result = apply_pending_viewport_state(
+                &state,
+                |_| Err(Error::proto(code::TIMEOUT, "transient")),
+                |_| true,
+            );
+            if attempt < MAX_VIEWPORT_RETRIES {
+                assert!(result.is_ok(), "attempt {attempt}");
+                assert!(state.is_pending());
+            } else {
+                let error = result.expect_err("retries must stop");
+                assert_eq!(error.code(), code::FRAME_FAILED);
+                assert!(error.to_string().contains("8 transient"), "{error}");
+                assert!(state.is_pending());
+            }
+        }
+    }
+
+    #[test]
+    fn trustworthy_and_restricting_urls_follow_chromium_rules() {
+        assert!(is_trustworthy_url("https://example.test/"));
+        assert!(is_trustworthy_url("http://localhost:8080/"));
+        assert!(is_trustworthy_url("http://sub.localhost/"));
+        assert!(is_trustworthy_url("http://127.0.0.1/"));
+        assert!(is_trustworthy_url("http://127.0.0.2/"));
+        assert!(is_trustworthy_url("http://[::1]:8080/"));
+        assert!(!is_trustworthy_url("http://127.evil.com/"));
+        assert!(!is_trustworthy_url("http://10.0.0.1/"));
+        assert!(is_restricting_document("https://example.test/"));
+        assert!(is_restricting_document("wss://example.test/"));
+        assert!(!is_restricting_document("http://localhost/"));
+        assert!(!is_restricting_document("http://127.0.0.1/"));
+        assert!(!is_restricting_document("file:///data/page.html"));
+    }
+
+    #[test]
+    fn mixed_content_blocking_uses_requesting_frame_and_mode() {
+        let https = "https://example.test/";
+        let lan = "http://192.0.2.10/x.js";
+        assert!(mixed_content_blocked_by(1, lan, "Image", https, false));
+        assert!(mixed_content_blocked_by(1, "http://192.0.2.10/frame", "Document", https, false));
+        assert!(!mixed_content_blocked_by(1, "http://192.0.2.10/", "Document", https, true));
+        assert!(mixed_content_blocked_by(
+            1,
+            lan,
+            "Image",
+            "https://iframe.test/",
+            false
+        ));
+        assert!(!mixed_content_blocked_by(
+            1,
+            lan,
+            "Image",
+            "http://127.0.0.1/",
+            false
+        ));
+        assert!(!mixed_content_blocked_by(
+            1,
+            "http://127.0.0.1/img",
+            "Image",
+            https,
+            false
+        ));
+        assert!(mixed_content_blocked_by(
+            1,
+            "http://127.evil.com/x.js",
+            "Script",
+            https,
+            false
+        ));
+        assert!(!mixed_content_blocked_by(2, lan, "Image", https, false));
+        assert!(mixed_content_blocked_by(2, lan, "Script", https, false));
+        assert!(!mixed_content_blocked_by(0, lan, "Script", https, false));
+    }
+
+    #[test]
+    fn file_policy_enforces_per_view_file_access() {
+        let star = json!({"Access-Control-Allow-Origin": "*"});
+        let none = json!({});
+        let page = "file:///data/user/0/app/files/page.html";
+        let sibling = "file:///data/user/0/app/files/other.txt";
+        let asset = "file:///android_asset/test.html";
+        let res = "file:///android_res/raw/x.html";
+        assert!(file_request_denied_by_policy(
+            Some(false),
+            Some(true),
+            page,
+            "Document",
+            true
+        ));
+        assert!(!file_request_denied_by_policy(
+            Some(false),
+            Some(false),
+            asset,
+            "Document",
+            true
+        ));
+        assert!(file_request_denied_by_policy(
+            Some(true),
+            Some(true),
+            res,
+            "Document",
+            true
+        ));
+        assert!(!file_request_denied_by_policy(
+            Some(true),
+            Some(false),
+            sibling,
+            "Document",
+            false
+        ));
+        assert!(!file_request_denied_by_policy(
+            Some(true),
+            Some(false),
+            sibling,
+            "Image",
+            false
+        ));
+        assert!(!file_request_denied_by_policy(
+            Some(true),
+            Some(false),
+            sibling,
+            "Stylesheet",
+            false
+        ));
+        assert!(!file_request_denied_by_policy(
+            Some(true),
+            Some(false),
+            sibling,
+            "Font",
+            false
+        ));
+        assert!(!file_request_denied_by_policy(
+            Some(true),
+            Some(false),
+            sibling,
+            "Media",
+            false
+        ));
+        assert!(file_request_denied_by_policy(
+            Some(true),
+            Some(false),
+            sibling,
+            "EventSource",
+            false
+        ));
+        assert!(file_request_denied_by_policy(
+            Some(true),
+            Some(false),
+            sibling,
+            "XHR",
+            false
+        ));
+        assert!(!file_request_denied_by_policy(
+            Some(true),
+            Some(false),
+            sibling,
+            "Script",
+            false
+        ));
+        assert!(!file_request_denied_by_policy(
+            Some(true),
+            Some(false),
+            sibling,
+            "Document",
+            true
+        ));
+        assert!(!file_request_denied_by_policy(
+            Some(true),
+            Some(true),
+            sibling,
+            "Document",
+            false
+        ));
+        assert!(!file_request_denied_by_policy(
+            Some(true),
+            None,
+            sibling,
+            "Document",
+            false
+        ));
+        assert!(!file_request_denied_by_policy(
+            Some(true),
+            None,
+            asset,
+            "Image",
+            false
+        ));
+        assert!(!file_request_denied_by_policy(
+            Some(false),
+            None,
+            asset,
+            "Image",
+            false
+        ));
+        assert!(!file_request_denied_by_policy(
+            Some(false),
+            Some(true),
+            asset,
+            "Image",
+            false
+        ));
+        assert!(!file_request_denied_by_policy(
+            Some(false),
+            Some(false),
+            asset,
+            "Stylesheet",
+            false
+        ));
+        assert!(!file_request_denied_by_policy(
+            Some(false),
+            Some(false),
+            asset,
+            "Script",
+            false
+        ));
+        assert!(file_request_denied_by_policy(
+            Some(false),
+            Some(false),
+            asset,
+            "XHR",
+            false
+        ));
+        assert!(!file_request_denied_by_policy(
+            Some(false),
+            Some(true),
+            asset,
+            "XHR",
+            false
+        ));
+        assert!(!file_response_denied_by_policy(
+            Some(true),
+            None,
+            sibling,
+            "Image",
+            false,
+            &none
+        ));
+        assert!(!file_response_denied_by_policy(
+            Some(true),
+            Some(false),
+            sibling,
+            "Image",
+            false,
+            &star
+        ));
+        assert!(!file_response_denied_by_policy(
+            Some(true),
+            None,
+            sibling,
+            "Script",
+            false,
+            &none
+        ));
+        assert!(file_response_denied_by_policy(
+            Some(true),
+            Some(false),
+            sibling,
+            "XHR",
+            false,
+            &star
+        ));
+        assert!(!file_response_denied_by_policy(
+            Some(true),
+            Some(true),
+            sibling,
+            "XHR",
+            false,
+            &none
+        ));
+        assert!(!file_response_denied_by_policy(
+            Some(true),
+            None,
+            asset,
+            "Image",
+            false,
+            &star
+        ));
+        assert!(file_response_denied_by_policy(
+            Some(true),
+            None,
+            asset,
+            "XHR",
+            false,
+            &star
+        ));
+        assert!(!file_response_denied_by_policy(
+            Some(true),
+            Some(true),
+            asset,
+            "XHR",
+            false,
+            &none
+        ));
+        assert!(!file_response_denied_by_policy(
+            Some(false),
+            Some(false),
+            asset,
+            "Stylesheet",
+            false,
+            &none
+        ));
+    }
+
+    #[test]
     fn viewport_validation_is_structured() {
         assert!(Viewport::new(1080, 2400, 2.625).is_ok());
         assert_eq!(
@@ -2324,14 +4266,623 @@ mod tests {
     }
 
     #[test]
+    fn popup_correlation_does_not_block_and_keeps_gesture() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("t1".into(), "https://example.test/".into(), now);
+        assert!(correlator
+            .flush(now + Duration::from_millis(1))
+            .is_empty());
+        correlator.on_window_open("https://example.test/".into(), true, now);
+        let events = correlator.flush(now + Duration::from_millis(1));
+        assert_eq!(
+            events,
+            vec![ViewEvent::NewWindow {
+                target_id: "t1".into(),
+                url: "https://example.test/".into(),
+                is_dialog: false,
+                is_user_gesture: true,
+            }]
+        );
+
+        correlator.on_window_open("https://example.test/blank".into(), true, now);
+        correlator.on_popup("t2".into(), "about:blank".into(), now);
+        let immediate = correlator.flush(now + Duration::from_millis(1));
+        assert_eq!(
+            immediate,
+            vec![ViewEvent::NewWindow {
+                target_id: "t2".into(),
+                url: "https://example.test/blank".into(),
+                is_dialog: false,
+                is_user_gesture: true,
+            }]
+        );
+
+        correlator.on_popup("t3".into(), "https://slow.test/".into(), now);
+        assert!(correlator
+            .flush(now + Duration::from_millis(499))
+            .is_empty());
+        let expired = correlator.flush(now + Duration::from_millis(600));
+        assert_eq!(
+            expired,
+            vec![ViewEvent::NewWindow {
+                target_id: "t3".into(),
+                url: "https://slow.test/".into(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn popup_correlation_pairs_heads_in_interleaved_four_event_order() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("ta".into(), "https://a.test/".into(), now);
+        correlator.on_window_open("https://a.test/".into(), true, now);
+        correlator.on_popup("tb".into(), "https://b.test/".into(), now);
+        correlator.on_window_open("https://b.test/".into(), false, now);
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(1)),
+            vec![
+                ViewEvent::NewWindow {
+                    target_id: "ta".into(),
+                    url: "https://a.test/".into(),
+                    is_dialog: false,
+                    is_user_gesture: true,
+                },
+                ViewEvent::NewWindow {
+                    target_id: "tb".into(),
+                    url: "https://b.test/".into(),
+                    is_dialog: false,
+                    is_user_gesture: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn popup_correlation_matches_url_before_order() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_window_open("https://ad.test/landing".into(), true, now);
+        correlator.on_window_open("https://app.test/real".into(), false, now);
+        correlator.on_popup("t1".into(), "https://app.test/real".into(), now);
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(1)),
+            vec![ViewEvent::NewWindow {
+                target_id: "t1".into(),
+                url: "https://app.test/real".into(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+        correlator.on_popup("t2".into(), "about:blank".into(), now);
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(1)),
+            vec![ViewEvent::NewWindow {
+                target_id: "t2".into(),
+                url: "https://ad.test/landing".into(),
+                is_dialog: false,
+                is_user_gesture: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn popup_correlation_expires_orphan_open_and_late_open() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_window_open("https://ad.test/landing".into(), true, now);
+        correlator.on_window_open("https://app.test/real".into(), false, now);
+        correlator.on_popup("t1".into(), "https://app.test/real".into(), now);
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(1)),
+            vec![ViewEvent::NewWindow {
+                target_id: "t1".into(),
+                url: "https://app.test/real".into(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+        assert!(correlator
+            .flush(now + Duration::from_millis(600))
+            .is_empty());
+
+        let late = now + Duration::from_secs(1);
+        correlator.on_popup("t2".into(), "https://late.test/".into(), late);
+        assert_eq!(
+            correlator.flush(late + Duration::from_millis(500)),
+            vec![ViewEvent::NewWindow {
+                target_id: "t2".into(),
+                url: "https://late.test/".into(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+        correlator.on_window_open("https://late.test/".into(), true, late + Duration::from_millis(550));
+        correlator.on_window_open("https://next.test/".into(), false, late + Duration::from_millis(550));
+        correlator.on_popup("t3".into(), "about:blank".into(), late + Duration::from_millis(550));
+        assert_eq!(
+            correlator.flush(late + Duration::from_millis(551)),
+            vec![ViewEvent::NewWindow {
+                target_id: "t3".into(),
+                url: "https://next.test/".into(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn popup_concrete_target_waits_for_matching_open() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("tx".into(), "https://x.test/".into(), now);
+        correlator.on_window_open("https://y.test/".into(), false, now);
+        assert!(correlator
+            .flush(now + Duration::from_millis(1))
+            .is_empty());
+        correlator.on_window_open("https://x.test/".into(), true, now);
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(2)),
+            vec![ViewEvent::NewWindow {
+                target_id: "tx".into(),
+                url: "https://x.test/".into(),
+                is_dialog: false,
+                is_user_gesture: true,
+            }]
+        );
+        assert!(correlator
+            .flush(now + Duration::from_millis(600))
+            .is_empty());
+    }
+
+    #[test]
+    fn popup_correlation_delays_incompatible_target_until_deadline() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("old".into(), "https://old.test/".into(), now);
+        correlator.on_window_open("https://new.test/".into(), true, now);
+        assert!(correlator
+            .flush(now + Duration::from_millis(1))
+            .is_empty());
+        correlator.on_popup("new".into(), "https://new.test/".into(), now);
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(2)),
+            vec![ViewEvent::NewWindow {
+                target_id: "new".into(),
+                url: "https://new.test/".into(),
+                is_dialog: false,
+                is_user_gesture: true,
+            }]
+        );
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(600)),
+            vec![ViewEvent::NewWindow {
+                target_id: "old".into(),
+                url: "https://old.test/".into(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn popup_cancellation_retires_late_opens() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("tc".into(), "about:blank".into(), now);
+        correlator.cancel("tc", now);
+        assert!(correlator.is_cancelled("tc"));
+        correlator.on_window_open("https://closed.test/".into(), true, now);
+        correlator.on_window_open("https://next.test/".into(), false, now);
+        correlator.on_popup("tn".into(), "about:blank".into(), now);
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(1)),
+            vec![ViewEvent::NewWindow {
+                target_id: "tn".into(),
+                url: String::new(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+
+        let mut concrete = PopupCorrelator::new();
+        concrete.on_popup("tc".into(), "https://closed.test/".into(), now);
+        concrete.cancel("tc", now);
+        concrete.on_window_open("https://closed.test/".into(), true, now);
+        concrete.on_window_open("https://next.test/".into(), false, now);
+        concrete.on_popup("tn".into(), "about:blank".into(), now);
+        assert_eq!(
+            concrete.flush(now + Duration::from_millis(1)),
+            vec![ViewEvent::NewWindow {
+                target_id: "tn".into(),
+                url: "https://next.test/".into(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+        concrete.on_popup("live".into(), "https://live.test/".into(), now);
+        concrete.on_window_open("https://live.test/".into(), true, now);
+        concrete.cancel("live", now);
+        assert!(concrete
+            .flush(now + Duration::from_secs(2))
+            .is_empty());
+    }
+
+    #[test]
+    fn popup_blank_expiry_does_not_transfer_late_gesture() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("ta".into(), "about:blank".into(), now);
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(500)),
+            vec![ViewEvent::NewWindow {
+                target_id: "ta".into(),
+                url: String::new(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+        correlator.on_window_open("https://a.test/".into(), true, now + Duration::from_millis(550));
+        correlator.on_window_open("https://b.test/".into(), false, now + Duration::from_millis(550));
+        correlator.on_popup("tb".into(), "about:blank".into(), now + Duration::from_millis(550));
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(551)),
+            vec![ViewEvent::NewWindow {
+                target_id: "tb".into(),
+                url: String::new(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn popup_stale_same_url_open_after_expiry_is_withheld() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("t1".into(), "https://retry.test/".into(), now);
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(500)),
+            vec![ViewEvent::NewWindow {
+                target_id: "t1".into(),
+                url: "https://retry.test/".into(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+        correlator.on_window_open("https://retry.test/".into(), true, now + Duration::from_millis(600));
+        correlator.on_popup("t2".into(), "https://retry.test/".into(), now + Duration::from_millis(600));
+        assert!(correlator
+            .flush(now + Duration::from_millis(601))
+            .is_empty());
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(1200)),
+            vec![ViewEvent::NewWindow {
+                target_id: "t2".into(),
+                url: "https://retry.test/".into(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn popup_same_url_retry_after_expiry_window_keeps_gesture() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("t1".into(), "https://retry.test/".into(), now);
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(500)),
+            vec![ViewEvent::NewWindow {
+                target_id: "t1".into(),
+                url: "https://retry.test/".into(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+        let later = now + Duration::from_millis(1100);
+        correlator.on_window_open("https://retry.test/".into(), true, later);
+        correlator.on_popup("t2".into(), "https://retry.test/".into(), later);
+        assert_eq!(
+            correlator.flush(later + Duration::from_millis(1)),
+            vec![ViewEvent::NewWindow {
+                target_id: "t2".into(),
+                url: "https://retry.test/".into(),
+                is_dialog: false,
+                is_user_gesture: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn popup_ambiguous_targets_withhold_gesture_for_every_member() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("ta".into(), "https://same.test/".into(), now);
+        correlator.on_popup("tb".into(), "https://same.test/".into(), now);
+        correlator.on_window_open("https://same.test/".into(), true, now);
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(1)),
+            vec![ViewEvent::NewWindow {
+                target_id: "ta".into(),
+                url: "https://same.test/".into(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(500)),
+            vec![ViewEvent::NewWindow {
+                target_id: "tb".into(),
+                url: "https://same.test/".into(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn popup_ambiguous_opens_withhold_gesture_for_last_survivor() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_window_open("https://same.test/".into(), false, now);
+        correlator.on_window_open("https://same.test/".into(), true, now);
+        correlator.on_popup("ta".into(), "https://same.test/".into(), now);
+        correlator.on_popup("tb".into(), "https://same.test/".into(), now);
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(1)),
+            vec![
+                ViewEvent::NewWindow {
+                    target_id: "ta".into(),
+                    url: "https://same.test/".into(),
+                    is_dialog: false,
+                    is_user_gesture: false,
+                },
+                ViewEvent::NewWindow {
+                    target_id: "tb".into(),
+                    url: "https://same.test/".into(),
+                    is_dialog: false,
+                    is_user_gesture: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn popup_stale_cancelled_open_does_not_grant_late_gesture() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("ta".into(), "https://late.test/".into(), now);
+        correlator.cancel("ta", now);
+        correlator.on_window_open("https://late.test/".into(), true, now);
+        correlator.on_popup("tb".into(), "https://late.test/".into(), now);
+        assert!(correlator
+            .flush(now + Duration::from_millis(1))
+            .is_empty());
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(500)),
+            vec![ViewEvent::NewWindow {
+                target_id: "tb".into(),
+                url: "https://late.test/".into(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn popup_ambiguous_blank_target_keeps_no_url() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_window_open("https://ad.test/landing".into(), true, now);
+        correlator.on_window_open("https://app.test/real".into(), false, now);
+        correlator.on_popup("t1".into(), "about:blank".into(), now);
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(1)),
+            vec![ViewEvent::NewWindow {
+                target_id: "t1".into(),
+                url: String::new(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+        assert_eq!(correlator.take_opened_url("t1"), Some(String::new()));
+    }
+
+    #[test]
+    fn popup_different_opener_never_pairs() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup_from("o1", "t1".into(), "https://same.test/".into(), now);
+        correlator.on_window_open_from("o2", "https://same.test/".into(), true, now);
+        assert!(correlator
+            .flush(now + Duration::from_millis(1))
+            .is_empty());
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(600)),
+            vec![ViewEvent::NewWindow {
+                target_id: "t1".into(),
+                url: "https://same.test/".into(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn popup_cancelled_blank_does_not_taint_next_open() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("tc".into(), "about:blank".into(), now);
+        correlator.cancel("tc", now);
+        let later = now + Duration::from_millis(100);
+        correlator.on_window_open("https://real.test/".into(), true, later);
+        correlator.on_popup("tr".into(), "about:blank".into(), later);
+        assert_eq!(
+            correlator.flush(later + Duration::from_millis(1)),
+            vec![ViewEvent::NewWindow {
+                target_id: "tr".into(),
+                url: "https://real.test/".into(),
+                is_dialog: false,
+                is_user_gesture: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn popup_expired_blank_does_not_taint_next_open() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("tz".into(), "about:blank".into(), now);
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(500)),
+            vec![ViewEvent::NewWindow {
+                target_id: "tz".into(),
+                url: String::new(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+        let later = now + Duration::from_millis(600);
+        correlator.on_window_open("https://real.test/".into(), true, later);
+        correlator.on_popup("tr".into(), "about:blank".into(), later);
+        assert_eq!(
+            correlator.flush(later + Duration::from_millis(1)),
+            vec![ViewEvent::NewWindow {
+                target_id: "tr".into(),
+                url: "https://real.test/".into(),
+                is_dialog: false,
+                is_user_gesture: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn popup_ambiguous_open_withholds_gesture() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_window_open("https://same.test/".into(), true, now);
+        correlator.on_window_open("https://same.test/".into(), true, now);
+        correlator.on_popup("t1".into(), "https://same.test/".into(), now);
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(1)),
+            vec![ViewEvent::NewWindow {
+                target_id: "t1".into(),
+                url: "https://same.test/".into(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn popup_overflow_emits_eviction_for_oldest_target() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        for i in 0..17 {
+            correlator.on_popup(
+                format!("t{i}"),
+                format!("https://popup{i}.test/"),
+                now,
+            );
+        }
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(1)),
+            vec![ViewEvent::PopupEvicted {
+                target_id: "t0".into(),
+            }]
+        );
+        let expired = correlator.flush(now + Duration::from_millis(600));
+        assert_eq!(expired.len(), 16);
+        assert!(expired.iter().all(|event| matches!(
+            event,
+            ViewEvent::NewWindow { is_user_gesture: false, .. }
+        )));
+        assert!(expired.iter().any(|event| matches!(
+            event,
+            ViewEvent::NewWindow { target_id, .. } if target_id == "t1"
+        )));
+    }
+
+    #[test]
+    fn zoom_setting_pair_is_validated_by_final_state_not_key_order() {
+        assert_eq!(
+            resolve_zoom_settings(false, true, Some(true), Some(false)),
+            (Some(true), Some(false), true)
+        );
+        assert_eq!(
+            resolve_zoom_settings(true, false, Some(false), Some(true)),
+            (Some(false), Some(true), true)
+        );
+        assert_eq!(
+            resolve_zoom_settings(false, true, Some(true), None),
+            (None, None, false)
+        );
+        assert_eq!(
+            resolve_zoom_settings(true, false, None, Some(true)),
+            (None, None, false)
+        );
+        assert_eq!(
+            resolve_zoom_settings(false, true, Some(true), Some(true)),
+            (None, None, false)
+        );
+    }
+
+    #[test]
     fn pinch_scale_zooms_in_out_clamps_and_rejects_bad_distances() {
-        assert_eq!(zoomed_page_scale(1.0, 100.0, 200.0), Some(2.0));
-        assert_eq!(zoomed_page_scale(2.0, 200.0, 100.0), Some(1.0));
-        assert_eq!(zoomed_page_scale(1.0, 100.0, 1000.0), Some(5.0));
-        assert_eq!(zoomed_page_scale(1.0, 1000.0, 100.0), Some(0.25));
-        assert_eq!(zoomed_page_scale(1.0, 100.0, 100.0), None);
-        assert_eq!(zoomed_page_scale(1.0, 0.0, 100.0), None);
-        assert_eq!(zoomed_page_scale(f64::NAN, 100.0, 200.0), None);
+        let defaults = PageScaleLimits::default();
+        assert_eq!(zoomed_page_scale(1.0, 100.0, 200.0, defaults), Some(2.0));
+        assert_eq!(zoomed_page_scale(2.0, 200.0, 100.0, defaults), Some(1.0));
+        assert_eq!(
+            zoomed_page_scale(1.0, 100.0, 1000.0, defaults),
+            Some(5.0)
+        );
+        assert_eq!(
+            zoomed_page_scale(1.0, 1000.0, 100.0, defaults),
+            Some(0.25)
+        );
+        assert_eq!(zoomed_page_scale(1.0, 100.0, 100.0, defaults), None);
+        assert_eq!(zoomed_page_scale(1.0, 0.0, 100.0, defaults), None);
+        assert_eq!(
+            zoomed_page_scale(f64::NAN, 100.0, 200.0, defaults),
+            None
+        );
+    }
+
+    #[test]
+    fn viewport_meta_limits_clamp_pinch_scale() {
+        let limits = parse_viewport_scale_limits(
+            "width=device-width, initial-scale=1, maximum-scale=2",
+        );
+        assert_eq!(limits.min, 0.25);
+        assert_eq!(limits.max, 2.0);
+        assert!(limits.scalable);
+        assert_eq!(zoomed_page_scale(1.0, 100.0, 800.0, limits), Some(2.0));
+        assert_eq!(zoomed_page_scale(2.0, 100.0, 800.0, limits), None);
+
+        let bounded =
+            parse_viewport_scale_limits("minimum-scale=0.5; maximum-scale=1.5; user-scalable=yes");
+        assert_eq!(bounded.min, 0.5);
+        assert_eq!(bounded.max, 1.5);
+        assert!(bounded.scalable);
+        assert_eq!(
+            zoomed_page_scale(1.0, 100.0, 50.0, bounded),
+            Some(0.5)
+        );
+        assert_eq!(
+            zoomed_page_scale(1.0, 100.0, 400.0, bounded),
+            Some(1.5)
+        );
+
+        let locked = parse_viewport_scale_limits("width=device-width, user-scalable=no");
+        assert!(!locked.scalable);
+        assert_eq!(zoomed_page_scale(1.0, 100.0, 800.0, locked), None);
+
+        let locked_zero = parse_viewport_scale_limits("user-scalable = 0");
+        assert!(!locked_zero.scalable);
     }
 
     #[test]

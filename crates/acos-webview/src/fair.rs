@@ -123,6 +123,7 @@ pub enum Attempt {
     /// attempts: the frame was never finished, so the pull lost no budget of its
     /// own, and the engine's late reply for it is dropped by the CDP client.
     Yield(String),
+    Failed { code: String, message: String },
 }
 
 /// What a finished slot hands its followers.
@@ -174,7 +175,6 @@ struct Queued {
 
 /// The attempt running now (the engine is global, so there is at most one).
 struct Running {
-    view: u64,
     prio: FramePriority,
     /// Set when a queued input pull needs the engine: the attempt abandons at
     /// its next slice.
@@ -478,7 +478,6 @@ impl FrameGate {
             st.granted = None;
             let preempted = Arc::new(AtomicBool::new(false));
             st.running = Some(Running {
-                view,
                 prio,
                 preempted: Arc::clone(&preempted),
             });
@@ -597,6 +596,19 @@ impl FrameGate {
                     st.queue.push(Queued { view, prio, seq });
                     self.grant_next(&mut st);
                     self.cv.notify_all();
+                }
+                Attempt::Failed { code, message } => {
+                    self.finish(
+                        &mut st,
+                        view,
+                        &slot,
+                        SlotOutcome::Failed {
+                            code: code.clone(),
+                            message: message.clone(),
+                        },
+                    );
+                    self.record_wait(arrived, prio);
+                    return Err(Error::proto(code, message));
                 }
             }
         }

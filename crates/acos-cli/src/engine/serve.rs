@@ -7186,6 +7186,12 @@ fn node_json_full(node: &UiNode) -> Value {
     if node.occluded {
         value["occluded"] = json!(true);
     }
+    if node.r#virtual {
+        value["virtual"] = json!(true);
+    }
+    if node.webview {
+        value["webview"] = json!(true);
+    }
     value
 }
 

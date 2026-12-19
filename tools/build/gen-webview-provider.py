@@ -83,9 +83,9 @@ STUB_NESTED = {
         "interface FindListener",
         "interface PictureListener",
         "class HitTestResult",
+        "class WebViewTransport",
     ],
     "android/webkit/WebViewFactory": ["class StartupTimestamps"],
-    "android/webkit/WebViewFactoryProvider": ["interface Statics"],
     "android/webkit/WebViewDelegate": ["interface OnTraceEnabledChangeListener"],
 }
 
@@ -475,30 +475,15 @@ def websettings_spec() -> tuple[dict[str, str], str]:
         True,
         "the pinned engine has no per-view autoplay policy and always requires a user gesture",
     )
-    fwd(
-        "setBuiltInZoomControls(boolean)",
-        "setBuiltInZoomControls",
-        "getBuiltInZoomControls()",
-        "builtInZoomControls",
-    )
-    impl["setDisplayZoomControls(boolean)"] = (
-        "        if (p0) {\n"
-        + ws_reject(
-            "setDisplayZoomControls",
-            "the engine has no on-screen zoom controls",
-            "            ",
-        )
-        + "\n        }\n        mCore.setDisplayZoomControls(p0);"
-    )
+    impl["setBuiltInZoomControls(boolean)"] = "        mCore.setBuiltInZoomControls(p0);"
+    impl["getBuiltInZoomControls()"] = "        return mCore.builtInZoomControls();"
+    impl["setDisplayZoomControls(boolean)"] = "        mCore.setDisplayZoomControls(p0);"
     impl["getDisplayZoomControls()"] = "        return mCore.displayZoomControls();"
-    polarity(
+    fwd(
         "setAllowFileAccess(boolean)",
         "setAllowFileAccess",
         "getAllowFileAccess()",
-        "getAllowFileAccess",
-        "mAllowFileAccess",
-        False,
-        "only file:///android_asset is served",
+        "allowFileAccess",
     )
     polarity(
         "setAllowContentAccess(boolean)",
@@ -509,14 +494,11 @@ def websettings_spec() -> tuple[dict[str, str], str]:
         False,
         "content:// URLs are not served",
     )
-    polarity(
+    fwd(
         "setSupportMultipleWindows(boolean)",
         "setSupportMultipleWindows",
         "supportMultipleWindows()",
         "supportMultipleWindows",
-        "mSupportMultipleWindows",
-        False,
-        "ACOS has one engine view per WebView and no WebView multi-window support",
     )
     polarity(
         "setAllowUniversalAccessFromFileURLs(boolean)",
@@ -527,14 +509,11 @@ def websettings_spec() -> tuple[dict[str, str], str]:
         False,
         "file-URL universal access is not served",
     )
-    polarity(
+    fwd(
         "setAllowFileAccessFromFileURLs(boolean)",
         "setAllowFileAccessFromFileURLs",
         "getAllowFileAccessFromFileURLs()",
-        "getAllowFileAccessFromFileURLs",
-        "mAllowFileAccessFromFileURLs",
-        False,
-        "file-URL access is not served",
+        "fileAccessFromFileURLs",
     )
     polarity(
         "setDatabaseEnabled(boolean)",
@@ -600,14 +579,15 @@ def websettings_spec() -> tuple[dict[str, str], str]:
         + "\n        }\n        this.mLayoutAlgorithm = p0;"
     )
     impl["setMixedContentMode(int)"] = (
-        "        if (p0 != android.webkit.WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE) {\n"
+        "        if (p0 != android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW && p0 != android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW && p0 != android.webkit.WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE) {\n"
         + ws_reject(
             "setMixedContentMode",
-            "only MIXED_CONTENT_COMPATIBILITY_MODE (the pinned engine's policy) is supported",
+            "only MIXED_CONTENT_ALWAYS_ALLOW (0), MIXED_CONTENT_NEVER_ALLOW (1) and MIXED_CONTENT_COMPATIBILITY_MODE (2) are supported",
             "            ",
         )
-        + "\n        }\n        this.mMixedContentMode = p0;"
+        + "\n        }\n        mCore.setMixedContentMode(p0);"
     )
+    impl["getMixedContentMode()"] = "        return mCore.mixedContentMode();"
     fields.extend(
         [
             "    private volatile boolean mEnableSmoothTransition = false;",
@@ -625,8 +605,6 @@ def websettings_spec() -> tuple[dict[str, str], str]:
             '    private volatile String mDefaultTextEncodingName = "windows-1252";',
             "    private volatile android.webkit.WebSettings.RenderPriority mRenderPriority =",
             "            android.webkit.WebSettings.RenderPriority.NORMAL;",
-            "    private volatile int mMixedContentMode =",
-            "            android.webkit.WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE;",
             "    private volatile int mDisabledActionModeMenuItems = 0;",
             "    private volatile android.webkit.WebSettings.ZoomDensity mDefaultZoom =",
             "            android.webkit.WebSettings.ZoomDensity.MEDIUM;",
@@ -672,7 +650,6 @@ def websettings_spec() -> tuple[dict[str, str], str]:
             "setGeolocationDatabasePath(java.lang.String)": "        this.mGeolocationDatabasePath = p0;",
             "getDefaultTextEncodingName()": "        return this.mDefaultTextEncodingName;",
             "setRenderPriority(android.webkit.WebSettings.RenderPriority)": "        this.mRenderPriority = p0;",
-            "getMixedContentMode()": "        return this.mMixedContentMode;",
             "setDisabledActionModeMenuItems(int)": "        this.mDisabledActionModeMenuItems = p0;",
             "getDisabledActionModeMenuItems()": "        return this.mDisabledActionModeMenuItems;",
         }
@@ -714,6 +691,16 @@ def main() -> int:
                 nested_of[listed.split("$", 1)[1]] = lmethods
         src = stub_source(binary, kind, methods.get(binary, []), nested)
         if binary == "android/webkit/WebView":
+            src = src.replace(
+                "    public class WebViewTransport {}",
+                "    public class WebViewTransport {\n"
+                "        private WebView mWebview;\n"
+                "        public WebViewTransport() {}\n"
+                "        public synchronized void setWebView(WebView webview) { mWebview = webview; }\n"
+                "        public synchronized WebView getWebView() { return mWebview; }\n"
+                "    }",
+                1,
+            )
             # WV2: the provider's View side calls `getWidth`/`getHeight`/
             # `getResources`/`postInvalidateOnAnimation`, which the stub did not
             # declare. On the device `WebView` **is** an `AbsoluteLayout` (a
@@ -914,7 +901,15 @@ def main() -> int:
                 "        mCore.setWebViewClient(p0);",
             "getWebViewClient()": "        return mCore.client();",
             "getUrl()": "        return mCore.currentUrl();",
+            "getProgress()": "        return mCore.currentProgress();",
             "setNetworkAvailable(Z)": "        mCore.setNetworkAvailable(p0);",
+            "setDownloadListener(Landroid/webkit/DownloadListener;)":
+                "        mCore.setDownloadListener(p0);",
+            "canGoBack()": "        return mCore.canGoBack();",
+            "canGoForward()": "        return mCore.canGoForward();",
+            "goBack()": "        mCore.goBack();",
+            "goForward()": "        mCore.goForward();",
+            "copyBackForwardList()": "        return mCore.copyBackForwardList();",
         },
         members=(
             "    private final WebViewChromiumViewDelegate mViewDelegate =\n"
@@ -936,13 +931,19 @@ def main() -> int:
                 "        WebViewChromiumCore core = new WebViewChromiumCore(transport(p0));\n"
                 "        core.attach(p0, p1);\n"
                 "        return new WebViewChromium(core);",
+            "getCookieManager()": "        return cookieManager();",
+            "getStatics()": "        return statics();",
+            "getWebViewClassLoader()":
+                "        return WebViewChromiumCore.class.getClassLoader();",
         },
         members=(
             "    static final String TAG = \"ACOSWvProvider\";\n"
             "    /** WIRE.md §0: the session socket ACOS bind-mounts into the guest. */\n"
             "    static final String SOCKET_PATH = \"/run/acos/webview.sock\";\n"
             "    private final android.webkit.WebViewDelegate mDelegate;\n"
-            "    private AcosWebViewTransport.Transport mTransport;\n\n"
+            "    private AcosWebViewTransport.Transport mTransport;\n"
+            "    private AcosCookieManager mCookieManager;\n"
+            "    private AcosStatics mStatics;\n\n"
             "    WebViewChromiumFactoryProvider(android.webkit.WebViewDelegate delegate) {\n"
             "        mDelegate = delegate;\n    }\n\n"
             "    /**\n"
@@ -956,6 +957,18 @@ def main() -> int:
             "            mTransport = AcosSessionSocket.open(SOCKET_PATH);\n"
             "        }\n"
             "        return mTransport;\n"
+            "    }\n\n"
+            "    synchronized AcosCookieManager cookieManager() {\n"
+            "        if (mCookieManager == null) {\n"
+            "            mCookieManager = new AcosCookieManager(this);\n"
+            "        }\n"
+            "        return mCookieManager;\n"
+            "    }\n\n"
+            "    synchronized AcosStatics statics() {\n"
+            "        if (mStatics == null) {\n"
+            "            mStatics = new AcosStatics(this);\n"
+            "        }\n"
+            "        return mStatics;\n"
             "    }\n"
         ),
     )

@@ -1,0 +1,42 @@
+version: 1
+name: webview-closed-popup-crashed
+description: >-
+  Negative twin for webview-closed-popup: the popup close is confirmed before
+  adoption; expecting the close-check failure fails the assertion.
+app: fixtures/build/apps/webview-settings-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 768
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewsettings/.MainActivity
+      extras: {arm: closedpopup}
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 8000
+  - wait_for:
+      selector: {text: {exact: "open and close"}}
+      timeout_ms: 12000
+  - tap: {selector: {text: {exact: "open and close"}}, settle: content, settle_timeout_ms: 12000}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "closedpopup close FAILED"}
+      timeout_ms: 5000

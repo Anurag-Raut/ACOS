@@ -16,7 +16,7 @@ use std::os::unix::io::{FromRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -68,6 +68,11 @@ impl EventQueue {
         }
     }
 
+    pub fn peek(&self, pred: impl Fn(&Value) -> bool) -> Option<Value> {
+        let guard = self.inner.lock().expect("event queue");
+        guard.iter().find(|event| pred(event)).cloned()
+    }
+
     pub fn drain_matching(&self, pred: impl Fn(&Value) -> bool) -> Vec<Value> {
         let mut guard = self.inner.lock().expect("event queue");
         let mut out = Vec::new();
@@ -99,6 +104,15 @@ struct Pending {
 pub struct PendingReply {
     pub id: u64,
     rx: Receiver<Result<Value, CdpError>>,
+    pending: Arc<Mutex<HashMap<u64, Pending>>>,
+}
+
+impl Drop for PendingReply {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.remove(&self.id);
+        }
+    }
 }
 
 impl PendingReply {
@@ -112,6 +126,14 @@ impl PendingReply {
                 Err(CdpError::Timeout(timeout, format!("request {}", self.id)))
             }
             Err(RecvTimeoutError::Disconnected) => Err(CdpError::PipeClosed),
+        }
+    }
+
+    pub fn try_wait(&self) -> Option<Result<Value, CdpError>> {
+        match self.rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err(CdpError::PipeClosed)),
         }
     }
 
@@ -294,7 +316,11 @@ impl CdpClient {
                 return Err(CdpError::Io(e));
             }
         }
-        Ok(PendingReply { id, rx })
+        Ok(PendingReply {
+            id,
+            rx,
+            pending: Arc::clone(&self.pending),
+        })
     }
 
     /// Blocking request/response with a timeout.
@@ -496,5 +522,44 @@ mod spawner {
             .send(job)
             .expect("the engine spawner thread is gone");
         done_rx.recv().expect("the engine spawner dropped a spawn")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pending_reply(id: u64) -> (PendingReply, Arc<Mutex<HashMap<u64, Pending>>>) {
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, rx) = sync_channel(1);
+        pending.lock().expect("pending").insert(id, Pending { tx });
+        (
+            PendingReply {
+                id,
+                rx,
+                pending: Arc::clone(&pending),
+            },
+            pending,
+        )
+    }
+
+    #[test]
+    fn timed_out_pending_reply_unregisters_its_sender() {
+        let (reply, pending) = pending_reply(9);
+        let err = reply.wait(Duration::from_millis(10)).expect_err("timeout");
+        assert!(matches!(err, CdpError::Timeout(..)));
+        assert!(!pending.lock().expect("pending").contains_key(&9));
+    }
+
+    #[test]
+    fn shared_poll_timeout_keeps_sender_until_drop() {
+        let (reply, pending) = pending_reply(10);
+        assert!(matches!(
+            reply.wait_shared(Duration::from_millis(10)),
+            Err(CdpError::Timeout(..))
+        ));
+        assert!(pending.lock().expect("pending").contains_key(&10));
+        drop(reply);
+        assert!(!pending.lock().expect("pending").contains_key(&10));
     }
 }

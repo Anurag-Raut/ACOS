@@ -1,0 +1,68 @@
+version: 1
+name: webview-closed-popup
+description: >-
+  A popup closed by its opener while the app delays adoption must not crash the
+  child WebView: view.create adoption returns NO_VIEW, the provider resets the
+  child, and the app and a later navigation survive.
+app: fixtures/build/apps/webview-settings-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewsettings/.MainActivity
+      extras: {arm: closedpopup}
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "closedpopup ready"}
+      timeout_ms: 12000
+  - wait_for:
+      selector: {text: {exact: "open and close"}}
+      timeout_ms: 12000
+  - tap: {selector: {text: {exact: "open and close"}}, settle: content, settle_timeout_ms: 12000}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "closedpopup onCreateWindow gesture=true"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "closedpopup opener close=closed"}
+      timeout_ms: 12000
+  - assert_log:
+      tag: ACOSWvProvider
+      patterns:
+        - '^view\.create cancelled adoption view='
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "closedpopup survived"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "closedpopup survivor finished data:text/html"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {text: {contains: "survivor page"}}
+      text: {contains: "survivor page"}
+      timeout_ms: 15000

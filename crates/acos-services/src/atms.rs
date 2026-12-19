@@ -2416,6 +2416,14 @@ impl AtmsState {
             .collect()
     }
 
+    /// Remove a task and queue lifecycle items in stock `Task.removeActivities`
+    /// order.
+    ///
+    /// AOSP walks the removed task from the bottom up: non-resumed activities
+    /// below the top get `destroyIfPossible` immediately (bottom-up), while a
+    /// resumed foreground top goes through `finishIfPossible`: it pauses, the
+    /// next surviving task's top resumes, and the top is destroyed afterwards.
+    /// Removing a background task does not pause or resume anything.
     pub fn remove_task(&mut self, task_id: i32) -> bool {
         let exists = self.ams.tasks.iter().any(|t| t.id == task_id)
             || self
@@ -2435,6 +2443,12 @@ impl AtmsState {
                 tokens.push(activity.token);
             }
         }
+        let removed_tokens: Vec<u64> = self
+            .activities
+            .iter()
+            .filter(|a| a.task_id == task_id)
+            .map(|a| a.token)
+            .collect();
         let live: Vec<u64> = tokens
             .into_iter()
             .filter(|token| {
@@ -2445,15 +2459,11 @@ impl AtmsState {
                 })
             })
             .collect();
-        for token in live {
-            let _ = self.finish_activity(token, 0, None);
-            let tag = self.activity_tag(token);
-            self.queue_lifecycle(
-                tag,
-                token,
-                ClientTransactionItem::DestroyActivity { finished: true },
-            );
-        }
+        let foreground_top = self
+            .tops
+            .values()
+            .copied()
+            .find(|token| removed_tokens.contains(token) && live.contains(token));
         self.ams.tasks.retain(|t| t.id != task_id);
         self.ams.activities.retain(|a| a.task_id != task_id);
         for activity in self
@@ -2462,6 +2472,133 @@ impl AtmsState {
             .filter(|a| a.task_id == task_id)
         {
             activity.finished = true;
+        }
+        let live_callers: Vec<u64> = self
+            .activities
+            .iter()
+            .filter(|a| !a.finished && a.lifecycle != ActivityLifecycle::Destroyed)
+            .map(|a| a.token)
+            .collect();
+        let mut cross_task_results = Vec::new();
+        for activity in &mut self.activities {
+            if activity.result_to == 0 {
+                continue;
+            }
+            if removed_tokens.contains(&activity.result_to)
+                || !live_callers.contains(&activity.result_to)
+            {
+                activity.result_to = 0;
+            } else if activity.task_id == task_id
+                && activity.result_to != activity.token
+                && live.contains(&activity.token)
+            {
+                activity.result_code = 0;
+                activity.result_data = None;
+                cross_task_results.push((activity.token, activity.result_to));
+            }
+        }
+        self.tops
+            .retain(|_, token| !removed_tokens.contains(token));
+        if self
+            .previous_top
+            .is_some_and(|(_, token)| removed_tokens.contains(&token))
+        {
+            self.previous_top = None;
+        }
+        let next = self
+            .ams
+            .tasks
+            .iter()
+            .rev()
+            .find_map(|task| {
+                task.activities
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|token| {
+                        !removed_tokens.contains(token)
+                            && self.activities.iter().any(|a| {
+                                a.token == *token
+                                    && !a.finished
+                                    && a.lifecycle != ActivityLifecycle::Destroyed
+                            })
+                    })
+            })
+            .or_else(|| {
+                self.previous_top
+                    .filter(|(_, token)| {
+                        !removed_tokens.contains(token)
+                            && self.activities.iter().any(|a| {
+                                a.token == *token
+                                    && !a.finished
+                                    && a.lifecycle != ActivityLifecycle::Destroyed
+                            })
+                    })
+                    .map(|(_, token)| token)
+            });
+        for token in live
+            .iter()
+            .filter(|token| Some(**token) != foreground_top)
+        {
+            let tag = process_tag_of(*token);
+            self.mark_process_active(tag);
+            self.queue_lifecycle(
+                tag,
+                *token,
+                ClientTransactionItem::DestroyActivity { finished: true },
+            );
+        }
+        if let Some(top) = foreground_top {
+            let top_resumed = self
+                .activities
+                .iter()
+                .find(|a| a.token == top)
+                .is_some_and(|a| {
+                    a.resumed || matches!(a.lifecycle, ActivityLifecycle::Resumed)
+                });
+            if top_resumed {
+                self.queue_lifecycle(
+                    process_tag_of(top),
+                    top,
+                    ClientTransactionItem::PauseActivity { finished: true },
+                );
+            }
+            if let Some(next) = next {
+                let next_tag = process_tag_of(next);
+                let next_attached = self
+                    .processes
+                    .iter()
+                    .any(|p| p.tag == next_tag && p.attached);
+                let folded = if next_attached {
+                    cross_task_results
+                        .iter()
+                        .position(|(_, caller)| *caller == next)
+                } else {
+                    None
+                };
+                if let Some(position) = folded {
+                    let (token, _) = cross_task_results.remove(position);
+                    self.deliver_result(token);
+                } else {
+                    self.withdraw_pending_pause_stop(next_tag, next);
+                    self.queue_lifecycle(next_tag, next, ClientTransactionItem::ResumeActivity);
+                    self.tops.insert(next_tag, next);
+                    self.publish_top(next_tag);
+                    self.mark_process_active(next_tag);
+                }
+            }
+            let top_tag = process_tag_of(top);
+            self.mark_process_active(top_tag);
+            self.queue_lifecycle(
+                top_tag,
+                top,
+                ClientTransactionItem::DestroyActivity { finished: true },
+            );
+        }
+        for (token, _) in cross_task_results {
+            if let Some(record) = self.activities.iter_mut().find(|a| a.token == token) {
+                record.result_to = 0;
+            }
         }
         true
     }
