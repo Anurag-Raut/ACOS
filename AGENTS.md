@@ -81,7 +81,7 @@ Commit what the product needs to build, run and be understood. Nothing else.
    - Never fabricate a `pass` when a step timed out, an API is missing, or a frame did not settle.
    - Unattached services must answer with structured `UNSUPPORTED_ANDROID_API` (or Android's honest missing-service path), never silent fake success.
    - Keep verdicts, fidelity labels, and settle records exact (ADR-0032).
-3. **Host safety (ADR-0018):** Never exceed 90% Host RAM (target ≤ 85%). Wrap heavy builds, tests, and guest runs with `tools/guard/guarded.sh --mem <limit> --time <secs> -- <cmd>`. Never use `sudo` or privileged containers.
+3. **Host safety (ADR-0018):** Never exceed 90% Host RAM (target ≤ 85%). Wrap heavy builds, tests, and guest runs with `tools/guard/guarded.sh --mem <limit> --time <secs> -- <cmd>`. Never use `sudo` or privileged containers. One owner-approved exception (2026-12-19): the isolated metrics runner `tools/bench/isolated/run.sh` may use `docker run --privileged`, with pinned CPUs and fixed memory, so every metrics run is repeatable and free of host noise. Use it only for metrics.
 4. **Shared compiler cache (`sccache`):** Before building in any worktree, run:
    ```bash
    source tools/dev/agent-env.sh
