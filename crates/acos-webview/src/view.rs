@@ -473,12 +473,15 @@ struct NavInner {
     dispatching: Option<u64>,
     waiters: HashMap<u64, Waiter>,
     loaders: HashMap<String, LoaderState>,
+    loader_order: VecDeque<String>,
     current_main_loader: Option<String>,
 }
 
 #[derive(Default)]
 struct Waiter {
     loader_id: Option<String>,
+    provisional_loader: Option<String>,
+    provisional_closed: bool,
     superseded: bool,
     dispatch_begun: bool,
 }
@@ -486,8 +489,10 @@ struct Waiter {
 #[derive(Default)]
 struct LoaderState {
     started: bool,
+    started_by_event: bool,
     url: String,
     committed_url: Option<String>,
+    title: String,
     finished: Option<(String, String)>,
     failure: Option<(String, String)>,
     waiter: Option<u64>,
@@ -500,37 +505,131 @@ enum WaitResult {
     Failed { code: String, message: String },
 }
 
+const MAX_LOADER_HISTORY: usize = 8;
+
+fn loader_has_live_waiter(g: &NavInner, loader_id: &str) -> bool {
+    g.waiters.values().any(|waiter| {
+        waiter.loader_id.as_deref() == Some(loader_id)
+            || waiter.provisional_loader.as_deref() == Some(loader_id)
+    })
+}
+
+fn loader_is_pinned(g: &NavInner, loader_id: &str) -> bool {
+    g.current_main_loader.as_deref() == Some(loader_id)
+        || loader_has_live_waiter(g, loader_id)
+}
+
+fn touch_loader(g: &mut NavInner, loader_id: &str) {
+    if let Some(pos) = g.loader_order.iter().position(|id| id == loader_id) {
+        g.loader_order.remove(pos);
+    }
+    g.loader_order.push_back(loader_id.to_string());
+}
+
+fn prune_loaders(g: &mut NavInner) {
+    let mut unpinned = Vec::new();
+    for id in &g.loader_order {
+        if g.loaders.contains_key(id) && !loader_is_pinned(g, id) {
+            unpinned.push(id.clone());
+        }
+    }
+    let excess = unpinned.len().saturating_sub(MAX_LOADER_HISTORY);
+    for id in unpinned.iter().take(excess) {
+        g.loaders.remove(id);
+    }
+    let live_ids: Vec<String> = g
+        .waiters
+        .values()
+        .flat_map(|waiter| {
+            waiter
+                .loader_id
+                .iter()
+                .chain(waiter.provisional_loader.iter())
+                .cloned()
+        })
+        .collect();
+    for (id, state) in g.loaders.iter_mut() {
+        let live = live_ids.iter().any(|live| live == id);
+        if !live && (state.finished.is_some() || state.failure.is_some()) {
+            state.url.clear();
+            state.committed_url = None;
+            if let Some((url, title)) = state.finished.as_mut() {
+                url.clear();
+                title.clear();
+            }
+        } else if !live && state.retired {
+            state.url.clear();
+            state.committed_url = None;
+        }
+    }
+    g.loader_order.retain(|id| g.loaders.contains_key(id));
+}
+
+fn retire_waiter(g: &mut NavInner, waiter: u64) {
+    if let Some(w) = g.waiters.remove(&waiter) {
+        if let Some(loader_id) = w.loader_id {
+            if let Some(loader) = g.loaders.get_mut(&loader_id) {
+                if loader.waiter == Some(waiter) {
+                    loader.waiter = None;
+                }
+            }
+        }
+    }
+    if g.dispatching == Some(waiter) {
+        g.dispatching = None;
+    }
+    prune_loaders(g);
+}
+
 impl NavState {
     fn register_waiter(&self) -> u64 {
         let mut g = self.inner.lock().expect("nav");
         let id = g.next_waiter;
         g.next_waiter += 1;
+        let superseded_loaders: Vec<String> = g
+            .waiters
+            .values()
+            .filter_map(|waiter| waiter.loader_id.clone())
+            .collect();
         for waiter in g.waiters.values_mut() {
             waiter.superseded = true;
         }
-        for loader in g.loaders.values_mut() {
-            loader.retired = true;
+        for loader_id in superseded_loaders {
+            if let Some(loader) = g.loaders.get_mut(&loader_id) {
+                loader.retired = true;
+            }
+        }
+        if let Some(current) = g.current_main_loader.clone() {
+            if let Some(loader) = g.loaders.get_mut(&current) {
+                loader.retired = true;
+            }
         }
         g.waiters.insert(id, Waiter::default());
         g.dispatching = Some(id);
+        prune_loaders(&mut g);
         self.cv.notify_all();
         id
     }
 
     fn release_waiter(&self, waiter: u64) {
         let mut g = self.inner.lock().expect("nav");
-        if let Some(w) = g.waiters.remove(&waiter) {
-            if let Some(loader_id) = w.loader_id {
-                if let Some(loader) = g.loaders.get_mut(&loader_id) {
-                    if loader.waiter == Some(waiter) {
-                        loader.waiter = None;
-                    }
-                }
+        let loader_ids: Vec<String> = g
+            .waiters
+            .get(&waiter)
+            .map(|w| {
+                w.loader_id
+                    .iter()
+                    .chain(w.provisional_loader.iter())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        for loader_id in loader_ids {
+            if let Some(loader) = g.loaders.get_mut(&loader_id) {
+                loader.retired = true;
             }
         }
-        if g.dispatching == Some(waiter) {
-            g.dispatching = None;
-        }
+        retire_waiter(&mut g, waiter);
         self.cv.notify_all();
     }
 
@@ -547,15 +646,58 @@ impl NavState {
             if previous != loader_id {
                 if let Some(loader) = g.loaders.get_mut(&previous) {
                     loader.retired = true;
+                    if loader.waiter == Some(waiter) {
+                        loader.waiter = None;
+                    }
                 }
             }
         }
-        let loader = g.loaders.entry(loader_id.to_string()).or_default();
-        loader.waiter = Some(waiter);
-        if superseded {
-            loader.retired = true;
+        {
+            let state = g.loaders.entry(loader_id.to_string()).or_default();
+            if !superseded && state.retired {
+                state.retired = false;
+                state.finished = None;
+                state.failure = None;
+            }
+            state.waiter = Some(waiter);
+            if superseded {
+                state.retired = true;
+            }
         }
+        if let Some(w) = g.waiters.get_mut(&waiter) {
+            w.provisional_loader = None;
+            w.provisional_closed = true;
+        }
+        touch_loader(&mut g, loader_id);
+        prune_loaders(&mut g);
         self.cv.notify_all();
+    }
+
+    fn reply_received(&self, waiter: u64, loader_id: Option<&str>) {
+        let bind_to = {
+            let mut g = self.inner.lock().expect("nav");
+            let Some(w) = g.waiters.get_mut(&waiter) else {
+                return;
+            };
+            let explicit = loader_id
+                .filter(|id| !id.is_empty())
+                .map(str::to_string);
+            let bind_to = if let Some(explicit) = explicit {
+                Some(explicit)
+            } else if w.loader_id.is_none() {
+                w.provisional_loader.take()
+            } else {
+                None
+            };
+            w.provisional_closed = true;
+            w.provisional_loader = None;
+            bind_to
+        };
+        if let Some(loader_id) = bind_to {
+            self.bind_waiter(waiter, &loader_id);
+        } else {
+            self.cv.notify_all();
+        }
     }
 
     fn dispatch_begun(&self, waiter: u64) -> bool {
@@ -563,46 +705,68 @@ impl NavState {
         g.waiters.get(&waiter).is_some_and(|w| w.dispatch_begun)
     }
 
+    fn is_superseded(&self, waiter: u64) -> bool {
+        let g = self.inner.lock().expect("nav");
+        g.waiters
+            .get(&waiter)
+            .is_none_or(|w| w.superseded)
+    }
+
     fn started_navigating(&self, loader_id: &str, url: &str, is_main: bool) {
-        if loader_id.is_empty() {
+        if loader_id.is_empty() || !is_main {
             return;
         }
         let mut g = self.inner.lock().expect("nav");
+        if g.loaders
+            .get(loader_id)
+            .is_some_and(|state| state.retired)
+        {
+            return;
+        }
         {
             let state = g.loaders.entry(loader_id.to_string()).or_default();
             state.started = true;
+            state.started_by_event = true;
             if !url.is_empty() {
                 state.url = url.to_string();
             }
         }
-        if is_main {
-            if let Some(id) = g.dispatching {
-                let owner = g.loaders.get(loader_id).and_then(|state| state.waiter);
-                let retired = g.loaders.get(loader_id).is_some_and(|state| state.retired);
-                let usable = !retired && owner.map_or(true, |owner| owner == id);
-                let bindable = usable
-                    && g.waiters.get(&id).is_some_and(|w| {
-                        w.loader_id
-                            .as_deref()
-                            .map_or(true, |bound| bound == loader_id)
-                    });
-                if bindable {
-                    if let Some(w) = g.waiters.get_mut(&id) {
-                        if w.loader_id.is_none() {
-                            w.loader_id = Some(loader_id.to_string());
-                        }
-                        w.dispatch_begun = true;
+        touch_loader(&mut g, loader_id);
+        let usable = g
+            .loaders
+            .get(loader_id)
+            .is_some_and(|state| !state.retired);
+        if let Some(id) = g.dispatching {
+            let (matches, closed, superseded) = match g.waiters.get(&id) {
+                Some(w) => (
+                    w.loader_id
+                        .as_deref()
+                        .map_or(true, |bound| bound == loader_id),
+                    w.provisional_closed,
+                    w.superseded,
+                ),
+                None => (false, true, true),
+            };
+            if usable && !closed && !superseded && matches {
+                if let Some(state) = g.loaders.get_mut(loader_id) {
+                    state.waiter = Some(id);
+                }
+                if let Some(w) = g.waiters.get_mut(&id) {
+                    if w.loader_id.is_none() {
+                        w.loader_id = Some(loader_id.to_string());
                     }
-                    let superseded = g.waiters.get(&id).is_some_and(|w| w.superseded);
+                    w.provisional_loader = Some(loader_id.to_string());
+                    w.dispatch_begun = true;
+                }
+                let superseded = g.waiters.get(&id).is_some_and(|w| w.superseded);
+                if superseded {
                     if let Some(state) = g.loaders.get_mut(loader_id) {
-                        state.waiter = Some(id);
-                        if superseded {
-                            state.retired = true;
-                        }
+                        state.retired = true;
                     }
                 }
             }
         }
+        prune_loaders(&mut g);
         self.cv.notify_all();
     }
 
@@ -618,8 +782,88 @@ impl NavState {
             return false;
         }
         let mut g = self.inner.lock().expect("nav");
+        let competing = g.waiters.values().any(|w| {
+            !w.superseded
+                && w.loader_id
+                    .as_deref()
+                    .is_some_and(|bound| bound != loader_id)
+        });
+        let stale = g.loaders.get(loader_id).is_some_and(|state| {
+            state.retired
+                && g.current_main_loader.as_deref() != Some(loader_id)
+                && !g
+                    .waiters
+                    .values()
+                    .any(|w| !w.superseded && w.loader_id.as_deref() == Some(loader_id))
+                && competing
+        });
+        if stale {
+            return false;
+        }
+        if g.current_main_loader.as_deref() != Some(loader_id) {
+            let old_current = g.current_main_loader.clone();
+            if let Some(old) = old_current {
+                if let Some(loader) = g.loaders.get_mut(&old) {
+                    loader.retired = true;
+                }
+            }
+            let bindings: Vec<(u64, Option<String>)> = g
+                .waiters
+                .iter()
+                .map(|(id, waiter)| (*id, waiter.loader_id.clone()))
+                .collect();
+            for (waiter_id, bound) in bindings {
+                if let Some(bound) = bound {
+                    if bound != loader_id {
+                        if let Some(waiter) = g.waiters.get_mut(&waiter_id) {
+                            waiter.superseded = true;
+                        }
+                        if let Some(loader) = g.loaders.get_mut(&bound) {
+                            loader.retired = true;
+                            if loader.waiter == Some(waiter_id) {
+                                loader.waiter = None;
+                            }
+                        }
+                    }
+                }
+            }
+            g.current_main_loader = Some(loader_id.to_string());
+        }
+        let loader_started_by_event = g
+            .loaders
+            .get(loader_id)
+            .is_some_and(|state| state.started_by_event);
+        let has_live_waiter = g.waiters.values().any(|w| !w.superseded);
+        let revive = if !has_live_waiter {
+            true
+        } else {
+            g.dispatching.is_some_and(|id| {
+                g.waiters.get(&id).is_some_and(|w| {
+                    !w.superseded
+                        && (!w.provisional_closed
+                            || (!loader_started_by_event && w.loader_id.is_none()))
+                        && w.loader_id
+                            .as_deref()
+                            .map_or(true, |bound| bound == loader_id)
+                })
+            })
+        };
+        let claim_waiter = if !loader_started_by_event {
+            g.dispatching.filter(|id| {
+                g.waiters.get(id).is_some_and(|w| {
+                    !w.superseded && w.provisional_closed && w.loader_id.is_none()
+                })
+            })
+        } else {
+            None
+        };
         let emit = {
             let state = g.loaders.entry(loader_id.to_string()).or_default();
+            if revive && state.retired {
+                state.retired = false;
+                state.finished = None;
+                state.failure = None;
+            }
             state.started = true;
             state.committed_url = Some(url.to_string());
             if !url.is_empty() {
@@ -627,44 +871,126 @@ impl NavState {
             }
             !state.retired
         };
+        if let Some(id) = claim_waiter {
+            if let Some(w) = g.waiters.get_mut(&id) {
+                w.loader_id = Some(loader_id.to_string());
+            }
+            if let Some(state) = g.loaders.get_mut(loader_id) {
+                state.waiter = Some(id);
+            }
+        }
+        if let Some(id) = g.dispatching {
+            if let Some(w) = g.waiters.get_mut(&id) {
+                if !w.provisional_closed && !w.superseded && w.loader_id.is_none() {
+                    w.provisional_loader = Some(loader_id.to_string());
+                }
+            }
+        }
         g.last_url = url.to_string();
-        g.current_main_loader = Some(loader_id.to_string());
+        touch_loader(&mut g, loader_id);
+        prune_loaders(&mut g);
         self.cv.notify_all();
         emit
+    }
+
+    fn navigated_within_document(&self, url: &str) -> Option<(String, String)> {
+        let mut g = self.inner.lock().expect("nav");
+        let target_waiter = g
+            .dispatching
+            .filter(|id| g.waiters.contains_key(id));
+        let loader_id = target_waiter
+            .and_then(|id| g.waiters.get(&id).and_then(|w| w.loader_id.clone()))
+            .or_else(|| g.current_main_loader.clone())
+            .unwrap_or_else(|| format!("__same_document_{}", target_waiter.unwrap_or(0)));
+        let title = {
+            let state = g.loaders.entry(loader_id.clone()).or_default();
+            state.started = true;
+            state.url = url.to_string();
+            state.committed_url = Some(url.to_string());
+            state.finished = None;
+            state.failure = None;
+            state.retired = false;
+            if let Some(waiter_id) = target_waiter {
+                state.waiter = Some(waiter_id);
+            }
+            let title = state.title.clone();
+            state.finished = Some((url.to_string(), title.clone()));
+            title
+        };
+        if let Some(waiter_id) = target_waiter {
+            if let Some(w) = g.waiters.get_mut(&waiter_id) {
+                w.loader_id = Some(loader_id.clone());
+                w.provisional_closed = true;
+                w.provisional_loader = None;
+            }
+        }
+        g.current_main_loader = Some(loader_id.clone());
+        g.finished += 1;
+        g.last_url = url.to_string();
+        g.last_title = title.clone();
+        touch_loader(&mut g, &loader_id);
+        prune_loaders(&mut g);
+        self.cv.notify_all();
+        Some((url.to_string(), title))
     }
 
     fn loader_needs_completion(&self, loader_id: &str) -> bool {
         let g = self.inner.lock().expect("nav");
         g.loaders
             .get(loader_id)
-            .is_some_and(|state| !state.retired && state.finished.is_none())
+            .is_some_and(|state| !state.retired && state.finished.is_none() && state.failure.is_none())
+    }
+
+    fn is_current_main_loader(&self, loader_id: &str) -> bool {
+        self.inner
+            .lock()
+            .expect("nav")
+            .current_main_loader
+            .as_deref()
+            == Some(loader_id)
+    }
+
+    fn record_loader_title(&self, loader_id: &str, title: &str) {
+        let mut g = self.inner.lock().expect("nav");
+        if let Some(state) = g.loaders.get_mut(loader_id) {
+            state.title = title.to_string();
+        }
     }
 
     fn complete_loader(
         &self,
         loader_id: &str,
-        url: &str,
-        title: &str,
         back: bool,
         forward: bool,
-    ) -> bool {
+    ) -> Option<(String, String)> {
         let mut g = self.inner.lock().expect("nav");
-        let completed = match g.loaders.get_mut(loader_id) {
-            Some(state) if !state.retired && state.finished.is_none() => {
-                state.finished = Some((url.to_string(), title.to_string()));
-                true
+        let (url, title) = {
+            let fallback = g.last_url.clone();
+            let state = g.loaders.get(loader_id)?;
+            if state.retired || state.finished.is_some() || state.failure.is_some() {
+                return None;
             }
-            _ => false,
+            let url = if !state.url.is_empty() {
+                state.url.clone()
+            } else if let Some(url) = &state.committed_url {
+                url.clone()
+            } else {
+                fallback
+            };
+            (url, state.title.clone())
         };
-        if completed {
-            g.finished += 1;
-            g.last_url = url.to_string();
-            g.last_title = title.to_string();
-            g.can_go_back = back;
-            g.can_go_forward = forward;
-            self.cv.notify_all();
+        {
+            let state = g.loaders.get_mut(loader_id).expect("loader");
+            state.finished = Some((url.clone(), title.clone()));
         }
-        completed
+        g.finished += 1;
+        g.last_url = url.clone();
+        g.last_title = title.clone();
+        g.can_go_back = back;
+        g.can_go_forward = forward;
+        prune_loaders(&mut g);
+        self.cv.notify_all();
+        Some((url, title))
     }
 
     fn fail_loader(&self, loader_id: &str, code: &str, message: &str) -> Option<String> {
@@ -673,6 +999,7 @@ impl NavState {
         }
         let mut g = self.inner.lock().expect("nav");
         let url = {
+            let fallback = g.last_url.clone();
             let state = g.loaders.entry(loader_id.to_string()).or_default();
             if state.retired || state.finished.is_some() || state.failure.is_some() {
                 return None;
@@ -683,10 +1010,12 @@ impl NavState {
             } else if let Some(url) = &state.committed_url {
                 url.clone()
             } else {
-                g.last_url.clone()
+                fallback
             }
         };
         g.load_error = Some((code.to_string(), message.to_string()));
+        touch_loader(&mut g, loader_id);
+        prune_loaders(&mut g);
         self.cv.notify_all();
         Some(url)
     }
@@ -705,7 +1034,9 @@ impl NavState {
         loop {
             let mut terminal = None;
             if let Some(w) = g.waiters.get(&waiter) {
-                if let Some(loader_id) = &w.loader_id {
+                if w.superseded {
+                    terminal = Some(WaitResult::Superseded);
+                } else if let Some(loader_id) = &w.loader_id {
                     if let Some(loader) = g.loaders.get(loader_id) {
                         if let Some((failure_code, message)) = &loader.failure {
                             terminal = Some(WaitResult::Failed {
@@ -720,30 +1051,21 @@ impl NavState {
                         }
                     }
                 }
-                if terminal.is_none() && w.superseded {
-                    terminal = Some(WaitResult::Superseded);
-                }
             } else {
                 terminal = Some(WaitResult::Superseded);
             }
             if let Some(result) = terminal {
-                if let Some(w) = g.waiters.remove(&waiter) {
-                    if let Some(loader_id) = w.loader_id {
-                        if let Some(loader) = g.loaders.get_mut(&loader_id) {
-                            if loader.waiter == Some(waiter) {
-                                loader.waiter = None;
-                            }
-                        }
-                    }
-                }
-                if g.dispatching == Some(waiter) {
-                    g.dispatching = None;
-                }
+                retire_waiter(&mut g, waiter);
                 self.cv.notify_all();
                 return Ok(result);
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
+                if g.waiters.get(&waiter).is_some_and(|w| w.superseded) {
+                    retire_waiter(&mut g, waiter);
+                    self.cv.notify_all();
+                    return Ok(WaitResult::Superseded);
+                }
                 return Err(Error::proto(
                     code::TIMEOUT,
                     format!("navigation {waiter} never finished"),
@@ -767,7 +1089,6 @@ impl NavState {
         })
     }
 }
-
 struct NavOrder {
     next_ticket: u64,
     next_run: u64,
@@ -802,6 +1123,7 @@ struct PendingOpen {
     order: u64,
     after_expired: bool,
     ambiguous: bool,
+    uncertain: bool,
 }
 
 struct ExpiredPopup {
@@ -909,7 +1231,7 @@ impl PopupCorrelator {
         }
     }
 
-    fn pair(&mut self, now: Instant) {
+    fn pair(&mut self, _now: Instant) {
         loop {
             if self.opens.iter().any(|open| open.after_expired) {
                 self.opens.retain(|open| !open.after_expired);
@@ -990,11 +1312,7 @@ impl PopupCorrelator {
                 self.opens.pop_front();
                 continue;
             }
-            if !popup_concrete
-                && open_head.gesture
-                && open_head.order < popup_head.order
-                && self.blank_uncertain(now)
-            {
+            if !popup_concrete && open_head.uncertain {
                 self.opens.pop_front();
                 continue;
             }
@@ -1025,8 +1343,7 @@ impl PopupCorrelator {
             let popup = self.pending.pop_front().expect("pending");
             let open = self.opens.pop_front().expect("open");
             let ambiguous = ambiguous || popup.ambiguous || open.ambiguous;
-            let uncertain_blank = !concrete_popup_url(&popup.info_url) && self.blank_uncertain(now);
-            let gesture = open.gesture && !ambiguous && !uncertain_blank;
+            let gesture = open.gesture && !ambiguous;
             let opened_url = if ambiguous {
                 String::new()
             } else {
@@ -1060,6 +1377,7 @@ impl PopupCorrelator {
 
     fn on_window_open_from(&mut self, opener: &str, url: String, gesture: bool, now: Instant) {
         self.expire(now);
+        let uncertain = self.blank_uncertain(now);
         let mut after_expired = false;
         if concrete_popup_url(&url) {
             if let Some(pos) = self.expired.iter().position(|expired| {
@@ -1079,6 +1397,7 @@ impl PopupCorrelator {
             order,
             after_expired,
             ambiguous: false,
+            uncertain,
         });
         while self.opens.len() > MAX_POPUP_QUEUE {
             self.opens.pop_front();
@@ -2127,19 +2446,25 @@ impl View {
         let res = match res {
             Ok(value) => value,
             Err(e) => {
+                let superseded = self.nav.is_superseded(waiter);
                 self.nav.release_waiter(waiter);
+                if superseded {
+                    return Ok(LoadOutcome::Aborted(format!("{url}: superseded")));
+                }
                 return Err(e.into());
             }
         };
-        if let Some(loader_id) = res
+        let loader_id = res
             .get("loaderId")
             .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-        {
-            self.nav.bind_waiter(waiter, loader_id);
-        }
+            .filter(|id| !id.is_empty());
+        self.nav.reply_received(waiter, loader_id);
         if let Some(err) = res.get("errorText").and_then(Value::as_str) {
+            let superseded = self.nav.is_superseded(waiter);
             self.nav.release_waiter(waiter);
+            if superseded {
+                return Ok(LoadOutcome::Aborted(format!("{url}: superseded")));
+            }
             if err.contains("ERR_ABORTED") {
                 return Ok(LoadOutcome::Aborted(format!("{url}: {err}")));
             }
@@ -2154,7 +2479,11 @@ impl View {
         ) {
             Ok(outcome) => outcome,
             Err(e) => {
+                let superseded = self.nav.is_superseded(waiter);
                 self.nav.release_waiter(waiter);
+                if superseded {
+                    return Ok(LoadOutcome::Aborted(format!("{url}: superseded")));
+                }
                 return Err(e);
             }
         };
@@ -3731,39 +4060,25 @@ impl View {
             return None;
         }
         let _ = self.retry_pending_viewport();
-        let (url, title, back, forward) = match self.call(
-            "Runtime.evaluate",
-            json!({
-                "expression": "({u: location.href, t: document.title})",
-                "returnByValue": true,
-            }),
-            self.browser.call_timeout,
-        ) {
-            Ok(res) => (
-                res["result"]["value"]["u"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_string(),
-                res["result"]["value"]["t"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_string(),
-                false,
-                false,
-            ),
-            Err(_) => (String::new(), String::new(), false, false),
-        };
-        if !self
-            .nav
-            .complete_loader(loader_id, &url, &title, back, forward)
-        {
-            return None;
+        if self.nav.is_current_main_loader(loader_id) {
+            if let Ok(res) = self.call(
+                "Runtime.evaluate",
+                json!({
+                    "expression": "document.title",
+                    "returnByValue": true,
+                }),
+                self.browser.call_timeout,
+            ) {
+                let title = res["result"]["value"].as_str().unwrap_or("");
+                self.nav.record_loader_title(loader_id, title);
+            }
         }
+        let (url, title) = self.nav.complete_loader(loader_id, false, false)?;
         Some(ViewEvent::NavigationFinished {
             url,
             title,
-            can_go_back: back,
-            can_go_forward: forward,
+            can_go_back: false,
+            can_go_forward: false,
         })
     }
 
@@ -3880,6 +4195,31 @@ impl View {
                     return None;
                 }
                 None
+            }
+            "Page.navigatedWithinDocument" => {
+                let frame_id = p["frameId"].as_str().unwrap_or("");
+                let main = self.main_frame.lock().expect("main frame").clone();
+                if main.as_deref().is_some_and(|id| id != frame_id) {
+                    return None;
+                }
+                let url = p["url"].as_str().unwrap_or("").to_string();
+                if url.is_empty() {
+                    return None;
+                }
+                *self.main_url.lock().expect("main url") = url.clone();
+                if let Some(id) = main {
+                    self.frame_urls
+                        .lock()
+                        .expect("frame urls")
+                        .insert(id, url.clone());
+                }
+                let (url, title) = self.nav.navigated_within_document(&url)?;
+                Some(ViewEvent::NavigationFinished {
+                    url,
+                    title,
+                    can_go_back: false,
+                    can_go_forward: false,
+                })
             }
             "Page.frameDetached" => {
                 if let Some(id) = p["frameId"].as_str() {
@@ -4840,11 +5180,14 @@ mod tests {
         correlator.on_window_open("https://closed.test/".into(), true, now);
         correlator.on_window_open("https://next.test/".into(), false, now);
         correlator.on_popup("tn".into(), "about:blank".into(), now);
+        assert!(correlator
+            .flush(now + Duration::from_millis(1))
+            .is_empty());
         assert_eq!(
-            correlator.flush(now + Duration::from_millis(1)),
+            correlator.flush(now + Duration::from_millis(501)),
             vec![ViewEvent::NewWindow {
                 target_id: "tn".into(),
-                url: "https://next.test/".into(),
+                url: String::new(),
                 is_dialog: false,
                 is_user_gesture: false,
             }]
@@ -4890,11 +5233,14 @@ mod tests {
         correlator.on_window_open("https://a.test/".into(), true, now + Duration::from_millis(550));
         correlator.on_window_open("https://b.test/".into(), false, now + Duration::from_millis(550));
         correlator.on_popup("tb".into(), "about:blank".into(), now + Duration::from_millis(550));
+        assert!(correlator
+            .flush(now + Duration::from_millis(551))
+            .is_empty());
         assert_eq!(
-            correlator.flush(now + Duration::from_millis(551)),
+            correlator.flush(now + Duration::from_millis(1051)),
             vec![ViewEvent::NewWindow {
                 target_id: "tb".into(),
-                url: "https://b.test/".into(),
+                url: String::new(),
                 is_dialog: false,
                 is_user_gesture: false,
             }]
@@ -4916,11 +5262,14 @@ mod tests {
             .flush(now + Duration::from_millis(61))
             .is_empty());
         correlator.on_window_open("https://b.test/".into(), false, now + Duration::from_millis(70));
+        assert!(correlator
+            .flush(now + Duration::from_millis(71))
+            .is_empty());
         assert_eq!(
-            correlator.flush(now + Duration::from_millis(71)),
+            correlator.flush(now + Duration::from_millis(561)),
             vec![ViewEvent::NewWindow {
                 target_id: "tb".into(),
-                url: "https://b.test/".into(),
+                url: String::new(),
                 is_dialog: false,
                 is_user_gesture: false,
             }]
@@ -4936,11 +5285,14 @@ mod tests {
         let later = now + Duration::from_millis(100);
         correlator.on_popup("tb".into(), "about:blank".into(), later);
         correlator.on_window_open("https://b.test/".into(), true, later + Duration::from_millis(10));
+        assert!(correlator
+            .flush(later + Duration::from_millis(11))
+            .is_empty());
         assert_eq!(
-            correlator.flush(later + Duration::from_millis(11)),
+            correlator.flush(later + Duration::from_millis(501)),
             vec![ViewEvent::NewWindow {
                 target_id: "tb".into(),
-                url: "https://b.test/".into(),
+                url: String::new(),
                 is_dialog: false,
                 is_user_gesture: false,
             }]
@@ -4967,11 +5319,73 @@ mod tests {
             .flush(now + Duration::from_millis(551))
             .is_empty());
         correlator.on_window_open("https://b.test/".into(), false, now + Duration::from_millis(560));
+        assert!(correlator
+            .flush(now + Duration::from_millis(561))
+            .is_empty());
         assert_eq!(
-            correlator.flush(now + Duration::from_millis(561)),
+            correlator.flush(now + Duration::from_millis(1051)),
+            vec![ViewEvent::NewWindow {
+                target_id: "tb".into(),
+                url: String::new(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn popup_uncertain_open_expiry_order_does_not_take_next_target() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("ta".into(), "about:blank".into(), now);
+        correlator.cancel("ta", now);
+        correlator.on_window_open(
+            "https://z.test/".into(),
+            true,
+            now + Duration::from_millis(450),
+        );
+        correlator.on_popup("tb".into(), "about:blank".into(), now + Duration::from_millis(510));
+        correlator.on_window_open(
+            "https://b.test/".into(),
+            false,
+            now + Duration::from_millis(520),
+        );
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(521)),
             vec![ViewEvent::NewWindow {
                 target_id: "tb".into(),
                 url: "https://b.test/".into(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn popup_uncertain_open_reverse_order_does_not_take_next_target() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("ta".into(), "about:blank".into(), now);
+        correlator.cancel("ta", now);
+        correlator.on_popup("tb".into(), "about:blank".into(), now + Duration::from_millis(50));
+        correlator.on_window_open(
+            "https://z.test/".into(),
+            true,
+            now + Duration::from_millis(60),
+        );
+        correlator.on_window_open(
+            "https://b.test/".into(),
+            false,
+            now + Duration::from_millis(70),
+        );
+        assert!(correlator
+            .flush(now + Duration::from_millis(71))
+            .is_empty());
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(551)),
+            vec![ViewEvent::NewWindow {
+                target_id: "tb".into(),
+                url: String::new(),
                 is_dialog: false,
                 is_user_gesture: false,
             }]
@@ -5346,7 +5760,7 @@ mod tests {
         let b = nav.register_waiter();
         nav.started_navigating("L-b", "https://b.test/", true);
         assert!(nav.commit_main("L-b", "https://b.test/"));
-        assert!(!nav.complete_loader("L-a", "https://a.test/", "A", false, false));
+        assert!(nav.complete_loader("L-a", false, false).is_none());
         assert!(matches!(
             nav.wait_load(a, Duration::from_millis(1)).expect("a"),
             WaitResult::Superseded
@@ -5355,7 +5769,12 @@ mod tests {
             nav.wait_load(b, Duration::from_millis(20)),
             Err(e) if e.code() == code::TIMEOUT
         ));
-        assert!(nav.complete_loader("L-b", "https://b.test/", "B", false, false));
+        nav.record_loader_title("L-b", "B");
+        let (url, title) = nav
+            .complete_loader("L-b", false, false)
+            .expect("complete B");
+        assert_eq!(url, "https://b.test/");
+        assert_eq!(title, "B");
         match nav.wait_load(b, Duration::from_millis(1)).expect("b") {
             WaitResult::Loaded { url, title } => {
                 assert_eq!(url, "https://b.test/");
@@ -5391,5 +5810,232 @@ mod tests {
             }
             _ => panic!("expected B failure"),
         }
+    }
+
+    #[test]
+    fn explicit_navigation_reply_after_completion_returns_its_final_url() {
+        for (loader, started, committed, expected) in [
+            ("L-blank", "about:blank", "about:blank", "about:blank"),
+            (
+                "L-data",
+                "data:text/html,hi",
+                "data:text/html,hi",
+                "data:text/html,hi",
+            ),
+            (
+                "L-redirect",
+                "https://a.test/",
+                "https://b.test/",
+                "https://b.test/",
+            ),
+        ] {
+            let nav = NavState::default();
+            let waiter = nav.register_waiter();
+            nav.started_navigating(loader, started, true);
+            assert!(nav.commit_main(loader, committed));
+            let completed = nav
+                .complete_loader(loader, false, false)
+                .expect("completion before reply");
+            assert_eq!(completed.0, expected);
+            nav.reply_received(waiter, Some(loader));
+            match nav.wait_load(waiter, Duration::from_millis(20)).expect("wait") {
+                WaitResult::Loaded { url, .. } => assert_eq!(url, expected),
+                _ => panic!("expected loaded"),
+            }
+        }
+    }
+
+    #[test]
+    fn same_document_fragment_reuses_last_loader_without_reply_id() {
+        let nav = NavState::default();
+        let first = nav.register_waiter();
+        nav.started_navigating("L1", "https://site.test/page", true);
+        assert!(nav.commit_main("L1", "https://site.test/page"));
+        nav.record_loader_title("L1", "Page");
+        assert!(nav.complete_loader("L1", false, false).is_some());
+        match nav.wait_load(first, Duration::from_millis(20)).expect("first") {
+            WaitResult::Loaded { url, title } => {
+                assert_eq!(url, "https://site.test/page");
+                assert_eq!(title, "Page");
+            }
+            _ => panic!("expected first page"),
+        }
+        let second = nav.register_waiter();
+        nav.reply_received(second, None);
+        let (url, title) = nav
+            .navigated_within_document("https://site.test/page#frag")
+            .expect("same document completion");
+        assert_eq!(url, "https://site.test/page#frag");
+        assert_eq!(title, "Page");
+        match nav.wait_load(second, Duration::from_millis(20)).expect("second") {
+            WaitResult::Loaded { url, title } => {
+                assert_eq!(url, "https://site.test/page#frag");
+                assert_eq!(title, "Page");
+            }
+            _ => panic!("expected same document result"),
+        }
+    }
+
+    #[test]
+    fn no_id_reply_binds_committed_loader_completed_before_reply() {
+        let nav = NavState::default();
+        let waiter = nav.register_waiter();
+        assert!(nav.commit_main("L-new", "https://a.test/"));
+        assert!(nav.complete_loader("L-new", false, false).is_some());
+        nav.reply_received(waiter, None);
+        match nav.wait_load(waiter, Duration::from_millis(20)).expect("wait") {
+            WaitResult::Loaded { url, .. } => assert_eq!(url, "https://a.test/"),
+            _ => panic!("expected loaded"),
+        }
+    }
+
+    #[test]
+    fn no_id_reply_binds_loader_committed_after_reply_without_start() {
+        let nav = NavState::default();
+        let waiter = nav.register_waiter();
+        nav.reply_received(waiter, None);
+        assert!(nav.commit_main("L-new", "https://a.test/"));
+        assert!(nav.complete_loader("L-new", false, false).is_some());
+        match nav.wait_load(waiter, Duration::from_millis(20)).expect("wait") {
+            WaitResult::Loaded { url, .. } => assert_eq!(url, "https://a.test/"),
+            _ => panic!("expected loaded"),
+        }
+    }
+
+    #[test]
+    fn no_id_reply_closes_binding_against_later_start() {
+        let nav = NavState::default();
+        let waiter = nav.register_waiter();
+        nav.reply_received(waiter, None);
+        nav.started_navigating("L-late", "https://late.test/", true);
+        assert!(nav.commit_main("L-late", "https://late.test/"));
+        assert!(nav.complete_loader("L-late", false, false).is_some());
+        assert!(matches!(
+            nav.wait_load(waiter, Duration::from_millis(10)),
+            Err(e) if e.code() == code::TIMEOUT
+        ));
+    }
+
+    #[test]
+    fn replacement_without_waiter_supersedes_and_keeps_own_completion_url() {
+        let nav = NavState::default();
+        let a = nav.register_waiter();
+        nav.started_navigating("L-a", "https://a.test/", true);
+        assert!(nav.commit_main("L-a", "https://a.test/"));
+        nav.started_navigating("L-b", "https://b.test/", true);
+        assert!(nav.commit_main("L-b", "https://b.test/"));
+        let (url, _) = nav
+            .complete_loader("L-b", false, false)
+            .expect("complete B");
+        assert_eq!(url, "https://b.test/");
+        assert!(matches!(
+            nav.wait_load(a, Duration::from_millis(1)).expect("a"),
+            WaitResult::Superseded
+        ));
+        assert!(nav.complete_loader("L-a", false, false).is_none());
+    }
+
+    #[test]
+    fn released_waiter_loader_ignores_late_commit() {
+        let nav = NavState::default();
+        let old = nav.register_waiter();
+        nav.started_navigating("L-old", "https://old.test/", true);
+        nav.reply_received(old, Some("L-old"));
+        nav.release_waiter(old);
+        let new = nav.register_waiter();
+        nav.started_navigating("L-new", "https://new.test/", true);
+        assert!(!nav.commit_main("L-old", "https://old.test/"));
+        assert!(nav.commit_main("L-new", "https://new.test/"));
+        assert!(nav.complete_loader("L-new", false, false).is_some());
+        match nav.wait_load(new, Duration::from_millis(20)).expect("wait") {
+            WaitResult::Loaded { url, .. } => assert_eq!(url, "https://new.test/"),
+            _ => panic!("expected loaded"),
+        }
+    }
+
+    #[test]
+    fn completion_uses_loader_record_not_global_navigation_state() {
+        let nav = NavState::default();
+        let waiter = nav.register_waiter();
+        nav.started_navigating("L-a", "https://a.test/", true);
+        assert!(nav.commit_main("L-a", "https://a.test/"));
+        nav.record_loader_title("L-a", "Loader A");
+        nav.bump_started("https://other.test/");
+        let (url, title) = nav.complete_loader("L-a", false, false).expect("complete");
+        assert_eq!(url, "https://a.test/");
+        assert_eq!(title, "Loader A");
+        nav.reply_received(waiter, Some("L-a"));
+        match nav.wait_load(waiter, Duration::from_millis(20)).expect("wait") {
+            WaitResult::Loaded { url, title } => {
+                assert_eq!(url, "https://a.test/");
+                assert_eq!(title, "Loader A");
+            }
+            _ => panic!("expected loaded"),
+        }
+    }
+
+    #[test]
+    fn superseded_waiter_retires_before_failure_or_timeout() {
+        let nav = NavState::default();
+        let a = nav.register_waiter();
+        nav.started_navigating("L-a", "https://a.test/", true);
+        assert!(nav.commit_main("L-a", "https://a.test/"));
+        assert!(nav
+            .fail_loader("L-a", "NAVIGATION_FAILED", "net::ERR_FAILED")
+            .is_some());
+        let _b = nav.register_waiter();
+        assert!(matches!(
+            nav.wait_load(a, Duration::from_millis(1)).expect("a"),
+            WaitResult::Superseded
+        ));
+        let c = nav.register_waiter();
+        let d = nav.register_waiter();
+        nav.release_waiter(d);
+        assert!(matches!(
+            nav.wait_load(c, Duration::from_millis(0)),
+            Ok(WaitResult::Superseded)
+        ));
+    }
+
+    #[test]
+    fn loader_table_stays_bounded_with_large_urls_and_subframes() {
+        let nav = NavState::default();
+        let big = format!("data:text/html;base64,{}", "A".repeat(32768));
+        for i in 0..128 {
+            let waiter = nav.register_waiter();
+            let main = format!("L-{i}");
+            let sub = format!("S-{i}");
+            nav.started_navigating(&main, &big, true);
+            nav.started_navigating(&sub, &big, false);
+            assert!(nav.commit_main(&main, &big));
+            assert!(nav.complete_loader(&main, false, false).is_some());
+            match nav.wait_load(waiter, Duration::from_millis(20)).expect("wait") {
+                WaitResult::Loaded { url, .. } => assert_eq!(url, big),
+                _ => panic!("expected loaded"),
+            }
+        }
+        let g = nav.inner.lock().expect("nav");
+        assert!(g.loaders.len() <= MAX_LOADER_HISTORY + 1);
+        assert!(!g.loaders.keys().any(|id| id.starts_with("S-")));
+        let bytes: usize = g
+            .loaders
+            .values()
+            .map(|loader| {
+                loader.url.len()
+                    + loader
+                        .committed_url
+                        .as_ref()
+                        .map_or(0, |url| url.len())
+                    + loader
+                        .finished
+                        .as_ref()
+                        .map_or(0, |(url, title)| url.len() + title.len())
+                    + loader
+                        .failure
+                        .as_ref()
+                        .map_or(0, |(code, message)| code.len() + message.len())
+            })
+            .sum();
+        assert!(bytes <= 4 * big.len());
     }
 }
