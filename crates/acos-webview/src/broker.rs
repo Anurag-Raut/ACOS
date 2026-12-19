@@ -722,47 +722,11 @@ fn handle_eviction_result(
     }
 }
 
-fn spawn_eviction_worker_inner<F, S>(
-    target_id: String,
-    attempts: u32,
-    delay: Duration,
-    close: F,
-    failures: Arc<Mutex<VecDeque<EvictionFailure>>>,
-    spawn: S,
-) -> std::io::Result<std::thread::JoinHandle<()>>
-where
-    F: FnMut(&str) -> Result<()> + Send + 'static,
-    S: FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>>,
-{
-    let worker_target = target_id.clone();
-    let worker_failures = Arc::clone(&failures);
-    let run: Box<dyn FnOnce() + Send> = Box::new(move || {
-        let result = retry_close_target(&worker_target, attempts, delay, close);
-        handle_eviction_result(worker_target, attempts, result, &worker_failures);
-    });
-    match spawn(run) {
-        Ok(handle) => Ok(handle),
-        Err(e) => {
-            record_eviction_failure(&failures, target_id, 0, format!("spawn eviction worker: {e}"));
-            Err(e)
-        }
-    }
-}
-
-fn spawn_eviction_worker<F>(
-    target_id: String,
-    attempts: u32,
-    delay: Duration,
-    close: F,
-    failures: Arc<Mutex<VecDeque<EvictionFailure>>>,
-) -> std::io::Result<std::thread::JoinHandle<()>>
-where
-    F: FnMut(&str) -> Result<()> + Send + 'static,
-{
-    spawn_eviction_worker_inner(target_id, attempts, delay, close, failures, |run| {
-        std::thread::Builder::new().name("wv-evict".into()).spawn(run)
-    })
-}
+type EvictionSpawner = Arc<
+    dyn Fn(Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>>
+        + Send
+        + Sync,
+>;
 
 const MAX_EVICTION_WORKERS: usize = 4;
 
@@ -780,14 +744,23 @@ struct EvictionPoolState {
 }
 
 /// Bounds concurrent eviction workers to 4; overflow jobs wait in a FIFO queue.
-#[derive(Default)]
 struct EvictionPool {
     state: Mutex<EvictionPoolState>,
+    spawner: EvictionSpawner,
 }
 
 impl EvictionPool {
     fn new() -> Arc<Self> {
-        Arc::new(Self::default())
+        Self::with_spawner(Arc::new(|run| {
+            std::thread::Builder::new().name("wv-evict".into()).spawn(run)
+        }))
+    }
+
+    fn with_spawner(spawner: EvictionSpawner) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(EvictionPoolState::default()),
+            spawner,
+        })
     }
 
     fn submit(
@@ -816,37 +789,35 @@ impl EvictionPool {
             };
             let pool = Arc::clone(self);
             let worker_failures = Arc::clone(failures);
-            let spawned = std::thread::Builder::new()
-                .name("wv-evict".into())
-                .spawn(move || {
-                    let mut job = job;
-                    loop {
-                        let EvictionJob {
-                            target_id,
-                            attempts,
-                            delay,
-                            mut close,
-                        } = job;
-                        let result = retry_close_target(&target_id, attempts, delay, |target| {
-                            close(target)
-                        });
-                        handle_eviction_result(target_id, attempts, result, &worker_failures);
-                        let next = {
-                            let mut state = pool.state.lock().expect("eviction pool");
-                            if let Some(next) = state.queue.pop_front() {
-                                Some(next)
-                            } else {
-                                state.active -= 1;
-                                None
-                            }
-                        };
-                        match next {
-                            Some(next) => job = next,
-                            None => return,
+            let run: Box<dyn FnOnce() + Send> = Box::new(move || {
+                let mut job = job;
+                loop {
+                    let EvictionJob {
+                        target_id,
+                        attempts,
+                        delay,
+                        mut close,
+                    } = job;
+                    let result = retry_close_target(&target_id, attempts, delay, |target| {
+                        close(target)
+                    });
+                    handle_eviction_result(target_id, attempts, result, &worker_failures);
+                    let next = {
+                        let mut state = pool.state.lock().expect("eviction pool");
+                        if let Some(next) = state.queue.pop_front() {
+                            Some(next)
+                        } else {
+                            state.active -= 1;
+                            None
                         }
+                    };
+                    match next {
+                        Some(next) => job = next,
+                        None => return,
                     }
-                });
-            if let Err(e) = spawned {
+                }
+            });
+            if let Err(e) = (self.spawner)(run) {
                 self.state.lock().expect("eviction pool").active -= 1;
                 record_eviction_failure(
                     failures,
@@ -1733,16 +1704,28 @@ mod tests {
             .browser
             .is_none());
         let failures = Arc::new(Mutex::new(VecDeque::new()));
+        let pool = EvictionPool::new();
+        let done = Arc::new(AtomicBool::new(false));
         let worker_broker = Arc::clone(&broker);
-        let handle = spawn_eviction_worker(
-            "missing-target".to_string(),
-            3,
-            Duration::ZERO,
-            move |target| worker_broker.close_target_without_spawn(target),
-            Arc::clone(&failures),
-        )
-        .expect("spawn eviction worker");
-        handle.join().expect("eviction worker");
+        let done_worker = Arc::clone(&done);
+        pool.submit(
+            EvictionJob {
+                target_id: "missing-target".to_string(),
+                attempts: 3,
+                delay: Duration::ZERO,
+                close: Box::new(move |target| {
+                    let result = worker_broker.close_target_without_spawn(target);
+                    done_worker.store(true, Ordering::SeqCst);
+                    result
+                }),
+            },
+            &failures,
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !done.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(done.load(Ordering::SeqCst));
         assert_eq!(broker.restarts(), 0);
         assert!(broker.inner.lock().expect("broker").browser.is_none());
         assert!(failures.lock().expect("failures").is_empty());
@@ -1756,24 +1739,29 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let release_rx = Mutex::new(release_rx);
         let calls_thread = Arc::clone(&calls);
+        let pool = EvictionPool::new();
         let started = Instant::now();
-        let handle = spawn_eviction_worker(
-            "t9".to_string(),
-            3,
-            Duration::ZERO,
-            move |_| {
-                calls_thread.fetch_add(1, Ordering::SeqCst);
-                let _ = release_rx.lock().expect("release").recv();
-                Err(Error::proto(code::INTERNAL, "close failed"))
+        pool.submit(
+            EvictionJob {
+                target_id: "t9".to_string(),
+                attempts: 3,
+                delay: Duration::ZERO,
+                close: Box::new(move |_| {
+                    calls_thread.fetch_add(1, Ordering::SeqCst);
+                    let _ = release_rx.lock().expect("release").recv();
+                    Err(Error::proto(code::INTERNAL, "close failed"))
+                }),
             },
-            Arc::clone(&failures),
-        )
-        .expect("spawn eviction worker");
+            &failures,
+        );
         assert!(started.elapsed() < Duration::from_millis(100));
         for _ in 0..3 {
             release_tx.send(()).expect("release worker");
         }
-        handle.join().expect("eviction worker");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while failures.lock().expect("failures").is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         let recorded = failures.lock().expect("failures").clone();
         assert_eq!(recorded.len(), 1);
@@ -1781,23 +1769,65 @@ mod tests {
         assert_eq!(recorded[0].attempts, 3);
         assert!(recorded[0].error.contains("close failed"));
     }
+
     #[test]
     fn eviction_spawn_failure_records_zero_attempts() {
         let failures = Arc::new(Mutex::new(VecDeque::new()));
-        let result = spawn_eviction_worker_inner(
-            "t1".to_string(),
-            3,
-            Duration::ZERO,
-            |_| Ok(()),
-            Arc::clone(&failures),
-            |_| Err(std::io::Error::new(std::io::ErrorKind::Other, "no worker")),
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let spawn_counter = Arc::clone(&spawns);
+        let spawner: EvictionSpawner = Arc::new(move |run| {
+            if spawn_counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "no worker",
+                ));
+            }
+            std::thread::Builder::new()
+                .name("wv-evict-test".into())
+                .spawn(run)
+        });
+        let pool = EvictionPool::with_spawner(spawner);
+        pool.submit(
+            EvictionJob {
+                target_id: "t1".to_string(),
+                attempts: 3,
+                delay: Duration::ZERO,
+                close: Box::new(|_| Ok(())),
+            },
+            &failures,
         );
-        assert!(result.is_err());
         let recorded = failures.lock().expect("failures").clone();
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].target_id, "t1");
         assert_eq!(recorded[0].attempts, 0);
         assert!(recorded[0].error.contains("spawn eviction worker"));
+        let drained = Arc::new(AtomicBool::new(false));
+        let drained_worker = Arc::clone(&drained);
+        pool.submit(
+            EvictionJob {
+                target_id: "t2".to_string(),
+                attempts: 1,
+                delay: Duration::ZERO,
+                close: Box::new(move |_| {
+                    drained_worker.store(true, Ordering::SeqCst);
+                    Ok(())
+                }),
+            },
+            &failures,
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !drained.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(drained.load(Ordering::SeqCst));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pool.state.lock().expect("eviction pool").active != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(pool.state.lock().expect("eviction pool").active, 0);
+        let recorded = failures.lock().expect("failures").clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].target_id, "t1");
     }
 
     #[test]
