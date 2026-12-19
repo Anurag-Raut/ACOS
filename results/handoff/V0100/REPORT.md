@@ -145,3 +145,156 @@ Selected real-ART scenarios (`fidelity=art-reference`):
 | `scenarios/negative/battery-transitions-wrong.yaml` | `fail` (`ASSERTION_FAILED`) | `FAIL(pinned)` |
 | `scenarios/negative/jobs-run-unsatisfied-wrong.yaml` | `fail` (`ASSERTION_FAILED`) | `FAIL(pinned)` |
 | `scenarios/negative/system-battery-off-wrong.yaml` | `fail` (`ASSERTION_FAILED`) | `FAIL(pinned)` |
+
+## D — S4 contract and static FCM evidence (`v0100/s4-contract`)
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/s4-contract` from `origin/release/0.10.0` (`0cc274637`) |
+| S4 defaults | **A / A / A** recorded as the lead's default pending owner confirmation |
+| Files changed | `docs/PLAY_SERVICES_PLAN.md`, `docs/internals/decisions.md`, `docs/explorer/explorer.html`, `results/handoff/V0100/REPORT.md` |
+| Absence suite | `gms-absent` pass: 33 assertions, 17 probes, 1 `info_only` prompt |
+| Negative control | `negative/gms-absent-wrong` `FAIL(pinned)` with `ASSERTION_FAILED` |
+| Unit tests | `gms_absent` 7 passed; 0 failed; 0 ignored |
+| Docs / layout | MCP docs 1 + guide 14 + documentation_args 4, `modules_doc` 2, `check-layout: ok` |
+| Explorer check | JSON valid, 2 scripts, `node --check` ok, 166 `repo_refs` all exist |
+| Code change | None (docs only) |
+
+### S4 decisions
+
+Recorded as working defaults in `docs/internals/decisions.md` (ADR-0029 amendment) and
+`docs/PLAY_SERVICES_PLAN.md` section 4. They are the lead's default pending owner
+confirmation.
+
+| Decision | Default | Meaning |
+|---|---|---|
+| Signature spoof | **A** | Never spoof Google's signature. `isGooglePlayServicesAvailable` stays `9`; `spoofed_signature: false`. |
+| Module shape | **A** | One optional `gms` module (`off` default) with `fcm` config. |
+| Fused location | **A** | Apps' `LocationManager` fallback plus the existing `location` module; no microG (S7 excluded from v0.10.0). |
+
+The FCM `gms` module is in v0.10.0 scope for scripted token and data-only push tests,
+labelled `gms:scripted(fcm)`. No signature spoof, FIS synthesis, Play Integrity,
+SafetyNet, Billing, Store, Review, Asset Delivery or availability simulation is in scope.
+
+### S5a static contract (verified static from real FCM 25.0.1, cloud-messaging 17.2.0, Installations 19.0.0)
+
+No dynamic run produced these claims. The static trace is final for S5a; the real SDK
+receive claim is reserved for an observed S6 callback. Use the framework probe for the
+scripted exchange.
+
+- **Package and permission gates:** `Metadata.getIidImplementation` calls
+  `PackageManager.checkPermission("com.google.android.c2dm.permission.SEND", "com.google.android.gms")`.
+  Result `-1` logs `Google Play services missing or without correct permission.` and
+  returns implementation `0`. On SDK < O it checks
+  `queryIntentServices(Intent("com.google.android.c2dm.intent.REGISTER").setPackage("com.google.android.gms"), 0)`
+  non-empty -> implementation `1`, else
+  `queryBroadcastReceivers(Intent("com.google.iid.TOKEN_REQUEST").setPackage("com.google.android.gms"), 0)`
+  non-empty -> implementation `2`; the fallback is `2` on O+ and `1` below O.
+  `Metadata.getGmsVersionCode` reads `getPackageInfo("com.google.android.gms", 0).versionCode`;
+  a missing package logs `Failed to find package` and returns `0`.
+- **Version gates:** `versionCode < 12,000,000` takes the legacy path; with no
+  implementation it returns `MISSING_INSTANCEID_SERVICE`. `versionCode >= 12,000,000`
+  uses the Messenger path `zzv.zzd(1, bundle)`. `what=3` applies only at
+  `versionCode >= 233,700,000`; `what=4` and `what=5` only at `>= 241,100,000`. A
+  `versionCode` in `12000000..233699999` avoids them; the design chooses `230000000`
+  (`versionName 23.0.0`).
+- **Modern bind and request shape:** bind
+  `Intent("com.google.android.c2dm.intent.REGISTER").setPackage("com.google.android.gms")`
+  with flags `1`; bind timeout 30 s and per-request timeout 30 s. The Binder descriptor
+  must be `android.os.IMessenger` or `com.google.android.gms.iid.IMessengerCompat`.
+  Request `Message`: `what = 1`, `arg1 = requestId`, `replyTo = client Messenger`, data
+  Bundle `{oneWay: false, pkg: <caller package>, data: <request Bundle>}`. The request
+  Bundle carries `scope`, `sender`, `subtype`, `gmp_app_id`, `gmsv`, `osv`, `app_ver`,
+  `app_ver_name`, `firebase-app-name-hash`, optional `Goog-Firebase-Installations-Auth`,
+  `appid`, `cliv = fcm-25.0.1`, and optional client log extras; delete adds `delete = 1`;
+  subscribe adds `gcm.topic = /topics/<topic>` with `scope = /topics/<topic>`; unsubscribe
+  adds `delete = 1`.
+- **Modern reply shape:** reply to `replyTo` with the same `arg1` and a nested Bundle at
+  key `data`. Top-level keys inside `data`: `registration_id` -> token, `unregistered`,
+  `error == "RST"` -> `INSTANCE_ID_RESET`, other non-empty `error` -> `IOException(error)`.
+  Missing or unknown reply -> `SERVICE_NOT_AVAILABLE`. A one-way ack (`what = 2`) uses the
+  same `arg1` with top-level `ack = true` (never nested under `data`); it carries
+  `google.message_id`, optional `google.product_id` and `supports_message_handled = true`.
+  A top-level `unsupported = true` yields `Not supported by GmsCore`.
+- **Legacy path (`versionCode < 12,000,000` or fallback):** action
+  `com.google.iid.TOKEN_REQUEST` when implementation is `2`, else
+  `com.google.android.c2dm.intent.REGISTER`, package `com.google.android.gms`. Extras:
+  request extras, `google.messenger = client Messenger`, `app = PendingIntent`, `kid = "|ID|" + id + "|"`.
+  Implementation `2` uses `sendBroadcast`, otherwise `startService`. Reply `Message.obj`
+  is an `Intent` with action `com.google.android.c2dm.intent.REGISTRATION`; token or
+  `unregistered` must match `\|ID\|([^|]+)\|:?+(.*)`.
+- **Push delivery shape:** the app manifest requires `FirebaseInstanceIdReceiver` exported
+  with `android:permission="com.google.android.c2dm.permission.SEND"` and filter action
+  `com.google.android.c2dm.intent.RECEIVE`, plus `FirebaseMessagingService` with filter
+  action `com.google.firebase.MESSAGING_EVENT`. A broadcaster must hold SEND. Delivery
+  sends the RECEIVE broadcast with message extras; the receiver builds a `CloudMessage`,
+  schedules the `what = 2` ack when `google.message_id` is non-empty (waits up to 1 s),
+  returns 500 on null extras or failure. `gcm.rawData64` is Base64-decoded to `rawData`.
+  On O+ with targetSdk >= 26 and no `FLAG_ACTIVITY_NEW_TASK`, the processor binds the app
+  service with action `com.google.firebase.MESSAGING_EVENT`, package app, flags `65`
+  (`0x41`), 20 s timeout; `WithinAppServiceBinder.send` requires
+  `Binder.getCallingUid() == Process.myUid()`, else `SecurityException`. Otherwise
+  `ServiceStarter.startMessagingService` starts the service. Data-only messages always
+  call `FirebaseMessagingService.onMessageReceived`. Notification messages
+  (`gcm.n.e == "1"` or `gcm.notification.e == "1"`) post a notification and skip
+  `onMessageReceived` when handled or foreground; `gcm.n.noui == "1"` suppresses both.
+  `NEW_TOKEN` broadcasts call `onNewToken(token)`.
+- **Trust model and never-fake boundary:** the FCM token and cloud-messaging transport
+  perform no signature, certificate or caller-UID check on the gms package or replies.
+  They check SEND permission, package presence and `versionCode`, intent resolution,
+  Binder descriptor, and message shape/ID. Play services availability separately checks
+  `com.android.vending` and `com.google.android.gms` signatures through
+  `GoogleSignatureVerifier` and returns `9` (`SERVICE_INVALID`) on missing or invalid
+  signatures. Preserve the observed absent result `9` as a control; ACOS does not
+  synthesize it. Never synthesize FIS auth tokens/FID/appid, seed FIS state, redirect
+  Google endpoints, change TLS trust, or count a cached token as evidence. Fresh FIS state
+  creates a random FID and performs HTTPS `POST https://firebaseinstallations.googleapis.com/v1/projects/<project>/installations`
+  (10 s connect/read) then `authTokens:generate`; a missing `appid` blocks `getToken()`;
+  a cache hit skips REGISTER.
+
+### Bind gap and pending delivery work
+
+- **Historic bind observation vs existing fix:** the old same-package callback failure
+  predates `host_service_hook` resolving `manifest.find_service(&intent)`. On this base
+  the fix is present: `host_service_hook` resolves via `manifest.find_service`, records
+  the connection through `HostServices::bind`, and delivers `IServiceConnection.connected`
+  from `publish_service`/`connected_delivery_for`, with `scenarios/same-package-bind.yaml`
+  and its negative twin as controls. Do not re-fix or duplicate this logic.
+- **Synthetic host-owned bind is pending until the v0.10.0 FCM evidence:** a synthetic
+  `com.google.android.gms` package has no Guest App Process. The current AMS and host
+  spawn paths request a process and push a placeholder bind. The planned host-owned bind
+  path is correct only for the attached module's exact resolved component. It rejects a
+  success sentinel and accepts only after validating the connection and live node and
+  recording the callback. It skips both AMS and host spawn paths, placeholder binds,
+  guest lifecycle transactions and dummy service tokens, reuses the existing connection
+  ledger and asynchronous `IServiceConnection.connected` encoding, preserves guest
+  service and process behavior for other components, and never selects the path for a
+  same-name installed APK.
+- **Protected broadcast delivery is pending until the v0.10.0 FCM evidence (G4):** at
+  the design base `host.rs:3025,4243`, `atms.rs:3074` and `ams.rs:3651` lose sender
+  identity (manifest wire writes UID `0` and the destination package; receiver permission
+  and export checks are missing). The plan's P1a/P1b/G3/G4 work enforces policy once
+  before queueing with the existing resolver and queue, preserves the wire contract, and
+  uses `INVALID_UID` (`-1`) and null on manifest delivery unless the platform explicitly
+  shares identity; never force sharing for FCM. Dynamic `performReceive` keeps
+  `sendingUser = 0` with no wire-format change.
+
+### Verification
+
+| Command | Result |
+|---|---|
+| `release_guard cargo test -p acos-services --test gms_absent` | `7 passed; 0 failed; 0 ignored` |
+| `release_build` | Release build succeeded |
+| `ACOS_APP_ONLY=gms-probe release_guard tools/build/build-apps.sh` | Built `fixtures/build/apps/gms-probe.apk` (29,140 bytes) |
+| `release_scenarios 'scenario:gms-absent,scenario:negative/gms-absent-wrong'` | `total=2 passed=1 pinned_failed=1 failed=0 skipped=0 false_pass=0 expectation_mismatch=0`; positive `pass` with 33 assertions, 17 probes, 1 `info_only` prompt; negative `FAIL(pinned)` `ASSERTION_FAILED` |
+| `release_guard cargo test -p acos-mcp --test docs --test guide --test documentation_args` | `1 + 14 + 4 = 19 passed; 0 failed` |
+| `release_guard cargo test -p acos-services --test modules_doc` | `2 passed; 0 failed` |
+| `tools/verify/check-layout.sh` | `check-layout: ok` |
+| Explorer validation | JSON parsed; no literal `</script>` in `app-data`; `node --check` ok; 166 `repo_refs` all exist on disk |
+
+Positive verdict `gms_probed`: total `17` (packages `com.google.android.gms` x13,
+`com.android.vending` x2, `com.google.android.gsf` x2; actions
+`com.google.android.c2dm.intent.REGISTER` x4,
+`com.google.android.gms.common.internal.service.START` x1,
+`com.google.iid.TOKEN_REQUEST` x1), `answered: absent`, one `info_only` capability prompt
+with trigger `gms_probed`.

@@ -1,7 +1,14 @@
 # Google Play Services / Firebase compatibility plan
 
 Status: slices S1a-S3 (option (a), honest-absent plus diagnostics) are implemented on
-`feat/gms-absent`; S4 onward is still spec only (results: `results/handoff/GMS-ABSENT/REPORT.md`).
+`release/0.10.0` (results: `results/handoff/GMS-ABSENT/REPORT.md`). S4 working defaults
+are **A / A / A** (lead defaults pending owner confirmation): never spoof Google's
+signature; one optional `gms` module with `fcm` config; fused location via the apps'
+`LocationManager` fallback plus the existing `location` module, no microG. The FCM
+`gms` module is in v0.10.0 scope for scripted token and data-only push tests; protected
+broadcast delivery and synthetic host-owned binds are pending until the v0.10.0 FCM
+evidence (results: `results/handoff/V0100/REPORT.md`). S7 microG is deferred and
+excluded from v0.10.0.
 Roadmap item: Tier 2 #5 (`docs/ROADMAP.md`).
 Measured 2026-12-01 on `origin/main` f33c86aae, real ART (`acos verify --engine art`).
 
@@ -195,15 +202,22 @@ and richer sign-in. Reasons:
 Build (a) then (b)-FCM; spike (c). Order by value: S1 and S2 first, they also unblock
 Custom Tabs, TTS and Billing-style "optional service" flows.
 
-Open decisions (need the owner, options and recommendation):
+S4 working defaults (lead defaults pending owner confirmation): **A / A / A**.
+Decision 1 default A: never spoof Google's signature; `isGooglePlayServicesAvailable`
+stays `9`. Decision 2 default A: one optional `gms` module with `fcm` config.
+Decision 3 default A: fused location uses the apps' `LocationManager` fallback plus the
+existing `location` module; microG is excluded from v0.10.0. The FCM `gms` module is in
+v0.10.0 scope for scripted token and data-only push tests.
+
+Decisions (options; working default marked first):
 
 1. **Spoof Google's signature in PMS, opt-in.** A) never (availability stays `9`,
-   microG not usable); B) only in `scripted`/microG with a verdict label (recommended
-   if the spike passes); C) default on (rejected: fake success).
-2. **Module name and shape.** A) one `gms` module with `fcm` sub-config (recommended,
-   one attach, one doc row); B) separate `gms.fcm`, `gms.location` modules.
+   microG not usable) — **default**; B) only in `scripted`/microG with a verdict
+   label; C) default on (rejected: fake success).
+2. **Module name and shape.** A) one `gms` module with `fcm` sub-config (one attach,
+   one doc row) — **default**; B) separate `gms.fcm`, `gms.location` modules.
 3. **Where fused location comes from.** A) leave to apps' `LocationManager` fallback
-   plus `location` module (recommended now); B) microG after the spike.
+   plus `location` module — **default**; B) microG after the spike (not in v0.10.0).
 
 ## 5. What cannot work, stated honestly
 
@@ -301,16 +315,19 @@ AGENTS (`cargo test -p acos-mcp --test docs --test guide --test documentation_ar
 | S1c | PMS: `signingInfo` for `GET_SIGNING_CERTIFICATES` from the APK signing block | `pms.rs`, `acos-apk` | probe `signingInfo` non-null; `checkSignatures` consistent |
 | S2 | Fixture `gms-probe` + scenarios `gms-absent` and `negative/gms-absent-wrong`; add to `build-apps.sh` | `fixtures/apps/gms-probe`, `scenarios/` | both scenarios give the expected pass/fail |
 | S3 | Diagnostics: `gms_probed` counter and info prompt for GMS/vending/gsf package or action probes; verdict note; docs | `pms.rs`, `ams.rs`, `capability_prompts.rs`, `docs/AGENT_GUIDE.md` | prompt visible in `acos_status`; MCP docs tests green |
-| S4 | Owner decisions in section 4 recorded as an ADR line in `docs/internals/decisions.md` | docs | decisions merged before S5 |
-| S5a | Spike: trace exactly what the real firebase-messaging 25 + cloud-messaging 17.2 emit when a synthetic gms package exists (intents, Messenger replies); write to `results/handoff/GMS5A/REPORT.md` | probe, notes only | exact request/reply contract documented |
+| S4 | Owner decisions in section 4 recorded as ADR working defaults A/A/A in `docs/internals/decisions.md` (lead defaults pending owner confirmation) | docs | done (v0.10.0) |
+| S5a | Static trace of what real firebase-messaging 25 + cloud-messaging 17.2 expect when a synthetic gms package exists (version gates, intents, Messenger replies); recorded in `results/handoff/V0100/REPORT.md` section D | notes only | contract documented (static) |
 | S5b | Module `gms` skeleton: profiles `off`/`stub`/`scripted`, synthetic gms package with SEND permission, `status`; `modules_doc` regenerated; detach removes everything | `modules/gms.rs`, `module.rs`, `docs/MODULES.md` | conformance kit green; `off` unchanged |
 | S5c | FCM token: serve the token request, `set_token` | `modules/gms.rs` | scenario token line passes |
 | S5d | FCM push: `push` op delivers RECEIVE to the app's receiver; scenarios `gms-fcm-scripted`, negatives | `modules/gms.rs`, `scenarios/` | positive pass, both negatives fail |
 | S6 | Local real-library oracle run recorded (gms-libs-probe against the module) | `results/handoff/GMS6/REPORT.md` | token + `onMessageReceived` observed |
-| S7a | microG spike: install via `--extra-apk`, find what fails (no spoof) | notes | report lists failures |
-| S7b | microG spike: opt-in spoof flag and fused location handoff; measure RAM/boot | notes | go/no-go numbers |
+| S7a | microG spike: install via `--extra-apk`, find what fails (no spoof); deferred, not in v0.10.0 | notes | not scheduled |
+| S7b | microG spike: opt-in spoof flag and fused location handoff; measure RAM/boot; deferred, not in v0.10.0 | notes | not scheduled |
 
 Dependencies: S2 needs S1a/S1b; S3 needs S2; S5x need S4; S7 needs S1c.
+v0.10.0 scope: the FCM `gms` module (S5b-S5d, delivered as the G1-G4 slices) is in
+scope; protected broadcast delivery and synthetic host-owned binds remain pending until
+the G4 evidence. S6 is a local real-library oracle only; S7 microG is excluded.
 
 S1a-S3 as built: `ManifestDb::find_service`/`matching_services`/`matching_receivers` (a
 filter without `CATEGORY_DEFAULT` now resolves for a service, an intent with no action,
