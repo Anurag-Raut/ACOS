@@ -40,7 +40,8 @@ steps:
       selector: {id: status}
       text: {contains: "net::ERR_ACCESS_DENIED"}
       timeout_ms: 20000
+  # Stock WebView calls onReceivedError then onPageFinished with the failing URL, never chrome-error.
   - assert_text:
       selector: {id: status}
-      text: {contains: "file page finished chrome-error://chromewebdata/"}
+      text: {contains: "file page finished file://"}
       timeout_ms: 20000

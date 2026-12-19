@@ -550,6 +550,11 @@ public final class WebViewChromiumCore {
                 && "NO_VIEW".equals(((AcosWebViewTransport.TransportException) e).code);
     }
 
+    private static boolean isNavigationAborted(Exception e) {
+        return e instanceof AcosWebViewTransport.TransportException
+                && "NAVIGATION_ABORTED".equals(((AcosWebViewTransport.TransportException) e).code);
+    }
+
     private void resetCancelledAdoption() {
         mCreated = false;
         mAdoptTargetId = null;
@@ -999,9 +1004,19 @@ public final class WebViewChromiumCore {
                     mTransport.call("view.loadUrl", params);
                     Log.i(TAG, "view.loadUrl done view=" + mView);
                 } catch (Exception e) {
-                    Log.w(TAG, "view.loadUrl failed: " + e);
-                    if (seq == mLoadSeq.get() && mClient != null) {
-                        mUi.post(() -> mClient.onReceivedError(mWebView, -2, e.toString(), url));
+                    if (isNavigationAborted(e)) {
+                        Log.i(TAG, "view.loadUrl aborted view=" + mView);
+                    } else {
+                        Log.w(TAG, "view.loadUrl failed: " + e);
+                        if (seq == mLoadSeq.get() && mClient != null) {
+                            final WebViewClient failedClient = mClient;
+                            final String failedUrl = url;
+                            final String message = e.toString();
+                            mUi.post(() -> {
+                                failedClient.onReceivedError(mWebView, -2, message, failedUrl);
+                                failedClient.onPageFinished(mWebView, failedUrl);
+                            });
+                        }
                     }
                 }
             }
@@ -1039,7 +1054,11 @@ public final class WebViewChromiumCore {
                             mUrl = result.optString("url", mUrl);
                         }
                     } catch (Exception e) {
-                        Log.w(TAG, "view.loadData failed: " + e);
+                        if (isNavigationAborted(e)) {
+                            Log.i(TAG, "view.loadData aborted view=" + mView);
+                        } else {
+                            Log.w(TAG, "view.loadData failed: " + e);
+                        }
                     }
                 }
             }, "acos-webview-loaddata");
@@ -1084,7 +1103,11 @@ public final class WebViewChromiumCore {
                             mUrl = result.optString("url", mUrl);
                         }
                     } catch (Exception e) {
-                        Log.w(TAG, "view.loadData failed: " + e);
+                        if (isNavigationAborted(e)) {
+                            Log.i(TAG, "view.loadData aborted view=" + mView);
+                        } else {
+                            Log.w(TAG, "view.loadData failed: " + e);
+                        }
                     }
                 }
             }, "acos-webview-loaddata");
@@ -2595,7 +2618,10 @@ public final class WebViewChromiumCore {
                     final String message = event.optString("message", "navigation failed");
                     final WebViewClient client = mClient;
                     if (client != null) {
-                        mUi.post(() -> client.onReceivedError(mWebView, -2, message, url));
+                        mUi.post(() -> {
+                            client.onReceivedError(mWebView, -2, message, url);
+                            client.onPageFinished(mWebView, url);
+                        });
                     }
                     break;
                 }
