@@ -1903,6 +1903,35 @@ pub struct ProcessSpawnRequest {
     pub reason: String,
 }
 
+/// The authenticated sender of one broadcast.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BroadcastSender {
+    /// The calling uid.
+    pub uid: u32,
+    /// The validated calling package, or the empty string when unknown.
+    pub package: String,
+}
+
+impl BroadcastSender {
+    /// The identity of a host or system broadcast.
+    #[must_use]
+    pub fn system() -> Self {
+        Self {
+            uid: crate::permissions::SYSTEM_UID,
+            package: "android".to_string(),
+        }
+    }
+}
+
+/// One stored sticky broadcast and its original sender.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StickyBroadcast {
+    /// The stored sticky intent.
+    pub intent: IntentFacts,
+    /// The sender that wrote the sticky record.
+    pub sender: BroadcastSender,
+}
+
 /// A broadcast the runtime must deliver to an `IIntentReceiver`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingReceiver {
@@ -1910,6 +1939,8 @@ pub struct PendingReceiver {
     pub receiver: u64,
     /// The broadcast intent.
     pub intent: IntentFacts,
+    /// The authenticated broadcast sender.
+    pub sender: BroadcastSender,
     /// Ordered-broadcast result code.
     pub result_code: i32,
     /// Ordered-broadcast result data.
@@ -1945,7 +1976,7 @@ impl PendingReceiver {
         data.write_int32(0); // extras: writeTypedObject(null)
         data.write_int32(i32::from(self.ordered));
         data.write_int32(i32::from(self.initial_sticky));
-        data.write_int32(0); // sendingUser (Process.SYSTEM_UID)
+        data.write_int32(0); // sendingUser is user id 0; performReceive carries no sender fields
         Ok(crate::host::PendingDelivery {
             target: acos_parcel::BinderId(self.receiver),
             interface: "android.content.IIntentReceiver".to_string(),
@@ -1977,8 +2008,10 @@ pub struct PendingManifestReceiver {
     pub class: String,
     /// The broadcast intent (the host sets the component on a copy).
     pub intent: IntentFacts,
-    /// `BroadcastReceiver.getSentFromPackage()`'s answer.
-    pub sending_package: String,
+    /// The authenticated broadcast sender.
+    pub sender: BroadcastSender,
+    /// Whether manifest delivery may disclose the sender identity.
+    pub share_identity: bool,
 }
 
 /// The AMS state machine.
@@ -1994,7 +2027,7 @@ pub struct AmsState {
     pub services: BTreeMap<String, ServiceRecord>,
     /// Dynamically registered receivers.
     pub receivers: Vec<ReceiverRecord>,
-    pub sticky_broadcasts: BTreeMap<Option<String>, Vec<IntentFacts>>,
+    pub sticky_broadcasts: BTreeMap<Option<String>, Vec<StickyBroadcast>>,
     /// Published providers, keyed by authority.
     pub providers: BTreeMap<String, ProviderRecord>,
     /// Pending launches for the runtime to materialise.
@@ -2073,6 +2106,109 @@ impl AmsState {
             runtime_permissions: None,
             ..Self::default()
         }
+    }
+
+    fn package_for_uid(&self, uid: u32) -> Option<String> {
+        if let Some(store) = self.runtime_permissions.as_ref() {
+            let store = store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let signed = i32::try_from(uid).ok();
+            if signed.is_some_and(|owner| {
+                store
+                    .uid_grants
+                    .iter()
+                    .any(|(entry_uid, _, _)| *entry_uid == owner)
+            }) {
+                return store.package_for_uid(uid);
+            }
+        }
+        let mut packages = BTreeSet::new();
+        for record in &self.manifests.packages {
+            if u32::try_from(record.uid).ok() == Some(uid) {
+                packages.insert(record.package.clone());
+            }
+        }
+        if packages.len() == 1 {
+            packages.into_iter().next()
+        } else {
+            None
+        }
+    }
+
+    fn sender_for_uid(&self, uid: u32) -> BroadcastSender {
+        if caller_is_system(uid) {
+            return BroadcastSender::system();
+        }
+        BroadcastSender {
+            uid,
+            package: self.package_for_uid(uid).unwrap_or_default(),
+        }
+    }
+
+    fn package_matches_uid(&self, package: &str, uid: u32) -> bool {
+        let target_app_id = uid % 100_000;
+        if let Some(store) = self.runtime_permissions.as_ref() {
+            let store = store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if store
+                .uid_grants
+                .iter()
+                .any(|(_, name, _)| name == package)
+            {
+                return store
+                    .uid_for_package(package)
+                    .is_some_and(|mapped| mapped % 100_000 == target_app_id);
+            }
+        }
+        let mut uids = BTreeSet::new();
+        for record in &self.manifests.packages {
+            if record.package == package {
+                match u32::try_from(record.uid) {
+                    Ok(mapped) => {
+                        uids.insert(mapped);
+                    }
+                    Err(_) => return false,
+                }
+            }
+        }
+        uids.len() == 1
+            && uids
+                .iter()
+                .next()
+                .is_some_and(|mapped| mapped % 100_000 == target_app_id)
+    }
+
+    fn sender_for_pending_intent_creator(
+        &self,
+        uid: u32,
+        package: &str,
+    ) -> Result<BroadcastSender> {
+        if caller_is_system(uid) {
+            return Ok(BroadcastSender::system());
+        }
+        let app_id = uid % 100_000;
+        if (99_000..100_000).contains(&app_id) {
+            return Err(ServiceError::Android {
+                code: crate::exception::EX_SECURITY,
+                message: format!(
+                    "Permission Denial: isolated uid {uid} cannot create a PendingIntent"
+                ),
+            });
+        }
+        if package.is_empty() || !self.package_matches_uid(package, uid) {
+            return Err(ServiceError::Android {
+                code: crate::exception::EX_SECURITY,
+                message: format!(
+                    "Permission Denial: package {package} does not belong to uid {uid}"
+                ),
+            });
+        }
+        Ok(BroadcastSender {
+            uid,
+            package: package.to_string(),
+        })
     }
 
     /// Start (or reuse) an activity and queue the launch transaction.
@@ -3223,7 +3359,7 @@ impl AmsState {
                     .start_activity_from_host(&intent, 0, 0, record.request_code)
                     .map_err(|e| e.to_string()),
                 crate::pending_intent::TYPE_BROADCAST => self
-                    .broadcast(&intent, 0, code, None)
+                    .broadcast(&intent, 0, code, None, &record.sender)
                     .map_err(|e| e.to_string()),
                 crate::pending_intent::TYPE_SERVICE
                 | crate::pending_intent::TYPE_FOREGROUND_SERVICE => self
@@ -3542,14 +3678,26 @@ impl AmsState {
     }
 
     pub fn set_sticky_broadcast(&mut self, intent: IntentFacts) {
+        self.set_sticky_broadcast_with_sender(intent, BroadcastSender::system());
+    }
+
+    pub fn set_sticky_broadcast_with_sender(
+        &mut self,
+        intent: IntentFacts,
+        sender: BroadcastSender,
+    ) {
         let bucket = self
             .sticky_broadcasts
             .entry(intent.action.clone())
             .or_default();
-        if let Some(existing) = bucket.iter_mut().find(|item| intent_filter_equals(item, &intent)) {
-            *existing = intent;
+        let record = StickyBroadcast { intent, sender };
+        if let Some(existing) = bucket
+            .iter_mut()
+            .find(|item| intent_filter_equals(&item.intent, &record.intent))
+        {
+            *existing = record;
         } else {
-            bucket.push(intent);
+            bucket.push(record);
         }
     }
 
@@ -3562,7 +3710,7 @@ impl AmsState {
             return false;
         };
         let before = bucket.len();
-        bucket.retain(|item| !intent_filter_equals(item, intent));
+        bucket.retain(|item| !intent_filter_equals(&item.intent, intent));
         let removed = bucket.len() != before;
         if bucket.is_empty() {
             self.sticky_broadcasts.remove(&intent.action);
@@ -3571,13 +3719,16 @@ impl AmsState {
     }
 
     #[must_use]
-    pub fn matching_sticky_broadcasts(&self, filter: &ReceiverFilter) -> Vec<IntentFacts> {
+    pub fn matching_sticky_broadcast_records(
+        &self,
+        filter: &ReceiverFilter,
+    ) -> Vec<StickyBroadcast> {
         let mut matched = Vec::new();
         if filter.actions.is_empty() {
             if let Some(bucket) = self.sticky_broadcasts.get(&None) {
-                for intent in bucket {
-                    if filter.matches(intent) {
-                        matched.push(intent.clone());
+                for record in bucket {
+                    if filter.matches(&record.intent) {
+                        matched.push(record.clone());
                     }
                 }
             }
@@ -3589,14 +3740,22 @@ impl AmsState {
                 continue;
             }
             if let Some(bucket) = self.sticky_broadcasts.get(&Some(action.clone())) {
-                for intent in bucket {
-                    if filter.matches(intent) {
-                        matched.push(intent.clone());
+                for record in bucket {
+                    if filter.matches(&record.intent) {
+                        matched.push(record.clone());
                     }
                 }
             }
         }
         matched
+    }
+
+    #[must_use]
+    pub fn matching_sticky_broadcasts(&self, filter: &ReceiverFilter) -> Vec<IntentFacts> {
+        self.matching_sticky_broadcast_records(filter)
+            .into_iter()
+            .map(|record| record.intent)
+            .collect()
     }
 
     #[must_use]
@@ -3614,7 +3773,7 @@ impl AmsState {
     }
 
     pub fn broadcast_to_receivers(&mut self, intent: &IntentFacts) -> Result<i32> {
-        self.broadcast(intent, 0, 0, None)
+        self.broadcast(intent, 0, 0, None, &BroadcastSender::system())
     }
 
     /// `unregisterReceiver`: drop a dynamic receiver.
@@ -3654,7 +3813,29 @@ impl AmsState {
         result_to: u64,
         result_code: i32,
         result_data: Option<String>,
+        sender: &BroadcastSender,
     ) -> Result<i32> {
+        self.broadcast_with_options(
+            intent,
+            result_to,
+            result_code,
+            result_data,
+            sender,
+            false,
+        )
+    }
+
+    /// [`Self::broadcast`] with the broadcast's explicit sender-sharing choice.
+    pub fn broadcast_with_options(
+        &mut self,
+        intent: &IntentFacts,
+        result_to: u64,
+        result_code: i32,
+        result_data: Option<String>,
+        sender: &BroadcastSender,
+        share_identity: bool,
+    ) -> Result<i32> {
+        enforce_protected_broadcast(intent, sender)?;
         if result_to != 0 {
             return Err(ordered_broadcast_unsupported());
         }
@@ -3678,7 +3859,8 @@ impl AmsState {
                     package: component.package.clone(),
                     class: component.class.clone(),
                     intent: intent.clone(),
-                    sending_package: intent.package.clone().unwrap_or_default(),
+                    sender: sender.clone(),
+                    share_identity,
                 });
                 matched += 1;
             }
@@ -3701,6 +3883,7 @@ impl AmsState {
             self.pending_receivers.push(PendingReceiver {
                 receiver,
                 intent: intent.clone(),
+                sender: sender.clone(),
                 result_code,
                 result_data: result_data.clone(),
                 ordered: false,
@@ -3736,7 +3919,7 @@ impl AmsState {
         }
         if clock_changed {
             let intent = crate::alarm_manager::next_alarm_clock_intent();
-            let _ = self.broadcast(&intent, 0, 0, None);
+            let _ = self.broadcast(&intent, 0, 0, None, &BroadcastSender::system());
         }
     }
 
@@ -3893,6 +4076,9 @@ pub fn dispatch(
 /// Dispatch an `IActivityManager`/`IActivityTaskManager` transaction with an
 /// explicit `caller_tag` (used by `AtmsService::call` so cross-process calls
 /// into tag 0 record the caller rather than pretending tag 0 asked itself).
+pub const BROADCAST_OPTION_FLAGS: &str = "android:broadcast.flags";
+pub const BROADCAST_FLAG_SHARE_IDENTITY: i32 = 1 << 4;
+
 const PROTECTED_BROADCAST_ACTIONS: &[&str] = &[
     "android.intent.action.BATTERY_CHANGED",
     "android.intent.action.BATTERY_LOW",
@@ -3909,22 +4095,29 @@ fn caller_is_system(uid: u32) -> bool {
     uid == 0 || uid == crate::permissions::SYSTEM_UID
 }
 
-fn enforce_protected_broadcast(intent: &IntentFacts) -> Result<()> {
+fn broadcast_shares_identity(options: Option<&Bundle>) -> bool {
+    options
+        .and_then(|bundle| bundle.get(BROADCAST_OPTION_FLAGS))
+        .and_then(Value::as_int)
+        .is_some_and(|flags| flags & BROADCAST_FLAG_SHARE_IDENTITY != 0)
+}
+
+fn enforce_protected_broadcast(intent: &IntentFacts, sender: &BroadcastSender) -> Result<()> {
     let Some(action) = intent.action.as_deref() else {
         return Ok(());
     };
     if !PROTECTED_BROADCAST_ACTIONS.contains(&action) {
         return Ok(());
     }
-    let uid = acos_parcel::calling_uid();
-    if caller_is_system(uid) {
+    if caller_is_system(sender.uid) {
         return Ok(());
     }
     Err(ServiceError::Android {
         code: crate::exception::EX_SECURITY,
         message: format!(
-            "Permission Denial: not allowed to send broadcast {action} from pid={}, uid={uid}",
-            acos_parcel::calling_pid()
+            "Permission Denial: not allowed to send broadcast {action} from pid={}, uid={}",
+            acos_parcel::calling_pid(),
+            sender.uid
         ),
     })
 }
@@ -4123,17 +4316,18 @@ pub fn dispatch_with_caller(
                 .unwrap_or(0);
             let filter = receiver_filter_from_parcelable(value(filter_index).and_then(Value::as_parcelable));
             let flags = value(filter_index + 3).and_then(Value::as_int).unwrap_or(0);
-            let stickies = state.matching_sticky_broadcasts(&filter);
+            let stickies = state.matching_sticky_broadcast_records(&filter);
             let reply_intent = stickies
                 .first()
-                .map(IntentFacts::to_parcelable)
+                .map(|sticky| sticky.intent.to_parcelable())
                 .unwrap_or(Parcelable::Null);
             if receiver != 0 {
                 state.register_receiver_with_filter(receiver, "", filter, flags);
                 for sticky in stickies {
                     state.pending_receivers.push(PendingReceiver {
                         receiver,
-                        intent: sticky,
+                        intent: sticky.intent,
+                        sender: sticky.sender,
                         result_code: 0,
                         result_data: None,
                         ordered: false,
@@ -4168,19 +4362,31 @@ pub fn dispatch_with_caller(
                 .and_then(Value::as_str)
                 .map(str::to_string);
             let sticky = matches!(value(sticky_index), Some(Value::Bool(true)));
-            enforce_protected_broadcast(&intent)?;
+            let share_identity = broadcast_shares_identity(
+                value(sticky_index - 2).and_then(Value::as_bundle),
+            );
+            let sender = state.sender_for_uid(acos_parcel::calling_uid());
+            enforce_protected_broadcast(&intent, &sender)?;
             if sticky {
                 if result_to != 0 {
                     return Err(ordered_broadcast_unsupported());
                 }
-                state.set_sticky_broadcast(intent.clone());
+                state.set_sticky_broadcast_with_sender(intent.clone(), sender.clone());
             }
-            let count = state.broadcast(&intent, result_to, result_code, result_data)?;
+            let count = state.broadcast_with_options(
+                &intent,
+                result_to,
+                result_code,
+                result_data,
+                &sender,
+                share_identity,
+            )?;
             vec![Value::Int(count)]
         }
         "unbroadcastIntent" => {
             let intent = intent(1)?;
-            enforce_protected_broadcast(&intent)?;
+            let sender = state.sender_for_uid(acos_parcel::calling_uid());
+            enforce_protected_broadcast(&intent, &sender)?;
             state.remove_sticky_broadcast_intent(&intent);
             Vec::new()
         }
@@ -4300,6 +4506,8 @@ pub fn dispatch_with_caller(
                 Some(Value::Bundle(Some(bundle))) if !bundle.is_empty() => Some(bundle.clone()),
                 _ => None,
             };
+            let sender = state
+                .sender_for_pending_intent_creator(acos_parcel::calling_uid(), package)?;
             let binder = state.intent_senders.get_intent_sender(
                 kind,
                 package,
@@ -4308,6 +4516,7 @@ pub fn dispatch_with_caller(
                 intents,
                 resolved_types,
                 extras,
+                sender,
             )?;
             state.notify_cancelled_intent_senders();
             vec![Value::Binder(binder.map(acos_parcel::BinderId))]

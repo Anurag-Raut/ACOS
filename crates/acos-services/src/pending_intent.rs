@@ -48,7 +48,7 @@ use std::collections::BTreeMap;
 
 use acos_parcel::BinderId;
 
-use crate::ams::{Extra, IntentFacts};
+use crate::ams::{BroadcastSender, Extra, IntentFacts};
 use crate::error::{Result, ServiceError};
 use crate::value::Bundle;
 
@@ -177,6 +177,8 @@ pub struct PendingIntentRecord {
     pub intents: Vec<IntentFacts>,
     /// The resolved types, index-aligned with `intents`.
     pub resolved_types: Vec<Option<String>>,
+    /// The authenticated creator identity preserved through every replay.
+    pub sender: BroadcastSender,
     /// The extras argument (`FLAG_UPDATE_CURRENT` replaces them).
     pub extras: Option<Bundle>,
     /// `PendingIntentRecord.canceled`.
@@ -331,6 +333,7 @@ impl SenderTable {
         intents: Vec<IntentFacts>,
         resolved_types: Vec<Option<String>>,
         extras: Option<Bundle>,
+        sender: BroadcastSender,
     ) -> Result<Option<u64>> {
         if !matches!(
             kind,
@@ -413,6 +416,7 @@ impl SenderTable {
             flags: key_flags,
             intents,
             resolved_types,
+            sender,
             extras,
             cancelled: false,
             sends: Vec::new(),
@@ -659,6 +663,7 @@ mod tests {
                 vec![intent.clone()],
                 vec![None],
                 None,
+                BroadcastSender::system(),
             )
             .expect("allocate")
             .expect("a binder");
@@ -671,6 +676,7 @@ mod tests {
                 vec![intent.clone()],
                 vec![None],
                 None,
+                BroadcastSender::system(),
             )
             .expect("reuse")
             .expect("a binder");
@@ -687,6 +693,7 @@ mod tests {
                 vec![intent.clone()],
                 vec![None],
                 None,
+                BroadcastSender::system(),
             )
             .expect("no-create");
         assert!(missing.is_none(), "FLAG_NO_CREATE never creates a record");
@@ -704,6 +711,7 @@ mod tests {
                 vec![intent],
                 vec![None],
                 None,
+                BroadcastSender::system(),
             )
             .expect("no-create")
             .expect("the existing record");
@@ -728,6 +736,7 @@ mod tests {
                 vec![intent.clone()],
                 vec![None],
                 Some(extras.clone()),
+                BroadcastSender::system(),
             )
             .expect("allocate")
             .expect("a binder");
@@ -748,6 +757,7 @@ mod tests {
                 vec![intent.clone()],
                 vec![None],
                 Some(other.clone()),
+                BroadcastSender::system(),
             )
             .expect("update")
             .expect("a binder");
@@ -768,6 +778,7 @@ mod tests {
                 vec![intent.clone()],
                 vec![None],
                 None,
+                BroadcastSender::system(),
             )
             .expect("cancel current")
             .expect("a binder");
@@ -792,6 +803,7 @@ mod tests {
                 vec![intent.clone()],
                 vec![None],
                 None,
+                BroadcastSender::system(),
             )
             .expect("allocate")
             .expect("a binder");
@@ -829,6 +841,7 @@ mod tests {
                     vec![IntentFacts::explicit("pkg", format!("Service{request}"))],
                     vec![None],
                     None,
+                    BroadcastSender::system(),
                 )
                 .expect("allocate")
                 .expect("a binder");
@@ -842,6 +855,7 @@ mod tests {
                 vec![IntentFacts::explicit("pkg", "Service9")],
                 vec![None],
                 None,
+                BroadcastSender::system(),
             )
             .expect_err("the pool is full");
         assert_eq!(error.code(), crate::codes::ART_RESOURCE_LIMIT);
@@ -922,6 +936,7 @@ mod tests {
                 vec![activity("dev.acos.fixtures.notif", "Target")],
                 vec![None],
                 None,
+                BroadcastSender::system(),
             )
             .expect("getIntentSender")
             .expect("a binder");
