@@ -1081,6 +1081,7 @@ mod tests {
             exported: true,
             launch_mode: 0,
             filters: Vec::new(),
+            permission: None,
         }
     }
 

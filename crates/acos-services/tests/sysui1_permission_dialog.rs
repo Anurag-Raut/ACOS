@@ -55,6 +55,7 @@ fn state_with_controller(store: Arc<Mutex<PermissionStore>>) -> AmsState {
                 categories: vec!["android.intent.category.DEFAULT".to_string()],
                 ..Default::default()
             }],
+            permission: None,
         }],
         ..acos_services::ams::PackageRecord::default()
     });
