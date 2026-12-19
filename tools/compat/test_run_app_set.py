@@ -1751,6 +1751,40 @@ class WebViewPixelHonestyTest(unittest.TestCase):
             self.assertEqual((result[0], result[1]),
                              ("degraded", "CHROMIUM_ERROR_PAGE"), flags)
 
+    def test_a10_1_clipped_error_page_with_only_reload_visible_is_chromium_error(self):
+        def pixel(x, y):
+            if 24 <= x < 336 and 425 <= y < 471:
+                if 140 <= x < 220 and 440 <= y < 456 and (x // 3) % 2 == 0:
+                    return (255, 255, 255, 255)
+                return (26, 115, 232, 255)
+            return (255, 255, 255, 255)
+        for k, code in ((360, "DNS_PROBE_FINISHED_NXDOMAIN"), (420, "DNS_PROBE_FINISHED_NXDOMAIN"),
+                        (360, "net::ERR_NAME_NOT_RESOLVED")):
+            def virtual(bounds, text):
+                return {"class": "android.widget.TextView", "virtual": True, "bounds": bounds,
+                        "visible_bounds": bounds, "visible": True, "text": text, "children": []}
+            tree = {"result": {"tree": {"nodes": [{
+                "class": "android.widget.FrameLayout", "bounds": "[0,0][360,640]",
+                "visible": True, "text": "",
+                "children": [{
+                    "class": "android.webkit.WebView", "webview": True,
+                    "bounds": "[0,0][360,640]", "visible_bounds": "[0,%d][360,640]" % k,
+                    "visible": True, "text": "",
+                    "children": [
+                        virtual("[24,140][336,185]", "This site can\u2019t be reached"),
+                        virtual("[24,200][336,257]", "Check if there is a typo in example.test."),
+                        virtual("[24,290][336,320]", code),
+                        virtual("[24,425][336,471]", "Reload"),
+                    ],
+                }],
+            }]}}}
+            nodes = mod.tree_nodes(tree)
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "a10-1-clipped-error.png"
+                write_pixels_png(path, 360, 640, pixel)
+                result = mod.blank_webview_outcome(nodes, path)
+            self.assertEqual((result[0], result[1]), ("degraded", "CHROMIUM_ERROR_PAGE"), (k, code))
+
     def _two_tap_flow(self, final_result):
         calls = []
         node = {"class": "android.widget.Button", "text": "Start",
