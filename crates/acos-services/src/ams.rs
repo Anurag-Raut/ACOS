@@ -982,6 +982,8 @@ pub struct ManifestDb {
     pub packages: Vec<PackageRecord>,
     pub non_resizeable_activities: std::collections::BTreeSet<(String, String)>,
     pub activity_aliases: std::collections::BTreeMap<(String, String), String>,
+    /// Packages installed from a synthetic host manifest (not an APK).
+    pub synthetic_packages: std::collections::BTreeSet<String>,
 }
 
 impl ManifestDb {
@@ -1005,6 +1007,9 @@ impl ManifestDb {
 
     /// Add a parsed manifest.
     pub fn add_manifest(&mut self, manifest: &acos_apk::manifest::Manifest, uid: i32) {
+        if self.synthetic_packages.contains(&manifest.package) {
+            return;
+        }
         self.non_resizeable_activities
             .retain(|(package, _)| *package != manifest.package);
         self.activity_aliases
@@ -1061,8 +1066,75 @@ impl ManifestDb {
         self.packages.iter().find(|p| p.package == name)
     }
 
+    /// Refuse a synthetic manifest when its package or uid is already present.
+    pub fn check_synthetic_manifest(
+        &self,
+        manifest: &acos_apk::manifest::Manifest,
+        uid: i32,
+    ) -> Result<()> {
+        if self.packages.iter().any(|p| p.package == manifest.package)
+            || self.synthetic_packages.contains(&manifest.package)
+        {
+            return Err(ServiceError::BadRequest {
+                interface: "android.app.IActivityTaskManager".into(),
+                method: "seedSyntheticManifest".into(),
+                detail: format!(
+                    "package {} is already present in the activity manifest table",
+                    manifest.package
+                ),
+            });
+        }
+        if self.packages.iter().any(|p| p.uid == uid) {
+            return Err(ServiceError::BadRequest {
+                interface: "android.app.IActivityTaskManager".into(),
+                method: "seedSyntheticManifest".into(),
+                detail: format!("uid {uid} is already assigned to another manifest package"),
+            });
+        }
+        Ok(())
+    }
+
+    /// Add a synthetic host manifest and mark it as synthetic.
+    pub fn add_synthetic_manifest(
+        &mut self,
+        manifest: &acos_apk::manifest::Manifest,
+        uid: i32,
+    ) -> Result<()> {
+        self.check_synthetic_manifest(manifest, uid)?;
+        self.non_resizeable_activities
+            .retain(|(package, _)| *package != manifest.package);
+        self.activity_aliases
+            .retain(|(package, _), _| *package != manifest.package);
+        self.packages
+            .push(PackageRecord::from_manifest(manifest, uid));
+        self.synthetic_packages.insert(manifest.package.clone());
+        Ok(())
+    }
+
+    /// Remove a marked synthetic manifest only when its uid matches.
+    pub fn remove_package_if_uid(&mut self, package: &str, uid: i32) -> bool {
+        if !self.synthetic_packages.contains(package) {
+            return false;
+        }
+        let Some(index) = self
+            .packages
+            .iter()
+            .position(|p| p.package == package && p.uid == uid)
+        else {
+            return false;
+        };
+        self.packages.remove(index);
+        self.synthetic_packages.remove(package);
+        self.non_resizeable_activities
+            .retain(|(name, _)| name != package);
+        self.activity_aliases
+            .retain(|(name, _), _| name != package);
+        true
+    }
+
     /// Remove a package record by name (used on hot-detach of system apps).
     pub fn remove_package(&mut self, name: &str) -> bool {
+        self.synthetic_packages.remove(name);
         self.non_resizeable_activities
             .retain(|(package, _)| package != name);
         self.activity_aliases
