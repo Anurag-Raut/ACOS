@@ -305,12 +305,17 @@ class WebViewPixelHonestyTest(unittest.TestCase):
         self.assertEqual(result[1], "CHROMIUM_ERROR_PAGE")
 
     def test_chromium_error_code_in_webview_subtree_is_degraded(self):
-        nodes = [
-            {"class": "android.webkit.WebView", "webview": True, "bounds": "[0,0][200,200]",
-             "visible": True, "text": ""},
-            {"class": "android.widget.TextView", "bounds": "[10,10][190,40]",
-             "visible": True, "text": "net::ERR_NAME_NOT_RESOLVED"},
-        ]
+        tree = {"result": {"tree": {"nodes": [{
+            "class": "android.webkit.WebView", "webview": True, "bounds": "[0,0][200,200]",
+            "visible": True, "text": "",
+            "children": [{
+                "class": "android.widget.TextView", "virtual": True,
+                "bounds": "[10,10][190,40]",
+                "visible": True, "text": "net::ERR_NAME_NOT_RESOLVED",
+                "children": [],
+            }],
+        }]}}}
+        nodes = mod.tree_nodes(tree)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "painted.png"
             write_three_band_png(path, 200, 200, rect=(0, 0, 200, 200))
@@ -368,7 +373,7 @@ class WebViewPixelHonestyTest(unittest.TestCase):
             path = Path(tmp) / "offscreen.png"
             write_png(path, 20, 20)
             result = mod.blank_webview_outcome(nodes, path)
-        self.assertEqual((result[0], result[1]), ("degraded", "BLANK_WEBVIEW"))
+        self.assertEqual((result[0], result[1]), ("degraded", "WEBVIEW_UNVERIFIED"))
         self.assertIn("no unoccluded", result[2])
 
     def test_spinner_over_blank_webview_is_degraded(self):
@@ -629,7 +634,7 @@ class WebViewPixelHonestyTest(unittest.TestCase):
             path = Path(tmp) / "masked-text-painted.png"
             write_pixels_png(path, 300, 400, pixel)
             result = mod.blank_webview_outcome(nodes, path)
-        self.assertIsNone(result)
+        self.assertEqual((result[0], result[1]), ("degraded", "WEBVIEW_UNVERIFIED"))
 
     def test_mostly_masked_page_text_on_painted_page_is_ignored(self):
         tree = {"result": {"tree": {"nodes": [
@@ -654,7 +659,7 @@ class WebViewPixelHonestyTest(unittest.TestCase):
             path = Path(tmp) / "mostly-masked-text.png"
             write_pixels_png(path, 300, 400, pixel)
             result = mod.blank_webview_outcome(nodes, path)
-        self.assertIsNone(result)
+        self.assertEqual((result[0], result[1]), ("degraded", "WEBVIEW_UNVERIFIED"))
 
     def test_exposed_interior_under_quarter_is_unverified(self):
         nodes = [
@@ -1281,6 +1286,165 @@ class WebViewPixelHonestyTest(unittest.TestCase):
             write_three_band_png(path, 300, 400, rect=(20, 20, 200, 200))
             result = mod.blank_webview_outcome(nodes, path)
         self.assertIsNone(result)
+
+    def _ramp_png(self, path, width=300, height=400):
+        def pixel(x, y):
+            if 100 <= x < 180 and 100 <= y < 180:
+                return (40, 120, 220, 255)
+            dx = 100 - x if x < 100 else (x - 179 if x >= 180 else 0)
+            dy = 100 - y if y < 100 else (y - 179 if y >= 180 else 0)
+            d = max(dx, dy)
+            if 1 <= d <= 12:
+                c = 148 + 8 * d
+                return (c, c, c, 255)
+            return (255, 255, 255, 255)
+        write_pixels_png(path, width, height, pixel)
+
+    def test_a8_1_sibling_button_ramp_with_unpainted_link_is_not_works(self):
+        for full_image in (False, True):
+            children = [{
+                "class": "android.widget.TextView", "virtual": True,
+                "bounds": "[20,20][90,48]", "visible": True,
+                "text": "Link", "children": [],
+            }]
+            if full_image:
+                children.append({
+                    "class": "android.widget.ImageView", "virtual": True,
+                    "bounds": "[0,0][300,400]", "visible": True,
+                    "text": "", "children": [],
+                })
+            tree = {"result": {"tree": {"nodes": [
+                {
+                    "class": "android.webkit.WebView", "webview": True,
+                    "bounds": "[0,0][300,400]", "visible": True,
+                    "text": "", "children": children,
+                },
+                {
+                    "class": "android.widget.Button", "bounds": "[100,100][180,180]",
+                    "visible": True, "clickable": True, "text": "",
+                },
+            ]}}}
+            nodes = mod.tree_nodes(tree)
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "a8-1-sibling.png"
+                self._ramp_png(path)
+                result = mod.blank_webview_outcome(nodes, path)
+            self.assertEqual((result[0], result[1]),
+                             ("degraded", "WEBVIEW_UNVERIFIED"), full_image)
+
+    def test_a8_1_ancestor_foreground_with_unpainted_link_is_not_works(self):
+        tree = {"result": {"tree": {"nodes": [{
+            "class": "android.widget.FrameLayout",
+            "bounds": "[0,0][300,400]", "visible": True, "text": "",
+            "children": [{
+                "class": "android.webkit.WebView", "webview": True,
+                "bounds": "[0,0][300,400]", "visible": True,
+                "text": "",
+                "children": [{
+                    "class": "android.widget.TextView", "virtual": True,
+                    "bounds": "[20,20][90,48]", "visible": True,
+                    "text": "Link", "children": [],
+                }],
+            }],
+        }]}}}
+        nodes = mod.tree_nodes(tree)
+        def pixel(x, y):
+            if 100 <= x < 180 and 100 <= y < 180:
+                return [(220, 40, 40, 255), (40, 180, 40, 255),
+                        (40, 40, 220, 255)][(y - 100) * 3 // 80]
+            return (255, 255, 255, 255)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "a8-1-ancestor.png"
+            write_pixels_png(path, 300, 400, pixel)
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertEqual((result[0], result[1]),
+                         ("degraded", "WEBVIEW_UNVERIFIED"))
+
+    def test_a8_2_nested_subclass_host_does_not_suppress_blank_outer(self):
+        for cls in ("com.app.Browser", "com.app.CustomWebview"):
+            tree = {"result": {"tree": {"nodes": [{
+                "class": "android.webkit.WebView", "webview": True,
+                "bounds": "[0,0][300,400]", "visible": True,
+                "text": "", "children": [{
+                    "class": cls, "webview": True,
+                    "bounds": "[100,100][180,180]", "visible": True,
+                    "text": "",
+                    "children": [{
+                        "class": "android.widget.TextView", "virtual": True,
+                        "bounds": "[110,110][155,166]", "visible": True,
+                        "text": "Link", "children": [],
+                    }],
+                }],
+            }]}}}
+            nodes = mod.tree_nodes(tree)
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "a8-2-nested.png"
+                write_three_band_png(path, 300, 400, rect=(100, 100, 180, 180))
+                result = mod.blank_webview_outcome(nodes, path)
+            self.assertEqual((result[0], result[1]),
+                             ("degraded", "BLANK_WEBVIEW"), cls)
+
+    def test_two_genuinely_painted_nested_webviews_is_works(self):
+        def painted_pixel(x, y):
+            for bx1, by1, bx2, by2 in ((20, 20, 100, 80), (160, 160, 220, 210)):
+                if bx1 <= x < bx2 and by1 <= y < by2:
+                    return [(220, 40, 40, 255), (40, 180, 40, 255),
+                            (40, 40, 220, 255)][(y - by1) * 3 // (by2 - by1)]
+            return (255, 255, 255, 255)
+        tree = {"result": {"tree": {"nodes": [{
+            "class": "android.webkit.WebView", "webview": True,
+            "bounds": "[0,0][300,400]", "visible": True, "text": "",
+            "children": [{
+                "class": "android.widget.TextView", "virtual": True,
+                "bounds": "[20,20][100,80]", "visible": True,
+                "text": "Outer page text", "children": [],
+            }, {
+                "class": "android.webkit.WebView", "webview": True,
+                "bounds": "[150,150][230,230]", "visible": True, "text": "",
+                "children": [{
+                    "class": "android.widget.TextView", "virtual": True,
+                    "bounds": "[160,160][220,210]", "visible": True,
+                    "text": "Inner page text", "children": [],
+                }],
+            }],
+        }]}}}
+        nodes = mod.tree_nodes(tree)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "two-painted-nested.png"
+            write_pixels_png(path, 300, 400, painted_pixel)
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertIsNone(result)
+
+    def test_a8_3_clipped_chromium_error_page_is_detected(self):
+        for clip_top in (10, 0):
+            tree = {"result": {"tree": {"nodes": [{
+                "class": "android.widget.FrameLayout",
+                "bounds": "[0,%d][300,400]" % clip_top,
+                "visible": True, "text": "", "children": [{
+                    "class": "android.webkit.WebView", "webview": True,
+                    "bounds": "[0,0][300,400]",
+                    "visible_bounds": "[0,%d][300,400]" % clip_top,
+                    "visible": True, "text": "", "children": [{
+                        "class": "android.widget.TextView", "virtual": True,
+                        "bounds": "[0,0][300,60]",
+                        "visible_bounds": "[0,0][300,60]",
+                        "visible": True, "text": "net::ERR_FAILED", "children": [],
+                    }, {
+                        "class": "android.widget.TextView", "virtual": True,
+                        "bounds": "[30,100][180,150]",
+                        "visible_bounds": "[30,100][180,150]",
+                        "visible": True, "text": "www.example.com", "children": [],
+                    }],
+                }],
+            }]}}}
+            nodes = mod.tree_nodes(tree)
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "a8-3-clipped-error.png"
+                write_three_band_png(path, 300, 400,
+                                     rect=(0, clip_top, 300, 60))
+                result = mod.blank_webview_outcome(nodes, path)
+            self.assertEqual((result[0], result[1]),
+                             ("degraded", "CHROMIUM_ERROR_PAGE"), clip_top)
 
     def _two_tap_flow(self, final_result):
         calls = []
