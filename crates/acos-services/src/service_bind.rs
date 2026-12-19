@@ -147,6 +147,8 @@ pub struct BoundService {
     /// The `bindSeq` the last `scheduleBindService` carried.
     pub bind_seq: i64,
     pub intent_filter: BoundIntentFilter,
+    /// Host-owned record for a synthetic service whose binder is a host node.
+    pub host_owned: bool,
 }
 
 impl BoundService {
@@ -195,15 +197,19 @@ impl HostServices {
         Self::default()
     }
 
-    /// The record with this token.
+    /// The guest-bound record with this token.
     #[must_use]
     pub fn by_token(&self, token: u64) -> Option<&BoundService> {
-        self.services.iter().find(|s| s.token == token)
+        self.services
+            .iter()
+            .find(|s| !s.host_owned && s.token == token)
     }
 
-    /// The record with this token, mutably.
+    /// The guest-bound record with this token, mutably.
     pub fn by_token_mut(&mut self, token: u64) -> Option<&mut BoundService> {
-        self.services.iter_mut().find(|s| s.token == token)
+        self.services
+            .iter_mut()
+            .find(|s| !s.host_owned && s.token == token)
     }
 
     /// The records whose owner process is `tag`.
@@ -326,6 +332,7 @@ impl HostServices {
             app_thread: 0,
             bind_seq: 0,
             intent_filter: BoundIntentFilter::from_facts(intent),
+            host_owned: false,
         };
         let mut out = Vec::new();
         if let Some((tag, thread)) = app_thread.filter(|_| auto_create) {
@@ -343,6 +350,147 @@ impl HostServices {
         Ok(out)
     }
 
+    /// Record a synthetic host-owned bind whose live binder is already known.
+    pub fn bind_host_owned(
+        &mut self,
+        resolved: &DeclaredComponent,
+        connection: u64,
+        intent: &IntentFacts,
+        auto_create: bool,
+        binder: u64,
+    ) -> Result<Vec<PendingDelivery>> {
+        if connection == 0 {
+            return Err(ServiceError::BadRequest {
+                interface: "android.app.IActivityManager".into(),
+                method: "bindService".into(),
+                detail: "a null IServiceConnection cannot be bound".into(),
+            });
+        }
+        if binder == 0 {
+            return Ok(Vec::new());
+        }
+        self.dead_connections.retain(|c| *c != connection);
+        let key = format!("{}/{}", resolved.package, resolved.class);
+        if let Some(record) = self
+            .services
+            .iter_mut()
+            .find(|s| s.host_owned && s.key() == key)
+        {
+            let is_new = !record.connections.iter().any(|c| c.binder == connection);
+            if is_new {
+                record.connections.push(ServiceConnection {
+                    binder: connection,
+                    auto_create,
+                });
+            } else if let Some(existing) = record
+                .connections
+                .iter_mut()
+                .find(|c| c.binder == connection)
+            {
+                existing.auto_create |= auto_create;
+            }
+            record.binder = binder;
+            record.created = true;
+            record.bound = true;
+            record.published = true;
+            let mut out = Vec::new();
+            if is_new {
+                out.push(connected_delivery_for(record, connection, binder, false)?);
+            }
+            return Ok(out);
+        }
+        let record = BoundService {
+            package: resolved.package.clone(),
+            class: resolved.class.clone(),
+            token: 0,
+            connections: vec![ServiceConnection {
+                binder: connection,
+                auto_create,
+            }],
+            created: true,
+            bound: true,
+            binder,
+            published: true,
+            owner_tag: None,
+            app_thread: 0,
+            bind_seq: 0,
+            intent_filter: BoundIntentFilter::from_facts(intent),
+            host_owned: true,
+        };
+        let out = vec![connected_delivery_for(&record, connection, binder, false)?];
+        self.services.push(record);
+        Ok(out)
+    }
+
+    /// Release one connection from the host-owned records; true when any record changed.
+    pub fn release_host_owned(&mut self, connection: u64) -> bool {
+        let mut released = false;
+        let mut index = 0;
+        while index < self.services.len() {
+            if !self.services[index].host_owned {
+                index += 1;
+                continue;
+            }
+            let before = self.services[index].connections.len();
+            self.services[index]
+                .connections
+                .retain(|c| c.binder != connection);
+            if self.services[index].connections.len() != before {
+                released = true;
+            }
+            if self.services[index].connections.is_empty() {
+                self.services.remove(index);
+            } else {
+                index += 1;
+            }
+        }
+        released
+    }
+
+    /// Remove the host-owned records of `package` and return their connection binders.
+    pub fn clear_host_owned(&mut self, package: &str) -> Vec<u64> {
+        let mut removed = Vec::new();
+        self.services.retain(|s| {
+            if s.host_owned && s.package == package {
+                removed.extend(s.connections.iter().map(|c| c.binder));
+                false
+            } else {
+                true
+            }
+        });
+        removed.sort_unstable();
+        removed.dedup();
+        removed
+    }
+
+    /// Remove host-owned connections owned by dead process `tag`.
+    pub fn release_host_owned_client_died(&mut self, tag: u32) -> Vec<u64> {
+        let mut removed = Vec::new();
+        let mut index = 0;
+        while index < self.services.len() {
+            if !self.services[index].host_owned {
+                index += 1;
+                continue;
+            }
+            self.services[index].connections.retain(|c| {
+                if crate::atms::process_tag_of(c.binder) == tag {
+                    removed.push(c.binder);
+                    false
+                } else {
+                    true
+                }
+            });
+            if self.services[index].connections.is_empty() {
+                self.services.remove(index);
+            } else {
+                index += 1;
+            }
+        }
+        removed.sort_unstable();
+        removed.dedup();
+        removed
+    }
+
     /// The `(package, class)` records of `package` that still wait for their
     /// process (`owner_tag` unset).
     ///
@@ -354,7 +502,8 @@ impl HostServices {
         self.services
             .iter()
             .filter(|s| {
-                s.package == package
+                !s.host_owned
+                    && s.package == package
                     && s.owner_tag.is_none()
                     && s.connections.iter().any(|c| c.auto_create)
             })
@@ -377,7 +526,8 @@ impl HostServices {
         app_info: &AppInfo,
     ) -> Result<Vec<PendingDelivery>> {
         let Some(record) = self.services.iter_mut().find(|s| {
-            s.package == package
+            !s.host_owned
+                && s.package == package
                 && s.class == class
                 && s.owner_tag.is_none()
                 && s.connections.iter().any(|c| c.auto_create)
@@ -406,7 +556,11 @@ impl HostServices {
         token: u64,
         binder: u64,
     ) -> Result<Option<Vec<PendingDelivery>>> {
-        let Some(index) = self.services.iter().position(|s| s.token == token) else {
+        let Some(index) = self
+            .services
+            .iter()
+            .position(|s| !s.host_owned && s.token == token)
+        else {
             return Ok(None);
         };
         if binder == 0 {
@@ -457,11 +611,9 @@ impl HostServices {
         self.dead_connections.retain(|c| *c != connection);
         let mut out = Vec::new();
         let mut gone_all = Vec::new();
-        while let Some(index) = self
-            .services
-            .iter()
-            .position(|s| s.connections.iter().any(|c| c.binder == connection))
-        {
+        while let Some(index) = self.services.iter().position(|s| {
+            !s.host_owned && s.connections.iter().any(|c| c.binder == connection)
+        }) {
             let (deliveries, gone) = self.release_connection_of(index, connection, dead_client);
             out.extend(deliveries);
             gone_all.extend(gone);
@@ -604,7 +756,7 @@ impl HostServices {
         let mut out = Vec::new();
         let mut index = 0;
         while index < self.services.len() {
-            if self.services[index].owner_tag != Some(tag) {
+            if self.services[index].host_owned || self.services[index].owner_tag != Some(tag) {
                 index += 1;
                 continue;
             }

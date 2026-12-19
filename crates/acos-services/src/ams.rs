@@ -3743,6 +3743,9 @@ impl AmsState {
             self.note_gms_probe_intent(intent);
             return Ok(None);
         };
+        if self.manifests.synthetic_packages.contains(&component.package) {
+            return Ok(None);
+        }
         // MPROC4 step 3b: the service's code runs in its package's process.
         self.request_process(&component.package, &component.class, "startService");
         self.host_services.record_start(
@@ -3864,6 +3867,9 @@ impl AmsState {
             self.note_gms_probe_intent(intent);
             return Ok(None);
         };
+        if self.manifests.synthetic_packages.contains(&component.package) {
+            return Ok(None);
+        }
         // MPROC4 step 3b: a bound service's code runs in its package's process.
         // Only `BIND_AUTO_CREATE` brings the service (and so its process) up
         // (`ActiveServices.bindServiceLocked`).
@@ -3917,7 +3923,7 @@ impl AmsState {
     /// guest must not turn into a spawn storm. The launcher dedups again against
     /// its live processes (it is the authority on what is already running).
     pub fn request_process(&mut self, package: &str, class: &str, reason: &str) {
-        if package.is_empty() {
+        if package.is_empty() || self.manifests.synthetic_packages.contains(package) {
             return;
         }
         let component = if class.is_empty() {
