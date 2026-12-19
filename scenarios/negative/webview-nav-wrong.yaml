@@ -1,0 +1,40 @@
+version: 1
+name: webview-nav-wrong
+description: >-
+  Negative twin for webview-nav: the second page's inline route change must
+  report its own final title on the second finish line; expecting the first
+  page's old title must fail with ASSERTION_FAILED.
+app: fixtures/build/apps/webview-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 768
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webview/.MainActivity
+      extras: {arm: nav}
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "nav finish#2 url=file:///android_asset/nav.html#/home title=acos asset page"}
+      timeout_ms: 12000
