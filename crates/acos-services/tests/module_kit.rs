@@ -197,6 +197,11 @@ fn the_battery_module_passes_the_conformance_kit() {
 }
 
 #[test]
+fn the_gms_module_passes_the_conformance_kit() {
+    run_in_quiet_process("gms");
+}
+
+#[test]
 fn the_media_playback_module_passes_the_conformance_kit() {
     run_in_quiet_process("media.playback");
 }
@@ -532,8 +537,8 @@ fn every_registered_module_passes_the_conformance_kit() {
     let ids = registry.ids();
     assert_eq!(
         ids.len(),
-        33,
-        "the standard registry must keep all 33 modules: {ids:?}"
+        34,
+        "the standard registry must keep all 34 modules: {ids:?}"
     );
     for id in ids {
         run_in_quiet_process(id);

@@ -3170,6 +3170,113 @@ impl ServiceHost {
         service.install_extra_package_from_apk_as(apk_path, guest_source_dir, guest_native_lib_dir)
     }
 
+    fn synthetic_atms_state(
+        &mut self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::atms::AtmsState>>> {
+        if let Some(atms) = self.atms.as_ref() {
+            return Some(std::sync::Arc::clone(atms));
+        }
+        let object = self.ensure("android.app.IActivityTaskManager").ok()?;
+        object
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<crate::atms::AtmsService>())
+            .map(|service| service.shared_state())
+    }
+
+    fn synthetic_rejected(error: ServiceError) -> ServiceError {
+        match error {
+            ServiceError::ModuleRejected { .. } => error,
+            ServiceError::BadRequest { detail, .. } => ServiceError::ModuleRejected {
+                module: crate::modules::gms::MODULE_ID,
+                detail,
+            },
+            other => ServiceError::ModuleRejected {
+                module: crate::modules::gms::MODULE_ID,
+                detail: other.to_string(),
+            },
+        }
+    }
+
+    /// Install the synthetic host package in PMS and seed its manifest in ATMS.
+    pub fn install_synthetic_package(
+        &mut self,
+        manifest: &acos_apk::manifest::Manifest,
+    ) -> Result<i32> {
+        let missing = || ServiceError::ModuleRejected {
+            module: crate::modules::gms::MODULE_ID,
+            detail: "requires the session package manager and activity task manager".into(),
+        };
+        let pms = self.pms_state().ok_or_else(missing)?;
+        let atms = self.synthetic_atms_state().ok_or_else(missing)?;
+        let uid = {
+            let state = pms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
+                .synthetic_install_uid(manifest)
+                .map_err(Self::synthetic_rejected)?
+        };
+        {
+            let state = atms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
+                .ams
+                .manifests
+                .check_synthetic_manifest(manifest, uid)
+                .map_err(Self::synthetic_rejected)?;
+        }
+        {
+            let mut state = pms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
+                .install_synthetic_with_uid(manifest, uid)
+                .map_err(Self::synthetic_rejected)?;
+        }
+        let atms_result = {
+            let mut state = atms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
+                .ams
+                .manifests
+                .add_synthetic_manifest(manifest, uid)
+                .map_err(Self::synthetic_rejected)
+        };
+        if let Err(error) = atms_result {
+            let mut state = pms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = state.remove_synthetic(&manifest.package, uid);
+            return Err(error);
+        }
+        Ok(uid)
+    }
+
+    /// Remove only the owned synthetic package record and manifest seed.
+    pub fn remove_synthetic_package(&mut self, package: &str, uid: i32) -> bool {
+        let removed_pms = self
+            .pms_state()
+            .map(|pms| {
+                pms.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove_synthetic(package, uid)
+            })
+            .unwrap_or(false);
+        let removed_atms = self
+            .synthetic_atms_state()
+            .map(|atms| {
+                atms.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .ams
+                    .manifests
+                    .remove_package_if_uid(package, uid)
+            })
+            .unwrap_or(false);
+        removed_pms || removed_atms
+    }
+
     /// Remove a hot-detached extra system package from both PMS and ATMS
     /// (`ManifestDb`).
     pub fn remove_extra_package(&mut self, package: &str) -> bool {

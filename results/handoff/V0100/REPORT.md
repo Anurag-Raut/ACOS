@@ -507,3 +507,86 @@ The target 34 registration test confirmed the cached framework protected-broadca
 - Scope stays at the reviewed P1 checks. The ordered-broadcast limitation is preserved.
 - No cross-package G3 proof pair was added. G3 supplies the genuine second UID evidence.
 - `cargo fmt` was not run per worktree rules.
+
+## G1 · optional synthetic gms package (`v0100/gms-package`)
+
+### Summary
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/gms-package` from `ffed53503` |
+| Scope | Add the optional hot in-process `gms` module (G1): `fcm` config, `stub`/`scripted` profiles, synthetic unsigned `com.google.android.gms` package lifecycle, SEND isolation, and `status`/report details |
+| New files | `crates/acos-services/src/modules/gms.rs`, `crates/acos-services/tests/gms_module.rs` |
+| Unit tests | `5 passed; 0 failed; 0 ignored; 472 filtered out` (`cargo test -p acos-services --lib modules::gms`) |
+| Integration tests | `gms_module` `14 passed`, `module_kit` `42 passed`, `gms_absent` `7 passed`; `modules_doc` `2 passed` |
+| MCP docs tests | `docs` `1 passed`, `documentation_args` `4 passed`, `guide` `14 passed` |
+| Scenarios | `total=2 passed=1 pinned_failed=1 failed=0 skipped=0 false_pass=0 expectation_mismatch=0` (`gms-absent` pass; `negative/gms-absent-wrong` expected fail) |
+| Release build | Release binaries built (`acos-cli`, `acos-art`, `acos-mcp`, `acos-netd`, `acos-webview`) |
+| Layout check | `check-layout: ok` |
+
+### Changes
+
+- `crates/acos-services/src/modules/gms.rs`: Added the hot in-process `gms` module manifest (`0.1.0`, broadcast `com.google.android.c2dm.intent.RECEIVE`, profiles `stub` and `scripted`, budget `1 MiB` / `5 ms`, control `status`). Added config parsing for empty or `{"fcm":{"token":"..."}}`, unknown-key/type/empty/4096-byte rejection, token redaction, synthetic manifest builder, attach/detach with rollback cleanup, read-only `status` JSON, and attached/off report details.
+- `crates/acos-services/src/module.rs` and `modules/mod.rs`: Registered `GmsModule` in `ModuleRegistry::standard()`; the registry now has 34 modules.
+- `crates/acos-services/src/pms.rs`: Added synthetic manifest install/removal and bounded UID allocation (`10192..=19999`) before mutation. Added collision checks for package name, existing UID, unauthorized SEND ownership/grant, and late install overwrite. Preserved unrelated packages, UID mappings, features, prompts, and runtime grants across primary APK replacement. Enforced SEND denial for all packages/runtime entries except the owned synthetic record.
+- `crates/acos-services/src/permissions.rs`: Reserved SEND from install-time grants. Restricted UID SEND grants to the synthetic `com.google.android.gms` entry only.
+- `crates/acos-services/src/ams.rs` and `atms.rs`: Added synthetic package markers, precheck/add/remove-by-uid paths, and overwrite protection in `ManifestDb` and `AtmsService`.
+- `crates/acos-services/src/host.rs`: Added host `install_synthetic_package` prechecks with PMS/ATMS rollback and `remove_synthetic_package` owned-only cleanup; PMS errors map to `ModuleRejected { module: "gms" }`.
+- `crates/acos-services/tests/module_kit.rs`: Added the `gms` conformance row and updated the registry count assertion from 33 to 34.
+- `docs/MODULES.md`: Regenerated from the module registry; `gms` appears in the module, controls, and broadcast tables.
+- `docs/explorer/explorer.html`: Updated the module count to 34 total / 33 attachable and documented the optional synthetic `gms` module and source path.
+- `results/handoff/V0100/REPORT.md`: Added this G1 section.
+
+### Tests Added
+
+Unit tests in `crates/acos-services/src/modules/gms.rs`:
+
+- `config_accepts_empty_and_valid_fcm_tokens_without_exposing_them`
+- `config_rejects_unknown_keys_wrong_types_and_invalid_tokens`
+- `synthetic_manifest_describes_the_unsigned_gms_package`
+- `off_module_reports_off_and_refuses_status`
+- `manifest_is_valid_with_stub_and_scripted_profiles`
+
+Integration tests in `crates/acos-services/tests/gms_module.rs`:
+
+- `off_module_adds_nothing_and_only_adds_a_catalog_row`
+- `both_profiles_install_the_synthetic_package_and_report_exact_status`
+- `status_is_read_only_and_rejects_bad_args_and_unknown_ops`
+- `config_validation_rejects_bad_shapes_without_leaking_tokens_or_mutating`
+- `synthetic_package_resolves_on_wire_with_empty_signatures_and_manifest_service`
+- `send_permission_is_isolated_to_the_synthetic_owner`
+- `other_then_synthetic_collisions_are_refused_before_mutation`
+- `synthetic_then_other_collisions_and_wrong_removals_preserve_the_live_record`
+- `pms_synthetic_uid_bounds_collisions_and_owned_removal`
+- `missing_core_services_fail_honestly_without_mutation`
+- `primary_apk_replacement_preserves_synthetic_in_both_orders`
+- `detach_preserves_unrelated_package_binding_and_runtime_grant`
+- `gms_two_cycle_child`
+- `gms_two_cycle_returns_to_baseline_in_a_quiet_process`
+
+### Verification
+
+| Command | Result |
+|---|---|
+| `cargo test -p acos-services --lib modules::gms` | `5 passed; 0 failed; 0 ignored; 472 filtered out` |
+| `cargo test -p acos-services --test gms_module --test module_kit --test gms_absent` | `7 + 14 + 42 = 63 passed; 0 failed; 0 ignored` |
+| `cargo run -p acos-services --example gen-modules-docs > docs/MODULES.md` and `cargo test -p acos-services --test modules_doc` | Regenerated; `2 passed; 0 failed; 0 ignored` |
+| `cargo test -p acos-mcp --test docs --test guide --test documentation_args` | `1 + 14 + 4 = 19 passed; 0 failed; 0 ignored` |
+| Release build (`cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview`) | Build succeeded |
+| `ACOS_APP_ONLY="hello-views counter gms-probe" tools/build/build-apps.sh` | Built `hello-views.apk`, `counter.apk`, and `gms-probe.apk` |
+| `tools/verify/workability.sh --tier 2 --no-build --only 'scenario:gms-absent,scenario:negative/gms-absent-wrong'` | `total=2 passed=1 pinned_failed=1 failed=0 skipped=0 unsupported=0 quarantined=0 false_pass=0 expectation_mismatch=0`; report `.cache/verify/workability-20261219T164915Z.json` |
+| `tools/verify/check-layout.sh` and `git diff --check` | `check-layout: ok`; clean |
+
+Selected real-ART scenarios (`fidelity=art-reference`):
+
+| Scenario | Expected | Result |
+|---|---|---|
+| `scenarios/gms-absent.yaml` | `pass` | `pass` |
+| `scenarios/negative/gms-absent-wrong.yaml` | `fail` | `FAIL(pinned)` |
+
+### Skipped / Notes
+
+- G1 implements only `status`. G2/G3 operations (`set_token`, `push`, Messenger binding) are intentionally absent and return `ModuleRejected`.
+- No signature spoofing, microG integration, FCM network connection, or real GMS process is added.
+- `cargo fmt` was not run per worktree rules.
+- `scenarios/gms-absent.yaml` continues to prove the default absent path; no new scenario was added for the attached synthetic package in this slice.
