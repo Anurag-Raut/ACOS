@@ -479,11 +479,17 @@ struct NavInner {
 
 #[derive(Default)]
 struct Waiter {
+    requested_url: String,
+    requested_cross_document: bool,
     loader_id: Option<String>,
     provisional_loader: Option<String>,
     provisional_closed: bool,
     superseded: bool,
     dispatch_begun: bool,
+    has_result: bool,
+    same_document_start: bool,
+    cross_document_start: bool,
+    result: Option<(String, String)>,
 }
 
 #[derive(Default)]
@@ -506,6 +512,36 @@ enum WaitResult {
 }
 
 const MAX_LOADER_HISTORY: usize = 8;
+
+fn same_document_url(a: &str, b: &str) -> bool {
+    fn base(url: &str) -> &str {
+        url.split('#').next().unwrap_or(url)
+    }
+    base(a) == base(b)
+}
+
+fn current_document_url(g: &NavInner) -> String {
+    g.current_main_loader
+        .as_deref()
+        .and_then(|id| g.loaders.get(id))
+        .and_then(|state| {
+            state
+                .committed_url
+                .as_deref()
+                .or_else(|| (!state.url.is_empty()).then_some(state.url.as_str()))
+        })
+        .map(str::to_string)
+        .unwrap_or_else(|| g.last_url.clone())
+}
+
+fn current_document_title(g: &NavInner) -> String {
+    g.current_main_loader
+        .as_deref()
+        .and_then(|id| g.loaders.get(id))
+        .map(|state| state.title.clone())
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| g.last_title.clone())
+}
 
 fn loader_has_live_waiter(g: &NavInner, loader_id: &str) -> bool {
     g.waiters.values().any(|waiter| {
@@ -548,18 +584,21 @@ fn prune_loaders(g: &mut NavInner) {
                 .cloned()
         })
         .collect();
+    let current = g.current_main_loader.clone();
     for (id, state) in g.loaders.iter_mut() {
         let live = live_ids.iter().any(|live| live == id);
-        if !live && (state.finished.is_some() || state.failure.is_some()) {
-            state.url.clear();
+        if !live && (state.finished.is_some() || state.failure.is_some() || state.retired) {
+            state.url = String::new();
             state.committed_url = None;
-            if let Some((url, title)) = state.finished.as_mut() {
-                url.clear();
-                title.clear();
+            if current.as_deref() != Some(id.as_str()) {
+                state.title = String::new();
             }
-        } else if !live && state.retired {
-            state.url.clear();
-            state.committed_url = None;
+            if state.finished.is_some() {
+                state.finished = Some((String::new(), String::new()));
+            }
+            if state.failure.is_some() {
+                state.failure = Some((String::new(), String::new()));
+            }
         }
     }
     g.loader_order.retain(|id| g.loaders.contains_key(id));
@@ -582,10 +621,17 @@ fn retire_waiter(g: &mut NavInner, waiter: u64) {
 }
 
 impl NavState {
-    fn register_waiter(&self) -> u64 {
+    fn register_waiter(&self, requested_url: &str) -> u64 {
         let mut g = self.inner.lock().expect("nav");
         let id = g.next_waiter;
         g.next_waiter += 1;
+        let current_url = current_document_url(&g);
+        let waiter = Waiter {
+            requested_url: requested_url.to_string(),
+            requested_cross_document: !current_url.is_empty()
+                && !same_document_url(requested_url, &current_url),
+            ..Waiter::default()
+        };
         let superseded_loaders: Vec<String> = g
             .waiters
             .values()
@@ -604,7 +650,7 @@ impl NavState {
                 loader.retired = true;
             }
         }
-        g.waiters.insert(id, Waiter::default());
+        g.waiters.insert(id, waiter);
         g.dispatching = Some(id);
         prune_loaders(&mut g);
         self.cv.notify_all();
@@ -713,7 +759,34 @@ impl NavState {
     }
 
     fn started_navigating(&self, loader_id: &str, url: &str, is_main: bool) {
-        if loader_id.is_empty() || !is_main {
+        self.started_navigating_with_type(loader_id, url, is_main, None);
+    }
+
+    fn started_navigating_with_type(
+        &self,
+        loader_id: &str,
+        url: &str,
+        is_main: bool,
+        navigation_type: Option<&str>,
+    ) {
+        if !is_main {
+            return;
+        }
+        let same_document = navigation_type == Some("sameDocument");
+        if same_document {
+            let mut g = self.inner.lock().expect("nav");
+            if let Some(id) = g.dispatching {
+                if let Some(w) = g.waiters.get_mut(&id) {
+                    if !w.superseded {
+                        w.same_document_start = true;
+                        w.dispatch_begun = true;
+                    }
+                }
+            }
+            self.cv.notify_all();
+            return;
+        }
+        if loader_id.is_empty() {
             return;
         }
         let mut g = self.inner.lock().expect("nav");
@@ -738,13 +811,21 @@ impl NavState {
             .is_some_and(|state| !state.retired);
         if let Some(id) = g.dispatching {
             let (matches, closed, superseded) = match g.waiters.get(&id) {
-                Some(w) => (
-                    w.loader_id
-                        .as_deref()
-                        .map_or(true, |bound| bound == loader_id),
-                    w.provisional_closed,
-                    w.superseded,
-                ),
+                Some(w) => {
+                    if !w.superseded && !w.same_document_start {
+                        if let Some(w) = g.waiters.get_mut(&id) {
+                            w.cross_document_start = true;
+                        }
+                    }
+                    let w = g.waiters.get(&id).expect("waiter");
+                    (
+                        w.loader_id
+                            .as_deref()
+                            .map_or(true, |bound| bound == loader_id),
+                        w.provisional_closed,
+                        w.superseded,
+                    )
+                }
                 None => (false, true, true),
             };
             if usable && !closed && !superseded && matches {
@@ -851,7 +932,10 @@ impl NavState {
         let claim_waiter = if !loader_started_by_event {
             g.dispatching.filter(|id| {
                 g.waiters.get(id).is_some_and(|w| {
-                    !w.superseded && w.provisional_closed && w.loader_id.is_none()
+                    !w.superseded
+                        && w.provisional_closed
+                        && w.loader_id.is_none()
+                        && w.requested_url == url
                 })
             })
         } else {
@@ -898,38 +982,64 @@ impl NavState {
         let target_waiter = g
             .dispatching
             .filter(|id| g.waiters.contains_key(id));
-        let loader_id = target_waiter
-            .and_then(|id| g.waiters.get(&id).and_then(|w| w.loader_id.clone()))
-            .or_else(|| g.current_main_loader.clone())
-            .unwrap_or_else(|| format!("__same_document_{}", target_waiter.unwrap_or(0)));
-        let title = {
-            let state = g.loaders.entry(loader_id.clone()).or_default();
-            state.started = true;
-            state.url = url.to_string();
-            state.committed_url = Some(url.to_string());
-            state.finished = None;
-            state.failure = None;
-            state.retired = false;
-            if let Some(waiter_id) = target_waiter {
-                state.waiter = Some(waiter_id);
-            }
-            let title = state.title.clone();
-            state.finished = Some((url.to_string(), title.clone()));
-            title
-        };
-        if let Some(waiter_id) = target_waiter {
-            if let Some(w) = g.waiters.get_mut(&waiter_id) {
-                w.loader_id = Some(loader_id.clone());
-                w.provisional_closed = true;
-                w.provisional_loader = None;
+        let mut completed = None;
+        if let Some(id) = target_waiter {
+            if let Some(w) = g.waiters.get(&id) {
+                if !w.superseded && !w.has_result && w.result.is_none() {
+                    let own_same_document = w.same_document_start
+                        || (!w.requested_cross_document
+                            && !w.cross_document_start
+                            && w.loader_id.is_none()
+                            && w.provisional_loader.is_none());
+                    if own_same_document {
+                        let in_flight = !w.same_document_start
+                            && w
+                                .loader_id
+                                .iter()
+                                .chain(w.provisional_loader.iter())
+                                .any(|loader_id| {
+                                    g.loaders.get(loader_id).is_none_or(|state| {
+                                        state.finished.is_none() && state.failure.is_none()
+                                    })
+                                });
+                        let current_url = current_document_url(&g);
+                        let matches = (!w.requested_url.is_empty()
+                            && same_document_url(url, &w.requested_url))
+                            || same_document_url(url, &current_url);
+                        if !in_flight && matches {
+                            let title = current_document_title(&g);
+                            completed = Some((url.to_string(), title));
+                        }
+                    }
+                }
             }
         }
-        g.current_main_loader = Some(loader_id.clone());
+        if let (Some(id), Some((url, title))) = (target_waiter, completed.clone()) {
+            if let Some(w) = g.waiters.get_mut(&id) {
+                w.result = Some((url, title));
+                w.has_result = true;
+            }
+        }
+        let title = completed
+            .map(|(_, title)| title)
+            .or_else(|| {
+                target_waiter.and_then(|id| {
+                    g.waiters
+                        .get(&id)
+                        .and_then(|w| w.result.as_ref().map(|(_, title)| title.clone()))
+                })
+            })
+            .unwrap_or_default();
+        let title = if title.is_empty() {
+            current_document_title(&g)
+        } else {
+            title
+        };
         g.finished += 1;
         g.last_url = url.to_string();
-        g.last_title = title.clone();
-        touch_loader(&mut g, &loader_id);
-        prune_loaders(&mut g);
+        if !title.is_empty() {
+            g.last_title = title.clone();
+        }
         self.cv.notify_all();
         Some((url.to_string(), title))
     }
@@ -979,9 +1089,15 @@ impl NavState {
             };
             (url, state.title.clone())
         };
-        {
+        let waiter_id = {
             let state = g.loaders.get_mut(loader_id).expect("loader");
             state.finished = Some((url.clone(), title.clone()));
+            state.waiter
+        };
+        if let Some(waiter_id) = waiter_id {
+            if let Some(w) = g.waiters.get_mut(&waiter_id) {
+                w.has_result = true;
+            }
         }
         g.finished += 1;
         g.last_url = url.clone();
@@ -998,21 +1114,27 @@ impl NavState {
             return None;
         }
         let mut g = self.inner.lock().expect("nav");
-        let url = {
+        let (url, waiter_id) = {
             let fallback = g.last_url.clone();
             let state = g.loaders.entry(loader_id.to_string()).or_default();
             if state.retired || state.finished.is_some() || state.failure.is_some() {
                 return None;
             }
             state.failure = Some((code.to_string(), message.to_string()));
-            if !state.url.is_empty() {
+            let url = if !state.url.is_empty() {
                 state.url.clone()
             } else if let Some(url) = &state.committed_url {
                 url.clone()
             } else {
                 fallback
-            }
+            };
+            (url, state.waiter)
         };
+        if let Some(waiter_id) = waiter_id {
+            if let Some(w) = g.waiters.get_mut(&waiter_id) {
+                w.has_result = true;
+            }
+        }
         g.load_error = Some((code.to_string(), message.to_string()));
         touch_loader(&mut g, loader_id);
         prune_loaders(&mut g);
@@ -1036,6 +1158,11 @@ impl NavState {
             if let Some(w) = g.waiters.get(&waiter) {
                 if w.superseded {
                     terminal = Some(WaitResult::Superseded);
+                } else if let Some((url, title)) = &w.result {
+                    terminal = Some(WaitResult::Loaded {
+                        url: url.clone(),
+                        title: title.clone(),
+                    });
                 } else if let Some(loader_id) = &w.loader_id {
                     if let Some(loader) = g.loaders.get(loader_id) {
                         if let Some((failure_code, message)) = &loader.failure {
@@ -1113,6 +1240,7 @@ struct PendingPopup {
     deadline: Instant,
     order: u64,
     ambiguous: bool,
+    created_uncertain: bool,
 }
 
 struct PendingOpen {
@@ -1135,6 +1263,7 @@ struct ExpiredPopup {
 struct PopupCorrelator {
     opens: VecDeque<PendingOpen>,
     pending: VecDeque<PendingPopup>,
+    held: VecDeque<PendingPopup>,
     resolved: VecDeque<(String, String, String)>,
     expired: VecDeque<ExpiredPopup>,
     cancelled: VecDeque<String>,
@@ -1153,6 +1282,7 @@ impl PopupCorrelator {
         Self {
             opens: VecDeque::new(),
             pending: VecDeque::new(),
+            held: VecDeque::new(),
             resolved: VecDeque::new(),
             expired: VecDeque::new(),
             cancelled: VecDeque::new(),
@@ -1217,6 +1347,17 @@ impl PopupCorrelator {
             self.finalize_unmatched(popup, now);
         }
         while self
+            .held
+            .front()
+            .is_some_and(|popup| popup.deadline <= now)
+        {
+            let popup = self.held.pop_front().expect("held");
+            if !concrete_popup_url(&popup.info_url) {
+                self.record_blank_uncertainty(now);
+            }
+            self.finalize_unmatched(popup, now);
+        }
+        while self
             .expired
             .front()
             .is_some_and(|expired| expired.deadline <= now)
@@ -1229,6 +1370,19 @@ impl PopupCorrelator {
         {
             self.blank_uncertain_until = None;
         }
+    }
+
+    fn retire_uncertain_blanks(&mut self) {
+        let mut kept = VecDeque::with_capacity(self.pending.len());
+        while let Some(mut popup) = self.pending.pop_front() {
+            if !concrete_popup_url(&popup.info_url) && popup.created_uncertain {
+                popup.ambiguous = true;
+                self.held.push_back(popup);
+            } else {
+                kept.push_back(popup);
+            }
+        }
+        self.pending = kept;
     }
 
     fn pair(&mut self, _now: Instant) {
@@ -1314,6 +1468,7 @@ impl PopupCorrelator {
             }
             if !popup_concrete && open_head.uncertain {
                 self.opens.pop_front();
+                self.retire_uncertain_blanks();
                 continue;
             }
             let opener = popup_head.opener.clone();
@@ -1417,6 +1572,7 @@ impl PopupCorrelator {
         self.expire(now);
         let order = self.next_order;
         self.next_order += 1;
+        let created_uncertain = !concrete_popup_url(&info_url) && self.blank_uncertain(now);
         self.pending.push_back(PendingPopup {
             target_id,
             opener: opener.to_string(),
@@ -1424,6 +1580,7 @@ impl PopupCorrelator {
             deadline: now + POPUP_MATCH_TIMEOUT,
             order,
             ambiguous: false,
+            created_uncertain,
         });
         while self.pending.len() > MAX_POPUP_QUEUE {
             if let Some(evicted) = self.pending.pop_front() {
@@ -1438,6 +1595,7 @@ impl PopupCorrelator {
             .pending
             .iter()
             .find(|popup| popup.target_id == target_id)
+            .or_else(|| self.held.iter().find(|popup| popup.target_id == target_id))
             .map(|popup| (popup.info_url.clone(), popup.opener.clone()));
         if let Some((url, opener)) = pending {
             if concrete_popup_url(&url) {
@@ -1461,6 +1619,7 @@ impl PopupCorrelator {
             self.record_expired(&url, &opener, now);
         }
         self.pending.retain(|popup| popup.target_id != target_id);
+        self.held.retain(|popup| popup.target_id != target_id);
         self.ready.retain(|event| {
             !matches!(
                 event,
@@ -2397,7 +2556,7 @@ impl View {
             )?;
             *self.page_scale.lock().expect("page scale") = 1.0;
         }
-        let waiter = self.nav.register_waiter();
+        let waiter = self.nav.register_waiter(url);
         let t0 = Instant::now();
         let deadline = t0 + self.browser.nav_timeout;
         let reply = match self.send("Page.navigate", json!({"url": url})) {
@@ -4123,7 +4282,9 @@ impl View {
                     .expect("main frame")
                     .as_deref()
                     .map_or(true, |id| id == frame_id);
-                self.nav.started_navigating(loader_id, url, is_main);
+                let navigation_type = p["navigationType"].as_str();
+                self.nav
+                    .started_navigating_with_type(loader_id, url, is_main, navigation_type);
                 None
             }
             "Page.frameRequestedNavigation" => {
@@ -5754,10 +5915,10 @@ mod tests {
     #[test]
     fn superseded_navigation_wait_returns_only_its_own_result() {
         let nav = NavState::default();
-        let a = nav.register_waiter();
+        let a = nav.register_waiter("https://a.test/");
         nav.started_navigating("L-a", "https://a.test/", true);
         assert!(nav.commit_main("L-a", "https://a.test/"));
-        let b = nav.register_waiter();
+        let b = nav.register_waiter("https://b.test/");
         nav.started_navigating("L-b", "https://b.test/", true);
         assert!(nav.commit_main("L-b", "https://b.test/"));
         assert!(nav.complete_loader("L-a", false, false).is_none());
@@ -5787,14 +5948,14 @@ mod tests {
     #[test]
     fn navigation_failure_stays_with_its_own_waiter() {
         let nav = Arc::new(NavState::default());
-        let a = nav.register_waiter();
+        let a = nav.register_waiter("https://a.test/");
         nav.started_navigating("L-a", "https://a.test/", true);
         nav.commit_main("L-a", "https://a.test/");
         let waiting = {
             let nav = Arc::clone(&nav);
             std::thread::spawn(move || nav.wait_load(a, Duration::from_millis(500)))
         };
-        let b = nav.register_waiter();
+        let b = nav.register_waiter("https://b.test/");
         nav.started_navigating("L-b", "https://b.test/", true);
         nav.commit_main("L-b", "https://b.test/");
         let url = nav
@@ -5830,7 +5991,7 @@ mod tests {
             ),
         ] {
             let nav = NavState::default();
-            let waiter = nav.register_waiter();
+            let waiter = nav.register_waiter(expected);
             nav.started_navigating(loader, started, true);
             assert!(nav.commit_main(loader, committed));
             let completed = nav
@@ -5848,7 +6009,7 @@ mod tests {
     #[test]
     fn same_document_fragment_reuses_last_loader_without_reply_id() {
         let nav = NavState::default();
-        let first = nav.register_waiter();
+        let first = nav.register_waiter("https://site.test/page");
         nav.started_navigating("L1", "https://site.test/page", true);
         assert!(nav.commit_main("L1", "https://site.test/page"));
         nav.record_loader_title("L1", "Page");
@@ -5860,7 +6021,7 @@ mod tests {
             }
             _ => panic!("expected first page"),
         }
-        let second = nav.register_waiter();
+        let second = nav.register_waiter("https://site.test/page#frag");
         nav.reply_received(second, None);
         let (url, title) = nav
             .navigated_within_document("https://site.test/page#frag")
@@ -5879,7 +6040,7 @@ mod tests {
     #[test]
     fn no_id_reply_binds_committed_loader_completed_before_reply() {
         let nav = NavState::default();
-        let waiter = nav.register_waiter();
+        let waiter = nav.register_waiter("https://a.test/");
         assert!(nav.commit_main("L-new", "https://a.test/"));
         assert!(nav.complete_loader("L-new", false, false).is_some());
         nav.reply_received(waiter, None);
@@ -5892,7 +6053,7 @@ mod tests {
     #[test]
     fn no_id_reply_binds_loader_committed_after_reply_without_start() {
         let nav = NavState::default();
-        let waiter = nav.register_waiter();
+        let waiter = nav.register_waiter("https://a.test/");
         nav.reply_received(waiter, None);
         assert!(nav.commit_main("L-new", "https://a.test/"));
         assert!(nav.complete_loader("L-new", false, false).is_some());
@@ -5905,7 +6066,7 @@ mod tests {
     #[test]
     fn no_id_reply_closes_binding_against_later_start() {
         let nav = NavState::default();
-        let waiter = nav.register_waiter();
+        let waiter = nav.register_waiter("https://requested.test/");
         nav.reply_received(waiter, None);
         nav.started_navigating("L-late", "https://late.test/", true);
         assert!(nav.commit_main("L-late", "https://late.test/"));
@@ -5919,7 +6080,7 @@ mod tests {
     #[test]
     fn replacement_without_waiter_supersedes_and_keeps_own_completion_url() {
         let nav = NavState::default();
-        let a = nav.register_waiter();
+        let a = nav.register_waiter("https://a.test/");
         nav.started_navigating("L-a", "https://a.test/", true);
         assert!(nav.commit_main("L-a", "https://a.test/"));
         nav.started_navigating("L-b", "https://b.test/", true);
@@ -5938,11 +6099,11 @@ mod tests {
     #[test]
     fn released_waiter_loader_ignores_late_commit() {
         let nav = NavState::default();
-        let old = nav.register_waiter();
+        let old = nav.register_waiter("https://old.test/");
         nav.started_navigating("L-old", "https://old.test/", true);
         nav.reply_received(old, Some("L-old"));
         nav.release_waiter(old);
-        let new = nav.register_waiter();
+        let new = nav.register_waiter("https://new.test/");
         nav.started_navigating("L-new", "https://new.test/", true);
         assert!(!nav.commit_main("L-old", "https://old.test/"));
         assert!(nav.commit_main("L-new", "https://new.test/"));
@@ -5956,7 +6117,7 @@ mod tests {
     #[test]
     fn completion_uses_loader_record_not_global_navigation_state() {
         let nav = NavState::default();
-        let waiter = nav.register_waiter();
+        let waiter = nav.register_waiter("https://a.test/");
         nav.started_navigating("L-a", "https://a.test/", true);
         assert!(nav.commit_main("L-a", "https://a.test/"));
         nav.record_loader_title("L-a", "Loader A");
@@ -5977,19 +6138,19 @@ mod tests {
     #[test]
     fn superseded_waiter_retires_before_failure_or_timeout() {
         let nav = NavState::default();
-        let a = nav.register_waiter();
+        let a = nav.register_waiter("https://a.test/");
         nav.started_navigating("L-a", "https://a.test/", true);
         assert!(nav.commit_main("L-a", "https://a.test/"));
         assert!(nav
             .fail_loader("L-a", "NAVIGATION_FAILED", "net::ERR_FAILED")
             .is_some());
-        let _b = nav.register_waiter();
+        let _b = nav.register_waiter("https://b.test/");
         assert!(matches!(
             nav.wait_load(a, Duration::from_millis(1)).expect("a"),
             WaitResult::Superseded
         ));
-        let c = nav.register_waiter();
-        let d = nav.register_waiter();
+        let c = nav.register_waiter("https://c.test/");
+        let d = nav.register_waiter("https://d.test/");
         nav.release_waiter(d);
         assert!(matches!(
             nav.wait_load(c, Duration::from_millis(0)),
@@ -6002,7 +6163,7 @@ mod tests {
         let nav = NavState::default();
         let big = format!("data:text/html;base64,{}", "A".repeat(32768));
         for i in 0..128 {
-            let waiter = nav.register_waiter();
+            let waiter = nav.register_waiter(&big);
             let main = format!("L-{i}");
             let sub = format!("S-{i}");
             nav.started_navigating(&main, &big, true);
@@ -6037,5 +6198,366 @@ mod tests {
             })
             .sum();
         assert!(bytes <= 4 * big.len());
+        let capacity: usize = g
+            .loaders
+            .values()
+            .map(|loader| {
+                loader.url.capacity()
+                    + loader
+                        .committed_url
+                        .as_ref()
+                        .map_or(0, |url| url.capacity())
+                    + loader.title.capacity()
+                    + loader
+                        .finished
+                        .as_ref()
+                        .map_or(0, |(url, title)| url.capacity() + title.capacity())
+                    + loader
+                        .failure
+                        .as_ref()
+                        .map_or(0, |(code, message)| code.capacity() + message.capacity())
+            })
+            .sum::<usize>()
+            + g.loader_order.iter().map(|id| id.capacity()).sum::<usize>()
+            + g.last_url.capacity()
+            + g.last_title.capacity();
+        assert!(capacity < 64 * 1024, "capacity {capacity}");
+    }
+
+    #[test]
+    fn stale_same_document_event_does_not_finish_pending_cross_document_load() {
+        let nav = NavState::default();
+        let a = nav.register_waiter("https://a.test/");
+        nav.started_navigating("L-a", "https://a.test/", true);
+        assert!(nav.commit_main("L-a", "https://a.test/"));
+        nav.record_loader_title("L-a", "A");
+        assert!(nav.complete_loader("L-a", false, false).is_some());
+        assert!(matches!(
+            nav.wait_load(a, Duration::from_millis(20)).expect("a"),
+            WaitResult::Loaded { .. }
+        ));
+        let b = nav.register_waiter("https://b.test/");
+        nav.started_navigating("L-b", "https://b.test/", true);
+        let event = nav
+            .navigated_within_document("https://a.test/#old")
+            .expect("same-document event");
+        assert_eq!(event.0, "https://a.test/#old");
+        assert!(nav.loader_needs_completion("L-b"));
+        assert!(matches!(
+            nav.wait_load(b, Duration::from_millis(5)),
+            Err(e) if e.code() == code::TIMEOUT
+        ));
+        nav.reply_received(b, Some("L-b"));
+        assert!(nav.commit_main("L-b", "https://b.test/"));
+        nav.record_loader_title("L-b", "B");
+        let (url, title) = nav.complete_loader("L-b", false, false).expect("complete B");
+        assert_eq!(url, "https://b.test/");
+        assert_eq!(title, "B");
+        match nav.wait_load(b, Duration::from_millis(20)).expect("b") {
+            WaitResult::Loaded { url, title } => {
+                assert_eq!(url, "https://b.test/");
+                assert_eq!(title, "B");
+            }
+            _ => panic!("expected B result"),
+        }
+    }
+
+    #[test]
+    fn same_document_event_during_cross_document_load_keeps_load_pending() {
+        let nav = NavState::default();
+        let b = nav.register_waiter("https://b.test/");
+        nav.started_navigating("L-b", "https://b.test/", true);
+        assert!(nav.commit_main("L-b", "https://b.test/"));
+        nav.record_loader_title("L-b", "Loading");
+        let event = nav
+            .navigated_within_document("https://b.test/#early")
+            .expect("same-document event");
+        assert_eq!(event.0, "https://b.test/#early");
+        assert_eq!(event.1, "Loading");
+        assert!(nav.loader_needs_completion("L-b"));
+        assert!(matches!(
+            nav.wait_load(b, Duration::from_millis(5)),
+            Err(e) if e.code() == code::TIMEOUT
+        ));
+        nav.reply_received(b, Some("L-b"));
+        let (url, title) = nav.complete_loader("L-b", false, false).expect("complete B");
+        assert_eq!(url, "https://b.test/");
+        assert_eq!(title, "Loading");
+        match nav.wait_load(b, Duration::from_millis(20)).expect("b") {
+            WaitResult::Loaded { url, title } => {
+                assert_eq!(url, "https://b.test/");
+                assert_eq!(title, "Loading");
+            }
+            _ => panic!("expected B result"),
+        }
+    }
+
+    #[test]
+    fn first_matching_same_document_event_wins_before_no_id_reply() {
+        let nav = NavState::default();
+        let waiter = nav.register_waiter("https://site.test/page#requested");
+        let (url, _) = nav
+            .navigated_within_document("https://site.test/page#requested")
+            .expect("first event");
+        assert_eq!(url, "https://site.test/page#requested");
+        let (second_url, _) = nav
+            .navigated_within_document("https://site.test/page#script")
+            .expect("second event");
+        assert_eq!(second_url, "https://site.test/page#script");
+        assert!(nav.inner.lock().expect("nav").loaders.is_empty());
+        nav.reply_received(waiter, None);
+        match nav.wait_load(waiter, Duration::from_millis(20)).expect("wait") {
+            WaitResult::Loaded { url, .. } => {
+                assert_eq!(url, "https://site.test/page#requested");
+            }
+            _ => panic!("expected requested fragment"),
+        }
+    }
+
+    #[test]
+    fn same_document_event_does_not_clear_failure() {
+        let nav = NavState::default();
+        let waiter = nav.register_waiter("https://a.test/");
+        nav.started_navigating("L-a", "https://a.test/", true);
+        assert!(nav.commit_main("L-a", "https://a.test/"));
+        assert!(nav
+            .fail_loader("L-a", "NAVIGATION_FAILED", "net::ERR_FAILED")
+            .is_some());
+        let event = nav
+            .navigated_within_document("https://a.test/#frag")
+            .expect("same-document event");
+        assert_eq!(event.0, "https://a.test/#frag");
+        match nav.wait_load(waiter, Duration::from_millis(20)).expect("wait") {
+            WaitResult::Failed { code: failure_code, .. } => {
+                assert_eq!(failure_code, "NAVIGATION_FAILED");
+            }
+            _ => panic!("expected failure"),
+        }
+    }
+
+    #[test]
+    fn closed_no_id_waiter_does_not_claim_unrelated_commit_completion() {
+        let nav = NavState::default();
+        let waiter = nav.register_waiter("https://requested.test/");
+        nav.reply_received(waiter, None);
+        assert!(nav.commit_main("L-x", "https://unrelated.test/"));
+        assert!(nav.complete_loader("L-x", false, false).is_some());
+        assert!(matches!(
+            nav.wait_load(waiter, Duration::from_millis(10)),
+            Err(e) if e.code() == code::TIMEOUT
+        ));
+    }
+
+    #[test]
+    fn closed_no_id_waiter_does_not_claim_unrelated_commit_failure() {
+        let nav = NavState::default();
+        let waiter = nav.register_waiter("https://requested.test/");
+        nav.reply_received(waiter, None);
+        assert!(nav.commit_main("L-x", "https://unrelated.test/"));
+        assert!(nav
+            .fail_loader("L-x", "NAVIGATION_FAILED", "net::ERR_FAILED")
+            .is_some());
+        assert!(matches!(
+            nav.wait_load(waiter, Duration::from_millis(10)),
+            Err(e) if e.code() == code::TIMEOUT
+        ));
+    }
+
+    #[test]
+    fn pa_same_document_event_during_reply_completed_load_keeps_loader_pending() {
+        let nav = NavState::default();
+        let waiter = nav.register_waiter("https://spa.test/");
+        nav.started_navigating("LX", "https://spa.test/", true);
+        nav.reply_received(waiter, Some("LX"));
+        assert!(nav.commit_main("LX", "https://spa.test/"));
+        nav.record_loader_title("LX", "SPA");
+        let event = nav
+            .navigated_within_document("https://spa.test/#/home")
+            .expect("same-document event");
+        assert_eq!(event.0, "https://spa.test/#/home");
+        assert_eq!(event.1, "SPA");
+        assert!(nav.loader_needs_completion("LX"));
+        assert!(matches!(
+            nav.wait_load(waiter, Duration::from_millis(5)),
+            Err(e) if e.code() == code::TIMEOUT
+        ));
+        let (url, title) = nav.complete_loader("LX", false, false).expect("real load completion");
+        assert_eq!(url, "https://spa.test/");
+        assert_eq!(title, "SPA");
+        match nav.wait_load(waiter, Duration::from_millis(20)).expect("wait") {
+            WaitResult::Loaded { url, title } => {
+                assert_eq!(url, "https://spa.test/");
+                assert_eq!(title, "SPA");
+            }
+            _ => panic!("expected real load result"),
+        }
+    }
+
+    #[test]
+    fn pg_same_document_event_without_waiter_keeps_loader_for_real_load() {
+        let nav = NavState::default();
+        nav.started_navigating("LY", "https://spa.test/", true);
+        assert!(nav.commit_main("LY", "https://spa.test/"));
+        let event = nav
+            .navigated_within_document("https://spa.test/#/boot")
+            .expect("same-document event");
+        assert_eq!(event.0, "https://spa.test/#/boot");
+        assert!(nav.loader_needs_completion("LY"));
+        {
+            let g = nav.inner.lock().expect("nav");
+            assert_eq!(g.loaders.len(), 1);
+            assert!(!g.loaders.keys().any(|id| id.starts_with("__same_document_")));
+        }
+        nav.record_loader_title("LY", "Real Title");
+        let (url, title) = nav.complete_loader("LY", false, false).expect("real load completion");
+        assert_eq!(url, "https://spa.test/");
+        assert_eq!(title, "Real Title");
+        assert_eq!(nav.snapshot()["title"], json!("Real Title"));
+    }
+
+    #[test]
+    fn pb_current_page_same_document_event_does_not_complete_other_waiter() {
+        let nav = NavState::default();
+        let a = nav.register_waiter("https://a.test/");
+        nav.started_navigating("L-a", "https://a.test/", true);
+        assert!(nav.commit_main("L-a", "https://a.test/"));
+        nav.record_loader_title("L-a", "A");
+        assert!(nav.complete_loader("L-a", false, false).is_some());
+        assert!(matches!(
+            nav.wait_load(a, Duration::from_millis(20)).expect("a"),
+            WaitResult::Loaded { .. }
+        ));
+        let b = nav.register_waiter("https://b.test/");
+        let event = nav
+            .navigated_within_document("https://a.test/#slide2")
+            .expect("same-document event");
+        assert_eq!(event.0, "https://a.test/#slide2");
+        assert_eq!(event.1, "A");
+        assert!(matches!(
+            nav.wait_load(b, Duration::from_millis(5)),
+            Err(e) if e.code() == code::TIMEOUT
+        ));
+        nav.started_navigating("L-b", "https://b.test/", true);
+        nav.reply_received(b, Some("L-b"));
+        assert!(nav.commit_main("L-b", "https://b.test/"));
+        nav.record_loader_title("L-b", "B");
+        let (url, title) = nav.complete_loader("L-b", false, false).expect("complete B");
+        assert_eq!(url, "https://b.test/");
+        assert_eq!(title, "B");
+        match nav.wait_load(b, Duration::from_millis(20)).expect("b") {
+            WaitResult::Loaded { url, title } => {
+                assert_eq!(url, "https://b.test/");
+                assert_eq!(title, "B");
+            }
+            _ => panic!("expected B result"),
+        }
+    }
+
+    #[test]
+    fn pc_same_document_event_after_cross_document_start_keeps_load_pending() {
+        let nav = NavState::default();
+        let c = nav.register_waiter("https://c.test/");
+        nav.started_navigating("L-c", "https://c.test/", true);
+        let event = nav
+            .navigated_within_document("https://a.test/#slide3")
+            .expect("same-document event");
+        assert_eq!(event.0, "https://a.test/#slide3");
+        assert!(nav.loader_needs_completion("L-c"));
+        assert!(matches!(
+            nav.wait_load(c, Duration::from_millis(5)),
+            Err(e) if e.code() == code::TIMEOUT
+        ));
+        nav.reply_received(c, Some("L-c"));
+        assert!(nav.commit_main("L-c", "https://c.test/"));
+        nav.record_loader_title("L-c", "C");
+        let (url, title) = nav.complete_loader("L-c", false, false).expect("C completion");
+        assert_eq!(url, "https://c.test/");
+        assert_eq!(title, "C");
+        match nav.wait_load(c, Duration::from_millis(20)).expect("c") {
+            WaitResult::Loaded { url, title } => {
+                assert_eq!(url, "https://c.test/");
+                assert_eq!(title, "C");
+            }
+            _ => panic!("expected C result"),
+        }
+    }
+
+    #[test]
+    fn same_document_navigation_type_completes_waiter_without_touching_loader() {
+        let nav = NavState::default();
+        let first = nav.register_waiter("https://site.test/page");
+        nav.started_navigating("L1", "https://site.test/page", true);
+        assert!(nav.commit_main("L1", "https://site.test/page"));
+        nav.record_loader_title("L1", "Page");
+        assert!(nav.complete_loader("L1", false, false).is_some());
+        assert!(matches!(
+            nav.wait_load(first, Duration::from_millis(20)).expect("first"),
+            WaitResult::Loaded { .. }
+        ));
+        let second = nav.register_waiter("https://site.test/page#frag");
+        nav.started_navigating_with_type(
+            "L1",
+            "https://site.test/page#frag",
+            true,
+            Some("sameDocument"),
+        );
+        let event = nav
+            .navigated_within_document("https://site.test/page#frag")
+            .expect("same-document event");
+        assert_eq!(event.0, "https://site.test/page#frag");
+        assert_eq!(event.1, "Page");
+        match nav.wait_load(second, Duration::from_millis(20)).expect("second") {
+            WaitResult::Loaded { url, title } => {
+                assert_eq!(url, "https://site.test/page#frag");
+                assert_eq!(title, "Page");
+            }
+            _ => panic!("expected same document result"),
+        }
+    }
+
+    #[test]
+    fn cancelled_blank_uncertain_window_holds_earlier_blank_target() {
+        let now = Instant::now();
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("ta".into(), "about:blank".into(), now);
+        correlator.cancel("ta", now);
+        assert!(correlator.flush(now + Duration::from_millis(100)).is_empty());
+        correlator.on_popup("tb".into(), "about:blank".into(), now + Duration::from_millis(100));
+        correlator.on_window_open(
+            "https://b.test/".into(),
+            false,
+            now + Duration::from_millis(110),
+        );
+        assert!(correlator.flush(now + Duration::from_millis(111)).is_empty());
+        correlator.on_window_open(
+            "https://c.test/".into(),
+            true,
+            now + Duration::from_millis(520),
+        );
+        correlator.on_popup("tc".into(), "about:blank".into(), now + Duration::from_millis(530));
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(531)),
+            vec![ViewEvent::NewWindow {
+                target_id: "tc".into(),
+                url: "https://c.test/".into(),
+                is_dialog: false,
+                is_user_gesture: true,
+            }]
+        );
+        assert_eq!(correlator.take_opened_url("tc"), Some("https://c.test/".into()));
+        let late = correlator.flush(now + Duration::from_millis(1100));
+        assert!(!late.iter().any(|event| matches!(
+            event,
+            ViewEvent::NewWindow { target_id, .. } if target_id == "tc"
+        )));
+        assert_eq!(
+            late,
+            vec![ViewEvent::NewWindow {
+                target_id: "tb".into(),
+                url: String::new(),
+                is_dialog: false,
+                is_user_gesture: false,
+            }]
+        );
     }
 }
