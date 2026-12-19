@@ -52,7 +52,7 @@ steps:
   - service_ctl:
       module: system.battery
       op: set
-      args: {charging: false, level: 15, storage_low: true}
+      args: {charging: false, level: 20, storage_low: true}
       expect:
         ok: true
         op: set
@@ -67,7 +67,7 @@ steps:
   - service_ctl:
       module: system.battery
       op: set
-      args: {charging: false, level: 15, storage_low: true}
+      args: {charging: false, level: 20, storage_low: true}
       expect:
         ok: true
         op: set
