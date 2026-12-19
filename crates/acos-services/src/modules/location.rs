@@ -100,6 +100,13 @@
 //!
 //! ## What is scripted, and what is not implemented
 //!
+//! * On attach, every provider starts with a default fix at the Googleplex
+//!   (`37.4220, -122.0841`, accuracy 4.0), like the stock Android emulator.
+//!   `getLastLocation`, `getCurrentLocation`, and new listener registrations
+//!   receive it without `set_location`.
+//!   `config.initial` replaces the default; `config.initial: "none"` or `null`
+//!   starts with no fix. `reset` clears delivered fixes and the geocoder script
+//!   and restores the attach-time fix.
 //! * Every fix the module ever delivers is recorded (provider, lat/lng,
 //!   accuracy, timestamps) and summarised in [`ModuleReport::reason`], so a
 //!   verdict can cite what the session actually received.
@@ -265,6 +272,13 @@ pub mod mask {
 
 /// The four providers an API-34 phone publishes.
 pub const PROVIDERS: [&str; 4] = ["gps", "network", "fused", "passive"];
+
+/// The stock Android emulator default fix at the Googleplex.
+pub const DEFAULT_LATITUDE: f64 = 37.4220;
+/// The stock Android emulator default longitude at the Googleplex.
+pub const DEFAULT_LONGITUDE: f64 = -122.0841;
+/// Accuracy of the built-in default fix, in metres.
+pub const DEFAULT_ACCURACY: f32 = 4.0;
 
 /// `LocationFudger.MIN_ACCURACY_M` (`fudger/LocationFudger.java:35`).
 const COARSE_MIN_ACCURACY_M: f32 = 200.0;
@@ -1192,7 +1206,7 @@ const CONTROL_OPS: [ControlOp; 9] = [
     },
     ControlOp {
         name: "reset",
-        args: "none — clears delivered fixes and the geocoder script",
+        args: "none — clears delivered fixes and geocoder, restores the attach-time fix",
     },
 ];
 
@@ -1201,7 +1215,7 @@ fn manifest_ref() -> &'static ModuleManifest {
     static MANIFEST: ModuleManifest = ModuleManifest {
         id: MODULE_ID,
         version: "1.0.0",
-        summary: "location: scripted providers, fixes, tracks and geocoder (no GPS in a sandbox)",
+        summary: "location: scripted providers, default Googleplex fix, tracks and geocoder (no GPS in a sandbox)",
         services: &[ServiceProvide {
             name: SERVICE_NAME,
             descriptor: DESCRIPTOR,
@@ -1243,6 +1257,14 @@ pub struct LocationModule {
     /// dropped).
     fire: Option<crate::host::FireSender>,
     profile: Profile,
+    initial_fix: InitialFix,
+}
+
+#[derive(Clone, Debug)]
+enum InitialFix {
+    Default,
+    None,
+    Custom(Fix),
 }
 
 impl LocationModule {
@@ -1254,6 +1276,7 @@ impl LocationModule {
             last_stamp: Stamp::new(),
             fire: None,
             profile: Profile::Off,
+            initial_fix: InitialFix::Default,
         }
     }
 
@@ -2016,6 +2039,10 @@ impl ServiceObject for LocationService {
                             "reason": "registration",
                         }));
                     }
+                    if let Some(fix) = state.permitted_last(&provider) {
+                        state.pending.push(location_delivery(listener, &fix));
+                        state.record(&fix, "listener");
+                    }
                 }
                 write_no_exception(reply);
             }
@@ -2524,6 +2551,45 @@ fn optional_f64(args: &Value, key: &str) -> Result<Option<f64>> {
     }
 }
 
+fn apply_initial_fix(state: &mut LocationState, initial: &InitialFix) {
+    match initial {
+        InitialFix::Default => {
+            for name in PROVIDERS {
+                if let Some(provider) = state.providers.get_mut(name) {
+                    provider.last = Some(Fix::now(
+                        name,
+                        DEFAULT_LATITUDE,
+                        DEFAULT_LONGITUDE,
+                        DEFAULT_ACCURACY,
+                    ));
+                }
+            }
+        }
+        InitialFix::None => {
+            for provider in state.providers.values_mut() {
+                provider.last = None;
+            }
+        }
+        InitialFix::Custom(fix) => {
+            for provider in state.providers.values_mut() {
+                provider.last = None;
+            }
+            if let Some(provider) = state.providers.get_mut(fix.provider.as_str()) {
+                provider.last = Some(fix.clone());
+            }
+        }
+    }
+}
+
+fn initial_fix_from_config(config: &ModuleConfig) -> Result<InitialFix> {
+    match config.get("initial") {
+        None => Ok(InitialFix::Default),
+        Some(Value::Null) => Ok(InitialFix::None),
+        Some(Value::String(text)) if text == "none" => Ok(InitialFix::None),
+        Some(initial) => Ok(InitialFix::Custom(fix_from_json(initial, "gps")?)),
+    }
+}
+
 /// Build a [`Fix`] from a control payload.
 fn fix_from_json(args: &Value, default_provider: &str) -> Result<Fix> {
     let latitude = require_f64(args, "lat")?;
@@ -2723,12 +2789,8 @@ impl Module for LocationModule {
         if let Some(geocoder) = config.get("geocoder") {
             state.geocoder = Some(geocoder_from_json(geocoder)?);
         }
-        if let Some(initial) = config.get("initial") {
-            let fix = fix_from_json(initial, "gps")?;
-            if let Some(provider) = state.providers.get_mut(fix.provider.as_str()) {
-                provider.last = Some(fix);
-            }
-        }
+        let initial_fix = initial_fix_from_config(config)?;
+        apply_initial_fix(&mut state, &initial_fix);
         // The attached state replaces the module's own, so a second attach
         // always starts from the config (never from a stale session).
         let state = Arc::new(Mutex::new(state));
@@ -2758,6 +2820,7 @@ impl Module for LocationModule {
         self.last_stamp = stamp;
         self.fire = fire;
         self.profile = profile;
+        self.initial_fix = initial_fix;
         Ok(())
     }
 
@@ -2790,6 +2853,7 @@ impl Module for LocationModule {
         self.last_stamp = Stamp::new();
         self.fire = None;
         self.profile = Profile::Off;
+        self.initial_fix = InitialFix::Default;
         Ok(())
     }
 
@@ -3055,10 +3119,12 @@ impl Module for LocationModule {
             }
             "delivered" => Ok(self.delivered_json()),
             "reset" => {
+                let initial_fix = self.initial_fix.clone();
                 let mut state = self.lock();
                 state.delivered.clear();
                 state.delivered_count = 0;
                 state.geocoder = None;
+                apply_initial_fix(&mut state, &initial_fix);
                 Ok(json!({"reset": true}))
             }
             other => Err(ServiceError::ModuleRejected {

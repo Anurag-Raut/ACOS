@@ -24,6 +24,7 @@ services:
     profile: scripted
     config:
       permissions: fine
+      initial: "none"
 steps:
   - launch:
       activity: dev.acos.fixtures.locationprobe/.MainActivity

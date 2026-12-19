@@ -920,6 +920,15 @@ senders ignore it) and delivers the merged activity/broadcast/service intent.
 `service_ctl set_location` reports `pending_intent_fires`. Full scenario:
 `scenarios/location-pending-intent.yaml`.
 
+**Default fix.** On attach, `location` sets a default fix on every provider
+(`gps`, `network`, `fused`, `passive`) at the Googleplex (`37.4220, -122.0841`,
+accuracy 4.0), like the stock Android emulator. `getLastLocation`,
+`getCurrentLocation`, and new listener registrations receive it without
+`set_location`. `config.initial: {lat, lng, ...}` replaces the
+default; `config.initial: "none"` or `null` starts with no fix. `reset` clears
+delivered fixes and the geocoder script and restores the attach-time fix
+(default, `config.initial`, or no fix).
+
 A `PendingIntent` a module fires (a notification `tap`, a location fix) is a
 real `IIntentSender.send`: a **mutable** sender's fill-in is merged and
 delivered, an `FLAG_IMMUTABLE` sender's is ignored and named on the evidence

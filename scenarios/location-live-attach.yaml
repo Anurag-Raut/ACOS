@@ -66,7 +66,7 @@ steps:
       module: location
       op: attach
       profile: scripted
-      config: {permissions: fine}
+      config: {permissions: fine, initial: "none"}
   # 3. The SAME cached `LocationManager` re-runs the whole probe (the app's own
   # button handler) and now sees the phone's providers.
   - tap: {selector: {id: check}}
