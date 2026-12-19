@@ -2378,6 +2378,8 @@ struct PopupCorrelator {
     cancelled: VecDeque<String>,
     ready: VecDeque<ViewEvent>,
     evicted: VecDeque<String>,
+    quarantines: HashMap<String, Instant>,
+    quarantine_overflow: Option<Instant>,
     next_order: u64,
 }
 
@@ -2395,8 +2397,58 @@ impl PopupCorrelator {
             cancelled: VecDeque::new(),
             ready: VecDeque::new(),
             evicted: VecDeque::new(),
+            quarantines: HashMap::new(),
+            quarantine_overflow: None,
             next_order: 0,
         }
+    }
+
+    fn expire_quarantines(&mut self, now: Instant) {
+        self.quarantines.retain(|_, deadline| *deadline > now);
+        if self.quarantine_overflow.is_some_and(|deadline| deadline <= now) {
+            self.quarantine_overflow = None;
+        }
+    }
+
+    fn is_quarantined(&mut self, opener: &str, now: Instant) -> bool {
+        self.expire_quarantines(now);
+        self.quarantines
+            .get(opener)
+            .is_some_and(|deadline| *deadline > now)
+            || self
+                .quarantine_overflow
+                .is_some_and(|deadline| deadline > now)
+    }
+
+    fn mark_opener_ambiguous(&mut self, opener: &str) {
+        for open in self.opens.iter_mut() {
+            if open.opener == opener {
+                open.ambiguous = true;
+            }
+        }
+        for popup in self.pending.iter_mut() {
+            if popup.opener == opener && !concrete_popup_url(&popup.info_url) {
+                popup.ambiguous = true;
+            }
+        }
+    }
+
+    fn quarantine(&mut self, opener: &str, now: Instant) {
+        self.expire_quarantines(now);
+        let deadline = now + POPUP_MATCH_TIMEOUT;
+        if let Some(existing) = self.quarantines.get_mut(opener) {
+            if *existing < deadline {
+                *existing = deadline;
+            }
+        } else if self.quarantines.len() < MAX_POPUP_RETAINED {
+            self.quarantines.insert(opener.to_string(), deadline);
+        } else {
+            self.quarantine_overflow = Some(
+                self.quarantine_overflow
+                    .map_or(deadline, |existing| existing.max(deadline)),
+            );
+        }
+        self.mark_opener_ambiguous(opener);
     }
 
     fn record_expired(&mut self, url: &str, opener: &str, now: Instant) {
@@ -2415,6 +2467,9 @@ impl PopupCorrelator {
     }
 
     fn finalize_unmatched(&mut self, popup: PendingPopup, now: Instant) {
+        if !concrete_popup_url(&popup.info_url) {
+            self.quarantine(&popup.opener, now);
+        }
         self.record_expired(&popup.info_url, &popup.opener, now);
         self.ready.push_back(Self::new_window_event(
             popup.target_id,
@@ -2425,6 +2480,7 @@ impl PopupCorrelator {
     }
 
     fn expire(&mut self, now: Instant) {
+        self.expire_quarantines(now);
         while self.opens.front().is_some_and(|open| open.deadline <= now) {
             self.opens.pop_front();
         }
@@ -2445,7 +2501,8 @@ impl PopupCorrelator {
         }
     }
 
-    fn pair(&mut self, _now: Instant) {
+    fn pair(&mut self, now: Instant) {
+        self.expire(now);
         loop {
             if self.opens.iter().any(|open| open.after_expired) {
                 self.opens.retain(|open| !open.after_expired);
@@ -2587,6 +2644,7 @@ impl PopupCorrelator {
 
     fn on_window_open_from(&mut self, opener: &str, url: String, gesture: bool, now: Instant) {
         self.expire(now);
+        let quarantined = self.is_quarantined(opener, now);
         let mut after_expired = false;
         if concrete_popup_url(&url) {
             if let Some(pos) = self.expired.iter().position(|expired| {
@@ -2605,7 +2663,7 @@ impl PopupCorrelator {
             deadline: now + POPUP_MATCH_TIMEOUT,
             order,
             after_expired,
-            ambiguous: false,
+            ambiguous: quarantined,
         });
         while self.opens.len() > MAX_POPUP_QUEUE {
             self.opens.pop_front();
@@ -2623,6 +2681,8 @@ impl PopupCorrelator {
             return;
         }
         self.expire(now);
+        let ambiguous =
+            !concrete_popup_url(&info_url) && self.is_quarantined(opener, now);
         let order = self.next_order;
         self.next_order += 1;
         self.pending.push_back(PendingPopup {
@@ -2631,10 +2691,13 @@ impl PopupCorrelator {
             info_url,
             deadline: now + POPUP_MATCH_TIMEOUT,
             order,
-            ambiguous: false,
+            ambiguous,
         });
         while self.pending.len() > MAX_POPUP_QUEUE {
             if let Some(evicted) = self.pending.pop_front() {
+                if !concrete_popup_url(&evicted.info_url) {
+                    self.quarantine(&evicted.opener, now);
+                }
                 self.evicted.push_back(evicted.target_id);
             }
         }
@@ -2642,13 +2705,18 @@ impl PopupCorrelator {
     }
 
     fn cancel(&mut self, target_id: &str, now: Instant) {
+        self.expire(now);
         let pending = self
             .pending
             .iter()
             .find(|popup| popup.target_id == target_id)
             .map(|popup| (popup.info_url.clone(), popup.opener.clone()));
         if let Some((url, opener)) = pending {
-            self.record_expired(&url, &opener, now);
+            if concrete_popup_url(&url) {
+                self.record_expired(&url, &opener, now);
+            } else {
+                self.quarantine(&opener, now);
+            }
         } else if let Some((url, opener)) = self.ready.iter().find_map(|event| match event {
             ViewEvent::NewWindow {
                 target_id: id, url, ..
@@ -2693,7 +2761,6 @@ impl PopupCorrelator {
     }
 
     fn flush(&mut self, now: Instant) -> Vec<ViewEvent> {
-        self.pair(now);
         self.expire(now);
         self.pair(now);
         let mut out: Vec<ViewEvent> = self.ready.drain(..).collect();
@@ -6696,6 +6763,15 @@ mod tests {
         );
     }
 
+    fn popup_event(target: &str, url: &str, gesture: bool) -> ViewEvent {
+        ViewEvent::NewWindow {
+            target_id: target.to_string(),
+            url: url.to_string(),
+            is_dialog: false,
+            is_user_gesture: gesture,
+        }
+    }
+
     #[test]
     fn popup_cancelled_blank_does_not_taint_next_open() {
         let now = Instant::now();
@@ -6707,12 +6783,19 @@ mod tests {
         correlator.on_popup("tr".into(), "about:blank".into(), later);
         assert_eq!(
             correlator.flush(later + Duration::from_millis(1)),
-            vec![ViewEvent::NewWindow {
-                target_id: "tr".into(),
-                url: "https://real.test/".into(),
-                is_dialog: false,
-                is_user_gesture: true,
-            }]
+            vec![popup_event("tr", "", false)]
+        );
+        assert_eq!(correlator.take_opened_url("tr"), Some(String::new()));
+        let recovered = now + Duration::from_millis(1100);
+        correlator.on_window_open("https://real.test/".into(), true, recovered);
+        correlator.on_popup("tr2".into(), "about:blank".into(), recovered);
+        assert_eq!(
+            correlator.flush(recovered + Duration::from_millis(1)),
+            vec![popup_event("tr2", "https://real.test/", true)]
+        );
+        assert_eq!(
+            correlator.take_opened_url("tr2"),
+            Some("https://real.test/".to_string())
         );
     }
 
@@ -6723,24 +6806,542 @@ mod tests {
         correlator.on_popup("tz".into(), "about:blank".into(), now);
         assert_eq!(
             correlator.flush(now + Duration::from_millis(500)),
-            vec![ViewEvent::NewWindow {
-                target_id: "tz".into(),
-                url: String::new(),
-                is_dialog: false,
-                is_user_gesture: false,
-            }]
+            vec![popup_event("tz", "", false)]
         );
         let later = now + Duration::from_millis(600);
         correlator.on_window_open("https://real.test/".into(), true, later);
         correlator.on_popup("tr".into(), "about:blank".into(), later);
         assert_eq!(
             correlator.flush(later + Duration::from_millis(1)),
-            vec![ViewEvent::NewWindow {
-                target_id: "tr".into(),
-                url: "https://real.test/".into(),
-                is_dialog: false,
-                is_user_gesture: true,
+            vec![popup_event("tr", "", false)]
+        );
+        assert_eq!(correlator.take_opened_url("tr"), Some(String::new()));
+        let recovered = now + Duration::from_millis(1100);
+        correlator.on_window_open("https://real.test/".into(), true, recovered);
+        correlator.on_popup("tr2".into(), "about:blank".into(), recovered);
+        assert_eq!(
+            correlator.flush(recovered + Duration::from_millis(1)),
+            vec![popup_event("tr2", "https://real.test/", true)]
+        );
+        assert_eq!(
+            correlator.take_opened_url("tr2"),
+            Some("https://real.test/".to_string())
+        );
+    }
+
+    #[test]
+    fn popup_cancel_quarantines_late_and_reverse_orders() {
+        let now = Instant::now();
+        let forward = now + Duration::from_secs(10);
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("A".into(), "about:blank".into(), forward);
+        correlator.cancel("A", forward);
+        assert!(correlator
+            .flush(forward + Duration::from_millis(1))
+            .is_empty());
+        correlator.on_window_open(
+            "https://late.test/".into(),
+            true,
+            forward + Duration::from_millis(450),
+        );
+        assert!(correlator
+            .flush(forward + Duration::from_millis(451))
+            .is_empty());
+        correlator.on_popup(
+            "B".into(),
+            "about:blank".into(),
+            forward + Duration::from_millis(510),
+        );
+        assert_eq!(
+            correlator.flush(forward + Duration::from_millis(511)),
+            vec![popup_event("B", "", false)]
+        );
+        assert_eq!(correlator.take_opened_url("B"), Some(String::new()));
+        assert_eq!(correlator.take_opened_url("B"), None);
+        correlator.on_window_open(
+            "https://late.test/".into(),
+            false,
+            forward + Duration::from_millis(520),
+        );
+        assert!(correlator
+            .flush(forward + Duration::from_millis(1100))
+            .is_empty());
+
+        let reverse = now + Duration::from_secs(20);
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("A".into(), "about:blank".into(), reverse);
+        correlator.cancel("A", reverse);
+        correlator.on_popup(
+            "B".into(),
+            "about:blank".into(),
+            reverse + Duration::from_millis(50),
+        );
+        correlator.on_window_open(
+            "https://late.test/".into(),
+            true,
+            reverse + Duration::from_millis(60),
+        );
+        assert_eq!(
+            correlator.flush(reverse + Duration::from_millis(61)),
+            vec![popup_event("B", "", false)]
+        );
+        assert_eq!(correlator.take_opened_url("B"), Some(String::new()));
+        correlator.on_window_open(
+            "https://late.test/".into(),
+            false,
+            reverse + Duration::from_millis(70),
+        );
+        assert!(correlator
+            .flush(reverse + Duration::from_millis(600))
+            .is_empty());
+
+        let evict = now + Duration::from_secs(30);
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup_from("o", "old".into(), "about:blank".into(), evict);
+        for i in 1..16 {
+            correlator.on_popup_from(
+                "o",
+                format!("f{i}"),
+                "about:blank".into(),
+                evict,
+            );
+        }
+        correlator.on_popup_from("o", "new".into(), "about:blank".into(), evict);
+        assert_eq!(
+            correlator.flush(evict + Duration::from_millis(1)),
+            vec![ViewEvent::PopupEvicted {
+                target_id: "old".into(),
             }]
+        );
+        correlator.on_window_open_from(
+            "o",
+            "https://evicted.test/".into(),
+            true,
+            evict + Duration::from_millis(100),
+        );
+        assert_eq!(
+            correlator.flush(evict + Duration::from_millis(101)),
+            vec![popup_event("f1", "", false)]
+        );
+        assert_eq!(correlator.take_opened_url("f1"), Some(String::new()));
+        let rest = correlator.flush(evict + Duration::from_millis(600));
+        assert_eq!(rest.len(), 15);
+        assert!(rest.iter().all(|event| matches!(
+            event,
+            ViewEvent::NewWindow {
+                url,
+                is_user_gesture: false,
+                ..
+            } if url.is_empty()
+        )));
+        let recovered = evict + Duration::from_millis(1200);
+        correlator.on_window_open_from(
+            "o",
+            "https://recovered.test/".into(),
+            true,
+            recovered,
+        );
+        correlator.on_popup_from("o", "ok".into(), "about:blank".into(), recovered);
+        assert_eq!(
+            correlator.flush(recovered + Duration::from_millis(1)),
+            vec![popup_event("ok", "https://recovered.test/", true)]
+        );
+    }
+
+    #[test]
+    fn popup_quarantine_boundary_orders_and_extension() {
+        let now = Instant::now();
+        let base = now + Duration::from_secs(10);
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("A".into(), "about:blank".into(), base);
+        correlator.cancel("A", base);
+        correlator.on_popup(
+            "B".into(),
+            "about:blank".into(),
+            base + Duration::from_millis(100),
+        );
+        correlator.on_window_open(
+            "https://b.test/".into(),
+            false,
+            base + Duration::from_millis(110),
+        );
+        assert_eq!(
+            correlator.flush(base + Duration::from_millis(111)),
+            vec![popup_event("B", "", false)]
+        );
+        assert_eq!(correlator.take_opened_url("B"), Some(String::new()));
+        let next = base + Duration::from_millis(520);
+        correlator.on_window_open("https://c.test/".into(), true, next);
+        correlator.on_popup(
+            "C".into(),
+            "about:blank".into(),
+            base + Duration::from_millis(530),
+        );
+        assert_eq!(
+            correlator.flush(base + Duration::from_millis(531)),
+            vec![popup_event("C", "https://c.test/", true)]
+        );
+        assert_eq!(
+            correlator.take_opened_url("C"),
+            Some("https://c.test/".to_string())
+        );
+
+        let forward = now + Duration::from_secs(20);
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("A".into(), "about:blank".into(), forward);
+        correlator.cancel("A", forward);
+        correlator.on_window_open(
+            "https://b.test/".into(),
+            false,
+            forward + Duration::from_millis(495),
+        );
+        correlator.on_popup(
+            "B".into(),
+            "about:blank".into(),
+            forward + Duration::from_millis(505),
+        );
+        assert_eq!(
+            correlator.flush(forward + Duration::from_millis(506)),
+            vec![popup_event("B", "", false)]
+        );
+        assert_eq!(correlator.take_opened_url("B"), Some(String::new()));
+        assert_eq!(correlator.take_opened_url("B"), None);
+        correlator.on_window_open(
+            "https://c.test/".into(),
+            true,
+            forward + Duration::from_millis(750),
+        );
+        correlator.on_popup(
+            "C".into(),
+            "about:blank".into(),
+            forward + Duration::from_millis(760),
+        );
+        assert_eq!(
+            correlator.flush(forward + Duration::from_millis(761)),
+            vec![popup_event("C", "https://c.test/", true)]
+        );
+        assert_eq!(correlator.take_opened_url("C"), Some("https://c.test/".to_string()));
+        assert!(correlator
+            .flush(forward + Duration::from_millis(1200))
+            .is_empty());
+
+        let reverse = now + Duration::from_secs(30);
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("A".into(), "about:blank".into(), reverse);
+        correlator.cancel("A", reverse);
+        correlator.on_popup(
+            "B".into(),
+            "about:blank".into(),
+            reverse + Duration::from_millis(495),
+        );
+        correlator.on_window_open(
+            "https://b.test/".into(),
+            false,
+            reverse + Duration::from_millis(505),
+        );
+        assert_eq!(
+            correlator.flush(reverse + Duration::from_millis(506)),
+            vec![popup_event("B", "", false)]
+        );
+        assert_eq!(correlator.take_opened_url("B"), Some(String::new()));
+        correlator.on_window_open(
+            "https://c.test/".into(),
+            true,
+            reverse + Duration::from_millis(750),
+        );
+        correlator.on_popup(
+            "C".into(),
+            "about:blank".into(),
+            reverse + Duration::from_millis(760),
+        );
+        assert_eq!(
+            correlator.flush(reverse + Duration::from_millis(761)),
+            vec![popup_event("C", "https://c.test/", true)]
+        );
+
+        for (offset, expected) in [(499, false), (500, true), (501, true)] {
+            let t = now + Duration::from_secs(40) + Duration::from_millis(offset);
+            let start = t - Duration::from_millis(offset);
+            let mut correlator = PopupCorrelator::new();
+            correlator.on_popup("A".into(), "about:blank".into(), start);
+            correlator.cancel("A", start);
+            correlator.on_window_open("https://edge.test/".into(), true, t);
+            correlator.on_popup("B".into(), "about:blank".into(), t);
+            let expected_url = if expected { "https://edge.test/" } else { "" };
+            assert_eq!(
+                correlator.flush(t + Duration::from_millis(1)),
+                vec![popup_event("B", expected_url, expected)],
+                "offset {offset}"
+            );
+        }
+
+        let ext = now + Duration::from_secs(50);
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("A1".into(), "about:blank".into(), ext);
+        correlator.cancel("A1", ext);
+        correlator.on_popup(
+            "A2".into(),
+            "about:blank".into(),
+            ext + Duration::from_millis(100),
+        );
+        correlator.cancel("A2", ext + Duration::from_millis(200));
+        correlator.on_window_open(
+            "https://ext.test/".into(),
+            true,
+            ext + Duration::from_millis(600),
+        );
+        correlator.on_popup(
+            "B".into(),
+            "about:blank".into(),
+            ext + Duration::from_millis(600),
+        );
+        assert_eq!(
+            correlator.flush(ext + Duration::from_millis(601)),
+            vec![popup_event("B", "", false)]
+        );
+        assert_eq!(correlator.take_opened_url("B"), Some(String::new()));
+        correlator.on_window_open(
+            "https://after.test/".into(),
+            true,
+            ext + Duration::from_millis(750),
+        );
+        correlator.on_popup(
+            "C".into(),
+            "about:blank".into(),
+            ext + Duration::from_millis(750),
+        );
+        assert_eq!(
+            correlator.flush(ext + Duration::from_millis(751)),
+            vec![popup_event("C", "https://after.test/", true)]
+        );
+    }
+
+    #[test]
+    fn popup_quarantine_keeps_concrete_url_stale_guard_and_preflush_cancel() {
+        let now = Instant::now();
+        let base = now + Duration::from_secs(10);
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("A".into(), "about:blank".into(), base);
+        correlator.cancel("A", base);
+        correlator.on_window_open(
+            "https://known.test/".into(),
+            true,
+            base + Duration::from_millis(100),
+        );
+        correlator.on_popup(
+            "T".into(),
+            "https://known.test/".into(),
+            base + Duration::from_millis(110),
+        );
+        assert_eq!(
+            correlator.flush(base + Duration::from_millis(111)),
+            vec![popup_event("T", "https://known.test/", false)]
+        );
+        assert_eq!(
+            correlator.take_opened_url("T"),
+            Some("https://known.test/".to_string())
+        );
+        assert_eq!(correlator.take_opened_url("T"), None);
+
+        let stale = now + Duration::from_secs(20);
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("A".into(), "about:blank".into(), stale);
+        correlator.cancel("A", stale);
+        correlator.on_popup(
+            "S".into(),
+            "https://stale.test/".into(),
+            stale + Duration::from_millis(100),
+        );
+        assert_eq!(
+            correlator.flush(stale + Duration::from_millis(600)),
+            vec![popup_event("S", "https://stale.test/", false)]
+        );
+        correlator.on_window_open(
+            "https://stale.test/".into(),
+            true,
+            stale + Duration::from_millis(700),
+        );
+        correlator.on_popup(
+            "S2".into(),
+            "https://stale.test/".into(),
+            stale + Duration::from_millis(700),
+        );
+        assert!(correlator
+            .flush(stale + Duration::from_millis(701))
+            .is_empty());
+        assert_eq!(
+            correlator.flush(stale + Duration::from_millis(1200)),
+            vec![popup_event("S2", "https://stale.test/", false)]
+        );
+
+        let pre = now + Duration::from_secs(30);
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("P".into(), "about:blank".into(), pre);
+        correlator.cancel("P", pre);
+        assert!(correlator
+            .flush(pre + Duration::from_millis(1))
+            .is_empty());
+        assert_eq!(correlator.take_opened_url("P"), None);
+        correlator.on_window_open(
+            "https://blocked.test/".into(),
+            true,
+            pre + Duration::from_millis(100),
+        );
+        correlator.on_popup(
+            "Q".into(),
+            "about:blank".into(),
+            pre + Duration::from_millis(100),
+        );
+        assert_eq!(
+            correlator.flush(pre + Duration::from_millis(101)),
+            vec![popup_event("Q", "", false)]
+        );
+        assert_eq!(correlator.take_opened_url("Q"), Some(String::new()));
+        correlator.cancel("P", pre + Duration::from_millis(400));
+        correlator.on_window_open(
+            "https://recovered.test/".into(),
+            true,
+            pre + Duration::from_millis(600),
+        );
+        correlator.on_popup(
+            "R".into(),
+            "about:blank".into(),
+            pre + Duration::from_millis(600),
+        );
+        assert_eq!(
+            correlator.flush(pre + Duration::from_millis(601)),
+            vec![popup_event("R", "https://recovered.test/", true)]
+        );
+        assert_eq!(correlator.cancelled.len(), 1);
+    }
+
+    #[test]
+    fn popup_quarantine_drains_sixty_four_pairs_and_bounds_floods() {
+        let now = Instant::now();
+        let base = now + Duration::from_secs(10);
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("A".into(), "about:blank".into(), base);
+        correlator.cancel("A", base);
+        for i in 0..64 {
+            let t = base + Duration::from_millis(5 * (i + 1));
+            let target = format!("b{i}");
+            let url = format!("https://burst{i}.test/");
+            if i % 2 == 0 {
+                correlator.on_window_open(url, true, t);
+                correlator.on_popup(target.clone(), "about:blank".into(), t);
+            } else {
+                correlator.on_popup(target.clone(), "about:blank".into(), t);
+                correlator.on_window_open(url, true, t);
+            }
+            assert_eq!(
+                correlator.flush(t + Duration::from_millis(1)),
+                vec![popup_event(&target, "", false)],
+                "pair {i}"
+            );
+            assert_eq!(correlator.pending.len(), 0);
+            assert_eq!(correlator.opens.len(), 0);
+            assert_eq!(correlator.take_opened_url(&target), Some(String::new()));
+            assert_eq!(correlator.take_opened_url(&target), None);
+            assert!(correlator
+                .flush(t + Duration::from_millis(1))
+                .is_empty());
+        }
+        assert!(correlator.ready.is_empty());
+        assert!(correlator.evicted.is_empty());
+        assert_eq!(correlator.flush(base + Duration::from_millis(600)), vec![]);
+        assert!(correlator.quarantines.is_empty());
+        correlator.on_window_open(
+            "https://after.test/".into(),
+            true,
+            base + Duration::from_millis(650),
+        );
+        correlator.on_popup(
+            "after".into(),
+            "about:blank".into(),
+            base + Duration::from_millis(650),
+        );
+        assert_eq!(
+            correlator.flush(base + Duration::from_millis(651)),
+            vec![popup_event("after", "https://after.test/", true)]
+        );
+
+        let flood = now + Duration::from_secs(20);
+        let mut correlator = PopupCorrelator::new();
+        for i in 0..65 {
+            correlator.on_popup_from(
+                "flood",
+                format!("f{i}"),
+                "about:blank".into(),
+                flood,
+            );
+            assert!(correlator.pending.len() <= MAX_POPUP_QUEUE);
+            assert!(correlator.opens.len() <= MAX_POPUP_QUEUE);
+        }
+        let evicted = correlator.flush(flood + Duration::from_millis(1));
+        assert_eq!(evicted.len(), 49);
+        assert!(evicted.iter().all(|event| matches!(
+            event,
+            ViewEvent::PopupEvicted { .. }
+        )));
+        assert_eq!(correlator.pending.len(), MAX_POPUP_QUEUE);
+        let expired = correlator.flush(flood + Duration::from_millis(600));
+        assert_eq!(expired.len(), MAX_POPUP_QUEUE);
+        assert!(expired.iter().all(|event| matches!(
+            event,
+            ViewEvent::NewWindow {
+                url,
+                is_user_gesture: false,
+                ..
+            } if url.is_empty()
+        )));
+
+        let overflow = now + Duration::from_secs(30);
+        let mut correlator = PopupCorrelator::new();
+        for i in 0..64 {
+            let opener = format!("o{i}");
+            let target = format!("a{i}");
+            correlator.on_popup_from(&opener, target.clone(), "about:blank".into(), overflow);
+            correlator.cancel(&target, overflow);
+        }
+        assert_eq!(correlator.quarantines.len(), MAX_POPUP_RETAINED);
+        correlator.on_popup_from("o64", "a64".into(), "about:blank".into(), overflow);
+        correlator.cancel("a64", overflow);
+        assert_eq!(correlator.quarantines.len(), MAX_POPUP_RETAINED);
+        assert!(correlator.quarantine_overflow.is_some());
+        assert!(correlator
+            .flush(overflow + Duration::from_millis(1))
+            .is_empty());
+        for (opener, target, url) in [
+            ("o64", "x64", "https://o64.test/"),
+            ("o0", "x0", "https://o0.test/"),
+            ("stranger", "xs", "https://stranger.test/"),
+        ] {
+            let t = overflow + Duration::from_millis(100);
+            correlator.on_window_open_from(opener, url.into(), true, t);
+            correlator.on_popup_from(opener, target.into(), "about:blank".into(), t);
+            assert_eq!(
+                correlator.flush(t + Duration::from_millis(1)),
+                vec![popup_event(target, "", false)],
+                "opener {opener}"
+            );
+            assert_eq!(correlator.take_opened_url(target), Some(String::new()));
+        }
+        assert!(correlator
+            .flush(overflow + Duration::from_millis(600))
+            .is_empty());
+        assert!(correlator.quarantines.is_empty());
+        assert!(correlator.quarantine_overflow.is_none());
+        let recovered = overflow + Duration::from_millis(650);
+        correlator.on_window_open_from("o64", "https://o64.test/".into(), true, recovered);
+        correlator.on_popup_from(
+            "o64",
+            "recovered".into(),
+            "about:blank".into(),
+            recovered,
+        );
+        assert_eq!(
+            correlator.flush(recovered + Duration::from_millis(1)),
+            vec![popup_event("recovered", "https://o64.test/", true)]
         );
     }
 

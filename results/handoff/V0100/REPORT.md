@@ -690,3 +690,60 @@ file changed.
 - The positive scenario is blocked after the second page finish. W3 must land the same-document typed fragment start and `navigatedWithinDocument` completion so `nav finish#3` fires once for `file:///android_asset/nav.html#detail` with the retained title `acos nav route`.
 - After that finish, the fixture issues the missing-asset load and expects one error line for the attempted URL and `nav summary finishes=3 errors=1`. That remaining path also depends on W2/W3 ownership and error-page Finish suppression and was not reached in the current base run.
 - No file under `crates/acos-webview/src` was changed.
+
+## W4 · `v0100/popup`
+
+### Summary
+
+| Item | Result |
+|---|---|
+| Branch / base | `v0100/popup` from `origin/v0100/integration-web` (`5e24e279c`) |
+| Files changed | `crates/acos-webview/src/view.rs`, `crates/acos-webview/tests/wv_provider.rs` |
+| Production change | `PopupCorrelator` uses a 500 ms per-opener quarantine on unmatched blank target cancel, expiry and eviction; sticky ambiguity on queued and arriving opens and blank targets; lazy expiry before pairing including flush; capped opener table with conservative overflow deadline and no silent eviction |
+| Unit tests | 4 new tests plus 2 updated blank cancel/expiry expectations with post-deadline recovery; 23 popup tests and 115 library tests pass |
+| Heavy tests | Existing real-click adoption and blocked-popup control extended in debug; 3 popup tests and 10 `wv_provider` tests pass |
+| Base check | Old popup behavior: 17 passed, 6 failed (the 4 new tests and the 2 updated expectations) |
+| Checks | `tools/verify/check-layout.sh` pass; `git diff --check` pass |
+| Skipped | No release-note file on this base; wording below for R |
+
+### Changes
+
+- `crates/acos-webview/src/view.rs`: added `quarantines: HashMap<String, Instant>` and `quarantine_overflow: Option<Instant>` to `PopupCorrelator`. Cancelling, expiring or evicting an unmatched blank target extends that opener's deadline to at least `now + 500 ms`, marks queued opens and queued blank targets for that opener ambiguous, and marks arriving opens and blank targets ambiguous before the deadline. `ambiguous` remains sticky until consumption. `flush` and `pair` expire entries before pairing; `cancel` also expires lazily. Pairing consumes eligible ambiguous blank pairs immediately with `isUserGesture=false` and an empty opened URL, including the resolved adoption lookup. Concrete matches keep the known URL and duplicate/stale-URL protections. The opener table caps at 64 live entries; overflow uses one conservative deadline without evicting live entries, and cleanup is lazy.
+- `crates/acos-webview/tests/wv_provider.rs`: extended `popup_target_created_emits_new_window_and_adopts_or_closes` with a real `input.tap` click, `isUserGesture=true` assertion and adoption of the clicked popup. Extended `support_multiple_windows_false_blocks_popups` with a real click on a blocked view and a real click on an allowed view, using the broker target queue and navigation event pumps as barriers; for the blocked click it asserts no `newWindow` for view 1. No new heavy test name was added and `tools/verify/test-prereq-optouts.txt` is unchanged.
+
+### Tests added
+
+Unit tests in `crates/acos-webview/src/view.rs`:
+
+- `popup_cancel_quarantines_late_and_reverse_orders`: A7-4/A8-6 forward 450/510/520 ms, reverse 50/60/70 ms and blank eviction case; checks empty opened URL retrieval and recovery after the window.
+- `popup_quarantine_boundary_orders_and_extension`: A9-5 positive 100/110/520/530 ms, A10-5 forward and reverse 495/505/750/760 ms with flushes, boundary 499/500/501 ms, and extended deadline after a second loss.
+- `popup_quarantine_keeps_concrete_url_stale_guard_and_preflush_cancel`: concrete URL kept with gesture withheld, stale concrete URL guard, cancel before flush, resolved URL retrieval and repeated cancellation not extending the window.
+- `popup_quarantine_drains_sixty_four_pairs_and_bounds_floods`: A10-6 64 pairs at 5 ms intervals with flushes and immediate consumption; 65-target flood with 16 cap and eviction events; 65 openers with live-table retention, overflow suppression, cleanup and post-window recovery.
+
+Updated expectations in `popup_cancelled_blank_does_not_taint_next_open` and `popup_expired_blank_does_not_taint_next_open`: next open inside the recovery window now yields `isUserGesture=false` and empty opened URL; each test adds recovery after the deadline yielding gesture true and the real URL.
+
+### Commands run
+
+| Command | Result |
+|---|---|
+| `cargo test -p acos-webview --lib` | `115 passed; 0 failed; 0 ignored; 0 measured` |
+| `cargo test -p acos-webview --lib popup` | `23 passed; 0 failed; 0 ignored; 0 measured` |
+| Temporary old-production check with the new tests: `cargo test -p acos-webview --lib popup` | `17 passed; 6 failed; 0 ignored; 0 measured` |
+| Debug heavy: `ACOS_WEBVIEW_TEST=1 tools/art-runtime/run-exclusive.sh --task v0100-popup -- tools/guard/guarded.sh --mem 12G --time 1800 -- cargo test -p acos-webview --test wv_provider popup -- --nocapture` | `3 passed; 0 failed; 0 ignored; 0 measured` |
+| Debug heavy full file: same command without `popup` filter | `10 passed; 0 failed; 0 ignored; 0 measured` |
+| `tools/verify/check-layout.sh` | `check-layout: ok` |
+| `git diff --check` | pass |
+
+The six old-behavior failures were `popup_cancel_quarantines_late_and_reverse_orders`, `popup_cancelled_blank_does_not_taint_next_open`, `popup_expired_blank_does_not_taint_next_open`, `popup_quarantine_boundary_orders_and_extension`, `popup_quarantine_drains_sixty_four_pairs_and_bounds_floods` and `popup_quarantine_keeps_concrete_url_stale_guard_and_preflush_cancel`.
+
+### Release note for R
+
+`results/release/v0.10.0-NOTES.md` is not present on this base and is R-owned. Use this wording:
+
+> WebView popup gesture pairing uses a 500 ms per-opener recovery window after an unmatched blank target is cancelled, expires or is evicted. During that window, opens and blank targets for that opener are ambiguous and pair with `isUserGesture=false` and an empty adopted URL; the provider closes those targets. The window limits false negatives without a second timer, but it cannot establish causality after arbitrary CDP delays. A legitimate click can lose its gesture during recovery.
+
+### Skipped / Deferred
+
+- No MCP, protocol, provider Java, fixture, scenario or documentation API files changed, so `release_docs` and `modules_doc` were not rerun.
+- The release notes file is R-owned and absent on this base; wording is supplied above.
+- Only debug engine runs were made for W4; no release engine or ART scenario run was requested for this slice.
