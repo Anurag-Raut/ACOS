@@ -475,3 +475,32 @@ Branch `v091/fix9-q` from `origin/release/0.9.1` (`712bdcf01`). Isolated broker 
 - `results/handoff/V091-W1/REPORT.md`
 
 Skipped items: none. Completion `title` is still read from `document.title` for the current main loader at completion and stored in that loader's record; late completions for other loaders use only their own stored record.
+
+## Review fix round 10 (S)
+
+Branch `v091/fix10-s` from `origin/release/0.9.1` (`cc765e0b2`). File set: `crates/acos-webview/**` only.
+
+| Finding | Result | Fix and evidence |
+|---|---|---|
+| A9-2 same-document events completed wrong loads and replaced terminal results | Fixed | `Waiter` records `requested_url` at registration. Same-document events never touch loaders or failures; they complete a waiter only when its own navigation is same-document (no cross-document start bound and no cross-document request, or `frameStartedNavigating` reported `navigationType: sameDocument`) and the event URL matches its requested URL/current document ignoring fragment. Result is stored on the waiter, first matching result wins, and cross-document loads stay pending until their own completion. Tests cover stale `#old` before B commits, B's own `#early` during load, two events before a no-ID reply, failure preservation, and terminal-result precedence. |
+| A9-3 closed no-ID waiter claimed unrelated later commit/error | Fixed | `commit_main` only claims a closed unbound waiter when the commit URL equals `requested_url`; unrelated commits retire at timeout instead of returning Loaded or Failed. Tests cover unrelated commit complete and fail replays; same-URL no-ID binding remains covered. |
+| A9-4 terminal records kept large backing allocations | Fixed | `prune_loaders` releases terminal URL/finished/failure/title allocations with `String::new()`/`None`, retaining only the current document loader title for same-document fragments. The 128-load test now asserts total string capacity stays under 64 KiB in addition to bounded lengths/counts. |
+| A9-5 discarded uncertain open left old blank target eligible for next click | Fixed | `PendingPopup` marks targets created inside the blank uncertainty window; when an uncertain open is discarded those targets move to held ambiguous state, emit no URL/no gesture at expiry, and never pair with a later open. Later clicks pair only with targets created afterward. Exact 0/100/110/520/530/1100 ms table test asserts B never gets C and C gets C with gesture true. |
+| N9-1 same-document events completed pending cross-document loads early and suppressed real load completion (lead scope addition) | Fixed | Main-frame `Page.navigatedWithinDocument` now always emits the stock-like same-document `NavigationFinished` without setting/clearing/un-retiring loader state. Cross-document loaders keep `loader_needs_completion` true and their real load still completes with the real title. Same-document start type is tracked separately. Known titles are preserved (no empty-title overwrite). Added PA, PB, PC and PG probes; PB/PC no longer finish another navigation's waiter and PA/PG preserve real load completion. |
+| N9-3 synthetic `__same_document_*` loader | Fixed | Removed synthetic loader creation; same-document waiter results live on the waiter and never become `current_main_loader`. PG probe and no-reply replay assert no synthetic loader exists. |
+
+### Commands and results
+
+- Build: `source tools/dev/agent-env.sh; export CARGO_TARGET_DIR=$PWD/.cache/target; unset TMPDIR; cargo build -p acos-cli -p acos-webview -p acos-art` -> success.
+- Full WebView suite under isolated broker env and `tools/art-runtime/run-exclusive.sh --task fix10-s-suite3 -- tools/guard/guarded.sh --mem 12G --time 580 -- ...`: `ACOS_WEBVIEW_TEST=1 cargo test --offline -p acos-webview -- --test-threads=1` -> exit 0, **165 passed, 0 failed, 0 ignored** (`lib` 104; `broker_build`/`broker_scope` 8; `engine_bare`/`engine_gate`/`engine_session_end`/`engine_thread_independence` 4; `fair_pulls` 2; `gate_cost` 1; `gate_engine` 1; `gate_lazy` 3; `wv8_viewport` 2; `wv_fix_b` 21; `wv_provider` 9; `wv_settings` 9; plus empty main 0).
+- WebView scenarios under isolated broker env and `tools/art-runtime/run-exclusive.sh` + `tools/guard/guarded.sh --mem 12G --time 580`: positives **19/19 PASS** (`SUMMARY mode=pos total=19 failed=0`); negatives **19/19 expected** (`SUMMARY mode=neg total=19 failed=0`: 16 `ASSERTION_FAILED`, 3 `APP_CRASHED`).
+- Joplin repro (APK `net.cozic.joplin_2097823.apk`, isolated broker env, exclusive guard): launch/tap1/shot-a/tap2/shot-b/destroy all `ok=true`; tree shows opened note `5. Joplin Privacy Policy` with real body text (`Joplin applications...`), `a.png` 867594 B, `b.png` 1057346 B with 1120531/2592000 non-white pixels (43.23%).
+- Doc checks: `cargo test --offline -p acos-mcp --test docs --test guide --test documentation_args` -> docs 1, guide 14, documentation_args 4; `cargo test --offline -p acos-services --test modules_doc` -> 2/2.
+- `tools/verify/check-layout.sh` -> `check-layout: ok`; `git diff --check` clean.
+
+### Changed files
+
+- `crates/acos-webview/src/view.rs`
+- `results/handoff/V091-W1/REPORT.md`
+
+Skipped items: none.
