@@ -507,3 +507,96 @@ The target 34 registration test confirmed the cached framework protected-broadca
 - Scope stays at the reviewed P1 checks. The ordered-broadcast limitation is preserved.
 - No cross-package G3 proof pair was added. G3 supplies the genuine second UID evidence.
 - `cargo fmt` was not run per worktree rules.
+
+## W3 · `v0100/nav-terminal`
+
+### Summary
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/nav-terminal` from `origin/release/0.10.0` (`5bb4dd2d8`, W2 merged) |
+| Scope | Navigation terminal paths, `NAVIGATION_ABORTED` wire code, provider abort suppression, stock failed-navigation callbacks |
+| Files changed | `crates/acos-webview/src/{view.rs,wire.rs}`, `fixtures/apps/webview-provider/src/com/android/webview/chromium/WebViewChromiumCore.java`, `scenarios/webview-files-disabled.yaml`, `scenarios/negative/webview-files-disabled-served.yaml` |
+| Unit tests | `111 passed; 0 failed; 0 ignored` (`cargo test -p acos-webview --lib`) |
+| New unit tests | 8: 7 in `view.rs`, 1 in `wire.rs` |
+| W5 heavy acceptance | 11 of 12 pass; `renderer_history_same_and_cross_document_wire_events` fails in the W5 fixture server route (see below) |
+| W6 scenario acceptance | `scenario:webview-probe` and `scenario:webview-files-disabled` pass; both negative twins `FAIL(pinned)` as declared; `scenario:webview-nav` fails on `finishes=3` because stock callbacks now emit `finish#4` (see below) |
+| Docs and layout | MCP `1 + 14 + 4 = 19` passed; `modules_doc` `2` passed; `check-layout: ok` |
+| `cargo fmt` | Not run, per worktree rules |
+
+### Changes
+
+- `crates/acos-webview/src/wire.rs`: Added `code::NAVIGATION_ABORTED`.
+- `crates/acos-webview/src/view.rs`: Added `map_load_outcome`. It maps `LoadOutcome::Aborted` to `NAVIGATION_ABORTED`, keeps loaded tuples, and keeps real `NAVIGATION_FAILED` and `TIMEOUT` errors. Both `view.loadUrl` and `view.loadData` use it. The initial worker in `server.rs` already ignores `Ok(Aborted)`; no worker rewrite.
+- `crates/acos-webview/src/view.rs`: Same-document completion requires a typed `sameDocument` start before the matching `navigatedWithinDocument` event and an exact URL match. A loaded page keeps its cached title and emits no new `navigation.started` or `navigation.committed`.
+- `crates/acos-webview/src/view.rs`: Old-page script history events do not complete or retire a pending cross-document or fragment waiter. No-loader retirement requires the event to come from another document (`!origin_ok`).
+- `crates/acos-webview/src/view.rs`: Provisional same-document title reads carry their call and document ownership. Replacement invalidates old read tokens. After-load `pushState`, `replaceState`, hash change and same-document `history.back()` update the snapshot and emit one Finish.
+- `crates/acos-webview/src/view.rs`: A new load to the same URL stops a still-pending Chromium navigation with `Page.stopLoading` before `Page.navigate`. Without this, headless Chromium returns `errorText: net::ERR_ABORTED` with no `loaderId` for the second call and keeps the first request; the first caller must be quietly aborted and the second caller must start its own request.
+- `fixtures/apps/webview-provider/src/com/android/webview/chromium/WebViewChromiumCore.java`: `isNavigationAborted` checks `TransportException.code`. `loadUrl`, `loadData` and `loadDataWithBaseUrl` suppress only `NAVIGATION_ABORTED`. `mLoadLock` and `mLoadSeq` are unchanged.
+- `fixtures/apps/webview-provider/src/com/android/webview/chromium/WebViewChromiumCore.java`: Non-aborted `loadUrl` failures and `navigation.failed` events call `onReceivedError` then `onPageFinished` with the failing URL.
+- `scenarios/webview-files-disabled.yaml`: Expect `file page finished file://`. It no longer expects `chrome-error://chromewebdata/`.
+- `scenarios/negative/webview-files-disabled-served.yaml`: Expect the fetched companion data (`fetch=companion data`) to fail. This avoids a false pass from the failed page's empty `file results=` line.
+
+### Stock failed-navigation callback finding
+
+Chromium stock WebView calls `onReceivedError` then `onPageFinished` with the failing URL, not the internal error-data URL. Our provider matches that order and URL.
+
+- `AwContentsClientBridge.java:361-405`: `onReceivedError` rejects the unreachable error-data URL and `ERR_ABORTED` at lines 371-375. For an outer main frame it posts `onReceivedError(request, error)` at line 397, then `postOnPageFinished(request.getUrl())` at line 402. The comment at lines 399-401 states that `onPageFinished` must follow `onReceivedError` for classic WebView compatibility.
+- `AwWebContentsObserver.java:96-104`: `didStopLoading` posts `onPageFinished` only when the URL equals `mLastDidFinishLoadUrl`.
+- `AwWebContentsObserver.java:122-144`: `processFailedLoad` maps `ERR_ABORTED` to `onPageFinished` alone at line 134, and `ERR_HTTP_RESPONSE_CODE_FAILURE` to `onPageStarted` plus `onPageFinished` at lines 140-141.
+- `AwWebContentsObserver.java:172-235`: `didFinishNavigationInPrimaryMainFrame` calls `processFailedLoad` at lines 174-175 and posts fragment `onPageFinished` at lines 231-233.
+- `AwContentsClientCallbackHelper.java:333-336` and `375-377`: `postOnReceivedError` and `postOnPageFinished` use the same handler queue, so their order is preserved.
+- `chromium_aw/browser/aw_contents.cc:2009-2044`: `DidFinishNavigation` broadcasts `OnReceivedError` for request-blocked errors and `ERR_ABORTED` with `navigation_handle->GetURL().spec()` at lines 2038-2044.
+- `chromium_aw/browser/network_service/aw_proxying_url_loader_factory.cc:1102-1129`: intercepted request failures call `SendErrorCallback`, which posts `OnReceivedErrorOnUiThread` and reaches `AwContentsClientBridge::OnReceivedError`. This covers `ERR_ACCESS_DENIED` and `ERR_FILE_NOT_FOUND`.
+
+### Release note wording for R
+
+`NAVIGATION_ABORTED` is a new additive non-success code for `view.loadUrl` and `view.loadData`. The broker returns it when an explicit load waiter is quietly retired because a newer navigation replaces it or the view closes. It is not a load failure. The stock provider suppresses only `NAVIGATION_ABORTED` in `loadUrl`, `loadData`, and `loadDataWithBaseUrl`. Real failures remain `NAVIGATION_FAILED` or `TIMEOUT`.
+
+### Tests Added and Updated
+
+Added unit tests (8):
+
+- `wire::tests::navigation_aborted_is_a_distinct_error_code`
+- `view::tests::load_outcome_maps_success_abort_and_failure_codes`
+- `view::tests::fragment_on_loaded_page_reads_title_once_without_start`
+- `view::tests::old_script_history_does_not_release_pending_cross_document_load`
+- `view::tests::old_script_history_before_typed_start_never_completes_or_aborts_fragment`
+- `view::tests::replacement_same_url_isolates_provisional_fragment_callers`
+- `view::tests::after_load_push_replace_hash_and_back_update_snapshot`
+- `view::tests::boot_routes_after_titled_page_do_not_early_finish_or_rewind`
+
+Updated unit tests (3): `no_loader_reply_aborts_quietly_on_unrelated_evidence_and_deadline` removes fragment evidence; `typed_same_document_fragment_waits_for_start_reply_and_event` removes the positive `fragment_before_start` order; `same_document_requires_exact_url_and_ignores_history_typed_start` requires old history events not to bind and then completes on the own typed start and exact event.
+
+Heavy regression coverage: W5 `equal_url_overlap_isolates_callers` failed before `5bd23d0d9` with `NAVIGATION_ABORTED: ... net::ERR_ABORTED` and passed after the `Page.stopLoading` fix.
+
+### Verification
+
+| Command | Result |
+|---|---|
+| `release_guard cargo test -p acos-webview --lib` | `111 passed; 0 failed; 0 ignored; 0 measured` |
+| `ACOS_APP_ONLY="webview-provider webview-probe webview-settings-probe" release_guard tools/build/build-apps.sh` | Built the three APKs |
+| `release_build` (`cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview`) | Pass |
+| W5 `wv_fix_b` 11 new tests (`initial_replacement_wire_result_and_events`, `deferred_popup_replacement_wire_result_and_events`, `stalled_interception_replacement_is_quiet`, `equal_url_overlap_isolates_callers`, `late_superseded_load_failure_is_ignored`, `malformed_current_load_reports_failure_and_keeps_document`, `fragment_navigation_wire_result_and_finish`, `spa_boot_navigation_keeps_live_route_and_title`, `data_base_override_drives_wire_urls`, `blocked_port_load_emits_no_finish_and_recovers`, `child_frame_failure_does_not_fail_main_navigation`) | `11 passed; 0 failed; 0 ignored` |
+| W5 `wv_provider` `renderer_history_same_and_cross_document_wire_events` | `0 passed; 1 failed`; see Skipped / Deferred |
+| W6 pair `release_scenarios 'scenario:webview-nav,scenario:negative/webview-nav-wrong,scenario:webview-probe,scenario:webview-files-disabled,scenario:negative/webview-files-disabled-served'` | `total=5 passed=2 pinned_failed=2 failed=1 skipped=0 false_pass=0 expectation_mismatch=0` |
+| Extra files scenarios `release_scenarios 'scenario:webview-files,scenario:webview-files-deny'` | `total=3 passed=3 pinned_failed=0 failed=0 skipped=0 false_pass=0 expectation_mismatch=0` (includes `webview-files-disabled`) |
+| `release_docs`: `cargo test -p acos-mcp --test docs --test guide --test documentation_args` | `1 + 14 + 4 = 19 passed; 0 failed` |
+| `cargo test -p acos-services --test modules_doc` | `2 passed; 0 failed` |
+| `tools/verify/check-layout.sh` | `check-layout: ok` |
+
+W6 details:
+
+- `scenario:webview-probe`: PASS.
+- `scenario:webview-files-disabled`: PASS.
+- `scenario:negative/webview-files-disabled-served`: FAIL(pinned) with `ASSERTION_FAILED`, as declared.
+- `scenario:negative/webview-nav-wrong`: FAIL(pinned) with `ASSERTION_FAILED`, as declared.
+- `scenario:webview-nav`: FAIL with `ASSERTION_FAILED`. Status reached `nav finish#1` (`test.html`), `nav finish#2` (`nav.html#/home`, title `acos nav route`), `nav finish#3` (`nav.html#detail`, title `acos nav route`), `nav error#1` (`nav-missing.html`, code `-2`), then `nav finish#4` (`nav-missing.html`, title `acos nav route`), and `nav summary finishes=4 errors=1 started=0`. The scenario asserts `finishes=3 errors=1` from before the stock callback finding.
+
+### Skipped / Deferred
+
+- W5 `renderer_history_same_and_cross_document_wire_events` fails because `crates/acos-webview/tests/wv_provider.rs` serves title `History A` only for exact path `/history-a`. Cross-document `history.back()` reloads `/history-a/replaced`; the fixture server returns its default page with an empty title, and the event has `title: ""`. A temporary local route change to `path.starts_with("/history-a")` made the test pass `1 passed; 0 failed`. This file is W5 scope, so the fix is not committed here.
+- W6 `scenario:webview-nav` still expects `finishes=3`. Stock `onReceivedError` followed by `onPageFinished` with the failing URL adds `nav finish#4` and `finishes=4`. The W6 fixture/scenario is outside W3 file scope; W6 must update the expectation to `finishes=4` and `finish#4` for `nav-missing.html`.
+- `results/release/v0.10.0-NOTES.md` is R-owned; the release-note wording is above.
+- Provider `navigation.started` stays deferred per the WebView design. No `onPageStarted` or `doUpdateVisitedHistory` subscription is added.
+- Positive `webview-nav` and the W5 history test are the only unaccepted targets listed above. All W3 unit tests and all eleven `wv_fix_b` W5 heavy cases pass.
