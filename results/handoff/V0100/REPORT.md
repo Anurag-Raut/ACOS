@@ -899,3 +899,63 @@ Selected real-ART scenarios (`fidelity=art-reference`):
 - No signature spoofing is added; the synthetic package remains unsigned.
 - The same-package bind scenarios stay on the normal guest path; G2b will prove the synthetic callback in ART.
 - `cargo fmt` was not run per worktree rules.
+
+## LOC-DEFAULT · `v0100/location-default`
+
+### Summary
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/location-default` from `origin/release/0.10.0` (`cea4a6289`) |
+| Default fix | Every provider (`gps`, `network`, `fused`, `passive`) starts at Googleplex `37.4220,-122.0841`, accuracy `4.0` |
+| Override / no-fix | `config.initial` sets a custom fix; `config.initial: "none"` or `null` starts with no fix |
+| Listener delivery | New `ILocationListener` registrations receive provider state and the cached fix |
+| Reset | Clears delivered fixes and geocoder script, restores the attach-time fix (default, `config.initial`, or no fix) |
+| Unit tests | `cargo test -p acos-services --lib` → `477 passed; 0 failed; 0 ignored` (location module: 8 passed) |
+| Integration tests | `cargo test -p acos-services --test location_module` → `12 passed; 0 failed; 0 ignored` (3 new) |
+| Scenarios | `scenario:location-*` → `total=4 passed=4 failed=0 skipped=0 false_pass=0 expectation_mismatch=0` |
+| Docs and layout | MCP docs `1 + 4 + 14`, `modules_doc` 2 passed; `check-layout: ok` |
+
+### Changes
+
+- `crates/acos-services/src/modules/location.rs`: Added default Googleplex constants and attach-time fix state (`InitialFix::Default`, `None`, `Custom`). Attach installs the default on all providers when `config.initial` is absent, accepts `"none"` or `null` for no fix, and keeps `config.initial` as an override. New listener registrations deliver the cached permitted fix and record it. `reset` restores the attach-time fix. Updated module summary, reset control text, and module docs comment.
+- `crates/acos-services/tests/location_module.rs`: Added default-fix, no-fix (`null` and `"none"`), and reset-restore tests. Opted four no-fix-path tests into `initial: "none"`: `a_location_request_with_a_real_work_source_keeps_the_listener_aligned`, `play_track_delivers_at_real_timing_and_the_session_records_each_fix`, `a_provider_toggle_notifies_its_listeners_and_a_detached_module_is_honest`, `the_pending_intent_form_keeps_the_sender_and_fires_the_fix_as_a_fill_in`.
+- `scenarios/location-probe.yaml`, `scenarios/location-live-attach.yaml`, `scenarios/location-pending-intent.yaml`: Added `initial: "none"` to configs whose assertions expect no fix before `set_location`.
+- `docs/AGENT_GUIDE.md`: Documented the default Googleplex fix, `config.initial` override, no-fix mode, listener behavior, and reset.
+- `docs/MODULES.md`: Regenerated from the registry for the updated summary and reset control text.
+
+### Tests Added
+
+- `the_default_googleplex_fix_answers_every_provider_and_new_listener`
+- `a_none_initial_config_disables_the_default_fix`
+- `reset_restores_the_attach_time_fix_and_clears_delivered_fixes`
+
+### Verification
+
+| Command | Result |
+|---|---|
+| `cargo test -p acos-services --lib` | `477 passed; 0 failed; 0 ignored` |
+| `cargo test -p acos-services --test location_module` | `12 passed; 0 failed; 0 ignored` |
+| `cargo test -p acos-services --test modules_doc` | `2 passed; 0 failed; 0 ignored` |
+| `cargo test -p acos-mcp --test docs --test guide --test documentation_args` | `1 + 4 + 14 = 19 passed; 0 failed; 0 ignored` |
+| `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` | Build succeeded |
+| `ACOS_APP_ONLY=location-probe tools/build/build-apps.sh` | Built `location-probe.apk` |
+| `workability.sh --tier 2 --profile release --no-build --only 'scenario:location-*'` | `total=4 passed=4 pinned_failed=0 failed=0 skipped=0 unsupported=0 quarantined=0 false_pass=0 expectation_mismatch=0`; report `.cache/verify/workability-20261219T173302Z.json` |
+| `tools/verify/check-layout.sh` | `check-layout: ok` |
+| `git diff --check` | clean |
+
+Selected real-ART scenarios (`fidelity=art-reference`):
+
+| Scenario | Expected | Result |
+|---|---|---|
+| `scenarios/location-geocoder.yaml` | `pass` | `pass` |
+| `scenarios/location-live-attach.yaml` | `pass` | `pass` |
+| `scenarios/location-pending-intent.yaml` | `pass` | `pass` |
+| `scenarios/location-probe.yaml` | `pass` | `pass` |
+
+### Skipped / Notes
+
+- No LOC-DEFAULT items skipped.
+- `reset` keeps delivered fixes/geocoder reset semantics and restores the attach-time provider fixes; it does not stop an active track or clear registrations.
+- PendingIntent registrations keep the provider-enabled fill-in only; listener registrations receive the cached fix.
+- No new process and no new module budget; attach allocates one default fix per provider.
