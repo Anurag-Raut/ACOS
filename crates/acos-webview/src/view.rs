@@ -3710,6 +3710,15 @@ impl View {
             )?;
             *self.page_scale.lock().expect("page scale") = 1.0;
         }
+        let same_url_pending = {
+            let g = self.nav.inner.lock().expect("nav");
+            g.call
+                .as_ref()
+                .is_some_and(|call| call.slot.get().is_none() && call.requested_url == url)
+        };
+        if same_url_pending {
+            let _ = self.call("Page.stopLoading", json!({}), self.browser.call_timeout);
+        }
         let t0 = Instant::now();
         let deadline = t0 + self.browser.nav_timeout;
         let cdp_id = self.browser.cdp.reserve_id();
