@@ -1514,6 +1514,7 @@ impl ModuleRegistry {
             Box::new(crate::modules::keystore::KeystoreModule::new()),
             Box::new(crate::modules::jobs::JobsModule::new()),
             Box::new(crate::modules::battery::BatteryModule::new()),
+            Box::new(crate::modules::gms::GmsModule::new()),
         ]
         .into_iter()
         .chain(crate::modules::tail_stubs::modules())

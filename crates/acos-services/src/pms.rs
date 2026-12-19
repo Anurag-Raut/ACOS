@@ -159,6 +159,14 @@ pub fn is_application_uid(uid: u32) -> bool {
     (FIRST_APPLICATION_UID..=LAST_APPLICATION_UID).contains(&uid)
 }
 
+fn pms_bad_request(method: &str, detail: impl Into<String>) -> ServiceError {
+    ServiceError::BadRequest {
+        interface: "android.content.pm.IPackageManager".into(),
+        method: method.into(),
+        detail: detail.into(),
+    }
+}
+
 /// Typed `ApplicationInfo` values ACOS serves.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppInfo {
@@ -1420,7 +1428,11 @@ impl InstalledPackage {
                 .cloned()
                 .collect()
         } else {
-            requested_permissions.clone()
+            requested_permissions
+                .iter()
+                .filter(|p| *p != crate::modules::gms::SEND_PERMISSION)
+                .cloned()
+                .collect()
         };
         let version_code = manifest.version_code.unwrap_or(1) as i32;
         let version_name = manifest
@@ -1450,6 +1462,74 @@ impl InstalledPackage {
             installer_package: None,
             apk_path: path.to_path_buf(),
             manifest: crate::ams::PackageRecord::from_manifest(&manifest, uid),
+        })
+    }
+
+    /// Build the synthetic host-owned package record (`com.google.android.gms`).
+    ///
+    /// The record carries the synthetic manifest's service declaration, the
+    /// SEND permission request and grant, no APK path and no signatures.
+    pub fn from_synthetic_manifest(
+        manifest: &acos_apk::manifest::Manifest,
+        uid: i32,
+    ) -> Result<Self> {
+        let path = Path::new("");
+        let app = AppInfo::from_manifest(manifest, path, uid);
+        let requested_permissions: Vec<String> = manifest
+            .uses_permissions
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
+        let services: Vec<ServiceInfo> = manifest
+            .services
+            .iter()
+            .map(|c| {
+                let name = acos_apk::manifest::fq_name(&manifest.package, &c.name);
+                let process = c
+                    .process
+                    .clone()
+                    .unwrap_or_else(|| manifest.package.clone());
+                ServiceInfo {
+                    name,
+                    package_name: manifest.package.clone(),
+                    process_name: process,
+                    permission: c.permission.clone().unwrap_or_default(),
+                    exported: c.exported.unwrap_or(false),
+                    enabled: c.enabled.unwrap_or(true),
+                    flags: 0,
+                    foreground_service_type: c.foreground_service_type.unwrap_or(0),
+                    meta_data: c.meta_data.clone(),
+                }
+            })
+            .collect();
+        let version_code = manifest.version_code.unwrap_or(1) as i32;
+        let version_name = manifest
+            .version_name
+            .clone()
+            .unwrap_or_else(|| "1.0".into());
+        let package = PackageInfo {
+            package_name: app.package_name.clone(),
+            version_code,
+            version_name,
+            application: app.clone(),
+            activities: Vec::new(),
+            requested_permissions: requested_permissions.clone(),
+            first_install_time: 0,
+            last_update_time: 0,
+            signatures: Vec::new(),
+            signature_scheme: 0,
+        };
+        Ok(Self {
+            app,
+            package,
+            providers: Vec::new(),
+            services,
+            app_enabled: manifest.application.enabled.unwrap_or(true),
+            granted_permissions: requested_permissions,
+            declared_permissions: manifest.permissions.clone(),
+            installer_package: None,
+            apk_path: PathBuf::new(),
+            manifest: crate::ams::PackageRecord::from_manifest(manifest, uid),
         })
     }
 
@@ -1703,30 +1783,57 @@ impl PmsState {
         let path = path.as_ref();
         let apk = crate::apk_facts::open_shared(path)
             .map_err(|e| ServiceError::Internal(format!("open {}: {e}", path.display())))?;
-        let mut record = InstalledPackage::from_opened(path, &apk, self.next_uid())?;
+        let uid = self.next_uid()?;
+        let mut record = InstalledPackage::from_opened(path, &apk, uid)?;
         if let Some(guest) = guest_source_dir {
             record.set_guest_apk_path(guest);
         }
         if let Some(guest) = guest_native_lib_dir {
             record.set_guest_native_lib_dir(guest);
         }
+        let package = record.package.package_name.clone();
         if self
             .packages
             .iter()
-            .any(|p| p.package.package_name == record.package.package_name)
+            .any(|p| p.package.package_name == package)
+            || self.uid_packages.iter().any(|(_, name)| name == &package)
         {
-            return Err(ServiceError::BadRequest {
-                interface: "android.content.pm.IPackageManager".into(),
-                method: "installPackage".into(),
-                detail: format!(
-                    "package {} is already installed in this session",
-                    record.package.package_name
-                ),
-            });
+            return Err(pms_bad_request(
+                "installPackage",
+                format!("package {package} is already installed in this session"),
+            ));
         }
-        let uid = record.app.uid;
-        self.uid_packages
-            .push((uid, record.app.package_name.clone()));
+        if self.uid_packages.iter().any(|(entry_uid, _)| *entry_uid == uid)
+            || self.packages.iter().any(|p| p.app.uid == uid)
+        {
+            return Err(pms_bad_request(
+                "installPackage",
+                format!("uid {uid} is already assigned to another package"),
+            ));
+        }
+        let incoming_declares_send = record
+            .declared_permissions
+            .iter()
+            .any(|declared| declared.name == crate::modules::gms::SEND_PERMISSION);
+        let existing_declares_send = self.packages.iter().any(|p| {
+            p.declared_permissions
+                .iter()
+                .any(|declared| declared.name == crate::modules::gms::SEND_PERMISSION)
+        });
+        let existing_synthetic = self
+            .packages
+            .iter()
+            .any(|p| p.package.package_name == crate::modules::gms::SYNTHETIC_PACKAGE);
+        if incoming_declares_send && (existing_declares_send || existing_synthetic) {
+            return Err(pms_bad_request(
+                "installPackage",
+                format!(
+                    "package {package} cannot declare {}; the permission is owned by the synthetic gms package",
+                    crate::modules::gms::SEND_PERMISSION
+                ),
+            ));
+        }
+        self.uid_packages.push((uid, package));
         self.packages.push(record);
         // BINDERPID: the uid -> package/grant table the per-uid permission check
         // reads must learn about the new package at the same moment the uid
@@ -1734,6 +1841,160 @@ impl PmsState {
         // answers from the wrong app's grants.
         self.publish_uid_grants();
         Ok(uid)
+    }
+
+    /// Refuse a synthetic install when its package or uid collides, another
+    /// package owns SEND, or the permission table already carries SEND.
+    pub fn check_synthetic_install(
+        &self,
+        manifest: &acos_apk::manifest::Manifest,
+    ) -> Result<()> {
+        if self
+            .packages
+            .iter()
+            .any(|p| p.package.package_name == manifest.package)
+            || self
+                .uid_packages
+                .iter()
+                .any(|(_, name)| name == &manifest.package)
+        {
+            return Err(pms_bad_request(
+                "installSyntheticPackage",
+                format!("package {} is already installed in this session", manifest.package),
+            ));
+        }
+        if self.packages.iter().any(|p| {
+            p.declared_permissions
+                .iter()
+                .any(|declared| declared.name == crate::modules::gms::SEND_PERMISSION)
+        }) {
+            return Err(pms_bad_request(
+                "installSyntheticPackage",
+                format!(
+                    "{} is already declared by another installed package",
+                    crate::modules::gms::SEND_PERMISSION
+                ),
+            ));
+        }
+        if self.packages.iter().any(|p| {
+            p.granted_permissions
+                .iter()
+                .any(|granted| granted == crate::modules::gms::SEND_PERMISSION)
+        }) {
+            return Err(pms_bad_request(
+                "installSyntheticPackage",
+                format!(
+                    "{} is already granted to another installed package",
+                    crate::modules::gms::SEND_PERMISSION
+                ),
+            ));
+        }
+        if let Some(store) = self.runtime_permissions.as_ref() {
+            let store = store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if store
+                .entry(crate::modules::gms::SEND_PERMISSION)
+                .is_some_and(|entry| entry.granted)
+            {
+                return Err(pms_bad_request(
+                    "installSyntheticPackage",
+                    format!(
+                        "{} already has a granted runtime entry",
+                        crate::modules::gms::SEND_PERMISSION
+                    ),
+                ));
+            }
+            if store.uid_grants.iter().any(|(_, _, grants)| {
+                grants
+                    .iter()
+                    .any(|granted| granted == crate::modules::gms::SEND_PERMISSION)
+            }) {
+                return Err(pms_bad_request(
+                    "installSyntheticPackage",
+                    format!(
+                        "{} already appears in the uid grant table",
+                        crate::modules::gms::SEND_PERMISSION
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Choose the fresh uid a synthetic install will receive.
+    pub fn synthetic_install_uid(
+        &self,
+        manifest: &acos_apk::manifest::Manifest,
+    ) -> Result<i32> {
+        self.check_synthetic_install(manifest)?;
+        self.fresh_application_uid("installSyntheticPackage")
+    }
+
+    /// Install the synthetic package at an already chosen fresh uid.
+    pub fn install_synthetic_with_uid(
+        &mut self,
+        manifest: &acos_apk::manifest::Manifest,
+        uid: i32,
+    ) -> Result<i32> {
+        self.check_synthetic_install(manifest)?;
+        if !(FIXTURE_UID..=LAST_APPLICATION_UID as i32).contains(&uid) {
+            return Err(pms_bad_request(
+                "installSyntheticPackage",
+                format!(
+                    "uid {uid} is outside the allocatable application uid range {FIXTURE_UID}..={LAST_APPLICATION_UID}"
+                ),
+            ));
+        }
+        if self.uid_packages.iter().any(|(entry_uid, _)| *entry_uid == uid)
+            || self.packages.iter().any(|p| p.app.uid == uid)
+        {
+            return Err(pms_bad_request(
+                "installSyntheticPackage",
+                format!("uid {uid} is already assigned to another package"),
+            ));
+        }
+        let record = InstalledPackage::from_synthetic_manifest(manifest, uid)?;
+        self.uid_packages.push((uid, manifest.package.clone()));
+        self.packages.push(record);
+        self.publish_uid_grants();
+        Ok(uid)
+    }
+
+    /// Install the synthetic host package, assigning the next fresh uid.
+    pub fn install_synthetic(
+        &mut self,
+        manifest: &acos_apk::manifest::Manifest,
+    ) -> Result<i32> {
+        let uid = self.synthetic_install_uid(manifest)?;
+        self.install_synthetic_with_uid(manifest, uid)
+    }
+
+    /// Remove only the owned synthetic package record and its exact uid mapping.
+    pub fn remove_synthetic(&mut self, package: &str, uid: i32) -> bool {
+        if package != crate::modules::gms::SYNTHETIC_PACKAGE {
+            return false;
+        }
+        let Some(index) = self.packages.iter().position(|p| {
+            p.package.package_name == crate::modules::gms::SYNTHETIC_PACKAGE
+                && p.app.uid == uid
+                && p.apk_path.as_os_str().is_empty()
+                && p.package.signatures.is_empty()
+                && p.package.signature_scheme == 0
+        }) else {
+            return false;
+        };
+        if index == self.primary {
+            return false;
+        }
+        self.packages.remove(index);
+        if index < self.primary {
+            self.primary -= 1;
+        }
+        self.uid_packages
+            .retain(|(entry_uid, name)| !(*entry_uid == uid && name == package));
+        self.publish_uid_grants();
+        true
     }
 
     /// Remove a non-primary installed package (used when hot-detaching a
@@ -1760,12 +2021,27 @@ impl PmsState {
     }
 
     /// The next free uid for a new package.
-    fn next_uid(&self) -> i32 {
-        let mut uid = FIXTURE_UID;
-        while self.uid_packages.iter().any(|(u, _)| *u == uid) {
-            uid += 1;
+    fn next_uid(&self) -> Result<i32> {
+        self.fresh_application_uid("installPackage")
+    }
+
+    fn fresh_application_uid(&self, method: &str) -> Result<i32> {
+        for uid in FIXTURE_UID..=LAST_APPLICATION_UID as i32 {
+            let used = self
+                .uid_packages
+                .iter()
+                .any(|(entry_uid, _)| *entry_uid == uid)
+                || self.packages.iter().any(|p| p.app.uid == uid);
+            if !used {
+                return Ok(uid);
+            }
         }
-        uid
+        Err(pms_bad_request(
+            method,
+            format!(
+                "no free application uid in {FIXTURE_UID}..={LAST_APPLICATION_UID}"
+            ),
+        ))
     }
 
     /// The package under test.
@@ -1911,6 +2187,31 @@ impl PmsState {
         const GRANTED: i32 = crate::permissions::PERMISSION_GRANTED;
         const DENIED: i32 = crate::permissions::PERMISSION_DENIED;
         let record = self.lookup(package);
+        if permission == crate::modules::gms::SEND_PERMISSION {
+            let Some(record) = record else {
+                return DENIED;
+            };
+            let synthetic_owner_grant = record.package.package_name
+                == crate::modules::gms::SYNTHETIC_PACKAGE
+                && record
+                    .declared_permissions
+                    .iter()
+                    .any(|declared| declared.name == permission)
+                && record
+                    .package
+                    .requested_permissions
+                    .iter()
+                    .any(|requested| requested == permission)
+                && record
+                    .granted_permissions
+                    .iter()
+                    .any(|granted| granted == permission);
+            return if synthetic_owner_grant {
+                GRANTED
+            } else {
+                DENIED
+            };
+        }
         if let Some(store) = self.runtime_permissions.as_ref() {
             let store = store
                 .lock()
@@ -2184,22 +2485,75 @@ impl PmsService {
         if let Some(guest) = guest_source_dir {
             state.set_guest_apk_path(guest);
         }
-        // The session's one permission table outlives a package replacement: it
-        // is the table `ATMS`, `core`'s `IPermissionManager` and the
-        // `system.permissions` module all read (MODNOTIF2), and BINDERPID's
-        // per-uid check reads its uid -> package/grants snapshot. Replacing the
-        // package state without re-publishing would leave both describing the
-        // *previous* APK, which is exactly the kind of silent disagreement the
-        // one table exists to prevent.
-        //
-        // SYSUI1: the runtime-permission table describes the session's one app,
-        // and the in-process package manager is seeded with the `hello-views`
-        // fixture before boot. Binding the table's package identity only at the
-        // first `ensure("package")` (registry) left it named after the fixture
-        // forever, so a permission dialog answered for the wrong app. The install
-        // of the real APK is the moment the identity is knowable, so the table is
-        // re-pointed here, before any guest can ask.
         let mut guard = self.state.lock().unwrap();
+        let old_primary = guard.primary;
+        let preserved: Vec<InstalledPackage> = guard
+            .packages
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != old_primary)
+            .map(|(_, record)| record.clone())
+            .collect();
+        let preserved_names: std::collections::BTreeSet<String> = preserved
+            .iter()
+            .map(|record| record.package.package_name.clone())
+            .collect();
+        let incoming = state.primary().clone();
+        if preserved_names.contains(&incoming.package.package_name) {
+            return Err(pms_bad_request(
+                "installPackage",
+                format!(
+                    "package {} collides with a preserved package",
+                    incoming.package.package_name
+                ),
+            ));
+        }
+        let preserved_uid_collision = preserved
+            .iter()
+            .any(|record| record.app.uid == incoming.app.uid)
+            || guard.uid_packages.iter().any(|(uid, name)| {
+                *uid == incoming.app.uid && preserved_names.contains(name)
+            });
+        if preserved_uid_collision {
+            return Err(pms_bad_request(
+                "installPackage",
+                format!("uid {} collides with a preserved package", incoming.app.uid),
+            ));
+        }
+        let incoming_declares_send = incoming
+            .declared_permissions
+            .iter()
+            .any(|declared| declared.name == crate::modules::gms::SEND_PERMISSION);
+        let preserved_owns_send = preserved.iter().any(|record| {
+            record.package.package_name == crate::modules::gms::SYNTHETIC_PACKAGE
+                || record
+                    .declared_permissions
+                    .iter()
+                    .any(|declared| declared.name == crate::modules::gms::SEND_PERMISSION)
+        });
+        if incoming_declares_send && preserved_owns_send {
+            return Err(pms_bad_request(
+                "installPackage",
+                format!(
+                    "package {} cannot declare {}; the permission is owned by the synthetic gms package",
+                    incoming.package.package_name,
+                    crate::modules::gms::SEND_PERMISSION
+                ),
+            ));
+        }
+        /*
+        The session's one permission table outlives a package replacement. It
+        is the table `ATMS`, `core`'s `IPermissionManager` and the
+        `system.permissions` module all read (MODNOTIF2), and BINDERPID's
+        per-uid check reads its uid -> package/grants snapshot. Replacing the
+        package state without re-publishing would leave both describing the
+        *previous* APK.
+
+        SYSUI1: the runtime-permission table describes the session's one app,
+        and the in-process package manager is seeded with the `hello-views`
+        fixture before boot, so the table is re-pointed here before any guest
+        can ask.
+        */
         state.runtime_permissions = guard.runtime_permissions.clone();
         // S3: so does the session's probe counter (`gms_probed`).
         state.prompts = guard.prompts.clone();
@@ -2212,6 +2566,28 @@ impl PmsService {
         // attached: `hasSystemFeature` disagreed with the attached set, and
         // `WifiManager` (whose factory is gated on FEATURE_WIFI) was null.
         state.features = guard.features.clone();
+        state.primary = 0;
+        state.packages.extend(preserved.iter().cloned());
+        for record in &preserved {
+            let present = state.uid_packages.iter().any(|(uid, name)| {
+                *uid == record.app.uid && name == &record.package.package_name
+            });
+            if !present {
+                state
+                    .uid_packages
+                    .push((record.app.uid, record.package.package_name.clone()));
+            }
+        }
+        for (uid, name) in &guard.uid_packages {
+            if preserved_names.contains(name)
+                && !state
+                    .uid_packages
+                    .iter()
+                    .any(|(entry_uid, entry_name)| entry_uid == uid && entry_name == name)
+            {
+                state.uid_packages.push((*uid, name.clone()));
+            }
+        }
         state.publish_uid_grants();
         if let Some(store) = state.runtime_permissions.clone() {
             let primary = state.primary();
