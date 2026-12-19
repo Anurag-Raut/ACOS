@@ -20,7 +20,10 @@ BENCHMARKS.md section 11:
   NOT_COMPARABLE. None of NON-PASS verdicts may be rendered as a win.
 * **A/B** is interleaved ABBA, at least 3 pairs, in one host window.
 * **host gate**: ``loadavg1 <= 4.0``, ``MemAvailable >= 30 GiB``, and no other
-  holder of the host-wide ``art.lock``.
+  holder of the host-wide ``art.lock``. In isolated mode
+  (``ACOS_METRICS_ISOLATION=container``), the gate uses allocation-local
+  signals instead: cgroup memory headroom, CPU affinity/cpuset, cgroup CPU
+  pressure, and a container-local process scan.
 * **memory**: cgroup ``memory.current`` sampled every 100 ms gives the peak and
   the GiB-minute integral; PSS is a secondary, share-aware account; a settle
   time is part of a row's identity. Never add cgroup and PSS. Rows whose types
@@ -43,6 +46,7 @@ import os
 import random
 import re
 import shutil
+import socket
 import statistics
 import subprocess
 import sys
@@ -63,6 +67,9 @@ BOOTSTRAP_RESAMPLES = 2000
 BOOTSTRAP_SEED = 20261112
 DEFAULT_LOADAVG1_MAX = 4.0
 DEFAULT_MIN_AVAIL_GIB = 30.0
+DEFAULT_CPU_PRESSURE_MAX = 10.0   # % of wall time tasks stalled on CPU (some avg10)
+ISOLATION_ENV = "ACOS_METRICS_ISOLATION"
+CGROUP_ROOT_ENV = "ACOS_CGROUP_ROOT"
 MEMORY_SAMPLE_MS = 100
 LEGACY_ANON_SHMEM_SETTLE_S = 60
 
@@ -610,17 +617,352 @@ def art_lock_held(lock_path):
         return None
 
 
+def normalize_isolation(value):
+    """Return the isolation label, or None for host mode/unset."""
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    if not text or text in ("0", "false", "no", "off", "host", "none"):
+        return None
+    return text
+
+
+def isolation_mode():
+    return normalize_isolation(os.environ.get(ISOLATION_ENV))
+
+
+def _cgroup_root_path(cgroup_root=None):
+    if cgroup_root:
+        return Path(cgroup_root)
+    return Path(os.environ.get(CGROUP_ROOT_ENV) or "/sys/fs/cgroup")
+
+
+def parse_cpu_list(text):
+    """Parse a Linux CPU list (``0-3,8``) into sorted integers."""
+    cpus = set()
+    for part in str(text or "").strip().split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo, _, hi = part.partition("-")
+            lo_i, hi_i = int(lo), int(hi)
+            if hi_i < lo_i:
+                raise ValueError("bad CPU range %r" % part)
+            cpus.update(range(lo_i, hi_i + 1))
+        else:
+            cpus.add(int(part))
+    return sorted(cpus)
+
+
+def format_cpu_list(cpus):
+    """Compress sorted CPU ids into the kernel ``0-3,8`` form."""
+    ids = sorted(set(int(c) for c in cpus))
+    if not ids:
+        return ""
+    ranges = []
+    start = prev = ids[0]
+    for value in ids[1:]:
+        if value == prev + 1:
+            prev = value
+            continue
+        ranges.append((start, prev))
+        start = prev = value
+    ranges.append((start, prev))
+    return ",".join(str(a) if a == b else "%d-%d" % (a, b) for a, b in ranges)
+
+
+def read_cgroup_pressure(path):
+    """Parse a cgroup v2 pressure file (cpu.pressure / memory.pressure)."""
+    out = {}
+    for line in Path(path).read_text().splitlines():
+        parts = line.split()
+        if not parts or parts[0] not in ("some", "full"):
+            continue
+        row = {}
+        for field in parts[1:]:
+            key, sep, raw = field.partition("=")
+            if not sep or not key:
+                continue
+            row[key] = float(raw) if key.startswith("avg") else int(raw)
+        out[parts[0]] = row
+    if "some" not in out:
+        raise ValueError("missing 'some' pressure line")
+    return out
+
+
+def read_cgroup_memory(root):
+    """Read a cgroup's allocation limit and memory headroom.
+
+    Headroom is ``limit - current + reclaimable`` where reclaimable is page
+    cache (``file - shmem``), matching the host MemAvailable intent locally.
+    """
+    root = Path(root)
+    max_text = (root / "memory.max").read_text().strip()
+    limit = None if max_text == "max" else int(max_text)
+    current = int((root / "memory.current").read_text().strip())
+    stat = {}
+    try:
+        for line in (root / "memory.stat").read_text().splitlines():
+            key, _, value = line.partition(" ")
+            if key and value.strip():
+                stat[key] = int(value.strip())
+    except (OSError, ValueError):
+        stat = {}
+    reclaimable = max(0, stat.get("file", 0) - stat.get("shmem", 0))
+    headroom = None
+    if limit is not None:
+        headroom = max(0, limit - current + reclaimable)
+    return {"limit": limit, "current": current,
+            "reclaimable": reclaimable, "headroom": headroom}
+
+
+def read_self_cgroup_path(proc_cgroup="/proc/self/cgroup"):
+    try:
+        for line in Path(proc_cgroup).read_text().splitlines():
+            if line.startswith("0::"):
+                return line[3:].strip() or "/"
+    except OSError:
+        pass
+    return None
+
+
+def _own_process_tree(proc_root="/proc"):
+    mine = set()
+    cur = os.getpid()
+    while cur > 1 and cur not in mine:
+        mine.add(cur)
+        try:
+            stat = (Path(proc_root) / str(cur) / "stat").read_text()
+            ppid = int(stat.rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+        if ppid <= 1 or ppid == cur:
+            break
+        cur = ppid
+    return mine
+
+
+def local_other_acos_processes(proc_root="/proc"):
+    """ACOS server/guest processes visible in this PID namespace (never ours)."""
+    root = Path(proc_root)
+    ours = _own_process_tree(proc_root)
+    out = []
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return out
+    for name in names:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid in ours:
+            continue
+        try:
+            raw = (root / name / "cmdline").read_bytes()
+            comm = (root / name / "comm").read_text().strip()
+        except OSError:
+            continue
+        argv = [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
+        cmd = " ".join(argv).strip()
+        base = os.path.basename(argv[0]) if argv else ""
+        match = (base == "acos-art"
+                 or (base == "acos" and "serve" in argv[1:])
+                 or comm.startswith("dalvikvm64"))
+        if match:
+            if ("acos-bench" in cmd or "run-metrics.py" in cmd
+                    or "h6" in cmd):
+                continue
+            out.append({"pid": pid, "comm": comm, "cmd": cmd[:160]})
+    return out
+
+
+def isolation_info(mode=None, cgroup_root=None, proc_root="/proc"):
+    """Collect the allocation-local signals for an isolated metrics run."""
+    mode = normalize_isolation(mode) if mode is not None else isolation_mode()
+    root = _cgroup_root_path(cgroup_root)
+    errors = []
+    info = {
+        "mode": mode,
+        "label": ("%s-isolated" % mode) if mode else "isolated",
+        "cgroup_root": str(root),
+        "cgroup_path": read_self_cgroup_path(),
+        "hostname": socket.gethostname(),
+        "cpu_affinity": None,
+        "cpu_affinity_count": 0,
+        "cpuset_cpus_effective": None,
+        "cpuset_cpus_effective_count": 0,
+        "cpu_max": None,
+        "memory_limit_bytes": None,
+        "memory_limit_gib": None,
+        "memory_current_bytes": None,
+        "memory_current_mib": None,
+        "memory_reclaimable_bytes": None,
+        "memory_reclaimable_mib": None,
+        "memory_headroom_bytes": None,
+        "memory_headroom_gib": None,
+        "memory_headroom_mib": None,
+        "memory_available_gib": None,
+        "memory_available_mib": None,
+        "memory_total_gib": None,
+        "memory_total_mib": None,
+        "memory_used_mib": None,
+        "memory_used_pct": None,
+        "cpu_pressure": None,
+        "memory_pressure": None,
+        "visible_processes": 0,
+        "errors": errors,
+    }
+    try:
+        cpus = sorted(os.sched_getaffinity(0))
+        info["cpu_affinity"] = format_cpu_list(cpus)
+        info["cpu_affinity_count"] = len(cpus)
+        if not cpus:
+            errors.append("CPU affinity is empty")
+    except (OSError, AttributeError) as exc:
+        errors.append("CPU affinity unreadable: %s" % exc)
+    try:
+        cpuset_text = (root / "cpuset.cpus.effective").read_text().strip()
+        cpuset = parse_cpu_list(cpuset_text)
+        info["cpuset_cpus_effective"] = cpuset_text
+        info["cpuset_cpus_effective_count"] = len(cpuset)
+        if not cpuset:
+            errors.append("cgroup cpuset.cpus.effective is empty")
+    except (OSError, ValueError) as exc:
+        errors.append("cgroup cpuset.cpus.effective unreadable: %s" % exc)
+    try:
+        info["cpu_max"] = (root / "cpu.max").read_text().strip()
+    except OSError:
+        pass
+    try:
+        mem = read_cgroup_memory(root)
+        limit = mem["limit"]
+        current = mem["current"]
+        reclaim = mem["reclaimable"]
+        headroom = mem["headroom"]
+        info["memory_limit_bytes"] = limit
+        info["memory_current_bytes"] = current
+        info["memory_reclaimable_bytes"] = reclaim
+        info["memory_headroom_bytes"] = headroom
+        gib = 1024.0 ** 3
+        mib = 1024.0 ** 2
+        info["memory_current_mib"] = round(current / mib, 1)
+        info["memory_reclaimable_mib"] = round(reclaim / mib, 1)
+        if limit is None:
+            errors.append("cgroup memory.max is unlimited")
+        else:
+            info["memory_limit_gib"] = round(limit / gib, 3)
+            info["memory_total_gib"] = round(limit / gib, 2)
+            info["memory_total_mib"] = round(limit / mib, 1)
+            if limit <= 0:
+                errors.append("cgroup memory.max is zero")
+            if headroom is not None:
+                info["memory_headroom_gib"] = round(headroom / gib, 3)
+                info["memory_headroom_mib"] = round(headroom / mib, 1)
+                info["memory_available_gib"] = round(headroom / gib, 2)
+                info["memory_available_mib"] = round(headroom / mib, 1)
+                used_mib = max(0.0, (limit - headroom) / mib)
+                info["memory_used_mib"] = round(used_mib, 1)
+                info["memory_used_pct"] = (
+                    round(100.0 * (limit - headroom) / limit, 2)
+                    if limit else None)
+    except (OSError, ValueError) as exc:
+        errors.append("cgroup memory unreadable: %s" % exc)
+    for key, filename in (("cpu_pressure", "cpu.pressure"),
+                          ("memory_pressure", "memory.pressure")):
+        try:
+            info[key] = read_cgroup_pressure(root / filename)
+        except (OSError, ValueError) as exc:
+            if key == "cpu_pressure":
+                errors.append("cgroup cpu.pressure unreadable: %s" % exc)
+    try:
+        info["visible_processes"] = sum(
+            1 for name in os.listdir(proc_root) if name.isdigit())
+    except OSError:
+        info["visible_processes"] = 0
+    return info
+
+
+def _isolated_host_gate(mode, *, min_avail_gib, cgroup_root, cpu_pressure_max,
+                        proc_root):
+    """Gate on allocation-local signals only (never global loadavg/MemAvailable)."""
+    info = isolation_info(mode=mode, cgroup_root=cgroup_root, proc_root=proc_root)
+    reasons = list(info.get("errors") or [])
+    avail = info.get("memory_available_gib")
+    if avail is not None and avail < float(min_avail_gib):
+        reasons.append("cgroup memory headroom %.1f GiB < %.1f GiB"
+                       % (avail, min_avail_gib))
+    some = ((info.get("cpu_pressure") or {}).get("some") or {})
+    some10 = some.get("avg10")
+    if some10 is not None and some10 > float(cpu_pressure_max):
+        reasons.append("cgroup cpu.pressure some avg10 %.2f%% > %.2f%%"
+                       % (some10, cpu_pressure_max))
+    aff = info.get("cpu_affinity")
+    cpuset = info.get("cpuset_cpus_effective")
+    if aff and cpuset:
+        try:
+            if not set(parse_cpu_list(aff)).issubset(set(parse_cpu_list(cpuset))):
+                reasons.append("CPU affinity %s exceeds cgroup cpuset %s"
+                               % (aff, cpuset))
+        except ValueError as exc:
+            reasons.append("CPU affinity/cpuset parse error: %s" % exc)
+    others = local_other_acos_processes(proc_root)
+    if others:
+        reasons.append("container-local process scan found another ACOS "
+                       "process: %s"
+                       % ", ".join("%d %s" % (p["pid"], p["comm"])
+                                   for p in others[:3]))
+    full = ((info.get("cpu_pressure") or {}).get("full") or {})
+    return {
+        "ok": not reasons,
+        "reasons": reasons,
+        "isolation": info,
+        "mem_available_gib": info.get("memory_available_gib"),
+        "mem_available_mib": info.get("memory_available_mib"),
+        "mem_total_gib": info.get("memory_total_gib"),
+        "mem_total_mib": info.get("memory_total_mib"),
+        "used_mib": info.get("memory_used_mib"),
+        "used_pct": info.get("memory_used_pct"),
+        "memory_headroom_gib": info.get("memory_headroom_gib"),
+        "memory_limit_gib": info.get("memory_limit_gib"),
+        "cpu_affinity": info.get("cpu_affinity"),
+        "cpu_affinity_count": info.get("cpu_affinity_count"),
+        "cpuset_cpus_effective": info.get("cpuset_cpus_effective"),
+        "cpu_pressure_some_avg10": some10,
+        "cpu_pressure_some_avg60": some.get("avg60"),
+        "cpu_pressure_full_avg10": full.get("avg10"),
+        "visible_processes": info.get("visible_processes"),
+        "other_acos": others,
+        "art_lock_held": None,
+        "art_lock_checked": False,
+        "last_art_run": None,
+        "limits": {"min_avail_gib": float(min_avail_gib),
+                   "cpu_pressure_some_avg10_max": float(cpu_pressure_max)},
+        "utc": utc_now(),
+    }
+
+
 def host_gate(repo_root=None, *, loadavg1_max=DEFAULT_LOADAVG1_MAX,
               min_avail_gib=DEFAULT_MIN_AVAIL_GIB, meminfo_path="/proc/meminfo",
-              loadavg_path="/proc/loadavg", lock_path=None, check_lock=True):
-    """Pre-flight host conditions. Refuses (``ok: False``) on load, RAM or lock.
+              loadavg_path="/proc/loadavg", lock_path=None, check_lock=True,
+              isolation=None, cgroup_root=None,
+              cpu_pressure_max=DEFAULT_CPU_PRESSURE_MAX, proc_root="/proc"):
+    """Pre-flight conditions. Refuses (``ok: False``) on load, RAM, or lock.
 
-    The lock check only *probes* the host-wide ``art.lock``; a benchmark that
-    wraps itself in ``run-exclusive.sh`` already owns it, so callers inside the
-    lock pass ``check_lock=False`` (and then the probe would report "held" by
-    itself). Returns the measured values either way so a contaminated run can be
-    labelled rather than silently discarded.
+    Host mode uses global loadavg/MemAvailable and the host-wide ``art.lock``.
+    Isolated mode (``ACOS_METRICS_ISOLATION=container``) gates only on
+    allocation-local signals: cgroup memory headroom, CPU affinity/cpuset,
+    cgroup CPU pressure, and a local process scan. The lock check only probes
+    the host-wide ``art.lock``; callers that already own it pass
+    ``check_lock=False``. Returns the measured values either way so a
+    contaminated run can be labelled rather than silently discarded.
     """
+    mode = (isolation_mode() if isolation is None
+            else normalize_isolation(isolation))
+    if mode:
+        return _isolated_host_gate(
+            mode, min_avail_gib=min_avail_gib, cgroup_root=cgroup_root,
+            cpu_pressure_max=cpu_pressure_max, proc_root=proc_root)
     reasons = []
     load = {}
     mem = {}
@@ -804,6 +1146,11 @@ def provenance(repo_root, binaries=(), profile=None, *, gate=None, engine=None,
     else:
         eligible = True
         reason = None
+    isolation = None
+    if isinstance(gate, dict) and isinstance(gate.get("isolation"), dict):
+        isolation = gate["isolation"]
+    elif isolation_mode():
+        isolation = isolation_info()
     out = {
         "schema": "acos-bench-provenance/1",
         "utc": utc_now(),
@@ -822,6 +1169,8 @@ def provenance(repo_root, binaries=(), profile=None, *, gate=None, engine=None,
         "host_gate": gate,
         "method": "BENCHMARKS.md section 11 (benchlib.py)",
     }
+    if isolation is not None:
+        out["isolation"] = isolation
     if extra:
         out.update(extra)
     return out

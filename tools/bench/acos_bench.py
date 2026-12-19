@@ -551,6 +551,40 @@ def load_module(name, path):
 
 
 def host_now():
+    if benchlib.isolation_mode():
+        info = benchlib.isolation_info()
+        some = ((info.get("cpu_pressure") or {}).get("some") or {})
+        full = ((info.get("cpu_pressure") or {}).get("full") or {})
+        mem_avail = info.get("memory_available_gib")
+        pressure = some.get("avg10")
+        h = {
+            "utc": utc(),
+            "isolation": info.get("mode"),
+            "cgroup_root": info.get("cgroup_root"),
+            "cgroup_path": info.get("cgroup_path"),
+            "cpu_affinity": info.get("cpu_affinity"),
+            "cpu_affinity_count": info.get("cpu_affinity_count"),
+            "cpuset_cpus_effective": info.get("cpuset_cpus_effective"),
+            "mem_available_gib": mem_avail,
+            "mem_available_mib": info.get("memory_available_mib"),
+            "mem_total_gib": info.get("memory_total_gib"),
+            "mem_total_mib": info.get("memory_total_mib"),
+            "memory_headroom_gib": info.get("memory_headroom_gib"),
+            "memory_current_mib": info.get("memory_current_mib"),
+            "memory_reclaimable_mib": info.get("memory_reclaimable_mib"),
+            "memory_limit_gib": info.get("memory_limit_gib"),
+            "used_mib": info.get("memory_used_mib"),
+            "used_pct": info.get("memory_used_pct"),
+            "cpu_pressure_some_avg10": pressure,
+            "cpu_pressure_some_avg60": some.get("avg60"),
+            "cpu_pressure_full_avg10": full.get("avg10"),
+            "isolation_errors": info.get("errors") or [],
+        }
+        h["other_acos"] = other_acos_processes()
+        h["noisy"] = bool(
+            pressure is None or pressure > benchlib.DEFAULT_CPU_PRESSURE_MAX
+            or mem_avail is None or mem_avail < 20.0)
+        return h
     h = {**benchlib.read_meminfo(), **benchlib.read_loadavg(), "utc": utc()}
     h["other_acos"] = other_acos_processes()
     h["noisy"] = bool((h.get("loadavg1") or 0) > 4.0
@@ -596,12 +630,17 @@ def other_acos_processes():
         if pid in mine:
             continue
         try:
-            cmd = Path("/proc/%d/cmdline" % pid).read_bytes().replace(
-                b"\0", b" ").decode("utf-8", "replace").strip()
+            raw = Path("/proc/%d/cmdline" % pid).read_bytes()
             comm = Path("/proc/%d/comm" % pid).read_text().strip()
         except OSError:
             continue
-        if "acos serve" in cmd or "acos-art" in cmd or comm.startswith("dalvikvm64"):
+        argv = [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
+        cmd = " ".join(argv).strip()
+        base = os.path.basename(argv[0]) if argv else ""
+        match = (base == "acos-art"
+                 or (base == "acos" and "serve" in argv[1:])
+                 or comm.startswith("dalvikvm64"))
+        if match:
             if "acos-bench" in cmd or "run-metrics.py" in cmd or "h6" in cmd:
                 continue
             out.append({"pid": pid, "comm": comm, "cmd": cmd[:160]})
@@ -724,6 +763,21 @@ def memory_snapshot(serve_pid, sampler):
 
 def wait_host_load(max_load=3.5, timeout=120.0, poll=2.0):
     t0 = time.time()
+    if benchlib.isolation_mode():
+        while True:
+            h = host_now()
+            waited = round(time.time() - t0, 3)
+            row = {
+                "ok": not h.get("noisy"),
+                "cpu_pressure_some_avg10": h.get("cpu_pressure_some_avg10"),
+                "mem_available_gib": h.get("mem_available_gib"),
+                "waited_s": waited,
+                "max_pressure": benchlib.DEFAULT_CPU_PRESSURE_MAX,
+                "isolation": h.get("isolation"),
+            }
+            if row["ok"] or time.time() - t0 >= timeout:
+                return row
+            time.sleep(poll)
     while True:
         h = host_now()
         waited = round(time.time() - t0, 3)
@@ -2681,6 +2735,14 @@ def merge(args):
                 "host_after_loadavg1": host_after.get("loadavg1"),
                 "host_before_mem_avail_gib": host_before.get(
                     "mem_available_gib"),
+                "host_before_cpu_pressure_some_avg10": host_before.get(
+                    "cpu_pressure_some_avg10"),
+                "host_after_cpu_pressure_some_avg10": host_after.get(
+                    "cpu_pressure_some_avg10"),
+                "host_before_memory_headroom_gib": host_before.get(
+                    "memory_headroom_gib"),
+                "isolation": (host_before.get("isolation")
+                              or host_after.get("isolation")),
                 "noisy": noisy_flag,
                 "other_acos": host_before.get("other_acos") or [],
                 "queue_wait_s": (group.get("queue_wait_s")
@@ -2731,6 +2793,8 @@ def merge(args):
             "unchanged; the lattice fields are additive.",
         ],
     }
+    if benchlib.isolation_mode():
+        doc["isolation"] = benchlib.isolation_info()
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     benchlib.write_json(str(out), doc)

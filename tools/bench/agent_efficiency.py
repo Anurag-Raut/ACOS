@@ -641,6 +641,19 @@ def measure_gaten(client, apk):
 
 
 def host_snapshot():
+    if benchlib.isolation_mode():
+        info = benchlib.isolation_info()
+        some = ((info.get("cpu_pressure") or {}).get("some") or {})
+        return {
+            "utc": utc_now(),
+            "isolation": info.get("mode"),
+            "mem_available_gib": info.get("memory_available_gib"),
+            "mem_total_gib": info.get("memory_total_gib"),
+            "memory_headroom_gib": info.get("memory_headroom_gib"),
+            "cpu_pressure_some_avg10": some.get("avg10"),
+            "cpu_affinity": info.get("cpu_affinity"),
+            "cpuset_cpus_effective": info.get("cpuset_cpus_effective"),
+        }
     return {**benchlib.read_meminfo(), **benchlib.read_loadavg(), "utc": utc_now()}
 
 
