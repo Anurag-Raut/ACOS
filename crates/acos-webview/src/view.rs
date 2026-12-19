@@ -1582,18 +1582,38 @@ impl NavState {
         let mut abort_call = None;
         let mut next_state = AttemptState::Renderer;
         if let Some(call) = g.call.as_ref().filter(|call| call.fence_seen && call.slot.get().is_none()) {
-            let provisional = call.same_doc_start || call.same_doc_candidate.is_some();
-            let bound = matches!(
+            let call_id = call.id;
+            let held_by_call = matches!(
                 g.attempt.as_ref().map(|attempt| attempt.state),
-                Some(AttemptState::Bound(cid)) if cid == call.id
+                Some(AttemptState::Held(cid) | AttemptState::Bound(cid)) if cid == call_id
             );
-            if provisional || call.reply_no_id || bound || call.reply_loader.is_some() {
-                abort_call = Some(call.id);
+            let bound_old = held_by_call
+                || call
+                    .reply_loader
+                    .as_deref()
+                    .is_some_and(|id| id != loader.as_str());
+            let named_match = call.requested_url == url
+                || call.reply_loader.as_deref() == Some(loader.as_str());
+            if bound_old || call.reply_no_id {
+                abort_call = Some(call_id);
             } else {
-                next_state = AttemptState::Held(call.id);
+                if let Some(call) = g.call.as_mut() {
+                    call.same_doc_start = false;
+                    call.same_doc_candidate = None;
+                    call.same_doc_read_token = None;
+                }
+                clear_read_for_call(&mut g, call_id);
+                if named_match {
+                    next_state = AttemptState::Held(call_id);
+                }
             }
         }
         if let Some(call_id) = abort_call {
+            if let Some(call) = g.call.as_mut() {
+                call.same_doc_start = false;
+                call.same_doc_candidate = None;
+                call.same_doc_read_token = None;
+            }
             if let Some(attempt) = g.attempt.as_mut() {
                 if matches!(
                     attempt.state,
@@ -1748,9 +1768,18 @@ impl NavState {
                         return effects;
                     }
                     AttemptState::Renderer if !attempt.finished => {
-                        g.attempt = Some(attempt);
-                        self.cv.notify_all();
-                        return effects;
+                        let call_wants_commit = g.call.as_ref().is_some_and(|call| {
+                            call.fence_seen
+                                && call.slot.get().is_none()
+                                && call.reply_loader.is_none()
+                                && !call.reply_no_id
+                                && call.requested_url == raw
+                        });
+                        if !call_wants_commit {
+                            g.attempt = Some(attempt);
+                            self.cv.notify_all();
+                            return effects;
+                        }
                     }
                     _ => {}
                 }
@@ -1758,22 +1787,44 @@ impl NavState {
         }
         let mut create_held = None;
         let mut retire_call = false;
-        if let Some(call) = g
+        let call_state = g
             .call
             .as_ref()
             .filter(|call| call.fence_seen && call.slot.get().is_none())
-        {
-            if call.reply_no_id || call.same_doc_start || call.same_doc_candidate.is_some() {
+            .map(|call| {
+                (
+                    call.id,
+                    call.reply_no_id,
+                    call.reply_loader.as_deref().map(str::to_string),
+                )
+            });
+        if let Some((call_id, reply_no_id, reply_loader)) = call_state {
+            if reply_no_id {
                 retire_call = true;
-            } else if call.reply_loader.is_some() {
-                self.cv.notify_all();
-                return effects;
+            } else if reply_loader.is_some() {
+                if reply_loader.as_deref() == Some(loader.as_str()) {
+                    create_held = Some(call_id);
+                } else {
+                    self.cv.notify_all();
+                    return effects;
+                }
             } else {
-                create_held = Some(call.id);
+                if let Some(call) = g.call.as_mut() {
+                    call.same_doc_start = false;
+                    call.same_doc_candidate = None;
+                    call.same_doc_read_token = None;
+                }
+                clear_read_for_call(&mut g, call_id);
+                create_held = Some(call_id);
             }
         }
         if retire_call {
             if let Some(call_id) = g.call.as_ref().map(|call| call.id) {
+                if let Some(call) = g.call.as_mut() {
+                    call.same_doc_start = false;
+                    call.same_doc_candidate = None;
+                    call.same_doc_read_token = None;
+                }
                 cancel_attempt_for_call(&mut g, call_id);
                 clear_read_for_call(&mut g, call_id);
             }
@@ -1889,9 +1940,9 @@ impl NavState {
                 let origin_ok =
                     call.origin_doc_id.is_some() && call.origin_doc_id == doc_id;
                 let exact = origin_ok && call.requested_url == url;
-                if call.reply_no_id && !call.same_doc_start {
+                if call.reply_no_id && !call.same_doc_start && !origin_ok {
                     retire_call = true;
-                } else if exact && call.same_doc_candidate.is_none() {
+                } else if call.same_doc_start && exact && call.same_doc_candidate.is_none() {
                     call.same_doc_candidate = Some(url.to_string());
                 }
             }
@@ -1903,12 +1954,11 @@ impl NavState {
         }
         let suppressed_doc = match g.attempt.as_ref() {
             Some(attempt) => {
-                matches!(attempt.state, AttemptState::Cancelled)
-                    || attempt.error_page
+                attempt.error_page
                     || attempt.failure.is_some()
-                    || attempt.failure_handled
+                    || g.last_error.is_some()
             }
-            None => false,
+            None => g.last_error.is_some(),
         };
         if !suppressed_doc {
             if let Some(doc) = g.document.as_mut() {
@@ -2879,6 +2929,13 @@ pub(crate) enum LoadOutcome {
     Aborted(String),
 }
 
+fn map_load_outcome(outcome: Result<LoadOutcome>) -> Result<Value> {
+    match outcome? {
+        LoadOutcome::Loaded(value) => Ok(value),
+        LoadOutcome::Aborted(message) => Err(Error::proto(code::NAVIGATION_ABORTED, message)),
+    }
+}
+
 struct PendingNavigation {
     call: NavCall,
     t0: Instant,
@@ -3607,12 +3664,7 @@ impl View {
 
     pub fn load_url(&self, url: &str) -> Result<Value> {
         let ticket = self.reserve_navigation_ticket();
-        match self.load_url_with_ticket(url, ticket)? {
-            LoadOutcome::Loaded(value) => Ok(value),
-            LoadOutcome::Aborted(message) => {
-                Err(Error::proto(code::NAVIGATION_FAILED, message))
-            }
-        }
+        map_load_outcome(self.load_url_with_ticket(url, ticket))
     }
 
     fn fetch_pauses_navigation(&self, url: &str) -> bool {
@@ -3735,12 +3787,7 @@ impl View {
         };
         let ticket = self.reserve_navigation_ticket();
         let wait = self.run_navigation_ticket(ticket, || self.begin_navigation(&url, base_url))?;
-        match self.finish_navigation(wait)? {
-            LoadOutcome::Loaded(value) => Ok(value),
-            LoadOutcome::Aborted(message) => {
-                Err(Error::proto(code::NAVIGATION_FAILED, message))
-            }
-        }
+        map_load_outcome(self.finish_navigation(wait))
     }
 
     pub fn reload(&self) -> Result<()> {
@@ -6902,6 +6949,49 @@ mod tests {
         events
     }
 
+    fn complete_load_with_title(
+        nav: &NavState,
+        cdp: u64,
+        loader: &str,
+        url: &str,
+        title: &str,
+        context: i64,
+        now: Instant,
+    ) -> NavCall {
+        let call = begin_test(nav, cdp, url, None, now);
+        nav.on_fence(cdp);
+        let mut events = Vec::new();
+        let mut reads = Vec::new();
+        collect(
+            test_start(nav, "F", loader, url, "differentDocument"),
+            &mut events,
+            &mut reads,
+        );
+        collect(
+            test_reply(nav, cdp, "F", Some(loader), None),
+            &mut events,
+            &mut reads,
+        );
+        collect(
+            test_commit(nav, "F", loader, url),
+            &mut events,
+            &mut reads,
+        );
+        collect(test_context(nav, context), &mut events, &mut reads);
+        collect(test_load(nav, "F", loader), &mut events, &mut reads);
+        assert_eq!(reads.len(), 1);
+        let finished = finish_reads(nav, &reads, url, title);
+        assert_eq!(finished.len(), 1);
+        assert_eq!(
+            call.slot.get(),
+            Some(NavOutcome::Loaded {
+                url: url.to_string(),
+                title: title.to_string(),
+            })
+        );
+        call
+    }
+
     fn ticket_released(nav: &NavState, call_id: u64) -> bool {
         let g = nav.inner.lock().expect("nav");
         g.call
@@ -7434,7 +7524,7 @@ mod tests {
 
     #[test]
     fn no_loader_reply_aborts_quietly_on_unrelated_evidence_and_deadline() {
-        for evidence in ["start", "commit", "failure", "load", "fragment", "deadline"] {
+        for evidence in ["start", "commit", "failure", "load", "deadline"] {
             let (nav, now) = test_nav();
             let call = begin_test(&nav, 1, "https://no-id.test/", None, now);
             nav.on_fence(1);
@@ -7458,9 +7548,6 @@ mod tests {
                     .on_loading_failed(Some("F"), None, "boom", false, Instant::now())
                     .events,
                 "load" => test_load(&nav, "F", "LX").events,
-                "fragment" => nav
-                    .on_navigated_within_document("F", "https://no-id.test/#x", Instant::now())
-                    .events,
                 "deadline" => {
                     let outcome = nav.timeout(&call, now + Duration::from_secs(31));
                     assert!(matches!(outcome, NavOutcome::Aborted(_)), "{evidence}");
@@ -7723,7 +7810,7 @@ mod tests {
 
     #[test]
     fn typed_same_document_fragment_waits_for_start_reply_and_event() {
-        for order in ["reply_then_fragment", "fragment_then_reply", "fragment_before_start"] {
+        for order in ["reply_then_fragment", "fragment_then_reply"] {
             let (nav, now) = test_nav();
             test_context(&nav, 5);
             let url = "about:blank#section";
@@ -7758,24 +7845,6 @@ mod tests {
                     );
                     collect(
                         nav.on_navigated_within_document("F", url, now),
-                        &mut events,
-                        &mut reads,
-                    );
-                    assert!(reads.is_empty());
-                    collect(
-                        test_reply(&nav, 1, "F", None, None),
-                        &mut events,
-                        &mut reads,
-                    );
-                }
-                "fragment_before_start" => {
-                    collect(
-                        nav.on_navigated_within_document("F", url, now),
-                        &mut events,
-                        &mut reads,
-                    );
-                    collect(
-                        test_start(&nav, "F", "LS", url, "sameDocument"),
                         &mut events,
                         &mut reads,
                     );
@@ -7855,7 +7924,36 @@ mod tests {
             &mut reads,
         );
         assert!(reads.is_empty());
-        assert!(matches!(call.slot.get(), Some(NavOutcome::Aborted(_))));
+        assert!(call.slot.get().is_none());
+        assert_eq!(nav.snapshot()["finished"], 0);
+        collect(
+            test_start(&nav, "F", "LSE", url, "sameDocument"),
+            &mut Vec::new(),
+            &mut reads,
+        );
+        collect(
+            nav.on_navigated_within_document("F", url, now),
+            &mut Vec::new(),
+            &mut reads,
+        );
+        assert_eq!(reads.len(), 1);
+        let events = finish_reads(&nav, &reads, url, "Equal");
+        assert_eq!(
+            call.slot.get(),
+            Some(NavOutcome::Loaded {
+                url: url.to_string(),
+                title: "Equal".to_string(),
+            })
+        );
+        assert_eq!(
+            events,
+            vec![ViewEvent::NavigationFinished {
+                url: url.to_string(),
+                title: "Equal".to_string(),
+                can_go_back: false,
+                can_go_forward: false,
+            }]
+        );
 
         let (nav, now) = test_nav();
         test_context(&nav, 5);
@@ -8247,6 +8345,536 @@ mod tests {
         assert!(!ticket_released(&nav, call.id));
         test_reply(&nav, 2, "F", Some("L"), None);
         assert!(ticket_released(&nav, call.id));
+    }
+
+    #[test]
+    fn load_outcome_maps_success_abort_and_failure_codes() {
+        let loaded = json!({"url": "https://ok.test/", "title": "Okay"});
+        assert_eq!(
+            map_load_outcome(Ok(LoadOutcome::Loaded(loaded.clone()))).expect("loaded"),
+            loaded
+        );
+        let aborted = map_load_outcome(Ok(LoadOutcome::Aborted(
+            "navigation replaced".to_string(),
+        )))
+        .expect_err("aborted");
+        assert_eq!(aborted.code(), code::NAVIGATION_ABORTED);
+        assert!(aborted.to_string().contains("navigation replaced"));
+        let failed = map_load_outcome(Err(Error::proto(
+            code::NAVIGATION_FAILED,
+            "real failure",
+        )))
+        .expect_err("failed");
+        assert_eq!(failed.code(), code::NAVIGATION_FAILED);
+        let timed_out =
+            map_load_outcome(Err(Error::proto(code::TIMEOUT, "stalled"))).expect_err("timeout");
+        assert_eq!(timed_out.code(), code::TIMEOUT);
+    }
+
+    #[test]
+    fn fragment_on_loaded_page_reads_title_once_without_start() {
+        for order in ["reply_then_event", "event_then_reply"] {
+            let (nav, now) = test_nav();
+            let page = "https://app.test/page";
+            complete_load_with_title(&nav, 1, "LA", page, "Page A", 5, now);
+            let fragment = "https://app.test/page#detail";
+            let call = begin_test(&nav, 2, fragment, None, now);
+            nav.on_fence(2);
+            let mut events = Vec::new();
+            let mut reads = Vec::new();
+            collect(
+                test_start(&nav, "F", "LS", fragment, "sameDocument"),
+                &mut events,
+                &mut reads,
+            );
+            if order == "reply_then_event" {
+                collect(
+                    test_reply(&nav, 2, "F", None, None),
+                    &mut events,
+                    &mut reads,
+                );
+                assert!(reads.is_empty(), "{order}");
+                collect(
+                    nav.on_navigated_within_document("F", fragment, now),
+                    &mut events,
+                    &mut reads,
+                );
+            } else {
+                collect(
+                    nav.on_navigated_within_document("F", fragment, now),
+                    &mut events,
+                    &mut reads,
+                );
+                assert!(reads.is_empty(), "{order}");
+                collect(
+                    test_reply(&nav, 2, "F", None, None),
+                    &mut events,
+                    &mut reads,
+                );
+            }
+            assert_eq!(reads.len(), 1, "{order}");
+            assert!(events.is_empty(), "{order}: {events:?}");
+            let finished = finish_reads(&nav, &reads, fragment, "Page A");
+            assert_eq!(
+                finished,
+                vec![ViewEvent::NavigationFinished {
+                    url: fragment.to_string(),
+                    title: "Page A".to_string(),
+                    can_go_back: false,
+                    can_go_forward: false,
+                }],
+                "{order}"
+            );
+            assert_eq!(
+                call.slot.get(),
+                Some(NavOutcome::Loaded {
+                    url: fragment.to_string(),
+                    title: "Page A".to_string(),
+                }),
+                "{order}"
+            );
+            let snapshot = nav.snapshot();
+            assert_eq!(snapshot["url"], fragment, "{order}");
+            assert_eq!(snapshot["title"], "Page A", "{order}");
+            assert_eq!(snapshot["started"], 1, "{order}");
+            assert_eq!(snapshot["finished"], 2, "{order}");
+        }
+    }
+
+    #[test]
+    fn old_script_history_does_not_release_pending_cross_document_load() {
+        for timing in ["before_start", "after_start", "after_commit"] {
+            let (nav, now) = test_nav();
+            complete_load_with_title(&nav, 1, "LA", "https://a.test/doc", "Page A", 5, now);
+            let next = "https://b.test/next";
+            let call = begin_test(&nav, 2, next, None, now);
+            nav.on_fence(2);
+            let mut events = Vec::new();
+            let mut reads = Vec::new();
+            if timing == "before_start" {
+                collect(
+                    nav.on_navigated_within_document("F", "https://a.test/doc#old", now),
+                    &mut events,
+                    &mut reads,
+                );
+                assert!(call.slot.get().is_none(), "{timing}");
+                assert!(events.is_empty() && reads.is_empty(), "{timing}");
+                assert_eq!(
+                    nav.snapshot()["url"],
+                    "https://a.test/doc#old",
+                    "{timing}"
+                );
+                assert_eq!(nav.snapshot()["title"], "Page A", "{timing}");
+            }
+            collect(
+                test_start(&nav, "F", "LB", next, "differentDocument"),
+                &mut events,
+                &mut reads,
+            );
+            if timing == "after_start" {
+                collect(
+                    nav.on_navigated_within_document("F", "https://a.test/doc#old", now),
+                    &mut events,
+                    &mut reads,
+                );
+                assert!(call.slot.get().is_none(), "{timing}");
+                assert!(events.is_empty() && reads.is_empty(), "{timing}");
+                assert_eq!(
+                    nav.snapshot()["url"],
+                    "https://a.test/doc#old",
+                    "{timing}"
+                );
+                assert_eq!(nav.snapshot()["title"], "Page A", "{timing}");
+            }
+            collect(
+                test_reply(&nav, 2, "F", Some("LB"), None),
+                &mut events,
+                &mut reads,
+            );
+            collect(test_commit(&nav, "F", "LB", next), &mut events, &mut reads);
+            if timing == "after_commit" {
+                collect(
+                    nav.on_navigated_within_document("F", "https://a.test/doc#old", now),
+                    &mut events,
+                    &mut reads,
+                );
+                assert!(call.slot.get().is_none(), "{timing}");
+                assert!(
+                    events.iter().all(|event| !matches!(
+                        event,
+                        ViewEvent::NavigationFinished { .. } | ViewEvent::NavigationFailed { .. }
+                    )),
+                    "{timing}: {events:?}"
+                );
+                assert!(reads.is_empty(), "{timing}");
+                assert_eq!(nav.snapshot()["title"], "", "{timing}");
+            }
+            collect(test_context(&nav, 6), &mut events, &mut reads);
+            collect(test_load(&nav, "F", "LB"), &mut events, &mut reads);
+            assert_eq!(reads.len(), 1, "{timing}");
+            let finished = finish_reads(&nav, &reads, next, "B Title");
+            assert_eq!(
+                finished,
+                vec![ViewEvent::NavigationFinished {
+                    url: next.to_string(),
+                    title: "B Title".to_string(),
+                    can_go_back: false,
+                    can_go_forward: false,
+                }],
+                "{timing}"
+            );
+            assert_eq!(
+                call.slot.get(),
+                Some(NavOutcome::Loaded {
+                    url: next.to_string(),
+                    title: "B Title".to_string(),
+                }),
+                "{timing}"
+            );
+            let snapshot = nav.snapshot();
+            assert_eq!(snapshot["url"], next, "{timing}");
+            assert_eq!(snapshot["title"], "B Title", "{timing}");
+            assert_eq!(snapshot["started"], 2, "{timing}");
+            assert_eq!(snapshot["finished"], 2, "{timing}");
+            assert!(
+                events
+                    .iter()
+                    .all(|event| !matches!(event, ViewEvent::NavigationFailed { .. })),
+                "{timing}: {events:?}"
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(event, ViewEvent::NavigationFinished { .. }))
+                    .count(),
+                0,
+                "{timing}: {events:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn old_script_history_before_typed_start_never_completes_or_aborts_fragment() {
+        for variant in ["reply_old_typed", "old_typed_reply", "equal_url_old_typed"] {
+            let (nav, now) = test_nav();
+            let page = "https://a.test/page";
+            complete_load_with_title(&nav, 1, "LA", page, "Page A", 5, now);
+            let (requested, typed, other, exact) = if variant == "equal_url_old_typed" {
+                (
+                    page.to_string(),
+                    page.to_string(),
+                    "https://a.test/page#old".to_string(),
+                    page.to_string(),
+                )
+            } else {
+                let fragment = "https://a.test/page#section";
+                (
+                    fragment.to_string(),
+                    fragment.to_string(),
+                    "https://a.test/page#old".to_string(),
+                    fragment.to_string(),
+                )
+            };
+            let call = begin_test(&nav, 2, &requested, None, now);
+            nav.on_fence(2);
+            let mut events = Vec::new();
+            let mut reads = Vec::new();
+            if variant == "reply_old_typed" || variant == "equal_url_old_typed" {
+                collect(
+                    test_reply(&nav, 2, "F", None, None),
+                    &mut events,
+                    &mut reads,
+                );
+                collect(
+                    nav.on_navigated_within_document("F", &other, now),
+                    &mut events,
+                    &mut reads,
+                );
+                assert!(call.slot.get().is_none(), "{variant}");
+                assert!(reads.is_empty(), "{variant}");
+                assert!(events.is_empty(), "{variant}: {events:?}");
+                collect(
+                    test_start(&nav, "F", "LS", &typed, "sameDocument"),
+                    &mut events,
+                    &mut reads,
+                );
+            } else {
+                collect(
+                    nav.on_navigated_within_document("F", &other, now),
+                    &mut events,
+                    &mut reads,
+                );
+                assert!(call.slot.get().is_none(), "{variant}");
+                collect(
+                    test_start(&nav, "F", "LS", &typed, "sameDocument"),
+                    &mut events,
+                    &mut reads,
+                );
+                collect(
+                    test_reply(&nav, 2, "F", None, None),
+                    &mut events,
+                    &mut reads,
+                );
+            }
+            collect(
+                nav.on_navigated_within_document("F", &other, now),
+                &mut events,
+                &mut reads,
+            );
+            assert!(reads.is_empty(), "{variant}");
+            assert!(call.slot.get().is_none(), "{variant}");
+            assert!(events.is_empty(), "{variant}: {events:?}");
+            collect(
+                nav.on_navigated_within_document("F", &exact, now),
+                &mut events,
+                &mut reads,
+            );
+            assert_eq!(reads.len(), 1, "{variant}");
+            assert!(events.is_empty(), "{variant}: {events:?}");
+            let finished = finish_reads(&nav, &reads, &exact, "Page A");
+            assert_eq!(
+                finished,
+                vec![ViewEvent::NavigationFinished {
+                    url: exact.clone(),
+                    title: "Page A".to_string(),
+                    can_go_back: false,
+                    can_go_forward: false,
+                }],
+                "{variant}"
+            );
+            assert_eq!(
+                call.slot.get(),
+                Some(NavOutcome::Loaded {
+                    url: exact.clone(),
+                    title: "Page A".to_string(),
+                }),
+                "{variant}"
+            );
+            let snapshot = nav.snapshot();
+            assert_eq!(snapshot["url"], exact, "{variant}");
+            assert_eq!(snapshot["title"], "Page A", "{variant}");
+            assert_eq!(snapshot["started"], 1, "{variant}");
+            assert_eq!(snapshot["finished"], 2, "{variant}");
+        }
+    }
+
+    #[test]
+    fn replacement_same_url_isolates_provisional_fragment_callers() {
+        let (nav, now) = test_nav();
+        let page = "https://a.test/page";
+        complete_load_with_title(&nav, 1, "LA", page, "Page A", 5, now);
+        let fragment = "https://a.test/page#section";
+        let first = begin_test(&nav, 2, fragment, None, now);
+        nav.on_fence(2);
+        let mut ignored_events = Vec::new();
+        let mut reads = Vec::new();
+        collect(
+            test_start(&nav, "F", "LS1", fragment, "sameDocument"),
+            &mut ignored_events,
+            &mut reads,
+        );
+        collect(
+            test_reply(&nav, 2, "F", None, None),
+            &mut ignored_events,
+            &mut reads,
+        );
+        collect(
+            nav.on_navigated_within_document("F", fragment, now),
+            &mut ignored_events,
+            &mut reads,
+        );
+        assert_eq!(reads.len(), 1);
+        let stale_read = reads.remove(0);
+        let second = begin_test(&nav, 3, fragment, None, now);
+        assert!(matches!(first.slot.get(), Some(NavOutcome::Aborted(_))));
+        assert!(second.slot.get().is_none());
+        let stale = nav.apply_read(
+            stale_read.token,
+            Ok(json!({"result": {"value": {"t": "Stale Title"}}})),
+            now,
+        );
+        assert!(stale.events.is_empty());
+        assert!(stale.reads.is_empty());
+        assert!(second.slot.get().is_none());
+        assert_eq!(nav.snapshot()["title"], "Page A");
+        nav.on_fence(3);
+        let mut events = Vec::new();
+        let mut new_reads = Vec::new();
+        collect(
+            test_start(&nav, "F", "LS2", fragment, "sameDocument"),
+            &mut events,
+            &mut new_reads,
+        );
+        collect(
+            test_reply(&nav, 3, "F", None, None),
+            &mut events,
+            &mut new_reads,
+        );
+        collect(
+            nav.on_navigated_within_document("F", fragment, now),
+            &mut events,
+            &mut new_reads,
+        );
+        assert_eq!(new_reads.len(), 1);
+        assert_ne!(new_reads[0].token, stale_read.token);
+        assert!(events.is_empty(), "{events:?}");
+        let finished = finish_reads(&nav, &new_reads, fragment, "Page A");
+        assert_eq!(
+            finished,
+            vec![ViewEvent::NavigationFinished {
+                url: fragment.to_string(),
+                title: "Page A".to_string(),
+                can_go_back: false,
+                can_go_forward: false,
+            }]
+        );
+        assert_eq!(
+            second.slot.get(),
+            Some(NavOutcome::Loaded {
+                url: fragment.to_string(),
+                title: "Page A".to_string(),
+            })
+        );
+        assert!(matches!(first.slot.get(), Some(NavOutcome::Aborted(_))));
+        let snapshot = nav.snapshot();
+        assert_eq!(snapshot["url"], fragment);
+        assert_eq!(snapshot["title"], "Page A");
+        assert_eq!(snapshot["started"], 1);
+        assert_eq!(snapshot["finished"], 2);
+    }
+
+    #[test]
+    fn after_load_push_replace_hash_and_back_update_snapshot() {
+        let (nav, now) = test_nav();
+        let page = "https://app.test/home/index.html";
+        complete_load_with_title(&nav, 1, "LA", page, "App Title", 5, now);
+        let baseline = nav.snapshot();
+        assert_eq!(baseline["url"], page);
+        assert_eq!(baseline["title"], "App Title");
+        assert_eq!(baseline["started"], 1);
+        assert_eq!(baseline["finished"], 1);
+        for route in [
+            "https://app.test/home/pushed",
+            "https://app.test/home/replaced",
+            "https://app.test/home/replaced#section",
+            "https://app.test/home/replaced",
+        ] {
+            let effects = nav.on_navigated_within_document("F", route, now);
+            assert!(effects.reads.is_empty(), "{route}");
+            assert_eq!(effects.doc_url.as_deref(), Some(route), "{route}");
+            assert_eq!(
+                effects.events,
+                vec![ViewEvent::NavigationFinished {
+                    url: route.to_string(),
+                    title: "App Title".to_string(),
+                    can_go_back: false,
+                    can_go_forward: false,
+                }],
+                "{route}"
+            );
+            let snapshot = nav.snapshot();
+            assert_eq!(snapshot["url"], route, "{route}");
+            assert_eq!(snapshot["title"], "App Title", "{route}");
+            assert_eq!(snapshot["started"], baseline["started"], "{route}");
+            assert_eq!(snapshot["finished"], baseline["finished"], "{route}");
+        }
+    }
+
+    #[test]
+    fn boot_routes_after_titled_page_do_not_early_finish_or_rewind() {
+        let requested = "https://app.test/root.html";
+        for route in [
+            "https://app.test/root.html#/home",
+            "https://app.test/home",
+            "https://app.test/?clean",
+        ] {
+            let (nav, now) = test_nav();
+            complete_load_with_title(&nav, 1, "LA", "https://a.test/old", "Old Title", 5, now);
+            let call = begin_test(&nav, 2, requested, None, now);
+            nav.on_fence(2);
+            let mut events = Vec::new();
+            let mut reads = Vec::new();
+            collect(
+                test_start(&nav, "F", "LB", requested, "differentDocument"),
+                &mut events,
+                &mut reads,
+            );
+            collect(
+                test_reply(&nav, 2, "F", Some("LB"), None),
+                &mut events,
+                &mut reads,
+            );
+            collect(
+                test_commit(&nav, "F", "LB", requested),
+                &mut events,
+                &mut reads,
+            );
+            collect(test_context(&nav, 7), &mut events, &mut reads);
+            collect(
+                nav.on_navigated_within_document("F", route, now),
+                &mut events,
+                &mut reads,
+            );
+            assert!(reads.is_empty(), "{route}");
+            assert!(call.slot.get().is_none(), "{route}");
+            assert!(
+                events.iter().all(|event| !matches!(
+                    event,
+                    ViewEvent::NavigationFinished { .. } | ViewEvent::NavigationFailed { .. }
+                )),
+                "{route}: {events:?}"
+            );
+            let pending_snapshot = nav.snapshot();
+            assert_eq!(pending_snapshot["url"], route, "{route}");
+            assert_eq!(pending_snapshot["title"], "", "{route}");
+            collect(test_load(&nav, "F", "LB"), &mut events, &mut reads);
+            assert_eq!(reads.len(), 1, "{route}");
+            let finished = finish_reads(&nav, &reads, route, "B Title");
+            assert_eq!(
+                finished,
+                vec![ViewEvent::NavigationFinished {
+                    url: route.to_string(),
+                    title: "B Title".to_string(),
+                    can_go_back: false,
+                    can_go_forward: false,
+                }],
+                "{route}"
+            );
+            assert_eq!(
+                call.slot.get(),
+                Some(NavOutcome::Loaded {
+                    url: route.to_string(),
+                    title: "B Title".to_string(),
+                }),
+                "{route}"
+            );
+            let snapshot = nav.snapshot();
+            assert_eq!(snapshot["url"], route, "{route}");
+            assert_eq!(snapshot["title"], "B Title", "{route}");
+            assert_eq!(snapshot["started"], 2, "{route}");
+            assert_eq!(snapshot["finished"], 2, "{route}");
+            assert!(
+                events
+                    .iter()
+                    .all(|event| !matches!(event, ViewEvent::NavigationFailed { .. })),
+                "{route}: {events:?}"
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(event, ViewEvent::NavigationFinished { .. }))
+                    .count(),
+                0,
+                "{route}: {events:?}"
+            );
+            assert!(
+                events.iter().all(|event| match event {
+                    ViewEvent::NavigationCommitted { url } => url == requested,
+                    _ => true,
+                }),
+                "{route}: {events:?}"
+            );
+        }
     }
 
 }
