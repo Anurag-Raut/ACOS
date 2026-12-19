@@ -190,6 +190,8 @@ pub struct ApplicationInfo {
     pub supports_screens: SupportsScreens,
     pub theme: Option<u32>,
     pub process: Option<String>,
+    /// `android:permission` on `<application>` (effective for components).
+    pub permission: Option<String>,
     /// `android:enabled` on `<application>`: `false` disables every component
     /// (``PackageParser.parseBaseApplication`` -> `ApplicationInfo.enabled`;
     /// `false` means none of them can be the launcher entry).
@@ -300,6 +302,8 @@ pub struct Manifest {
     pub uses_features: Vec<UsesFeature>,
     /// Every `<permission>` the package itself declares, in manifest order.
     pub permissions: Vec<DeclaredPermission>,
+    /// `<protected-broadcast>` names declared by the package.
+    pub protected_broadcasts: Vec<String>,
     pub application: ApplicationInfo,
     pub activities: Vec<Component>,
     pub services: Vec<Component>,
@@ -427,6 +431,7 @@ impl Manifest {
         let mut uses_permissions = Vec::new();
         let mut uses_features = Vec::new();
         let mut permissions = Vec::new();
+        let mut protected_broadcasts = Vec::new();
         let mut application = ApplicationInfo::default();
         let mut supports_screens = SupportsScreens::default();
 
@@ -469,6 +474,11 @@ impl Manifest {
                         });
                     }
                 }
+                "protected-broadcast" => {
+                    if let Some(name) = attr_string(child, "name") {
+                        protected_broadcasts.push(name);
+                    }
+                }
                 "supports-screens" => parse_supports_screens(child, &mut supports_screens),
                 "application" => {
                     application = parse_application(child, &package, res);
@@ -477,13 +487,14 @@ impl Manifest {
             }
         }
 
+        let app_permission = application.permission.as_deref();
         let (activities, services, receivers, providers) =
             match root.children_named("application").next() {
                 Some(app) => (
-                    parse_activities(app, &package, res),
-                    parse_components(app, ComponentKind::Service, &package, res),
-                    parse_components(app, ComponentKind::Receiver, &package, res),
-                    parse_components(app, ComponentKind::Provider, &package, res),
+                    parse_activities(app, &package, res, app_permission),
+                    parse_components(app, ComponentKind::Service, &package, res, app_permission),
+                    parse_components(app, ComponentKind::Receiver, &package, res, app_permission),
+                    parse_components(app, ComponentKind::Provider, &package, res, app_permission),
                 ),
                 None => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
             };
@@ -504,6 +515,7 @@ impl Manifest {
             uses_permissions,
             uses_features,
             permissions,
+            protected_broadcasts,
             application,
             activities,
             services,
@@ -713,6 +725,7 @@ fn parse_application(app: &XmlNode, package: &str, res: Option<&ResourceTable>) 
         supports_screens: SupportsScreens::default(),
         theme: attr_ref(app, "theme"),
         process: attr_string_resolved(app, "process", res),
+        permission: attr_string_resolved(app, "permission", res).filter(|name| !name.is_empty()),
         meta_data: parse_meta_data(app, res),
     }
 }
@@ -778,6 +791,7 @@ fn parse_activities(
     parent: &XmlNode,
     package: &str,
     res: Option<&ResourceTable>,
+    app_permission: Option<&str>,
 ) -> Vec<Component> {
     let mut out = Vec::new();
     for node in &parent.children {
@@ -786,7 +800,7 @@ fn parse_activities(
             "activity-alias" => ComponentKind::ActivityAlias,
             _ => continue,
         };
-        if let Some(component) = parse_component(node, kind, package, res) {
+        if let Some(component) = parse_component(node, kind, package, res, app_permission) {
             out.push(component);
         }
     }
@@ -798,6 +812,7 @@ fn parse_components(
     kind: ComponentKind,
     package: &str,
     res: Option<&ResourceTable>,
+    app_permission: Option<&str>,
 ) -> Vec<Component> {
     let tag = match kind {
         ComponentKind::Activity | ComponentKind::ActivityAlias => "activity",
@@ -807,7 +822,7 @@ fn parse_components(
     };
     let mut out = Vec::new();
     for node in parent.children_named(tag) {
-        if let Some(component) = parse_component(node, kind, package, res) {
+        if let Some(component) = parse_component(node, kind, package, res, app_permission) {
             out.push(component);
         }
     }
@@ -819,6 +834,7 @@ fn parse_component(
     kind: ComponentKind,
     package: &str,
     res: Option<&ResourceTable>,
+    app_permission: Option<&str>,
 ) -> Option<Component> {
     let raw_name = attr_string_resolved(node, "name", res).unwrap_or_default();
     if raw_name.is_empty() {
@@ -839,6 +855,11 @@ fn parse_component(
                 .collect()
         })
         .unwrap_or_default();
+    let permission = match attr_string_resolved(node, "permission", res) {
+        None => app_permission.map(str::to_string),
+        Some(value) if value.is_empty() => None,
+        Some(value) => Some(value),
+    };
     Some(Component {
         kind,
         name: fq_name(package, &raw_name),
@@ -846,7 +867,7 @@ fn parse_component(
         exported: attr_bool(node, "exported"),
         launch_mode: attr_string_resolved(node, "launchMode", res),
         process: attr_string_resolved(node, "process", res),
-        permission: attr_string_resolved(node, "permission", res),
+        permission,
         foreground_service_type: (kind == ComponentKind::Service)
             .then(|| attr_i32(node, "foregroundServiceType"))
             .flatten(),
@@ -2158,6 +2179,121 @@ mod launcher_tests {
                 name: "provider.version".into(),
                 value: MetaDataValue::Int(12_451_000),
             }]
+        );
+    }
+
+    #[test]
+    fn application_permission_is_inherited_and_empty_component_permission_clears_it() {
+        let dom = XmlDocument {
+            strings: Vec::new(),
+            resource_ids: Vec::new(),
+            root: node(
+                "manifest",
+                vec![attr("package", TypedValue::String("pkg".into()))],
+                vec![
+                    node(
+                        "application",
+                        vec![attr(
+                            "permission",
+                            TypedValue::String("pkg.permission.APP".into()),
+                        )],
+                        vec![
+                            node(
+                                "receiver",
+                                vec![attr("name", TypedValue::String(".Inherited".into()))],
+                                Vec::new(),
+                            ),
+                            node(
+                                "receiver",
+                                vec![
+                                    attr("name", TypedValue::String(".Own".into())),
+                                    attr(
+                                        "permission",
+                                        TypedValue::String("pkg.permission.OWN".into()),
+                                    ),
+                                ],
+                                Vec::new(),
+                            ),
+                            node(
+                                "receiver",
+                                vec![
+                                    attr("name", TypedValue::String(".Cleared".into())),
+                                    attr("permission", TypedValue::String(String::new())),
+                                ],
+                                Vec::new(),
+                            ),
+                        ],
+                    ),
+                ],
+            ),
+        };
+        let manifest = Manifest::parse(&dom).expect("manifest");
+        assert_eq!(
+            manifest.application.permission.as_deref(),
+            Some("pkg.permission.APP")
+        );
+        assert_eq!(manifest.receivers[0].permission.as_deref(), Some("pkg.permission.APP"));
+        assert_eq!(manifest.receivers[1].permission.as_deref(), Some("pkg.permission.OWN"));
+        assert_eq!(manifest.receivers[2].permission, None);
+
+        let blank = XmlDocument {
+            strings: Vec::new(),
+            resource_ids: Vec::new(),
+            root: node(
+                "manifest",
+                vec![attr("package", TypedValue::String("pkg".into()))],
+                vec![node(
+                    "application",
+                    vec![attr("permission", TypedValue::String(String::new()))],
+                    vec![node(
+                        "receiver",
+                        vec![attr("name", TypedValue::String(".Plain".into()))],
+                        Vec::new(),
+                    )],
+                )],
+            ),
+        };
+        let blank = Manifest::parse(&blank).expect("manifest");
+        assert_eq!(blank.application.permission, None);
+        assert_eq!(blank.receivers[0].permission, None);
+    }
+
+    #[test]
+    fn protected_broadcast_children_are_parsed_from_manifest_root() {
+        let dom = XmlDocument {
+            strings: Vec::new(),
+            resource_ids: Vec::new(),
+            root: node(
+                "manifest",
+                vec![attr("package", TypedValue::String("framework".into()))],
+                vec![
+                    node(
+                        "protected-broadcast",
+                        vec![attr(
+                            "name",
+                            TypedValue::String("android.intent.action.BOOT_COMPLETED".into()),
+                        )],
+                        Vec::new(),
+                    ),
+                    node(
+                        "protected-broadcast",
+                        vec![attr(
+                            "name",
+                            TypedValue::String("android.intent.action.SCREEN_ON".into()),
+                        )],
+                        Vec::new(),
+                    ),
+                    node("application", Vec::new(), Vec::new()),
+                ],
+            ),
+        };
+        let manifest = Manifest::parse(&dom).expect("manifest");
+        assert_eq!(
+            manifest.protected_broadcasts,
+            vec![
+                "android.intent.action.BOOT_COMPLETED".to_string(),
+                "android.intent.action.SCREEN_ON".to_string(),
+            ]
         );
     }
 }

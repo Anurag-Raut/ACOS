@@ -1555,6 +1555,7 @@ impl PmsState {
                 exported: true,
                 launch_mode: 0,
                 filters: Vec::new(),
+                permission: None,
             }],
             ..crate::ams::PackageRecord::default()
         };
@@ -2937,6 +2938,7 @@ mod tests {
             services: Vec::new(),
             receivers: Vec::new(),
             providers: Vec::new(),
+            protected_broadcasts: Vec::new(),
         };
         let app = AppInfo::from_manifest(&manifest, Path::new("/tmp/app.apk"), FIXTURE_UID);
         const FLAG_HAS_CODE: i32 = 0x0000_0004;
@@ -3295,6 +3297,7 @@ mod tests {
                     mime_types: vec!["text/plain".into()],
                     ..crate::ams::Filter::default()
                 }],
+                permission: None,
             },
             crate::ams::DeclaredComponent {
                 package: pkg.clone(),
@@ -3305,6 +3308,7 @@ mod tests {
                     actions: vec![format!("{pkg}.OTHER")],
                     ..crate::ams::Filter::default()
                 }],
+                permission: None,
             },
         ];
         state.primary_mut().manifest.receivers = vec![crate::ams::DeclaredComponent {
@@ -3317,6 +3321,7 @@ mod tests {
                 mime_types: vec!["text/plain".into()],
                 ..crate::ams::Filter::default()
             }],
+            permission: None,
         }];
         state
     }

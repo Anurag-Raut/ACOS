@@ -72,6 +72,7 @@ fn deep_link_ams() -> AmsState {
                         mime_types: Vec::new(),
                     },
                 ],
+                permission: None,
             },
             DeclaredComponent {
                 package: "dev.acos.shop".into(),
@@ -96,6 +97,7 @@ fn deep_link_ams() -> AmsState {
                     }],
                     mime_types: Vec::new(),
                 }],
+                permission: None,
             },
         ],
         ..Default::default()
@@ -547,6 +549,7 @@ fn view_activity(
                 .collect(),
             mime_types: Vec::new(),
         }],
+        permission: None,
     }
 }
 
