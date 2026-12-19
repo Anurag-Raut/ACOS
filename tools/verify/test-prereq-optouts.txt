@@ -9,6 +9,7 @@
 # fails with the remedy. The release gate runs them EXPLICITLY with the env set, through
 # tools/art-runtime/test-webview-heavy.sh, which fails if any of them is skipped.
 engine_handshake_over_the_devtools_pipe the pinned engine starts a real Chromium (ACOS_WEBVIEW_TEST=1; release gate runs it)
+lifecycle_identity the pinned engine starts a real Chromium (ACOS_WEBVIEW_TEST=1; release gate runs it)
 ending_one_session_does_not_kill_the_shared_engine_of_the_other the real engine (ACOS_WEBVIEW_TEST=1; release gate runs it)
 two_sessions_get_their_own_context_and_a_real_png_frame_through_the_gate the real engine (ACOS_WEBVIEW_TEST=1; release gate runs it)
 the_default_arm_lays_out_at_the_view_width_and_ignores_meta_viewport the real engine (ACOS_WEBVIEW_TEST=1; release gate runs it)

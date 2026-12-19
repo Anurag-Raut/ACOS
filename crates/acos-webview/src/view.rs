@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use crate::ax::{self, AxNode};
 use crate::broker::Browser;
 use crate::error::{Error, Result};
-use crate::cdp::{CdpError, PendingReply};
+use crate::cdp::{CdpError, PendingReply, QueueItem};
 use crate::fair::{Attempt, AttemptCtx, FramePriority};
 use crate::wire::{code, FMT_PNG};
 
@@ -1375,6 +1375,7 @@ impl View {
         }
         for (method, params) in [
             ("Page.enable", json!({})),
+            ("Page.setLifecycleEventsEnabled", json!({"enabled": true})),
             ("Runtime.enable", json!({})),
             ("DOM.enable", json!({})),
             ("Accessibility.enable", json!({})),
@@ -1490,6 +1491,7 @@ impl View {
     pub(crate) fn install_deferred_view(&self) -> Result<()> {
         for (method, params) in [
             ("Page.enable", json!({})),
+            ("Page.setLifecycleEventsEnabled", json!({"enabled": true})),
             ("Runtime.enable", json!({})),
             ("DOM.enable", json!({})),
             ("Accessibility.enable", json!({})),
@@ -3393,8 +3395,8 @@ impl View {
     /// this is the only consumer of the queue.
     pub fn pump_once(&self, wait: Duration) -> Vec<ViewEvent> {
         let mut out = self.flush_pending_popups();
-        let first = match self.events.wait_for(|_| true, wait) {
-            Some(ev) => ev,
+        let first = match self.events.pop_item(wait) {
+            Some(item) => item,
             None => {
                 out.extend(self.flush_pending_popups());
                 return out;
@@ -3403,10 +3405,16 @@ impl View {
         let mut batch = vec![first];
         // Coalesce everything already queued so a burst of asset pauses does
         // not cost a thread wake-up each.
-        batch.extend(self.events.drain_matching(|_| true));
-        for ev in batch {
-            if let Some(derived) = self.handle_event(ev) {
-                out.push(derived);
+        batch.extend(self.events.drain_items());
+        for item in batch {
+            match item {
+                QueueItem::Event(ev) => {
+                    if let Some(derived) = self.handle_event(ev) {
+                        out.push(derived);
+                    }
+                }
+                QueueItem::Fence(_) => {}
+                QueueItem::Ordered(reply) => reply.deliver(),
             }
         }
         out.extend(self.flush_pending_popups());
