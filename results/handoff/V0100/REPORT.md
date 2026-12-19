@@ -654,3 +654,39 @@ The tests use deterministic HTTP server gates instead of sleeps for request
 stalls and release barriers. They use the existing `Gate`, `WireGuest` and
 provider HTTP harnesses. No production source, wire schema or provider Java
 file changed.
+
+## W6 · `v0100/nav-app`
+
+### Summary
+
+| Item | Current result |
+|---|---|
+| Branch / base | `v0100/nav-app` from `origin/release/0.10.0` (`8c13ced5a`) |
+| Fixture | `webview-probe` opt-in `arm=nav` and `nav.html` asset |
+| Positive scenario | `scenario:webview-nav` — **FAIL** at step 4 (`nav finish#3`) with `ASSERTION_FAILED`; waiting on W3 |
+| Negative twin | `scenario:negative/webview-nav-wrong` — **FAIL(pinned)** with expected `ASSERTION_FAILED`; actual finish title is `acos nav route` |
+| Existing control | `scenario:webview-probe` — **PASS** (1/1) |
+| Scenario run | `total=2 passed=0 pinned_failed=1 failed=1 false_pass=0` for the new pair |
+| Layout check | `tools/verify/check-layout.sh` — `check-layout: ok` |
+
+### Changes
+
+- `fixtures/apps/webview-probe/src/dev/acos/fixtures/webview/MainActivity.java`: added the opt-in `arm=nav` path. It logs callback order and per-kind counts (`nav start#N`, `nav finish#N`, `nav error#N`) with URL, `getTitle()` title and error fields, then emits `nav summary finishes=... errors=... started=...` and `nav done`. It loads the titled first asset (`test.html`), the second asset (`nav.html`), the explicit fragment (`nav.html#detail`) and the missing asset (`nav-missing.html`).
+- `fixtures/apps/webview-probe/assets/nav.html`: local second page. Its inline script changes the route to `#/home` with `history.replaceState` and sets the document title to `acos nav route`.
+- `scenarios/webview-nav.yaml`: positive scenario. Asserts `nav finish#1` (first asset title), `nav finish#2` (final route and title), `nav finish#3` (fragment finish without a spurious error), the one missing-asset error on `nav-missing.html` with code `-2`, and `nav summary finishes=3 errors=1`.
+- `scenarios/negative/webview-nav-wrong.yaml`: negative twin. Asserts the complete second finish line with the old first-page title (`acos asset page`) and requires `ASSERTION_FAILED`.
+
+### Verification
+
+- Release build: `tools/guard/guarded.sh --mem 12G --time 1800 -- cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` succeeded.
+- Fixture build: `ACOS_APP_ONLY="webview-provider webview-probe" tools/guard/guarded.sh --mem 12G --time 1800 -- tools/build/build-apps.sh` succeeded after implementing the fixture.
+- New pair: `run-exclusive.sh --task v0100-nav-app -- tools/verify/workability.sh --tier 2 --profile release --no-build --only 'scenario:webview-nav,scenario:negative/webview-nav-wrong'`:
+  - `scenario:webview-nav`: FAIL, `ASSERTION_FAILED` at step 4 after 20057 ms. Actual status reached `nav finish#2 url=file:///android_asset/nav.html#/home title=acos nav route` and logged `nav step: load fragment file:///android_asset/nav.html#detail`, but no `nav finish#3` arrived. The base has no W3 same-document fragment completion.
+  - `scenario:negative/webview-nav-wrong`: FAIL(pinned) with `ASSERTION_FAILED`, the declared negative outcome. Actual second finish line had `title=acos nav route`; the assertion expected `title=acos asset page`.
+- Existing control: `--only 'scenario:webview-probe'` → PASS (1/1).
+
+### Waiting on W3
+
+- The positive scenario is blocked after the second page finish. W3 must land the same-document typed fragment start and `navigatedWithinDocument` completion so `nav finish#3` fires once for `file:///android_asset/nav.html#detail` with the retained title `acos nav route`.
+- After that finish, the fixture issues the missing-asset load and expects one error line for the attempted URL and `nav summary finishes=3 errors=1`. That remaining path also depends on W2/W3 ownership and error-page Finish suppression and was not reached in the current base run.
+- No file under `crates/acos-webview/src` was changed.
