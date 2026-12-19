@@ -465,6 +465,10 @@ pub struct ReceiverRegistration {
     pub package: String,
     /// `receiverId` (arg 3) on the WithFeature form; empty otherwise.
     pub receiver_id: String,
+    /// Authenticated caller UID (`Binder.getCallingUid()`).
+    pub uid: u32,
+    /// Sender permission required by the registration.
+    pub required_permission: Option<String>,
     /// `registerReceiver…` flags (arg 8 / arg 6): `RECEIVER_EXPORTED` etc.
     pub flags: i32,
     /// `IntentFilter.actions`.
@@ -699,16 +703,46 @@ impl AtmsState {
             .push(Event::log(seq, ts, tag.to_string(), level, message));
     }
 
-    /// Record a dynamic receiver registration.
+    /// Record a validated dynamic receiver registration.
     ///
     /// Stock `ActivityManagerService.registerReceiverWithFeature` looks the
     /// filter up against the sticky-broadcast store and answers the matching
-    /// `Intent` (or `null`). ACOS keeps no sticky broadcasts, so the reply is
-    /// `null` — the same thing a device with no matching sticky broadcast
-    /// answers — and the registration is recorded here. Re-registering the same
-    /// `IIntentReceiver` replaces the previous record, exactly like
-    /// `AMS.unregisterReceiver` + register would.
-    pub fn register_receiver(&mut self, registration: ReceiverRegistration) {
+    /// `Intent` (or `null`). A null receiver performs the query without
+    /// creating a record.
+    pub fn register_receiver(
+        &mut self,
+        registration: ReceiverRegistration,
+    ) -> Result<Option<crate::ams::IntentFacts>> {
+        let receiver = registration.receiver;
+        let detail = describe_receiver(&registration);
+        let sticky = self.ams.install_dynamic_receiver(
+            receiver,
+            &registration.package,
+            registration.uid,
+            registration.required_permission.clone(),
+            filter_facts(&registration),
+            registration.flags,
+        )?;
+        if receiver == 0 {
+            return Ok(sticky);
+        }
+        if std::env::var_os("ACOS_ATMS_TRACE").is_some() {
+            eprintln!("ACOSATMS receiver-registered {detail}");
+        }
+        self.receiver_registrations
+            .retain(|r| r.receiver != receiver);
+        self.receiver_registrations.push(registration);
+        self.refs.hold(acos_parcel::BinderId(receiver));
+        self.log_event(
+            "ActivityManagerReceiver",
+            acos_protocol::LogLevel::Debug,
+            detail,
+        );
+        Ok(sticky)
+    }
+
+    /// Record an already accepted legacy registration without wire validation.
+    pub fn register_accepted_receiver(&mut self, registration: ReceiverRegistration) {
         let receiver = registration.receiver;
         if receiver == 0 {
             return;
@@ -717,22 +751,18 @@ impl AtmsState {
         if std::env::var_os("ACOS_ATMS_TRACE").is_some() {
             eprintln!("ACOSATMS receiver-registered {detail}");
         }
-        // The whole `IntentFilter` decides matching (`IntentFilter.match`), so
-        // the AMS record carries every fact the guest registered — to
-        // `register_receiver` the registration would be action+category only,
-        // and a filter that declares a scheme or a MIME type would then match
-        // broadcasts it must not.
-        self.ams
-            .register_receiver_with_filter(receiver, &registration.package, filter_facts(&registration), registration.flags);
+        self.ams.install_accepted_receiver(
+            receiver,
+            &registration.package,
+            registration.uid,
+            registration.required_permission.clone(),
+            filter_facts(&registration),
+            registration.flags,
+        );
         self.receiver_registrations
             .retain(|r| r.receiver != receiver);
         self.receiver_registrations.push(registration);
-        if receiver != 0 {
-            // A registration *is* a strong reference on the guest's
-            // `IIntentReceiver` (a re-registration of the same binder is not a
-            // second one).
-            self.refs.hold(acos_parcel::BinderId(receiver));
-        }
+        self.refs.hold(acos_parcel::BinderId(receiver));
         self.log_event(
             "ActivityManagerReceiver",
             acos_protocol::LogLevel::Debug,
@@ -2735,6 +2765,12 @@ pub enum AtmsInterface {
     ClientController,
 }
 
+pub(crate) struct InjectedBroadcast {
+    pub matched: i32,
+    pub deliveries: Vec<crate::host::PendingDelivery>,
+    pub manifest_receivers: Vec<crate::ams::PendingManifestReceiver>,
+}
+
 /// `IActivityManager` / `IActivityTaskManager` / `IActivityClientController`.
 pub struct AtmsService {
     interface: AtmsInterface,
@@ -3075,7 +3111,18 @@ impl AtmsService {
         &mut self,
         intent: &crate::ams::IntentFacts,
     ) -> Result<(i32, Vec<crate::host::PendingDelivery>)> {
-        self.inject_broadcast_from(&crate::ams::BroadcastSender::system(), intent)
+        let mut state = self.state.lock().unwrap();
+        let before = state.ams.pending_receivers.len();
+        let matched = state.ams.broadcast(
+            intent,
+            0,
+            0,
+            None,
+            &crate::ams::BroadcastSender::system(),
+        )?;
+        let new_dynamic = state.ams.pending_receivers.split_off(before);
+        let deliveries = encode_receiver_deliveries(&mut state, new_dynamic);
+        Ok((matched, deliveries))
     }
 
     /// Deliver a broadcast with an explicit authenticated sender.
@@ -3083,11 +3130,34 @@ impl AtmsService {
         &mut self,
         sender: &crate::ams::BroadcastSender,
         intent: &crate::ams::IntentFacts,
-    ) -> Result<(i32, Vec<crate::host::PendingDelivery>)> {
+    ) -> Result<InjectedBroadcast> {
         let mut state = self.state.lock().unwrap();
+        let dynamic_before = state.ams.pending_receivers.len();
+        let manifest_before = state.ams.pending_manifest_receivers.len();
         let matched = state.ams.broadcast(intent, 0, 0, None, sender)?;
-        let deliveries = take_receiver_deliveries(&mut state);
-        Ok((matched, deliveries))
+        let new_dynamic = state.ams.pending_receivers.split_off(dynamic_before);
+        let new_manifest = state.ams.pending_manifest_receivers.split_off(manifest_before);
+        let deliveries = encode_receiver_deliveries(&mut state, new_dynamic);
+        let mut manifest_receivers = Vec::new();
+        for receiver in new_manifest {
+            if state.attached_thread_for_package(&receiver.package).is_none() {
+                state.log_event(
+                    "ActivityManagerBroadcast",
+                    acos_protocol::LogLevel::Warn,
+                    format!(
+                        "manifest receiver {}/{} not delivered: no running process for the package",
+                        receiver.package, receiver.class
+                    ),
+                );
+            } else {
+                manifest_receivers.push(receiver);
+            }
+        }
+        Ok(InjectedBroadcast {
+            matched,
+            deliveries,
+            manifest_receivers,
+        })
     }
 
     /// Record a dynamic receiver registration that the runtime's AMS already
@@ -3102,7 +3172,7 @@ impl AtmsService {
         flags: i32,
     ) {
         let mut state = self.state.lock().unwrap();
-        state.register_receiver(receiver_registration_from_parts(
+        state.register_accepted_receiver(receiver_registration_from_parts(
             receiver, package, actions, categories, flags,
         ));
     }
@@ -3233,16 +3303,15 @@ fn drain_lifecycle_deliveries(state: &mut AtmsState) -> Vec<crate::host::Pending
     deliveries
 }
 
-fn take_receiver_deliveries(state: &mut AtmsState) -> Vec<crate::host::PendingDelivery> {
-    let queued = state.ams.take_pending_receivers();
+fn encode_receiver_deliveries(
+    state: &mut AtmsState,
+    queued: Vec<crate::ams::PendingReceiver>,
+) -> Vec<crate::host::PendingDelivery> {
     let mut deliveries = Vec::new();
     for receiver in queued {
         match receiver.receiver_delivery() {
             Ok(delivery) => deliveries.push(delivery),
             Err(error) => {
-                // A delivery the host cannot encode is a dropped broadcast: it
-                // must be visible (stderr + the module log), never a silent
-                // success for the caller.
                 if std::env::var_os("ACOS_ATMS_TRACE").is_some() {
                     eprintln!(
                         "ACOSATMS receiver-delivery-failed receiver={:#x} {error}",
@@ -3258,6 +3327,11 @@ fn take_receiver_deliveries(state: &mut AtmsState) -> Vec<crate::host::PendingDe
         }
     }
     deliveries
+}
+
+fn take_receiver_deliveries(state: &mut AtmsState) -> Vec<crate::host::PendingDelivery> {
+    let queued = state.ams.take_pending_receivers();
+    encode_receiver_deliveries(state, queued)
 }
 
 pub struct AppTaskService {
@@ -3466,35 +3540,26 @@ impl ServiceObject for AtmsService {
                     .map(|b| b.0)
                     .unwrap_or(0);
                 let filter = args.get(filter_index).and_then(Value::as_parcelable);
+                let required_permission = args
+                    .get(filter_index + 1)
+                    .and_then(Value::as_str)
+                    .filter(|permission| !permission.is_empty())
+                    .map(str::to_string);
                 let flags = args.get(flags_index).and_then(Value::as_int).unwrap_or(0);
-                let registration = receiver_registration(
+                let mut registration = receiver_registration(
                     receiver,
                     package,
                     receiver_id.to_string(),
                     flags,
                     filter,
                 );
-                let parsed_filter = filter_facts(&registration);
-                let stickies = state
-                    .ams
-                    .matching_sticky_broadcast_records(&parsed_filter);
-                let reply_intent = stickies
-                    .first()
-                    .map(|sticky| sticky.intent.to_parcelable())
+                registration.uid = acos_parcel::calling_uid();
+                registration.required_permission = required_permission;
+                let sticky = state.register_receiver(registration)?;
+                let reply_intent = sticky
+                    .map(|intent| intent.to_parcelable())
                     .unwrap_or(Parcelable::Null);
                 if receiver != 0 {
-                    state.register_receiver(registration);
-                    for sticky in stickies {
-                        state.ams.pending_receivers.push(crate::ams::PendingReceiver {
-                            receiver,
-                            intent: sticky.intent,
-                            sender: sticky.sender,
-                            result_code: 0,
-                            result_data: None,
-                            ordered: false,
-                            initial_sticky: true,
-                        });
-                    }
                     deliveries.extend(take_receiver_deliveries(&mut state));
                 }
                 vec![Value::TypedObject(reply_intent)]
@@ -4037,6 +4102,8 @@ fn receiver_registration_from_parts(
         receiver,
         package: package.to_string(),
         receiver_id: String::new(),
+        uid: acos_parcel::calling_uid(),
+        required_permission: None,
         flags,
         actions,
         categories,

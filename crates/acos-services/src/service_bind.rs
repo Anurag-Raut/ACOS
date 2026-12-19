@@ -885,6 +885,7 @@ mod tests {
             exported: true,
             launch_mode: 0,
             filters: Vec::new(),
+            permission: None,
         };
         // B is already attached as process 1.
         let out = services
@@ -937,6 +938,7 @@ mod tests {
             exported: true,
             launch_mode: 0,
             filters: Vec::new(),
+            permission: None,
         };
         let out = services
             .bind(
@@ -986,6 +988,7 @@ mod tests {
             exported: true,
             launch_mode: 0,
             filters: Vec::new(),
+            permission: None,
         };
         services
             .bind(
@@ -1019,6 +1022,7 @@ mod tests {
             exported: true,
             launch_mode: 0,
             filters: Vec::new(),
+            permission: None,
         };
         services
             .bind(
@@ -1054,6 +1058,7 @@ mod tests {
             exported: true,
             launch_mode: 0,
             filters: Vec::new(),
+            permission: None,
         };
         let out = services
             .bind(
@@ -1082,6 +1087,7 @@ mod tests {
             exported: true,
             launch_mode: 0,
             filters: Vec::new(),
+            permission: None,
         };
         let mut implicit = IntentFacts::default();
         implicit.action = Some("dev.acos.fixtures.procb.ECHO".into());
@@ -1138,6 +1144,7 @@ mod tests {
             exported: true,
             launch_mode: 0,
             filters: Vec::new(),
+            permission: None,
         };
         let app_thread = 0x0000_0001_0000_0002;
         let conn1 = 0x0000_0001_0000_0007;
@@ -1201,6 +1208,7 @@ mod tests {
             exported: true,
             launch_mode: 0,
             filters: Vec::new(),
+            permission: None,
         };
         let token1 = BinderId(0x0000_0200_0000_0021);
         let token2 = BinderId(0x0000_0200_0000_0022);
@@ -1242,6 +1250,7 @@ mod tests {
             exported: true,
             launch_mode: 0,
             filters: Vec::new(),
+            permission: None,
         }
     }
 
