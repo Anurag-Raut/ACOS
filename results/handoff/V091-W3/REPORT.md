@@ -549,3 +549,43 @@ No app changed verdict; Joplin stayed `works`.
 - `cargo test -p acos-services --test modules_doc` -> **2 passed**.
 - Skipped: `cargo test -p acos-protocol` (no `acos-protocol` or docs changes in this brief).
 - Cleanup: own WebView broker PID 53094 killed by PID; `.cache/target` deleted.
+
+## Review fix round 10 (R)
+
+Branch `v091/fix10-r`, from `origin/release/0.9.1` (`cc765e0b2`). File set: `tools/compat/**`. Findings: A9-1 (`REVIEW9_ASTRA.md`), plus lead-added N9-2/N9-4/N9-5 (`REVIEW9_OPUS.md`).
+
+| Item | Result |
+|---|---|
+| A9-1 masks | Mask rect is `other ± 24 px` (`WEBVIEW_INSET_MAX_PX = 24`); a non-ancestor, non-owned node masks the host when its dilated rect intersects the host's clipped rect. Exposure gates stay 25% whole-host and 50% per text box. |
+| A9-1 edge ink | `pixel_region_stats` counts exposed pixels having an exposed 4-neighbour (left/right/up/down) whose luminance differs by >= 48, with luminance `(299*R + 587*G + 114*B) // 1000` (0-255). `_box_has_ink` requires >= 8 edge pixels and >= 0.5% of exposed pixels; text-box colour-count rule was deleted. Whole-page gate keeps >= 3 colours and >= 1% non-dominant plus the same sharp-edge helper. |
+| A9-1 probes | Added exact moved-Link 12 px ramp (`[20,110][90,138]` and clipped x=85) and 1080x744 touching-AppBarLayout 20-row gradient (plus 12-row and no-gradient checks). All return `BLANK_WEBVIEW`; base `cc765e0b2` returned `works` for the full probes. |
+| N9-2 probes | Added X1 (Link 5 px left of FAB), X1b (text line 40% under FAB), X11 (1080x2400 toolbar+WebView+FAB with full-width paragraph boxes; tails 20/24, 24/24, 20/32, 14/16). All are degraded, none `works`; base returned `works` for X1, X1b and X11 (24/24). No extra 4 px mask-edge rule was needed. |
+| N9-4 fixes | Owned virtual text nodes with missing/zero-area bounds, boxes with no intersection with the host visible rect, off-screen boxes, and boxes < 50% exposed are skipped (not `ambiguous`); host still needs one qualifying inked box or returns `WEBVIEW_UNVERIFIED`. Added X8 (empty/missing bounds), X9 (box under FAB), X10 (text above clipped host visible rect), all now `works`; base returned `WEBVIEW_UNVERIFIED`. |
+| N9-5 fix | `chromium_error_page` checks all owned virtual nodes of a visible host regardless of their own `visible`/`occluded` flags. Added X4 (invisible and occluded error node); returns `CHROMIUM_ERROR_PAGE`. |
+| Existing verdict change | A8-1 sibling-button ramp test now expects `BLANK_WEBVIEW` instead of `WEBVIEW_UNVERIFIED`: 24 px mask covers the whole 12 px shadow/button, leaving uniform white exposed interior; still degraded, not `works`. No positive fixture needed updating (existing fixtures use sharp band edges, not smooth gradients). Added dark-on-light and light-on-dark antialiased glyph positive controls; both `works`, and existing two-painted-nested-WebViews control stays `works`. |
+| Tests | `python3 -I tools/compat/test_run_app_set.py` -> **86 tests OK** (76 prior + 10 added). New probes fail on base and pass after fix. |
+
+### Ten-app set
+
+Run under `run-exclusive.sh --task fix10-r` + `guarded.sh --mem 12G --time 580` with isolated `fix10-r` sockets and `.cache/target/debug/acos --apk-dir /home/user/acos/.cache/compat-apks --keep-scratch`:
+
+| App | Framework | Result | First failure code | Cause |
+|---|---|---|---|---|
+| RefApp dev-f52df4f (control) | React Native | works | - | launched, tree 29 nodes, 2 tap(s) OK |
+| Jerboa 0.0.88 | Jetpack Compose | works | - | launched, tree 18 nodes, 2 tap(s) OK |
+| Joplin 3.7.14 | React Native | works | - | launched, tree 15 nodes, 2 tap(s) OK |
+| Breezy Weather 6.2.2 | Jetpack Compose | works | - | launched, tree 20 nodes, 2 tap(s) OK |
+| Material Files 1.7.5 | Classic XML/Kotlin | works | - | launched, tree 6 nodes, 2 tap(s) OK |
+| Tusky 33.1 | Classic XML/Kotlin | works | - | launched, tree 6 nodes, 2 tap(s) OK |
+| Fossify Gallery 1.14.3 | Classic XML/Kotlin (Glide) | works | - | launched, tree 7 nodes, 2 tap(s) OK |
+| NewPipe 0.29.3 | Classic XML/Kotlin | works | - | launched, tree 6 nodes, 2 tap(s) OK |
+| Aves 1.15.14 | Flutter | works | - | launched, tree 13 nodes, 2 tap(s) OK |
+| FluffyChat 2.11.6 | Flutter | works | - | launched, tree 7 nodes, 2 tap(s) OK |
+
+No app changed verdict; Joplin stayed `works`.
+- `python3 -I tools/compat/test_run_app_set.py` -> **86 tests OK**.
+- `tools/verify/check-layout.sh` -> `check-layout: ok`.
+- `cargo test -p acos-mcp --test docs --test guide --test documentation_args` -> **19 passed** (docs 1, documentation_args 4, guide 14).
+- `cargo test -p acos-services --test modules_doc` -> **2 passed**.
+- Skipped: none.
+- Cleanup: own WebView broker PID 192062 killed by PID; `.cache/target` deleted.
