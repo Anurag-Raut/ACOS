@@ -556,6 +556,18 @@ def report_phases(args, tier):
 
 def make_report(args, tier, binaries, acoses, metrics, host_gate, provenance,
                 workload, errors, extra):
+    isolation = (host_gate or {}).get("isolation")
+    notes = [
+        "Measured by tools/bench/run-metrics.py; schema acos-metrics-report/1.",
+        "Raw phase logs and JSON stay under .cache/metrics/ and are never committed.",
+        "Deterministic agent-efficiency budgets and correctness invariants override statistical tolerances.",
+    ]
+    if isinstance(isolation, dict) and isolation.get("mode"):
+        notes.append(
+            "Container-isolated metrics run (%s): the host gate uses cgroup "
+            "memory headroom, CPU affinity/cpuset, cgroup CPU pressure and a "
+            "container-local process scan, not global loadavg or MemAvailable."
+            % isolation["mode"])
     report = {
         "schema": SCHEMA,
         "acos_version": read_version(),
@@ -574,13 +586,11 @@ def make_report(args, tier, binaries, acoses, metrics, host_gate, provenance,
         "overall_verdict": "INCONCLUSIVE",
         "exit_code": 2,
         "errors": errors,
-        "notes": [
-            "Measured by tools/bench/run-metrics.py; schema acos-metrics-report/1.",
-            "Raw phase logs and JSON stay under .cache/metrics/ and are never committed.",
-            "Deterministic agent-efficiency budgets and correctness invariants override statistical tolerances.",
-        ],
+        "notes": notes,
         "artifacts": str(Path(args.artifacts).resolve()),
     }
+    if isinstance(isolation, dict) and isolation.get("mode"):
+        report["isolation"] = isolation
     report.update(extra)
     return report
 

@@ -11,13 +11,8 @@ Scripts live in a topic folder, never loose in `tools/` (only this README does;
 | `fetch/` | one-time downloads/extracts: AOSP reference, bionic sysroot, qemu, boot classpath |
 | `guard/` | `guarded.sh` (mandatory host memory/wall-clock wrapper) and `ramguard.sh` |
 | `dev/` | developer environment: `agent-env.sh`, `q` (quiet cargo wrapper), `gen-code-map.py` (crate/symbol index), `link-worktree-prereqs.sh`, `check-tree-clean.sh` |
-<<<<<<< HEAD
 | `verify/` | gates and suites: `workability.sh`, `verify-all.sh`, `run-suite.sh`, `run-matrix.sh`, `accept-bundle.sh`, `check-layout.sh`, … |
-| `bench/` | benchmark harnesses, A/B drivers and `benchlib.py` |
-=======
-| `verify/` | gates and suites: `verify-all.sh`, `run-suite.sh`, `run-matrix.sh`, `accept-bundle.sh`, `check-layout.sh`, … |
 | `bench/` | benchmark harnesses, A/B drivers, the unified metrics runner, statistical comparison and `benchlib.py` |
->>>>>>> origin/main
 | `probes/` | one-off investigation probes and comparison drivers |
 | `phone/`, `parity/`, `oracle/`, `compat/`, `art-runtime/`, `release/`, `view/`, `metro/`, `sccache/`, `wvkill/`, `tests/`, `keystore-k5b/` | as named |
 
@@ -107,6 +102,10 @@ python3 tools/tests/test-workability.py
 | Script | What it does |
 |---|---|
 | `tools/bench/metrics.sh` | Wraps `tools/bench/run-metrics.py` in a host-wide ART lock and `guarded.sh` when not already inside one, then forwards all arguments. |
+| `tools/bench/isolated/run.sh` | Runs `tools/bench/metrics.sh` in a resource-allocated Docker container (24 CPUs, 40 GiB, private cgroup namespace, delegated cgroup subtree). Sets `ACOS_METRICS_ISOLATION=container` so the gate uses local cgroup signals instead of host loadavg/MemAvailable. |
+| `tools/bench/isolated/entrypoint.sh` | Delegates a container-local cgroup subtree to the host user and drops privileges before starting the metrics wrapper. |
+| `tools/bench/isolated/systemd-run` | Minimal `systemd-run --user --scope` shim for the container; creates cgroup v2 scopes and applies memory, PID and OOM properties. |
+| `tools/bench/isolated/Dockerfile` | Defines the Arch Linux base image (`acos-iso-base`) used by `tools/bench/isolated/run.sh`. |
 | `tools/bench/run-metrics.py` | Unified metrics runner (`--tier pr\|release\|ab`) emitting `acos-metrics-report/1` JSON, with `--compare`, `--accept-baseline`, `--emit-release` and host-gate waiting. |
 | `tools/bench/metrics_compare.py` | Compares two report JSONs with statistical and practical thresholds into four states (`PASS`, `WARN`, `REGRESSION`, `INCONCLUSIVE`), exit codes 0/0/1/2. |
 | `tools/bench/agent_efficiency.py` | Live MCP budget suite for help size, counter replies, covered-node ratio, tree caps and MCP-vs-CLI inspection overhead. |
