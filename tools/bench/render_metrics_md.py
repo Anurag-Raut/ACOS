@@ -106,9 +106,31 @@ def render_markdown(report, version):
                  "`acos-metrics-report/1` JSON; raw artifacts `%s` (local only, not tracked)."
                  % (report.get("utc") or "-", report.get("artifacts") or "-"))
     host_gate = report.get("host_gate") or {}
-    lines.append("- **Host gate:** ok=%s, loadavg1=%s, MemAvailable=%s GiB, limits=%s."
-                 % (fmt(host_gate.get("ok")), fmt(host_gate.get("loadavg1")),
-                    fmt(host_gate.get("mem_available_gib")), host_gate.get("limits") or "-"))
+    isolation = host_gate.get("isolation") or report.get("isolation") or {}
+    if isinstance(isolation, dict) and isolation.get("mode"):
+        some = ((isolation.get("cpu_pressure") or {}).get("some") or {})
+        lines.append(
+            "- **Isolation:** **container-isolated** (mode `%s`, cgroup `%s`, "
+            "CPU affinity `%s` of cpuset `%s`, memory limit %s GiB, CPU pressure "
+            "some avg10 %s%%)."
+            % (isolation.get("mode"), isolation.get("cgroup_root") or "-",
+               isolation.get("cpu_affinity") or "-",
+               isolation.get("cpuset_cpus_effective") or "-",
+               fmt(isolation.get("memory_limit_gib")),
+               fmt(some.get("avg10"), 2)))
+        lines.append(
+            "- **Host gate:** ok=%s, cgroup memory headroom=%s GiB, "
+            "CPU pressure some avg10=%s%%, affinity=`%s`, limits=%s."
+            % (fmt(host_gate.get("ok")),
+               fmt(host_gate.get("memory_headroom_gib",
+                                 isolation.get("memory_headroom_gib"))),
+               fmt(host_gate.get("cpu_pressure_some_avg10", some.get("avg10")), 2),
+               host_gate.get("cpu_affinity") or isolation.get("cpu_affinity") or "-",
+               host_gate.get("limits") or "-"))
+    else:
+        lines.append("- **Host gate:** ok=%s, loadavg1=%s, MemAvailable=%s GiB, limits=%s."
+                     % (fmt(host_gate.get("ok")), fmt(host_gate.get("loadavg1")),
+                        fmt(host_gate.get("mem_available_gib")), host_gate.get("limits") or "-"))
     workload = report.get("workload_sha256")
     lines.append("- **Workload SHA-256:** `%s`." % (workload or "-"))
     lines.append("- **Verdict:** **%s**%s." % (

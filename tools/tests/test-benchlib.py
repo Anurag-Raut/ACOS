@@ -329,6 +329,160 @@ def test_host_gate_ok():
         check("clean host passes gate", g["ok"], repr(g["reasons"]))
 
 
+def _fake_cgroup_root(d, *, limit_gib=40, current_gib=1, reclaim_gib=0,
+                      shmem_gib=0, pressure_avg10=0.0, pressure_avg60=0.0,
+                      cpuset=None):
+    root = Path(d)
+    root.mkdir(parents=True, exist_ok=True)
+    gib = 1024 ** 3
+    (root / "memory.max").write_text(str(int(limit_gib * gib)) + "\n")
+    (root / "memory.current").write_text(str(int(current_gib * gib)) + "\n")
+    (root / "memory.stat").write_text(
+        "anon %d\nfile %d\nshmem %d\n"
+        % (int((current_gib - reclaim_gib - shmem_gib) * gib),
+           int((reclaim_gib + shmem_gib) * gib), int(shmem_gib * gib)))
+    pressure = (
+        "some avg10=%.2f avg60=%.2f avg300=%.2f total=1\n"
+        "full avg10=%.2f avg60=%.2f avg300=%.2f total=0\n"
+        % (pressure_avg10, pressure_avg60, pressure_avg60,
+           pressure_avg10, pressure_avg60, pressure_avg60))
+    (root / "cpu.pressure").write_text(pressure)
+    (root / "memory.pressure").write_text(pressure)
+    (root / "cpu.max").write_text("2400000 100000\n")
+    if cpuset is None:
+        cpuset = bl.format_cpu_list(os.sched_getaffinity(0))
+    (root / "cpuset.cpus.effective").write_text(cpuset + "\n")
+    return root
+
+
+def _isolated_fixture(d, **kwargs):
+    root = _fake_cgroup_root(Path(d) / "cg", **kwargs)
+    proc = Path(d) / "proc"
+    proc.mkdir(exist_ok=True)
+    mem = Path(d) / "meminfo"
+    mem.write_text("MemTotal: 64000000 kB\nMemAvailable: 100000 kB\n")
+    load = Path(d) / "loadavg"
+    load.write_text("99.00 99.00 99.00 1/100 1\n")
+    return root, proc, mem, load
+
+
+def test_host_gate_isolated_uses_local_signals_only():
+    with tempfile.TemporaryDirectory() as d:
+        root, proc, mem, load = _isolated_fixture(d)
+        g = bl.host_gate(d, meminfo_path=str(mem), loadavg_path=str(load),
+                         check_lock=True, isolation="container",
+                         cgroup_root=root, proc_root=proc)
+        check("isolated gate ignores host loadavg/MemAvailable",
+              g["ok"], repr(g["reasons"]))
+        eq("isolated gate labels mode", g["isolation"]["mode"], "container")
+        check("isolated gate records cgroup headroom",
+              (g.get("memory_headroom_gib") or 0) > 38.0,
+              repr(g.get("memory_headroom_gib")))
+        check("isolated gate records CPU affinity", bool(g.get("cpu_affinity")))
+        eq("isolated gate uses local pressure threshold",
+            g["limits"].get("cpu_pressure_some_avg10_max"), 10.0)
+        check("isolated gate does not use host loadavg1",
+              g.get("loadavg1") is None, repr(g.get("loadavg1")))
+
+
+def test_host_gate_isolated_refuses_low_headroom_and_counts_reclaimable():
+    with tempfile.TemporaryDirectory() as d:
+        root, proc, mem, load = _isolated_fixture(d, current_gib=35)
+        g = bl.host_gate(d, meminfo_path=str(mem), loadavg_path=str(load),
+                         check_lock=False, isolation="container",
+                         cgroup_root=root, proc_root=proc)
+        check("isolated low headroom refused", not g["ok"], repr(g["reasons"]))
+        check("low headroom reason names cgroup memory headroom",
+              any("cgroup memory headroom" in r for r in g["reasons"]),
+              repr(g["reasons"]))
+    with tempfile.TemporaryDirectory() as d:
+        root, proc, mem, load = _isolated_fixture(
+            d, current_gib=20, reclaim_gib=17, shmem_gib=1)
+        g = bl.host_gate(d, meminfo_path=str(mem), loadavg_path=str(load),
+                         check_lock=False, isolation="container",
+                         cgroup_root=root, proc_root=proc)
+        check("reclaimable file cache restores headroom", g["ok"],
+              repr(g["reasons"]))
+        close("reclaimable headroom value", g["memory_headroom_gib"], 37.0, 0.01)
+
+
+def test_host_gate_isolated_refuses_pressure_affinity_and_unlimited():
+    with tempfile.TemporaryDirectory() as d:
+        root, proc, mem, load = _isolated_fixture(d, pressure_avg10=25.0)
+        g = bl.host_gate(d, meminfo_path=str(mem), loadavg_path=str(load),
+                         check_lock=False, isolation="container",
+                         cgroup_root=root, proc_root=proc)
+        check("isolated high CPU pressure refused", not g["ok"], repr(g["reasons"]))
+        check("pressure reason names cpu.pressure",
+              any("cpu.pressure" in r for r in g["reasons"]), repr(g["reasons"]))
+    with tempfile.TemporaryDirectory() as d:
+        aff = sorted(os.sched_getaffinity(0))
+        bad_cpu = (max(aff) + 1) if aff else 0
+        root, proc, mem, load = _isolated_fixture(d, cpuset=str(bad_cpu))
+        g = bl.host_gate(d, meminfo_path=str(mem), loadavg_path=str(load),
+                         check_lock=False, isolation="container",
+                         cgroup_root=root, proc_root=proc)
+        check("isolated affinity/cpuset mismatch refused", not g["ok"],
+              repr(g["reasons"]))
+        check("reason names cpuset/affinity",
+              any(("cpuset" in r or "affinity" in r) for r in g["reasons"]),
+              repr(g["reasons"]))
+    with tempfile.TemporaryDirectory() as d:
+        root, proc, mem, load = _isolated_fixture(d)
+        (root / "memory.max").write_text("max\n")
+        g = bl.host_gate(d, meminfo_path=str(mem), loadavg_path=str(load),
+                         check_lock=False, isolation="container",
+                         cgroup_root=root, proc_root=proc)
+        check("isolated unlimited memory refused", not g["ok"], repr(g["reasons"]))
+        check("unlimited reason names memory.max",
+              any("memory.max" in r for r in g["reasons"]), repr(g["reasons"]))
+
+
+def test_host_gate_isolated_scans_local_processes():
+    with tempfile.TemporaryDirectory() as d:
+        root, proc, mem, load = _isolated_fixture(d)
+        other = proc / "4242"
+        other.mkdir()
+        (other / "cmdline").write_bytes(b"/usr/bin/acos\0serve\0--socket\0/tmp/x")
+        (other / "comm").write_text("acos\n")
+        g = bl.host_gate(d, meminfo_path=str(mem), loadavg_path=str(load),
+                         check_lock=False, isolation="container",
+                         cgroup_root=root, proc_root=proc)
+        check("isolated process scan refuses other ACOS process",
+              not g["ok"], repr(g["reasons"]))
+        check("process scan reason names other ACOS process",
+              any("process scan" in r for r in g["reasons"]), repr(g["reasons"]))
+        eq("process scan lists the PID", [p["pid"] for p in g["other_acos"]], [4242])
+        eq("visible local process count recorded", g["visible_processes"], 1)
+
+
+def test_local_process_scan_uses_executable_argv():
+    """A shell wrapper that mentions acos-art in its arguments is not a held daemon."""
+    with tempfile.TemporaryDirectory() as d:
+        proc = Path(d)
+        cases = {
+            1001: (b"/usr/bin/bash\0-c\0grep acos-art log\0", "bash"),
+            1002: (b"/opt/acos/acos-art\0--bind\0/app\0", "acos-art"),
+            1003: (b"/opt/acos/acos\0serve\0--socket\0/tmp/x\0", "acos"),
+            1004: (b"/opt/acos/acos\0verify\0scenario.yaml\0", "acos"),
+        }
+        for pid, (cmdline, comm) in cases.items():
+            entry = proc / str(pid)
+            entry.mkdir()
+            (entry / "cmdline").write_bytes(cmdline)
+            (entry / "comm").write_text(comm + "\n")
+        # The scanner also excludes its own ancestors; give pid 1 a harmless cmdline.
+        (proc / "1").mkdir()
+        (proc / "1" / "cmdline").write_bytes(b"/sbin/init\0")
+        (proc / "1" / "comm").write_text("init\n")
+        found = bl.local_other_acos_processes(proc_root=proc)
+        by_pid = {row["pid"]: row for row in found}
+        eq("wrapper and non-serve acos are ignored; daemon executables match",
+           sorted(by_pid), [1002, 1003])
+        eq("matched processes report their comm",
+           [by_pid[pid]["comm"] for pid in sorted(by_pid)], ["acos-art", "acos"])
+
+
 def test_art_lock_probe():
     with tempfile.TemporaryDirectory() as d:
         lock = os.path.join(d, "art.lock")
