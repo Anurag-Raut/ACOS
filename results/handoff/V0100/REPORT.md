@@ -830,3 +830,72 @@ Selected real-ART scenarios (`fidelity=art-reference`):
 - No signature spoofing, microG integration, FCM network connection, or real GMS process is added.
 - `cargo fmt` was not run per worktree rules.
 - `scenarios/gms-absent.yaml` continues to prove the default absent path; no new scenario was added for the attached synthetic package in this slice.
+
+## G2a · `v0100/gms-bind`
+
+### Summary
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/gms-bind` from `d9bfe17d7` |
+| Scope | Host-owned synthetic GMS REGISTER bind path and module-owned dynamic `android.os.IMessenger` node |
+| Files changed | `crates/acos-services/src/{ams.rs,host.rs,service_bind.rs,service_start.rs,modules/gms.rs}`, `crates/acos-services/tests/gms_module.rs` |
+| New tests | 9 integration tests in `gms_module` (23 total in the file) |
+| Lib tests | `477 passed; 0 failed; 0 ignored` |
+| Integration tests | `gms_module` 23, `module_kit` 42, `binderpid_identity` 7, `mproc8_service_bind` 7 passed |
+| Release build | Release binaries built (`acos-cli`, `acos-art`, `acos-mcp`, `acos-netd`, `acos-webview`) |
+| Scenarios | `total=4 passed=2 pinned_failed=2 failed=0 skipped=0 false_pass=0 expectation_mismatch=0` |
+| Docs and layout | MCP docs `1 + 4 + 14`, `modules_doc` 2 passed; `check-layout: ok` |
+
+### Changes
+
+- `crates/acos-services/src/host.rs`: Added decoded `IActivityManager.bindService` / `bindServiceInstance` interception for the synthetic GMS package. It resolves through the ordinary manifest, validates the synthetic marker, manifest service filter, live PMS synthetic UID record and `android.os.IMessenger` node, then binds a host-owned record and queues one `connected` callback for each new connection. Invalid targets and absent nodes answer `0` without side effects; null connections return `BadRequest`; unrelated services keep the normal guest path. Unbind and client death release only matching host-owned callbacks and refs. Detach and failed attach clear host-owned records, callbacks and unheld refs.
+- `crates/acos-services/src/service_bind.rs`: Added `BoundService.host_owned`, `bind_host_owned`, `release_host_owned`, `clear_host_owned` and `release_host_owned_client_died`. Host-owned records are skipped by guest lookup, process-wait, spawn, process assignment and retirement paths. Repeated binds preserve flags and do not double-retain or duplicate the callback.
+- `crates/acos-services/src/modules/gms.rs`: Added the `android.os.IMessenger` dynamic node (`GmsMessengerNode`), attaching it once with `register_dynamic` (no ServiceManager name), and clearing host-owned binds on detach and failed attach. The node answers unknown transactions through `UnsupportedAndroidApi` and `raw_transact` returns `false`.
+- `crates/acos-services/src/ams.rs`: Excluded synthetic packages from `start_service_as`, `bind_service` and `request_process` so synthetic binds and starts never create guest work or spawn the synthetic package.
+- `crates/acos-services/src/service_start.rs`: Initialized `host_owned: false` on the normal `BoundService` literal.
+- `crates/acos-services/tests/gms_module.rs`: Added the nine G2a tests and shared callback decoding and host-owned assertion helpers. The failed-reattach cleanup uses `PmsState::remove_package` so the permission grant table is rebuilt when removing the crafted collision package.
+
+### Tests Added
+
+Integration tests in `crates/acos-services/tests/gms_module.rs`:
+
+- `implicit_and_explicit_synthetic_binds_deliver_decoded_messenger_callbacks`
+- `bind_service_instance_and_repeated_binds_preserve_flags_without_double_retention`
+- `two_clients_share_one_record_and_unbind_drops_only_callers_callback_and_ref`
+- `client_death_cleans_only_dead_clients_callbacks_and_refs`
+- `null_connection_and_absent_messenger_node_are_rejected_without_side_effects`
+- `bind_matches_only_live_synthetic_uid_and_exact_register_service`
+- `unrelated_service_keeps_the_normal_bind_path`
+- `detach_before_drain_clears_callbacks_refs_and_reattach_installs_a_new_node`
+- `failed_reattach_clears_host_owned_records_callbacks_refs_and_node`
+
+### Verification
+
+| Command | Result |
+|---|---|
+| `cargo test -p acos-services --lib` | `477 passed; 0 failed; 0 ignored` |
+| `cargo test -p acos-services --test gms_module --test module_kit --test mproc8_service_bind --test binderpid_identity` | `23 + 42 + 7 + 7 = 79 passed; 0 failed; 0 ignored` |
+| `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` | Build succeeded |
+| `ACOS_APP_ONLY=gms-probe tools/build/build-apps.sh` | Built `gms-probe.apk` |
+| `workability.sh --tier 2 --profile release --no-build --only 'scenario:same-package-bind,scenario:negative/same-package-bind-wrong,scenario:gms-absent,scenario:negative/gms-absent-wrong'` | `total=4 passed=2 pinned_failed=2 failed=0 skipped=0 false_pass=0 expectation_mismatch=0`; report `.cache/verify/workability-20261219T172154Z.json` |
+| `cargo test -p acos-mcp --test docs --test guide --test documentation_args` | `1 + 4 + 14 = 19 passed; 0 failed` |
+| `cargo test -p acos-services --test modules_doc` | `2 passed; 0 failed` |
+| `tools/verify/check-layout.sh` | `check-layout: ok` |
+| `git diff --check` | clean |
+
+Selected real-ART scenarios (`fidelity=art-reference`):
+
+| Scenario | Expected | Result |
+|---|---|---|
+| `scenarios/same-package-bind.yaml` | `pass` | `pass` |
+| `scenarios/negative/same-package-bind-wrong.yaml` | `fail` (`ASSERTION_FAILED`) | `FAIL(pinned)` |
+| `scenarios/gms-absent.yaml` | `pass` | `pass` |
+| `scenarios/negative/gms-absent-wrong.yaml` | `fail` (`ASSERTION_FAILED`) | `FAIL(pinned)` |
+
+### Skipped / Notes
+
+- G2b, G3 and G4 remain separate slices. `set_token`, push delivery, acknowledgement handling and real FCM fixture wiring are not implemented here.
+- No signature spoofing is added; the synthetic package remains unsigned.
+- The same-package bind scenarios stay on the normal guest path; G2b will prove the synthetic callback in ART.
+- `cargo fmt` was not run per worktree rules.
