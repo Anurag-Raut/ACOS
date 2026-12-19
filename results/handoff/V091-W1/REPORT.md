@@ -504,3 +504,11 @@ Branch `v091/fix10-s` from `origin/release/0.9.1` (`cc765e0b2`). File set: `crat
 - `results/handoff/V091-W1/REPORT.md`
 
 Skipped items: none.
+
+## Lead decision after review round 10: navigation tracking reverted (2026-12-19)
+
+Rounds 8 to 10 (fix8-n A7-3/A7-4, fix9-q A8-4 to A8-6, fix10-s A9-2 to A9-5) grew `crates/acos-webview/src/view.rs` by about 1,700 lines to tie navigation results to CDP loader IDs and to track popup uncertainty windows. Each round's review found new regressions in that state machine, and round 10 found two blockers against v0.9.0 behaviour (a same-document event completing a cross-document waiter, and an SPA route rewound at load completion). The items it addressed were SHOULD-FIX only.
+
+Decision: `view.rs` is restored to its state at `8ab3508ad`, which Opus review 7 passed and Astra review 7 rated SHOULD-FIX only for WebView. The independent round 8 and 9 fixes in `cdp.rs` (A7-5, pending replies unregister on timeout) and `broker.rs` (A7-6 bounded eviction pool, A8-7 production-pool failure test) stay. A7-3 (overlapping explicit navigations can take each other's result) and A7-4 (a late open after a cancelled blank target can grant another target a gesture) remain known limitations for a later release, to be solved with one design rather than incremental patches.
+
+- `cargo test -p acos-webview --lib`: 75 passed, 0 failed.

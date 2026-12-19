@@ -741,16 +741,10 @@ def chromium_error_page(nodes):
         found = _chromium_error_text(host)
         if found:
             return found
-        host_rect = _raw_bounds(host)
-        if host_rect is None:
-            continue
         for other_index, other in enumerate(nodes):
             if other_index == host_index or not isinstance(other, dict):
                 continue
             if other.get("virtual") is not True or owners.get(other_index) != host_index:
-                continue
-            rect = _raw_bounds(other)
-            if rect is None or not _rects_intersect(rect, host_rect):
                 continue
             found = _chromium_error_text(other)
             if found:
