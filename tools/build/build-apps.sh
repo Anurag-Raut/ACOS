@@ -425,6 +425,10 @@ build_apk keystore-probe
 # Play Services client makes with GMS absent, plus controls on its own service,
 # receiver and signing certificate.
 build_apk gms-probe
+# gms-fcm-probe is the framework-only FCM token probe: binds the synthetic
+# com.google.android.gms REGISTER service and exercises IMessenger token, token
+# change and delete replies.
+build_apk gms-fcm-probe
 
 # SPIKE-WV (ADR-0031 gate, research/spike-wv/): webview-probe creates a real
 # android.webkit.WebView and reports the exact outcome (uid, hasSystemFeature,

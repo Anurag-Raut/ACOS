@@ -1,18 +1,25 @@
 //! Optional in-process `gms` module: synthetic `com.google.android.gms` package
-//! lifecycle and the `fcm` configuration surface (v0.10.0 G1).
+//! lifecycle and the `fcm` configuration surface (v0.10.0 G1/G2b).
 //!
 //! This slice installs the unsigned synthetic package, its SEND permission and
-//! the exported FCM service record. It does not implement Messenger binding or
-//! push delivery; `status` is the only control operation.
+//! the exported FCM service record. It answers scripted `IMessenger` token
+//! requests and exposes `status` and `set_token`; push delivery is not part of
+//! this slice.
 
+use std::sync::{Arc, Mutex, PoisonError};
+
+use acos_parcel::Parcel;
 use serde_json::{json, Value};
 
 use crate::error::{Result, ServiceError};
-use crate::host::{CallResult, ServiceHost, ServiceObject};
+use crate::host::{CallResult, PendingDelivery, ServiceHost, ServiceObject};
 use crate::module::{
     AttachMode, Budget, ControlOp, Module, ModuleConfig, ModuleManifest, ModuleReport, Profile,
     SecurityClass,
 };
+use crate::parcelable;
+use crate::pms::PmsState;
+use crate::value::{Bundle, Value as WireValue};
 
 pub const MODULE_ID: &str = "gms";
 pub const SYNTHETIC_PACKAGE: &str = "com.google.android.gms";
@@ -20,6 +27,12 @@ pub const SEND_PERMISSION: &str = "com.google.android.c2dm.permission.SEND";
 pub const ACTION_C2DM_RECEIVE: &str = "com.google.android.c2dm.intent.RECEIVE";
 pub const ACTION_C2DM_REGISTER: &str = "com.google.android.c2dm.intent.REGISTER";
 pub const MESSENGER_DESCRIPTOR: &str = "android.os.IMessenger";
+/// Transaction code of the oneway `IMessenger.send(Message)` AIDL method.
+pub const IMESSENGER_SEND: u32 = 1;
+/// Two-way FCM registration request (`Message.what`).
+pub const WHAT_TOKEN_REQUEST: i32 = 1;
+/// FCM error returned when no token, delete or topic behaviour is configured.
+pub const ERROR_SERVICE_NOT_AVAILABLE: &str = "SERVICE_NOT_AVAILABLE";
 pub const FCM_SERVICE: &str = "com.google.android.gms.fcm.AcosFcmService";
 pub const GMS_VERSION_CODE: i32 = 230_000_000;
 pub const GMS_VERSION_NAME: &str = "23.0.0";
@@ -28,10 +41,16 @@ pub const MAX_TOKEN_BYTES: usize = 4096;
 
 const BROADCASTS: &[&str] = &[ACTION_C2DM_RECEIVE];
 
-const CONTROL_OPS: [ControlOp; 1] = [ControlOp {
-    name: "status",
-    args: "none — synthetic gms package, service, fcm token_set, counters and spoofed_signature",
-}];
+const CONTROL_OPS: [ControlOp; 2] = [
+    ControlOp {
+        name: "status",
+        args: "none — synthetic gms package, service, fcm token_set, counters and spoofed_signature",
+    },
+    ControlOp {
+        name: "set_token",
+        args: "{token: string} — scripted only; updates the FCM token and returns status",
+    },
+];
 
 fn manifest_ref() -> &'static ModuleManifest {
     static MANIFEST: ModuleManifest = ModuleManifest {
@@ -39,7 +58,7 @@ fn manifest_ref() -> &'static ModuleManifest {
         version: "0.1.0",
         summary: "synthetic unsigned com.google.android.gms package (versionCode 230000000, \
                   targetSdk 34), SEND permission reservation and exported AcosFcmService; fcm \
-                  token config and status only",
+                  token config, scripted IMessenger token replies and status/set_token controls",
         services: &[],
         replaces: &[],
         process_initializers: &[],
@@ -139,6 +158,18 @@ fn json_type(value: &Value) -> &'static str {
     }
 }
 
+fn validate_token(field: &str, text: &str) -> Result<()> {
+    if text.is_empty() {
+        return Err(rejected(format!("{field} must not be empty")));
+    }
+    if text.len() > MAX_TOKEN_BYTES {
+        return Err(rejected(format!(
+            "{field} exceeds {MAX_TOKEN_BYTES} UTF-8 bytes"
+        )));
+    }
+    Ok(())
+}
+
 fn parse_config(config: &ModuleConfig) -> Result<Option<String>> {
     let value = config.to_json();
     let map = match &value {
@@ -176,18 +207,38 @@ fn parse_config(config: &ModuleConfig) -> Result<Option<String>> {
                     json_type(fcm_value)
                 )));
             };
-            if text.is_empty() {
-                return Err(rejected("fcm.token must not be empty"));
-            }
-            if text.len() > MAX_TOKEN_BYTES {
-                return Err(rejected(format!(
-                    "fcm.token exceeds {MAX_TOKEN_BYTES} UTF-8 bytes"
-                )));
-            }
+            validate_token("fcm.token", text)?;
             token = Some(text.clone());
         }
     }
     Ok(token)
+}
+
+fn parse_set_token_args(args: &Value) -> Result<String> {
+    let Value::Object(map) = args else {
+        return Err(rejected(format!(
+            "set_token requires an object with token, got {}",
+            json_type(args)
+        )));
+    };
+    for key in map.keys() {
+        if key != "token" {
+            return Err(rejected(format!(
+                "unknown set_token argument {key:?}; accepted key: token"
+            )));
+        }
+    }
+    let Some(value) = map.get("token") else {
+        return Err(rejected("set_token requires token"));
+    };
+    let Value::String(text) = value else {
+        return Err(rejected(format!(
+            "set_token token must be a string, got {}",
+            json_type(value)
+        )));
+    };
+    validate_token("token", text)?;
+    Ok(text.clone())
 }
 
 fn ensure_empty_args(op: &str, args: &Value) -> Result<()> {
@@ -207,7 +258,157 @@ fn ensure_empty_args(op: &str, args: &Value) -> Result<()> {
     }
 }
 
-struct GmsMessengerNode;
+fn bundle_entry<'a>(bundle: &'a Bundle, key: &str) -> Option<&'a Bundle> {
+    match bundle.get(key) {
+        Some(WireValue::Bundle(Some(nested))) => Some(nested),
+        _ => None,
+    }
+}
+
+fn string_entry<'a>(bundle: &'a Bundle, key: &str) -> Option<&'a str> {
+    match bundle.get(key) {
+        Some(WireValue::Str(Some(text))) => Some(text),
+        _ => None,
+    }
+}
+
+fn bool_entry(bundle: &Bundle, key: &str) -> Option<bool> {
+    match bundle.get(key) {
+        Some(WireValue::Bool(value)) => Some(*value),
+        _ => None,
+    }
+}
+
+struct SendRequest {
+    what: i32,
+    arg1: i32,
+    one_way: bool,
+    package: String,
+    request: Bundle,
+    reply_to: acos_parcel::BinderId,
+}
+
+fn decode_send(data: &mut Parcel) -> Result<Option<SendRequest>> {
+    if data.read_int32()? != 1 {
+        return Ok(None);
+    }
+    let what = data.read_int32()?;
+    let arg1 = data.read_int32()?;
+    let _arg2 = data.read_int32()?;
+    if data.read_int32()? != 0 {
+        return Ok(None);
+    }
+    let _when = data.read_int64()?;
+    let Some(envelope) = parcelable::read_bundle(data)? else {
+        return Ok(None);
+    };
+    let Some(reply_to) = data.read_strong_binder()? else {
+        return Ok(None);
+    };
+    let _sending_uid = data.read_int32()?;
+    let _work_source_uid = data.read_int32()?;
+    if data.remaining() != 0 {
+        return Ok(None);
+    }
+    let Some(one_way) = bool_entry(&envelope, "oneWay") else {
+        return Ok(None);
+    };
+    let Some(package) = string_entry(&envelope, "pkg") else {
+        return Ok(None);
+    };
+    if package.is_empty() {
+        return Ok(None);
+    }
+    let Some(request) = bundle_entry(&envelope, "data") else {
+        return Ok(None);
+    };
+    Ok(Some(SendRequest {
+        what,
+        arg1,
+        one_way,
+        package: package.to_string(),
+        request: request.clone(),
+        reply_to,
+    }))
+}
+
+fn encode_reply(what: i32, arg1: i32, bundle: &Bundle) -> Result<Parcel> {
+    let mut parcel = Parcel::new();
+    parcel.write_interface_token(MESSENGER_DESCRIPTOR)?;
+    parcel.write_int32(1);
+    parcel.write_int32(what);
+    parcel.write_int32(arg1);
+    parcel.write_int32(0);
+    parcel.write_int32(0);
+    parcel.write_int64(0);
+    parcelable::write_bundle(&mut parcel, Some(bundle))?;
+    parcel.write_strong_binder_opt(None);
+    parcel.write_int32(0);
+    parcel.write_int32(0);
+    parcel.set_data_position(0);
+    Ok(parcel)
+}
+
+fn is_plain_token_request(request: &Bundle) -> bool {
+    if request
+        .entries
+        .iter()
+        .any(|(key, _)| key == "delete" || key == "gcm.topic")
+    {
+        return false;
+    }
+    !matches!(
+        request.get("scope"),
+        Some(WireValue::Str(Some(scope))) if scope.starts_with("/topics/")
+    )
+}
+
+struct GmsMessengerNode {
+    profile: Profile,
+    token: Arc<Mutex<Option<String>>>,
+    pms: Arc<Mutex<PmsState>>,
+    pending: Vec<PendingDelivery>,
+}
+
+impl GmsMessengerNode {
+    fn caller_owns_package(&self, package: &str) -> bool {
+        let Ok(uid) = i32::try_from(acos_parcel::calling_uid()) else {
+            return false;
+        };
+        let pms = self.pms.lock().unwrap_or_else(PoisonError::into_inner);
+        pms.packages_for_uid(uid)
+            .iter()
+            .any(|name| name == package)
+    }
+
+    fn response_bundle(&self, request: &SendRequest) -> Bundle {
+        if self.profile != Profile::Scripted || request.what != WHAT_TOKEN_REQUEST {
+            let mut bundle = Bundle::new();
+            bundle.put("unsupported", WireValue::Bool(true));
+            return bundle;
+        }
+        let token = if is_plain_token_request(&request.request) {
+            self.token
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        } else {
+            None
+        };
+        let mut data = Bundle::new();
+        if let Some(token) = token.filter(|text| !text.is_empty()) {
+            data.put("registration_id", WireValue::Str(Some(token)));
+        } else {
+            data.put(
+                "error",
+                WireValue::Str(Some(ERROR_SERVICE_NOT_AVAILABLE.to_string())),
+            );
+        }
+        let mut outer = Bundle::new();
+        outer.put("data", WireValue::Bundle(Some(data)));
+        outer
+    }
+}
 
 impl ServiceObject for GmsMessengerNode {
     fn call(
@@ -227,11 +428,37 @@ impl ServiceObject for GmsMessengerNode {
         &mut self,
         interface: &str,
         code: u32,
-        _data: &mut acos_parcel::Parcel,
-        _reply: &mut acos_parcel::Parcel,
+        data: &mut Parcel,
+        _reply: &mut Parcel,
     ) -> Result<bool> {
-        let _ = (interface, code);
-        Ok(false)
+        if interface != MESSENGER_DESCRIPTOR || code != IMESSENGER_SEND {
+            return Ok(false);
+        }
+        let Ok(Some(request)) = decode_send(data) else {
+            return Ok(true);
+        };
+        if request.what == WHAT_TOKEN_REQUEST && request.one_way {
+            return Ok(true);
+        }
+        if !self.caller_owns_package(&request.package) {
+            return Ok(true);
+        }
+        let bundle = self.response_bundle(&request);
+        let Ok(data) = encode_reply(request.what, request.arg1, &bundle) else {
+            return Ok(true);
+        };
+        self.pending.push(PendingDelivery {
+            target: request.reply_to,
+            interface: MESSENGER_DESCRIPTOR.to_string(),
+            code: IMESSENGER_SEND,
+            method: "send".to_string(),
+            data,
+        });
+        Ok(true)
+    }
+
+    fn drain_raw_deliveries(&mut self) -> Vec<PendingDelivery> {
+        std::mem::take(&mut self.pending)
     }
 }
 
@@ -239,6 +466,7 @@ impl ServiceObject for GmsMessengerNode {
 pub struct GmsModule {
     profile: Profile,
     token: Option<String>,
+    token_cell: Option<Arc<Mutex<Option<String>>>>,
     synthetic_uid: Option<i32>,
     pushes: u64,
     pending_acks: u64,
@@ -252,6 +480,7 @@ impl GmsModule {
         Self {
             profile: Profile::Off,
             token: None,
+            token_cell: None,
             synthetic_uid: None,
             pushes: 0,
             pending_acks: 0,
@@ -268,6 +497,7 @@ impl GmsModule {
     fn reset(&mut self) {
         self.profile = Profile::Off;
         self.token = None;
+        self.token_cell = None;
         self.synthetic_uid = None;
         self.pushes = 0;
         self.pending_acks = 0;
@@ -326,9 +556,28 @@ impl Module for GmsModule {
                 return Err(error);
             }
         };
-        host.register_dynamic(MESSENGER_DESCRIPTOR, Box::new(GmsMessengerNode));
+        let pms = match host.pms_state() {
+            Some(pms) => pms,
+            None => {
+                host.clear_host_owned_binds_for(SYNTHETIC_PACKAGE);
+                let _ = host.remove_synthetic_package(SYNTHETIC_PACKAGE, uid);
+                self.reset();
+                return Err(rejected("package service is unavailable after synthetic install"));
+            }
+        };
+        let token_cell = Arc::new(Mutex::new(token.clone()));
+        host.register_dynamic(
+            MESSENGER_DESCRIPTOR,
+            Box::new(GmsMessengerNode {
+                profile,
+                token: Arc::clone(&token_cell),
+                pms,
+                pending: Vec::new(),
+            }),
+        );
         self.profile = profile;
         self.token = token;
+        self.token_cell = Some(token_cell);
         self.synthetic_uid = Some(uid);
         self.pushes = 0;
         self.pending_acks = 0;
@@ -356,8 +605,21 @@ impl Module for GmsModule {
                 ensure_empty_args("status", args)?;
                 Ok(self.status_json())
             }
+            "set_token" => {
+                if self.profile == Profile::Stub {
+                    return Err(rejected(
+                        "profile stub rejects set_token; attach gms:scripted",
+                    ));
+                }
+                let token = parse_set_token_args(args)?;
+                if let Some(cell) = &self.token_cell {
+                    *cell.lock().unwrap_or_else(PoisonError::into_inner) = Some(token.clone());
+                }
+                self.token = Some(token);
+                Ok(self.status_json())
+            }
             other => Err(rejected(format!(
-                "unknown control op {other:?}; gms implements only status in this build"
+                "unknown control op {other:?}; gms implements status and set_token"
             ))),
         }
     }
@@ -453,6 +715,53 @@ mod tests {
             parse_config(&config(json!({"fcm": {"token": max}}))).unwrap(),
             Some(max)
         );
+    }
+
+    #[test]
+    fn set_token_args_validate_and_stub_refuses_without_mutation() {
+        assert_eq!(
+            parse_set_token_args(&json!({"token": "new-token"})).unwrap(),
+            "new-token"
+        );
+        let secret = "set-token-secret-value";
+        let oversized = "x".repeat(MAX_TOKEN_BYTES + 1);
+        let bad = [
+            (json!(null), "object"),
+            (json!("text"), "object"),
+            (json!({"token": ""}), "empty"),
+            (json!({"token": 123}), "string"),
+            (json!({"token": true}), "string"),
+            (json!({"token": null}), "string"),
+            (json!({"token": secret, "extra": 1}), "unknown"),
+            (json!({"other": secret}), "unknown"),
+            (json!({}), "requires"),
+            (json!({"token": oversized}), "4096"),
+        ];
+        for (args, needle) in bad {
+            let error = parse_set_token_args(&args).expect_err("invalid set_token args");
+            assert!(matches!(error, ServiceError::ModuleRejected { .. }));
+            let text = error.to_string();
+            assert!(text.contains(needle), "{args:?}: {text}");
+            assert!(!text.contains(secret), "error leaked token: {text}");
+            assert!(!text.contains(&oversized), "error leaked oversized token");
+        }
+        let max = "z".repeat(MAX_TOKEN_BYTES);
+        assert_eq!(
+            parse_set_token_args(&json!({"token": max})).unwrap(),
+            max
+        );
+
+        let mut module = GmsModule::new();
+        module.profile = Profile::Stub;
+        module.token = Some("stub-token".to_string());
+        let mut host = ServiceHost::new();
+        let error = module
+            .control(&mut host, "set_token", &json!({"token": "replacement"}))
+            .expect_err("stub rejects set_token");
+        assert!(matches!(error, ServiceError::ModuleRejected { .. }));
+        assert!(!error.to_string().contains("replacement"));
+        assert_eq!(module.token.as_deref(), Some("stub-token"));
+        assert_eq!(module.profile, Profile::Stub);
     }
 
     #[test]

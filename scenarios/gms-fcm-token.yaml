@@ -1,0 +1,91 @@
+# G2b: the synthetic gms Messenger token path on real ART. The framework-only
+# fixture binds com.google.android.gms.com.google.android.gms.fcm.AcosFcmService
+# by REGISTER action + package with BIND_AUTO_CREATE, requires the exact
+# component and android.os.IMessenger descriptor in onServiceConnected, and
+# sends a two-way what=1 Message only from that callback. The scripted module
+# answers the configured token (nested data.registration_id), accepts
+# service_ctl set_token for the next request, and returns nested
+# error=SERVICE_NOT_AVAILABLE for delete. The negative twin changes only the
+# expected first token, so it must fail with ASSERTION_FAILED after the reply.
+version: 1
+name: gms-fcm-token
+description: >-
+  gms-fcm-probe on ART with scripted gms: the synthetic REGISTER service binds
+  and answers IMessenger token requests with the configured token, a set_token
+  control changes the next reply, and delete returns SERVICE_NOT_AVAILABLE.
+app: fixtures/build/apps/gms-fcm-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - ui.offscreen
+  - ui.text
+services:
+  - id: gms
+    profile: scripted
+    config:
+      fcm:
+        token: first-token-abc123
+expectation: pass
+budgets:
+  memory_mib: 640
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.gmsfcm/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "connected=true component=com.google.android.gms/com.google.android.gms.fcm.AcosFcmService descriptor=android.os.IMessenger"}}
+      timeout_ms: 30000
+  - wait_for:
+      selector: {text: {contains: "reply req=101"}}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "reply req=101 token=first-token-abc123"}
+  - service_ctl:
+      module: gms
+      op: set_token
+      args: {token: second-token-xyz789}
+      expect:
+        ok: true
+        id: gms
+        op: set_token
+        value:
+          module: gms
+          profile: scripted
+          fcm:
+            token_set: true
+  - tap:
+      selector: {id: refresh}
+  - wait_for:
+      selector: {text: {contains: "reply req=102"}}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "reply req=102 token=second-token-xyz789"}
+  - tap:
+      selector: {id: delete}
+  - wait_for:
+      selector: {text: {contains: "reply req=103"}}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "reply req=103 error=SERVICE_NOT_AVAILABLE"}
+  - assert_log:
+      tag: AcosGmsFcm
+      since_previous_step: false
+      timeout_ms: 5000
+      ordered: true
+      patterns:
+        - '^connected=true component=com\.google\.android\.gms/com\.google\.android\.gms\.fcm\.AcosFcmService descriptor=android\.os\.IMessenger$'
+        - '^send req=101 token=true$'
+        - '^reply req=101 token=first-token-abc123$'
+        - '^send req=102 token=true$'
+        - '^reply req=102 token=second-token-xyz789$'
+        - '^send req=103 delete=true$'
+        - '^reply req=103 error=SERVICE_NOT_AVAILABLE$'
+  - assert_no_crash:
+      timeout_ms: 5000
