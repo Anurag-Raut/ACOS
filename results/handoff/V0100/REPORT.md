@@ -1978,6 +1978,33 @@ Following AOSP `ActivityClientController.java:696-706`, added `AtmsState::callin
 - follows `ActivityRecord.result_to` (rejecting `0` and self-reference `result_to == token`) to a live, unfinished, non-destroyed calling `ActivityRecord` in `self.activities` (preventing leaks from stale `ams.activities` entries after `process_died` or removal);
 - returns `self.activity_package(result_to)` (filtered non-empty) as a nullable UTF-16 string and never substitutes the callee package or any supplied argument.
 
+## W0
+
+- Branch: `v0100/finish-w0`
+- Base: `53772c2b9a87afd9082d1353df8cfd21ec2747fe` (`origin/release/0.10.0`)
+- Scope: proof-only slice for per-Session WebView cache persistence, eviction, and isolation before W1.
+- Changed files:
+  - `crates/acos-webview/tests/engine_cache_scope.rs`
+  - `results/handoff/V0100/REPORT.md`
+
+### Key Findings (Pinned Engine `HeadlessChrome/157.0.8103.78`, rev `@4b3d0dabb8250b6f152d2d85d79e7706e309d087`)
+
+1. **ACOS `BrowserContext`s are memory-only (no persistent HTTP disk cache).**
+   - `Target.createBrowserContext({"disposeOnDetach": false})` (`crates/acos-webview/src/broker.rs:167-178`) wrote zero HTTP cache or Code Cache entries to the sandboxed `profile_dir` after warming 6 cacheable resources (including a 32 KiB `/res/disk-probe.bin`) across `ctx_a` and `ctx_b`: `12 files / 919 B` (`markerHits: {}`) initially vs `27 files / 79,694 B` (`markerHits: {}`) after warming.
+   - Contrast control: the default (non-OTR) context (`Target.createTarget` without `browserContextId`, not used by ACOS Sessions) persisted all 6 content markers under `Default/Cache/Cache_Data/*` and the JS marker under `Default/Code Cache/js/*` (`62 files / 1,876,964 B`).
+   - Implication for W1: label ACOS Sessions as memory-only HTTP cache. Because no per-Session disk cache exists, both `clearCache(false)` and `clearCache(true)` evict the context's in-memory cache; no disk cache files exist to retain or delete.
+   - Note: CDP `Network.responseReceived` still reports `fromDiskCache: true` for in-memory HTTP cache hits inside OTR `BrowserContext`s, so proof used authoritative server-side HTTP request counts and recursive `profile_dir` scans.
+2. **`Network.clearBrowserCache` evicts every same-app view inside the calling `BrowserContext`, including pre-existing siblings and cross-site views.**
+   - `Network.canClearBrowserCache` returned `{"result": true}`. `Network.clearBrowserCache` returned `{}` (no `Network.setCacheDisabled(true)` and no `Page.reload(ignoreCache: true)` used anywhere in the test).
+   - Eviction 1 (navigation): calling view `a1` refetched all 4 subresources (`shared.js`, `shared.css`, `shared.svg`, `data.txt`: `delta=1` each) and `/cached-doc` (`delta=1`), with zero conditional headers (`If-None-Match` / `If-Modified-Since`: `{}`). Pre-existing cross-site sibling `a3` (`http://localhost:<port>` in `ctx_a`) refetched `cross.js` and `cross.svg` (`delta=1` each).
+   - Eviction 2 (pre-existing live sibling `a2`, no navigation): negative control before clear had `delta=0` for in-doc `fetch('/res/data.txt')`, `Image('/res/shared.svg')`, `<script src='/res/shared.js'>`, and `<link href='/res/shared.css'>`. After clear, all 4 refetched (`delta=1` each) while `window.__a2DocToken` remained `"a2-alive"`.
+   - Eviction 3 (pre-existing sibling `a2`, full navigation directly after clear): `delta=1` for all 4 subresources.
+3. **Isolation holds across `BrowserContext`s and against the default context's disk cache.**
+   - Session B (`ctx_b`, `b1`) missed cold (`delta=1` each, did not reuse `ctx_a`), hit warm (`delta=0` each), and retained hits (`delta=0` each) across both eviction 1 and eviction 3 on Session A.
+   - Calling `Network.clearBrowserCache` on an isolated `BrowserContext` retained all 6 disk cache markers in the default context (`62 files / 1,876,964 B`). Calling `Network.clearBrowserCache` on the default context deleted all 6 markers and JS Code Cache entries (`55 files / 1,822,564 B`, `markerHits: {}`).
+4. **Non-cache state is preserved.**
+   - Cookies (`acos_persist`, `acos_sess` in `ctx_a`; `acos_persist` in `ctx_b`), `localStorage` (`keep_a_ls`, `keep_b_ls`), prior navigation history entries (`historyLenBefore=7`, `historyLenAfter=9`, `priorHistoryPreserved=true`), and the live sibling document (`window.__a2DocToken="a2-alive"`) stayed intact.
+
 ### Checks and Counts
 
 | Check | Result |
@@ -2040,3 +2067,26 @@ Post-fix `session-exit.json` shows `FileDatabaseSelectActivity` resumed with `Cr
 - Scope covers only `IActivityClientController` code 26 (`getCallingPackage`); code 25 (`getCallingActivity`) was not requested and remains untouched.
 - Metrics impact: query-only lookup under the existing state lock (no allocations when returning `null`, one string clone on hit). The KeePassDX RSS and wall-time increase (`70 -> 112 MiB`, `217 -> 3490 ms`) reflects advancing from an immediate `onCreate` crash to a resumed UI frame (`first_frame_ms=4421`).
 - Disposable `.cache/target` deleted after collecting evidence; raw artifacts stay local and out of Git.
+
+| `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` | Exit 0 (`1m 12s`; incremental rebuild of `acos-cli -p acos-art -p acos-webview` after adding test file: `17.47s` to align `build_id()`) |
+| `ACOS_WEBVIEW_TEST=1 ... cargo test --release -p acos-webview --test engine_cache_scope -- --nocapture --test-threads=1` (run 1, probe bug) | Failed (`1 passed; 1 failed`): `engine_cache_scope_and_eviction_probe` timed out because dynamic `<script>`/`<link>` were not appended to `document.head`; `engine_default_context_disk_cache_probe` passed. |
+| `ACOS_WEBVIEW_TEST=1 ... cargo test --release -p acos-webview --test engine_cache_scope -- --nocapture --test-threads=1` (run 2, after append fix) | Failed (`1 passed; 1 failed`): history length changed `7 -> 9` due to 2 post-clear navigations, and `a2InDoc*` re-warmed cache before `a2NavAfterClear`; all isolation and refetch signals matched. |
+| `ACOS_WEBVIEW_TEST=1 ... cargo test --release -p acos-webview --test engine_cache_scope -- --nocapture --test-threads=1` (run 3, final 3-eviction test with negative control + cross-site sibling + default-disk isolation) | **Passed (`2 passed; 0 failed; 0 ignored` in `6.09s`)** |
+| Tuta Calendar baseline replay (no `fixtures/build/apps/webview-provider.apk`) | `crash` / `APP_CRASHED`: `WebViewFactory.getProvider(WebViewFactory.java:338)` (`webview` auto-attach skipped) |
+| Tuta Calendar baseline replay (stale Dec 16 `webview-provider.apk` + mismatched `build_id()`) | `crash` / `GUEST_EXITED` (`BUILD_MISMATCH` in private broker log; rebuilt `acos-cli -p acos-art -p acos-webview` together, then hit `getUserAgentString(...) must not be null` against stale Dec 16 APK) |
+| Tuta Calendar baseline replay (rebuilt `fixtures/build/apps/webview-provider.apk` from HEAD) | **Reproduced exact baseline (`ef6a3018a334963a1808d06166e3a1fb0823faf4379ea1b917ae66bf7aaf9759`, `wall_ms=214`)**: `java.lang.UnsupportedOperationException: ACOS WebView provider: unsupported method WebViewProvider.clearCache(Z)V` at `com.android.webview.chromium.WebViewChromium.clearCache(WebViewChromium.java:59)` / `android.webkit.WebView.clearCache(WebView.java:1437)` / `de.tutao.calendar.MainActivity.onCreate(...:650)` |
+| `tools/verify/check-layout.sh` | `check-layout: ok` |
+| `git diff --check` | Exit 0 |
+
+### Before / After Evidence
+
+- Archived reference (`compat-run/132572`, `s_cli-7f198e9c7f8999b2`): `UnsupportedOperationException: ACOS WebView provider: unsupported method WebViewProvider.clearCache(Z)V` at `WebViewChromium.java:59` (`wall_ms=216`, `peak=63MiB`).
+- Local baseline replay (`compat-run/363392`, `s_cli-82820f3ac5e6d4d9`): identical exception and stack at `WebViewChromium.java:59` (`wall_ms=214`, `peak=62MiB`, `unsupported_apis=[IPackageManager.notifyPackageUse (code 105)]`).
+- No product code changed in W0 (proof slice only); Tuta Calendar remains at the exact baseline crash until W1 implements `WebViewProvider.clearCache(boolean)` on top of `Network.clearBrowserCache`.
+
+### Limitations and Metrics Impact
+
+- ACOS `BrowserContext`s have no persistent HTTP disk cache under the pinned engine flags; `includeDiskFiles=false` cannot be distinguished from `includeDiskFiles=true` at the disk level because zero cache files exist on disk.
+- W1 should wire `WebView.clearCache(boolean)` to `Network.clearBrowserCache` on a view in the Session's `BrowserContext` and document that ACOS Session caches are memory-only.
+- No runtime performance/RSS metric change (test-only slice).
+- Private broker (`v0100-finish-w0.sock`) and disposable `.cache/target` / `fixtures/build` cleaned after collecting evidence; raw artifacts remain local and out of Git.
