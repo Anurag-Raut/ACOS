@@ -2541,3 +2541,91 @@ At `0b5fb4b64`, the release checkout supplied the missing fixture APKs, includin
 The release profile passed all 484 service library tests, 18 requested orientation tests, two activity theme tests and one rotation resume test.
 The release build and all 21 documentation checks passed. The layout check passed. The audit found zero silent skips.
 These results cover service behavior. Open Camera and RunnerUp still require live rotation and replay.
+
+## X1 · Bind a private emulated volume under Landlock (`v0100/finish-x1`)
+
+| Item | Value |
+|---|---|
+| Branch | `v0100/finish-x1` |
+| Base | `8094a321bf41b79b372315230db830132077712c` |
+| Head | This commit (report committed with the scoped work) |
+| Scope files | `crates/acos-art/src/session_data.rs`, `crates/acos-art/src/lib.rs`, `crates/acos-art/src/landlock.rs`, `crates/acos-services/src/extras.rs`, `results/handoff/V0100/REPORT.md` |
+| Behavior | Private Session storage sibling; package-scoped read-only view at `/storage/emulated/0`; writable `files` and `cache`; narrowly scoped per-run Landlock plan; honest volume state and `mkdirs`/`fixupAppDir`; fail-closed rollback |
+| Required tests | `landlock` 8 passed; `session_data` 6 passed; `acos-sandbox --lib` 10 passed; `extras` 10 passed; all 0 failed / 0 ignored |
+| Docs and layout | `docs` 1, `documentation_args` 4, `guide` 14, `modules_doc` 2 passed; `check-layout: ok`; `git diff --check` exit 0 |
+| Real Landlock enforcement | Parent write, sibling read/list, link read/write, and cross-Session read/write denied with `EACCES` (errno 13); allowed package file/`cache` reads and writes succeeded |
+| Fixture after | Positive local scenario exit 0, 5/5 steps pass, `storage ext_write ok`, `files/logs/latest.log` read-back 16 bytes; wrong final assertion exit 1 `ASSERTION_FAILED` at `assert_text` |
+| Plain 3.3.25 replay | Still `crash` / `APP_CRASHED`, but no storage error; reaches `activity_resumed=true` and `application_created=true`; new blocker is unattached `media.session` module |
+| Deferred review | Owner deferred XR/review until later. No review or Opus run was started. XR and recheck remain deferred. |
+| Local evidence | `.cache/X1.fJwYd7/` (`probe-final/`, `wrong-probe-final/`, `plain-final.json`, final test logs), `.cache/storage-x1.yaml`, `.cache/storage-x1-wrong.yaml`, `.cache/compat-run/903884/`; untracked and outside Git |
+| Metrics impact | No measured performance claim and no release metrics table change. Diagnostic probe: `wall_ms=171`, `peak_rss_bytes=20373504`; Plain launch `4352 ms`, guest exit `wall_ms=464` |
+
+### Implementation
+
+- `session_data.rs`:
+  - `SessionData` now owns a sibling `<app-data>.storage` root, creates the Session root and storage root through nofollow helpers (`mkdirat`/`openat(O_NOFOLLOW|O_DIRECTORY)`), and removes both on `remove`, `Drop`, `clear_contents`, and stale-session sweep. Orphan `.storage` siblings older than 60 seconds are swept only when the base Session root is absent.
+  - `provision_package_storage` creates exactly `<storage-root>/<package>/Android/data/<package>/{files,cache}` with 0700 components, validates the package name, rejects symlinks and non-private directories, and rolls back newly created directories on drop or error. `PackageStorage::commit` preserves the view only after a successful command build.
+  - Existing `create_dir_nofollow`, prefs, app-files, and Session attach paths remain compatible.
+- `landlock.rs`:
+  - Added `write_scoped_plan` (atomic `landlock.run.plan`) that extends the default policy only with exact package `files`/`cache` guest roots and/or one validated `/dev/dri/renderD<N>` node. Other storage paths, broad `/storage` roots, traversal names, and card nodes are refused.
+  - Existing `write_plan`, `write_gpu_plan` naming/error semantics, and default policy tests remain intact.
+  - Added a real confined-child enforcement test that spawns the test binary as a confined process and checks the full denial matrix with `EACCES`; the child also proves allowed reads/writes in the package `files` and `cache` trees.
+- `lib.rs`:
+  - `Sandbox::command` derives the process package from `ACOS_PROCESS_NAME`; for an active run with existing app data and guest seccomp, it provisions the package view, mounts the package view read-only at `/storage/emulated/0`, and bind-mounts only its `files` and `cache` subtrees writable. It never binds the storage parent or another package.
+  - The per-run Landlock plan is written under `<run>/seccomp` and bound over `/data/seccomp/landlock.plan`; it contains only the current package storage roots and optional GPU node.
+  - Storage registration and commit occur only after the complete command build succeeds. Missing guard blobs or invalid package names fail closed; uncommitted provisioning rolls back and is not registered.
+  - Primary and secondary commands use the same Session storage root with distinct package views; shared helper tests cover argv, scope, rollback, and registration.
+- `extras.rs`:
+  - Added a process-global provisioned-view registry (`register_storage_view`, `unregister_storage_view`, `storage_view_for`, `is_storage_view_provisioned`).
+  - `getVolumeList` reports `mounted` only for a registered package with a real view directory; unprovisioned packages report `unmounted`.
+  - `mkdirs` and `fixupAppDir` now validate exact `/storage/emulated/0/Android/data/<package>/(files|cache)/...` paths, map them to the registered host view without symlink traversal, create nested host directories with 0700, and refuse wrong packages, traversal, unprovisioned packages, non-files/cache paths, and symlinked components. No opaque success remains.
+
+### Commands and counts
+
+| Command | Result |
+|---|---|
+| `ACOS_NO_GUARD_BUILD=1 bash tools/dev/link-worktree-prereqs.sh`; `ln -sfn /home/user/acos/.cache/webview .cache/webview` | Setup linked shared prerequisites; under `ACOS_NO_GUARD_BUILD=1` the script exited 1 because `.cache/arm64-guard/libacos_seccomp_guard.so` was missing. The webview symlink was created manually and the guard artifact was present before the test runs. |
+| `release_build` (`cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview`) | Exit 0; initial build `1m 03s`, final rebuild after edits `16.59s` |
+| `ACOS_APP_ONLY=compat-calls-probe release_guard tools/build/build-apps.sh` | Exit 0; fixture APK SHA-256 `2c2a50db922910175653c1c0f1d6356f802b1168e8e4f1b7b5d9a84fc3bfa045` |
+| `release_guard cargo test -p acos-art --lib landlock` | `8 passed; 0 failed; 0 ignored; 291 filtered out` (exit 0) |
+| `release_guard cargo test -p acos-art --lib session_data` | `6 passed; 0 failed; 0 ignored; 293 filtered out` (exit 0) |
+| `release_guard cargo test -p acos-sandbox --lib` | `10 passed; 0 failed; 0 ignored; 0 filtered out` (exit 0) |
+| `release_guard cargo test -p acos-services --lib extras` | `10 passed; 0 failed; 0 ignored; 475 filtered out` (exit 0) |
+| `release_docs` | `docs` 1 passed; `documentation_args` 4 passed; `guide` 14 passed; `modules_doc` 2 passed; `check-layout: ok` |
+| `git diff --check` | Exit 0 |
+| Extra selected checks | `cargo test -p acos-art --lib storage` 6 passed; `network_join` 2 passed; `sandbox_package_views_are_distinct_and_never_cross_exposed` 1 passed; `sandbox_mounts_only_package_storage_with_read_only_parent_and_landlock_scope` 1 passed |
+| `art_run acos verify .cache/storage-x1.yaml --artifacts ... --json` | Exit 0; `status=pass`, `ok=true`, 5/5 steps pass, fidelity `art-reference` |
+| `art_run acos verify .cache/storage-x1-wrong.yaml --artifacts ... --json` | Exit 1; `ASSERTION_FAILED` at step 3 `assert_text` |
+| `art_run python3 tools/compat/run-app-set.py ... --only "Plain"` | Runner exit 0; row `crash` / `APP_CRASHED`; no storage error; blocker moved to `media.session` |
+
+### Before and after evidence
+
+Before (X0 archived/observed):
+
+- Archived session exit `/home/user/acos-evidence/v0100/sweep/compat-run/132572/sessions/s_cli-bf5d51add3e7aed2/art-frames/session-exit.json`: Plain `crash` / `APP_CRASHED`, `activity_resumed=false`, ENOENT on `/storage/emulated/0/Android/data/com.ismartcoding.plain/files/logs/latest.log`.
+- X0 fixture probe logged `state=mounted` but `ext_dir ... exists=false can_write=false`, `mkdirs=false`, and `storage ext_write FAIL ... ENOENT`; bwrap argv had no `/storage` destination and the default Landlock plan had no `/storage` write root.
+
+After (final release build, local untracked scenarios):
+
+- Positive `probe-final` log (`W2Probe`):
+  - `storage volume count=1 state=mounted path=/storage/emulated/0 primary=true emulated=true`
+  - `storage ext_dir=/storage/emulated/0/Android/data/dev.acos.fixtures.compatcalls/files exists=true can_write=true`
+  - `storage mkdirs=true path=/storage/emulated/0/Android/data/dev.acos.fixtures.compatcalls/files/logs`
+  - `storage ext_write ok path=/storage/emulated/0/Android/data/dev.acos.fixtures.compatcalls/files/logs/latest.log bytes=16 read_ok=true`
+  - `storage internal ok mkdirs=true path=/data/app-data/dev.acos.fixtures.compatcalls/files/logs/latest.log bytes=16 read_ok=true`
+- Wrong-assertion twin failed at `assert_text` with exact code `ASSERTION_FAILED`, expecting old `storage ext_write FAIL` text while the run reported `storage ext_write ok`. It was not accepted as a crash or timeout.
+- Plain replay row `.cache/X1.fJwYd7/plain-final.json`: `result=crash`, `code=APP_CRASHED`, session exit `outcome=crash`, `code=GUEST_EXIT_AFTER_RESUME`, `guest_exit=1`, `activity_resumed=true`, `application_created=true`, `wall_ms=464`, `storage_errors=[]`. Plain now fails on `UnsupportedOperationException: "media_session" ... is not attached`, not on storage ENOENT. This slice does not claim Plain passes.
+- Landlock enforcement child output (asserted by `real_landlock_denies_parent_sibling_link_and_cross_session_access`): `allowed_read=ok`, `allowed_write_files=ok`, `allowed_write_cache=ok`, `parent_write=denied:13`, `sibling_read=denied:13`, `sibling_list=denied:13`, `link_read=denied:13`, `link_write=denied:13`, `cross_session_read=denied:13`, `cross_session_write=denied:13`.
+
+### Unresolved failures and limitations
+
+- **Zygote modes:** `zygote_prod.rs` publishes a fixed 9-row bind contract and `z2fork.c` has no per-child storage mount or per-child Landlock plan. The four-file scope of X1 cannot extend those files. In zygote modes `seccomp_guest` is false, so X1 does not provision/register a storage view; the volume reports `unmounted` and `mkdirs`/`fixupAppDir` fail rather than fake a mount. Primary, secondary, reset, and non-zygote runs use the provisioned view. Zygote external storage remains a follow-up and is not claimed.
+- **Plain 3.3.25:** Still `APP_CRASHED` after storage is fixed, now because the `media.session` module is not attached. This is a separate slice; X1 does not suppress or relabel it.
+- **XR and review:** Owner deferred XR/review until later. X1 implemented the X1 dispatch contract without the pre-X1 XR approval artifact or Opus review; re-run review and denial evidence with the deferred gate when it resumes.
+- **Fixture/scenario ownership:** `scenarios/external-app-files.yaml` and `scenarios/negative/external-app-files-wrong.yaml` belong to slice X, not X1. X1 adds no scenario pair and uses only untracked local diagnostic YAML for evidence.
+- **First failures preserved:** During development, `storage_mkdirs_and_fixup_map_only_registered_packages_without_links` first failed because its test view root was not created (`NotFound`); fixed by creating the root recursively. One combined test shell invocation failed with exit 127 from a typo (`-- time 1800`); the skipped commands were rerun successfully and produced the final counts above. No production assertion was weakened.
+- **Resource and cleanup rule:** Raw artifacts, private paths, fixture binaries, and logs stay untracked under `.cache/`. Disposable `.cache/target` is deleted after evidence collection; shared caches and other worktrees are untouched.
+
+### Metrics impact
+
+No release metric table update. The fixture and Plain figures above are single diagnostic observations, not performance comparisons. The change adds one stat/registration lookup for volume state, bounded package directory creation in the Session root, and two exact extra write roots in the per-run Landlock plan; no performance claim is made.

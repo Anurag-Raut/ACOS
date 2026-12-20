@@ -1760,6 +1760,14 @@ impl<'a> Sandbox<'a> {
     /// Build the bwrap [`Command`] for `program` (an on-device path).
     pub fn command(&self, program: &str, argv: &[String]) -> Result<Command> {
         let r = self.root;
+        let process_package = self
+            .env
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "ACOS_PROCESS_NAME")
+            .map(|(_, value)| value.clone());
+        let mut package_storage: Option<crate::session_data::PackageStorage> = None;
+        let mut package_name: Option<String> = None;
         let mut b = Command::new("bwrap");
         let mut a: Vec<OsString> = Vec::new();
         // Namespaces, env clearing and pid-1 supervision first: bwrap applies
@@ -1867,8 +1875,34 @@ impl<'a> Sandbox<'a> {
                 .unwrap_or_else(|| run.join("app-data"));
             if app_data.exists() {
                 a.push("--bind".into());
-                a.push(app_data.into());
+                a.push(app_data.clone().into());
                 a.push("/data/app-data".into());
+                if self.seccomp_guest {
+                    let package = process_package.clone().ok_or_else(|| {
+                        Error::Layout(
+                            "package storage requires ACOS_PROCESS_NAME for the session package"
+                                .into(),
+                        )
+                    })?;
+                    crate::session_data::validate_package_name(&package).map_err(|error| {
+                        Error::Layout(format!("invalid session package {package:?}: {error}"))
+                    })?;
+                    let storage =
+                        crate::session_data::provision_package_storage(&app_data, &package)?;
+                    // Present only this package's view at /storage/emulated/0:
+                    // the parent is read-only and only files/cache are writable.
+                    a.push("--ro-bind".into());
+                    a.push(storage.view_root.clone().into());
+                    a.push("/storage/emulated/0".into());
+                    a.push("--bind".into());
+                    a.push(storage.files.clone().into());
+                    a.push(format!("/storage/emulated/0/Android/data/{package}/files").into());
+                    a.push("--bind".into());
+                    a.push(storage.cache.clone().into());
+                    a.push(format!("/storage/emulated/0/Android/data/{package}/cache").into());
+                    package_name = Some(package);
+                    package_storage = Some(storage);
+                }
             }
             // Per-session dirs (`/data/session/<id>`) are bound by the route
             // that opens a session; the parent only has to exist.
@@ -1936,7 +1970,7 @@ impl<'a> Sandbox<'a> {
         // (A11YPACE's stale-shim lesson). One selection rule (`gles::status`)
         // and one verify cache for every provider (GLSHIP's `.verified`).
         let gles_status = gles::status(r)?;
-        let mut gpu_landlock_plan: Option<PathBuf> = None;
+        let mut gpu_render_node: Option<PathBuf> = None;
         if let Some(provider) = &gles_status.provider {
             if !gles::lib_dir_ready(provider, r) {
                 return Err(Error::Layout(format!(
@@ -1973,10 +2007,10 @@ impl<'a> Sandbox<'a> {
             // Waydroid's own `gralloc.gbm.device` prop names the same path.
             if let Some(node) = provider.render_node()? {
                 // The guest's Landlock plan handles WRITE_FILE and IOCTL_DEV, so
-                // the node is also granted in a plan that is bound over the
-                // default one for this run only (below, after /data/seccomp).
+                // the node is also granted in a per-run plan bound over the
+                // default one (below, after /data/seccomp).
                 if self.seccomp_guest {
-                    gpu_landlock_plan = landlock::write_gpu_plan(&r.data.join("seccomp"), &node)?;
+                    gpu_render_node = Some(node.clone());
                 }
                 a.push("--dev-bind".into());
                 a.push(node.clone().into());
@@ -2027,10 +2061,22 @@ impl<'a> Sandbox<'a> {
                 a.push(dir.join(seccomp::GUEST_BLOB_INET_HOST).into());
                 a.push(seccomp::GUEST_BLOB.into());
             }
-            if let Some(plan) = gpu_landlock_plan.take() {
-                a.push("--ro-bind".into());
-                a.push(plan.into());
-                a.push(landlock::GUEST_PLAN.into());
+            let mut extra_rw = Vec::new();
+            if let Some(package) = &package_name {
+                extra_rw.push(format!("/storage/emulated/0/Android/data/{package}/files"));
+                extra_rw.push(format!("/storage/emulated/0/Android/data/{package}/cache"));
+            }
+            if !extra_rw.is_empty() || gpu_render_node.is_some() {
+                let plan_dir = run_root
+                    .ok_or_else(|| Error::Layout("a scoped Landlock plan needs the run root".into()))?
+                    .join("seccomp");
+                if let Some(plan) =
+                    landlock::write_scoped_plan(&plan_dir, &extra_rw, gpu_render_node.as_deref())?
+                {
+                    a.push("--ro-bind".into());
+                    a.push(plan.into());
+                    a.push(landlock::GUEST_PLAN.into());
+                }
             }
             // The program is installed by the preloaded stub's constructor, so
             // it lands after bionic finished loading and before ART's main.
@@ -2143,7 +2189,10 @@ impl<'a> Sandbox<'a> {
             match spike_net::arm() {
                 // SPIKE-NET (base arm): run bwrap *inside* the netns pasta
                 // configured for it.
-                Ok(acos_netd::client::Arm::Base) => return Ok(spike_net::wrap(&a)),
+                Ok(acos_netd::client::Arm::Base) => {
+                    commit_package_storage(&mut package_storage, package_name.as_deref());
+                    return Ok(spike_net::wrap(&a));
+                }
                 // NET2 (relay arm): the guest runs in the session netns the relay
                 // supervisor creates and joins to the shared relay. Host-side
                 // build steps (`staging`) stay out of the relay: they need no
@@ -2157,6 +2206,10 @@ impl<'a> Sandbox<'a> {
                                     "the relay join arm needs the primary join token file".into(),
                                 ));
                             };
+                            commit_package_storage(
+                                &mut package_storage,
+                                package_name.as_deref(),
+                            );
                             return Ok(spike_net::relay_join_wrap(&a, target, token_file));
                         }
                         // NET4: a relay session is *named by the session id* and
@@ -2177,6 +2230,7 @@ impl<'a> Sandbox<'a> {
                                 "the relay arm needs a join token file path".into(),
                             ));
                         };
+                        commit_package_storage(&mut package_storage, package_name.as_deref());
                         return Ok(spike_net::relay_wrap(&a, id, token_file));
                     }
                 }
@@ -2184,7 +2238,24 @@ impl<'a> Sandbox<'a> {
             }
         }
         b.args(a);
+        commit_package_storage(&mut package_storage, package_name.as_deref());
         Ok(b)
+    }
+}
+
+/// Commit a successfully built package storage view and register it for the
+/// storage service. A failed command build drops `PackageStorage` uncommitted
+/// and rolls back the directories it created.
+fn commit_package_storage(
+    storage: &mut Option<crate::session_data::PackageStorage>,
+    package: Option<&str>,
+) {
+    if let Some(storage) = storage.take() {
+        let view_root = storage.view_root.clone();
+        let _ = storage.commit();
+        if let Some(package) = package {
+            acos_services::extras::register_storage_view(package, &view_root);
+        }
     }
 }
 
@@ -3668,5 +3739,217 @@ mod tests {
         held.read_to_end(&mut seen).unwrap();
         assert_eq!(seen, v1, "the open previous copy must stay complete");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn storage_sandbox_root(tag: &str) -> (PathBuf, ArtRoot) {
+        use std::os::unix::fs::DirBuilderExt;
+        let data = scratch_dir(tag);
+        for d in [
+            "system/environ",
+            "seccomp",
+            "app",
+            "overlay",
+            "lib",
+            "shim",
+            "linkerconfig",
+        ] {
+            fs::create_dir_all(data.join(d)).unwrap();
+        }
+        fs::write(
+            data.join("system/environ/classpath"),
+            "export BOOTCLASSPATH /apex/a.jar:/system/framework/framework.jar\n\
+             export DEX2OATBOOTCLASSPATH /apex/a.jar\n",
+        )
+        .unwrap();
+        for f in ["seccomp.bpf", "seccomp-inet.bpf", "libacos_seccomp_guest.so"] {
+            fs::write(data.join("seccomp").join(f), b"x").unwrap();
+        }
+        let root = ArtRoot {
+            repo_root: data.clone(),
+            sysroot: data.join("sysroot"),
+            data: data.clone(),
+            modules: Vec::new(),
+        };
+        let app_data = data.join("app-data");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&app_data)
+            .unwrap();
+        (data, root)
+    }
+
+    fn command_argv(cmd: std::process::Command) -> Vec<String> {
+        cmd.get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn sandbox_mounts_only_package_storage_with_read_only_parent_and_landlock_scope() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (data, root) = storage_sandbox_root("storage-argv");
+        let app_data = data.join("app-data");
+        let package = format!("com.acos.test.a{}", std::process::id());
+        let sibling_package = format!("com.acos.test.b{}", std::process::id());
+        let storage = crate::session_data::provision_package_storage(&app_data, &package)
+            .unwrap()
+            .commit();
+        let sibling =
+            crate::session_data::provision_package_storage(&app_data, &sibling_package)
+                .unwrap()
+                .commit();
+        let run = root.new_run_dir("storage-argv").unwrap();
+        let mut sb = root.sandbox();
+        sb.run_root(run.path());
+        sb.app_data(&app_data);
+        sb.seccomp_guest(true);
+        sb.env("ACOS_PROCESS_NAME", &package);
+        let argv = command_argv(sb.command("/system/bin/prog", &[]).expect("command"));
+
+        let view = storage.view_root.to_string_lossy().to_string();
+        let files = storage.files.to_string_lossy().to_string();
+        let cache = storage.cache.to_string_lossy().to_string();
+        assert!(has_pair(&argv, "--ro-bind", &view, "/storage/emulated/0"), "{argv:?}");
+        assert!(has_pair(
+            &argv,
+            "--bind",
+            &files,
+            &format!("/storage/emulated/0/Android/data/{package}/files")
+        ));
+        assert!(has_pair(
+            &argv,
+            "--bind",
+            &cache,
+            &format!("/storage/emulated/0/Android/data/{package}/cache")
+        ));
+        assert!(
+            !has_pair(&argv, "--bind", &view, "/storage/emulated/0"),
+            "the volume parent must be read-only: {argv:?}"
+        );
+        let parent = crate::session_data::storage_root_for(&app_data);
+        let sibling_view = sibling.view_root.to_string_lossy().to_string();
+        assert!(
+            !argv.iter().any(|arg| arg == &parent.to_string_lossy()),
+            "the storage root parent must never be bound: {argv:?}"
+        );
+        assert!(
+            !argv.iter().any(|arg| arg.contains(&sibling_view)),
+            "a sibling package view must never be bound: {argv:?}"
+        );
+
+        assert_eq!(
+            acos_services::extras::storage_view_for(&package),
+            Some(storage.view_root.clone())
+        );
+        if acos_sandbox::landlock_abi().is_some() {
+            let plan_path = run.path().join("seccomp/landlock.run.plan");
+            let plan = fs::read_to_string(&plan_path).expect("scoped plan");
+            let rw: Vec<&str> = plan
+                .lines()
+                .filter_map(|l| l.strip_prefix("rw ").and_then(|r| r.splitn(2, ' ').nth(1)))
+                .collect();
+            let guest_files = format!("/storage/emulated/0/Android/data/{package}/files");
+            let guest_cache = format!("/storage/emulated/0/Android/data/{package}/cache");
+            assert!(rw.contains(&guest_files.as_str()), "{rw:?}");
+            assert!(rw.contains(&guest_cache.as_str()), "{rw:?}");
+            assert!(!rw.iter().any(|r| r.contains(&sibling_package)), "{rw:?}");
+            assert!(!rw.contains(&"/storage"), "{rw:?}");
+            assert!(!rw.contains(&"/storage/emulated/0"), "{rw:?}");
+            assert!(
+                has_pair(
+                    &argv,
+                    "--ro-bind",
+                    &plan_path.to_string_lossy(),
+                    crate::landlock::GUEST_PLAN
+                ),
+                "the per-run plan must be bound over the default plan: {argv:?}"
+            );
+        }
+        acos_services::extras::unregister_storage_view(&package);
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn sandbox_package_views_are_distinct_and_never_cross_exposed() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (data, root) = storage_sandbox_root("storage-scope");
+        let app_data = data.join("app-data");
+        let pkg_a = format!("com.acos.scope.a{}", std::process::id());
+        let pkg_b = format!("com.acos.scope.b{}", std::process::id());
+        let run_a = root.new_run_dir("storage-a").unwrap();
+        let run_b = root.new_run_dir("storage-b").unwrap();
+        let mut sb_a = root.sandbox();
+        sb_a.run_root(run_a.path());
+        sb_a.app_data(&app_data);
+        sb_a.seccomp_guest(true);
+        sb_a.env("ACOS_PROCESS_NAME", &pkg_a);
+        let argv_a = command_argv(sb_a.command("/system/bin/prog", &[]).expect("a command"));
+        let mut sb_b = root.sandbox();
+        sb_b.run_root(run_b.path());
+        sb_b.app_data(&app_data);
+        sb_b.seccomp_guest(true);
+        sb_b.env("ACOS_PROCESS_NAME", &pkg_b);
+        let argv_b = command_argv(sb_b.command("/system/bin/prog", &[]).expect("b command"));
+
+        let storage_parent = crate::session_data::storage_root_for(&app_data);
+        let view_a = storage_parent.join(&pkg_a);
+        let view_b = storage_parent.join(&pkg_b);
+        assert_ne!(view_a, view_b);
+        let a_text = argv_a.join("\n");
+        let b_text = argv_b.join("\n");
+        assert!(a_text.contains(&view_a.to_string_lossy().to_string()), "{a_text}");
+        assert!(!a_text.contains(&view_b.to_string_lossy().to_string()), "{a_text}");
+        assert!(!a_text.contains(&pkg_b), "primary must not name secondary package: {a_text}");
+        assert!(b_text.contains(&view_b.to_string_lossy().to_string()), "{b_text}");
+        assert!(!b_text.contains(&view_a.to_string_lossy().to_string()), "{b_text}");
+        assert!(!b_text.contains(&pkg_a), "secondary must not name primary package: {b_text}");
+        assert_eq!(acos_services::extras::storage_view_for(&pkg_a), Some(view_a.clone()));
+        assert_eq!(acos_services::extras::storage_view_for(&pkg_b), Some(view_b.clone()));
+        if acos_sandbox::landlock_abi().is_some() {
+            let plan_a = fs::read_to_string(run_a.path().join("seccomp/landlock.run.plan"))
+                .expect("plan a");
+            let plan_b = fs::read_to_string(run_b.path().join("seccomp/landlock.run.plan"))
+                .expect("plan b");
+            assert!(plan_a.contains(&pkg_a) && !plan_a.contains(&pkg_b), "{plan_a}");
+            assert!(plan_b.contains(&pkg_b) && !plan_b.contains(&pkg_a), "{plan_b}");
+        }
+        acos_services::extras::unregister_storage_view(&pkg_a);
+        acos_services::extras::unregister_storage_view(&pkg_b);
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn failed_sandbox_command_rolls_back_storage_and_does_not_register() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (data, root) = storage_sandbox_root("storage-fail");
+        let app_data = data.join("app-data");
+        let package = format!("com.acos.fail.{}", std::process::id());
+        // Remove the guard blob so command() fails after storage provisioning.
+        fs::remove_file(data.join("seccomp/seccomp.bpf")).unwrap();
+        let run = root.new_run_dir("storage-fail").unwrap();
+        let mut sb = root.sandbox();
+        sb.run_root(run.path());
+        sb.app_data(&app_data);
+        sb.seccomp_guest(true);
+        sb.env("ACOS_PROCESS_NAME", &package);
+        let error = sb
+            .command("/system/bin/prog", &[])
+            .expect_err("missing guard blob must fail closed");
+        assert!(
+            matches!(error, Error::SeccompUnavailable(_)),
+            "unexpected error: {error}"
+        );
+        let storage_parent = crate::session_data::storage_root_for(&app_data);
+        assert!(
+            !storage_parent.join(&package).exists(),
+            "failed launch must roll back the package view"
+        );
+        assert!(
+            !storage_parent.exists(),
+            "failed launch must roll back the storage root it created"
+        );
+        assert_eq!(acos_services::extras::storage_view_for(&package), None);
+        assert!(!run.path().join("seccomp/landlock.run.plan").exists());
+        let _ = fs::remove_dir_all(&data);
     }
 }

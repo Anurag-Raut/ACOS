@@ -128,6 +128,82 @@ pub fn write_plan(dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// Validate one extra read-write guest path added by a scoped per-run plan.
+///
+/// A per-run plan may only widen the default root list with the package's
+/// `files`/`cache` directories under `/storage/emulated/0/Android/data/<pkg>`
+/// or one DRM render node. Anything else is refused rather than silently
+/// granting a broader writable root.
+fn validate_scoped_root(root: &str) -> Result<()> {
+    if root.starts_with("/storage/emulated/0/Android/data/") {
+        let rest = &root["/storage/emulated/0/Android/data/".len()..];
+        let mut parts = rest.split('/');
+        let package = parts.next().unwrap_or("");
+        let leaf = parts.next().unwrap_or("");
+        let extra = parts.next();
+        let package_ok = !package.is_empty()
+            && package != "."
+            && package != ".."
+            && package
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+        if package_ok && matches!(leaf, "files" | "cache") && extra.is_none() {
+            return Ok(());
+        }
+        return Err(Error::Layout(format!(
+            "{root:?} is not a package files/cache storage root; refusing to widen the guest's Landlock plan"
+        )));
+    }
+    if crate::gles::valid_render_node(root) {
+        return Ok(());
+    }
+    Err(Error::Layout(format!(
+        "{root:?} is not an allowed per-run Landlock root; refusing to widen the guest's Landlock plan"
+    )))
+}
+
+fn write_scoped_plan_named(
+    dir: &Path,
+    name: &str,
+    extra_rw: &[String],
+    render_node: Option<&Path>,
+) -> Result<Option<PathBuf>> {
+    if acos_sandbox::landlock_abi().is_none() {
+        return Ok(None);
+    }
+    let mut rw: Vec<String> = READ_WRITE_ROOTS.iter().map(|s| (*s).to_string()).collect();
+    for root in extra_rw {
+        validate_scoped_root(root)?;
+        rw.push(root.clone());
+    }
+    if let Some(render_node) = render_node {
+        let node = render_node.to_string_lossy().to_string();
+        validate_scoped_root(&node)?;
+        rw.push(node);
+    }
+    let rw_refs: Vec<&str> = rw.iter().map(String::as_str).collect();
+    let bytes = acos_sandbox::landlock_guest_plan(READ_ONLY_ROOTS, &rw_refs)
+        .map_err(|e| Error::LandlockUnavailable(format!("cannot assemble the scoped ruleset: {e}")))?;
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(name);
+    crate::publish_atomic(&path, &bytes)?;
+    Ok(Some(path))
+}
+
+/// Write a per-run Landlock plan that adds only the package-scoped storage
+/// roots and/or one render node on top of the default policy.
+///
+/// The plan is published atomically in `dir` and bound over
+/// `/data/seccomp/landlock.plan` for that run only. `Ok(None)` on a kernel
+/// without Landlock (nothing to widen).
+pub fn write_scoped_plan(
+    dir: &Path,
+    extra_rw: &[String],
+    render_node: Option<&Path>,
+) -> Result<Option<PathBuf>> {
+    write_scoped_plan_named(dir, "landlock.run.plan", extra_rw, render_node)
+}
+
 /// GPUSPIKE: the plan for a run that opted into a host-GPU provider, written
 /// next to the default plan as `landlock.gpu.<node>.plan` and bound over
 /// `/data/seccomp/landlock.plan` for **that run only**.
@@ -150,15 +226,13 @@ pub fn write_gpu_plan(dir: &Path, render_node: &Path) -> Result<Option<PathBuf>>
             "{node:?} is not /dev/dri/renderD<N>; refusing to widen the guest's Landlock plan"
         )));
     }
-    let mut rw: Vec<&str> = READ_WRITE_ROOTS.to_vec();
-    rw.push(&node);
-    let bytes = acos_sandbox::landlock_guest_plan(READ_ONLY_ROOTS, &rw)
-        .map_err(|e| Error::LandlockUnavailable(format!("cannot assemble the GPU ruleset: {e}")))?;
-    let base = node.rsplit('/').next().unwrap_or("renderD");
-    std::fs::create_dir_all(dir)?;
-    let path = dir.join(format!("landlock.gpu.{base}.plan"));
-    crate::publish_atomic(&path, &bytes)?;
-    Ok(Some(path))
+    let base = node.rsplit('/').next().unwrap_or("renderD").to_string();
+    write_scoped_plan_named(
+        dir,
+        &format!("landlock.gpu.{base}.plan"),
+        &[],
+        Some(render_node),
+    )
 }
 
 /// Require the applier's evidence in a finished run's guard log.
@@ -288,5 +362,291 @@ mod tests {
         assert!(require_from_log("OK guard=active insns=82\n", p).is_err());
         assert!(require_from_log("ERR landlock=restrict errno=1\n", p).is_err());
         assert!(require_from_log("", p).is_err());
+    }
+
+    #[test]
+    fn scoped_plan_grants_only_package_storage_roots() {
+        if acos_test_support::require_prereq(
+            acos_sandbox::landlock_abi().is_some(),
+            "scoped_plan_grants_only_package_storage_roots",
+            "this kernel has no Landlock (landlock_abi() is None)",
+        )
+        .is_none()
+        {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("acos-scoped-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files = "/storage/emulated/0/Android/data/com.example.a/files".to_string();
+        let cache = "/storage/emulated/0/Android/data/com.example.a/cache".to_string();
+        let path = write_scoped_plan(&dir, &[files.clone(), cache.clone()], None)
+            .expect("plan")
+            .expect("landlock present");
+        let text = std::fs::read_to_string(&path).expect("read plan");
+        let rw: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("rw ").and_then(|r| r.splitn(2, ' ').nth(1)))
+            .collect();
+        assert!(rw.contains(&files.as_str()), "{rw:?}");
+        assert!(rw.contains(&cache.as_str()), "{rw:?}");
+        assert!(rw.contains(&"/data/out"), "{rw:?}");
+        assert!(
+            !rw.iter().any(|r| r.contains("com.example.b")),
+            "sibling package must never be granted: {rw:?}"
+        );
+        assert!(
+            !rw.contains(&"/storage"),
+            "the volume parent must never be writable: {rw:?}"
+        );
+        for bad in [
+            "/storage",
+            "/storage/emulated/0",
+            "/storage/emulated/0/Android/data/com.example.a",
+            "/storage/emulated/0/Android/data/com.example.a/other",
+            "/storage/emulated/0/Android/data/../files",
+            "/data/../storage",
+            "/dev/dri/card0",
+        ] {
+            assert!(
+                write_scoped_plan(&dir, &[bad.to_string()], None).is_err(),
+                "{bad} must be refused"
+            );
+        }
+        // A render node is allowed only in its exact renderD<N> form.
+        let gpu = write_scoped_plan(&dir, &[files.clone()], Some(Path::new("/dev/dri/renderD129")))
+            .expect("gpu plan")
+            .expect("landlock present");
+        let gpu_text = std::fs::read_to_string(gpu).expect("read gpu plan");
+        assert!(gpu_text.contains("rw "), "{gpu_text}");
+        assert!(gpu_text.contains(" /dev/dri/renderD129\n"), "{gpu_text}");
+        assert!(write_scoped_plan(&dir, &[], Some(Path::new("/dev/dri/card0"))).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn landlock_enforcement_child_helper() {
+        if std::env::var_os("ACOS_LL_CHILD").is_none() {
+            return;
+        }
+        use std::io::Write as _;
+        use std::path::PathBuf;
+
+        let env_path = |key: &str| {
+            PathBuf::from(
+                std::env::var_os(key)
+                    .unwrap_or_else(|| panic!("child env {key} missing")),
+            )
+        };
+        let view_a = env_path("ACOS_LL_VIEW_A");
+        let files_a = env_path("ACOS_LL_FILES_A");
+        let cache_a = env_path("ACOS_LL_CACHE_A");
+        let parent_a = env_path("ACOS_LL_PARENT_A");
+        let sibling = env_path("ACOS_LL_SIBLING");
+        let session_b = env_path("ACOS_LL_SESSION_B");
+
+        let mut profile = acos_sandbox::ConfineProfile::default();
+        profile.read_only_paths = vec![view_a.clone()];
+        profile.read_write_paths = vec![files_a.clone(), cache_a.clone()];
+        profile.required = vec![
+            acos_sandbox::Layer::NoNewPrivs,
+            acos_sandbox::Layer::Landlock,
+        ];
+        if let Err(error) = acos_sandbox::confine(&profile) {
+            println!("confine=error:{error}");
+            let _ = std::io::stdout().flush();
+            std::process::exit(2);
+        }
+
+        let mut failed = false;
+        let mut check = |name: &str, expected_ok: bool, result: std::io::Result<()>| {
+            match (result, expected_ok) {
+                (Ok(()), true) => println!("{name}=ok"),
+                (Ok(()), false) => {
+                    println!("{name}=unexpected-ok");
+                    failed = true;
+                }
+                (Err(error), true) => {
+                    println!("{name}=unexpected-error:{error:?}");
+                    failed = true;
+                }
+                (Err(error), false) => {
+                    let denied = error.raw_os_error() == Some(libc::EACCES);
+                    println!(
+                        "{name}={}:{}",
+                        if denied { "denied" } else { "unexpected-error" },
+                        error.raw_os_error().unwrap_or(-1)
+                    );
+                    if !denied {
+                        failed = true;
+                    }
+                }
+            }
+        };
+
+        check(
+            "allowed_read",
+            true,
+            std::fs::read(files_a.join("allowed.txt"))
+                .and_then(|b| {
+                    if b == b"allowed" {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::other("unexpected content"))
+                    }
+                }),
+        );
+        check(
+            "allowed_write_files",
+            true,
+            std::fs::write(files_a.join("written.txt"), b"ok"),
+        );
+        check(
+            "allowed_write_cache",
+            true,
+            std::fs::write(cache_a.join("written.txt"), b"ok"),
+        );
+        check(
+            "parent_write",
+            false,
+            std::fs::write(parent_a.join("parent.txt"), b"no"),
+        );
+        check("sibling_read", false, {
+            std::fs::read(sibling.join("secret.txt")).map(|_| ())
+        });
+        check("sibling_list", false, {
+            std::fs::read_dir(&sibling).and_then(|mut it| {
+                it.next().transpose().map(|_| ())
+            })
+        });
+        check("link_read", false, {
+            std::fs::read(files_a.join("escape_sibling.txt")).map(|_| ())
+        });
+        check("link_write", false, {
+            std::fs::write(files_a.join("escape_parent.txt").join("parent.txt"), b"no")
+        });
+        check("cross_session_read", false, {
+            std::fs::read(session_b.join("secret.txt")).map(|_| ())
+        });
+        check("cross_session_write", false, {
+            std::fs::write(session_b.join("pwned.txt"), b"no")
+        });
+
+        let _ = std::io::stdout().flush();
+        std::process::exit(if failed { 1 } else { 0 });
+    }
+
+    #[test]
+    fn real_landlock_denies_parent_sibling_link_and_cross_session_access() {
+        if acos_test_support::require_prereq(
+            acos_sandbox::landlock_abi().is_some(),
+            "real_landlock_denies_parent_sibling_link_and_cross_session_access",
+            "this kernel has no Landlock (landlock_abi() is None)",
+        )
+        .is_none()
+        {
+            return;
+        }
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+
+        let root = std::env::temp_dir().join(format!(
+            "acos-landlock-enforce-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let make_private = |path: &Path| {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(path)
+                .unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        let app_a = root.join("session-a/app-data");
+        make_private(&app_a);
+        let storage_a = crate::session_data::provision_package_storage(&app_a, "com.example.a")
+            .expect("provision package a")
+            .commit();
+        let sibling =
+            crate::session_data::provision_package_storage(&app_a, "com.example.sibling")
+                .expect("provision sibling")
+                .commit();
+        let app_b = root.join("session-b/app-data");
+        make_private(&app_b);
+        let storage_b = crate::session_data::provision_package_storage(&app_b, "com.example.a")
+            .expect("provision session b")
+            .commit();
+
+        std::fs::write(storage_a.files.join("allowed.txt"), b"allowed").unwrap();
+        std::fs::write(sibling.files.join("secret.txt"), b"sibling-secret").unwrap();
+        std::fs::write(storage_b.files.join("secret.txt"), b"session-b-secret").unwrap();
+        let parent_a = storage_a.view_root.join("Android/data/com.example.a");
+        symlink(
+            sibling.files.join("secret.txt"),
+            storage_a.files.join("escape_sibling.txt"),
+        )
+        .unwrap();
+        symlink(&parent_a, storage_a.files.join("escape_parent.txt")).unwrap();
+
+        // DAC permits writes in every directory the confined child will probe;
+        // only the Landlock profile is expected to deny them.
+        std::fs::write(parent_a.join("dac-probe"), b"x").unwrap();
+        std::fs::remove_file(parent_a.join("dac-probe")).unwrap();
+        std::fs::write(sibling.files.join("dac-probe"), b"x").unwrap();
+        std::fs::remove_file(sibling.files.join("dac-probe")).unwrap();
+
+        let exe = std::env::current_exe().expect("current test binary");
+        let output = Command::new(exe)
+            .arg("--exact")
+            .arg("landlock::tests::landlock_enforcement_child_helper")
+            .arg("--nocapture")
+            .arg("--test-threads=1")
+            .env("ACOS_LL_CHILD", "1")
+            .env("ACOS_LL_VIEW_A", &storage_a.view_root)
+            .env("ACOS_LL_FILES_A", &storage_a.files)
+            .env("ACOS_LL_CACHE_A", &storage_a.cache)
+            .env("ACOS_LL_PARENT_A", &parent_a)
+            .env("ACOS_LL_SIBLING", &sibling.files)
+            .env("ACOS_LL_SESSION_B", &storage_b.files)
+            .output()
+            .expect("spawn confined child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "confined child failed: status={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+        for expected in [
+            "allowed_read=ok",
+            "allowed_write_files=ok",
+            "allowed_write_cache=ok",
+            "parent_write=denied:13",
+            "sibling_read=denied:13",
+            "sibling_list=denied:13",
+            "link_read=denied:13",
+            "link_write=denied:13",
+            "cross_session_read=denied:13",
+            "cross_session_write=denied:13",
+        ] {
+            assert!(
+                stdout.contains(expected),
+                "missing {expected:?} in child output:\n{stdout}\nstderr:\n{stderr}"
+            );
+        }
+        assert!(!parent_a.join("parent.txt").exists(), "parent write leaked");
+        assert!(
+            !sibling.files.join("parent.txt").exists(),
+            "sibling write leaked"
+        );
+        assert!(
+            !storage_b.files.join("pwned.txt").exists(),
+            "cross-session write leaked"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
