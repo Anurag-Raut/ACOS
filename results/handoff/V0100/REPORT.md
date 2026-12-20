@@ -2737,3 +2737,9 @@ Exact W command block was run on `v0100/finish-w` with `ACOS_ART_SLOTS=2`, `ACOS
 
 - No production source change in this slice. The changes are fixture code, scenario files and the report. No performance or RSS claim is made; the positive scenario wall was `1229 ms` and the negative twin wall was `6279 ms`.
 - Disposable `.cache/target` was deleted after evidence collection. Raw logs and reports were copied to `~/acos-evidence/v0100/W/` and kept out of Git.
+
+### W integration checks
+
+The first two runs failed before the first frame. The broker reported a build mismatch between the client and broker.
+At `3e6fb89b9`, rebuilding both together resolved the mismatch. The positive scenario passed. The wrong count produced `ASSERTION_FAILED`.
+The engine tests cover concurrent contexts. Verification with two live ART Sessions remains open.
