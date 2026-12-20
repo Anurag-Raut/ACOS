@@ -2373,3 +2373,102 @@ Exact W1 command block run on `v0100/finish-w1` with private slice sockets, `CAR
 
 - No runtime performance or RSS metric impact: this slice adds only the wire handler, cache-clear path, and behavior tests. Test runtime stayed under 4 s for the engine cache suite within the 12G/1800s guard.
 - Disposable `.cache/target` deleted after evidence collection; raw interaction logs remain local and out of Git.
+
+## X0 · Prove missing emulated volume and reproduce Plain storage failure
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-x0` |
+| Base | `3d8ce4fbd4f80cdeff26153bed325a13443f06d0` |
+| Scope | Diagnostic proof and fixture only; no mount, storage service, or Landlock product change before XR |
+| Changed files | `fixtures/apps/compat-calls-probe/src/dev/acos/fixtures/compatcalls/MainActivity.java`, `results/handoff/V0100/REPORT.md` |
+| Local diagnostic scenarios | `.cache/storage-baseline.yaml` (positive mismatch baseline), `.cache/storage-wrong.yaml` (wrong final assertion twin); untracked and not committed |
+| Fixture action | `dev.acos.fixtures.compatcalls.STORAGE_PROBE` on existing `tasks_report` TextView; normal launches unchanged |
+| Fixture APK SHA-256 | `2c2a50db922910175653c1c0f1d6356f802b1168e8e4f1b7b5d9a84fc3bfa045` |
+| Baseline probe | `pass` as diagnostic app-incompatibility baseline: 5/5 steps, 5/5 `W2Probe` log patterns, activity live (`activity_resumed=true`); not a product compatibility pass |
+| Wrong-assertion twin | Failed as required: `ASSERTION_FAILED` at step 3 `assert_text`; exit 1 |
+| Plain 3.3.25 | Still `crash` / `APP_CRASHED`; exact `files/logs/latest.log` ENOENT in `MainApp.onCreate` |
+| Mount/plan proof | Assembled bwrap argv has no `/storage` destination; Landlock plan has `ro /` and no `/storage` write root |
+| Local evidence | `.cache/X0.Z1E7LD/` (`probe/`, `argv-probe/`, `wrong-probe/`, `sweep.json`, `rows`) and `/tmp/opencode/x0-commands.log` |
+| Report | `results/handoff/V0100/REPORT.md` (this section) |
+
+### Fixture action and baseline scenario
+
+`MainActivity.java` adds one `STORAGE_PROBE` action. It reports the `StorageManager` volume list and primary volume state, calls `getExternalFilesDir(null)`, attempts `logs.mkdirs()`, attempts to create and read `/storage/emulated/0/Android/data/dev.acos.fixtures.compatcalls/files/logs/latest.log`, and in the same activity run writes and reads a 16-byte internal control at `/data/app-data/dev.acos.fixtures.compatcalls/files/logs/latest.log`. It writes the summary to the existing `tasks_report` TextView. No layout or manifest change is added.
+
+The local baseline scenario expects the observed mismatch and successful internal control. It is a diagnostic baseline that records an app incompatibility; it does not claim product compatibility. It used `app: fixtures/build/apps/compat-calls-probe.apk`.
+
+Observed baseline logs (`probe/logs/logcat.txt`):
+
+```text
+I W2Probe: storage volume count=1 state=mounted path=/storage/emulated/0 primary=true emulated=true
+I W2Probe: storage ext_dir=/storage/emulated/0/Android/data/dev.acos.fixtures.compatcalls/files exists=false can_write=false
+I W2Probe: storage mkdirs=false path=/storage/emulated/0/Android/data/dev.acos.fixtures.compatcalls/files/logs
+E W2Probe: storage ext_write FAIL java.io.FileNotFoundException: /storage/emulated/0/Android/data/dev.acos.fixtures.compatcalls/files/logs/latest.log: open failed: ENOENT (No such file or directory)
+I W2Probe: storage internal ok mkdirs=true path=/data/app-data/dev.acos.fixtures.compatcalls/files/logs/latest.log bytes=16 read_ok=true
+```
+
+The live activity markers confirm `application_created=true`, `activity_resumed=true`, lifecycle `onCreate,onStart,onResume`, and window `main`. The probe has 5/5 passing steps (`launch`, `wait_for`, `assert_log`, `assert_text`, `assert_no_crash`), 3 frames, 47 events, 44 logd entries, `resources.wall_ms=207`, `peak_rss_bytes=18628608` (17 MiB), and session-exit `wall_ms=722`.
+
+The wrong-assertion twin reused the same launch and log assertions, set `expectation: fail` with `expect_error: {code: ASSERTION_FAILED}`, and asserted `storage ext_write ok`. It exited 1 with step 3 `assert_text` failed and exact code `ASSERTION_FAILED`. It was not accepted as a crash or timeout.
+
+### Commands, counts, and checks
+
+| Command block step | Result |
+|---|---|
+| `ACOS_NO_GUARD_BUILD=1 bash tools/dev/link-worktree-prereqs.sh`; webview symlink | Setup completed; shared `.cache/webview` linked |
+| `release_build` | Exit 0 (`acos-cli`, `acos-art`, `acos-mcp`, `acos-netd`, `acos-webview`) |
+| `ACOS_APP_ONLY=compat-calls-probe release_guard tools/build/build-apps.sh` | Exit 0; fixture APK hash above |
+| `release_guard cargo test -p acos-art --lib landlock` | `4 passed; 0 failed; 0 ignored; 286 filtered out` |
+| `art_run acos verify .cache/storage-baseline.yaml --artifacts "$run/probe" --json` | Exit 0; `status=pass`, `ok=true`, `verdict_status=pass`, 5/5 steps, 5/5 log patterns, fidelity `art-reference`, ABI provenance recorded |
+| `art_run python3 tools/compat/run-app-set.py --acos ... --keep-scratch --json-out "$run/sweep.json" --only "Plain"` | One row: `Plain 3.3.25`, hash `3513c4e45d84a497356661ae22fe36e4d6c1298315f7f0cdee60ef49d85cfc8f`, `crash` / `APP_CRASHED` |
+| Pinned `jq -e` over `sweep.json` | `true`; row has non-empty `session_exit_path`, array `unsupported_apis`, string `result`, and no `SHA256_MISMATCH` or `HARNESS_ERROR` |
+| `tools/verify/check-layout.sh` | `check-layout: ok` |
+| `git diff --check` | Exit 0 |
+| Separate argv diagnostic with `ACOS_ART_DEBUG_ARGV=1` | Baseline retry `pass`, 5/5 steps; captured one `bwrap` argv line |
+| Separate wrong-assertion diagnostic | Exit 1; `ASSERTION_FAILED` at `assert_text` |
+
+`release_docs` was not run because X0 changes no API, doc contract, service module, or generated-doc input. The fixture source and report are the only committed files.
+
+### Before evidence: fixture mismatch, mounts, and Landlock plan
+
+The basis in source matches the probe result:
+
+- `crates/acos-services/src/extras.rs` `primary_emulated_volume()` claims one primary emulated volume at `/storage/emulated/0` with state `mounted`.
+- `StorageService` replies to `mkdirs` and `fixupAppDir` with an empty success reply instead of creating a package directory.
+- Assembled bwrap argv from `argv-probe/launcher.stderr.log` starts from `--tmpfs /` and mounts selected destinations. It binds session `app-data` at `/data/app-data` and run dirs at `/data/dalvik-cache`, `/data/misc`, `/data/tmp`, `/data/out`, and `/data/task`; it has no `/storage` destination (`has-storage-arg False`). `/storage/emulated/0/...` therefore cannot exist in the guest mount namespace.
+- The shared observed Landlock plan `.cache/art/data/seccomp/landlock.plan` records `abi 10`, `handled ffff`, `ro d /`, and read-write roots `/data/dalvik-cache`, `/data/misc`, `/data/tmp`, `/data/out`, `/data/task`, `/data/app-data`, `/data/session`, `/dev/socket`, `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`, `/dev/urandom`, `/dev/tty`. It grants no `/storage` write root. Both probe and replay session exits report `seccomp: OK guard=active insns=83/85 / OK landlock=active abi=10 rules=15 skipped=0`.
+- The internal control path under `/data/app-data` succeeds in the same run, proving the app process and its internal app storage work while the external path is absent.
+
+The immediate cause of the fixture ENOENT is the missing `/storage/emulated/0/Android/data/<package>` path in the guest mount namespace. Landlock also has no write grant there. The mounted-volume claim and the no-op storage `mkdirs`/`fixupAppDir` path disagree with that filesystem view.
+
+### Plain 3.3.25 correlation
+
+Fresh replay row (`.cache/X0.Z1E7LD/sweep.json`) and archived baseline (`/home/user/acos-evidence/v0100/sweep/compat-run/132572/sessions/s_cli-bf5d51add3e7aed2/art-frames/session-exit.json`) match on the failure:
+
+- Result `crash`, code `APP_CRASHED`, session-exit `outcome="crash"`, `code="GUEST_EXITED"`, `guest_exit=1`, `LOOPER_THREW`, `activity_resumed=false`, `unsupported_api_count=0`, `unsupported_apis=[]`.
+- Outer failure `java.lang.RuntimeException: Unable to create application com.ismartcoding.plain.MainApp`.
+- Cause class `java.io.FileNotFoundException` with nested `android.system.ErrnoException`; message `/storage/emulated/0/Android/data/com.ismartcoding.plain/files/logs/latest.log: open failed: ENOENT (No such file or directory)`; top frame `libcore.io.Linux.open(Native Method)`.
+- The same `MainApp.onCreate` → file logging stack appears in both; only the `LaunchMain` line number differs between builds (`882` archived, `900` fresh).
+- Fresh row timing: `launch_wall_ms=6252`, `peak_rss_mib=53`, cgroup peak 53 MiB. The fixture failure has the same `<primary>/Android/data/<package>/files/logs/latest.log` suffix and the same `open failed: ENOENT (No such file or directory)` cause, for package `dev.acos.fixtures.compatcalls` instead of `com.ismartcoding.plain`.
+
+### After evidence and unresolved failure
+
+X0 makes no product mount, runtime, storage service, or lifecycle fix. After the diagnostic probe, Plain 3.3.25 still replays as `crash` / `APP_CRASHED` with the same exact ENOENT before first frame and before `activity_resumed`. The unresolved product failure is external app-data storage absent under `/storage/emulated/0`, plus the dishonest mounted-volume/mkdirs behavior. This slice does not repair Plain and does not claim it works.
+
+### Narrow mount and lifecycle design handoff to XR
+
+XR should review and approve this narrow direction before X1 changes product code:
+
+1. **Per-Session root ownership:** extend SessionData (`session_data.rs`) to own one Session-private emulated storage root. Do not bind a Host `/storage` path or inherit Host external directories. The Session root has the same teardown lifetime as `/data/app-data`.
+2. **Package-scoped writable view:** bind only the requesting package directory to guest `/storage/emulated/0/Android/data/<package>` (narrow X1 target: `files` and `cache` subtrees needed by `getExternalFilesDir`). Do not expose sibling package directories or a broad writable `/storage/emulated/0`. Resolve package paths without following unsafe symlinks out of the package root.
+3. **Landlock proof:** add exactly that per-session package path as a writable root when the storage view is active. Keep the rest read-only and prove denial for Host paths, sibling packages, other storage roots, escapes, and symlink traversal. Do not weaken isolation or add a broad `/storage` grant.
+4. **Lifecycle and service behavior:** create the package directories before guest launch or make the framework `getExternalFilesDir`/`StorageManager.mkdirs`/`fixupAppDir` path create them honestly inside the Session root. Remove the no-op success claim. Delete the Session storage root on normal exit and on crash; prove no cross-Session reuse or Host leak. Verify child processes inherit the package view and denial matrix.
+5. **Approval artifacts:** XR must record an accepted design, bwrap destination/order review, Landlock root proof, denial matrix, and teardown-on-crash check before X1 starts. X1 must reverse the fixture observation and require an actual external write/read to pass, with Plain replayed separately.
+
+### Limitations and metrics impact
+
+- Local `.cache/storage-baseline.yaml` and `.cache/storage-wrong.yaml` are diagnostic artifacts only and remain untracked; no scenario or product compatibility claim is committed.
+- Diagnostic resource figures: fixture baseline `resources.wall_ms=207`, `peak_rss_bytes=18628608` (17 MiB), 3 frames, 47 events, session-exit `wall_ms=722`, cgroup peak 74 MiB; Plain replay `launch_wall_ms=6252`, `peak_rss_mib=53`, cgroup peak 53 MiB. These are single diagnostic observations, not performance comparisons.
+- Normal fixture launches do not run `STORAGE_PROBE`; no product runtime change or metric impact is introduced by X0.
+- Raw artifacts stay local in `.cache/X0.Z1E7LD/`; the archived `132572` evidence was read only and not modified. Disposable `.cache/target` was deleted after evidence collection; shared caches and other worktrees were not touched.
