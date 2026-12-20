@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Emu Config Probe</string>
+    <string name="label">emu-config</string>
+    <string name="greeting">Hello</string>
+</resources>
