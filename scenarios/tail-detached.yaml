@@ -8,8 +8,11 @@ name: tail-detached
 description: >-
   The tail fixture with no module attached: TelephonyManager answers
   SIM_STATE_UNKNOWN/PHONE_TYPE_NONE/lines null, there is no Bluetooth adapter,
-  and BiometricManager reports no hardware through the off node. The verdict's
-  module rows say off with the AOSP reason.
+  BiometricManager reports no hardware through the off node, and Vibrator
+  reports hasVibrator=false with empty ids and false capabilities because
+  vibrator_manager stays absent (null). A cached absent manager requires a
+  Guest App Process relaunch after hot attach. The verdict's module rows say
+  off with the AOSP reason.
 app: ../fixtures/build/apps/tail-probe.apk
 api_level: 34
 isolation: process
@@ -48,14 +51,19 @@ steps:
       timeout_ms: 20000
   - tap:
       selector: {text: {exact: "Vibrator"}}
-  # `vibrator_manager` is a tombstone when the module is off: `hasVibrator()`
-  # answers the structured UnsupportedOperationException, which the probe
-  # reports instead of crashing. The line is below the fold, so the step scrolls
-  # the status panel to it.
+  # `vibrator_manager` stays absent (`null`) when the module is off:
+  # `SystemVibratorManager` caches that null binder with its initial reference,
+  # so `hasVibrator()` returns `false` with empty ids and false capabilities.
+  # Hot-attaching `feedback.vibrator` later requires a Guest App Process
+  # relaunch to pick up the service. The lines are below the fold, so scroll to
+  # them.
   - scroll_until:
-      selector: {text: {contains: "VIBRATOR unavailable=UnsupportedOperationException"}}
+      selector: {text: {contains: "VIBRATOR hasVibrator=false"}}
       direction: up
       max_attempts: 8
   - wait_for:
-      selector: {text: {contains: "VIBRATOR unavailable=UnsupportedOperationException"}}
+      selector: {text: {contains: "VIBRATOR hasVibrator=false"}}
+      timeout_ms: 20000
+  - wait_for:
+      selector: {text: {contains: "VIBRATOR ids=0 amp=false click=false"}}
       timeout_ms: 20000

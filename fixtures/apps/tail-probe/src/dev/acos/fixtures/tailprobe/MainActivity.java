@@ -22,6 +22,7 @@ import android.telephony.SmsMessage;
 import android.telephony.TelephonyManager;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
+import android.os.VibratorManager;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
@@ -654,10 +655,18 @@ public final class MainActivity extends Activity {
             return;
         }
         try {
-            log("VIBRATOR hasVibrator=" + vibrator.hasVibrator());
+            boolean has = vibrator.hasVibrator();
+            log("VIBRATOR hasVibrator=" + has);
+            if (!has) {
+                VibratorManager manager = getSystemService(VibratorManager.class);
+                int ids = manager == null ? -1 : manager.getVibratorIds().length;
+                boolean amp = vibrator.hasAmplitudeControl();
+                boolean click = vibrator.areAllPrimitivesSupported(
+                        VibrationEffect.Composition.PRIMITIVE_CLICK);
+                log("VIBRATOR ids=" + ids + " amp=" + amp + " click=" + click);
+            }
         } catch (Throwable missing) {
-            // The `vibrator_manager` tombstone answers a structured
-            // UnsupportedOperationException; a probe reports it, never crashes.
+            // Unexpected vibrator service error; report it without crashing.
             log("VIBRATOR unavailable=" + missing.getClass().getSimpleName());
         }
         Button one = new Button(this);

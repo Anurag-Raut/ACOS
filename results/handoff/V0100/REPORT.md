@@ -1559,3 +1559,60 @@ Crash `failure_class` distribution (26 crashes): `java.lang.UnsupportedOperation
 - Offline slice only; no APK launch, fetch, or Rust build ran. Archived images are unavailable, so outcomes, visual findings, and timing/RSS measurements are preserved verbatim from `sweep.json`.
 - Zero runtime/performance metric impact (tooling and attribution only).
 - `S-baseline.json` and `S-baseline.sha256` are stored strictly under `$HOME/acos-evidence/v0100/sweep/` and are not committed to Git.
+
+## V
+
+- **Branch:** `v0100/finish-v`
+- **Base SHA:** `b90bef2abfa08235f8c830b7cafbc7c2b5480ea4` (`origin/release/0.10.0`)
+- **Scope:** Return absent (`null`) for `vibrator_manager` when `feedback.vibrator` is `off` instead of publishing a throwing tombstone binder.
+
+### Changes
+
+- `crates/acos-services/src/module.rs`: Changed `TOMBSTONES` entry `vibrator_manager` from `AospReaction::Tombstone` to `AospReaction::Null`, updated reason and AOSP evidence (`SystemVibratorManager.java:57-83`, `SystemVibrator.java:65-79,97-103`, `SystemServiceRegistry.java:760-772`), and removed contradictory `"tombstone there"` text from the legacy `vibrator` entry. Preserved all unrelated tombstone entries and kept `module.rs:3247` (`the_standard_registry_manifests_are_valid_and_unique`), which checks duplicate module registration rejection rather than tombstone lookup.
+- `crates/acos-services/src/modules/vibrator.rs`: Updated `manifest_ref().summary` (line 131) to note that `off` reports `hasVibrator=false` and a cached absent manager requires a Guest App Process relaunch after hot attach.
+- `crates/acos-services/tests/vibrator_absent.rs`: Added 4 wire/capability tests covering absent `vibrator_manager`/`vibrator` with a real remaining tombstone (`launcherapps`), capability/manifest/doc text, cached absent reference staying `None` across `attach_live` until fresh lookup and returning `None` on `detach_live`, and `scripted` `getVibratorIds()==[0]` (not `1`) paired with wrong-ID `getVibratorInfo(99)` returning `UNSUPPORTED_ANDROID_API`.
+- `crates/acos-services/tests/module_kit.rs`: Replaced `vibrator_manager` tombstone assertions with absent lookup assertions plus real remaining tombstone checks (`launcherapps` / `system.launcherapps`), and updated the comment in `attaching_the_vibrator_serves_the_name_and_the_report_says_which_profile`.
+- `crates/acos-services/tests/camera_module.rs`: Asserted `vibrator_manager` row has `AospReaction::Null` while keeping its attach-hint profile check (`scripted`).
+- `crates/acos-mcp/src/backend.rs`: Updated `capabilities_are_generated_from_the_service_module_registry` to assert `vibrator_manager` has `state == "off"` and `aosp == "null"`.
+- `fixtures/apps/tail-probe/src/dev/acos/fixtures/tailprobe/MainActivity.java`: Updated stale tombstone comment in `showVibrator()` and logged `VIBRATOR ids=<n> amp=<bool> click=<bool>` when `!hasVibrator()`.
+- `scenarios/tail-off-tombstones.yaml`, `scenarios/tail-detached.yaml`, `scenarios/negative/feedback-vibrator-off-wrong.yaml`: Replaced `VIBRATOR unavailable=UnsupportedOperationException` waits with `VIBRATOR hasVibrator=false` (plus `VIBRATOR ids=0 amp=false click=false` in `tail-off-tombstones` and `tail-detached`), documented cached-manager relaunch behavior in `tail-detached.yaml`, and preserved the final `ASSERTION_FAILED` negative assertion on `VIBRATOR hasVibrator=true`.
+- `docs/MODULES.md`: Regenerated via `cargo run -p acos-services --example gen-modules-docs > docs/MODULES.md`.
+
+### Before / After Replay Evidence
+
+Pinned targets: `ReadYou 0.16.2` (`78b1b8b9...`), `Unitto Titanium yellow` (`84867d99...`), `Jellyfin 2.7.3` (`f9f4b3ab...`), `Kiwix 4.0.1` (`1492b07b...`).
+
+| App | Before (`compat-run/132572`) | After (`.cache/V.UiOfHa/sweep.json`) | `vibrator_manager` / `IVibratorManagerService:1` |
+|---|---|---|---|
+| ReadYou 0.16.2 | `crash` (`UnsupportedOperationException: "vibrator_manager" ... not attached`) | `crash` (`APP_CRASHED`: downstream `NullPointerException` in `WallpaperManager.getWallpaperColors`) | Absent (`W VibratorManager: Failed to retrieve vibrator ids; no vibrator manager service.`) |
+| Unitto Titanium yellow | `crash` (`UnsupportedOperationException: "vibrator_manager" ... not attached`) | `degraded` (`AMBIGUOUS_SELECTOR` on `[21,307][1059,575]`) | Absent (`W VibratorManager: Failed to retrieve vibrator ids; no vibrator manager service.`) |
+| Jellyfin 2.7.3 | `crash` (`UnsupportedOperationException: "vibrator_manager" ... not attached`) | `degraded` (`BLANK_WEBVIEW`: `'WebView not supported'`) | Absent (no `vibrator_manager` or `IVibratorManagerService:1` entry) |
+| Kiwix 4.0.1 | `crash` (`UnsupportedOperationException: "vibrator_manager" ... not attached`) | `works` (`launched, tree 9 nodes, 2 tap(s) OK`) | Absent (`W VibratorManager: Failed to retrieve vibrator ids; no vibrator manager service.`) |
+
+### Checks
+
+| Command | Result |
+|---|---|
+| `cargo test -p acos-services --lib` | `ok. 482 passed; 0 failed` |
+| `cargo test -p acos-services --test vibrator_absent` | `ok. 4 passed; 0 failed` |
+| `cargo run -p acos-services --example gen-modules-docs > docs/MODULES.md` | Exit 0 |
+| `cargo test -p acos-services --test module_kit --test camera_module --test service_manager_notifications --test tail_modules` | `module_kit 43/43`, `camera_module 25/25`, `service_manager_notifications 7/7`, `tail_modules 8/8` |
+| `cargo test -p acos-mcp --lib` | `ok. 112 passed; 0 failed` |
+| `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` | Exit 0 |
+| `ACOS_APP_ONLY=tail-probe tools/build/build-apps.sh` | Exit 0 (`tail-probe.apk`, 24979 bytes) |
+| `workability.sh --tier 2 --profile release --no-build --only "scenario:tail-vibrator,scenario:tail-off-tombstones,scenario:tail-detached,scenario:negative/feedback-vibrator-off-wrong"` | `ok=True total=4 passed=3 pinned_failed=1 failed=0 false_pass=0 expectation_mismatch=0` (negative failed with exact `ASSERTION_FAILED`: expected `VIBRATOR hasVibrator=true`, got `VIBRATOR hasVibrator=false` / `VIBRATOR ids=0 amp=false click=false`) |
+| `run-app-set.py --only "ReadYou,Unitto,Jellyfin,Kiwix"` + pinned `jq` hash/name/log checks | All 4 apps matched pinned SHA-256 and names; zero `vibrator_manager.*not attached` or `IVibratorManagerService:1` |
+| Temporary live ART hot-attach proof (`.cache/V.UiOfHa/hot-attach.yaml`) | Confirmed `hasVibrator=false` / `ids=0 amp=false click=false` before attach and on the same cached wrapper after `service_ctl attach feedback.vibrator:scripted` (and across an in-process `launch`); `tail-vibrator` confirmed `hasVibrator=true` in a fresh Guest App Process |
+| `cargo test -p acos-mcp --test docs --test guide --test documentation_args` | `docs 1/1`, `documentation_args 4/4`, `guide 14/14` |
+| `cargo test -p acos-services --test modules_doc` | `ok. 2 passed; 0 failed` |
+| `tools/verify/check-layout.sh` | `check-layout: ok` |
+| `git diff --check` | Exit 0 |
+
+### Limitations and Metrics Impact
+
+- Three of the four target apps moved past `vibrator_manager` into unrelated downstream failures: ReadYou 0.16.2 (`WallpaperManager.getWallpaperColors` NPE), Unitto Titanium yellow (`AMBIGUOUS_SELECTOR`), and Jellyfin 2.7.3 (`BLANK_WEBVIEW`: `'WebView not supported'`). Only Kiwix 4.0.1 reached `works`.
+- `crates/acos-services/tests/service_manager_notifications.rs` and `crates/acos-services/tests/tail_modules.rs` required no edits and passed as-is (`provided_names()` still declares `vibrator_manager` for the attachable module, and `tail_modules` attaches `feedback.vibrator:scripted`).
+- `crates/acos-services/src/module.rs:3247` was intentionally kept because it tests duplicate module registration rejection, not tombstone behavior.
+- In `acos verify`, a second `launch:` step reuses the existing Guest App Process, so the temporary hot-attach proof timed out waiting for `VIBRATOR hasVibrator=true` (proving the cached wrapper stays false); the fresh-process `true` check was verified by `scenario:tail-vibrator`.
+- No new runtime memory or CPU cost (removes an unused tombstone binder when `feedback.vibrator` is `off`; 0 MiB added).
+- Disposable `.cache/target` deleted after collecting evidence.

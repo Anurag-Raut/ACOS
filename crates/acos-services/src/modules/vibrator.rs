@@ -128,7 +128,7 @@ fn manifest_ref() -> &'static ModuleManifest {
     static MANIFEST: ModuleManifest = ModuleManifest {
         id: MODULE_ID,
         version: "1.0.0",
-        summary: "vibrator manager: stub/scripted (no vibration hardware), records what the app asked for",
+        summary: "vibrator manager: off reports hasVibrator=false (cached absent manager needs Guest App Process relaunch after hot attach); stub/scripted (no vibration hardware) records what the app asked for",
         services: &[ServiceProvide {
             name: SERVICE_NAME,
             descriptor: DESCRIPTOR,
