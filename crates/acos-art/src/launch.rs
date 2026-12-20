@@ -11682,6 +11682,317 @@ fn interactive_serve(
                     }
                 }
             }
+            "set_locale" => {
+                let Some(tag) = request
+                    .get("locale")
+                    .and_then(|v| v.as_str())
+                    .and_then(acos_wm::wms::normalize_locale)
+                else {
+                    let reply = serde_json::json!({
+                        "ok": false, "cmd": cmd, "code": "BAD_REQUEST",
+                        "error": "set_locale needs a BCP-47-ish `locale` string (e.g. fr-FR)",
+                    });
+                    protocol_write(&reply);
+                    evidence.push(reply);
+                    continue;
+                };
+                let foreground = live.top_process.load(std::sync::atomic::Ordering::Relaxed);
+                if foreground != 0 {
+                    let reply = serde_json::json!({
+                        "ok": false,
+                        "cmd": cmd,
+                        "code": "UNSUPPORTED_ANDROID_API",
+                        "error": format!(
+                            "set_locale targets foreground secondary process {foreground}; \
+                             locale is not delivered to secondary processes"
+                        ),
+                    });
+                    protocol_write(&reply);
+                    evidence.push(reply);
+                    continue;
+                }
+                let Some(writer) = guest_stdin.as_mut() else {
+                    let reply = serde_json::json!({
+                        "ok": false,
+                        "cmd": cmd,
+                        "code": "NO_GUEST_CONTROL",
+                        "error": "the guest has no stdin control pipe for locale",
+                    });
+                    protocol_write(&reply);
+                    evidence.push(reply);
+                    continue;
+                };
+                let rtl = acos_wm::wms::locale_is_rtl(&tag);
+                let previous_locale = {
+                    let mut wms = live
+                        .wms
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let previous = wms.locale().map(str::to_string);
+                    wms.set_locale(Some(tag.clone()));
+                    previous
+                };
+                let before = latest_probe(probe_state).map(|p| p.seq).unwrap_or(0);
+                let write_result = {
+                    use std::io::Write;
+                    writeln!(writer, "LOCALE {tag}").and_then(|()| writer.flush())
+                };
+                if let Err(error) = write_result {
+                    live.wms
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .set_locale(previous_locale);
+                    let reply = serde_json::json!({
+                        "ok": false, "cmd": cmd, "code": "NO_GUEST_CONTROL",
+                        "error": format!("writing LOCALE to the guest failed: {error}"),
+                        "rolled_back": true,
+                    });
+                    protocol_write(&reply);
+                    evidence.push(reply);
+                    continue;
+                }
+                let deadline = Instant::now() + frame_wait;
+                let mut fresh = None;
+                let mut exited = None;
+                while Instant::now() < deadline {
+                    if let Some(sample) = latest_probe(probe_state) {
+                        if sample.seq > before {
+                            fresh = Some(sample);
+                            break;
+                        }
+                    }
+                    if let Ok(Some(status)) = child.try_wait() {
+                        exited = Some(status);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if let Some(status) = exited {
+                    live.wms
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .set_locale(previous_locale);
+                    let reply = serde_json::json!({
+                        "ok": false, "cmd": cmd, "code": "GUEST_EXITED",
+                        "error": format!(
+                            "the guest exited before it published a localized probe: {status}"
+                        ),
+                        "rolled_back": true,
+                    });
+                    protocol_write(&reply);
+                    evidence.push(reply);
+                    continue;
+                }
+                match fresh {
+                    Some(sample) => {
+                        let broadcast =
+                            control.submit(serde_json::json!({"op": "locale_changed"}), Duration::from_secs(10));
+                        let broadcast_ok = match &broadcast {
+                            Some(ServiceControlReply { reply: b, .. }) => {
+                                b.get("ok").and_then(|v| v.as_bool()) == Some(true)
+                            }
+                            None => false,
+                        };
+                        if broadcast_ok {
+                            let b = &broadcast.as_ref().expect("checked Some").reply;
+                            let mut reply = serde_json::json!({
+                                "ok": true, "cmd": cmd,
+                                "locale": tag,
+                                "layout_direction": if rtl { 1 } else { 0 },
+                                "probe_seq": sample.seq,
+                                "frame_seq": latest_generation(live),
+                                "tree": sample.tree,
+                            });
+                            if let Some(action) = b.get("action") {
+                                reply["broadcast_action"] = action.clone();
+                            }
+                            if let Some(receivers) = b.get("receivers") {
+                                reply["receivers"] = receivers.clone();
+                            }
+                            protocol_write(&reply);
+                            evidence.push(reply);
+                        } else {
+                            let (code, error) = match &broadcast {
+                                Some(ServiceControlReply { reply: b, .. }) => (
+                                    b.get("code")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("INTERNAL")
+                                        .to_string(),
+                                    b.get("error")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("locale_changed broadcast failed")
+                                        .to_string(),
+                                ),
+                                None => (
+                                    "SERVICE_CONTROL_TIMEOUT".to_string(),
+                                    "the peer thread did not answer locale_changed within 10 s"
+                                        .to_string(),
+                                ),
+                            };
+                            let reply = serde_json::json!({
+                                "ok": false, "cmd": cmd, "code": code, "error": error,
+                                "locale": tag,
+                                "layout_direction": if rtl { 1 } else { 0 },
+                                "probe_seq": sample.seq,
+                                "frame_seq": latest_generation(live),
+                                "tree": sample.tree,
+                                "rolled_back": false,
+                            });
+                            protocol_write(&reply);
+                            evidence.push(reply);
+                        }
+                    }
+                    None => {
+                        live.wms
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .set_locale(previous_locale);
+                        let reply = serde_json::json!({
+                            "ok": false, "cmd": cmd, "code": "NO_FRESH_TREE",
+                            "error": "the guest published no probe sample after the locale change",
+                            "rolled_back": true,
+                        });
+                        protocol_write(&reply);
+                        evidence.push(reply);
+                    }
+                }
+            }
+            "set_density" => {
+                let Some(dpi) = request
+                    .get("density_dpi")
+                    .and_then(|v| v.as_i64())
+                    .filter(|dpi| (72..=1000).contains(dpi))
+                    .map(|dpi| dpi as u32)
+                else {
+                    let reply = serde_json::json!({
+                        "ok": false, "cmd": cmd, "code": "BAD_REQUEST",
+                        "error": "set_density needs integer `density_dpi` in 72..=1000",
+                    });
+                    protocol_write(&reply);
+                    evidence.push(reply);
+                    continue;
+                };
+                let foreground = live.top_process.load(std::sync::atomic::Ordering::Relaxed);
+                if foreground != 0 {
+                    let reply = serde_json::json!({
+                        "ok": false,
+                        "cmd": cmd,
+                        "code": "UNSUPPORTED_ANDROID_API",
+                        "error": format!(
+                            "set_density targets foreground secondary process {foreground}; \
+                             density is not delivered to secondary processes"
+                        ),
+                    });
+                    protocol_write(&reply);
+                    evidence.push(reply);
+                    continue;
+                }
+                let Some(writer) = guest_stdin.as_mut() else {
+                    let reply = serde_json::json!({
+                        "ok": false, "cmd": cmd, "code": "NO_GUEST_CONTROL",
+                        "error": "the guest has no stdin control pipe for density",
+                    });
+                    protocol_write(&reply);
+                    evidence.push(reply);
+                    continue;
+                };
+                let previous_state = {
+                    let mut wms = live
+                        .wms
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let previous_display = wms.wm.display;
+                    let previous_facts = wms.facts.density_dpi;
+                    wms.set_density(dpi);
+                    (previous_display, previous_facts)
+                };
+                let before = latest_probe(probe_state).map(|p| p.seq).unwrap_or(0);
+                let write_result = {
+                    use std::io::Write;
+                    writeln!(writer, "DENSITY {dpi}").and_then(|()| writer.flush())
+                };
+                if let Err(error) = write_result {
+                    let mut wms = live
+                        .wms
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    wms.wm.display = previous_state.0;
+                    wms.facts.density_dpi = previous_state.1;
+                    drop(wms);
+                    let reply = serde_json::json!({
+                        "ok": false, "cmd": cmd, "code": "NO_GUEST_CONTROL",
+                        "error": format!("writing DENSITY to the guest failed: {error}"),
+                        "rolled_back": true,
+                    });
+                    protocol_write(&reply);
+                    evidence.push(reply);
+                    continue;
+                }
+                let deadline = Instant::now() + frame_wait;
+                let mut fresh = None;
+                let mut exited = None;
+                while Instant::now() < deadline {
+                    if let Some(sample) = latest_probe(probe_state) {
+                        if sample.seq > before {
+                            fresh = Some(sample);
+                            break;
+                        }
+                    }
+                    if let Ok(Some(status)) = child.try_wait() {
+                        exited = Some(status);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if let Some(status) = exited {
+                    let mut wms = live
+                        .wms
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    wms.wm.display = previous_state.0;
+                    wms.facts.density_dpi = previous_state.1;
+                    drop(wms);
+                    let reply = serde_json::json!({
+                        "ok": false, "cmd": cmd, "code": "GUEST_EXITED",
+                        "error": format!(
+                            "the guest exited before it published a density probe: {status}"
+                        ),
+                        "rolled_back": true,
+                    });
+                    protocol_write(&reply);
+                    evidence.push(reply);
+                    continue;
+                }
+                match fresh {
+                    Some(sample) => {
+                        let reply = serde_json::json!({
+                            "ok": true, "cmd": cmd,
+                            "density_dpi": dpi,
+                            "probe_seq": sample.seq,
+                            "frame_seq": latest_generation(live),
+                            "tree": sample.tree,
+                        });
+                        protocol_write(&reply);
+                        evidence.push(reply);
+                    }
+                    None => {
+                        let mut wms = live
+                            .wms
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        wms.wm.display = previous_state.0;
+                        wms.facts.density_dpi = previous_state.1;
+                        drop(wms);
+                        let reply = serde_json::json!({
+                            "ok": false, "cmd": cmd, "code": "NO_FRESH_TREE",
+                            "error": "the guest published no probe sample after the density change",
+                            "rolled_back": true,
+                        });
+                        protocol_write(&reply);
+                        evidence.push(reply);
+                    }
+                }
+            }
             "rotate" | "panel_rotate" => {
                 // ROT3: a display rotation is a WMS operation plus a
                 // configuration change in the guest. The host rotates the
@@ -14238,6 +14549,17 @@ fn service_request(
         // broadcast -a <package>.RELOAD_APP_ACTION` is on a device. The count
         // of receivers is the answer: zero means the app has no RN dev support
         // registered (a release build, or not React Native), never a success.
+        "locale_changed" => {
+            let action = "android.intent.action.LOCALE_CHANGED".to_string();
+            peer.host_mut()
+                .broadcast_intent(&acos_services::ams::IntentFacts::action(action.clone()))
+                .map(|receivers| {
+                    serde_json::json!({
+                        "action": action,
+                        "receivers": receivers,
+                    })
+                })
+        }
         "rn_reload" => {
             let Some(package) = request
                 .get("package")

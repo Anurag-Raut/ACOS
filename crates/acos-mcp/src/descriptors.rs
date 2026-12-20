@@ -1251,10 +1251,14 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              `hw.biometric`, ...), `op` is the module's own control operation (`open_url`, \
              `pick_file`, `last`, `list`, `result`, `clear`, `calls`, `reset`, `sms`, \
              `call_state`, `scan`, `auth`, ...) and `args` is that op's object. The built-in \
-             `module: ui` has `op: set_theme` with `args: {\"theme\": \"dark\"|\"light\"}` for \
-             a live Android `uiMode` change; when the `webview` module is attached the reply \
-             carries an explicit fidelity note that WebView CSS `prefers-color-scheme` is not \
-             changed. For `intents`: \
+             `module: ui` controls the live display: `op: set_theme` (`args: {\"theme\": \
+             \"dark\"|\"light\"}`) for a live Android `uiMode` change; when the `webview` \
+             module is attached the reply carries an explicit fidelity note that WebView CSS \
+             `prefers-color-scheme` is not changed; `op: rotate` (`args: {\"rotation\": \
+             0|90|180|270}`); `op: set_locale` (`args: {\"locale\": \"fr-FR\"}`) updates the \
+             locale/layout direction and broadcasts `ACTION_LOCALE_CHANGED` (reply carries \
+             `layout_direction`, `broadcast_action`, `receivers`); `op: set_density` (`args: \
+             {\"density_dpi\": 72..1000}`) updates density and display metrics. For `intents`: \
              `open_url` (`{url, package?, mime_type?, flags?}`) resolves and delivers an \
              `ACTION_VIEW` deep link / App Link (when unmatched, `error.code` is \
              `INVALID_ARGUMENT` and clients should check `error.details.art_code` for \

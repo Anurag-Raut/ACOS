@@ -3103,7 +3103,11 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                 // own dev-loop controls (METRO5), not an attachable module.
                 let session_control = (ctl.module == "react_native"
                     && matches!(ctl.op.as_str(), "reload" | "dev_menu"))
-                    || (ctl.module == "ui" && ctl.op == "set_theme");
+                    || (ctl.module == "ui"
+                        && matches!(
+                            ctl.op.as_str(),
+                            "set_theme" | "rotate" | "set_locale" | "set_density"
+                        ));
                 if ctl.op != "attach" && !ctl.module.trim().is_empty() && !session_control {
                     let attached_at_launch = scenario
                         .services
@@ -3829,6 +3833,46 @@ steps:
                 "{step}: {error}"
             );
         }
+    }
+
+    /// EMU-A: built-in `ui` controls need no attached module; an unknown `ui`
+    /// op still does, and scenario `set_locale` / `set_density` parse and
+    /// validate.
+    #[test]
+    fn emu_ui_controls_need_no_attached_module() {
+        let head = "version: 1\nname: ui-ctl\napp: a.apk\nisolation: process\ndisplay: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}\nexpectation: pass\nsteps:\n  - launch: {activity: a.b/.Main}\n";
+        for step in [
+            "{module: ui, op: set_theme, args: {theme: dark}}",
+            "{module: ui, op: rotate, args: {rotation: 0}}",
+            "{module: ui, op: set_locale, args: {locale: fr-FR}}",
+            "{module: ui, op: set_density, args: {density_dpi: 320}}",
+        ] {
+            let yaml = format!("{head}  - service_ctl: {step}\n");
+            let scenario =
+                Scenario::from_yaml_str(&yaml).unwrap_or_else(|error| panic!("{step}: {error:?}"));
+            assert!(scenario.validate().is_ok(), "{step}: {:?}", scenario.validate());
+        }
+        for step in ["{module: ui, op: unknown}"] {
+            let yaml = format!("{head}  - service_ctl: {step}\n");
+            let error = format!("{:?}", Scenario::from_yaml_str(&yaml).unwrap_err());
+            assert!(
+                error.contains("not attached by this scenario"),
+                "{step}: {error}"
+            );
+        }
+        let env_yaml = "version: 1\nname: ui-env\napp: a.apk\nisolation: process\ndisplay: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}\nexpectation: pass\nsteps:\n  - launch: {activity: a.b/.Main}\n  - set_locale: {locale: fr-FR}\n  - set_density: {density_dpi: 320}\n";
+        let scenario = Scenario::from_yaml_str(env_yaml).expect("valid environment steps");
+        assert!(scenario.validate().is_ok(), "{:?}", scenario.validate());
+        assert_eq!(scenario.steps[1].set_locale.as_ref().unwrap().locale, "fr-FR");
+        assert_eq!(
+            scenario.steps[2].set_density.as_ref().unwrap().density_dpi,
+            320
+        );
+        let bad = env_yaml.replace("density_dpi: 320", "density_dpi: 10");
+        assert!(!Scenario::from_yaml_str_unvalidated(&bad)
+            .expect("parses without validation")
+            .validate()
+            .is_ok());
     }
 
     /// REFAPPE2E: `service_ctl.timeout_ms` is a wait for `expect`, so it needs one,

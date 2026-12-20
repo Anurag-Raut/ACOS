@@ -1155,3 +1155,66 @@ Selected real-ART scenarios (`fidelity=art-reference`):
 - The existing `clip-probe` fixture was reused unchanged; no new fixture app was needed.
 - `cargo fmt` was not run per worktree rules.
 - Building fixtures wrote only gitignored `fixtures/build/` output; no binaries or run output are committed.
+
+## EMU-A · `v0100/emu-config`
+
+### Summary
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/emu-config` from `origin/release/0.10.0` (`0283733c2`) |
+| Scope | Live `ui` controls for rotation, locale, and density on real ART, with scenario steps `set_locale`, `set_density`, `rotate`, and `service_ctl` |
+| Files changed | `crates/acos-wm/src/{display,wms}.rs`, `crates/acos-services/src/wms.rs`, `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java`, `crates/acos-art/src/launch.rs`, `crates/acos-cli/src/engine/art.rs`, `crates/acos-protocol/src/scenario.rs`, `crates/acos-mcp/src/{descriptors,help}.rs`, `fixtures/apps/emu-config-probe/`, `tools/build/build-apps.sh`, `scenarios/emu-config-probe.yaml`, `scenarios/negative/emu-config-stale-wrong.yaml`, `docs/{AGENT_GUIDE,AGENT_API}.md`, `docs/explorer/explorer.html`, `results/handoff/V0100/REPORT.md` |
+| New tests | 3 Rust unit tests (`acos-wm` merged configuration/locale/density, `acos-services` WMS live state, `acos-protocol` `ui` scenario allowlist) plus real-ART pass/negative scenario pair |
+| Lib tests | `acos-wm` 89 passed; `acos-services` 479 passed; `acos-protocol` 143 passed; `acos-mcp` 112 passed; `acos-art` 288 passed / 1 ignored; `acos-cli --bin acos` 424 passed |
+| Doc/contract tests | `acos-mcp` `docs + guide + documentation_args` 1 + 4 + 14 passed; `modules_doc` 2 passed |
+| Release build | Release binaries built (`acos-cli`, `acos-art`, `acos-mcp`, `acos-netd`, `acos-webview`) |
+| Scenarios | `emu-config-probe.yaml` passed (`fidelity=art-reference`); `negative/emu-config-stale-wrong.yaml` failed pinned with `ASSERTION_FAILED`; existing `theme-service-ctl`, `theme-config-probe`, and `rot1-rotate` passed |
+| Metrics | Default sessions pay nothing: 0 new processes, 0 at-launch work/allocations; launch-time host config and guest default config byte-identical; estimated ≤48 B fixed struct footprint, 0 MiB heap and 0 ms startup regression (unmeasured; default path untouched) |
+| Docs and layout | `docs/MODULES.md` and `docs/MCP.md` regenerated (no diff); `check-layout: ok`; `git diff --check` clean |
+
+### Changes
+
+- `crates/acos-wm/src/display.rs`: `DisplaySpec::with_density` keeps the pixel frame and updates `density_dpi`/`density` and the density-derived rotated status-bar strip.
+- `crates/acos-wm/src/wms.rs`: Added `normalize_locale` (BCP-47-ish, `_` to `-`), `locale_is_rtl`, `screen_layout_for_dp_with_dir`, locale-aware merged configuration helpers, and `WindowManager::set_locale`/`locale`. Locale None preserves the frozen reference merged configuration; locale Some sets `LocaleList`, `user_set_locale`, RTL layout direction, and recomputes density-dependent dp/layout fields. Relayout already carries the live locale/density into each window's merged configuration.
+- `crates/acos-services/src/wms.rs`: Added `WmsState::set_density`, `set_locale`, and `locale`; density updates the display spec and `DisplayFacts::density_dpi`, locale updates `WindowManager` state.
+- `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java`: Added guest live `LOCALE`/`DENSITY` stdin handling. Locale updates `LocaleList`, hidden `userSetLocale`, app resources, layout direction, and dispatches configuration changes through real `ActivityThread` (`handleConfigurationChanged` or `ActivityRelaunchItem` per manifest `configChanges`); density updates default density, `DisplayManager` cache, hidden `compat*Dp`, dp/display fields, and `screenLayout`. Initial guest display configuration derives layout from dp but still honors `ACOSLAUNCH_SCREEN_LAYOUT`, keeping existing custom-display launches unchanged.
+- `crates/acos-art/src/launch.rs`: Interactive serve handles `set_locale` and `set_density`: validates arguments, refuses a foreground secondary process with `UNSUPPORTED_ANDROID_API`, updates host WMS state, waits for a fresh probe, rolls back on write/timeout/guest-exit failures, and returns fresh tree/frame evidence. `set_locale` broadcasts `ACTION_LOCALE_CHANGED` through the AMS broadcast path (`locale_changed`) and returns `layout_direction`, `broadcast_action`, and `receivers`.
+- `crates/acos-cli/src/engine/art.rs`: `ui` service_ctl supports `set_theme`, `rotate`, `set_locale`, `set_density`; added `ArtSession::set_locale`/`set_density` and wired `EnvironmentChange::Locale`/`Density` to the same live configuration path.
+- `crates/acos-protocol/src/scenario.rs`: Extended the session-control allowlist for `ui` ops to `set_theme|rotate|set_locale|set_density`.
+- `fixtures/apps/emu-config-probe/`: Added a framework-only fixture (`values-fr`, `values-ar`, dimension probe, `supportsRtl`, `configChanges`, dynamic `ACTION_LOCALE_CHANGED` receiver) that reports locale, resource text, layout direction, screen layout, density metrics, dimensions, orientation, and callback/broadcast counts. Added to `tools/build/build-apps.sh`.
+- `scenarios/emu-config-probe.yaml` and `scenarios/negative/emu-config-stale-wrong.yaml`: Added the passing real-ART scenario (locale/resources/RTL/broadcast, density, rotation, logs, no-crash) and its failing twin asserting stale English text after `set_locale: fr-FR`.
+- `crates/acos-mcp/src/descriptors.rs` and `crates/acos-mcp/src/help.rs`: Documented the four live `ui` controls and reply fields. Updated `docs/AGENT_GUIDE.md`, `docs/AGENT_API.md`, and `docs/explorer/explorer.html` to replace stale unsupported-on-ART claims for locale/density while keeping `set_time`, `set_network`, and `set_permission` unsupported.
+
+### Tests Added
+
+- `acos-wm`: `locale_and_density_update_merged_configuration` (normalization, RTL layout bits, density-derived merged config, status-bar strip, `WindowManager` locale change).
+- `acos-services`: `live_locale_and_density_update_display_state` (`WmsState` density/facts/merged config and locale state, including reset to reference layout).
+- `acos-protocol`: `emu_ui_controls_need_no_attached_module` (four `ui` ops need no attached module, unknown `ui` op still refused, `set_locale`/`set_density` scenario parse/validation and bad-density rejection).
+- Real ART scenarios: `scenarios/emu-config-probe.yaml` (18 steps) and `scenarios/negative/emu-config-stale-wrong.yaml` (5 steps).
+
+### Verification
+
+| Command | Result |
+|---|---|
+| `tools/guard/guarded.sh --mem 12G --time 900 -- ... cargo test -p acos-wm --lib` | `89 passed; 0 failed; 0 ignored` |
+| `... cargo test -p acos-services --lib` | `479 passed; 0 failed; 0 ignored` |
+| `... cargo test -p acos-protocol --lib` | `143 passed; 0 failed; 0 ignored` |
+| `... cargo test -p acos-mcp --lib` | `112 passed; 0 failed; 0 ignored` |
+| `... cargo test -p acos-mcp --test docs --test guide --test documentation_args` | `1 + 4 + 14 passed; 0 failed; 0 ignored` |
+| `... cargo test -p acos-services --test modules_doc` | `2 passed; 0 failed; 0 ignored` |
+| `... cargo test -p acos-art --lib` | `288 passed; 0 failed; 1 ignored` |
+| `... cargo test -p acos-cli --bin acos` | `424 passed; 0 failed; 0 ignored` |
+| `cargo run -p acos-services --example gen-modules-docs` and `cargo run -p acos-mcp --example gen-tools-docs` | Regenerated; `docs/MODULES.md` and `docs/MCP.md` tool table byte-identical |
+| `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` | Succeeded |
+| `tools/art-runtime/run-exclusive.sh --task emu-config -- ... acos verify --scenario scenarios/emu-config-probe.yaml --json` | `status=pass`, `fidelity=art-reference`, 18/18 steps pass, `wall_ms=3652`, `peak_rss_bytes=19566592` |
+| `... acos verify --scenario scenarios/negative/emu-config-stale-wrong.yaml --json` | `status=fail`, `fidelity=art-reference`, `ASSERTION_FAILED` at step 4 (`expected text containing "res=Hello", got ... "loc=fr-FR res=Bonjour ..."`) |
+| Existing regression scenarios (`theme-service-ctl`, `theme-config-probe`, `rot1-rotate`) | All `status=pass`, `fidelity=art-reference` |
+
+### Skipped / Notes
+
+- No launch-time locale option is added (existing decision); launches still start at `en-US`.
+- `set_time`, `set_network`, and `set_permission` remain unsupported on ART (`UNSUPPORTED_BACKEND`, `capability: environment`); `set_time` is still `UNSUPPORTED_BACKEND`. `theme: system` remains unsupported.
+- Live locale/density are refused (`UNSUPPORTED_ANDROID_API`) while a secondary process is in the foreground; locale broadcast is returned with the receiver count from the session's AMS.
+- No new MCP tool or schema was added; `ui` controls use the existing `acos_service_ctl` surface.
+- Explorer JSON and extracted JS syntax validated (`node --check`); no `cargo fmt` was run per worktree rules; no PR opened.

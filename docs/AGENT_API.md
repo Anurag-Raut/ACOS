@@ -1157,10 +1157,10 @@ A step is a **one-key map**. Valid keys:
 | `reset` | `scope: task\|app\|data\|all` |
 | `set_network` | `offline`, `rules[]` (`method`,`url`,`status`,`headers`,`body`,`delay_ms`,`times`) |
 | `set_permission` | `permission`, `state: grant\|deny\|revoke\|reset` |
-| `set_locale` | `locale` (`en-US`, `pt_BR`) |
-| `set_density` | `density_dpi` (72..1000) |
+| `set_locale` | `locale` (`en-US`, `pt_BR`) — ART live locale, layout direction and `ACTION_LOCALE_CHANGED` broadcast across non-finishing activities |
+| `set_density` | `density_dpi` (72..1000) — ART live display density, metrics and configuration update across non-finishing activities |
 | `set_theme` | `theme: light\|dark` (ART; live uiMode change across non-finishing activities) or `system` (refused) |
-| `set_time` | `timestamp` (RFC 3339 UTC), optional `timezone` |
+| `set_time` | `timestamp` (RFC 3339 UTC), optional `timezone` — `UNSUPPORTED_BACKEND` on ART |
 | `call_activity_method` | optional — only debuggable/source-owned builds with an injected hook |
 
 Explicitly **not** in the format: `sleep`. `wait_for` and assertions are
@@ -2037,7 +2037,7 @@ time and checks that the matching **capability** is switched on first:
 | `reset` | `reset` | `reset` |
 | `environment` | `set_network`, `set_permission`, `set_locale`, `set_density`, `set_theme`, `set_time` | `configure` |
 
-On the ART backend `environment` is enabled for `set_theme` (`light`/`dark`); the other `EnvironmentChange` steps still return `UNSUPPORTED_BACKEND`. Live theme changes update every non-finishing activity in the process: `android:configChanges="uiMode"` activities receive `onConfigurationChanged`, others are relaunched with state restored. `UiModeManager.setNightMode()` through Binder updates manager and WMS state but does not push a configuration change to already-running activities; drive live delivery through `service_ctl: {module: ui, op: set_theme}` / `acos_service_ctl` or `set_theme`. When `webview` is attached and dark is requested, the verdict carries `webview_css_color_scheme: "unchanged"` and a `fidelity_note` because Chromium `prefers-color-scheme` is not changed.
+On the ART backend `environment` is enabled for `set_theme` (`light`/`dark`), `set_locale`, and `set_density`; `set_time`, `set_network`, and `set_permission` still return `UNSUPPORTED_BACKEND`. Live configuration changes use the same `ActivityThread` path and update every non-finishing activity in the process: activities declaring the matching `android:configChanges` bits receive `onConfigurationChanged`; others are relaunched with state restored. `set_locale` updates `LocaleList` and `userSetLocale`, resolves locale-qualified resources, sets RTL layout direction, and broadcasts `ACTION_LOCALE_CHANGED`; `set_density` updates `densityDpi`, `DisplayMetrics`, dp resources and display size/layout fields. Live locale, density, and theme are refused (`UNSUPPORTED_ANDROID_API`) while a secondary process is in the foreground. `UiModeManager.setNightMode()` through Binder updates manager and WMS state but does not push a configuration change to already-running activities; drive live delivery through `service_ctl: {module: ui, op: set_theme}` / `acos_service_ctl` or `set_theme`. `acos_service_ctl {module: ui}` exposes `set_theme`, `rotate`, `set_locale` (`args: {"locale": "fr-FR"}`), and `set_density` (`args: {"density_dpi": 320}`). When `webview` is attached and dark is requested, the verdict carries `webview_css_color_scheme: "unchanged"` and a `fidelity_note` because Chromium `prefers-color-scheme` is not changed.
 
 A method that is not implemented returns `BackendError::Unsupported`; the
 executor turns that into `status: unsupported`, code `UNSUPPORTED_BACKEND`, with
