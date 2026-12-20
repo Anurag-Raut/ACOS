@@ -2534,3 +2534,10 @@ Before evidence paths:
 - Extra `acos-services --lib` and `rot8_resume` checks were blocked by missing local fixture APKs; the required U1 test, `release_docs`, and `git diff --check` commands passed.
 - No release metrics table change. Runtime impact is a small map lookup on orientation get/set and one bounded target queue entry per focused request or focus transition; no measured performance claim is made.
 - Disposable `.cache/target` was deleted after evidence collection. Raw logs were kept outside Git.
+
+### U1 integration checks
+
+At `0b5fb4b64`, the release checkout supplied the missing fixture APKs, including a fresh build of `service-provider.apk`.
+The release profile passed all 484 service library tests, 18 requested orientation tests, two activity theme tests and one rotation resume test.
+The release build and all 21 documentation checks passed. The layout check passed. The audit found zero silent skips.
+These results cover service behavior. Open Camera and RunnerUp still require live rotation and replay.
