@@ -1775,3 +1775,58 @@ Notes:
 - `CLEAR_TOP` hit-with-destroy-and-recreate (without `SINGLE_TOP`) and `NEW_TASK | CLEAR_TASK` combined task clearing remain unimplemented and fail closed before state mutation.
 - Metrics impact: negligible (bitmask check and single-task activity scan on `CLEAR_TOP` launches only); no release metrics table change.
 - Raw replay artifacts stay local; disposable `.cache/target` deleted after collecting evidence.
+
+## A — Track audio players (`v0100/finish-a`)
+
+| Item | Value |
+|---|---|
+| Branch | `v0100/finish-a` |
+| Base | `f9e14db97b6ddf9ce4eab1b50f414b6cabae5670` (`origin/release/0.10.0`) |
+| Scope | Add shared `PlayerIdCard` decoder, field validation, owner-scoped player tracking, and release handling across core `AudioService` and `media.playback` `AudioServiceNode` |
+| Files | `crates/acos-services/src/misc.rs`, `crates/acos-services/src/modules/media_playback.rs`, `crates/acos-services/tests/audio_player_tracking.rs`, `results/handoff/V0100/REPORT.md` |
+
+### Changes
+
+- `crates/acos-services/src/misc.rs`: Added `PlayerIdCard`, `TrackedPlayer`, `PlayerTracker`, `is_audio_player_method`, `decode_player_id_card`, and `handle_audio_player_raw`. Reuses `parcelable::read_payload(AUDIO_ATTRIBUTES_CLASS, data)` for inline `AudioAttributes` decoding (both flattened and array tag forms plus bundle sentinel validation). Validates `TypedObject` marker (`1`), `AudioPlaybackConfiguration.PLAYER_TYPE_*` (`-1 | 1 | 2 | 3 | 11..=15`), non-null `IPlayer` strong binder, non-negative `sessionId`, and exact parcel consumption. Tracks distinct positive `piid` values keyed by `(owner_uid, owner_pid)`, holds/releases `IPlayer` binders via `GuestRefs` (only releasing when no other player references the same binder), rejects unknown/foreign IDs with `BadRequest`, supports state events (`-1..=4`) and `PLAYER_UPDATE_DEVICE_ID` (`5`), rejects `PLAYER_UPDATE_PORT_ID` / `MUTED` / `FORMAT` (`6..=8`) with `UnsupportedAndroidApi`, and rejects other event codes with `BadRequest`. Wired `serves_raw`, `raw_transact`, `drain_retained`, `drain_released`, `release_all_refs`, and `process_died` on core `AudioService` and added `players` + `refs` to `AudioState`.
+- `crates/acos-services/src/modules/media_playback.rs`: Added `players: PlayerTracker` to `MediaPlaybackState`. Updated `AudioServiceNode::serves_raw` and `raw_transact` to delegate `trackPlayer` (1), `playerAttributes` (2), `playerEvent` (3), `releasePlayer` (4), and `playerSessionId` (8) to the shared `handle_audio_player_raw` dispatcher while keeping `portEvent` (9) intact. Removed the constant-success arms for those five methods from `AudioServiceNode::call`. Updated `AudioServiceNode::process_died` to reclaim tracked players owned by the dead PID and release their binder refs even when `focus_stack` had no entries for that PID.
+- `crates/acos-services/tests/audio_player_tracking.rs`: Added 4 direct wire tests covering two distinct player registrations, owner updates and release, invalid/truncated/trailing `PlayerIdCard` rejection, foreign UID/PID and unknown ID rejection, process-death cleanup, attached `media.playback` dispatch, honest `UnsupportedAndroidApi` on `PLAYER_UPDATE_PORT_ID`, no fake `isMusicActive()`, and preserved `portEvent` raw dispatch.
+
+### Baseline Failure Capture
+
+Before the fix, `cargo test -p acos-services --test audio_player_tracking` exited 101 (`0 passed; 4 failed`):
+
+- `core_tracks_two_players_updates_and_releases` and `core_rejects_foreign_owner_updates_and_release`: `BadRequest { interface: "android.media.IAudioService", method: "trackPlayer", detail: "arg 0 (TypedObject(android.media.PlayerBase$PlayerIdCard, nullable=true)): no parcelable codec for android.media.PlayerBase$PlayerIdCard" }`.
+- `core_rejects_invalid_and_truncated_player_id_cards`: `null_card` returned `UnsupportedAndroidApi` instead of `BadRequest`.
+- `attached_media_playback_uses_shared_player_decoder_and_tracks_by_owner`: `AudioServiceNode` accepted a truncated `PlayerIdCard` without decoding.
+
+### Before / After Replay Evidence
+
+Pinned targets: `Vinyl Music Player 1.11.0` (`e387f130f269d64334882bc71a4c8610124cf53f8312b91568b0a92cc073cae3`), `Fossify Camera Beta 1.5.0` (`116004fd8743f9e47bf25eb9c6049eb77d3f19d59506c3f47513f584c6138435`).
+
+| App | Before (`compat-run/132572`) | After (`A` replay, `compat-run/249420`) | `PlayerIdCard` / `IAudioService:1` |
+|---|---|---|---|
+| Vinyl Music Player 1.11.0 | `crash` (`APP_CRASHED` / `LOOPER_THREW`, `wall_ms=259`, `peak=70MiB`): `IllegalArgumentException: bad request for android.media.IAudioService::trackPlayer ... no parcelable codec for android.media.PlayerBase$PlayerIdCard` at `MusicService.onCreate:107` (`MultiPlayer.<init>` / `MediaPlayer.<init>`) | `crash` (`APP_CRASHED` / `LOOPER_THREW`, `activity_resumed=true`, `wall_ms=310`, `peak=70MiB`): downstream `UnsupportedOperationException: "media_session" is provided by service module "media.session", which is not attached` at `MusicService.onCreate:116` (`setupMediaSession` / `ISessionManager.createSession`) | Absent in `sweep.json`, `session-exit.json`, `unsupported_apis`, and `logcat.txt` |
+| Fossify Camera Beta 1.5.0 | `crash` (`GUEST_EXITED` / `LOOPER_THREW`, `activity_resumed=false`, `guest_exit=1`, `wall_ms=155`, `peak=50MiB`): `IllegalArgumentException: bad request for android.media.IAudioService::trackPlayer ... no parcelable codec for android.media.PlayerBase$PlayerIdCard` at `SoundPool.<init>` | `works` (`outcome=ok`, `activity_resumed=true`, `guest_exit=0`, `launch_wall_ms=656`, `first_frame_ms=385`, `peak=65MiB`, `launched, tree 6 nodes, 2 tap(s) OK`) | Absent in `sweep.json`, `session-exit.json`, `unsupported_apis`, and `logcat.txt` |
+
+### Checks
+
+| Command | Result |
+|---|---|
+| `cargo test -p acos-services --test audio_player_tracking` (pre-fix baseline) | Exit 101 (`0 passed; 4 failed`, exact `PlayerIdCard` / unvalidated `AudioServiceNode` causes) |
+| `cargo test -p acos-services --lib` | `ok. 482 passed; 0 failed; 0 ignored` |
+| `cargo test -p acos-services --test audio_player_tracking` | `ok. 4 passed; 0 failed; 0 ignored` |
+| `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` | Exit 0 (`1m 26s`) |
+| `python3 tools/compat/run-app-set.py ... --only "Vinyl,Fossify Camera"` + pinned `jq` hash/name/log checks | Exit 0; both SHA-256 matched; zero `PlayerBase.*PlayerIdCard` or `IAudioService:1` hits |
+| `tools/verify/check-layout.sh` | `check-layout: ok` |
+| `git diff --check` | Exit 0 (clean) |
+
+Notes on environment:
+- `acos-services --lib` initially failed on 3 missing gitignored fixture APKs (`counter.apk`, `service-provider.apk`, `launcher.apk`); linking `fixtures/build` read-only from the main checkout resolved all 3 without modifying sources or shared caches.
+- `sccache` daemon PID 103891 had a stale ephemeral `TMPDIR`; builds used a private `SCCACHE_SERVER_UDS` and `TMPDIR=/tmp` without disturbing that process.
+
+### Limitations and Metrics Impact
+
+- Vinyl Music Player 1.11.0 is not yet a working app: after clearing `trackPlayer`, `MusicService.onCreate` proceeds from line 107 (`MultiPlayer.<init>`) to line 116 (`setupMediaSession`) and fails on unattached `media.session`.
+- `playerEvent` handles only state transitions (`-1..=4`) and `PLAYER_UPDATE_DEVICE_ID` (`5`); `PLAYER_UPDATE_PORT_ID` (`6`), `PLAYER_UPDATE_MUTED` (`7`), and `PLAYER_UPDATE_FORMAT` (`8`) return `UnsupportedAndroidApi`. No playback output or `isMusicActive()` state is faked from player events.
+- Metrics impact: small per-player `BTreeMap` entry and binder ref in `AudioState` / `MediaPlaybackState`; Fossify Camera reached `works` at `peak=65MiB`, `first_frame_ms=385`, `launch_wall_ms=656`.
+- Disposable `.cache/target` deleted after evidence collection.
