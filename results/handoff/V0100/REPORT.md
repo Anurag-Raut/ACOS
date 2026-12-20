@@ -2005,6 +2005,31 @@ Following AOSP `ActivityClientController.java:696-706`, added `AtmsState::callin
 4. **Non-cache state is preserved.**
    - Cookies (`acos_persist`, `acos_sess` in `ctx_a`; `acos_persist` in `ctx_b`), `localStorage` (`keep_a_ls`, `keep_b_ls`), prior navigation history entries (`historyLenBefore=7`, `historyLenAfter=9`, `priorHistoryPreserved=true`), and the live sibling document (`window.__a2DocToken="a2-alive"`) stayed intact.
 
+## J · Register AudioRecord JNI (`v0100/finish-j`)
+
+- **Branch:** `v0100/finish-j` (pushed to `origin/v0100/finish-j`, no PR)
+- **Base SHA:** `53772c2b9a87afd9082d1353df8cfd21ec2747fe` (`origin/release/0.10.0`)
+- **Status:** **COMPLETE** — stock `register_android_media_AudioRecord` registered beside `register_android_media_AudioTrack`; lead approved updating both positive scenarios from `-1` to the verified stock API-34 return value `-2` (`AudioRecord.ERROR_BAD_VALUE`).
+- **Changed files:**
+  - `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java` (+1 line: `"register_android_media_AudioRecord"` immediately before `"register_android_media_AudioTrack"`)
+  - `fixtures/apps/compat-calls-probe/src/dev/acos/fixtures/compatcalls/MainActivity.java` (+23 lines: dedicated intent action `dev.acos.fixtures.compatcalls.AUDIO_RECORD_MIN_BUFFER` calling `AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)`; normal launches unchanged)
+  - `scenarios/audio-record-min-buffer.yaml` (asserts `-2`, `AudioRecord.ERROR_BAD_VALUE`)
+  - `scenarios/audio-record-min-buffer-playback.yaml` (`media.playback:real`, asserts `-2`, `AudioRecord.ERROR_BAD_VALUE`)
+  - `scenarios/negative/audio-record-min-buffer-wrong.yaml` (pinned final assertion `exact: "audiorecord min_buf=1280"`, `expect_error: {code: ASSERTION_FAILED}`)
+  - `results/handoff/V0100/REPORT.md` (this section)
+
+### Verified Stock API-34 `-2` Ground Truth
+
+1. Symbol check: `/home/user/acos/.cache/art/sysroot/system/lib64/libandroid_runtime.so` exports `_Z34register_android_media_AudioRecordP7_JNIEnv` at `0x196770` beside `_Z33register_android_media_AudioTrackP7_JNIEnv` at `0x1a7320`.
+2. In `/home/user/acos/.cache/art/sysroot/system/lib64/libaudioclient.so`:
+   - `AudioSystem::AudioFlingerClient::getInputBufferSize` (`0x797e0`) returns `-1` (`0xffffffff`) at `0x79944` **only** if `get_audio_flinger() == NULL`.
+   - Because `media.audio_flinger` is a non-null tombstone (`module.rs:1336-1342`) — and `media.playback:real` also does not handle `IAudioFlingerService` code `24` — `AudioFlingerClientAdapter::getInputBufferSize` (`0xbae30`..`0xbb104`) receives a Binder error (`UNSUPPORTED_ANDROID_API`) and returns `0`.
+   - `AudioSystem::AudioFlingerClient::getInputBufferSize` (`0x798b3`..`0x7998d`) logs `AudioSystem::getInputBufferSize failed sampleRate 16000 format 0x1 channelMask 0x10` and returns **`0xffffffea` (`-22`, `BAD_VALUE`)**.
+   - `AudioRecord::getMinFrameCount` (`0x5f700`..`0x5f774`) logs `getMinFrameCount(): AudioSystem could not query the input buffer size for sampleRate 16000, format 0x1, channelMask 0x10; status -22` and returns `-22` (`BAD_VALUE`).
+   - `android_media_AudioRecord_get_min_buff_size` (`android_media_AudioRecord.cpp:568-570`) maps `result == BAD_VALUE` to `0`.
+   - `AudioRecord.getMinBufferSize` (`AudioRecord.java:1422-1424`) maps `0` to **`AudioRecord.ERROR_BAD_VALUE` (`-2`)**.
+3. Lead approved updating `scenarios/audio-record-min-buffer.yaml` and `scenarios/audio-record-min-buffer-playback.yaml` from `-1` to `-2`; no Binder reply was faked.
+
 ### Checks and Counts
 
 | Check | Result |
@@ -2075,6 +2100,17 @@ Post-fix `session-exit.json` shows `FileDatabaseSelectActivity` resumed with `Cr
 | Tuta Calendar baseline replay (no `fixtures/build/apps/webview-provider.apk`) | `crash` / `APP_CRASHED`: `WebViewFactory.getProvider(WebViewFactory.java:338)` (`webview` auto-attach skipped) |
 | Tuta Calendar baseline replay (stale Dec 16 `webview-provider.apk` + mismatched `build_id()`) | `crash` / `GUEST_EXITED` (`BUILD_MISMATCH` in private broker log; rebuilt `acos-cli -p acos-art -p acos-webview` together, then hit `getUserAgentString(...) must not be null` against stale Dec 16 APK) |
 | Tuta Calendar baseline replay (rebuilt `fixtures/build/apps/webview-provider.apk` from HEAD) | **Reproduced exact baseline (`ef6a3018a334963a1808d06166e3a1fb0823faf4379ea1b917ae66bf7aaf9759`, `wall_ms=214`)**: `java.lang.UnsupportedOperationException: ACOS WebView provider: unsupported method WebViewProvider.clearCache(Z)V` at `com.android.webview.chromium.WebViewChromium.clearCache(WebViewChromium.java:59)` / `android.webkit.WebView.clearCache(WebView.java:1437)` / `de.tutao.calendar.MainActivity.onCreate(...:650)` |
+
+| Base build (`cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview`) | Exit 0 (`1m 07s`) |
+| `ACOS_APP_ONLY=compat-calls-probe release_guard tools/build/build-apps.sh` | Exit 0 (`21018` bytes, sha256 `f251eb08d4dac20f912dccbcccebe25a0b3eedeb09e5d8bb4d32dc5d6f86e24f`) |
+| Pre-fix baseline (`workability.sh --tier 2 --profile release --no-build --only "scenario:audio-record-min-buffer"`) | Exit 1 (`total=2 passed=0 failed=2`, both `audio-record-min-buffer` and `audio-record-min-buffer-playback` caught `java.lang.UnsatisfiedLinkError: No implementation found for int android.media.AudioRecord.native_get_min_buff_size(int, int, int)`) |
+| First post-fix run (with brief `-1` assertion) | Exit 1 (`total=3 passed=0 pinned_failed=1 failed=2`, `.cache/verify/workability-20261220T142627Z.json`; both positives logged `audiorecord min_buf=-2`) |
+| Final build (`TMPDIR=/tmp`, `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview`) | Exit 0 (`8.89s`) |
+| Final scenarios (`workability.sh --tier 2 --profile release --no-build --only "scenario:audio-record-min-buffer-playback,scenario:audio-record-min-buffer,scenario:negative/audio-record-min-buffer-wrong"`) | Exit 0: **`ok=True total=3 passed=2 pinned_failed=1 failed=0 skipped=0 unsupported=0 quarantined=0 false_pass=0 expectation_mismatch=0`** (`.cache/verify/workability-20261220T142955Z.json`) |
+| `audio-record-min-buffer` (default path) | `PASS` (`wall_ms=681`, `audiorecord min_buf=-2`) |
+| `audio-record-min-buffer-playback` (`media.playback:real`, exec) | `PASS` (`wall_ms=698`, `audiorecord min_buf=-2`) |
+| `negative/audio-record-min-buffer-wrong` | `FAIL(pinned)` (`ASSERTION_FAILED`, `wall_ms=678`): expected `"audiorecord min_buf=1280"`, got `"audiorecord min_buf=-2"` |
+| Jitsi Meet 26.5.0 replay (`run-app-set.py --only "Jitsi"`, sha256 `ca02ce307bd5ef1c2bd6aa1891039173e0eb5653f4303c43ef588b1c03458267`) + pinned `jq -e` assertions | Exit 0 (`JITSI_CHECK_OK`); zero `UnsatisfiedLinkError`/`No implementation found` for `AudioRecord.native_get_min_buff_size` |
 | `tools/verify/check-layout.sh` | `check-layout: ok` |
 | `git diff --check` | Exit 0 |
 
@@ -2090,3 +2126,30 @@ Post-fix `session-exit.json` shows `FileDatabaseSelectActivity` resumed with `Cr
 - W1 should wire `WebView.clearCache(boolean)` to `Network.clearBrowserCache` on a view in the Session's `BrowserContext` and document that ACOS Session caches are memory-only.
 - No runtime performance/RSS metric change (test-only slice).
 - Private broker (`v0100-finish-w0.sock`) and disposable `.cache/target` / `fixtures/build` cleaned after collecting evidence; raw artifacts remain local and out of Git.
+
+**Probe (`AudioRecord.getMinBufferSize(16000, CHANNEL_IN_MONO, ENCODING_PCM_16BIT)`):**
+
+- **Before (base `53772c2b9`, `.cache/verify/workability-20261220T142520Z.json`):**
+  - Default path: `E W2Probe: audiorecord FAIL java.lang.UnsatisfiedLinkError: No implementation found for int android.media.AudioRecord.native_get_min_buff_size(int, int, int)`
+  - `media.playback:real` (exec): same `UnsatisfiedLinkError`
+  - Boot/timing: `launch_step_ms=118`, `wait_step_ms=57`, `resources.wall_ms=20188` (log-assert wait timeout), `session-exit.wall_ms=20355`, `memory_mib=18` (`peak_rss_bytes=19447808`), `cgroup peak=57MiB`
+- **After (`.cache/verify/workability-20261220T142955Z.json`):**
+  - Default path: `E AudioSystem: AudioSystem::getInputBufferSize failed sampleRate 16000 format 0x1 channelMask 0x10`, `E AudioRecord: getMinFrameCount(): AudioSystem could not query the input buffer size for sampleRate 16000, format 0x1, channelMask 0x10; status -22`, `I W2Probe: audiorecord min_buf=-2`; `unsupported_apis`: `IAudioFlingerService:23`, `IAudioFlingerService:24`, `IActivityClientController:10`
+  - `media.playback:real` (exec): same logcat lines and `audiorecord min_buf=-2`; `unsupported_apis`: `IAudioFlingerService:24`, `IActivityClientController:10`
+  - Boot/timing (default): `launch_step_ms=113` (`-5 ms`), `wait_step_ms=53` (`-4 ms`), `resources.wall_ms=168`, `session-exit.wall_ms=300`, `memory_mib=18` (`peak_rss_bytes=19214336`), `cgroup peak=57MiB`
+  - Boot/timing (`media.playback:real`): `launch_step_ms=113`, `wait_step_ms=53`, `resources.wall_ms=167`, `session-exit.wall_ms=305`, `memory_mib=18` (`peak_rss_bytes=19312640`), `cgroup peak=56MiB`
+
+**Jitsi Meet 26.5.0 replay:**
+
+- **Before (`/home/user/acos-evidence/v0100/sweep/compat-run/132572/sessions/s_cli-302c990b98e3d3a9/art-frames/session-exit.json`):**
+  - `outcome="crash"`, `code="GUEST_KILLED_BY_SIGNAL"`, `guest_signal=6` (`SIGABRT` in `pool-1-thread-1` at `../../sdk/android/src/jni/jvm.cc:81` immediately after `UnsatisfiedLinkError` on `AudioRecord.native_get_min_buff_size`), `wall_ms=273`, `cgroup peak=102MiB`, `unsupported_apis=11`
+- **After (`.cache/J.eeIcny/sweep.json`, `compat-run/347416/sessions/s_cli-57c02feea13cfd44`):**
+  - Cleared `AudioRecord.native_get_min_buff_size` (logged `status -22` and continued through `PeerConnectionFactory: onNetworkThreadReady/onSignalingThreadReady/onWorkerThreadReady` and `ReactHost{0}.startSurface`)
+  - New downstream failure: `outcome="crash"`, `code="GUEST_EXIT_AFTER_RESUME"`, `guest_exit=1`, `APP_CRASHED` in `pool-3-thread-1`: `java.lang.UnsupportedOperationException: unsupported Android API: android.media.IAudioService code 178 (registerModeDispatcher)` (called from `AudioManager.addOnModeChangedListener` ← `org.jitsi.meet.sdk.AudioDeviceHandlerGeneric.start`)
+  - `wall_ms=1399`, `launch_wall_ms=5430`, `first_frame_ms=4283`, `peak_rss_mib=306`, `unsupported_apis=17` (adds `IAudioFlingerService:24`, `IMediaPlayerService:7`, `IAudioPolicyService:51`, `IAudioPolicyService:43` ×2, `IAudioService:178`)
+
+### Limitations and Unresolved Failures
+
+- Jitsi Meet 26.5.0 still crashes downstream on `android.media.IAudioService` code `178` (`registerModeDispatcher`); no inference is made about Jitsi recovery from a negative buffer size.
+- No microphone/recording support is claimed.
+- Disposable `.cache/target` deleted after evidence collection; raw artifacts remain local under `.cache/verify/`, `.cache/J-base/`, and `.cache/J.eeIcny/`.

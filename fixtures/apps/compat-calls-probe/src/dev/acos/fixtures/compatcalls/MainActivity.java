@@ -7,6 +7,8 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.ProviderInfo;
 import android.graphics.Rect;
+import android.media.AudioFormat;
+import android.media.AudioRecord;
 import android.os.Binder;
 import android.os.Bundle;
 import android.os.Handler;
@@ -29,6 +31,8 @@ public class MainActivity extends Activity {
     private static final String AUTHORITY = "dev.acos.fixtures.compatcalls.provider";
     private static final String ACTION_SHARED_PREFS_MAIN_HANDLER =
             "dev.acos.fixtures.compatcalls.SHARED_PREFS_MAIN_HANDLER";
+    private static final String ACTION_AUDIO_RECORD_MIN_BUFFER =
+            "dev.acos.fixtures.compatcalls.AUDIO_RECORD_MIN_BUFFER";
     private SharedPreferences.OnSharedPreferenceChangeListener mPrefsListener;
     private int mSecondTaskResumes;
     private int mSecondTaskDraws;
@@ -40,6 +44,11 @@ public class MainActivity extends Activity {
         if (getIntent() != null
                 && ACTION_SHARED_PREFS_MAIN_HANDLER.equals(getIntent().getAction())) {
             runSharedPrefsMainHandlerProbe((TextView) findViewById(R.id.tasks_report));
+            return;
+        }
+        if (getIntent() != null
+                && ACTION_AUDIO_RECORD_MIN_BUFFER.equals(getIntent().getAction())) {
+            checkAudioRecordMinBuffer((TextView) findViewById(R.id.tasks_report));
             return;
         }
         if (getIntent() != null
@@ -79,6 +88,20 @@ public class MainActivity extends Activity {
                 Log.i(TAG, "second_task main drawn=" + mSecondTaskDraws);
             });
             out.invalidate();
+        }
+    }
+
+    private void checkAudioRecordMinBuffer(final TextView out) {
+        try {
+            int size = AudioRecord.getMinBufferSize(
+                    16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+            String report = "audiorecord min_buf=" + size;
+            Log.i(TAG, report);
+            out.setText(report);
+        } catch (Throwable t) {
+            String report = "audiorecord FAIL " + t;
+            Log.e(TAG, report, t);
+            out.setText(report);
         }
     }
 
