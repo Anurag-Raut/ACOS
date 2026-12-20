@@ -2743,3 +2743,76 @@ Exact W command block was run on `v0100/finish-w` with `ACOS_ART_SLOTS=2`, `ACOS
 The first two runs failed before the first frame. The broker reported a build mismatch between the client and broker.
 At `3e6fb89b9`, rebuilding both together resolved the mismatch. The positive scenario passed. The wrong count produced `ASSERTION_FAILED`.
 The engine tests cover concurrent contexts. Verification with two live ART Sessions remains open.
+
+## W live · Prove `clearCache` across two live ART Sessions
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-w-live` |
+| Base | `215650228ab4742b49f6467ab1699bd51995b46e` |
+| Scope | Two simultaneous real ART Sessions through one `acos serve` and one private WebView broker; `clearCache(false)` then `clearCache(true)` in Session A while Session B stays warm |
+| Changed files | `fixtures/apps/webview-probe/src/dev/acos/fixtures/webview/MainActivity.java`, `fixtures/apps/webview-provider/src/com/android/webview/chromium/WebViewChromiumCore.java`, `crates/acos-cli/tests/webview_cache_sessions.rs`, `results/handoff/V0100/REPORT.md` |
+| Acceptance | Fresh provider and probe builds, fresh release binaries, ignored pair test with `--ignored --nocapture --test-threads=1`, scenario pair rerun, layout check and `git diff --check` all passed |
+| Session A counts | `3` server fetches for each resource (`shared.js`, `shared.css`, `shared.svg`, `data.txt`): cold warm, false-clear refetch, true-clear refetch |
+| Session B counts | `1` server fetch for each resource: B stays warm after both clears |
+| Clear latency | `includeDiskFiles=false`: `0 ms`; `includeDiskFiles=true`: `0 ms` (provider-to-broker `mTransport.call` latency, 1 ms resolution) |
+| Broker | One private `acos-webview` process; start lines `1`; live processes `1`; processes after idle exit `0`; exit status `0`; idle wait `4955 ms` |
+| Raw evidence | `~/acos-evidence/v0100/W-live/` (outside Git) |
+| Local report | `results/handoff/V0100/REPORT.md` (this section) |
+
+### Implementation
+
+- `MainActivity.runCachePair()` is a new `arm=cache-pair` fixture arm. Role A loads six states: cold, warm, after `clearCache(false)` cold/warm, after `clearCache(true)` cold/warm. Role B loads four states: cold, warm, after-false-warm, after-true-warm.
+- Each role sets `wv_cache_cookie=keep-A|keep-B` and `localStorage wv_cache_ls=keep-A|keep-B` on the first page. Each state logs all four resource counts, markers, cookie, localStorage, history length and href.
+- A fixture-local HTTP server in `crates/acos-cli/tests/webview_cache_sessions.rs` serves the four counted W0 resources with `Cache-Control: public, max-age=3600`, ETags, a `no-store` page and `no-store /__counts`. It attributes requests by `wv_pair_role` Set-Cookie plus Referer fallback and records conflicts, unknown requests, 404s, cross-role cookie leaks and gate errors.
+- Cross-Session gates order the run. Both Sessions reach the `warm` gate before A clears. B waits for `b-after-false-wait`, which is released only after A completes the false-clear cold/warm loads and reaches `a-false-done`. A waits at `a-false-done` for B's `b-false-done`, so B loads after-false-warm while A is still blocked before `clearCache(true)`. B loads after-true-warm only after A completes the true-clear cold/warm loads and reaches `a-true-done`.
+- `WebViewChromiumCore.clearCache()` keeps its existing done log and adds `view.clearCache timing view=<id> includeDiskFiles=<bool> latency_ms=<n>`. The timer wraps `mTransport.call("view.clearCache", params)`.
+- The test starts one private broker before `acos serve`: `acos-webview --shared --socket <private>/broker.sock --idle-shutdown-secs 5`, using the shared engine cache. The daemon uses private `XDG_RUNTIME_DIR`, runtime, cache, artifacts and logs, plus a private `ACOS_CACHE_DIR`. It exposes only the host `systemd/private` socket inside the private XDG tree so `systemd-run --user` can create the mandatory launcher cgroup scope. Shared font and WebView engine paths are unchanged.
+
+### Live result
+
+- **Two real Sessions:** `acos_launch` returned `engine=art`, `fidelity=art-reference`, `isolation=fresh-guest-process` for both roles. Host guest pids were `1022009` and `1022178`; artifacts directories were distinct (`wl_A-ec9a2644877dd341`, `wl_B-43edc5f06c9e2c80`). Both Sessions reported the `webview` module attached with the fresh `fixtures/build/apps/webview-provider.apk`.
+- **Role A states:** counts per resource were `1` at cold and warm, `2` at after-false-cold and after-false-warm, `3` at after-true-cold and after-true-warm. Every state kept `js=ACOS_W0_MARKER_JS_918273`, `css=42`, `img=true`, `data=ACOS_W0_MARKER_DATA_918273`, `cookie=keep-A`, `ls=keep-A`.
+- **Role B states:** counts per resource stayed `1` at cold, warm, after-false-warm and after-true-warm. Every state kept `cookie=keep-B`, `ls=keep-B`, and all four markers.
+- **Server counts and isolation:** counts for A were `3` and for B were `1` on all four resource paths. `conflicts`, `unknown`, `not_found`, `cross_cookie_leaks` and `gate_errors` were empty. Observed cache cookies were `A=keep-A` and `B=keep-B`.
+- **Ordered events:** A cold/warm and B cold/warm met at the warm gate. A then loaded after-false-cold/warm and reached `a-false-done`; B then loaded after-false-warm and reached `b-false-done`. A then loaded after-true-cold/warm and reached `a-true-done`; B then loaded after-true-warm. The server saw no resource request from B after either A clear.
+- **Provider completion order:** A logged `view.loadUrl done view=1` twice, `view.clearCache done view=1 includeDiskFiles=false`, the matching timing line, two more loads, `view.clearCache done view=1 includeDiskFiles=true`, the matching timing line, and two more loads. B logged only four `view.loadUrl done view=1` lines and no `view.clearCache` line.
+- **Clear latency:** `latency_ms=0` for both false and true. The log measures the provider's `mTransport.call` round trip in milliseconds. It does not time the broker's internal cache wipe or the synchronous `WebView.clearCache` API return.
+- **Lifecycle:** both Sessions destroyed cleanly (`survivors=[]`, `verified=true`, no leftovers). The broker saw one start line with its own pid, no build-mismatch text, no `broker-*.sock` leftover, and exited with status `0` after `4955 ms` of idle wait. `acos serve` exited `0` after `SIGTERM` without build-mismatch text.
+
+### Commands and counts
+
+All W live builds and the pair test ran with `ACOS_ART_SLOTS=2`, `ACOS_ART_EXCLUSIVE=1`, `CARGO_TARGET_DIR=$PWD/.cache/target`, under `tools/art-runtime/run-exclusive.sh --task v0100-w-live` and `tools/guard/guarded.sh --mem 12G --time 1800`. The scenario pair ran with the same guard limits; workability used shared slot admission for its inner wrappers.
+
+| Command | Result |
+|---|---|
+| `ACOS_GUARDED=1 tools/build/build-webview-provider.sh` | Exit 0; `webview-provider.apk` `61843` bytes, SHA-256 `47cde9c7357a5369e4aec0ebaadfde3cb9692bf73b25b017ed8317efc153a4b7` |
+| `ACOS_APP_ONLY=webview-probe ACOS_GUARDED=1 tools/build/build-apps.sh` | Exit 0; `webview-probe.apk` `33554` bytes, SHA-256 `904671cc12d4cd6e44dabb4b79ae820267151ace531652cd214e2c691451dc66` |
+| `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` | Exit 0; `acos` `42803048` bytes, `acos-art` `16165808` bytes, `acos-webview` `2291376` bytes |
+| `cargo test --release -p acos-cli --test webview_cache_sessions -- --ignored --nocapture --test-threads=1` | Exit 0; `1 passed; 0 failed; 0 ignored` in `9.35 s` |
+| `python3 tools/verify/workability.py --tier 2 --profile release --no-build --only "scenario:webview-cache,scenario:negative/webview-cache-wrong"` | Exit 0; `passed=1`, `pinned_failed=1`, `failed=0`, `false_pass=0`, `expectation_mismatch=0`; positive pass `1247 ms`, negative `ASSERTION_FAILED` `6381 ms` |
+| `tools/verify/check-layout.sh` | Exit 0; `check-layout: ok` |
+| `git diff --check` | Exit 0 |
+
+### First failures preserved
+
+The first three attempts failed in test setup, not in WebView behavior. Their logs are kept in `~/acos-evidence/v0100/W-live/`.
+
+1. `first-failure/`: launch failed with `GUEST_EXITED` exit `2`. The private `XDG_RUNTIME_DIR` hid the host `systemd/private` socket, so `systemd-run --user` could not create the mandatory memory cgroup scope. The test now exposes only that socket inside the private XDG tree.
+2. `setup-failure-2/`: after launch passed, the test read compacted `acos_launch` module rows (`id`, `profile`) and lacked `state`/`details`. The test now sends `verbose: true`.
+3. `setup-failure-3/`: both Sessions completed the full pair sequence, but the test compared guest `Process.myPid()` (namespace pid `2`) with the host `acos_status` pid. The test now checks distinct host pids and distinct artifacts directories.
+
+### Limitations
+
+- Tuta Calendar still crashes before its first live frame at `CookieManager.setAcceptCookie(false)`. This slice does not touch Tuta and claims no pass for Tuta.
+- The clear latency timer wraps the provider's `mTransport.call` in milliseconds. Both final values were `0 ms`, which means below the 1 ms timer resolution. It is not a synchronous `WebView.clearCache` API timing and does not isolate Chromium disk-cache work.
+- The test uses a private `ACOS_CACHE_DIR`, so Session A built the boot image once (`prep_ms=3253`, `boot_ms=3473`) and Session B hit it (`boot_ms=159`). Those boot numbers include test-isolation cache cost and are not production startup metrics.
+- The test depends on one local fixture HTTP server, two real ART guests and one private Chromium broker. It is ignored by default and must run under the exclusive lock and host guard.
+- The selected workability run reports `partial=True` because `--only` selected two scenario items. Both selected scenarios ran and matched their expectations.
+- Raw evidence is in `~/acos-evidence/v0100/W-live/` and is not committed. The disposable `.cache/target` directory is removed after evidence collection.
+
+### Metric impact
+
+- No production source or runtime change. The changes are fixture arms, a provider timing log line, the new heavy test and this report.
+- Final pair test wall was `9.35 s` under the `12G` / `1800s` guard; broker idle exit wait was `4955 ms`; role A and role B teardown took `31 ms` and `26 ms`.
+- Scenario pair walls were `1247 ms` (positive pass) and `6381 ms` (negative `ASSERTION_FAILED`).

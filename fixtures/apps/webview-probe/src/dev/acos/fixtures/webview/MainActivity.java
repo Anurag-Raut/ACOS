@@ -606,6 +606,189 @@ public class MainActivity extends Activity {
         setContentView(root);
     }
 
+    /**
+     * Two-Session cache arm: role A clears the Session cache after both
+     * Sessions are warm; role B loads again after each clear. Server-side
+     * gates order the steps across sessions so B's post-clear loads are real
+     * measurements, not races, and each role keeps its own cookie and
+     * localStorage value.
+     */
+    private void runCachePair() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        status = new TextView(this);
+        status.setId(R.id.status);
+        status.setTextSize(11f);
+        status.setGravity(Gravity.START);
+        status.setText("uid=" + Process.myUid() + " pid=" + Process.myPid() + "\n");
+        root.addView(status, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 760));
+        final String role = getIntent() == null
+                ? "" : String.valueOf(getIntent().getStringExtra("role"));
+        final String rawBase = getIntent() == null
+                ? "" : String.valueOf(getIntent().getStringExtra("base"));
+        if (!("A".equals(role) || "B".equals(role)) || rawBase.isEmpty()) {
+            append("pair error role=" + role + " base=" + rawBase);
+            setContentView(root);
+            return;
+        }
+        final boolean isA = "A".equals(role);
+        final String baseUrl = rawBase.endsWith("/")
+                ? rawBase.substring(0, rawBase.length() - 1) : rawBase;
+        final String pageBase = baseUrl + "/cache-page?role=" + role + "&step=";
+        final String[] steps = isA
+                ? new String[]{"cold", "warm", "after-false-cold", "after-false-warm",
+                        "after-true-cold", "after-true-warm"}
+                : new String[]{"cold", "warm", "after-false-warm", "after-true-warm"};
+        append("pair start role=" + role + " pid=" + Process.myPid() + " base=" + baseUrl);
+        final ProbeWebView wv = new ProbeWebView(this, "P", pageBase + "cold");
+        wv.setId(R.id.webview);
+        wv.getSettings().setJavaScriptEnabled(true);
+        wv.getSettings().setDomStorageEnabled(true);
+        wv.setWebViewClient(new WebViewClient() {
+            private int finished;
+
+            private void loadNext(String step) {
+                append("pair load next role=" + role + " step=" + step);
+                wv.loadUrl(pageBase + step);
+            }
+
+            private void gate(final String phase, final Runnable next) {
+                wv.evaluateJavascript(
+                        "(async function(){try{"
+                        + "var r=await fetch('/cache-gate?role=" + role + "&phase=" + phase
+                        + "',{cache:'no-store'});"
+                        + "if(!r.ok){return 'error:http '+r.status;}"
+                        + "return 'ok';"
+                        + "}catch(e){return 'error:'+e;}})()",
+                        new ValueCallback<String>() {
+                            @Override
+                            public void onReceiveValue(String value) {
+                                String shown = value == null ? "null" : value;
+                                if (shown.length() >= 2 && shown.startsWith("\"") && shown.endsWith("\"")) {
+                                    shown = shown.substring(1, shown.length() - 1);
+                                }
+                                if ("ok".equals(shown)) {
+                                    append("pair gate role=" + role + " phase=" + phase + " ok");
+                                    next.run();
+                                } else {
+                                    append("pair gate role=" + role + " phase=" + phase + " " + shown);
+                                }
+                            }
+                        });
+            }
+
+            @Override
+            public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) {
+                append("pair error url=" + failingUrl + " code=" + errorCode + " message=" + description);
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                finished++;
+                final int n = finished;
+                final String step = n >= 1 && n <= steps.length ? steps[n - 1] : "extra-" + n;
+                append("pair finish#" + n + " role=" + role + " step=" + step + " url=" + url);
+                view.evaluateJavascript(
+                        "(async function(){"
+                        + "try{"
+                        + "var role='" + role + "';"
+                        + "if(" + (n == 1) + "){document.cookie='wv_cache_cookie=keep-'+role+'; path=/; max-age=3600';"
+                        + "localStorage.setItem('wv_cache_ls','keep-'+role);}"
+                        + "if(window.__dataReady){await window.__dataReady;}"
+                        + "var cr=await fetch('/__counts',{cache:'no-store'});"
+                        + "var c=await cr.json();"
+                        + "var ck=document.cookie.indexOf('wv_cache_cookie=keep-'+role)>=0?'keep-'+role:'miss';"
+                        + "var ls=String(localStorage.getItem('wv_cache_ls'));"
+                        + "var js=String(window.__jsMarker||'none');"
+                        + "var css=getComputedStyle(document.body).getPropertyValue('--acos-css').trim();"
+                        + "var im=document.getElementById('im');var img=String(!!(im&&im.complete&&im.naturalWidth>0));"
+                        + "var data=String(window.__dataPrefix||'none');"
+                        + "return 'role='+role+' step=" + step + " js='+js+' css='+css+' img='+img+' data='+data"
+                        + "+' scriptCount='+(c['/res/shared.js']||0)"
+                        + "+' cssCount='+(c['/res/shared.css']||0)"
+                        + "+' imgCount='+(c['/res/shared.svg']||0)"
+                        + "+' dataCount='+(c['/res/data.txt']||0)"
+                        + "+' cookie='+ck+' ls='+ls+' hist='+history.length+' href='+location.href;"
+                        + "}catch(e){return 'role='+role+' step=" + step + " error='+e;}"
+                        + "})()",
+                        new ValueCallback<String>() {
+                            @Override
+                            public void onReceiveValue(String value) {
+                                String shown = value == null ? "null" : value;
+                                if (shown.length() >= 2 && shown.startsWith("\"") && shown.endsWith("\"")) {
+                                    shown = shown.substring(1, shown.length() - 1);
+                                }
+                                append("pair state#" + n + " " + shown);
+                                if (shown.contains(" error=")) {
+                                    return;
+                                }
+                                if (n == 1) {
+                                    loadNext(steps[1]);
+                                } else if (n == 2) {
+                                    gate("warm", new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            if (isA) {
+                                                append("pair call clearCache(false)");
+                                                wv.clearCache(false);
+                                                loadNext(steps[2]);
+                                            } else {
+                                                gate("b-after-false-wait", new Runnable() {
+                                                    @Override
+                                                    public void run() {
+                                                        loadNext(steps[2]);
+                                                    }
+                                                });
+                                            }
+                                        }
+                                    });
+                                } else if (isA) {
+                                    if (n == 3) {
+                                        loadNext(steps[3]);
+                                    } else if (n == 4) {
+                                        gate("a-false-done", new Runnable() {
+                                            @Override
+                                            public void run() {
+                                                append("pair call clearCache(true)");
+                                                wv.clearCache(true);
+                                                loadNext(steps[4]);
+                                            }
+                                        });
+                                    } else if (n == 5) {
+                                        loadNext(steps[5]);
+                                    } else if (n == 6) {
+                                        gate("a-true-done", new Runnable() {
+                                            @Override
+                                            public void run() {
+                                                append("pair done role=" + role);
+                                            }
+                                        });
+                                    } else {
+                                        append("pair error unexpected finish#" + n);
+                                    }
+                                } else {
+                                    if (n == 3) {
+                                        gate("b-false-done", new Runnable() {
+                                            @Override
+                                            public void run() {
+                                                loadNext(steps[3]);
+                                            }
+                                        });
+                                    } else if (n == 4) {
+                                        append("pair done role=" + role);
+                                    } else {
+                                        append("pair error unexpected finish#" + n);
+                                    }
+                                }
+                            }
+                        });
+            }
+        });
+        root.addView(wv, new LinearLayout.LayoutParams(900, 560));
+        setContentView(root);
+    }
+
     private void runNav() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -697,6 +880,10 @@ public class MainActivity extends Activity {
         }
         if (getIntent() != null && "cache".equals(getIntent().getStringExtra("arm"))) {
             runCache();
+            return;
+        }
+        if (getIntent() != null && "cache-pair".equals(getIntent().getStringExtra("arm"))) {
+            runCachePair();
             return;
         }
         if (getIntent() != null && getIntent().getBooleanExtra("pinch", false)) {

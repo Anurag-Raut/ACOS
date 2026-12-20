@@ -1072,7 +1072,9 @@ public final class WebViewChromiumCore {
         }
         mViewExecutor.execute(() -> {
             try {
+                long started = System.nanoTime();
                 JSONObject result = mTransport.call("view.clearCache", params).result();
+                long latencyMs = (System.nanoTime() - started) / 1_000_000L;
                 Object echoed = result == null ? null : result.opt("includeDiskFiles");
                 if (result == null
                         || !result.optBoolean("cleared", false)
@@ -1084,6 +1086,9 @@ public final class WebViewChromiumCore {
                 }
                 Log.i(TAG, "view.clearCache done view=" + mView
                         + " includeDiskFiles=" + includeDiskFiles);
+                Log.i(TAG, "view.clearCache timing view=" + mView
+                        + " includeDiskFiles=" + includeDiskFiles
+                        + " latency_ms=" + latencyMs);
             } catch (Exception e) {
                 Log.w(TAG, "view.clearCache failed: " + e);
                 final RuntimeException error = failure("view.clearCache", e);
