@@ -1498,3 +1498,64 @@ Selected real-ART scenarios (`fidelity=art-reference`):
 - Merge conflict in `docs/explorer/explorer.html` was resolved by combining merged release `system.time`/module-count changes with G4 concept/glossary/ADR edits; JSON, inline script, and all repo refs were checked.
 - `tools/build/build-negative-apps.sh` expects `fixtures/build/apps/debug.keystore`, while `tools/build/build-apps.sh` generates `debug.p12`; a matching local `debug.keystore` was generated from `tools/build/gen-debug-keystore.py` to run `negative_verify`. No build script was changed in G4.
 - `cargo fmt` was not run per worktree rules.
+
+## S
+
+Branch `v0100/finish-s` from `09753e4996b45979a237d0b94471efa75b03f348` (`origin/release/0.10.0`). Scope: `tools/compat/{apps.tsv,run-app-set.py,test_run_app_set.py}` and this report section. No Android runtime, Rust service, or generated doc code changed.
+
+### Summary
+
+| Item | Value |
+|---|---|
+| Base SHA | `09753e4996b45979a237d0b94471efa75b03f348` |
+| Archived inputs | `$HOME/acos-evidence/v0100/sweep/{sweep.json,apps.tsv,uncommitted.diff,compat-run/132572}` (preserved read-only) |
+| Published output | `$HOME/acos-evidence/v0100/sweep/S-baseline.json` (`sha256: 95272833b91548142e85260892da213b1d8529bcf5315036d44b8cb0ca3e8f9c`, recorded in `S-baseline.sha256`) |
+| App counts (unchanged) | 50 total, 50 unique SHA-256 (`works: 22`, `degraded: 1`, `launched: 1`, `crash: 26`) |
+| Attribution sources | `guest_crash_detail: 24`, `native_crash: 1`, `fatal_log: 1`, `None: 24` |
+| Crash rows with `failure_class` | `25` before → `26` after |
+| Non-crash rows with `failure_class` | `8` before → `0` after (`10` non-crash rows hold caught exceptions in `warnings`) |
+| Changed `(failure_class, top_frame)` rows | `28` |
+
+### Changes
+
+- Applied the archived `uncommitted.diff` after `git apply --check` passed. `tools/compat/apps.tsv` matches `$HOME/acos-evidence/v0100/sweep/apps.tsv` byte-for-byte: 50 unique pinned SHA-256 hashes (10 original controls + 40 added rows), private control row unchanged.
+- Preserved the original 10 control SHA-256 hashes as `ORIGINAL_CONTROL_SHA256S`, selectable via `--controls`.
+- Replaced raw-log `record_envelope` guessing and `logd_tail`-first `collect_exit_evidence` scanning with one shared `apply_exit_attribution` classifier:
+  1. Structured `ACOSLAUNCH` causes (`guest_crash_detail`, then `guest_crash` JSON), selecting the deepest cause and recording `outer_failure_class` when it differs.
+  2. Native signal and symbol (`native_crash`, `ACOSCRASH` JSON, `guest_signal`, or tombstone lines; enriches `BuildId:`-only symbols from matching tombstone frames).
+  3. Explicit fatal log blocks (`FATAL EXCEPTION:`, `E/ACRA: ACRA caught a `, `F/...:` with exception/signal, `Fatal error in:`).
+  4. `unknown_exit` for abnormal exits with no structured or fatal cause, preserving the exit without guessing from warnings.
+- Separated non-fatal exception log entries into `warnings` / `warning_count`; non-crash exits never receive `failure_class`, `top_frame`, or `attribution_source`.
+- Added offline `--reclassify INPUT --evidence-root ROOT --json-out OUTPUT` reusing `apply_exit_attribution` without launching or fetching. Resolves old paths by suffix `compat-run/132572/sessions/`, guards against path traversal, requires every exit JSON, rejects duplicate/missing SHA-256 hashes, and preserves original `result`, `code`, `cause`, SHA-256, visual findings, and measurements.
+- Documented all CLI flags and modes in `run-app-set.py --help`.
+- Added 11 unit tests in `tools/compat/test_run_app_set.py` (`CrashAttributionTest`): Vinyl warning before fatal, Jitsi signal 6 + symbol, F-Droid `E/ACRA` `getMySessions` before exit 10, Nextcloud warning only, unknown abnormal exit, `record_envelope` no-guess + structured `ACOSLAUNCH`, offline/online `--reclassify` parity + suffix resolution + preserved fields, missing exit JSON + duplicate hash rejection, missing artifacts + `SHA256_MISMATCH`, 50 unique manifest hashes + 10 controls + private row, and `--help` flag documentation.
+
+### Key Before / After Evidence
+
+| App | Before (`sweep.json`) | After (`S-baseline.json`) |
+|---|---|---|
+| Vinyl Music Player 1.11.0 | `java.lang.RuntimeException` @ `android.content.res.Resources.getDrawable(Resources.java:910)` | `guest_crash_detail`: `java.lang.IllegalArgumentException` @ `android.os.Parcel.createExceptionOrNull(Parcel.java:3061)` (`warning_count=1`) |
+| Jitsi Meet 26.5.0 | `None` @ `None` | `native_crash`: `SIGABRT` @ `/apex/com.android.runtime/lib64/bionic/libc.so (abort+192)` (`native_signal=6`) |
+| F-Droid 2.0.3 | `java.lang.NullPointerException` @ `android.os.PowerExemptionManager.<init>(PowerExemptionManager.java:514)` | `fatal_log`: `java.lang.UnsupportedOperationException` @ `android.os.Parcel.createExceptionOrNull(Parcel.java:3069)` (`warning_count=3`) |
+| Nextcloud 35.1.1 RC1 | `java.lang.UnsupportedOperationException` @ `android.os.Parcel.createExceptionOrNull(Parcel.java:3069)` | `None` @ `None` (`result=degraded`, `code=BLANK_WEBVIEW`, `warning_count=1`) |
+
+Crash `failure_class` distribution (26 crashes): `java.lang.UnsupportedOperationException: 17`, `java.lang.IllegalArgumentException: 3`, `java.lang.NullPointerException: 2`, `java.security.NoSuchAlgorithmException: 2`, `android.system.ErrnoException: 1`, `SIGABRT: 1`.
+
+### Checks
+
+| Command | Result |
+|---|---|
+| `git apply --check $HOME/acos-evidence/v0100/sweep/uncommitted.diff` | Exit 0 |
+| `python3 tools/compat/test_run_app_set.py` | `Ran 98 tests in 22.791s — OK` |
+| `cmp tools/compat/apps.tsv $HOME/acos-evidence/v0100/sweep/apps.tsv` | Exit 0 (identical) |
+| `python3 tools/compat/run-app-set.py --reclassify $evidence/sweep.json --evidence-root $evidence --json-out $run/S-baseline.json` | Exit 0 |
+| `jq -e` 50 apps / 50 unique SHA-256 / exact `(sha256, result)` parity | `true` |
+| `sha256sum S-baseline.json > S-baseline.sha256` | `95272833b91548142e85260892da213b1d8529bcf5315036d44b8cb0ca3e8f9c` |
+| `tools/verify/check-layout.sh` | `check-layout: ok` |
+| `git diff --check` | Exit 0 (clean) |
+
+### Limitations and Metrics Impact
+
+- Offline slice only; no APK launch, fetch, or Rust build ran. Archived images are unavailable, so outcomes, visual findings, and timing/RSS measurements are preserved verbatim from `sweep.json`.
+- Zero runtime/performance metric impact (tooling and attribution only).
+- `S-baseline.json` and `S-baseline.sha256` are stored strictly under `$HOME/acos-evidence/v0100/sweep/` and are not committed to Git.

@@ -18,6 +18,35 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 
+# Original 10 control app SHA-256 hashes (selectable via --controls).
+ORIGINAL_CONTROL_SHA256S = frozenset({
+    "649bbc2a10ef9bf5fc94aa14e059f0f1ff067ec35a72bc37ee48e34e20b71d4b",  # RefApp dev-f52df4f (control)
+    "70c18bd6cc9eafdfbdad3973cb3f728eadaead5548318002c13929c58aaa5824",  # Jerboa 0.0.88
+    "e5139520d9d7d735389f2c85fc0f527ac2b9f2c7e9abfa59a66b1021cccb8e1f",  # Joplin 3.7.14
+    "1369d817d426498715f8ccb6750baff19dadd78e85f707088e9bca43977570c0",  # Breezy Weather 6.2.2
+    "2fe900bf43d725b655008d438f5ca46d0da0f301e3784403b5b96c3fc2df6e8a",  # Material Files 1.7.5
+    "8154cabe67374f2e1f477fc4de8a44bbefe3cafdfa1b05495a6a9f762c6efd7d",  # Tusky 33.1
+    "2d330eda61579d2ae499bc2accab6e4d6bb77de96d2877ff90e481fac96e1b76",  # Fossify Gallery 1.14.3
+    "576228432fd261ab3d34b30ea9d5a23b3d53022e18c98f5b5e2e18b885988f05",  # NewPipe 0.29.3
+    "033b632b0a8fe024f36fd099681a1cce9ae05131b9d3c6f1a04bd058ef933b3d",  # Aves 1.15.14
+    "d784396550127c1acaf7813aacc2b96f15cd7af5fbb4d7edc2f709da5e669b3d",  # FluffyChat 2.11.6
+})
+
+SESSION_SUFFIX_MARKER = "compat-run/132572/sessions/"
+
+ATTRIBUTION_KEYS = (
+    "attribution_source",
+    "failure_class",
+    "failure_message",
+    "top_frame",
+    "outer_failure_class",
+    "native_signal",
+    "native_signal_name",
+    "native_symbol",
+    "warnings",
+    "warning_count",
+)
+
 
 def sha256_file(path):
     h = hashlib.sha256()
@@ -41,6 +70,7 @@ def read_manifest(path):
             "framework": parts[1].strip(),
             "url": parts[2].strip(),
             "sha256": parts[3].strip(),
+            "license": parts[4].strip() if len(parts) > 4 else "",
         })
     return rows
 
@@ -874,45 +904,644 @@ def screenshot_path(env, app_name):
     return base / ("observe-%d-%s-%d.png" % (os.getpid(), safe[:40], time.time_ns()))
 
 
-def run_app(acos, entry, apk, env, timeout, pids):
+def first_frame_ms(envelope):
+    if not isinstance(envelope, dict):
+        return None
+    result = envelope.get("result")
+    if not isinstance(result, dict):
+        return None
+    stages = result.get("stages")
+    if isinstance(stages, list):
+        for stage in stages:
+            if isinstance(stage, dict) and stage.get("stage") == "first_frame" and stage.get("ok"):
+                ms = stage.get("ms")
+                if isinstance(ms, (int, float)):
+                    return int(round(ms))
+    ff = result.get("first_frame")
+    if isinstance(ff, dict):
+        for key in ("waited_ms", "ms"):
+            ms = ff.get(key)
+            if isinstance(ms, (int, float)):
+                return int(round(ms))
+    return None
+
+
+def peak_rss_mib(exit_doc):
+    if not isinstance(exit_doc, dict):
+        return None
+    match = re.search(r"peak=(\d+)MiB", str(exit_doc.get("cgroup") or ""))
+    return int(match.group(1)) if match else None
+
+
+def split_exception(text):
+    if not isinstance(text, str) or not text:
+        return None, None
+    match = re.search(
+        r"((?:[A-Za-z_$][\w$]*\.)+(?:[A-Za-z_$][\w$]*(?:Exception|Error|Throwable)))",
+        text)
+    exc_class = match.group(1) if match else None
+    frame = re.search(r"(?m)^\s*at\s+([^\r\n]+)", text)
+    top_frame = frame.group(1).strip() if frame else None
+    return exc_class, top_frame
+
+
+def envelope_text(envelope):
+    if not isinstance(envelope, dict):
+        return ""
+    parts = []
+    error = envelope.get("error")
+    if not isinstance(error, dict):
+        return ""
+    for key in ("message", "hint"):
+        if isinstance(error.get(key), str):
+            parts.append(error[key])
+    details = error.get("details")
+    if isinstance(details, dict):
+        for key in ("message", "reason","stderr_tail","logd_tail"):
+            value = details.get(key)
+            if isinstance(value, str):
+                parts.append(value)
+        for key in ("launch_failure", "session_exit"):
+            nested = details.get(key)
+            if isinstance(nested, dict):
+                for nkey in ("logd_tail", "reason", "stderr_tail","logd_tail_last"):
+                    value = nested.get(nkey)
+                    if isinstance(value, str):
+                        parts.append(value)
+                    elif isinstance(value, list):
+                        parts.extend(str(item) for item in value[-40:])
+    return "\n".join(parts)
+
+
+def _clean_message(text, limit=240):
+    if not isinstance(text, str):
+        return None
+    s = " ".join(text.split())
+    if not s:
+        return None
+    if len(s) > limit:
+        s = s[:limit - 3] + "..."
+    return s.replace("|", "/")
+
+
+def _first_frame(stack):
+    if not isinstance(stack, list):
+        return None
+    for frame in stack:
+        if isinstance(frame, str) and frame.strip():
+            return frame.strip()
+    return None
+
+
+def _log_entries(doc, keys=("logd_tail", "error_logs", "stderr_tail")):
+    for key in keys:
+        value = doc.get(key)
+        if isinstance(value, str) and value:
+            yield key, value
+        elif isinstance(value, list):
+            for item in value:
+                if item is not None:
+                    text = str(item)
+                    if text:
+                        yield key, text
+
+
+def parse_acoslaunch_json(text):
+    if not isinstance(text, str) or "ACOSLAUNCH " not in text:
+        return None
+    idx = text.find("ACOSLAUNCH ")
+    brace = text.find("{", idx)
+    if brace < 0:
+        return None
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(text, brace)
+    except ValueError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def parse_acoscrash_json(text):
+    if not isinstance(text, str) or "ACOSCRASH " not in text:
+        return None
+    idx = text.find("ACOSCRASH ")
+    brace = text.find("{", idx)
+    if brace < 0:
+        return None
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(text, brace)
+    except ValueError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def extract_acoslaunch_cause(detail, source="guest_crash_detail"):
+    if not isinstance(detail, dict):
+        return None
+    outer_exc = detail.get("exception")
+    outer_exc = outer_exc.strip() if isinstance(outer_exc, str) and outer_exc.strip() else None
+    causes = detail.get("causes") if isinstance(detail.get("causes"), list) else []
+    target = None
+    for cause in reversed(causes):
+        if isinstance(cause, dict):
+            cls = cause.get("class") or cause.get("exception")
+            if isinstance(cls, str) and cls.strip():
+                target = cause
+                break
+    if target is None:
+        target = detail
+    failure_class = target.get("class") or target.get("exception") or outer_exc
+    failure_class = failure_class.strip() if isinstance(failure_class, str) and failure_class.strip() else None
+    if not failure_class:
+        return None
+    failure_message = _clean_message(target.get("message") or detail.get("message"))
+    top_frame = _first_frame(target.get("stack"))
+    if not top_frame:
+        for cause in reversed(causes):
+            if isinstance(cause, dict):
+                top_frame = _first_frame(cause.get("stack"))
+                if top_frame:
+                    break
+    if not top_frame:
+        top_frame = _first_frame(detail.get("stack"))
+    out = {
+        "attribution_source": source,
+        "failure_class": failure_class,
+        "failure_message": failure_message,
+        "top_frame": top_frame,
+    }
+    if outer_exc and outer_exc != failure_class:
+        out["outer_failure_class"] = outer_exc
+    return out
+
+
+def _signal_name(sig):
+    if sig is None:
+        return None
+    try:
+        return signal.Signals(int(sig)).name
+    except (ValueError, TypeError):
+        return None
+
+
+_TOMBSTONE_FRAME_RE = re.compile(r"#\d+\s+pc\s+[0-9a-fA-F]+\s+(\S+)(?:\s+\(([^)]+)\))?")
+_FATAL_SIGNAL_RE = re.compile(r"Fatal signal\s+(\d+)(?:\s+\(([A-Z0-9_]+)\))?")
+
+
+def _tombstone_symbol(doc, frame_map=None):
+    best = (None, None)
+    for _, entry in _log_entries(doc):
+        for line in entry.splitlines():
+            m = _TOMBSTONE_FRAME_RE.search(line)
+            if not m:
+                continue
+            cand_map, cand_sym = m.group(1), m.group(2)
+            if cand_sym and cand_sym.startswith("BuildId:"):
+                cand_sym = None
+            if frame_map and cand_map == frame_map and cand_sym:
+                return cand_map, cand_sym
+            if best == (None, None) and cand_sym:
+                best = (cand_map, cand_sym)
+    return best
+
+
+def extract_native_crash(doc):
+    nc = doc.get("native_crash") if isinstance(doc, dict) else None
+    acoscrash = None
+    if not isinstance(nc, dict):
+        for _, entry in _log_entries(doc):
+            parsed = parse_acoscrash_json(entry)
+            if parsed:
+                acoscrash = parsed
+                break
+    sig = None
+    sig_name = None
+    frame_map = None
+    sym = None
+    summary = None
+    if isinstance(nc, dict):
+        sig = nc.get("signal")
+        sig_name = nc.get("signal_name") if isinstance(nc.get("signal_name"), str) else None
+        summary = _clean_message(nc.get("summary"))
+        frames = nc.get("frames") if isinstance(nc.get("frames"), list) else []
+        if frames and isinstance(frames[0], dict):
+            frame_map = frames[0].get("map") if isinstance(frames[0].get("map"), str) else None
+            raw_sym = frames[0].get("symbol") if isinstance(frames[0].get("symbol"), str) else None
+            if raw_sym and not raw_sym.startswith("BuildId:"):
+                sym = raw_sym
+            else:
+                _, log_sym = _tombstone_symbol(doc, frame_map)
+                sym = log_sym or raw_sym
+    elif acoscrash:
+        sig = acoscrash.get("signal")
+        t_map, t_sym = _tombstone_symbol(doc)
+        frame_map = t_map
+        sym = t_sym
+    elif doc.get("guest_signal") is not None:
+        sig = doc.get("guest_signal")
+        t_map, t_sym = _tombstone_symbol(doc)
+        frame_map = t_map
+        sym = t_sym
+    else:
+        for _, entry in _log_entries(doc):
+            m = _FATAL_SIGNAL_RE.search(entry)
+            if m:
+                sig = int(m.group(1))
+                sig_name = m.group(2) or None
+                t_map, t_sym = _tombstone_symbol(doc)
+                frame_map = t_map
+                sym = t_sym
+                break
+        else:
+            return None
+    if sig is not None:
+        try:
+            sig = int(sig)
+        except (ValueError, TypeError):
+            sig = None
+    if not sig_name and sig is not None:
+        sig_name = _signal_name(sig)
+    if frame_map and sym:
+        top_frame = "%s (%s)" % (frame_map, sym)
+    else:
+        top_frame = frame_map or sym
+    failure_class = sig_name or ("signal %d" % sig if sig is not None else "native_crash")
+    if not summary:
+        if sig is not None and sig_name:
+            summary = "Fatal signal %d (%s)" % (sig, sig_name)
+        elif sig is not None:
+            summary = "Fatal signal %d" % sig
+        else:
+            summary = "native crash"
+    return {
+        "attribution_source": "native_crash",
+        "failure_class": failure_class,
+        "failure_message": summary,
+        "top_frame": top_frame,
+        "native_signal": sig,
+        "native_signal_name": sig_name,
+        "native_symbol": sym,
+    }
+
+
+def _is_explicit_fatal_log(text):
+    if not isinstance(text, str) or not text:
+        return False
+    first = text.splitlines()[0].strip()
+    if "FATAL EXCEPTION:" in first:
+        return True
+    if first.startswith(("E/ACRA: ACRA caught a ", "ACRA caught a ")):
+        return True
+    if re.match(r"^#?\s*Fatal error in:", first):
+        return True
+    if re.match(r"^F/[^:]*:", first):
+        exc_class, _ = split_exception(text)
+        if exc_class or _FATAL_SIGNAL_RE.search(text):
+            return True
+    return False
+
+
+def _is_tombstone_line(text):
+    first = text.splitlines()[0].strip() if text else ""
+    return (
+        "ACOSCRASH " in text
+        or _FATAL_SIGNAL_RE.search(text) is not None
+        or _TOMBSTONE_FRAME_RE.search(first) is not None
+        or "*** *** ***" in first
+    )
+
+
+def _extract_block_exception(text):
+    # Prefer the deepest Caused by: section when present.
+    parts = re.split(r"(?m)^\s*Caused by:\s*", text)
+    outer_class, outer_frame = split_exception(parts[0])
+    chosen = parts[-1] if len(parts) > 1 else parts[0]
+    exc_class, top_frame = split_exception(chosen)
+    if not exc_class:
+        exc_class, top_frame = outer_class, outer_frame
+    elif not top_frame:
+        top_frame = outer_frame
+    msg = None
+    if exc_class:
+        m = re.search(re.escape(exc_class) + r":\s*([^\r\n]+)", chosen)
+        if m:
+            msg = _clean_message(m.group(1))
+    if not msg:
+        msg = _clean_message(text.splitlines()[0])
+    return exc_class, msg, top_frame, outer_class
+
+
+def extract_fatal_log(doc):
+    for _, entry in _log_entries(doc):
+        if not _is_explicit_fatal_log(entry):
+            continue
+        exc_class, msg, top_frame, outer_class = _extract_block_exception(entry)
+        if exc_class:
+            out = {
+                "attribution_source": "fatal_log",
+                "failure_class": exc_class,
+                "failure_message": msg,
+                "top_frame": top_frame,
+            }
+            if outer_class and outer_class != exc_class:
+                out["outer_failure_class"] = outer_class
+            return out
+        if entry.lstrip().startswith(("# Fatal error in:", "Fatal error in:")):
+            return {
+                "attribution_source": "fatal_log",
+                "failure_class": "fatal_error",
+                "failure_message": _clean_message(entry.splitlines()[0]),
+                "top_frame": None,
+            }
+    return None
+
+
+def collect_caught_warnings(doc, limit=20):
+    if not isinstance(doc, dict):
+        return []
+    seen = set()
+    warnings = []
+    for source, entry in _log_entries(doc):
+        if _is_explicit_fatal_log(entry) or _is_tombstone_line(entry):
+            continue
+        exc_class, top_frame = split_exception(entry)
+        if not exc_class:
+            continue
+        key = (exc_class, top_frame)
+        if key in seen:
+            continue
+        seen.add(key)
+        warnings.append({
+            "class": exc_class,
+            "top_frame": top_frame,
+            "source": source,
+        })
+        if len(warnings) >= limit:
+            break
+    return warnings
+
+
+def _is_crash_exit(doc, result=None):
+    if result == "crash":
+        return True
+    if not isinstance(doc, dict):
+        return False
+    if doc.get("outcome") == "crash":
+        return True
+    if isinstance(doc.get("guest_crash_detail"), dict):
+        return True
+    if isinstance(doc.get("native_crash"), dict):
+        return True
+    if doc.get("guest_crash"):
+        return True
+    if doc.get("guest_signal") is not None:
+        return True
+    guest_exit = doc.get("guest_exit")
+    if isinstance(guest_exit, int) and guest_exit != 0:
+        return True
+    return False
+
+
+def apply_exit_attribution(evidence, doc, result=None):
+    """Apply authoritative crash attribution from a session-exit.json document.
+
+    Priority:
+      1. Structured ACOSLAUNCH payload (guest_crash_detail, then guest_crash JSON)
+      2. Native crash signal and symbol (native_crash, ACOSCRASH, guest_signal, tombstone)
+      3. Explicit fatal log block (FATAL EXCEPTION, E/ACRA, F/..., Fatal error in)
+      4. Unknown abnormal exit (preserves exit without guessing from warnings)
+
+    Non-crash exits never receive failure_class/top_frame from caught warnings;
+    caught exceptions are stored separately in warnings/warning_count.
+    """
+    for key in ATTRIBUTION_KEYS:
+        evidence.pop(key, None)
+    warnings = collect_caught_warnings(doc)
+    if warnings:
+        evidence["warnings"] = warnings
+        evidence["warning_count"] = len(warnings)
+    if not _is_crash_exit(doc, result=result):
+        return
+    attr = None
+    if isinstance(doc.get("guest_crash_detail"), dict):
+        attr = extract_acoslaunch_cause(doc["guest_crash_detail"], "guest_crash_detail")
+    if attr is None:
+        parsed = parse_acoslaunch_json(doc.get("guest_crash"))
+        if parsed is not None:
+            attr = extract_acoslaunch_cause(parsed, "acoslaunch")
+    if attr is None:
+        attr = extract_native_crash(doc)
+    if attr is None:
+        attr = extract_fatal_log(doc)
+    if attr is None:
+        gx = doc.get("guest_exit")
+        if isinstance(gx, int) and gx != 0:
+            msg = "guest exited with status %d" % gx
+        elif doc.get("code"):
+            msg = str(doc["code"])
+        else:
+            msg = "unknown exit"
+        attr = {
+            "attribution_source": "unknown_exit",
+            "failure_class": None,
+            "failure_message": msg,
+            "top_frame": None,
+        }
+    for key, value in attr.items():
+        if value is not None:
+            evidence[key] = value
+
+
+def record_envelope(evidence, envelope, code, message):
+    if code:
+        evidence["error_code"] = str(code)
+    if message:
+        evidence["error_message"] = one_line(message)
+    if isinstance(envelope, dict):
+        error = envelope.get("error")
+        if isinstance(error, dict) and error.get("class"):
+            evidence["error_class"] = str(error["class"])
+        details = error.get("details") if isinstance(error, dict) else None
+        if isinstance(details, dict) and not evidence.get("error_message"):
+            launch_failure = details.get("launch_failure")
+            classification = (launch_failure or {}).get("classification") if isinstance(launch_failure, dict) else None
+            for value in (
+                details.get("message"), details.get("reason"),
+                classification.get("reason") if isinstance(classification, dict) else None,
+            ):
+                if isinstance(value, str) and value:
+                    evidence["error_message"] = one_line(value)
+                    break
+    parsed = parse_acoslaunch_json(envelope_text(envelope))
+    if parsed is not None and not evidence.get("attribution_source"):
+        attr = extract_acoslaunch_cause(parsed, "acoslaunch")
+        if attr is not None:
+            for key, value in attr.items():
+                if value is not None:
+                    evidence[key] = value
+
+
+def collect_exit_evidence(evidence, launch_env, artifacts_dir, result=None):
+    candidates = []
+    if artifacts_dir:
+        candidates.append(Path(artifacts_dir) / "art-frames" / "session-exit.json")
+    if isinstance(launch_env, dict):
+        details = (launch_env.get("error") or {}).get("details")
+        if isinstance(details, dict):
+            for key in ("session_exit_path",):
+                if isinstance(details.get(key), str):
+                    candidates.append(Path(details[key]))
+            nested = details.get("session_exit")
+            if isinstance(nested, dict) and isinstance(nested.get("path"), str):
+                candidates.append(Path(nested["path"]))
+    doc = None
+    chosen = None
+    for path in candidates:
+        try:
+            candidate = path if path.is_absolute() else REPO / path
+            if candidate.is_file():
+                doc = json.loads(candidate.read_text())
+                chosen = candidate
+                break
+        except (OSError, ValueError):
+            continue
+    if doc is None:
+        return
+    evidence["session_exit_path"] = str(chosen)
+    evidence["peak_rss_mib"] = peak_rss_mib(doc)
+    for key in ("guest_exit", "guest_signal", "guest_crash"):
+        value = doc.get(key)
+        if value is not None:
+            evidence[key] = value
+    apis = doc.get("unsupported_apis")
+    if isinstance(apis, list):
+        evidence["unsupported_api_count"] = len(apis)
+        evidence["unsupported_apis"] = apis[:100]
+    apply_exit_attribution(evidence, doc, result=result)
+
+
+def resolve_evidence_exit_path(record, evidence_root):
+    raw = record.get("session_exit_path")
+    if not raw and record.get("artifacts_dir"):
+        raw = str(Path(record["artifacts_dir"]) / "art-frames" / "session-exit.json")
+    if not isinstance(raw, str) or not raw:
+        raise FileNotFoundError("missing session_exit_path for %s" % record.get("name", "<unknown>"))
+    root = Path(evidence_root).resolve()
+    idx = raw.find(SESSION_SUFFIX_MARKER)
+    if idx != -1:
+        candidate = (root / raw[idx:]).resolve()
+    else:
+        p = Path(raw)
+        if p.is_absolute():
+            raise FileNotFoundError(
+                "session_exit_path missing %s suffix for %s: %s"
+                % (SESSION_SUFFIX_MARKER, record.get("name", "<unknown>"), raw)
+            )
+        candidate = (root / p).resolve()
+    try:
+        candidate.relative_to(root)
+    except ValueError:
+        raise FileNotFoundError("resolved exit path escapes evidence root for %s: %s"
+                                % (record.get("name", "<unknown>"), candidate))
+    if not candidate.is_file():
+        raise FileNotFoundError("missing exit JSON for %s: %s" % (record.get("name", "<unknown>"), candidate))
+    return candidate
+
+
+def reclassify_sweep(input_path, evidence_root, json_out):
+    """Offline re-attribution of an archived sweep JSON without launching or fetching.
+
+    Resolves each record's session-exit.json under evidence_root by the
+    compat-run/132572/sessions/<id> suffix, rejects missing files and duplicate
+    SHA-256 hashes, preserves original outcomes/SHAs/visual findings/measurements,
+    and recomputes crash attribution using apply_exit_attribution.
+    """
+    src = Path(input_path)
+    if not src.is_file():
+        raise FileNotFoundError("missing input JSON: %s" % src)
+    data = json.loads(src.read_text())
+    if not isinstance(data, dict) or not isinstance(data.get("apps"), list):
+        raise ValueError("input JSON must be an object with an 'apps' list")
+    seen_hashes = set()
+    for entry in data["apps"]:
+        if not isinstance(entry, dict):
+            raise ValueError("each entry in 'apps' must be an object")
+        sha = entry.get("sha256")
+        if not isinstance(sha, str) or not sha.strip():
+            raise ValueError("missing sha256 for %s" % entry.get("name", "<unknown>"))
+        if sha in seen_hashes:
+            raise ValueError("duplicate sha256 %s (entry %s)" % (sha, entry.get("name", "<unknown>")))
+        seen_hashes.add(sha)
+    updated_apps = []
+    for entry in data["apps"]:
+        exit_path = resolve_evidence_exit_path(entry, evidence_root)
+        exit_doc = json.loads(exit_path.read_text())
+        if not isinstance(exit_doc, dict):
+            raise ValueError("malformed exit JSON (expected object): %s" % exit_path)
+        record = dict(entry)
+        apply_exit_attribution(record, exit_doc, result=record.get("result"))
+        updated_apps.append(record)
+    out_doc = dict(data)
+    out_doc["apps"] = updated_apps
+    out = Path(json_out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(out_doc, indent=2) + "\n")
+    return out_doc
+
+
+def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
+    evidence = {} if evidence is None else evidence
     inspect_rc, inspect_env, inspect_err, inspect_to = run_cli(
         acos, ["inspect", str(apk), "--json"], env, min(timeout, 90))
     ok, code, message = env_status(inspect_env, inspect_to)
     if not ok:
+        record_envelope(evidence, inspect_env, code, message or inspect_err)
         result = classify(code, message, "unsupported")
         return result, code, one_line(message or inspect_err)
 
+    launch_start = time.perf_counter()
     rc, launch_env, launch_err, launch_to = run_cli(
         acos, ["launch", str(apk), "--engine", "art", "--keep", "--json"],
         env, timeout)
+    evidence["launch_wall_ms"] = int(round((time.perf_counter() - launch_start) * 1000))
+    artifacts_dir = None
     if isinstance(launch_env, dict):
         result = launch_env.get("result") or {}
-        if isinstance(result, dict) and result.get("daemon_pid"):
-            pids.add(int(result["daemon_pid"]))
+        if isinstance(result, dict):
+            artifacts_dir = result.get("artifacts_dir")
+            if result.get("daemon_pid"):
+                pids.add(int(result["daemon_pid"]))
+    evidence["first_frame_ms"] = first_frame_ms(launch_env)
+    if artifacts_dir:
+        evidence["artifacts_dir"] = str(artifacts_dir)
     ok, code, message = env_status(launch_env, launch_to)
     if not ok:
+        record_envelope(evidence, launch_env, code, message or launch_err)
         result = classify(code, message, "crash")
         try:
             run_cli(acos, ["session", "destroy", "--session", "s_cli", "--json"],
                     env, 60)
         except Exception:
             pass
+        collect_exit_evidence(evidence, launch_env, artifacts_dir, result=result)
         return result, code, one_line(message or launch_err)
 
     launch_placeholder = has_placeholder_frame(launch_env.get("result", launch_env))
+    final_result = None
     try:
         rc, obs_env, obs_err, obs_to = run_cli(
             acos, ["session", "observe", "--session", "s_cli", "--tree", "--full",
                    "--json"], env, min(timeout, 120))
         ok, code, message = env_status(obs_env, obs_to)
         if not ok:
-            result = classify(code, message, "degraded")
-            return result, code, one_line(message or obs_err)
+            record_envelope(evidence, obs_env, code, message or obs_err)
+            final_result = classify(code, message, "degraded")
+            return final_result, code, one_line(message or obs_err)
 
         placeholder = launch_placeholder or has_placeholder_frame(obs_env.get("result", obs_env))
         nodes = tree_nodes(obs_env)
         bad = initial_outcome(len(nodes), placeholder)
         if bad is not None:
+            final_result = bad[0]
             return bad
         targets = clickable_targets(nodes)
         taps = 0
@@ -925,8 +1554,9 @@ def run_app(acos, entry, apk, env, timeout, pids):
                        "--settle", "content", "--json"], env, min(timeout, 120))
             ok, code, message = env_status(tap_env, tap_to)
             if not ok:
-                result = "hang" if classify(code, message, "degraded") == "hang" else "degraded"
-                return result, code, one_line(message or tap_err)
+                record_envelope(evidence, tap_env, code, message or tap_err)
+                final_result = "hang" if classify(code, message, "degraded") == "hang" else "degraded"
+                return final_result, code, one_line(message or tap_err)
             taps += 1
             if taps == 2:
                 break
@@ -935,13 +1565,15 @@ def run_app(acos, entry, apk, env, timeout, pids):
                        "--json"], env, min(timeout, 120))
             ok, code, message = env_status(obs_env, obs_to)
             if not ok:
-                result = classify(code, message, "degraded")
-                return result, code, one_line(message or obs_err)
+                record_envelope(evidence, obs_env, code, message or obs_err)
+                final_result = classify(code, message, "degraded")
+                return final_result, code, one_line(message or obs_err)
             placeholder = placeholder or has_placeholder_frame(
                 obs_env.get("result", obs_env))
             nodes = tree_nodes(obs_env)
             bad = initial_outcome(len(nodes), placeholder)
             if bad is not None:
+                final_result = bad[0]
                 return bad
             targets = clickable_targets(nodes)
         if not placeholder:
@@ -953,6 +1585,8 @@ def run_app(acos, entry, apk, env, timeout, pids):
                 min(timeout, 120))
             ok, code, message = env_status(shot_env, shot_to)
             if not ok:
+                record_envelope(evidence, shot_env, code, message or shot_err)
+                final_result = "degraded"
                 return "degraded", classify(code, message, "degraded"), one_line(
                     message or shot_err)
             placeholder = placeholder or has_placeholder_frame(
@@ -960,33 +1594,74 @@ def run_app(acos, entry, apk, env, timeout, pids):
             shot_nodes = tree_nodes(shot_env)
             bad = initial_outcome(len(shot_nodes), placeholder)
             if bad is not None:
+                final_result = bad[0]
                 return bad
             bad = blank_webview_outcome(shot_nodes, shot_path)
             if bad is not None:
+                final_result = bad[0]
                 return bad
             nodes = shot_nodes
-        return final_outcome(len(nodes), placeholder, taps)
+        outcome = final_outcome(len(nodes), placeholder, taps)
+        final_result = outcome[0]
+        return outcome
     finally:
         try:
             run_cli(acos, ["session", "destroy", "--session", "s_cli", "--json"],
                     env, 60)
         except Exception:
             pass
+        collect_exit_evidence(evidence, launch_env, artifacts_dir, result=final_result)
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="ACOS real-app compatibility report")
-    parser.add_argument("--acos", help="acos binary path")
-    parser.add_argument("--manifest", default=str(HERE / "apps.tsv"))
-    parser.add_argument("--apk-dir", default=str(REPO / ".cache/compat-apks"))
-    parser.add_argument("--fetch", action="store_true")
-    parser.add_argument("--only", help="comma-separated name substrings")
-    parser.add_argument("--timeout", type=int, default=180)
-    parser.add_argument("--keep-scratch", action="store_true")
+    parser = argparse.ArgumentParser(
+        description="ACOS real-app compatibility runner and offline crash re-attributor",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Modes:\n"
+            "  Online run:  run-app-set.py [--acos PATH] [--manifest TSV] [--apk-dir DIR]\n"
+            "               [--fetch] [--controls] [--only SUBSTR,...] [--json-out FILE]\n"
+            "               [--timeout SEC] [--keep-scratch]\n"
+            "  Offline reclassify (no launch, no fetch):\n"
+            "               run-app-set.py --reclassify INPUT.json --evidence-root ROOT\n"
+            "               --json-out OUTPUT.json\n"
+        ),
+    )
+    parser.add_argument("--acos", help="acos binary path (default: ACOS_BIN or target/release/acos)")
+    parser.add_argument("--manifest", default=str(HERE / "apps.tsv"),
+                        help="TSV manifest of pinned apps (default: tools/compat/apps.tsv)")
+    parser.add_argument("--apk-dir", default=str(REPO / ".cache/compat-apks"),
+                        help="directory holding cached APKs (default: .cache/compat-apks)")
+    parser.add_argument("--fetch", action="store_true",
+                        help="download missing HTTP(S) APKs and verify sha256")
+    parser.add_argument("--controls", action="store_true",
+                        help="restrict manifest selection to the original 10 control SHA-256 hashes")
+    parser.add_argument("--only", help="comma-separated case-insensitive name substrings")
+    parser.add_argument("--json-out", help="write per-app measurements and attribution JSON")
+    parser.add_argument("--reclassify", metavar="INPUT",
+                        help="offline mode: recompute crash attribution from INPUT sweep JSON without launching or fetching")
+    parser.add_argument("--evidence-root", metavar="ROOT",
+                        help="root directory containing compat-run/132572/sessions/<id> for --reclassify")
+    parser.add_argument("--timeout", type=int, default=180,
+                        help="per-app launch timeout in seconds (default: 180)")
+    parser.add_argument("--keep-scratch", action="store_true",
+                        help="keep temporary runtime and artifact scratch directory after run")
     args = parser.parse_args(argv)
+
+    if args.reclassify:
+        if not args.evidence_root or not args.json_out:
+            parser.error("--reclassify requires both --evidence-root and --json-out")
+        try:
+            reclassify_sweep(args.reclassify, args.evidence_root, args.json_out)
+        except (OSError, ValueError) as exc:
+            print("compat: reclassify failed: %s" % exc, file=sys.stderr)
+            return 1
+        return 0
 
     acos = resolve_acos(args.acos)
     entries = read_manifest(args.manifest)
+    if args.controls:
+        entries = [e for e in entries if e["sha256"] in ORIGINAL_CONTROL_SHA256S]
     if args.only:
         needles = [n.strip().lower() for n in args.only.split(",") if n.strip()]
         entries = [e for e in entries if any(n in e["name"].lower() for n in needles)]
@@ -1004,6 +1679,7 @@ def main(argv=None):
     env.pop("ACOS_NO_DAEMON", None)
     pids = set()
     rows = []
+    records = []
     print("| App | Framework | Result | First failure code | Cause |")
     print("|---|---|---|---|---|")
     try:
@@ -1030,12 +1706,26 @@ def main(argv=None):
                 if got != entry["sha256"]:
                     rows.append((entry, "unsupported", "SHA256_MISMATCH",
                                  "manifest sha256 %s != %s" % (entry["sha256"][:12], got[:12])))
+                    records.append({
+                        "name": entry["name"], "framework": entry["framework"],
+                        "license": entry.get("license", ""), "sha256": entry["sha256"],
+                        "result": "unsupported", "code": "SHA256_MISMATCH",
+                        "cause": "manifest sha256 %s != %s" % (entry["sha256"][:12], got[:12]),
+                    })
                     continue
+            evidence = {}
             try:
-                result, code, cause = run_app(acos, entry, apk, env, args.timeout, pids)
+                result, code, cause = run_app(acos, entry, apk, env, args.timeout, pids, evidence)
             except Exception as exc:
                 result, code, cause = "crash", "HARNESS_ERROR", one_line("%s: %s" % (type(exc).__name__, exc))
             rows.append((entry, result, code, cause))
+            record = {
+                "name": entry["name"], "framework": entry["framework"],
+                "license": entry.get("license", ""), "sha256": entry["sha256"],
+                "result": result, "code": code or None, "cause": one_line(cause),
+            }
+            record.update(evidence)
+            records.append(record)
             print("| %s | %s | %s | %s | %s |" % (
                 entry["name"].replace("|", "/"), entry["framework"].replace("|", "/"),
                 result, code or "-", one_line(cause)),
@@ -1044,6 +1734,10 @@ def main(argv=None):
         stop_daemon(pids, runtime)
         if not args.keep_scratch:
             shutil.rmtree(scratch, ignore_errors=True)
+    if args.json_out:
+        out = Path(args.json_out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps({"apps": records}, indent=2) + "\n")
     return 0
 
 
