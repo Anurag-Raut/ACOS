@@ -208,6 +208,14 @@ impl ServiceObject for ThermalService {
 pub struct ShortcutState {
     /// `(package, shortcut id)` pairs the app set.
     pub shortcuts: Vec<(String, String)>,
+    /// `(package, shortcut id)` pairs representing immutable manifest shortcuts.
+    pub immutable_shortcuts: Vec<(String, String)>,
+}
+
+fn remove_shortcuts(state: &mut ShortcutState, package: &str, ids: &[String]) {
+    state
+        .shortcuts
+        .retain(|(pkg, id)| pkg != package || !ids.iter().any(|wanted| wanted == id));
 }
 
 impl ShortcutState {
@@ -228,6 +236,129 @@ impl ShortcutService {
     #[must_use]
     pub fn new(state: std::sync::Arc<std::sync::Mutex<ShortcutState>>) -> Self {
         Self { state }
+    }
+
+    /// Validate and execute `IShortcutService.disableShortcuts` (code 8).
+    ///
+    /// Matches AOSP `ShortcutService.disableShortcuts` (lines 2385-2425) for
+    /// unpinned dynamic shortcuts: validates package, user 0, non-null ID
+    /// list, optional `disabledMessage` and resource ID, non-empty IDs, and
+    /// immutable manifest IDs before removing matching entries for `package`.
+    /// Leaves state untouched if any check fails.
+    fn disable_shortcuts(
+        &mut self,
+        interface: &str,
+        method: &MethodInfo,
+        args: &[Value],
+    ) -> Result<()> {
+        let bad_request = |detail: String| ServiceError::BadRequest {
+            interface: interface.to_string(),
+            method: method.name.clone(),
+            detail,
+        };
+        let package = match args.first() {
+            Some(Value::Str(Some(pkg))) if !pkg.is_empty() => pkg.clone(),
+            Some(Value::Str(_)) => {
+                return Err(ServiceError::android(
+                    crate::exception::EX_ILLEGAL_ARGUMENT,
+                    "packageName must not be empty",
+                ));
+            }
+            _ => return Err(bad_request("arg 0 (packageName) must be a string".into())),
+        };
+        let user_id = match args.get(4) {
+            Some(Value::Int(user_id)) => *user_id,
+            _ => return Err(bad_request("arg 4 (userId) must be an int".into())),
+        };
+        let caller_uid = acos_parcel::calling_uid();
+        if user_id != crate::declared::USER_SYSTEM
+            || caller_uid / 100_000 != crate::declared::USER_SYSTEM as u32
+        {
+            return Err(ServiceError::android(
+                crate::exception::EX_SECURITY,
+                format!("Invalid user-ID {user_id}"),
+            ));
+        }
+        let raw_ids = match args.get(1) {
+            Some(Value::StringList(Some(list))) => list,
+            Some(Value::StringList(None)) => {
+                return Err(ServiceError::android(
+                    crate::exception::EX_NULL_POINTER,
+                    "shortcutIds must be provided",
+                ));
+            }
+            _ => {
+                return Err(bad_request(
+                    "arg 1 (shortcutIds) must be a string list".into(),
+                ));
+            }
+        };
+        match args.get(2) {
+            Some(Value::Cond { present: false, .. }) => {}
+            Some(Value::Cond {
+                present: true,
+                values,
+            }) => match values.first() {
+                Some(Value::Cond {
+                    present: true,
+                    values: inner,
+                }) if matches!(inner.first(), Some(Value::Str8(_))) => {}
+                Some(Value::Cond { present: false, .. }) => {
+                    return Err(ServiceError::UnsupportedAndroidApi {
+                        interface: interface.to_string(),
+                        code: method.code,
+                        method: "disableShortcuts(Spanned disabledMessage)".to_string(),
+                    });
+                }
+                _ => {
+                    return Err(bad_request(
+                        "arg 2 (disabledMessage) malformed CharSequence".into(),
+                    ));
+                }
+            },
+            _ => {
+                return Err(bad_request(
+                    "arg 2 (disabledMessage) must be a nullable CharSequence".into(),
+                ));
+            }
+        }
+        if !matches!(args.get(3), Some(Value::Int(_))) {
+            return Err(bad_request(
+                "arg 3 (disabledMessageResId) must be an int".into(),
+            ));
+        }
+
+        let mut ids = Vec::with_capacity(raw_ids.len());
+        for item in raw_ids {
+            match item {
+                Some(id) if !id.is_empty() => ids.push(id.clone()),
+                _ => {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        "shortcut ID must not be empty",
+                    ));
+                }
+            }
+        }
+        if ids.is_empty() {
+            return Ok(());
+        }
+
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for id in &ids {
+            if st
+                .immutable_shortcuts
+                .iter()
+                .any(|(pkg, imm_id)| pkg == &package && imm_id == id)
+            {
+                return Err(ServiceError::android(
+                    crate::exception::EX_ILLEGAL_ARGUMENT,
+                    format!("Manifest shortcut ID={id} may not be manipulated via APIs"),
+                ));
+            }
+        }
+        remove_shortcuts(&mut st, &package, &ids);
+        Ok(())
     }
 }
 
@@ -293,11 +424,13 @@ impl ServiceObject for ShortcutService {
                                 _ => None,
                             })
                             .unwrap_or_default();
-                        st.shortcuts.retain(|(pkg, id)| {
-                            pkg != &package || !ids.iter().any(|wanted| wanted == id)
-                        });
+                        remove_shortcuts(&mut st, &package, &ids);
                     }
                 }
+                Vec::new()
+            }
+            "disableShortcuts" => {
+                self.disable_shortcuts(interface, method, args)?;
                 Vec::new()
             }
             "reportShortcutUsed" | "resetThrottling" | "onApplicationActive" | "applyRestore" => {
@@ -305,7 +438,7 @@ impl ServiceObject for ShortcutService {
             }
             // Pinning needs a launcher UI; the platform reports false for a
             // device without a pinning-capable launcher.
-            "requestPinShortcut" | "createShortcutResultIntent" | "disableShortcuts" => {
+            "requestPinShortcut" | "createShortcutResultIntent" => {
                 return Err(unsupported(interface, method))
             }
             _ => return Err(unsupported(interface, method)),

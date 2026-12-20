@@ -1935,3 +1935,61 @@ Visual frame check (`live-frames/acos-c1-layer3-frame-76-g76-c3.png`, 1080×2400
 - Metrics impact (send candidate SHA to M): Twire peak RSS rose `+1 MiB` vs pre-fix (`91 -> 92 MiB`, `+4 MiB` vs `132572`), guest `wall_ms` rose `+10 ms` (`2446 -> 2456 ms`), and `launch_wall_ms` / `first_frame_ms` dropped `929 ms` / `925 ms` (fewer logcat warnings / layout churn, single sample — M should measure under isolation).
 - Note on `cb=` count: initializing `windowConfiguration` bounds eliminated the spurious `onConfigurationChanged` (`cb=1`) on initial `relayoutWindow`, so `scenarios/initial-display-bounds.yaml` asserts `cb=0` initially and `cb=1` after rotation.
 - Disposable `.cache/target` deleted after collecting evidence; raw artifacts stay local and out of Git.
+
+## D · Disable dynamic shortcuts
+
+- **Branch:** `v0100/finish-d`
+- **Base SHA:** `53772c2b9a87afd9082d1353df8cfd21ec2747fe` (`origin/release/0.10.0`)
+- **Changed files:**
+  - `crates/acos-services/src/extras.rs`
+  - `crates/acos-services/tests/disable_dynamic_shortcuts.rs`
+  - `results/handoff/V0100/REPORT.md`
+
+### Root Cause and Fix
+
+`ShortcutService::call` rejected `IShortcutService.disableShortcuts` (code 8) with `UNSUPPORTED_ANDROID_API`, which crashed Mastodon 2.13.8 during `MastodonApp.onCreate` / `AccountSessionManager.<clinit>`.
+
+- Added `ShortcutState::immutable_shortcuts` (`Vec<(String, String)>`, default empty) so immutable manifest shortcut IDs can be seeded and rejected honestly.
+- Extracted `remove_shortcuts` to reuse the existing package-scoped `retain` removal logic between `disableShortcuts` and the existing `removeDynamicShortcuts` / `removeLongLivedShortcuts` / `enableShortcuts` arm.
+- Implemented `ShortcutService::disable_shortcuts` matching AOSP `ShortcutService.java:2385-2425`:
+  - Rejects empty/null `packageName` with `EX_ILLEGAL_ARGUMENT` (`IllegalArgumentException`) and malformed/missing `packageName` with `BadRequest`.
+  - Rejects non-system `userId` (`!= 0`) or foreign-user `calling_uid` (`uid / 100_000 != 0`) with `EX_SECURITY`.
+  - Rejects null `shortcutIds` list with `EX_NULL_POINTER` (`NullPointerException`), missing/malformed `shortcutIds` arg with `BadRequest`, and empty string or null elements inside the list with `EX_ILLEGAL_ARGUMENT`.
+  - Validates optional `disabledMessage` (`Cond(I32, [Cond(I32, [Str8])])`; rejects `Spanned` with `UNSUPPORTED_ANDROID_API` and malformed shapes with `BadRequest`) and `disabledMessageResId` (`Int`).
+  - Checks all IDs against `immutable_shortcuts` for `package` and rejects matches with `EX_ILLEGAL_ARGUMENT` (`"Manifest shortcut ID=<id> may not be manipulated via APIs"`).
+  - Validates every ID before mutating `shortcuts` so state is completely preserved on any rejection.
+  - Leaves `requestPinShortcut` (code 6) and `createShortcutResultIntent` (code 7) returning `UNSUPPORTED_ANDROID_API`.
+- Added wire and state tests in `crates/acos-services/tests/disable_dynamic_shortcuts.rs` covering standard-host wire dispatch, empty/unknown IDs, repeated disable, existing dynamic removal, foreign publisher isolation, immutable manifest ID rejection with state preservation, separate tests for empty string vs null element vs null list vs missing arg, bad package/user/foreign UID/`Spanned`/truncated parcel rejections, and unsupported pin/result-intent checks.
+
+### Checks and Counts
+
+| Check | Result |
+|---|---|
+| Pre-fix `cargo test -p acos-services --test disable_dynamic_shortcuts` | `1 passed; 1 failed` — `disable_shortcuts_removes_only_matching_dynamic_entry_for_caller` failed with `UnsupportedAndroidApi { interface: "android.content.pm.IShortcutService", code: 8, method: "disableShortcuts" }` |
+| `cargo test -p acos-services --lib` | `482 passed; 0 failed; 0 ignored` (initial run had 3 failures solely from missing `fixtures/build` APKs; symlinked read-only shared `fixtures/build` and reran cleanly) |
+| `cargo test -p acos-services --test disable_dynamic_shortcuts` | `7 passed; 0 failed; 0 ignored` |
+| `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` | Exit 0 (`1m 07s`) |
+| `python3 tools/compat/run-app-set.py ... --only "Mastodon"` + pinned `jq -e` assertions (hash `93871723fd37caa2fc563962e45659bc5cd012da556e0e6224ff63f94b0f9ce3`, regex `IShortcutService code 8\b`, code `IShortcutService:8`) | Exit 0; `1` app matched name and SHA-256; zero `IShortcutService:8` / `IShortcutService code 8` matches in `sweep.json`, `session-exit.json`, or `logcat.txt` |
+| `tools/verify/check-layout.sh` | `check-layout: ok` |
+| `git diff --check` | Exit 0 |
+
+### Before / After Mastodon 2.13.8 Replay Evidence
+
+| Metric | Original sweep (`compat-run/132572`) | Post-fix (`compat-run/341814`) |
+|---|---|---|
+| `result` | `crash` | `works` |
+| `cause` | `UnsupportedOperationException: unsupported Android API: android.content.pm.IShortcutService code 8 (disableShortcuts)` | `launched, tree 5 nodes, 2 tap(s) OK` |
+| `outcome` / `guest_exit` | `crash` / `1` | `ok` / `0` |
+| `activity_resumed` | `false` | `true` |
+| `wall_ms` | `151 ms` (crashed in `onCreate`) | `2169 ms` (full launch + 2 taps) |
+| `launch_wall_ms` / `first_frame_ms` | — | `4304 ms` / `4119 ms` |
+| `peak_rss_mib` | — (51 MiB cgroup peak at crash) | `91 MiB` |
+| Rendered UI (`tree/1.json`) | none | `Join mastodon.social`, `Pick another server`, `OR`, `Learn more`, `Log in` |
+
+### Limitations, Unresolved Items, and Metrics Impact
+
+- Publisher UID-to-package verification (`verifyCaller` check that `packageName` belongs to `calling_uid`) is not wired because `ShortcutService` has no `PmsState` handle and this slice is scoped to `extras.rs`; entries and immutability checks are scoped by `packageName`, and `userId != 0` or `calling_uid / 100_000 != 0` are rejected with `EX_SECURITY`.
+- `Spanned` `disabledMessage` payloads are rejected with `UNSUPPORTED_ANDROID_API` on direct calls (the generated `acos-aidl` layout models only plain non-`Spanned` `CharSequence`).
+- Observed non-fatal downstream API warning in Mastodon 2.13.8 `unsupported.jsonl`: `android.app.IActivityClientController` code 10 (`reportSizeConfigurations`), `SERVICE_BAD_REQUEST` (`arg 1 (TypedObject(android.window.SizeConfigurationBuckets, nullable=true)): parcel underflow: need 4 byte(s) at 132, have 0`). Out of slice D scope.
+- Metrics impact: mutation-only change (one extra empty `Vec` on `ShortcutState`, no background work or new allocations on the steady path). Mastodon now completes full launch (`91 MiB` peak RSS, `4304 ms` launch wall, `4119 ms` first frame, `2169 ms` guest wall).
+- Disposable `.cache/target` deleted after collecting evidence; raw artifacts stay local and out of Git.
