@@ -1273,7 +1273,12 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              `modules_summary` (use `acos_services` for the full 28-module catalog): a refused or \
              unknown op is a structured error, never a silent success. `intents` is a core service \
              and answers without attaching. A detached scripted module says so (`attach` it \
-             first with `acos_services`). METRO5: `module: react_native` \
+             first with `acos_services`). The `core` module exposes the clipboard controls \
+             `clipboard_set` (`{text|uri|html, label?}` — also accepts `text` with `html`), \
+             `clipboard_get` (stored clip facts: label, MIME types, text, html, uri, source) and \
+             `clipboard_clear`; they use the real in-memory `IClipboard` store and deliver \
+             `IOnPrimaryClipChangedListener.onPrimaryClipChanged()` to registered apps. \
+             METRO5: `module: react_native` \
              is the session's React Native dev-loop control (no attach): `op: reload` broadcasts \
              `<package>.RELOAD_APP_ACTION` (zero receivers is `UNSUPPORTED_RN`), `op: dev_menu` \
              sends `KEYCODE_MENU` (the dev menu without a shake); `args: {metro_port}` also sends \

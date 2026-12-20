@@ -77,6 +77,15 @@ fn set_then_get_replays_the_framework_bytes_verbatim() {
         state.lock().unwrap().has_clipboard_text(),
         "the text is read from the clip, not guessed"
     );
+    {
+        let state = state.lock().unwrap();
+        let facts = state.description().expect("facts");
+        assert_eq!(facts.label, "");
+        assert_eq!(facts.mime_types, vec!["text/plain".to_string()]);
+        assert_eq!(facts.text.as_deref(), Some("Shared from ACOS"));
+        assert_eq!(facts.html, None);
+        assert_eq!(facts.uri, None);
+    }
 
     let mut reply = Parcel::new();
     assert!(service
@@ -190,7 +199,14 @@ fn a_uri_item_is_stored_and_an_icon_is_refused_by_name() {
     service
         .raw_transact(DESCRIPTOR, code("setPrimaryClip"), &mut request_set(&clip), &mut reply)
         .unwrap();
-    assert!(state.lock().unwrap().description().unwrap().has_uri);
+    {
+        let state = state.lock().unwrap();
+        let facts = state.description().expect("facts");
+        assert!(facts.has_uri);
+        assert_eq!(facts.uri.as_deref(), Some(uri));
+        assert_eq!(facts.text.as_deref(), Some("Shared from ACOS"));
+        assert_eq!(facts.html, None);
+    }
 
     // An icon Bitmap is a named refusal, not a misread.
     let mut with_icon = hex_bytes(REAL_CLIP_DATA);
@@ -201,4 +217,73 @@ fn a_uri_item_is_stored_and_an_icon_is_refused_by_name() {
         .raw_transact(DESCRIPTOR, code("setPrimaryClip"), &mut request_set(&with_icon), &mut reply)
         .expect_err("an icon is not modelled");
     assert!(matches!(error, acos_services::ServiceError::UnsupportedParcelable { .. }));
+}
+
+#[test]
+fn the_clip_writer_matches_the_framework_text_layout() {
+    let mut parcel = Parcel::new();
+    acos_services::parcelable::write_clip_data(
+        &mut parcel,
+        None,
+        "text/plain",
+        Some("Shared from ACOS"),
+        None,
+        None,
+    )
+    .expect("write clip");
+    assert_eq!(parcel.marshall(), hex_bytes(REAL_CLIP_DATA));
+}
+
+#[test]
+fn the_clip_writer_round_trips_html_and_uri_shapes() {
+    let mut parcel = Parcel::new();
+    acos_services::parcelable::write_clip_data(
+        &mut parcel,
+        Some("site"),
+        "text/html",
+        Some("plain fallback"),
+        Some("<b>bold</b>"),
+        None,
+    )
+    .expect("write html clip");
+    let bytes = parcel.marshall();
+    let mut decoded = Parcel::new();
+    decoded.unmarshall(&bytes);
+    let shape = acos_services::parcelable::read_clip_shape(&mut decoded).expect("decode");
+    assert_eq!(decoded.data_position(), bytes.len());
+    assert_eq!(shape.label, "site");
+    assert_eq!(shape.mime_types, vec!["text/html".to_string()]);
+    assert_eq!(shape.item_count, 1);
+    assert_eq!(shape.text.as_deref(), Some("plain fallback"));
+    assert_eq!(shape.html.as_deref(), Some("<b>bold</b>"));
+    assert_eq!(shape.uri, None);
+    assert!(shape.has_text);
+    assert!(!shape.has_uri);
+    assert!(!shape.has_intent);
+    assert!(shape.description_len > 0 && shape.description_len < bytes.len());
+
+    let mut parcel = Parcel::new();
+    acos_services::parcelable::write_clip_data(
+        &mut parcel,
+        None,
+        "text/uri-list",
+        None,
+        None,
+        Some("content://dev.acos.test/file"),
+    )
+    .expect("write uri clip");
+    let bytes = parcel.marshall();
+    let mut decoded = Parcel::new();
+    decoded.unmarshall(&bytes);
+    let shape = acos_services::parcelable::read_clip_shape(&mut decoded).expect("decode");
+    assert_eq!(decoded.data_position(), bytes.len());
+    assert_eq!(shape.label, "");
+    assert_eq!(shape.mime_types, vec!["text/uri-list".to_string()]);
+    assert_eq!(shape.item_count, 1);
+    assert_eq!(shape.text, None);
+    assert_eq!(shape.html, None);
+    assert_eq!(shape.uri.as_deref(), Some("content://dev.acos.test/file"));
+    assert!(!shape.has_text);
+    assert!(shape.has_uri);
+    assert!(!shape.has_intent);
 }

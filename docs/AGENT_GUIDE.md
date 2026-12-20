@@ -1311,6 +1311,27 @@ session's artifacts (`<artifacts>/screenshots/`), so it is reachable from any cw
 On a placeholder frame (window exists, app content never mounted) the answer is
 `NO_FRESH_FRAME`, never a splash PNG presented as the app.
 
+### Clipboard (`core` controls)
+
+`core` owns `IClipboard` (`crates/acos-services/src/clipboard.rs`). An app's
+copy and paste use the framework's own `ClipData` bytes, and the agent controls
+read and write the same store through `acos_service_ctl` or scenario
+`service_ctl`:
+
+| op | args | effect |
+|---|---|---|
+| `clipboard_set` | `{text}` or `{uri}` or `{html}` (`html` may also take `text`); optional `label` | store one clip with MIME type `text/plain`, `text/uri-list` or `text/html`; `set: true` and `listeners_notified` are returned |
+| `clipboard_get` | none | read the stored clip: `present`, `label`, `mime_types`, `item_count`, `has_text`/`has_uri`/`has_intent`, `text`, `html`, `uri`, `source` (null when absent) |
+| `clipboard_clear` | none | clear the clip; returns `present: false`, `cleared`, `listeners_notified`; listeners are told only when a clip was present |
+
+The module reply `value` carries the result. Agent-set clips have source
+`dev.acos.agent`. `clipboard_set` refuses missing or empty content, non-string
+values, unknown fields, and `uri` mixed with `text` or `html`
+(`SERVICE_MODULE_REJECTED`). Registered `IOnPrimaryClipChangedListener`s get
+real oneway `onPrimaryClipChanged()` binder callbacks after a set, or after a
+clear that removed a clip. Scenario: `scenarios/clipboard-controls.yaml`;
+negative twin: `scenarios/negative/clipboard-controls-wrong.yaml`.
+
 ### Accessibility services and overlays (`accessibility`)
 
 The `accessibility` module is `off` by default and costs nothing then: the app's

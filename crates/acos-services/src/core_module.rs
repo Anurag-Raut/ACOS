@@ -102,12 +102,28 @@ impl CoreModule {
     }
 }
 
-/// `core` accepts no control ops: it is the implementation, and a control that
-/// changed AMS/PMS behaviour behind the agent's back would be a fake session.
-const CONTROLS: [ControlOp; 1] = [ControlOp {
-    name: "started_services",
-    args: "none (read-only): started/foreground services, start ids, onStartCommand results and events",
-}];
+/// The `core` module's clipboard controls: `clipboard_set` applies a clip the
+/// agent supplies, `clipboard_get` reports the stored clip, and `clipboard_clear`
+/// removes it. Listener deliveries are queued on the host for the peer thread
+/// to flush to the guest.
+const CONTROLS: [ControlOp; 4] = [
+    ControlOp {
+        name: "started_services",
+        args: "none (read-only): started/foreground services, start ids, onStartCommand results and events",
+    },
+    ControlOp {
+        name: "clipboard_set",
+        args: "{text | uri | html, label?} — set the primary clip and notify primary-clip-changed listeners",
+    },
+    ControlOp {
+        name: "clipboard_get",
+        args: "none (read-only): stored clip label, MIME types, text, html, uri and source",
+    },
+    ControlOp {
+        name: "clipboard_clear",
+        args: "none: clear the primary clip and notify listeners when a clip was present",
+    },
+];
 
 /// Service names `core` **publishes** but does not claim in its manifest, because
 /// the behaviour behind them belongs to a module.
@@ -177,18 +193,21 @@ impl Module for CoreModule {
         self.handles.take()
     }
 
-    fn control(&mut self, host: &mut ServiceHost, op: &str, _args: &Value) -> Result<Value> {
-        if op == "started_services" {
-            return Ok(host
+    fn control(&mut self, host: &mut ServiceHost, op: &str, args: &Value) -> Result<Value> {
+        match op {
+            "started_services" => Ok(host
                 .started_services_status()
-                .unwrap_or_else(|| serde_json::json!({"components": [], "events": []})));
+                .unwrap_or_else(|| serde_json::json!({"components": [], "events": []}))),
+            "clipboard_set" | "clipboard_get" | "clipboard_clear" => {
+                crate::clipboard::control(host, op, args)
+            }
+            other => Err(ServiceError::ModuleRejected {
+                module: "core",
+                detail: format!(
+                    "core has no control op {other:?}; its operations are started_services, clipboard_set, clipboard_get and clipboard_clear"
+                ),
+            }),
         }
-        Err(ServiceError::ModuleRejected {
-            module: "core",
-            detail: format!(
-                "core has no scriptable control operations (asked for {op:?}); it is the real implementation, not a stand-in; its one read is `started_services`"
-            ),
-        })
     }
 
     fn report(&self) -> ModuleReport {

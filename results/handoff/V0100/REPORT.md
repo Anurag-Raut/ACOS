@@ -1095,3 +1095,63 @@ Selected real-ART scenarios (`fidelity=art-reference`):
 - The probe depends on the external `speed.cloudflare.com` endpoints; the scenario declares `needs_env: [pasta]` and uses generous timeouts.
 - `cargo fmt` was not run per worktree rules.
 - Building fixtures wrote only gitignored `fixtures/build/` output; no binaries or run output are committed.
+
+## EMU-B · `v0100/emu-clipboard`
+
+### Summary
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/emu-clipboard` from `origin/release/0.10.0` (`629501fab`) |
+| Rust tests | services `478 lib + 7 clipboard_wire + 5 clipboard_controls + 42 module_kit + 2 modules_doc passed`; MCP `1 docs + 14 guide + 4 documentation_args passed`; 0 failed |
+| New test functions | 7 (`the_clip_writer_matches_the_framework_text_layout`, `the_clip_writer_round_trips_html_and_uri_shapes`, and 5 `clipboard_controls_*` tests); existing clipboard wire tests extended for `text`/`html`/`uri` facts |
+| Scenarios | Final release pair `total=2 passed=1 pinned_failed=1 failed=0 skipped=0 false_pass=0 expectation_mismatch=0`; positive `PASS`, negative `FAIL(pinned)` / `ASSERTION_FAILED` |
+| Docs and layout | `docs/MODULES.md` regenerated; `docs/MCP.md` regenerated unchanged; `docs/AGENT_GUIDE.md` and `docs/explorer/explorer.html` updated; `check-layout: ok`; `git diff --check` clean |
+
+### Changes
+
+- `crates/acos-services/src/parcelable.rs`: Added `ClipShape` fields `text`, `html`, `uri` and captured them while decoding the first clip item. Added `write_clip_data` to emit the API 34 one-item `ClipData.writeToParcel` layout for text, HTML, and URI clips.
+- `crates/acos-services/src/clipboard.rs`: Added `ClipFacts` `text`/`html`/`uri`, `AGENT_SOURCE` (`dev.acos.agent`), `primary_clip_changed_delivery`, argument validation, agent clip encoding with parse-back verification, `clipboard_set`/`clipboard_get`/`clipboard_clear` handlers, and `primary_clip_changed_delivery` deliveries queued on the host. Agent clips use the writer; app clips remain stored verbatim.
+- `crates/acos-services/src/core_module.rs`: Added `clipboard_set`, `clipboard_get`, and `clipboard_clear` to `core` controls and routed them to the clipboard handler. No new module, process, or MCP tool was added.
+- `crates/acos-services/tests/clipboard_wire.rs`: Added two writer tests and extended fact assertions for `text`, `html`, and `uri`.
+- `crates/acos-services/tests/clipboard_controls.rs`: Added five integration tests covering set/get/listener delivery, text/HTML/URI encoding, argument rejection, clear notification rules, and reading an app-set clip.
+- `crates/acos-mcp/src/descriptors.rs`, `crates/acos-mcp/src/help.rs`, `docs/AGENT_GUIDE.md`: Documented the `core` clipboard controls and reply fields.
+- `docs/MODULES.md`, `docs/MCP.md`, `docs/explorer/explorer.html`: Regenerated module and tool docs; added clipboard control concept, source reference, and glossary term.
+- `scenarios/clipboard-controls.yaml`, `scenarios/negative/clipboard-controls-wrong.yaml`: Added the positive real-ART scenario and its pinned negative twin using the existing `clip-probe` fixture.
+
+### Tests Added
+
+- `crates/acos-services/tests/clipboard_wire.rs`: `the_clip_writer_matches_the_framework_text_layout` and `the_clip_writer_round_trips_html_and_uri_shapes` verify exact text bytes against the framework layout and parse-back for HTML/URI shapes.
+- `crates/acos-services/tests/clipboard_controls.rs`: `clipboard_controls_set_get_and_notify_listeners`, `clipboard_controls_set_encodes_text_html_and_uri`, `clipboard_controls_reject_invalid_arguments`, `clipboard_controls_clear_notifies_only_when_a_clip_existed`, and `clipboard_get_reports_the_clip_an_app_put_in_the_store`.
+- Scenarios: one positive (`scenarios/clipboard-controls.yaml`) and one pinned negative (`scenarios/negative/clipboard-controls-wrong.yaml`).
+
+### Verification
+
+| Command | Result |
+|---|---|
+| `cargo test -p acos-services --lib` | `478 passed; 0 failed; 0 ignored` |
+| `cargo test -p acos-services --test clipboard_wire --test clipboard_controls --test modules_doc --test module_kit` | `7 + 5 + 2 + 42 passed; 0 failed; 0 ignored` |
+| `ACOS_BIN=<abs>/.cache/target/release/acos cargo test -p acos-mcp --test docs --test guide --test documentation_args` | `1 + 14 + 4 passed; 0 failed; 0 ignored` |
+| `cargo build --release -p acos-cli -p acos-mcp -p acos-art` | Release build succeeded |
+| `ACOS_BUILD_ONLY=clip-probe tools/build/build-apps.sh` | Built `fixtures/build/apps/clip-probe.apk` |
+| `tools/art-runtime/run-exclusive.sh --task emu-clipboard -- tools/verify/workability.sh --tier 2 --profile release --no-build --only clipboard-controls` | `total=2 passed=1 pinned_failed=1 failed=0 skipped=0 unsupported=0 quarantined=0 false_pass=0 expectation_mismatch=0`; report `.cache/verify/workability-20261220T053101Z.json` |
+| `tools/verify/check-layout.sh` and `git diff --check` | `check-layout: ok`; clean |
+
+Selected real-ART scenarios (`fidelity=art-reference`):
+
+| Scenario | Expected | Result |
+|---|---|---|
+| `scenarios/clipboard-controls.yaml` | `pass` | `PASS`: agent `clipboard_set` text reached the app listener (`CLIPCHANGED n=1`) and Paste; app `Copy` (`proof-one`, label `acos`) was read by `clipboard_get`; HTML+text set reached listener (`n=3`) and Paste; `clipboard_clear` fired the listener (`n=4`, `none`) and `clipboard_get` returned empty; ordered `clipprobe` logs matched |
+| `scenarios/negative/clipboard-controls-wrong.yaml` | `fail` (`ASSERTION_FAILED`) | `FAIL(pinned)`: expected status text containing `PASTED items=1 text=not-from-agent`, got `PASTED items=1 text=from-agent` |
+
+### Metric Note
+
+- Default sessions pay no new process, no at-launch work, and no new allocation. `core` attach already creates the shared clipboard state through `clipboard::shared()`; the new control handlers run only when an agent explicitly calls a `core` clipboard op. Decoding `ClipShape` now keeps the existing `text`/`html`/`uri` strings when a clip is read, without extra work for sessions that never touch the clipboard.
+
+### Skipped / Notes
+
+- No new MCP tool or CLI subcommand was added: controls use existing `acos_service_ctl`, `acos session ctl`, and scenario `service_ctl`.
+- `docs/MCP.md` was regenerated and had no diff because no tool was added.
+- The existing `clip-probe` fixture was reused unchanged; no new fixture app was needed.
+- `cargo fmt` was not run per worktree rules.
+- Building fixtures wrote only gitignored `fixtures/build/` output; no binaries or run output are committed.

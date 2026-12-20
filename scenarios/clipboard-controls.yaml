@@ -1,0 +1,183 @@
+# EMU-B: agent clipboard controls on real ART (`core` module).
+#
+# The agent sets the primary clip through `core` controls, the app's registered
+# `OnPrimaryClipChangedListener` is called and Paste reads the agent's text.
+# Then the app copies its own text and the agent reads it back with
+# `clipboard_get`. An HTML+text clip and `clipboard_clear` follow, each firing
+# the listener like AOSP's `setPrimaryClip`/`clearPrimaryClip`.
+version: 1
+name: clipboard-controls
+description: >-
+  `core` clipboard controls on ART: agent `clipboard_set` reaches the app through
+  `ClipboardManager` and its primary-clip-changed listener, app copy is read by
+  `clipboard_get`, and `clipboard_clear` fires the listener and empties the clip.
+app: fixtures/build/apps/clip-probe.apk
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: core
+    profile: real
+expectation: pass
+budgets:
+  memory_mib: 512
+  wall_ms: 240000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.clipprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "READY clipboard=present"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Listen"}}
+  - wait_for:
+      selector: {text: {contains: "LISTENER registered"}}
+      timeout_ms: 20000
+  - service_ctl:
+      module: core
+      op: clipboard_set
+      args: {text: "from-agent", label: "agent"}
+      expect:
+        ok: true
+        cmd: services
+        id: core
+        op: clipboard_set
+        value:
+          present: true
+          set: true
+          label: agent
+          mime_types: [text/plain]
+          item_count: 1
+          has_text: true
+          has_uri: false
+          has_intent: false
+          text: from-agent
+          html: null
+          uri: null
+          source: dev.acos.agent
+          listeners_notified: 1
+  - wait_for:
+      selector: {text: {contains: "CLIPCHANGED n=1 text=from-agent"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Paste"}}
+  - wait_for:
+      selector: {text: {contains: "PASTED items=1 text=from-agent"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Copy"}}
+  - wait_for:
+      selector: {text: {contains: "COPY ok text=proof-one hasPrimaryClip=true"}}
+      timeout_ms: 20000
+  - wait_for:
+      selector: {text: {contains: "CLIPCHANGED n=2 text=proof-one"}}
+      timeout_ms: 20000
+  - service_ctl:
+      module: core
+      op: clipboard_get
+      expect:
+        ok: true
+        id: core
+        op: clipboard_get
+        value:
+          present: true
+          label: acos
+          mime_types: [text/plain]
+          item_count: 1
+          has_text: true
+          has_uri: false
+          has_intent: false
+          text: proof-one
+          html: null
+          uri: null
+          source: dev.acos.fixtures.clipprobe
+  - service_ctl:
+      module: core
+      op: clipboard_set
+      args: {html: "<b>rich</b>", text: rich, label: site}
+      expect:
+        id: core
+        op: clipboard_set
+        value:
+          present: true
+          set: true
+          label: site
+          mime_types: [text/html]
+          item_count: 1
+          has_text: true
+          has_uri: false
+          has_intent: false
+          text: rich
+          html: "<b>rich</b>"
+          uri: null
+          source: dev.acos.agent
+          listeners_notified: 1
+  - wait_for:
+      selector: {text: {contains: "CLIPCHANGED n=3 text=rich"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Paste"}}
+  - wait_for:
+      selector: {text: {contains: "PASTED items=1 text=rich"}}
+      timeout_ms: 20000
+  - service_ctl:
+      module: core
+      op: clipboard_clear
+      expect:
+        id: core
+        op: clipboard_clear
+        value:
+          present: false
+          cleared: true
+          listeners_notified: 1
+  - wait_for:
+      selector: {text: {contains: "CLIPCHANGED n=4 text=none"}}
+      timeout_ms: 20000
+  - service_ctl:
+      module: core
+      op: clipboard_get
+      expect:
+        id: core
+        op: clipboard_get
+        value:
+          present: false
+          label: null
+          mime_types: []
+          item_count: 0
+          has_text: false
+          has_uri: false
+          has_intent: false
+          text: null
+          html: null
+          uri: null
+          source: null
+  - tap:
+      selector: {text: {exact: "Query"}}
+  - wait_for:
+      selector: {text: {contains: "QUERY hasPrimaryClip=false"}}
+      timeout_ms: 20000
+  - assert_log:
+      tag: clipprobe
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - "READY clipboard=present"
+        - "LISTENER registered"
+        - "CLIPCHANGED n=1 text=from-agent"
+        - "PASTED items=1 text=from-agent"
+        - "COPY ok text=proof-one hasPrimaryClip=true"
+        - "CLIPCHANGED n=2 text=proof-one"
+        - "CLIPCHANGED n=3 text=rich"
+        - "PASTED items=1 text=rich"
+        - "CLIPCHANGED n=4 text=none"
+        - "QUERY hasPrimaryClip=false"
+  - assert_no_crash: {}
