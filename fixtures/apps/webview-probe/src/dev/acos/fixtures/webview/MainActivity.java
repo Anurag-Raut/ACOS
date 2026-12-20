@@ -511,6 +511,101 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static final String CACHE_BASE = "http://127.0.0.1:18081/cache-page?step=";
+
+    private void runCache() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        status = new TextView(this);
+        status.setId(R.id.status);
+        status.setTextSize(11f);
+        status.setGravity(Gravity.START);
+        status.setText("uid=" + Process.myUid() + " pid=" + Process.myPid() + "\n");
+        root.addView(status, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 760));
+        final String[] steps = {
+                "cold", "warm", "after-false-cold", "after-false-warm",
+                "after-true-cold", "after-true-warm"
+        };
+        final ProbeWebView wv = new ProbeWebView(
+                this, "C", CACHE_BASE + "cold");
+        wv.setId(R.id.webview);
+        wv.getSettings().setJavaScriptEnabled(true);
+        wv.getSettings().setDomStorageEnabled(true);
+        wv.setWebViewClient(new WebViewClient() {
+            private int finished;
+
+            private void loadNext(String step) {
+                append("cache load next step=" + step);
+                wv.loadUrl(CACHE_BASE + step);
+            }
+
+            @Override
+            public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) {
+                append("cache error url=" + failingUrl + " code=" + errorCode + " message=" + description);
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                finished++;
+                final int n = finished;
+                final String step = n >= 1 && n <= steps.length ? steps[n - 1] : "extra-" + n;
+                append("cache finish#" + n + " step=" + step + " url=" + url);
+                view.evaluateJavascript(
+                        "(async function(){"
+                        + "try{"
+                        + "if(" + (n == 1) + "){document.cookie='wv_cache_cookie=keep; path=/; max-age=3600';"
+                        + "localStorage.setItem('wv_cache_ls','keep');}"
+                        + "if(window.__dataReady){await window.__dataReady;}"
+                        + "var cr=await fetch('/__counts',{cache:'no-store'});"
+                        + "var c=await cr.json();"
+                        + "var ck=document.cookie.indexOf('wv_cache_cookie=keep')>=0?'keep':'miss';"
+                        + "var ls=String(localStorage.getItem('wv_cache_ls'));"
+                        + "var js=String(window.__jsMarker||'none');"
+                        + "var css=getComputedStyle(document.body).getPropertyValue('--acos-css').trim();"
+                        + "var im=document.getElementById('im');var img=String(!!(im&&im.complete&&im.naturalWidth>0));"
+                        + "var data=String(window.__dataPrefix||'none');"
+                        + "return 'step=" + step + " js='+js+' css='+css+' img='+img+' data='+data"
+                        + "+' scriptCount='+(c['/res/shared.js']||0)"
+                        + "+' cssCount='+(c['/res/shared.css']||0)"
+                        + "+' imgCount='+(c['/res/shared.svg']||0)"
+                        + "+' dataCount='+(c['/res/data.txt']||0)"
+                        + "+' cookie='+ck+' ls='+ls+' hist='+history.length+' href='+location.href;"
+                        + "}catch(e){return 'step=" + step + " error='+e;}"
+                        + "})()",
+                        new ValueCallback<String>() {
+                            @Override
+                            public void onReceiveValue(String value) {
+                                String shown = value == null ? "null" : value;
+                                if (shown.length() >= 2 && shown.startsWith("\"") && shown.endsWith("\"")) {
+                                    shown = shown.substring(1, shown.length() - 1);
+                                }
+                                append("cache state#" + n + " " + shown);
+                                if (n == 1) {
+                                    loadNext("warm");
+                                } else if (n == 2) {
+                                    append("cache call clearCache(false)");
+                                    wv.clearCache(false);
+                                    loadNext("after-false-cold");
+                                } else if (n == 3) {
+                                    loadNext("after-false-warm");
+                                } else if (n == 4) {
+                                    append("cache call clearCache(true)");
+                                    wv.clearCache(true);
+                                    loadNext("after-true-cold");
+                                } else if (n == 5) {
+                                    loadNext("after-true-warm");
+                                } else {
+                                    append("cache done");
+                                }
+                            }
+                        });
+            }
+        });
+        root.addView(wv, new LinearLayout.LayoutParams(900, 560));
+        setContentView(root);
+    }
+
     private void runNav() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -598,6 +693,10 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         if (getIntent() != null && "nav".equals(getIntent().getStringExtra("arm"))) {
             runNav();
+            return;
+        }
+        if (getIntent() != null && "cache".equals(getIntent().getStringExtra("arm"))) {
+            runCache();
             return;
         }
         if (getIntent() != null && getIntent().getBooleanExtra("pinch", false)) {
