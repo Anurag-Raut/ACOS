@@ -975,6 +975,72 @@ impl PackageRecord {
     }
 }
 
+fn manifest_string_attr(
+    node: &acos_apk::XmlNode,
+    name: &str,
+    resources: Option<&acos_apk::arsc::ResourceTable>,
+) -> Option<String> {
+    match &node.attribute(name)?.value {
+        acos_apk::TypedValue::String(value) => Some(value.clone()),
+        acos_apk::TypedValue::Reference(id) => resources?.resolve_string(*id),
+        acos_apk::TypedValue::IntDec(value) => Some(value.to_string()),
+        acos_apk::TypedValue::IntHex(value) => Some(format!("{value:#x}")),
+        _ => None,
+    }
+}
+
+fn manifest_screen_orientation_name(name: &str) -> Option<i32> {
+    let normalized = name.trim().to_ascii_lowercase();
+    let value = match normalized.as_str() {
+        "unspecified" => crate::atms::SCREEN_ORIENTATION_UNSPECIFIED,
+        "landscape" => crate::atms::SCREEN_ORIENTATION_LANDSCAPE,
+        "portrait" => crate::atms::SCREEN_ORIENTATION_PORTRAIT,
+        "user" => crate::atms::SCREEN_ORIENTATION_USER,
+        "behind" => crate::atms::SCREEN_ORIENTATION_BEHIND,
+        "sensor" => crate::atms::SCREEN_ORIENTATION_SENSOR,
+        "nosensor" => crate::atms::SCREEN_ORIENTATION_NOSENSOR,
+        "sensorlandscape" => crate::atms::SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
+        "sensorportrait" => crate::atms::SCREEN_ORIENTATION_SENSOR_PORTRAIT,
+        "reverselandscape" => crate::atms::SCREEN_ORIENTATION_REVERSE_LANDSCAPE,
+        "reverseportrait" => crate::atms::SCREEN_ORIENTATION_REVERSE_PORTRAIT,
+        "fullsensor" => crate::atms::SCREEN_ORIENTATION_FULL_SENSOR,
+        "userlandscape" => crate::atms::SCREEN_ORIENTATION_USER_LANDSCAPE,
+        "userportrait" => crate::atms::SCREEN_ORIENTATION_USER_PORTRAIT,
+        "fulluser" => crate::atms::SCREEN_ORIENTATION_FULL_USER,
+        "locked" => crate::atms::SCREEN_ORIENTATION_LOCKED,
+        _ => normalized.parse::<i32>().ok()?,
+    };
+    crate::atms::is_valid_requested_orientation(value).then_some(value)
+}
+
+fn manifest_screen_orientation_from_resource(
+    resources: Option<&acos_apk::arsc::ResourceTable>,
+    id: u32,
+) -> Option<i32> {
+    match resources?.resolve_value(id)? {
+        acos_apk::ResValue::IntDec(value) => Some(*value),
+        acos_apk::ResValue::IntHex(value) => Some(*value as i32),
+        acos_apk::ResValue::String(value) => manifest_screen_orientation_name(value),
+        _ => None,
+    }
+}
+
+fn manifest_screen_orientation(
+    node: &acos_apk::XmlNode,
+    resources: Option<&acos_apk::arsc::ResourceTable>,
+) -> Option<i32> {
+    let value = match &node.attribute("screenOrientation")?.value {
+        acos_apk::TypedValue::IntDec(value) => *value,
+        acos_apk::TypedValue::IntHex(value) => *value as i32,
+        acos_apk::TypedValue::String(value) => manifest_screen_orientation_name(value)?,
+        acos_apk::TypedValue::Reference(id) => {
+            manifest_screen_orientation_from_resource(resources, *id)?
+        }
+        _ => return None,
+    };
+    crate::atms::is_valid_requested_orientation(value).then_some(value)
+}
+
 /// The installed-package manifest table.
 #[derive(Debug, Clone, Default)]
 pub struct ManifestDb {
@@ -982,6 +1048,8 @@ pub struct ManifestDb {
     pub packages: Vec<PackageRecord>,
     pub non_resizeable_activities: std::collections::BTreeSet<(String, String)>,
     pub activity_aliases: std::collections::BTreeMap<(String, String), String>,
+    /// Declared `android:screenOrientation` per `(package, activity class)`.
+    pub activity_orientations: std::collections::BTreeMap<(String, String), i32>,
     /// Packages installed from a synthetic host manifest (not an APK).
     pub synthetic_packages: std::collections::BTreeSet<String>,
 }
@@ -1001,8 +1069,45 @@ impl ManifestDb {
         let manifest = apk
             .manifest()
             .map_err(|e| ServiceError::Internal(format!("manifest {}: {e}", path.display())))?;
-        self.add_manifest(&manifest, uid);
+        let dom = apk
+            .manifest_dom()
+            .map_err(|e| ServiceError::Internal(format!("manifest dom {}: {e}", path.display())))?;
+        let resources = apk.resources().ok().flatten();
+        self.add_manifest_dom(&manifest, &dom, resources.as_ref(), uid);
         Ok(())
+    }
+
+    /// Add a parsed manifest and its DOM-backed activity orientation table.
+    pub fn add_manifest_dom(
+        &mut self,
+        manifest: &acos_apk::manifest::Manifest,
+        dom: &acos_apk::XmlDocument,
+        resources: Option<&acos_apk::arsc::ResourceTable>,
+        uid: i32,
+    ) {
+        self.add_manifest(manifest, uid);
+        if self.synthetic_packages.contains(&manifest.package) {
+            return;
+        }
+        let package = manifest.package.clone();
+        self.activity_orientations
+            .retain(|(declared_package, _), _| *declared_package != package);
+        let Some(application) = dom.root.children_named("application").next() else {
+            return;
+        };
+        for node in &application.children {
+            if node.name != "activity" {
+                continue;
+            }
+            let Some(name) = manifest_string_attr(node, "name", resources) else {
+                continue;
+            };
+            let class = acos_apk::manifest::fq_name(&package, &name);
+            let orientation = manifest_screen_orientation(node, resources)
+                .unwrap_or(crate::atms::SCREEN_ORIENTATION_UNSPECIFIED);
+            self.activity_orientations
+                .insert((package.clone(), class), orientation);
+        }
     }
 
     /// Add a parsed manifest.
@@ -1013,6 +1118,8 @@ impl ManifestDb {
         self.non_resizeable_activities
             .retain(|(package, _)| *package != manifest.package);
         self.activity_aliases
+            .retain(|(package, _), _| *package != manifest.package);
+        self.activity_orientations
             .retain(|(package, _), _| *package != manifest.package);
         let app_default = manifest.application.resizeable_activity;
         for activity in &manifest.activities {
@@ -1060,6 +1167,32 @@ impl ManifestDb {
             .unwrap_or_else(|| class.to_string())
     }
 
+    /// The manifest `android:screenOrientation` for an activity or alias.
+    #[must_use]
+    pub fn activity_orientation_opt(&self, package: &str, class: &str) -> Option<i32> {
+        let target = self.resolve_activity_alias(package, class);
+        if let Some(orientation) = self
+            .activity_orientations
+            .get(&(package.to_string(), target.clone()))
+        {
+            return Some(*orientation);
+        }
+        self.package(package).and_then(|record| {
+            record
+                .activities
+                .iter()
+                .any(|component| component.class == target || component.class == class)
+                .then_some(crate::atms::SCREEN_ORIENTATION_UNSPECIFIED)
+        })
+    }
+
+    /// The manifest `android:screenOrientation` for an activity or alias.
+    #[must_use]
+    pub fn activity_orientation(&self, package: &str, class: &str) -> i32 {
+        self.activity_orientation_opt(package, class)
+            .unwrap_or(crate::atms::SCREEN_ORIENTATION_UNSPECIFIED)
+    }
+
     /// The record for a package.
     #[must_use]
     pub fn package(&self, name: &str) -> Option<&PackageRecord> {
@@ -1105,6 +1238,8 @@ impl ManifestDb {
             .retain(|(package, _)| *package != manifest.package);
         self.activity_aliases
             .retain(|(package, _), _| *package != manifest.package);
+        self.activity_orientations
+            .retain(|(package, _), _| *package != manifest.package);
         self.packages
             .push(PackageRecord::from_manifest(manifest, uid));
         self.synthetic_packages.insert(manifest.package.clone());
@@ -1129,6 +1264,8 @@ impl ManifestDb {
             .retain(|(name, _)| name != package);
         self.activity_aliases
             .retain(|(name, _), _| name != package);
+        self.activity_orientations
+            .retain(|(name, _), _| name != package);
         true
     }
 
@@ -1138,6 +1275,8 @@ impl ManifestDb {
         self.non_resizeable_activities
             .retain(|(package, _)| package != name);
         self.activity_aliases
+            .retain(|(package, _), _| package != name);
+        self.activity_orientations
             .retain(|(package, _), _| package != name);
         let before = self.packages.len();
         self.packages.retain(|p| p.package != name);

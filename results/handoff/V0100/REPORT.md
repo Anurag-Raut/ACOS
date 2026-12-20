@@ -2472,3 +2472,65 @@ XR should review and approve this narrow direction before X1 changes product cod
 - Diagnostic resource figures: fixture baseline `resources.wall_ms=207`, `peak_rss_bytes=18628608` (17 MiB), 3 frames, 47 events, session-exit `wall_ms=722`, cgroup peak 74 MiB; Plain replay `launch_wall_ms=6252`, `peak_rss_mib=53`, cgroup peak 53 MiB. These are single diagnostic observations, not performance comparisons.
 - Normal fixture launches do not run `STORAGE_PROBE`; no product runtime change or metric impact is introduced by X0.
 - Raw artifacts stay local in `.cache/X0.Z1E7LD/`; the archived `132572` evidence was read only and not modified. Disposable `.cache/target` was deleted after evidence collection; shared caches and other worktrees were not touched.
+
+## U1 · Record real requests and resolve foreground policy (`v0100/finish-u1`)
+
+| Item | Value |
+|---|---|
+| Branch | `v0100/finish-u1` |
+| Base | `3d8ce4fbd4f80cdeff26153bed325a13443f06d0` |
+| Head | This commit (report committed with the scoped work) |
+| Scope | `crates/acos-services/src/atms.rs`, `crates/acos-services/src/ams.rs`, new `crates/acos-services/tests/requested_orientation.rs`, `results/handoff/V0100/REPORT.md` |
+| Behavior and wire tests | `cargo test -p acos-services --test requested_orientation`: `18 passed; 0 failed; 0 ignored` |
+| Docs and layout | `docs` 1 passed, `documentation_args` 4 passed, `guide` 14 passed, `modules_doc` 2 passed; `check-layout: ok` |
+| Whitespace | `git diff --check` exit 0 |
+| App replay | Not run in U1; pair with U3 and U4 before app acceptance |
+
+### Changes
+
+- `crates/acos-services/src/atms.rs`:
+  - Added API 34 `SCREEN_ORIENTATION_*` constants with `is_valid_requested_orientation` accepting `-1..=14` and rejecting `SCREEN_ORIENTATION_UNSET` (`-2`).
+  - Added `OrientationTarget { process_tag, token, requested_orientation, rotation, generation }` and per-token `activity_orientations`, explicit request tracking, display/user/accelerometer/sensor rotation state, generation counter, and pending and shared target queues.
+  - Initialized orientation from the manifest on activity creation/adoption and cleared token state on placeholder replacement, adoption, and process death. Added alias-aware `activity_orientation_opt` and `activity_orientation` in `ManifestDb` with DOM parsing for string, numeric, and resource-reference `android:screenOrientation`.
+  - Added `resolve_orientation_rotation` mirroring AOSP `DisplayRotation.rotationForOrientation` without docks, lid, HDMI, or VR overrides. It resolves portrait, landscape, reverse, locked, sensor, user, unspecified, and behind requests against display, user, accelerometer, and sensor state.
+  - Added focused live token selection from the published top process and `tops`, excluding finished, destroyed, and fixture tokens. Setter validates live token, caller ownership, and API 34 constant, then saves the per-token request and stages a target only when that token is focused live. Getter returns `SCREEN_ORIENTATION_UNSPECIFIED` for null, unknown, finished, and destroyed tokens.
+  - Added exact error answers: stale setter token is `IllegalState` (`activity token ... is not live`), unknown token is `IllegalState` (`no activity for token ...`), invalid caller is `EX_SECURITY`, and invalid constant is `EX_ILLEGAL_ARGUMENT`. Added dispatch for `IActivityClientController` code 29 (`setRequestedOrientation`, `(IBinder, int)V`) and code 30 (`getRequestedOrientation`, `(IBinder)I`).
+  - Split `AtmsService::call` into a wrapper and `call_locked`. The wrapper drains `pending_orientation_targets`, drops the state lock, and publishes to the shared `orientation_targets` queue only when the call succeeds. Resume queues saved explicit or non-default manifest requests when the token becomes the focused live top; background requests save without changing the foreground.
+- `crates/acos-services/src/ams.rs`: Added manifest orientation parsing and storage, `ManifestDb::add_manifest_dom`, alias resolution, and clear paths for add, replace, and remove.
+- `crates/acos-services/tests/requested_orientation.rs`: Added 18 tests covering immediate getter, unspecified default, independent tokens, invalid caller, stale finished/destroyed/unknown/null tokens, invalid constants, locked display rotation, reverse orientations, resolution matrix, repeated generation/publication outside the state lock, background token isolation and refocus, onCreate persistence until first live window, manifest string/numeric/alias/resource seeding, AIDL code 29/30 table entries, wire round-trip, and wire negative controls with exception reply checks.
+- `results/handoff/V0100/REPORT.md`: Added this section.
+
+### Commands and counts
+
+| Command | Result |
+|---|---|
+| `ACOS_NO_GUARD_BUILD=1 bash tools/dev/link-worktree-prereqs.sh` | First run exit 1: `.cache/arm64-guard/libacos_seccomp_guard.so` missing under that flag. Reran `bash tools/dev/link-worktree-prereqs.sh`; guard built and prerequisites linked. |
+| `release_guard cargo test -p acos-services --test requested_orientation` | `18 passed; 0 failed; 0 ignored` (exit 0) |
+| `release_build` (`cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview`) | Succeeded: `Finished release profile [optimized] target(s) in 1m 05s`. Needed because the first `release_docs` attempt failed in `guide` with missing release `acos` binary. |
+| `release_docs` | `docs` 1, `documentation_args` 4, `guide` 14, `modules_doc` 2 passed; `check-layout: ok` |
+| `git diff --check` | Exit 0 |
+| Extra check: `release_guard cargo test -p acos-services --lib` | `479 passed; 3 failed`; all 3 failures are missing gitignored fixture APKs (`counter.apk`, `service-provider.apk`, `launcher.apk`) |
+| Extra selected tests | `activity_calling_package` 6, `app_tasks` 11, `lifecycle` 7, `mproc5c_idle_kill` 7, `requested_orientation` 18, and `rot7_back` 5 passed (54 total). `rot8_resume` stopped on missing multi-activity fixture APK. |
+
+### First failures preserved
+
+- First compile run failed with `E0597` in `requested_orientation.rs:1318` (temporary borrow at end of block). Fixed by binding the collected targets to a local variable.
+- First test run had 2 failures: the manifest-seeding test used a package that did not match the attached process package, and the wire negative-control assertion expected an orientation map entry for a manifestless token. Fixed the test setup and assertion; no production behavior was weakened.
+
+### Before / after evidence
+
+| App | Before (`compat-run/132572` session-exit JSON) | After |
+|---|---|---|
+| Open Camera 1.57 | `crash`, `GUEST_EXITED`, `LOOPER_THREW`, `activity_resumed=false`, `wall_ms=175`; cause `UnsupportedOperationException: unsupported Android API: android.app.IActivityClientController code 29 (setRequestedOrientation)` at `MainActivity.onCreate`; `unsupported_apis` includes code 29 and code 57 | Code 29/30 unit and wire tests pass. App replay is not claimed in U1; it belongs to the U3/U4 pair. |
+| RunnerUp 2.11.0.1 | `crash`, `GUEST_EXITED`, `LOOPER_THREW`, `activity_resumed=false`, `wall_ms=184`; same code 29 cause at `MainLayout.onCreate`; `unsupported_apis` includes code 29 | Code 29/30 unit and wire tests pass. App replay is not claimed in U1; it belongs to the U3/U4 pair. |
+
+Before evidence paths:
+- `/home/user/acos-evidence/v0100/sweep/compat-run/132572/sessions/s_cli-e95dbed9e14c2546/art-frames/session-exit.json`
+- `/home/user/acos-evidence/v0100/sweep/compat-run/132572/sessions/s_cli-2a8c14182a53d2e4/art-frames/session-exit.json`
+
+### Limitations and metrics impact
+
+- U1 implements real per-token requests, manifest seeding, validation, resolution, and outside-lock target publication. U2 (secondary-process delivery), U3 (launch/live application), and U4 (lifecycle restoration) are not in this branch. The original apps are not claimed to pass until the U3/U4 integration gate.
+- Extra `acos-services --lib` and `rot8_resume` checks were blocked by missing local fixture APKs; the required U1 test, `release_docs`, and `git diff --check` commands passed.
+- No release metrics table change. Runtime impact is a small map lookup on orientation get/set and one bounded target queue entry per focused request or focus transition; no measured performance claim is made.
+- Disposable `.cache/target` was deleted after evidence collection. Raw logs were kept outside Git.
