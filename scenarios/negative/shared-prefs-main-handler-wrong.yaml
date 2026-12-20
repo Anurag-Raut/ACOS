@@ -1,0 +1,25 @@
+version: 1
+name: shared-prefs-main-handler-wrong
+description: "NEGATIVE: expecting worker-thread SharedPreferences listener delivery must fail with ASSERTION_FAILED."
+app: fixtures/build/apps/compat-calls-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.compatcalls/.MainActivity
+      intent_action: dev.acos.fixtures.compatcalls.SHARED_PREFS_MAIN_HANDLER
+      clear_state: true
+  - wait_for:
+      selector:
+        id: tasks_report
+        text: {contains: "prefs ok "}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: tasks_report}
+      text: {exact: "prefs ok total=1 main=0 worker=1 after_unregister=0 first_delivered=true"}

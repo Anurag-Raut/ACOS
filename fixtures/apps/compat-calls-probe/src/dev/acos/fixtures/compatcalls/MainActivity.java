@@ -4,11 +4,14 @@ import android.app.Activity;
 import android.app.ActivityManager;
 import android.content.ComponentName;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.content.pm.ProviderInfo;
 import android.graphics.Rect;
 import android.os.Binder;
 import android.os.Bundle;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.UserManager;
 import android.util.Log;
 import android.widget.TextView;
@@ -16,10 +19,17 @@ import android.widget.TextView;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class MainActivity extends Activity {
     private static final String TAG = "W2Probe";
     private static final String AUTHORITY = "dev.acos.fixtures.compatcalls.provider";
+    private static final String ACTION_SHARED_PREFS_MAIN_HANDLER =
+            "dev.acos.fixtures.compatcalls.SHARED_PREFS_MAIN_HANDLER";
+    private SharedPreferences.OnSharedPreferenceChangeListener mPrefsListener;
     private int mSecondTaskResumes;
     private int mSecondTaskDraws;
 
@@ -27,6 +37,11 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.main);
+        if (getIntent() != null
+                && ACTION_SHARED_PREFS_MAIN_HANDLER.equals(getIntent().getAction())) {
+            runSharedPrefsMainHandlerProbe((TextView) findViewById(R.id.tasks_report));
+            return;
+        }
         if (getIntent() != null
                 && getIntent().getBooleanExtra("second_task", false)) {
             ((TextView) findViewById(R.id.tasks_report)).setText("main resumed=0");
@@ -65,6 +80,81 @@ public class MainActivity extends Activity {
             });
             out.invalidate();
         }
+    }
+
+    private void runSharedPrefsMainHandlerProbe(final TextView out) {
+        out.setText("prefs pending");
+        final SharedPreferences prefs =
+                getSharedPreferences("main_handler_probe", Context.MODE_PRIVATE);
+        prefs.edit().clear().commit();
+
+        final AtomicInteger total = new AtomicInteger();
+        final AtomicInteger mainCount = new AtomicInteger();
+        final AtomicInteger workerCount = new AtomicInteger();
+        final AtomicInteger afterUnregister = new AtomicInteger();
+        final AtomicBoolean unregistered = new AtomicBoolean(false);
+        final CountDownLatch firstDelivered = new CountDownLatch(1);
+
+        // Keep a strong reference because SharedPreferencesImpl holds listeners weakly.
+        mPrefsListener = (sharedPreferences, key) -> {
+            boolean isMain = Looper.myLooper() == Looper.getMainLooper();
+            boolean isAfter = unregistered.get();
+            total.incrementAndGet();
+            if (isMain) {
+                mainCount.incrementAndGet();
+            } else {
+                workerCount.incrementAndGet();
+            }
+            if (isAfter) {
+                afterUnregister.incrementAndGet();
+            }
+            Log.i(TAG, "prefs_cb key=" + key + " main=" + isMain
+                    + " after_unregister=" + isAfter);
+            if ("probe_first".equals(key)) {
+                firstDelivered.countDown();
+            }
+        };
+        prefs.registerOnSharedPreferenceChangeListener(mPrefsListener);
+
+        final Handler mainHandler = new Handler(Looper.getMainLooper());
+        new Thread(() -> {
+            try {
+                // Background apply() calls notifyListeners off the main Looper and
+                // relies on ActivityThread.sMainThreadHandler to post back.
+                prefs.edit().putString("probe_first", "value1").apply();
+                boolean delivered = firstDelivered.await(5, TimeUnit.SECONDS);
+                flushMainLooper(mainHandler);
+
+                unregistered.set(true);
+                prefs.unregisterOnSharedPreferenceChangeListener(mPrefsListener);
+
+                prefs.edit().putString("probe_second", "value2").apply();
+                Thread.sleep(250);
+                flushMainLooper(mainHandler);
+
+                final String report = "prefs ok total=" + total.get()
+                        + " main=" + mainCount.get()
+                        + " worker=" + workerCount.get()
+                        + " after_unregister=" + afterUnregister.get()
+                        + " first_delivered=" + delivered;
+                mainHandler.post(() -> {
+                    out.setText(report);
+                    Log.i(TAG, report);
+                });
+            } catch (Throwable t) {
+                final String report = "prefs FAIL " + t;
+                mainHandler.post(() -> {
+                    out.setText(report);
+                    Log.e(TAG, report, t);
+                });
+            }
+        }, "prefs-apply-worker").start();
+    }
+
+    private static void flushMainLooper(Handler mainHandler) throws InterruptedException {
+        final CountDownLatch fence = new CountDownLatch(1);
+        mainHandler.post(fence::countDown);
+        fence.await(5, TimeUnit.SECONDS);
     }
 
     private Object service(String name) throws Exception {

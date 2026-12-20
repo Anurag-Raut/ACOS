@@ -1559,3 +1559,69 @@ Crash `failure_class` distribution (26 crashes): `java.lang.UnsupportedOperation
 - Offline slice only; no APK launch, fetch, or Rust build ran. Archived images are unavailable, so outcomes, visual findings, and timing/RSS measurements are preserved verbatim from `sweep.json`.
 - Zero runtime/performance metric impact (tooling and attribution only).
 - `S-baseline.json` and `S-baseline.sha256` are stored strictly under `$HOME/acos-evidence/v0100/sweep/` and are not committed to Git.
+
+
+## H · Initialize main Handler (`v0100/finish-h`)
+
+| Item | Value |
+|---|---|
+| Branch | `v0100/finish-h` |
+| Base | `b90bef2abfa08235f8c830b7cafbc7c2b5480ea4` (`origin/release/0.10.0`) |
+| Target | KDE Connect 1.37.6 (`a92205901130f86ca66aaad1d01efe410f2b866282125a560ae2ea224c05df54`) |
+| Files | `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java`, `fixtures/apps/compat-calls-probe/src/dev/acos/fixtures/compatcalls/MainActivity.java`, `scenarios/shared-prefs-main-handler.yaml`, `scenarios/negative/shared-prefs-main-handler-wrong.yaml`, `results/handoff/V0100/REPORT.md` |
+| AOSP ref | `base/core/java/android/app/ActivityThread.java:8581-8582` (`sMainThreadHandler = thread.getHandler()` when null), `base/core/java/android/app/SharedPreferencesImpl.java:633-652` |
+
+### Root Cause and Fix
+
+- `LaunchMain.run()` invokes `ActivityThread.attach(false, seq)` via reflection (`LaunchMain.java:823`) and bypasses `ActivityThread.main()`.
+- `ActivityThread.sMainThreadHandler` stayed `null`. Any background `SharedPreferencesImpl.EditorImpl.apply()` that called `notifyListeners()` posted through `ActivityThread.sMainThreadHandler.post(...)` and crashed with `NullPointerException`.
+- Right after `attach.invoke(...)`, `LaunchMain.java` now reflects `sMainThreadHandler` and sets it from `thread.getHandler()` when it is `null`. It preserves any handler already initialized by `attach()`, throws `IllegalStateException` if `getHandler()` returns `null`, and logs `ACOSLAUNCH MARK main-thread-handler initialized` or `preserved`.
+
+### Production Zygote Child Trace
+
+- `crates/acos-art/src/zygote_prod.rs:15` starts the keeper with `ACOS_ZYGOTE_APP` and `ACOS_ZYGOTE_PERSIST=1`, running `bwrap` into `dev.acos.art.ZygoteApp`.
+- `crates/acos-art/src/launch.rs:2895` launches `dev.acos.art.ZygoteApp` (`/data/app/z3/classes.dex`) with the verbatim guest argv.
+- `research/zygote-proto/z3/build.sh` compiles the live `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java` into `ZygoteApp`.
+- Pre-fork `ZygoteApp.main()` (`research/zygote-proto/z3/java/dev/acos/art/ZygoteApp.java:51-60`) runs `LaunchMain.registerNatives()`, `LaunchMain.applySystemOverlays()`, `Nat.load()`, and `preloadFrameworkClasses()` using `Class.forName(n, false, null)` (no class initialization, no `Looper.prepareMainLooper()`, no `ActivityThread.attach()`, no `sMainThreadHandler`).
+- Every child entry calls `LaunchMain.main(...)` after fork:
+  - Single-fork Z3 (`ZygoteApp.java:86-101`): `Nat.fork()` -> `postForkChild` -> `startDaemons()` -> `LaunchMain.main(args)` (line 101).
+  - Persistent ZP1 (`ZygoteApp.java:219-251`): `Nat.fork()` -> `z4ProbeStdin` -> `setpgid0` -> `spawnSession` -> `postForkChild` -> seccomp load -> `startDaemons()` -> `LaunchMain.main(argv)` (line 251).
+  - Cohort Z4 (`ZygoteApp.java:305-342`): `Nat.fork()` -> `z4ProbeStdin` -> `spawnSession` -> `postForkChild` -> seccomp load -> `startDaemons()` -> `LaunchMain.main(argvs[k])` (line 342).
+- `LaunchMain.main()` calls `run(t0)` (`LaunchMain.java:312`), which runs `Looper.prepareMainLooper()` (`LaunchMain.java:692`), calls `attach.invoke(thread, false, seq)` (`LaunchMain.java:823`), and executes the post-attach `sMainThreadHandler` assignment before `installLooperTrace()` and app code. No child bypasses it or inherits a wrong `Looper`.
+
+### Probe and Scenarios
+
+- Extended `fixtures/apps/compat-calls-probe/src/dev/acos/fixtures/compatcalls/MainActivity.java` on dedicated intent action `dev.acos.fixtures.compatcalls.SHARED_PREFS_MAIN_HANDLER` (normal launches unchanged; `AndroidManifest.xml` and `res/layout/main.xml` unchanged).
+- Registers a strongly retained `OnSharedPreferenceChangeListener`, triggers `apply()` on a worker thread, waits for the main-Looper callback, flushes the main `Looper`, unregisters the listener, triggers a second background `apply()`, waits 250 ms and flushes again, and reports counts on `tasks_report`.
+- Added `scenarios/shared-prefs-main-handler.yaml` (expects `total=1 main=1 worker=0 after_unregister=0 first_delivered=true`, log lines, and no crash) and `scenarios/negative/shared-prefs-main-handler-wrong.yaml` (expects `main=0 worker=1`, pinned to `ASSERTION_FAILED`).
+
+### Before / After Evidence
+
+| Check | Before | After |
+|---|---|---|
+| `scenario:shared-prefs-main-handler` | `FAIL` (`ASSERTION_FAILED`): `W2Probe: prefs FAIL java.lang.NullPointerException: Attempt to invoke virtual method 'boolean android.os.Handler.post(java.lang.Runnable)' on a null object reference` at `SharedPreferencesImpl$EditorImpl.notifyListeners(SharedPreferencesImpl.java:643)` (`wall_ms=20191`) | `pass` (`wall_ms=354`, `peak_rss_bytes=18796544`); log shows `prefs_cb key=probe_first main=true after_unregister=false` and `prefs ok total=1 main=1 worker=0 after_unregister=0 first_delivered=true` |
+| `scenario:negative/shared-prefs-main-handler-wrong` | N/A (new) | `pinned_failed` (`ASSERTION_FAILED`, `wall_ms=355`, `peak_rss_bytes=17883136`): expected `main=0 worker=1`, got `main=1 worker=0` |
+| `scenario:w2-get-app-tasks` | Existing baseline | `pass` (normal `compat-calls-probe` launch unchanged) |
+| KDE Connect 1.37.6 (`a9220590...`) | `GUEST_ERROR` crash on `pool-1-thread-1` at `SharedPreferencesImpl$EditorImpl.notifyListeners(SharedPreferencesImpl.java:643)` from `DeviceHelper.backgroundFetchDeviceName$lambda$0` | `SharedPreferencesImpl.*notifyListeners` absent from `cause`, `unsupported_apis`, `session-exit.json`, and `logcat.txt`. `DeviceHelper.backgroundFetchDeviceName$lambda$0` reached line 39 (offline `HttpsURLConnection` warning). New downstream crash: `APP_CRASHED` / `LOOPER_THREW` (`UnsupportedOperationException: permission UI unavailable: android.permission.POST_NOTIFICATIONS`, `android.app.IActivityTaskManager:1` `PERMISSION_UI_UNAVAILABLE`). |
+
+All three post-fix runs logged `ACOSLAUNCH MARK main-thread-handler initialized` in `launcher.stderr.log`.
+
+### Checks
+
+| Command | Result |
+|---|---|
+| `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` (via `run-exclusive.sh` + `guarded.sh --mem 12G --time 1800`) | Exit 0 (`9.05s` incremental) |
+| `ACOS_APP_ONLY=compat-calls-probe` `tools/build/build-apps.sh` | Exit 0 (`21018` bytes, sha256 `4ee033da3b489aae8fb38f549da098b686343de887d5ca181ee9ffe86006876c`) |
+| `tools/verify/workability.sh --tier 2 --profile release --no-build --only "scenario:shared-prefs-main-handler"` (pre-fix baseline) | `total=1 passed=0 failed=1` (`ASSERTION_FAILED`, NPE at `SharedPreferencesImpl.java:643`) |
+| `tools/verify/workability.sh --tier 2 --profile release --no-build --only "scenario:shared-prefs-main-handler,scenario:negative/shared-prefs-main-handler-wrong"` | `ok=True total=2 passed=1 pinned_failed=1 failed=0 false_pass=0 expectation_mismatch=0` |
+| `tools/verify/workability.sh --tier 2 --profile release --no-build --only "scenario:w2-get-app-tasks"` | `ok=True total=1 passed=1 failed=0` |
+| `python3 tools/compat/run-app-set.py --only "KDE Connect"` + `jq -e` assertions (pinned hash + no `SharedPreferencesImpl.*notifyListeners`) | Exit 0 (`1` app, hash matched, regex absent, `wall_ms=270` guest exit) |
+| `tools/verify/check-layout.sh` | `check-layout: ok` |
+| `git diff --check` | Exit 0 (clean) |
+
+### Limitations and Metrics Impact
+
+- KDE Connect 1.37.6 is not yet a working app: after clearing the `SharedPreferencesImpl.notifyListeners` crash, `MainActivity.onCreate` hits `PERMISSION_UI_UNAVAILABLE` for `android.permission.POST_NOTIFICATIONS` (handled outside slice H).
+- The `DeviceHelper.backgroundFetchDeviceName$lambda$0` background thread now proceeds past `apply()` to `HttpsURLConnectionImpl.getInputStream()`, where the offline replay logs `EAI_NODATA` / `ENETUNREACH` as a warning.
+- Metrics impact: one reflective field write per guest process launch (~negligible); no Rust runtime binary behavior changed, and no release metrics table update was needed.
+- Raw artifacts and disposable `.cache/target` are excluded from Git.

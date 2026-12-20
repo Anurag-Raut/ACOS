@@ -825,6 +825,24 @@ public final class LaunchMain {
             throw e.getCause() != null ? e.getCause() : e;
         }
         System.out.println("ACOSLAUNCH MARK attach-returned startSeq=" + seq);
+        // ActivityThread.main sets sMainThreadHandler once after attach() so
+        // background callers (e.g. SharedPreferencesImpl.EditorImpl.notifyListeners)
+        // can post to the main Looper (AOSP ActivityThread.java:8581-8583).
+        // Preserve any handler already initialized by attach().
+        Field fMainThreadHandler = at.getDeclaredField("sMainThreadHandler");
+        fMainThreadHandler.setAccessible(true);
+        if (fMainThreadHandler.get(null) == null) {
+            Method getHandler = at.getDeclaredMethod("getHandler");
+            getHandler.setAccessible(true);
+            Object mainHandler = getHandler.invoke(thread);
+            if (mainHandler == null) {
+                throw new IllegalStateException("ActivityThread.getHandler() == null");
+            }
+            fMainThreadHandler.set(null, mainHandler);
+            System.out.println("ACOSLAUNCH MARK main-thread-handler initialized");
+        } else {
+            System.out.println("ACOSLAUNCH MARK main-thread-handler preserved");
+        }
         if (System.getenv("ACOSLAUNCH_PROBE") != null) probeDisplayInfoParcel();
 
         // The framework's own main-thread message tracing (`Looper.setMessageLogging`,
