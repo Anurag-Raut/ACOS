@@ -3222,6 +3222,30 @@ impl ServiceObject for PmsService {
                 vec![Value::TypedObject(parcelable::parceled_list_of(Vec::new()))]
             }
             "getPackageInstaller" => vec![Value::Binder(Some(self.wiring.package_installer))],
+            // `isInstantApp(String packageName, int userId) -> boolean`
+            // (`ComputerEngine.isInstantApp`, code 146). ACOS supports only
+            // user 0 (`USER_SYSTEM`) and has no ephemeral/instant installs, so
+            // valid queries for known or unknown packages return `false`.
+            "isInstantApp" => {
+                let [Value::Str(_), Value::Int(user_id)] = args else {
+                    return Err(ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: method.name.clone(),
+                        detail: "isInstantApp expects (String packageName, int userId)".into(),
+                    });
+                };
+                if *user_id != crate::declared::USER_SYSTEM {
+                    return Err(ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: method.name.clone(),
+                        detail: format!(
+                            "isInstantApp: invalid userId {user_id}; only user {} is supported",
+                            crate::declared::USER_SYSTEM
+                        ),
+                    });
+                }
+                vec![Value::Bool(false)]
+            }
             _ => {
                 return Err(ServiceError::UnsupportedAndroidApi {
                     interface: interface.to_string(),
