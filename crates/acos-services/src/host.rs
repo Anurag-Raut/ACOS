@@ -757,6 +757,12 @@ pub struct ServiceHost {
     /// no transaction to ride (see [`DeliveryWake`]). `None` keeps the host
     /// synchronous-only: the VM transport never has an idle peer to wake.
     delivery_wake: Option<Arc<DeliveryWake>>,
+    /// The static settings state the session's provider answers from. Modules
+    /// that change settings a stock manager would update (for example
+    /// `system.time` clearing `auto_time`/`auto_time_zone`) move it here. A
+    /// weak reference keeps the host from extending the provider state's
+    /// lifetime past `core`'s registration scope.
+    settings: Option<std::sync::Weak<std::sync::Mutex<crate::provider::SettingsState>>>,
     /// MULTIWIN3 (ADR-0029, 2026-11-18 amendment): the session's live window
     /// manager state (`WmsState`), published by `registry::install_*` just like
     /// `atms`, so modules such as `multiwindow` mutate the real WMS state.
@@ -823,6 +829,14 @@ pub enum GuestCommand {
         activity: String,
         on_top: bool,
     },
+    SetTimezone {
+        process: u32,
+        tz: String,
+    },
+    SetTime {
+        process: u32,
+        offset_ms: i64,
+    },
 }
 
 impl GuestCommand {
@@ -832,8 +846,15 @@ impl GuestCommand {
             Self::Window { process, .. }
             | Self::LaunchAdjacent { process, .. }
             | Self::FinishActivity { process, .. }
-            | Self::TopResumed { process, .. } => *process,
+            | Self::TopResumed { process, .. }
+            | Self::SetTimezone { process, .. }
+            | Self::SetTime { process, .. } => *process,
         }
+    }
+
+    #[must_use]
+    pub fn is_time(&self) -> bool {
+        matches!(self, Self::SetTimezone { .. } | Self::SetTime { .. })
     }
 
     #[must_use]
@@ -883,6 +904,8 @@ impl GuestCommand {
             Self::TopResumed {
                 activity, on_top, ..
             } => format!("TOPRESUMED {activity} {}", u8::from(*on_top)),
+            Self::SetTimezone { tz, .. } => format!("TIMEZONE {tz}"),
+            Self::SetTime { offset_ms, .. } => format!("TIME {offset_ms}"),
         }
     }
 }
@@ -1008,6 +1031,7 @@ impl ServiceHost {
             overwrites: Vec::new(),
             delivery_wake: None,
             wms: None,
+            settings: None,
             compositor: CompositorSlot::default(),
             guest_commands: Vec::new(),
             prompts: None,
@@ -2773,6 +2797,23 @@ impl ServiceHost {
     #[must_use]
     pub fn wms(&self) -> Option<std::sync::Arc<std::sync::Mutex<crate::wms::WmsState>>> {
         self.wms.as_ref().map(std::sync::Arc::clone)
+    }
+
+    /// Publish the session's settings state (called by
+    /// [`crate::registry::install_with_handles_and_insets`]).
+    pub fn set_settings(
+        &mut self,
+        settings: &std::sync::Arc<std::sync::Mutex<crate::provider::SettingsState>>,
+    ) {
+        self.settings = Some(std::sync::Arc::downgrade(settings));
+    }
+
+    /// The session's settings state, when a standard set published one.
+    #[must_use]
+    pub fn settings(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::provider::SettingsState>>> {
+        self.settings.as_ref().and_then(std::sync::Weak::upgrade)
     }
 
     /// Queue a typed host → guest command for the launcher loop to write to the

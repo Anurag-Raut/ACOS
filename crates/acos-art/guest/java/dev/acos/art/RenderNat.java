@@ -57,4 +57,11 @@ public final class RenderNat {
      * CAMERA3 Option A: disconnect and release {@code streamId} ({@code < 0} releases all).
      */
     public static native int cameraSinkRelease(int streamId);
+
+    /**
+     * EMU-C: shift the guest's realtime clocks ({@code CLOCK_REALTIME},
+     * {@code gettimeofday}, {@code time}) by {@code offsetMs} milliseconds.
+     * Returns 1 when the shim applied it, 0 when the shim symbol is missing.
+     */
+    public static native int setTimeOffset(long offsetMs);
 }

@@ -92,6 +92,11 @@ static long sys3(long n, long a, long b, long c) {
                    : "rcx", "r11", "memory");
   return r;
 }
+static long sys2(long n, long a, long b) {
+  long r;
+  __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b) : "rcx", "r11", "memory");
+  return r;
+}
 /* ---- small string builder ------------------------------------------------ */
 struct sbuf { char b[2048]; usize n; };
 
@@ -527,6 +532,7 @@ struct prop_info {
 static unsigned char arena[ARENA_BYTES];
 static struct prop_info *props[MAX_PROPS];
 static int nprops = -1; /* -1 = not loaded */
+static usize props_cursor = 0;
 
 static int streq(const char *a, const char *b) {
   while (*a && *a == *b) { a++; b++; }
@@ -536,6 +542,7 @@ static int streq(const char *a, const char *b) {
 static void props_load(void) {
   if (nprops >= 0) return;
   nprops = 0;
+  props_cursor = 0;
   static char file[1 << 15];
   long fd = sys3(SYS_open, (long)PROPS_PATH, 0, 0);
   if (fd < 0) return;
@@ -548,7 +555,6 @@ static void props_load(void) {
   sys1(SYS_close, fd);
   file[n] = 0;
 
-  usize cursor = 0;
   char *p = file;
   while (*p && nprops < MAX_PROPS) {
     /* skip blank lines and comments */
@@ -568,9 +574,9 @@ static void props_load(void) {
     usize nlen = 0; while (name[nlen]) nlen++;
     usize vlen = 0; while (value[vlen]) vlen++;
     usize need = (sizeof(struct prop_info) + nlen + 1 + 3) & ~(usize)3;
-    if (cursor + need > ARENA_BYTES) break;
-    struct prop_info *pi = (struct prop_info *)(arena + cursor);
-    cursor += need;
+    if (props_cursor + need > ARENA_BYTES) break;
+    struct prop_info *pi = (struct prop_info *)(arena + props_cursor);
+    props_cursor += need;
     pi->serial = 1u; /* non-long: bits 24.. must stay clear (long-property flag) */
     for (usize i = 0; i < PROP_VALUE_MAX; i++) pi->value[i] = 0;
     if (vlen >= PROP_VALUE_MAX) vlen = PROP_VALUE_MAX - 1;
@@ -587,7 +593,8 @@ static void props_load(void) {
 static struct prop_info *find_prop(const char *name) {
   props_load();
   if (!name) return 0;
-  for (int i = 0; i < nprops; i++)
+  int count = __atomic_load_n(&nprops, __ATOMIC_ACQUIRE);
+  for (int i = 0; i < count; i++)
     if (streq(props[i]->name, name)) return props[i];
   return 0;
 }
@@ -618,6 +625,39 @@ void __system_property_read_callback(
   callback(cookie, pi->name, pi->value, pi->serial);
 }
 
+int __system_property_set(const char *name, const char *value) {
+  props_load();
+  if (!name || !*name) return -1;
+  if (!value) value = "";
+  usize nlen = 0; while (name[nlen]) nlen++;
+  usize vlen = 0; while (value[vlen]) vlen++;
+  if (nlen >= 32 || vlen >= PROP_VALUE_MAX) return -1;
+  struct prop_info *pi = 0;
+  int count = __atomic_load_n(&nprops, __ATOMIC_ACQUIRE);
+  for (int i = 0; i < count; i++)
+    if (streq(props[i]->name, name)) { pi = props[i]; break; }
+  if (!pi) {
+    usize need = (sizeof(struct prop_info) + nlen + 1 + 3) & ~(usize)3;
+    if (count >= MAX_PROPS || props_cursor + need > ARENA_BYTES) return -1;
+    pi = (struct prop_info *)(arena + props_cursor);
+    props_cursor += need;
+    for (usize i = 0; i < PROP_VALUE_MAX; i++) pi->value[i] = 0;
+    for (usize i = 0; i < vlen; i++) pi->value[i] = value[i];
+    for (usize i = 0; i <= nlen; i++) pi->name[i] = name[i];
+    __atomic_store_n(&pi->serial, 1u, __ATOMIC_RELEASE);
+    props[count] = pi;
+    __atomic_store_n(&nprops, count + 1, __ATOMIC_RELEASE);
+    return 0;
+  }
+  for (usize i = 0; i < PROP_VALUE_MAX; i++)
+    __atomic_store_n(&pi->value[i], i < vlen ? value[i] : 0, __ATOMIC_RELAXED);
+  unsigned int old = __atomic_load_n(&pi->serial, __ATOMIC_RELAXED);
+  unsigned int next = ((old & 0x00FFFFFFu) + 1u) & 0x00FFFFFFu;
+  if (next == 0) next = 1;
+  __atomic_store_n(&pi->serial, next, __ATOMIC_RELEASE);
+  return 0;
+}
+
 int __system_property_wait(const struct prop_info *pi, unsigned int old_serial,
                            unsigned int *new_serial, const void *timeout) {
   (void)timeout;
@@ -639,7 +679,8 @@ int __system_property_foreach(
     int (*callback)(const struct prop_info *pi, void *cookie), void *cookie) {
   props_load();
   if (!callback) return -1;
-  for (int i = 0; i < nprops; i++)
+  int count = __atomic_load_n(&nprops, __ATOMIC_ACQUIRE);
+  for (int i = 0; i < count; i++)
     if (callback(props[i], cookie)) return i;
   return 0;
 }
@@ -672,4 +713,209 @@ int setpriority(int which, int who, int prio) {
   if (requested < 0) return 0;
   if (__errno) *__errno() = (int) -r;
   return -1;
+}
+
+extern void *dlsym(void *handle, const char *name);
+#define ACOS_RTLD_NEXT ((void *)-1L)
+
+static volatile long long g_time_offset_ms = 0;
+
+void acosart_set_time_offset(long long offset_ms) {
+  __atomic_store_n(&g_time_offset_ms, offset_ms, __ATOMIC_SEQ_CST);
+}
+
+static long long time_offset_ms(void) {
+  return __atomic_load_n(&g_time_offset_ms, __ATOMIC_RELAXED);
+}
+
+struct acos_timespec {
+  long tv_sec;
+  long tv_nsec;
+};
+
+struct acos_timeval {
+  long tv_sec;
+  long tv_usec;
+};
+
+typedef int (*acos_clock_gettime_fn)(int, struct acos_timespec *);
+typedef int (*acos_gettimeofday_fn)(struct acos_timeval *, void *);
+typedef int (*acos_timespec_get_fn)(struct acos_timespec *, int);
+typedef long (*acos_time_fn)(long *);
+
+static void time_set_errno(int err) {
+  if (__errno) *__errno() = err;
+}
+
+static int raw_clock_gettime(int clk, struct acos_timespec *tp) {
+#if defined(__x86_64__)
+  long r = sys2(228, (long)clk, (long)tp);
+  if (r < 0) {
+    time_set_errno((int)-r);
+    return -1;
+  }
+  return 0;
+#else
+  (void)clk;
+  (void)tp;
+  time_set_errno(38);
+  return -1;
+#endif
+}
+
+static int raw_gettimeofday(struct acos_timeval *tv, void *tz) {
+#if defined(__x86_64__)
+  long r = sys2(96, (long)tv, (long)tz);
+  if (r < 0) {
+    time_set_errno((int)-r);
+    return -1;
+  }
+  return 0;
+#else
+  (void)tv;
+  (void)tz;
+  time_set_errno(38);
+  return -1;
+#endif
+}
+
+static acos_clock_gettime_fn real_clock_gettime(void) {
+  static acos_clock_gettime_fn fn = 0;
+  if (!fn) {
+    fn = (acos_clock_gettime_fn)dlsym(ACOS_RTLD_NEXT, "clock_gettime");
+    if (!fn) fn = raw_clock_gettime;
+  }
+  return fn;
+}
+
+static acos_gettimeofday_fn real_gettimeofday(void) {
+  static acos_gettimeofday_fn fn = 0;
+  if (!fn) {
+    fn = (acos_gettimeofday_fn)dlsym(ACOS_RTLD_NEXT, "gettimeofday");
+    if (!fn) fn = raw_gettimeofday;
+  }
+  return fn;
+}
+
+static int add_overflow(long long a, long long b, long long *out) {
+  if (b > 0 && a > 9223372036854775807LL - b) return 1;
+  if (b < 0 && a < (-9223372036854775807LL - 1) - b) return 1;
+  *out = a + b;
+  return 0;
+}
+
+static int shift_timespec(struct acos_timespec *ts, long long offset_ms) {
+  long long off_sec = offset_ms / 1000;
+  long long off_nsec = (offset_ms % 1000) * 1000000LL;
+  long long sec = 0;
+  if (add_overflow((long long)ts->tv_sec, off_sec, &sec)) {
+    time_set_errno(75);
+    return -1;
+  }
+  long long nsec = (long long)ts->tv_nsec + off_nsec;
+  if (nsec >= 1000000000LL) {
+    nsec -= 1000000000LL;
+    if (add_overflow(sec, 1, &sec)) {
+      time_set_errno(75);
+      return -1;
+    }
+  } else if (nsec < 0) {
+    nsec += 1000000000LL;
+    if (add_overflow(sec, -1, &sec)) {
+      time_set_errno(75);
+      return -1;
+    }
+  }
+  ts->tv_sec = (long)sec;
+  ts->tv_nsec = (long)nsec;
+  return 0;
+}
+
+static int shift_timeval(struct acos_timeval *tv, long long offset_ms) {
+  long long off_sec = offset_ms / 1000;
+  long long off_usec = (offset_ms % 1000) * 1000LL;
+  long long sec = 0;
+  if (add_overflow((long long)tv->tv_sec, off_sec, &sec)) {
+    time_set_errno(75);
+    return -1;
+  }
+  long long usec = (long long)tv->tv_usec + off_usec;
+  if (usec >= 1000000LL) {
+    usec -= 1000000LL;
+    if (add_overflow(sec, 1, &sec)) {
+      time_set_errno(75);
+      return -1;
+    }
+  } else if (usec < 0) {
+    usec += 1000000LL;
+    if (add_overflow(sec, -1, &sec)) {
+      time_set_errno(75);
+      return -1;
+    }
+  }
+  tv->tv_sec = (long)sec;
+  tv->tv_usec = (long)usec;
+  return 0;
+}
+
+int clock_gettime(int clk, struct acos_timespec *tp) {
+  acos_clock_gettime_fn real = real_clock_gettime();
+  long long offset = time_offset_ms();
+  if (clk != 0 || offset == 0) return real(clk, tp);
+  int rc = real(clk, tp);
+  if (rc != 0) return rc;
+  if (shift_timespec(tp, offset) != 0) {
+    tp->tv_sec = 0;
+    tp->tv_nsec = 0;
+    return -1;
+  }
+  return 0;
+}
+
+int gettimeofday(struct acos_timeval *tv, void *tz) {
+  acos_gettimeofday_fn real = real_gettimeofday();
+  long long offset = time_offset_ms();
+  if (offset == 0 || !tv) return real(tv, tz);
+  struct acos_timeval tmp;
+  int rc = real(&tmp, tz);
+  if (rc != 0) return rc;
+  if (shift_timeval(&tmp, offset) != 0) return -1;
+  *tv = tmp;
+  return 0;
+}
+
+static long fallback_time(long *tloc) {
+  struct acos_timespec ts;
+  if (real_clock_gettime()(0, &ts) != 0) return (long)-1;
+  if (tloc) *tloc = ts.tv_sec;
+  return ts.tv_sec;
+}
+
+long time(long *tloc) {
+  static acos_time_fn fn = 0;
+  if (!fn) {
+    fn = (acos_time_fn)dlsym(ACOS_RTLD_NEXT, "time");
+    if (!fn) fn = fallback_time;
+  }
+  long long offset = time_offset_ms();
+  if (offset == 0) return fn(tloc);
+  struct acos_timespec ts;
+  if (real_clock_gettime()(0, &ts) != 0) return (long)-1;
+  if (shift_timespec(&ts, offset) != 0) return (long)-1;
+  if (tloc) *tloc = ts.tv_sec;
+  return ts.tv_sec;
+}
+
+int timespec_get(struct acos_timespec *ts, int base) {
+  static acos_timespec_get_fn fn = 0;
+  if (!fn) fn = (acos_timespec_get_fn)dlsym(ACOS_RTLD_NEXT, "timespec_get");
+  long long offset = time_offset_ms();
+  if (base != 1) {
+    if (fn) return fn(ts, base);
+    return 0;
+  }
+  if (offset == 0 && fn) return fn(ts, base);
+  if (real_clock_gettime()(0, ts) != 0) return 0;
+  if (offset != 0 && shift_timespec(ts, offset) != 0) return 0;
+  return 1;
 }

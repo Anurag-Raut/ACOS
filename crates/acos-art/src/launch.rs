@@ -4342,6 +4342,7 @@ struct ProbeSample {
     /// sample's tree walk: host WINDOW commands it has finished processing, and
     /// how many of those failed. `None` when the guest did not report.
     window_cmd: Option<WindowCmdCounters>,
+    time_cmd: Option<TimeCmdCounters>,
 }
 
 /// CR1FIX #20: the guest's count of finished (and failed) WINDOW commands.
@@ -4376,6 +4377,33 @@ fn window_ack(sample: &ProbeSample, sent: u64, failed_seen: u64) -> WindowAck {
             }
         }
         _ => WindowAck::Pending,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TimeCmdCounters {
+    done: u64,
+    failed: u64,
+    error: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TimeAck {
+    Pending,
+    Applied,
+    Failed(String),
+}
+
+fn time_ack(sample: &ProbeSample, sent: u64, failed_seen: u64) -> TimeAck {
+    match &sample.time_cmd {
+        Some(c) if c.done >= sent => {
+            if c.failed > failed_seen {
+                TimeAck::Failed(c.error.clone())
+            } else {
+                TimeAck::Applied
+            }
+        }
+        _ => TimeAck::Pending,
     }
 }
 
@@ -5806,6 +5834,17 @@ fn drain_tee_lines<R: std::io::Read>(
                             failed: c.get("failed")?.as_u64()?,
                         })
                     });
+                    let time_cmd = value.get("time_cmd").and_then(|c| {
+                        Some(TimeCmdCounters {
+                            done: c.get("done")?.as_u64()?,
+                            failed: c.get("failed")?.as_u64()?,
+                            error: c
+                                .get("error")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                        })
+                    });
                     if let Some(on) = animations_on {
                         set_animations_state(on);
                     }
@@ -5863,6 +5902,7 @@ fn drain_tee_lines<R: std::io::Read>(
                             window_gone,
                             animations_on,
                             window_cmd,
+                            time_cmd,
                         };
                         state.by_process.insert(tag, sample.clone());
                         // `latest` stays the newest sample of **any** process; it
@@ -10215,6 +10255,166 @@ fn rollback_paired_enter_split(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn abort_pending_time(control: &ServiceControl) {
+    let _ = control.submit(
+        serde_json::json!({"op": "time_abort"}),
+        Duration::from_secs(10),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_time_guest_commands(
+    mut reply: serde_json::Value,
+    guest_commands: &[acos_services::GuestCommand],
+    control: &ServiceControl,
+    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    child: &mut std::process::Child,
+    guest_stdin: &mut Option<GuestProbeChannel>,
+    time_cmds_sent: &mut u64,
+    time_failed_seen: &mut u64,
+    frame_wait: Duration,
+) -> serde_json::Value {
+    use std::io::Write;
+    if guest_commands.iter().any(|command| !command.is_time()) {
+        abort_pending_time(control);
+        return serde_json::json!({
+            "ok": false,
+            "cmd": "services",
+            "code": "UNSUPPORTED_ANDROID_API",
+            "error": "a single control reply queued both time and window GuestCommands; time controls cannot be combined with window commands",
+        });
+    }
+    for command in guest_commands {
+        let process = command.process();
+        if process != 0 {
+            abort_pending_time(control);
+            return serde_json::json!({
+                "ok": false,
+                "cmd": "services",
+                "code": "UNSUPPORTED_ANDROID_API",
+                "error": format!(
+                    "guest command `{}` targets secondary process {process}; time controls are delivered only to the primary guest process",
+                    command.control_line()
+                ),
+            });
+        }
+    }
+    let Some(writer) = guest_stdin.as_mut() else {
+        abort_pending_time(control);
+        return serde_json::json!({
+            "ok": false,
+            "cmd": "services",
+            "code": "NO_GUEST_CONTROL",
+            "error": "the guest has no stdin control pipe for time GuestCommand",
+        });
+    };
+    for command in guest_commands {
+        if let Err(err) =
+            writeln!(writer, "{}", command.control_line()).and_then(|()| writer.flush())
+        {
+            abort_pending_time(control);
+            return serde_json::json!({
+                "ok": false,
+                "cmd": "services",
+                "code": "GUEST_IO",
+                "error": format!("failed writing time guest command: {err}"),
+            });
+        }
+        *time_cmds_sent += 1;
+    }
+    let deadline = Instant::now() + frame_wait;
+    let mut applied = false;
+    let mut exited: Option<serde_json::Value> = None;
+    let mut failed: Option<String> = None;
+    while Instant::now() < deadline {
+        if let Some(sample) = command_ack_probe(probe_state, 0) {
+            match time_ack(&sample, *time_cmds_sent, *time_failed_seen) {
+                TimeAck::Pending => {}
+                TimeAck::Applied => {
+                    applied = true;
+                    break;
+                }
+                TimeAck::Failed(error) => {
+                    *time_failed_seen = sample
+                        .time_cmd
+                        .map(|c| c.failed)
+                        .unwrap_or(*time_failed_seen);
+                    failed = Some(error);
+                    break;
+                }
+            }
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            exited = Some(guest_exit_reply(
+                "services",
+                format!("the guest exited before it acknowledged the time control: {status}"),
+                probe_state,
+                Some(status),
+                serde_json::json!({}),
+            ));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if let Some(exit_reply) = exited {
+        abort_pending_time(control);
+        return exit_reply;
+    }
+    if let Some(error) = failed {
+        abort_pending_time(control);
+        return serde_json::json!({
+            "ok": false,
+            "cmd": "services",
+            "code": "GUEST_TIME_FAILED",
+            "error": format!("the guest failed to apply the time control: {error}"),
+        });
+    }
+    if !applied {
+        abort_pending_time(control);
+        return serde_json::json!({
+            "ok": false,
+            "cmd": "services",
+            "code": "NO_FRESH_TREE",
+            "error": "the guest published no probe sample acknowledging the time control",
+        });
+    }
+    match control.submit(
+        serde_json::json!({"op": "time_commit"}),
+        Duration::from_secs(10),
+    ) {
+        Some(ServiceControlReply {
+            reply: commit, ..
+        }) => {
+            if commit.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                if let Some(obj) = reply.as_object_mut() {
+                    if let Some(value) = commit.get("value") {
+                        obj.insert("value".into(), value.clone());
+                    }
+                    if let Some(attached) = commit.get("attached") {
+                        obj.insert("attached".into(), attached.clone());
+                    }
+                    if let Some(modules) = commit.get("modules") {
+                        obj.insert("modules".into(), modules.clone());
+                    }
+                }
+                reply
+            } else {
+                abort_pending_time(control);
+                commit
+            }
+        }
+        None => {
+            abort_pending_time(control);
+            serde_json::json!({
+                "ok": false,
+                "cmd": "services",
+                "code": "SERVICE_CONTROL_TIMEOUT",
+                "error": "the peer thread did not answer time_commit within 10 s",
+            })
+        }
+    }
+}
+
 fn interactive_serve(
     density_dpi: u32,
     boot_image: &crate::boot_image::BootImageReport,
@@ -10269,6 +10469,8 @@ fn interactive_serve(
     // failed-command count already reported to the host.
     let mut window_cmds_sent: u64 = 0;
     let mut window_failed_seen: u64 = 0;
+    let mut time_cmds_sent: u64 = 0;
+    let mut time_failed_seen: u64 = 0;
     let mut pending_split_focus: Option<(String, String)> = None;
     let startup_deadline = started + startup_budget;
     // P9: the drain thread signals this on every parsed probe sample, so the
@@ -12103,7 +12305,22 @@ fn interactive_serve(
                             .get("ok")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
-                        if reply_ok && !guest_commands.is_empty() {
+                        if reply_ok
+                            && guest_commands.iter().any(acos_services::GuestCommand::is_time)
+                        {
+                            reply = handle_time_guest_commands(
+                                reply,
+                                &guest_commands,
+                                control,
+                                probe_state,
+                                child,
+                                &mut guest_stdin,
+                                &mut time_cmds_sent,
+                                &mut time_failed_seen,
+                                frame_wait,
+                            );
+                            reply
+                        } else if reply_ok && !guest_commands.is_empty() {
                             paired_enter_split = is_paired_enter_split(&svc_id, &request, &reply);
                             let mut dispatch_err: Option<serde_json::Value> = None;
                             for command in &guest_commands {
@@ -14311,6 +14528,32 @@ fn service_request(
                     "modules": modules.verdict_modules(),
                 })
             })
+        }
+        "time_commit" | "time_abort" => {
+            let ctl_op = if op == "time_commit" {
+                acos_services::modules::time::COMMIT_TIME_OP
+            } else {
+                acos_services::modules::time::ABORT_TIME_OP
+            };
+            modules
+                .control(
+                    peer.host_mut(),
+                    acos_services::modules::time::MODULE_ID,
+                    ctl_op,
+                    &serde_json::Value::Null,
+                )
+                .map(|value| {
+                    serde_json::json!({
+                        "id": acos_services::modules::time::MODULE_ID,
+                        "op": "ctl",
+                        "value": value,
+                        "attached": modules.attached().iter().map(|(id, profile)| serde_json::json!({
+                            "id": id,
+                            "profile": profile.as_str(),
+                        })).collect::<Vec<_>>(),
+                        "modules": modules.verdict_modules(),
+                    })
+                })
         }
         "multiwindow_rollback" => modules.control(
             peer.host_mut(),

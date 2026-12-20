@@ -1160,7 +1160,7 @@ A step is a **one-key map**. Valid keys:
 | `set_locale` | `locale` (`en-US`, `pt_BR`) |
 | `set_density` | `density_dpi` (72..1000) |
 | `set_theme` | `theme: light\|dark` (ART; live uiMode change across non-finishing activities) or `system` (refused) |
-| `set_time` | `timestamp` (RFC 3339 UTC), optional `timezone` |
+| `set_time` | `timestamp` (RFC 3339 UTC), optional `timezone` — ART via `system.time` (auto-attaches live when detached); applies timezone then clock and broadcasts `TIMEZONE_CHANGED` then `TIME_SET` |
 | `call_activity_method` | optional — only debuggable/source-owned builds with an injected hook |
 
 Explicitly **not** in the format: `sleep`. `wait_for` and assertions are
@@ -2037,7 +2037,7 @@ time and checks that the matching **capability** is switched on first:
 | `reset` | `reset` | `reset` |
 | `environment` | `set_network`, `set_permission`, `set_locale`, `set_density`, `set_theme`, `set_time` | `configure` |
 
-On the ART backend `environment` is enabled for `set_theme` (`light`/`dark`); the other `EnvironmentChange` steps still return `UNSUPPORTED_BACKEND`. Live theme changes update every non-finishing activity in the process: `android:configChanges="uiMode"` activities receive `onConfigurationChanged`, others are relaunched with state restored. `UiModeManager.setNightMode()` through Binder updates manager and WMS state but does not push a configuration change to already-running activities; drive live delivery through `service_ctl: {module: ui, op: set_theme}` / `acos_service_ctl` or `set_theme`. When `webview` is attached and dark is requested, the verdict carries `webview_css_color_scheme: "unchanged"` and a `fidelity_note` because Chromium `prefers-color-scheme` is not changed.
+On the ART backend `environment` is enabled for `set_theme` (`light`/`dark`) and `set_time`; the other `EnvironmentChange` steps (`set_network`, `set_permission`, `set_locale`, `set_density`) still return `UNSUPPORTED_BACKEND`. Live theme changes update every non-finishing activity in the process: `android:configChanges="uiMode"` activities receive `onConfigurationChanged`, others are relaunched with state restored. `UiModeManager.setNightMode()` through Binder updates manager and WMS state but does not push a configuration change to already-running activities; drive live delivery through `service_ctl: {module: ui, op: set_theme}` / `acos_service_ctl` or `set_theme`. When `webview` is attached and dark is requested, the verdict carries `webview_css_color_scheme: "unchanged"` and a `fidelity_note` because Chromium `prefers-color-scheme` is not changed. `set_time` uses the optional `system.time` module (`real`, hot attach, off by default, zero cost when unused): it attaches the module live when detached, applies optional `set_timezone {tz}` then `set_time {timestamp_ms}`, and fails with `GUEST_TIME_FAILED` (`INVALID_ARGUMENT`) if the guest refuses or times out. The control updates `persist.sys.timezone`, `auto_time_zone=0`/`auto_time=0`, `TimeZone.getDefault()`, broadcasts `ACTION_TIMEZONE_CHANGED` then `ACTION_TIME_CHANGED`, and shifts only the per-session `CLOCK_REALTIME` (Java and native libc realtime calls; monotonic clocks unchanged). Direct syscalls and vDSO reads are not interposed and keep the host clock.
 
 A method that is not implemented returns `BackendError::Unsupported`; the
 executor turns that into `status: unsupported`, code `UNSUPPORTED_BACKEND`, with

@@ -34,6 +34,7 @@ At launch the session also auto-attaches `system.permissions` (`real`) when the 
 | `system.jobs` | `off`, `scripted` | `hot` | `in-process` | 2 | 5 | scripted JobScheduler and AlarmManager control surface: lists pending jobs/alarms, binds and runs/stops JobService jobs on demand via IJobService/IJobCallback, fires PendingIntent, alarm-clock, and listener alarms on demand with early_by_ms and repeating re-arm; never auto-runs or shifts the guest clock | `jobscheduler`, `alarm` | `status`, `list`, `run`, `stop`, `fire`, `cancel_all`, `events`, `reset` |
 | `system.battery` | `off`, `scripted` | `hot` | `in-process` | 1 | 5 | scripted battery, charging, device-idle and storage-low state with sticky ACTION_BATTERY_CHANGED, transition broadcasts, batteryproperties and batterystats; no real hardware | `batteryproperties`, `batterystats`, broadcast `android.intent.action.BATTERY_CHANGED`, broadcast `android.intent.action.ACTION_POWER_CONNECTED`, broadcast `android.intent.action.ACTION_POWER_DISCONNECTED`, broadcast `android.intent.action.BATTERY_LOW`, broadcast `android.intent.action.BATTERY_OKAY`, broadcast `android.intent.action.DEVICE_STORAGE_LOW`, broadcast `android.intent.action.DEVICE_STORAGE_OK` | `status`, `set`, `reset` |
 | `gms` | `off`, `stub`, `scripted` | `hot` | `in-process` | 1 | 5 | synthetic unsigned com.google.android.gms package (versionCode 230000000, targetSdk 34), SEND permission reservation and exported AcosFcmService; fcm token config, scripted IMessenger token replies and status/set_token controls | broadcast `com.google.android.c2dm.intent.RECEIVE` | `status`, `set_token` |
+| `system.time` | `off`, `real` | `hot` | `in-process` | 1 | 1 | per-session guest time zone and CLOCK_REALTIME offset; sets persist.sys.timezone, TimeZone.getDefault() and auto_time/auto_time_zone settings, broadcasts ACTION_TIMEZONE_CHANGED and ACTION_TIME_CHANGED, leaves monotonic clocks unchanged | broadcast `android.intent.action.TIMEZONE_CHANGED`, broadcast `android.intent.action.TIME_SET` | `status`, `set_timezone`, `set_time` |
 | `hw.usb` | `off`, `stub` | `hot` | `in-process` | 1 | 2 | USB host: stub (no USB hardware), empty device list and no configured functions | `usb` | — |
 | `hw.midi` | `off` | `hot` | `in-process` | 1 | 1 | MIDI: off (no MIDI hardware), off node answers empty device lists and null device info | `midi` | — |
 | `system.dropbox` | `off`, `stub` | `hot` | `in-process` | 1 | 2 | DropBox: stub (no system DropBox), no entries and no enabled tags | `dropbox` | — |
@@ -168,6 +169,9 @@ At launch the session also auto-attaches `system.permissions` (`real`) when the 
 | `system.battery` | `reset` | none — reset to scripted defaults (charging=false, level=80, idle=false, storage_low=false) and update sticky broadcast |
 | `gms` | `status` | none — synthetic gms package, service, fcm token_set, counters and spoofed_signature |
 | `gms` | `set_token` | {token: string} — scripted only; updates the FCM token and returns status |
+| `system.time` | `status` | none — current timezone, offset_ms and pending state |
+| `system.time` | `set_timezone` | {tz} — IANA time zone id; sets persist.sys.timezone, TimeZone.getDefault() and broadcasts ACTION_TIMEZONE_CHANGED |
+| `system.time` | `set_time` | {timestamp_ms} or {offset_ms} — per-session CLOCK_REALTIME offset visible to Java and native clocks; broadcasts ACTION_TIME_CHANGED |
 
 ## Names with no module attached
 

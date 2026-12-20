@@ -705,7 +705,8 @@ A step is a **one-key map**. Valid keys:
 | `set_network` | `offline`, `rules[]` (`method`,`url`,`status`,`headers`,`body`,`delay_ms`,`times`) — unsupported on ART (`environment: false`; use `service_ctl` `network`) |
 | `set_permission` | `permission`, `state: grant\|deny\|revoke\|reset` — unsupported on ART (`environment: false`; use `service_ctl` `system.permissions`) |
 | `set_theme` | `theme: light\|dark` — sets Android night mode (`Configuration.uiMode`) live through the same `ActivityThread` configuration-change path as `rotate`: an Activity that declares `android:configChanges="uiMode"` gets `onConfigurationChanged`; one that does not is recreated with state restored. All non-finishing activities in the process are updated. Refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. `theme: system` is `UNSUPPORTED_BACKEND` (no system night setting). To launch already dark, set the scenario's top-level `theme: dark` (or `acos_launch {theme}` / `acos launch --theme dark`). |
-| `set_locale` / `set_density` / `set_time` | `locale` / `density_dpi` / `timestamp` — unsupported on ART (`UNSUPPORTED_BACKEND`, `capability: environment`) |
+| `set_locale` / `set_density` | `locale` / `density_dpi` — unsupported on ART (`UNSUPPORTED_BACKEND`, `capability: environment`) |
+| `set_time` | `timestamp` (RFC 3339 UTC), optional `timezone` — sets the per-session guest wall clock and/or time zone on ART through `system.time` (`real`, hot): attaches the module live when detached, applies `set_timezone {tz}` when given, then `set_time {timestamp_ms}`; guest-side failure refuses the step (`GUEST_TIME_FAILED`, `INVALID_ARGUMENT`). See the time-zone and guest-clock note below. |
 | `service_ctl` | `module`, `op` (`attach`/`detach`/a module control op), optional `profile`+`config` (attach), `args` (control arguments), `expect` (a JSON subset the reply must contain — this is what makes the op an assertion) |
 | `dev_server` | `op` (`start`\|`edit`\|`wait_serves`\|`fast_refresh`\|`reload`\|`dev_menu`\|`stop`) — drives a run-owned host Metro server for a React Native dev loop (`needs_env: [pasta, metro]`); `start` copies `project`, opens the relay host-loopback opt-in (`expose_to_guest`, default `true`), optionally writes the app's `debug_http_host = localhost:<port>` before the guest boots (`debug_http_host: true`, must precede `launch`), and waits for `/status`; `edit` edits only the copy; `fast_refresh` (default) waits for Metro to serve the edit for `/hot` delivery; `reload` sends best-effort `POST /reload`; `dev_menu` opens the RN dev menu without a shake (Metro `/message` broadcast `devMenu`; fails when no React Native app is connected, or when the peer probe could not tell); `stop` terminates Metro and deletes the copy (also enforced automatically on every exit path, failure, or timeout) |
 | `assert_js_error` | the React Native JS error (redbox / LogBox / `ExceptionsManager`) in scope: `name` (exact), `message` (substring), `file` (frame file suffix) + `line`, `symbolicated`; or `none: true` (no error, e.g. after a fix + reload — usually with `since_previous_step: true`, or `since_last_js_assert: true` when the fix spans several steps); or `bundle_unreachable: true`. Optional `timeout_ms` (counted from the start of the step, its first log fetch included) waits until the whole assertion holds, source frame included; no read starts after it, and evidence completed later never passes the step (without it, one read). An unreachable bundle fails a JS-error assertion as `BUNDLE_UNREACHABLE` (blocked), never as a JS fail. When the screen and a log line fetched after it was read disagree on whether the bundle failure or the JS error came last, every form fails with `order unknown` (`ASSERTION_FAILED`); with `timeout_ms` the step reads again first. A blank/placeholder (non-meaningful) frame is no screen evidence: `none: true` never passes on it (`NO_FRESH_FRAME`; with `timeout_ms` the step reads again first), while log evidence is judged as usual |
@@ -1749,13 +1750,31 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   first). (`rust-vm` does not support `rotate` and returns `UNSUPPORTED_BACKEND`.)
 * **Dark theme on ART.** `acos_launch {theme:"light"|"dark"}` / `acos launch --theme dark` / a scenario's top-level `theme: dark` set `Configuration.uiMode` before the first frame, so `-night` resources and day/night themes are dark from the first frame. Change it live with `acos_service_ctl {module:"ui", op:"set_theme", args:{"theme":"dark"|"light"}}` (CLI: `acos session ctl --module ui --op set_theme --args '{"theme":"dark"}'`) or scenario `set_theme` / `service_ctl: {module: ui, op: set_theme}`. `UiModeManager.getNightMode()`/`setNightMode()` answer the same state (`MODE_NIGHT_NO=1`, `MODE_NIGHT_YES=2`; auto/custom schedules are unsupported; an invalid mode raises `IllegalArgumentException`); the Binder `setNightMode()` updates manager and WMS state but does not push a live configuration change to already-running activities, so use the `ui` control op or `set_theme` for live delivery. Activities declaring `android:configChanges="uiMode"` get `onConfigurationChanged`; others are relaunched with saved state via `ActivityRelaunchItem`, as AOSP does, and all non-finishing activities in the process are updated. Live theme is refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. `theme: system` is `UNSUPPORTED_BACKEND`.
 * **WebView CSS color-scheme is not changed by ACOS theme control.** If the `webview` module is attached, the host-shared Chromium broker has no theme channel: `prefers-color-scheme` keeps the broker default. Theme replies and `acos verify` verdicts for a dark request carry `webview_css_color_scheme: "unchanged"` and an explicit `fidelity_note`; Android framework resources (`-night`) and `uiMode` are changed, WebView CSS is not.
-* **Other environment steps (`set_locale`, `set_density`, `set_time`) are unsupported on ART.**
-  `set_locale`, `set_density`, `set_time`, and the `EnvironmentChange`-based
-  `set_network` / `set_permission` scenario steps return `UNSUPPORTED_BACKEND`
+* **Other environment steps (`set_locale`, `set_density`) are unsupported on ART.**
+  `set_locale`, `set_density`, and the `EnvironmentChange`-based `set_network` /
+  `set_permission` scenario steps return `UNSUPPORTED_BACKEND`
   (`capability: environment`). Drive network and permissions on ART through
   `service_ctl` / `acos_service_ctl` / `acos_net` (`network`,
-  `system.permissions`); locale, density, and guest clock overrides are not
-  implemented on ART.
+  `system.permissions`); locale and density overrides are not implemented on ART.
+* **Guest time zone and wall clock on ART (`system.time`).** The optional
+  `system.time` module (`off` by default, `real`, hot attach, 0 MiB and 0 ms
+  when unused) provides `status`, `set_timezone {tz}` and `set_time {timestamp_ms}
+  | {offset_ms}` through `acos_service_ctl`, `acos session ctl`, and scenario
+  `service_ctl`; the `set_time` scenario step uses the same module (it attaches
+  the module live when detached). `set_timezone` validates a strict IANA id
+  against guest `TimeZone.getAvailableIDs()`, updates `persist.sys.timezone`,
+  Settings Global `auto_time_zone=0`, and `TimeZone.getDefault()`, then
+  broadcasts `ACTION_TIMEZONE_CHANGED` (`time-zone` extra). `set_time` sets only
+  the per-session `CLOCK_REALTIME` offset (monotonic clocks, `elapsedRealtime`
+  and `nanoTime` stay true), updates Settings Global `auto_time=0`, broadcasts
+  `ACTION_TIME_CHANGED`, and is visible to `System.currentTimeMillis()`, `Date`,
+  and native `time()`, `gettimeofday()`, `clock_gettime(CLOCK_REALTIME)` and
+  `timespec_get(TIME_UTC)`. Direct syscalls and vDSO clock reads bypass
+  `libartshim.so` interposition and observe the host clock. The control returns
+  pending until the guest acknowledges, then commits the property/settings/
+  broadcast and returns the applied state; a second control while pending is
+  refused, a guest failure or timeout aborts without applying state, and
+  detaching clears pending state while keeping applied time zone and offset.
 * **App types, one row per route.** Same APK, same engine, same verdict rules:
 
   | app type | MCP session tools (`acos_launch` -> `acos_verify`) | CLI `acos launch/observe/verify --engine art` | notes |

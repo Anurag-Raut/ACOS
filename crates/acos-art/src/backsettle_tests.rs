@@ -289,6 +289,7 @@
                 window_gone: false,
                 animations_on: None,
                 window_cmd: None,
+                time_cmd: None,
             }
         }
         let bind = Some(ReshownOutcome::Bind(0x10, 3));

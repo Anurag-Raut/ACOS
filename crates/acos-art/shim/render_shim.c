@@ -246,6 +246,22 @@ JNIEXPORT jint JNICALL Java_dev_acos_art_RenderNat_register(JNIEnv* env, jclass 
     return rc;
 }
 
+JNIEXPORT jint JNICALL Java_dev_acos_art_RenderNat_setTimeOffset(
+        JNIEnv* env, jclass klass, jlong offsetMs) {
+    (void)env; (void)klass;
+    typedef void (*acos_set_time_offset_fn)(long long);
+    static acos_set_time_offset_fn fn = NULL;
+    if (fn == NULL) {
+        fn = (acos_set_time_offset_fn)dlsym(RTLD_DEFAULT, "acosart_set_time_offset");
+    }
+    if (fn == NULL) {
+        LOG("RenderNat.setTimeOffset: acosart_set_time_offset not found in libartshim.so");
+        return 0;
+    }
+    fn((long long)offsetMs);
+    return 1;
+}
+
 // ------------------------------------------------ (4) Camera Option A frame sink
 //
 // CAMERA3 (ADR camera frames Option A): the host Session Controller (`hw.camera`

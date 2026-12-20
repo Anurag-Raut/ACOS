@@ -858,8 +858,6 @@ impl ServiceObject for AlarmService {
                 }
                 Vec::new()
             }
-            "setTimeZone" => Vec::new(),
-            "setTime" => vec![Value::Bool(true)],
             // No idle deadline is scheduled; `Long.MAX_VALUE` is the platform's
             // "no next wake from idle" value.
             "getNextWakeFromIdleTime" => vec![Value::Long(i64::MAX)],
@@ -1576,5 +1574,23 @@ mod tests {
                 drop_reason: None,
             }
         );
+    }
+
+    #[test]
+    fn alarm_time_controls_are_unsupported_not_fake_success() {
+        let state = Arc::new(Mutex::new(AlarmState::new()));
+        let mut svc = AlarmService::with_pms(state, pms_for("dev.acos.app", 10001));
+        for name in ["setTimeZone", "setTime"] {
+            let err = svc
+                .call(DESCRIPTOR, method(name), &[Value::Str(Some("x".into()))])
+                .expect_err("alarm service must not fake time control success");
+            assert_eq!(err.code(), "UNSUPPORTED_ANDROID_API");
+            match err {
+                ServiceError::UnsupportedAndroidApi { method, .. } => {
+                    assert_eq!(method, name);
+                }
+                other => panic!("expected UnsupportedAndroidApi, got {other:?}"),
+            }
+        }
     }
 }

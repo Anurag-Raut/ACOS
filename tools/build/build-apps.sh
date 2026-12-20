@@ -201,6 +201,18 @@ build_media_playback_probe() {
     fi
 }
 
+build_time_probe() {
+    local jni_work="$BUILD_DIR/time-probe-jni"
+    rm -rf "$jni_work"
+    mkdir -p "$jni_work/x86_64" "$jni_work/arm64-v8a"
+    echo "build-apps: [time-probe] compiling native libs"
+    "$NDK_BIN/x86_64-linux-android26-clang" -shared -fPIC -O2 \
+        -o "$jni_work/x86_64/libtimeprobe.so" "$APPS_DIR/time-probe/jni/timeprobe.c"
+    "$NDK_BIN/aarch64-linux-android26-clang" -shared -fPIC -O2 \
+        -o "$jni_work/arm64-v8a/libtimeprobe.so" "$APPS_DIR/time-probe/jni/timeprobe.c"
+    build_apk time-probe "$jni_work:lib"
+}
+
 # K5b: `ACOS_APP_ONLY="a b"` builds just the named fixtures, so one app can be
 # iterated without rebuilding the whole corpus.
 if [ -n "${ACOS_APP_ONLY:-}" ]; then
@@ -215,6 +227,8 @@ if [ -n "${ACOS_APP_ONLY:-}" ]; then
             build_media_playback_probe targeted
         elif [ "$app" = "camerax-probe" ]; then
             "$ROOT/tools/build/build-camerax-probe.sh"
+        elif [ "$app" = "time-probe" ]; then
+            build_time_probe
         else
             build_apk "$app"
         fi
@@ -239,6 +253,9 @@ echo "build-apps: [hello-jni] compiling native libs"
 "$NDK_BIN/aarch64-linux-android26-clang" -shared -fPIC -O2 \
     -o "$JNI_WORK/arm64-v8a/libhellojni.so" "$APPS_DIR/hello-jni/jni/hello-jni.c"
 build_apk hello-jni "$JNI_WORK:lib"
+
+# --- time-probe --------------------------------------------------------------
+build_time_probe
 
 # --- native-hello ------------------------------------------------------------
 # Java Application calls a bundled libnativehello.so from onCreate (String,
