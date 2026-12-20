@@ -2671,3 +2671,69 @@ Exact W2 command block run on `v0100/finish-w2` with private slice sockets, `CAR
 - The framework reports initial resource height `842`, landscape width/height `914/411`, and returned portrait height `914`, while `DisplayMetrics` pixel height remains `2209`. The fixture reports observed values and the scenario asserts those values; U2 does not change configuration geometry behavior.
 - U2 adds small identity fields to probe lines and bounded writes on the owned secondary pipe. No release metrics table change and no measured performance claim are made.
 - Raw scenario evidence stays local under `.cache/verify/`; only the scoped source, fixture, scenarios, and this report are committed. Disposable `.cache/target` is deleted after evidence collection; other builders' caches and worktrees are untouched.
+
+## W · Prove cache behavior in ART and Tuta
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-w` |
+| Base | `cdf37d866bf1874e39a2f4716458eac5254497ec` (`origin/v0100/finish-w2`) |
+| Scope | WebView probe cache arm, fixture-local W0 counted-resource host server, positive cache scenario and wrong-count negative twin |
+| Changed files | `fixtures/apps/webview-probe/src/dev/acos/fixtures/webview/MainActivity.java`, `fixtures/apps/webview-probe/devserver/react-native/cli.js`, `fixtures/apps/webview-probe/devserver/metro/README.md`, `scenarios/webview-cache.yaml`, `scenarios/negative/webview-cache-wrong.yaml`, `results/handoff/V0100/REPORT.md` |
+| Acceptance | Provider build, `release_build`, probe build, scenario pair, `engine_cache_scope`, Tuta replay with pinned checks, layout check and `git diff --check` all passed |
+| Tests | `engine_cache_scope`: 5/5 passed; `wv_provider` extra check: 14/14 passed; scenario pair: 1/1 positive pass and 1/1 pinned negative failure (`ASSERTION_FAILED`, no false pass) |
+| Tuta result | Crash remains, but the provider `clearCache` error is gone; the next blocker is `CookieManager.setAcceptCookie(false)` |
+| Local report | `results/handoff/V0100/REPORT.md` (this section); raw evidence in `~/acos-evidence/v0100/W/` |
+
+### Implementation
+
+- `MainActivity.runCache()` loads a host page from `http://127.0.0.1:18081/cache-page?step=`. It loads cold, warm, after `clearCache(false)` cold and warm, and after `clearCache(true)` cold and warm. It keeps a cookie and `localStorage` value across all six states.
+- `fixtures/apps/webview-probe/devserver/react-native/cli.js` is a fixture-local Node HTTP server started by the scenario `dev_server` step. It serves the W0 counted resources `/res/shared.js`, `/res/shared.css`, `/res/shared.svg` and `/res/data.txt` with exact W0 markers, `Cache-Control: public, max-age=3600` and ETags. The `/cache-page` response is `no-store`. `/__counts` reports server-side request counts.
+- The fixture uses the real WebView provider through the fresh W2 provider APK selected by `ACOS_WEBVIEW_PROVIDER_APK`. The shared boot image and default app/module settings were not changed.
+- `scenarios/webview-cache.yaml` asserts ordered `WVProbe` states, ordered provider completion events and the final state text. `scenarios/negative/webview-cache-wrong.yaml` expects state#5 to have count 2 instead of the observed count 3. Its wrong final assertion must fail with `ASSERTION_FAILED`.
+- Both scenarios declare `needs_env: [metro]` because the scenario validator requires the Metro capability for any `dev_server` step. A local ignored symlink `.cache/rn-0.81.4 -> /home/user/acos/.cache/rn-0.81.4` satisfied that host prerequisite.
+
+### Positive and negative evidence
+
+- **Positive scenario:** `verdict.json` status `pass`, wall `1229 ms`. Cold and warm loads show `scriptCount=1 cssCount=1 imgCount=1 dataCount=1`. After `clearCache(false)`, the cold load shows `scriptCount=2 cssCount=2 imgCount=2 dataCount=2` and the warm load stays at 2. After `clearCache(true)`, the cold load shows `scriptCount=3 cssCount=3 imgCount=3 dataCount=3` and the warm load stays at 3. All six states show `cookie=keep ls=keep`.
+- **Ordered provider events:** `view.loadUrl done view=1` twice, `view.clearCache done view=1 includeDiskFiles=false`, two more `view.loadUrl done view=1`, `view.clearCache done view=1 includeDiskFiles=true`, then two more `view.loadUrl done view=1`. The synchronous `view.loadUrl view=...` request log can precede the clear completion log. Completion order is clear done before the following load done.
+- **Negative twin:** workability report `ok=True`, `total=2`, `passed=1`, `pinned_failed=1`, `failed=0`, `false_pass=0`, `expectation_mismatch=0`. The wrong final `assert_text` failed with error code `ASSERTION_FAILED` at wall `6279 ms`. Actual state#5 text has `scriptCount=3 cssCount=3 imgCount=3 dataCount=3`, while the expected wrong text has count 2. The failure is an assertion failure, not a crash or timeout.
+- **Second-Session scope:** the scenario runner uses one active Session. The required second-Session warm proof comes from `engine_cache_scope` passing `view_clear_cache_serializes_pending_load_and_keeps_other_session_warm_and_fair` and `view_clear_cache_scopes_to_session_and_preserves_state`. The extra `wv_provider` run also passed `clear_cache_simultaneous_contexts_stay_isolated` and the other three W2 cache tests.
+
+### Tuta Calendar replay
+
+- **Before:** archived session exit crashed at `WebViewChromium.clearCache(WebViewChromium.java:59)` with `UnsupportedOperationException: ACOS WebView provider: unsupported method WebViewProvider.clearCache(Z)V`, called from `MainActivity.onCreate` at r8 line 650.
+- **After:** replay of `Tuta Calendar 375.261202.1` with SHA-256 `ef6a3018a334963a1808d06166e3a1fb0823faf4379ea1b917ae66bf7aaf9759` returned `result=crash`, `code=APP_CRASHED`. Pinned `jq` checks passed. No `unsupported method WebViewProvider.clearCache` string appears in the cause, `unsupported_apis`, session exit record or logcat.
+- **Downstream blocker:** the crash moved to `UnsupportedOperationException: ACOS WebView provider: CookieManager.setAcceptCookie(false) cannot be honoured: the session Chromium context has no global cookie-disable control` at `AcosCookieManager.setAcceptCookie(AcosCookieManager.java:57)`, called from `MainActivity.onCreate` at r8 line 669. This is later than the baseline `clearCache` call at line 650, so the `clearCache` call no longer throws.
+- **Honest limit:** the provider wrapper accepted `clearCache` before the engine view existed and queued it. The later `setAcceptCookie(false)` throw ends `onCreate` before view creation, so Tuta logs no `view.create` or `view.clearCache done`, and the replay does not prove a broker clear for Tuta. It proves the old provider `clearCache` crash is gone and reports the next blocker without upgrading the app.
+
+### Commands and counts
+
+Exact W command block was run on `v0100/finish-w` with `ACOS_ART_SLOTS=2`, `ACOS_ART_EXCLUSIVE=1`, private slice sockets, `CARGO_TARGET_DIR=$PWD/.cache/target`, shared font/cache paths and guarded execution (`12G` / `1800s`).
+
+| Command | Result |
+|---|---|
+| `ACOS_NO_GUARD_BUILD=1 bash tools/dev/link-worktree-prereqs.sh` | Prereqs linked; local Metro symlink added for scenario validation |
+| `ln -sfn /home/user/acos/.cache/webview .cache/webview` | Exit 0 |
+| `ACOS_GUARDED=1 release_guard tools/build/build-webview-provider.sh` | Exit 0; `webview-provider.apk` `61843` bytes, SHA-256 `f2198e65d2fccff917aa05877a0d83532d7a53c859040891eb398dca8e22b138` |
+| `release_build` (`cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview`) | Exit 0 |
+| `ACOS_APP_ONLY="webview-probe" release_guard tools/build/build-apps.sh` | Exit 0; `webview-probe.apk` `29458` bytes, SHA-256 `7b807515ed63d2b875ddef8e555eafef5fc3270e84508f422694fe849877abec` |
+| `release_scenarios "scenario:webview-cache,scenario:negative/webview-cache-wrong"` | Exit 0; report `ok=True`, `passed=1`, `pinned_failed=1`, `failed=0`, `false_pass=0`, `expectation_mismatch=0` |
+| `release_engine --test engine_cache_scope` | Exit 0; `5 passed; 0 failed; 0 ignored` in `3.11s` |
+| `release_engine --test wv_provider` (extra check) | Exit 0; `14 passed; 0 failed; 0 ignored` in `1.00s` |
+| `art_run python3 tools/compat/run-app-set.py --acos "$CARGO_TARGET_DIR/release/acos" --apk-dir /home/user/acos/.cache/compat-apks --keep-scratch --json-out "$run/sweep.json" --only "Tuta Calendar"` | Exit 0; one Tuta row, `result=crash`, `code=APP_CRASHED` |
+| Pinned Tuta `jq` name/hash/exit checks and no-`clearCache` signature loop | Exit 0; printed `true`, row output, `true` |
+| `tools/verify/check-layout.sh` | Exit 0; `check-layout: ok` |
+| `git diff --check` | Exit 0 |
+
+### Unresolved failures and limitations
+
+- Tuta Calendar still crashes before its first live frame at `CookieManager.setAcceptCookie(false)`. That blocker is outside the W scope. No pass is claimed for Tuta.
+- The scenario pair proves `clearCache(false/true)` in one ART Session. Concurrent second-Session warmth and isolation are proved by the named engine and provider tests, not by a multi-Session scenario.
+- Both scenarios need the Metro host prerequisite symlink in a clean worktree because `dev_server` validation checks `needs_env: [metro]`.
+- No false pass occurred. The negative twin failed at its wrong final assertion with `ASSERTION_FAILED`. No cross-Session effect was observed.
+
+### Metric impact
+
+- No production source change in this slice. The changes are fixture code, scenario files and the report. No performance or RSS claim is made; the positive scenario wall was `1229 ms` and the negative twin wall was `6279 ms`.
+- Disposable `.cache/target` was deleted after evidence collection. Raw logs and reports were copied to `~/acos-evidence/v0100/W/` and kept out of Git.
