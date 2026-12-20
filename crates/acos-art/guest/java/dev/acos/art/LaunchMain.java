@@ -7781,6 +7781,7 @@ public final class LaunchMain {
                 "register_android_media_AudioEffectDescriptor",
                 "register_android_media_AudioProductStrategies",
                 "register_android_media_AudioSystem",
+                "register_android_media_AudioRecord",
                 "register_android_media_AudioTrack",
                 "register_android_media_AudioVolumeGroupChangeHandler",
                 "register_android_media_AudioVolumeGroups",
