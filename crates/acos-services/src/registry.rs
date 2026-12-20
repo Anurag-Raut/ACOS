@@ -267,7 +267,6 @@ pub fn install_with_handles_and_insets(
     // Auxiliary binders returned by other services.
     let controller = host.register_aux("android.app.IActivityClientController");
     let provider = host.register_aux("android.content.IContentProvider");
-    host.register_aux("android.content.pm.IPackageInstaller");
 
     // WMS state machine (T-29); the runtime transport owns the wire codecs.
     let wms_install = crate::wms::install_with_insets(host, insets);
@@ -462,6 +461,12 @@ pub fn install_with_handles_and_insets(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .prompts = Some(Arc::clone(&prompts));
+    let package_installer = host.register_dynamic(
+        crate::pms::PACKAGE_INSTALLER_DESCRIPTOR,
+        Box::new(crate::pms::PackageInstallerService::new(Arc::clone(
+            &pms_shared,
+        ))),
+    );
     {
         let mut a11y_state = a11y
             .lock()
@@ -540,7 +545,8 @@ pub fn install_with_handles_and_insets(
         // list from it), wired to the one runtime-permission table (MODNOTIF2).
         let pms_state = Arc::clone(&pms_shared);
         let pms_permissions = Arc::clone(&permissions);
-        move |w| {
+        move |mut w| {
+            w.package_installer = package_installer;
             {
                 let mut state = pms_state
                     .lock()

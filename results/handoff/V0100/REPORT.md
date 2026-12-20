@@ -1718,3 +1718,56 @@ Note: `acos-services --lib` initially failed on 3 missing gitignored fixture APK
 - In `acos verify`, a second `launch:` step reuses the existing Guest App Process, so the temporary hot-attach proof timed out waiting for `VIBRATOR hasVibrator=true` (proving the cached wrapper stays false); the fresh-process `true` check was verified by `scenario:tail-vibrator`.
 - No new runtime memory or CPU cost (removes an unused tombstone binder when `feedback.vibrator` is `off`; 0 MiB added).
 - Disposable `.cache/target` deleted after collecting evidence.
+
+## I — `IPackageInstaller` queries and callbacks (`v0100/finish-i`)
+
+| Item | Value |
+|---|---|
+| Branch | `v0100/finish-i` |
+| Base | `f9e14db97b6ddf9ce4eab1b50f414b6cabae5670` (`origin/release/0.10.0`) |
+| Scope | Bind a `ServiceObject` (`PackageInstallerService`) to the `IPackageInstaller` handle returned by `IPackageManager.getPackageInstaller`; handle `getMySessions` (8), `registerCallback` (10), and `unregisterCallback` (11) via `raw_transact` while keeping mutations unsupported |
+| Files | `crates/acos-services/src/pms.rs`, `crates/acos-services/src/registry.rs`, `crates/acos-services/tests/package_installer_callbacks.rs`, `results/handoff/V0100/REPORT.md` |
+
+### Changes
+
+- `crates/acos-services/src/pms.rs`: Added `PACKAGE_INSTALLER_DESCRIPTOR` and `PackageInstallerService` implementing `ServiceObject` over `raw_transact` (no changes to global dispatch or `acos-aidl` tables):
+  - `getMySessions` (code 8): decodes `(String installerPackageName, int userId)` (mapping parcel decode errors to `ServiceError::BadRequest`), enforces `userId == USER_SYSTEM` and `caller_uid / 100_000 == USER_SYSTEM` (`EX_SECURITY`), verifies non-empty `installerPackageName` belongs to `calling_uid()` in `PmsState::packages_for_uid` (`EX_SECURITY`), and returns an exact present empty `TypedObject<ParceledListSlice<SessionInfo>>` (`NO_EXCEPTION`, `1`, `0`, 12 bytes total).
+  - `registerCallback` (code 10): decodes `(IPackageInstallerCallback callback, int userId)`, rejects null callbacks (`EX_NULL_POINTER`) and cross-user requests (`EX_SECURITY`), rejects rebinding a binder already owned by another `(uid, pid)` (`EX_SECURITY`), deduplicates repeat registrations for the same `(uid, pid, binder)` without double-retaining, and retains new binders via `drain_retained()`.
+  - `unregisterCallback` (code 11): decodes `IPackageInstallerCallback`, rejects null callbacks (`EX_NULL_POINTER`), removes and releases via `drain_released()` only when `(uid, pid, binder)` matches the caller (foreign caller unregister is a no-op with no release).
+  - `process_died(pid)` / `release_all_refs()`: releases callback binders owned by the dying PID (or all on teardown) so `ServiceHost` drops held refs.
+  - All other codes (including `createSession` 1 and other session mutations 2-5, 6-7, 9) and mismatched interface tokens return `Ok(false)` -> `UNSUPPORTED_ANDROID_API`.
+- `crates/acos-services/src/registry.rs`: Replaced the bare `host.register_aux("android.content.pm.IPackageInstaller")` with `host.register_dynamic(PACKAGE_INSTALLER_DESCRIPTOR, Box::new(PackageInstallerService::new(Arc::clone(&pms_shared))))` and assigned `w.package_installer = package_installer` inside the `IPackageManager` factory closure.
+- `crates/acos-services/tests/package_installer_callbacks.rs`: Added 7 wire and lifecycle tests covering exact typed empty `ParceledListSlice` reply, foreign UID / wrong package / null / cross-user rejection, duplicate registration deduplication and unregister release, foreign UID/PID isolation and null/user validation, process death cleanup, unsupported mutations (`1,2,3,4,5,6,7,9`) + wrong interface token, and malformed wire arguments (`BadRequest`).
+
+### Verification
+
+| Command | Result |
+|---|---|
+| Pre-fix baseline: `cargo test -p acos-services --test package_installer_callbacks` | `FAILED. 1 passed; 6 failed` (`UnsupportedAndroidApi` for `IPackageInstaller` codes `8` and `10`) |
+| `cargo test -p acos-services --lib` | `ok. 482 passed; 0 failed; 0 ignored` |
+| `cargo test -p acos-services --test package_installer_callbacks` | `ok. 7 passed; 0 failed; 0 ignored` |
+| `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` | Exit 0 (`1m 13s`) |
+| `python3 tools/compat/run-app-set.py --acos "$CARGO_TARGET_DIR/release/acos" --apk-dir /home/user/acos/.cache/compat-apks --keep-scratch --json-out "$run/sweep.json" --only "F-Droid,Aurora Store"` + pinned `jq -e` assertions | Exit 0; both pinned SHA-256 matched; zero `IPackageInstaller:8` / `IPackageInstaller:10` / `getMySessions` / `registerCallback` unsupported hits in `sweep.json`, `session-exit.json`, or `logcat.txt` |
+| `tools/verify/check-layout.sh` | `check-layout: ok` |
+| `git diff --check` | Exit 0 |
+
+Note: `acos-services --lib` initially failed on 3 missing gitignored fixture APKs (`counter.apk`, `service-provider.apk`, `launcher.apk`, `hello-views.apk`); read-only symlinks from `/home/user/acos/fixtures/build/apps/` resolved them without modifying tracked files or shared caches.
+
+Note: `TMPDIR=/tmp` and a private `SCCACHE_SERVER_UDS=/run/user/$(id -u)/acos-sccache-finish-i.sock` were used because the shared sccache daemon failed to create temp dirs under an ephemeral harness `TMPDIR`.
+
+### Before / After Replay Evidence
+
+Pre-fix F-Droid `art-frames/launch-failure.json:47` (before ACRA fallback): `E/ACRA: ACRA caught a UnsupportedOperationException for org.fdroid.fdroid` / `unsupported Android API: android.content.pm.IPackageInstaller code 8 (code 8)` at `IPackageInstaller$Stub$Proxy.getMySessions` (`SessionInstallManager$1.invokeSuspend`), after which ACRA's fallback hit `IActivityTaskManager::startActivity` `SERVICE_BAD_REQUEST` (`unmodelled Parcel.VAL_* tag 21`).
+
+| App (SHA-256) | Before (`compat-run/132572`) | After (`I` replay, `.cache/I.gqVP7w/sweep.json`) |
+|---|---|---|
+| F-Droid 2.0.3 (`dac55a0d17b1edf7e7286b48cfbd70c7c52fbb32a00af062c68830a437c47959`) | `crash` (`GUEST_EXIT_AFTER_RESUME`, `activity_resumed=true`, `guest_exit=10`, `wall_ms=515`, `peak=100MiB`): `IPackageInstaller code 8 (getMySessions)` -> ACRA fallback `IActivityTaskManager::startActivity` `SERVICE_BAD_REQUEST` | `works` (`launched, tree 7 nodes, 2 tap(s) OK`, `guest_exit=0`, `launch_wall_ms=5996`, `first_frame_ms=4450`, `peak_rss_mib=132`). Zero `IPackageInstaller` unsupported hits; non-fatal warnings: `IActivityTaskManager::startActivity` `PERMISSION_UI_UNAVAILABLE`, `UnknownHostException`, `PowerExemptionManager` NPE (`deviceidle`) |
+| Aurora Store 4.8.5 (`925f1ab362c0dab909df1329599fdcbe7b8f1191b07da4f5b270091416296c1d`) | `crash` (`GUEST_EXITED` / `LOOPER_THREW`, `activity_resumed=false`, `guest_exit=1`, `wall_ms=180`, `peak=63MiB`): `IPackageInstaller code 10 (registerCallback)` in `AuroraApp.onCreate` | `crash` (`APP_CRASHED` / `LOOPER_THREW`, `activity_resumed=true`, `guest_exit=1`, `launch_wall_ms=490`, `peak_rss_mib=70`): cleared `IPackageInstaller` code 10 and progressed past `AuroraApp.onCreate` into downstream `UnsupportedOperationException: unsupported Android API: android.content.pm.IPackageManager code 156 (canRequestPackageInstalls)` |
+
+### Limitations and Metrics Impact
+
+- Read-only queries and callback retention only; no install sessions exist (`getMySessions` always returns an empty `ParceledListSlice`), and session mutations (`createSession` etc.) remain `UNSUPPORTED_ANDROID_API`.
+- Aurora Store 4.8.5 is not yet working end-to-end: it now clears `IPackageInstaller` code 10 and hits `IPackageManager` code 156 (`canRequestPackageInstalls`), outside slice I.
+- No global dispatch, `acos-aidl`, or doc contracts changed; `host.rs` was not modified.
+- Cost: one small `BTreeMap` inside `PackageInstallerService` storing retained `(uid, pid, binder) -> user_id` callback entries on use; negligible CPU/memory overhead.
+- Disposable `.cache/target` deleted after collecting evidence; raw artifacts stay local.

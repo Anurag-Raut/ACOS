@@ -3264,6 +3264,239 @@ impl ServiceObject for PmsService {
     }
 }
 
+/// AIDL descriptor for `android.content.pm.IPackageInstaller`.
+pub const PACKAGE_INSTALLER_DESCRIPTOR: &str = "android.content.pm.IPackageInstaller";
+
+// Transaction codes from AOSP `base/core/java/android/content/pm/IPackageInstaller.aidl:33-54`.
+const TX_GET_MY_SESSIONS: u32 = 8;
+const TX_REGISTER_CALLBACK: u32 = 10;
+const TX_UNREGISTER_CALLBACK: u32 = 11;
+
+const USER_ID_MULTIPLIER: u32 = 100_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct InstallerCallbackKey {
+    uid: u32,
+    pid: i32,
+    binder: u64,
+}
+
+/// Read-only query and callback service bound to the `IPackageInstaller` handle
+/// returned by `IPackageManager.getPackageInstaller`.
+///
+/// The generated `acos-aidl` tables omit `IPackageInstaller`, so requests are
+/// dispatched via [`ServiceObject::raw_transact`]. Session mutations remain
+/// unsupported (`Ok(false)` -> `UNSUPPORTED_ANDROID_API`).
+pub struct PackageInstallerService {
+    pms: Arc<Mutex<PmsState>>,
+    callbacks: std::collections::BTreeMap<InstallerCallbackKey, i32>,
+    retained: Vec<acos_parcel::BinderId>,
+    released: Vec<acos_parcel::BinderId>,
+}
+
+impl PackageInstallerService {
+    /// Construct a new `IPackageInstaller` service backed by `pms`.
+    #[must_use]
+    pub fn new(pms: Arc<Mutex<PmsState>>) -> Self {
+        Self {
+            pms,
+            callbacks: std::collections::BTreeMap::new(),
+            retained: Vec::new(),
+            released: Vec::new(),
+        }
+    }
+
+    fn enforce_system_user(method: &str, caller_uid: u32, user_id: i32) -> Result<()> {
+        if user_id != crate::declared::USER_SYSTEM
+            || caller_uid / USER_ID_MULTIPLIER != crate::declared::USER_SYSTEM as u32
+        {
+            return Err(ServiceError::android(
+                crate::exception::EX_SECURITY,
+                format!(
+                    "{method}: cross-user access denied for uid {caller_uid} and user {user_id}"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_installer_package(&self, caller_uid: u32, package: Option<&str>) -> Result<()> {
+        let pkg = package.filter(|p| !p.is_empty()).ok_or_else(|| {
+            ServiceError::android(
+                crate::exception::EX_SECURITY,
+                "getMySessions: installerPackageName must not be empty",
+            )
+        })?;
+        let uid_i32 = i32::try_from(caller_uid).map_err(|_| {
+            ServiceError::android(
+                crate::exception::EX_SECURITY,
+                format!("Package {pkg} does not belong to calling uid {caller_uid}"),
+            )
+        })?;
+        let owned = self
+            .pms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .packages_for_uid(uid_i32)
+            .iter()
+            .any(|name| name == pkg);
+        if !owned {
+            return Err(ServiceError::android(
+                crate::exception::EX_SECURITY,
+                format!("Package {pkg} does not belong to calling uid {caller_uid}"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl ServiceObject for PackageInstallerService {
+    fn call(
+        &mut self,
+        interface: &str,
+        method: &MethodInfo,
+        _args: &[Value],
+    ) -> Result<CallResult> {
+        Err(ServiceError::UnsupportedAndroidApi {
+            interface: interface.to_string(),
+            code: method.code,
+            method: method.name.clone(),
+        })
+    }
+
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        code: u32,
+        data: &mut Parcel,
+        reply: &mut Parcel,
+    ) -> Result<bool> {
+        if interface != PACKAGE_INSTALLER_DESCRIPTOR {
+            return Ok(false);
+        }
+        let caller_uid = acos_parcel::calling_uid();
+        let caller_pid = acos_parcel::calling_pid();
+        match code {
+            TX_GET_MY_SESSIONS => {
+                let bad = |err: acos_parcel::ParcelError| ServiceError::BadRequest {
+                    interface: PACKAGE_INSTALLER_DESCRIPTOR.into(),
+                    method: "getMySessions".into(),
+                    detail: err.to_string(),
+                };
+                let package = data.read_string16().map_err(bad)?;
+                let user_id = data.read_int32().map_err(bad)?;
+                Self::enforce_system_user("getMySessions", caller_uid, user_id)?;
+                self.check_installer_package(caller_uid, package.as_deref())?;
+                reply.reset();
+                crate::exception::write_no_exception(reply);
+                // Present empty `TypedObject<ParceledListSlice<SessionInfo>>`.
+                reply.write_int32(1);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            TX_REGISTER_CALLBACK => {
+                let bad = |err: acos_parcel::ParcelError| ServiceError::BadRequest {
+                    interface: PACKAGE_INSTALLER_DESCRIPTOR.into(),
+                    method: "registerCallback".into(),
+                    detail: err.to_string(),
+                };
+                let callback = data.read_strong_binder().map_err(bad)?;
+                let user_id = data.read_int32().map_err(bad)?;
+                let Some(binder) = callback.filter(|id| !id.is_null()) else {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_NULL_POINTER,
+                        "registerCallback: callback must not be null",
+                    ));
+                };
+                Self::enforce_system_user("registerCallback", caller_uid, user_id)?;
+                let key = InstallerCallbackKey {
+                    uid: caller_uid,
+                    pid: caller_pid,
+                    binder: binder.0,
+                };
+                if self
+                    .callbacks
+                    .keys()
+                    .any(|existing| existing.binder == binder.0 && existing != &key)
+                {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_SECURITY,
+                        "registerCallback: callback binder belongs to a different caller",
+                    ));
+                }
+                if self.callbacks.insert(key, user_id).is_none() {
+                    self.retained.push(binder);
+                }
+                reply.reset();
+                crate::exception::write_no_exception(reply);
+                Ok(true)
+            }
+            TX_UNREGISTER_CALLBACK => {
+                let bad = |err: acos_parcel::ParcelError| ServiceError::BadRequest {
+                    interface: PACKAGE_INSTALLER_DESCRIPTOR.into(),
+                    method: "unregisterCallback".into(),
+                    detail: err.to_string(),
+                };
+                let callback = data.read_strong_binder().map_err(bad)?;
+                let Some(binder) = callback.filter(|id| !id.is_null()) else {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_NULL_POINTER,
+                        "unregisterCallback: callback must not be null",
+                    ));
+                };
+                let key = InstallerCallbackKey {
+                    uid: caller_uid,
+                    pid: caller_pid,
+                    binder: binder.0,
+                };
+                if self.callbacks.remove(&key).is_some() {
+                    self.released.push(binder);
+                }
+                reply.reset();
+                crate::exception::write_no_exception(reply);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn drain_retained(&mut self) -> Vec<acos_parcel::BinderId> {
+        std::mem::take(&mut self.retained)
+    }
+
+    fn drain_released(&mut self) -> Vec<acos_parcel::BinderId> {
+        std::mem::take(&mut self.released)
+    }
+
+    fn release_all_refs(&mut self) -> Vec<acos_parcel::BinderId> {
+        let refs: Vec<acos_parcel::BinderId> = self
+            .callbacks
+            .keys()
+            .map(|key| acos_parcel::BinderId(key.binder))
+            .collect();
+        self.callbacks.clear();
+        self.retained.clear();
+        self.released.clear();
+        refs
+    }
+
+    fn process_died(&mut self, pid: i32) -> Vec<acos_parcel::BinderId> {
+        if pid <= 0 {
+            return Vec::new();
+        }
+        let mut released = Vec::new();
+        self.callbacks.retain(|key, _| {
+            if key.pid == pid {
+                released.push(acos_parcel::BinderId(key.binder));
+                false
+            } else {
+                true
+            }
+        });
+        released
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
