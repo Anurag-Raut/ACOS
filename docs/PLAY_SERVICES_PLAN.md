@@ -4,13 +4,18 @@ Status: slices S1a-S3 (option (a), honest-absent plus diagnostics) are implement
 `release/0.10.0` (results: `results/handoff/GMS-ABSENT/REPORT.md`). S4 working defaults
 are **A / A / A** (lead defaults pending owner confirmation): never spoof Google's
 signature; one optional `gms` module with `fcm` config; fused location via the apps'
-`LocationManager` fallback plus the existing `location` module, no microG. The FCM
-`gms` module is in v0.10.0 scope for scripted token and data-only push tests; protected
-broadcast delivery and synthetic host-owned binds are pending until the v0.10.0 FCM
-evidence (results: `results/handoff/V0100/REPORT.md`). S7 microG is deferred and
-excluded from v0.10.0.
+`LocationManager` fallback plus the existing `location` module, no microG. S5a static
+contract is recorded in `results/handoff/V0100/REPORT.md` section D. G1-G4 implement
+the optional `gms` module (`off` default; `stub`/`scripted`, `hot`) as a labelled
+framework test double: synthetic unsigned `com.google.android.gms` (versionCode
+`230000000`), package-local SEND grant, host-owned `IMessenger` REGISTER bind without
+cold start, configured token replies, delivery acks and data-only RECEIVE push. It
+reports `gms:scripted(fcm)` or `gms:stub(fcm)` and `spoofed_signature:false`, never
+real Google Play services or FCM. S6 is an optional local real-SDK oracle only, not a
+release claim; S7 microG is deferred and excluded from v0.10.0. Evidence for G1-G4 is
+in `results/handoff/V0100/REPORT.md`.
 Roadmap item: Tier 2 #5 (`docs/ROADMAP.md`).
-Measured 2026-12-01 on `origin/main` f33c86aae, real ART (`acos verify --engine art`).
+Baseline measured 2026-12-01 on `origin/main` f33c86aae, real ART (`acos verify --engine art`).
 
 ## 1. Summary
 
@@ -74,7 +79,7 @@ Play ReviewManager.requestReviewFlow          ReviewException -1 PLAY_STORE_NOT_
 RefApp: PlayCore "Play Store package is not found", AssetPack error -11, app continues
 ```
 
-Not Android's (the work):
+Pre-S1 baseline (not Android's; S1a-S1c replaced these paths on `release/0.10.0`):
 
 ```
 bindService(action@gms)            THROW IllegalStateException "no service matches action ..."   (Android: false)
@@ -85,7 +90,7 @@ pm.resolveService / queryIntentServices / queryBroadcastReceivers /
 PackageInfo.signingInfo (GET_SIGNING_CERTIFICATES)  null   (signatures[] has 1 entry: only legacy path)
 ```
 
-Code pointers: `crates/acos-services/src/ams.rs` (`resolve_component` returns
+Code pointers (pre-S1 baseline): `crates/acos-services/src/ams.rs` (`resolve_component` returns
 `IllegalState`; `bind_service`, `start_service`), `crates/acos-services/src/pms.rs`
 (`"resolveService" | "queryIntentServices"` arm returns `UnsupportedAndroidApi`; no arm
 for `queryIntentReceivers`, `getInstalledPackages`, `checkSignatures`; `signingInfo`
@@ -230,6 +235,51 @@ Decisions (options; working default marked first):
   path. No stub that reports purchases.
 - **Real FCM delivery:** needs Google's push channel and the app project's credentials.
   ACOS offers scripted delivery of the same intent; verdicts must say `scripted push`.
+  The v0.10.0 `gms` module is that labelled test double, not real FCM.
+
+### v0.10.0 `gms` FCM status and limits
+
+- **Profiles and cost.** `off` is the default and creates no synthetic package, UID,
+  SEND grant, Messenger node, connection, broadcast hook, process or timer; it adds only
+  the module catalog row. `stub` installs the synthetic unsigned package, SEND
+  reservation and `AcosFcmService` node, answers every Messenger request with
+  top-level `unsupported:true`, and refuses `set_token`/`push`. `scripted` adds the
+  configured token reply, `what=2` delivery acks and data-only `push`. Both attached
+  profiles report their exact label (`gms:stub(fcm)`/`gms:scripted(fcm)`) and
+  `spoofed_signature:false`; `off` has no attached label. The module budget remains
+  estimated (1 MiB / 5 ms).
+- **Controls.** `status` (read-only; never exposes a token), `set_token {token}`
+  (scripted only; non-empty, at most 4096 UTF-8 bytes), `push {data, from?,
+  message_id?}` (scripted only; closed schema, 4096-byte data cap, reserved
+  `google.*`/`gcm.*` protocol keys rejected, at most 64 pending ack IDs).
+- **Permission boundary and no cold start.** The synthetic package owns
+  `com.google.android.c2dm.permission.SEND` and is the only holder of that grant.
+  `push` sends from that synthetic UID to the primary running package; it queues only
+  eligible live receivers (exported and not requiring a permission GMS lacks) and
+  counts only transactions actually queued for the push. Private receivers, missing
+  grants, stopped processes and targets that fail enqueue contribute zero. `push`
+  never starts an app, service or process; a push with no queued target returns
+  `matched: 0` and records no pending ack ID.
+- **Unconfigured token and error paths.** An omitted `fcm.token` leaves the token
+  unset; `what=1` without a configured token, token delete, `gcm.topic` subscribe and
+  topic scope return nested `data.error: "SERVICE_NOT_AVAILABLE"`, never a synthetic
+  default token. `what=3/4/5` and unknown request types return top-level
+  `unsupported:true`.
+- **Queued vs acknowledged vs app-observed.** `matched` proves the controller queued
+  the RECEIVE transaction for a live receiver. A single-use accepted `what=2` ack
+  (top-level `ack:true`, matching queued ID and caller) proves the app receiver sent
+  the ack; replay/unknown/wrong-caller IDs get top-level `ack:false`. Only an app-side
+  UI or log assertion proves the app observed the payload; a queue count or ack alone
+  never proves notification display or `onMessageReceived`.
+- **Unsupported.** Legacy `com.google.iid.TOKEN_REQUEST`, `MessengerCompat`, RPCs
+  3-5, notification messages and notification click/dismiss/display handling,
+  `isGooglePlayServicesAvailable == 0` or Google signature verification, real FIS
+  IDs/auth tokens/app IDs and HTTPS to Google, real FCM transport, Play Integrity,
+  SafetyNet, Billing, Store/Review/Asset Delivery and other genuine Google services.
+  Real `FirebaseMessaging.getToken()` still requires an offline-unavailable FIS
+  HTTPS exchange; the framework-only fixture proves the scripted Messenger reply, not
+  real SDK registration. The optional S6 local real-SDK oracle is not run by the
+  release gate and no dynamic real-SDK claim is made here.
 - **In-app updates, asset-pack download:** need the Play Store; keep the real
   `PLAY_STORE_NOT_FOUND` path (already the behaviour). Local asset packs can be
   tested by installing the packs as splits, a separate feature.
@@ -325,9 +375,10 @@ AGENTS (`cargo test -p acos-mcp --test docs --test guide --test documentation_ar
 | S7b | microG spike: opt-in spoof flag and fused location handoff; measure RAM/boot; deferred, not in v0.10.0 | notes | not scheduled |
 
 Dependencies: S2 needs S1a/S1b; S3 needs S2; S5x need S4; S7 needs S1c.
-v0.10.0 scope: the FCM `gms` module (S5b-S5d, delivered as the G1-G4 slices) is in
-scope; protected broadcast delivery and synthetic host-owned binds remain pending until
-the G4 evidence. S6 is a local real-library oracle only; S7 microG is excluded.
+v0.10.0 scope: the FCM `gms` module (S5b-S5d, delivered as the G1-G4 slices) is
+implemented on `release/0.10.0`, including protected broadcast delivery and synthetic
+host-owned binds, as scripted test-double behaviour only. S6 is a local real-library
+oracle only; S7 microG is excluded.
 
 S1a-S3 as built: `ManifestDb::find_service`/`matching_services`/`matching_receivers` (a
 filter without `CATEGORY_DEFAULT` now resolves for a service, an intent with no action,

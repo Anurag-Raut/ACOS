@@ -1313,6 +1313,32 @@ session's artifacts (`<artifacts>/screenshots/`), so it is reachable from any cw
 On a placeholder frame (window exists, app content never mounted) the answer is
 `NO_FRESH_FRAME`, never a splash PNG presented as the app.
 
+### Google Play services / scripted FCM (`gms`)
+
+`gms` is `off` by default and costs nothing then: no synthetic package, UID, SEND grant, Messenger node, connection, broadcast hook, process, timer or implicit attach. Absence stays the default; an app that probes absent Google Play services raises the informational `gms_probed` prompt (`none_required`) and ACOS never attaches `gms` automatically. Attach it explicitly at launch (`acos_launch {"apk": "...", "services": [{"id": "gms", "profile": "scripted", "config": {"fcm": {"token": "acos-test-token"}}}]}`) or hot (`acos_services {"op": "attach", "id": "gms", "profile": "scripted"}`).
+
+`stub` installs the same synthetic package, SEND reservation and service, but every FCM request returns top-level `unsupported:true`, and `set_token`/`push` are refused. `scripted` serves the configured token reply, delivery acknowledgements and data-only push. Both attach profiles install an unsigned synthetic `com.google.android.gms` (versionCode `230000000`, targetSdk 34) with `com.google.android.c2dm.permission.SEND` reserved and granted only to that package, plus the exported service `com.google.android.gms.fcm.AcosFcmService` for `com.google.android.c2dm.intent.REGISTER`. It is not real Google Play services, never claims a Google signature (`spoofed_signature:false`; `isGooglePlayServicesAvailable` stays `9`), and an attached profile is labelled `gms:scripted(fcm)` or `gms:stub(fcm)` in the module report and verdict note; `off` has no attached label. Detach removes only the owned package, grant, node, bindings and pending state.
+
+| control op | arguments | effect |
+|---|---|---|
+| `status` | none | profile, `label`, `synthetic_package`, `version_code`, `service`, `fcm.token_set`, `pushes`, `pending_acks`, `rejected_acks`, `spoofed_signature:false`; never prints a token |
+| `set_token` | `{token}` | scripted only; validates a non-empty token (at most 4096 UTF-8 bytes) and returns status; refused on stub and off |
+| `push` | `{data:{string:string}, from?, message_id?}` | scripted only; closed schema, data capped at 4096 UTF-8 bytes, unknown/reserved protocol keys rejected; queues a data-only `com.google.android.c2dm.intent.RECEIVE` from the synthetic GMS sender and returns `{matched, package, message_id}` |
+
+```
+acos_service_ctl {"module": "gms", "op": "status"}
+acos_service_ctl {"module": "gms", "op": "set_token", "args": {"token": "acos-test-token"}}
+acos_service_ctl {"module": "gms", "op": "push", "args": {"data": {"alpha": "one"}, "message_id": "msg-1"}}
+```
+
+**Permission boundary and no cold start.** `push` sends from the synthetic GMS UID holding SEND to the primary package. Only eligible receivers in the live running app process are queued: exported receivers whose required permission the synthetic GMS holds (or that require none). Private receivers and receivers requiring another permission stay at zero, a denied receiver or failed enqueue counts zero, and `matched` counts only transactions actually queued for this push. `push` never starts a stopped process, service or app; a push with no eligible delivery returns `matched: 0` and records no pending ack ID. Pending IDs are capped at 64 entries, bound to their target UID and package, and cleared on detach or target death; a duplicate pending ID is rejected before dispatch.
+
+**Unconfigured token.** Omitting `fcm.token` leaves the token unset (`fcm.token_set: false`); a `what=1` token request answers nested `data.error: "SERVICE_NOT_AVAILABLE"`, never a synthetic default token. Delete requests, `gcm.topic` subscriptions and topic scopes also answer `SERVICE_NOT_AVAILABLE`. `set_token` changes only the scripted reply; it is not a real FCM registration. A stub request returns top-level `unsupported:true`, never a token or success.
+
+**Queued, acknowledged and app-observed are separate.** `push` returning `matched > 0` proves only that the Session Controller queued a RECEIVE transaction for a live receiver. An accepted `what=2` ack (matching `google.message_id`, top-level `ack:true`) proves the app's receiver sent a matching ack for a queued ID once; replay, unknown and wrong-caller IDs get `ack:false` and increment `rejected_acks`. An app's own UI or log after processing the broadcast proves app-observed delivery; neither a queue count nor an ack alone proves display or `onMessageReceived`. Assert the app-side effect separately.
+
+**Unsupported and limits.** The scripted module does not implement legacy `com.google.iid.TOKEN_REQUEST`, `com.google.android.gms.iid.IMessengerCompat`, RPCs `what=3/4/5` or unknown `what`, notification messages, notification display/click/dismiss handling, real FCM/GCM transport, Firebase Installations (FIS) IDs/auth tokens/app IDs, Google signature validity, Play Integrity/SafetyNet, Play Billing, Play Store/Review/Asset Delivery or other genuine Google services. Real `FirebaseMessaging.getToken()` needs an HTTPS FIS exchange to Google and stays unsupported offline; the framework-only probe exercises the scripted Messenger reply, not real SDK registration. `isGooglePlayServicesAvailable` stays `9` (`SERVICE_INVALID`). See `docs/PLAY_SERVICES_PLAN.md`.
+
 ### Clipboard (`core` controls)
 
 `core` owns `IClipboard` (`crates/acos-services/src/clipboard.rs`). An app's
@@ -1984,15 +2010,20 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   When an app probes any of those packages while absent, or a GMS/Play action
   such as `com.google.android.c2dm.intent.REGISTER` that resolves to nothing
   (probes targeting an installed GMS/microG package are answered normally and are
-  not counted as absent probes), ACOS counts it as **`gms_probed`**
+  not counted as absent probes; an attached synthetic `gms` package never produces
+  an absence claim), ACOS counts it as **`gms_probed`**
   (packages, actions and the Android API used): the first probe raises one
-  `info_only` capability prompt ("app probed Google Play services; ACOS answered
-  absent, as a phone without GMS would"; no option to turn on, because nothing is
-  attachable), `acos_services` `status`/`list` carries the live `gms_probed` block,
-  and `verdict.json` carries `gms_probed` plus a `notes` entry once the run ended. Use it
-  to explain a failure ("the screen shows an error because the app wanted GMS"), not to
-  work around it: never rewrite the app to hide it and never read it as a pass. A
-  session whose app never probes carries no `gms_probed` field and pays nothing.
+  `info_only` capability prompt with `none_required` ("app probed Google Play
+  services; ACOS answered absent, as a phone without GMS would"; absence is the
+  default and nothing is faked), `acos_services` `status`/`list` carries the live
+  `gms_probed` block, and `verdict.json` carries `gms_probed` plus a `notes` entry
+  once the run ended. If a test needs the labelled `gms` FCM module, attach it
+  explicitly with `gms:stub` or `gms:scripted`; it exercises scripted token and
+  RECEIVE push only, never attaches automatically, and reports
+  `spoofed_signature:false`. Use `gms_probed` to explain a failure ("the screen
+  shows an error because the app wanted GMS"), not to work around it: never rewrite
+  the app to hide it and never read it as a pass. A session whose app never probes
+  carries no `gms_probed` field and pays nothing.
 
 * **WebView settings (`webview: real`) follow an explicit support matrix, never a silent no-op.**
   The provider stores every getter's value. Values ACOS cannot honour throw a structured

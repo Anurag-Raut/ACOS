@@ -559,7 +559,9 @@ impl CapabilityPromptState {
             request: format!("{api} {request}"),
             title: "Google Play services probed (absent)".into(),
             message: "App probed Google Play services; ACOS answered absent, as a phone without GMS would. \
-                      Nothing is faked and nothing needs turning on: an app that hard-requires GMS shows its own \
+                      Nothing was faked, and absence is the default. ACOS also has an optional scripted `gms` \
+                      module (`stub`/`scripted`) for FCM token and push tests; it is not real Google Play \
+                      services and never spoofs signatures. An app that hard-requires GMS still shows its own \
                       error path. Counts are in `services status` (`gms_probed`) and the verdict notes."
                 .into(),
             options: vec![PromptOption {
@@ -1017,8 +1019,14 @@ mod tests {
         assert_eq!(first.trigger, PromptTrigger::GmsProbed);
         assert_eq!(first.trigger.as_str(), "gms_probed");
         assert_eq!(first.options.len(), 1);
+        assert_eq!(first.options[0].id, "none_required");
         assert_eq!(first.options[0].kind, PromptOptionKind::InfoOnly);
+        assert!(first.options[0].modules.is_empty());
         assert!(first.message.contains("answered absent"));
+        assert!(first.message.contains("absence is the default"));
+        assert!(first.message.contains("optional scripted `gms` module"));
+        assert!(first.message.contains("not real Google Play services"));
+        assert!(first.message.contains("never spoofs signatures"));
         assert!(state
             .record_gms_package_probe("checkSignatures", "com.android.vending", 20)
             .is_none());
@@ -1031,6 +1039,40 @@ mod tests {
         assert_eq!(json["answered"], "absent");
         assert_eq!(json["total"], 3);
         assert_eq!(state.recent(8).len(), 1);
+    }
+
+    #[test]
+    fn gms_prompt_counts_once_and_stays_informational_without_auto_attach() {
+        let mut state = CapabilityPromptState::new();
+        let first = state
+            .record_gms_package_probe("getPackageInfo", "com.google.android.gms", 10)
+            .expect("first probe raises one prompt");
+        assert_eq!(first.trigger, PromptTrigger::GmsProbed);
+        assert_eq!(first.options.len(), 1);
+        assert_eq!(first.options[0].id, "none_required");
+        assert_eq!(first.options[0].kind, PromptOptionKind::InfoOnly);
+        assert!(first.options[0].modules.is_empty());
+        assert!(first.options[0].control.is_none());
+        assert!(first.message.contains("absence is the default"));
+        assert!(first.message.contains("never spoofs signatures"));
+        assert!(state
+            .record_gms_package_probe("queryIntentServices", "com.android.vending", 20)
+            .is_none());
+        assert!(state
+            .record_gms_authority_probe("com.google.android.gsf.gservices", 30)
+            .is_none());
+        let intent = IntentFacts {
+            action: Some("com.google.android.c2dm.intent.REGISTER".into()),
+            package: Some("com.google.android.gms".into()),
+            ..IntentFacts::default()
+        };
+        assert!(state.record_gms_intent_probe(&intent, 40, |_| false).is_none());
+        assert_eq!(state.recent(MAX_PROMPTS).len(), 1);
+        assert_eq!(state.cursor(), 1);
+        assert_eq!(state.gms_probes().total, 4);
+        assert_eq!(state.gms_probes().packages.len(), 3);
+        assert_eq!(state.gms_probes().actions.len(), 1);
+        assert_eq!(state.gms_probes().apis.len(), 3);
     }
 
     #[test]

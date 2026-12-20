@@ -1413,3 +1413,88 @@ Selected real-ART scenarios (`fidelity=art-reference`):
 - Time zone IDs are shape-checked at the API boundary and guest-authoritative through `TimeZone.getAvailableIDs()`; `AutoTimeZoneDetector`/NITZ auto updates are not added, and `auto_time`/`auto_time_zone` are cleared to `0` when the controls apply time.
 - No new MCP tool was added; `acos_service_ctl` and `acos session ctl` use the existing closed schema.
 - `cargo fmt` was not run per worktree rules.
+
+## G4 · `v0100/gms-evidence`
+
+### Summary
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/gms-evidence` from `origin/release/0.10.0` (`62318f1a4`), merged with `origin/release/0.10.0` at `8b0ad34ea` (EMU-C and docs) |
+| Scope | Label-aware `gms` fidelity notes, no absence claim for attached synthetic `gms`, informational `gms_probed` prompt with `none_required`, G4 guide/plan/decision/explorer docs |
+| Files changed | `crates/acos-cli/src/verify.rs`, `crates/acos-services/src/capability_prompts.rs`, `docs/AGENT_GUIDE.md`, `docs/PLAY_SERVICES_PLAN.md`, `docs/internals/decisions.md`, `docs/explorer/explorer.html`, `results/handoff/V0100/REPORT.md` |
+| New tests | 6: 5 CLI unit tests in `verify::gms_evidence_tests`, 1 services lib test in `capability_prompts::tests`; existing `gms_probes_are_recognised_counted_and_prompt_once` assertions strengthened |
+| CLI unit tests | `verify::` 9 passed, 0 failed, 0 ignored (420 filtered out) including 5 new tests |
+| CLI negative suite | `negative_verify` 1 passed, 0 failed |
+| Services lib tests | `capability_prompts` 9 passed, 0 failed, 0 ignored (473 filtered out) |
+| Services integration tests | `gms_absent` 7 passed, `gms_module` 45 passed, `module_kit` 43 passed, 0 failed |
+| Release build | Release binaries built (`acos-cli`, `acos-art`, `acos-mcp`, `acos-netd`, `acos-webview`) |
+| Scenarios | `scenario:gms-*,scenario:negative/gms-*,scenario:same-package-bind,scenario:negative/same-package-bind-wrong`: `total=10 passed=4 pinned_failed=6 failed=0 skipped=0 unsupported=0 quarantined=0 false_pass=0 expectation_mismatch=0`; report `.cache/verify/workability-20261220T100435Z.json` |
+| Docs and layout | MCP docs `1 + 4 + 14 = 19` passed; `modules_doc` 2 passed; `check-layout: ok`; `git diff --check` clean |
+
+### Changes
+
+- `crates/acos-cli/src/verify.rs`: Extracted `module_fidelity_notes(session_modules)` from verdict annotation. An attached `stub`/`scripted` row with report `details.label` appends the exact label and `spoofed_signature:false` (for example `gms:scripted(fcm)` / `gms:stub(fcm)`); other attached or off module rows keep their previous note text. Off `gms` has no attached label. Added `gms_module_attached` and `verdict_gms_probed`: if any session module row is `gms` with `state == "attached"`, the absent-`gms_probed` block and note are omitted from the verdict.
+- `crates/acos-cli/src/verify.rs` tests: Added `gms_evidence_tests` with 5 tests covering both scripted and stub labels from a real `SessionModules` attached report, stub label details on an attached report, off profile having no attached label, preservation of unrelated module notes, and suppression of the absence claim only when synthetic `gms` is attached.
+- `crates/acos-services/src/capability_prompts.rs`: Updated the `gms_probed` prompt message to state that absence is the default, that the optional `gms` module (`stub`/`scripted`) exists for FCM token and push tests, that it is not real Google Play services and never spoofs signatures, and that an app requiring GMS still shows its own error path. The single prompt option remains `none_required` / `InfoOnly` with empty `modules`, and no auto-attach occurs.
+- `crates/acos-services/src/capability_prompts.rs` tests: Extended the existing prompt test with `none_required`, empty modules, and message assertions; added `gms_prompt_counts_once_and_stays_informational_without_auto_attach` covering once-only prompting, absent-probe counters across package/authority/intent probes, cursor, and no module auto-attach.
+- `docs/AGENT_GUIDE.md`: Added the `Google Play services / scripted FCM (gms)` section with controls, permission boundary without cold start, unconfigured-token behavior, queued vs acknowledged vs app-observed evidence, unsupported legacy/real-SDK list, FIS/real-SDK limits, and the boundary that protected delivery and synthetic binds are scripted test-double behavior only. Updated the `gms_probed` explanation and limits bullet.
+- `docs/PLAY_SERVICES_PLAN.md`: Updated status and evidence text for implemented G1-G4, marked earlier pre-S1 gaps as baseline, documented scripted gms status and limits, and updated the S7 dependency wording.
+- `docs/internals/decisions.md`: Updated the Play Services FCM contract bullet to the implemented `off`/`stub`/`scripted` state, exact labels, `spoofed_signature:false`, scripted-only boundary, and unsupported RPC/real-service limits.
+- `docs/explorer/explorer.html`: Merged `origin/release/0.10.0` (`8b0ad34ea`) changes with G4 edits at concept level. Updated ServiceHost summary/how/repo refs, modular and honest-boundary concepts, on-demand prompt note, `gms_probed` glossary entry, ADR-0029 summary/rationale, and kept `system.time` count/docs from the merged release. Explorer JSON parsed, inline script syntax checked, and all 399 repo references (176 unique files) exist.
+- `docs/MODULES.md`: Regenerated with `gen-modules-docs`; output was identical to the merged file (no module manifest change in G4).
+
+### Tests Added
+
+In `crates/acos-cli/src/verify.rs` (`verify::gms_evidence_tests`):
+
+- `gms_scripted_label_and_stub_label_come_from_the_attached_report`
+- `gms_stub_label_on_a_real_attached_report_matches_the_report_details`
+- `gms_off_note_has_no_attached_label`
+- `unrelated_module_notes_are_preserved`
+- `attached_synthetic_gms_never_attaches_an_absence_claim`
+
+In `crates/acos-services/src/capability_prompts.rs`:
+
+- `gms_prompt_counts_once_and_stays_informational_without_auto_attach`
+
+Existing prompt test extended: `gms_probes_are_recognised_counted_and_prompt_once`.
+
+### Verification
+
+| Command | Result |
+|---|---|
+| `release_guard cargo test -p acos-cli --bin acos verify::` | `9 passed; 0 failed; 0 ignored; 420 filtered out` |
+| `release_guard cargo test -p acos-cli --test negative_verify` | `1 passed; 0 failed; 0 ignored` |
+| `release_guard cargo test -p acos-services --lib capability_prompts` | `9 passed; 0 failed; 0 ignored; 473 filtered out` |
+| `release_guard cargo test -p acos-services --test gms_absent --test gms_module --test module_kit` | `gms_absent 7 passed; gms_module 45 passed; module_kit 43 passed; 0 failed` |
+| `release_guard cargo run -p acos-services --example gen-modules-docs > .cache/g4-v2-MODULES.md` and diff with `docs/MODULES.md` | Generated output identical; `modules_doc` `2 passed; 0 failed; 0 ignored` |
+| `release_build` (`cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview`) | Build succeeded |
+| `release_guard tools/build/build-apps.sh` with `ACOS_APP_ONLY="gms-probe gms-fcm-probe"` | Built both GMS fixtures |
+| `ACOS_APP_ONLY="counter hello-views" release_guard tools/build/build-apps.sh` and `tools/build/build-negative-apps.sh` | Built fixture prerequisites for `gms_module` and negative verification |
+| `tools/verify/workability.sh --tier 2 --profile release --no-build --only 'scenario:gms-*,scenario:negative/gms-*,scenario:same-package-bind,scenario:negative/same-package-bind-wrong'` | `total=10 passed=4 pinned_failed=6 failed=0 skipped=0 unsupported=0 quarantined=0 false_pass=0 expectation_mismatch=0`; report `.cache/verify/workability-20261220T100435Z.json` |
+| `release_docs` (`acos-mcp` docs/guide/documentation_args, `acos-services` modules_doc, `check-layout.sh`) | MCP docs `1 + 4 + 14 = 19 passed`; modules_doc `2 passed`; `check-layout: ok` |
+| `tools/verify/check-layout.sh` and `git diff --check` | `check-layout: ok`; clean |
+
+Selected real-ART scenarios (`fidelity=art-reference`):
+
+| Scenario | Expected | Result |
+|---|---|---|
+| `scenarios/gms-fcm-token.yaml` | `pass` | `pass`: verdict note `fidelity: module gms is attached at scripted; label gms:scripted(fcm), spoofed_signature:false (not real) ...`; module details label `gms:scripted(fcm)`, `spoofed_signature:false`; `gms_probed` absent |
+| `scenarios/gms-fcm-push.yaml` | `pass` | `pass`: same exact `gms:scripted(fcm)` / `spoofed_signature:false` note and details; `gms_probed` absent; push/ack assertions passed |
+| `scenarios/negative/gms-fcm-token-wrong.yaml` | `fail` (`ASSERTION_FAILED`) | `FAIL(pinned)` (`ASSERTION_FAILED`): wrong token expectation rejected |
+| `scenarios/negative/gms-fcm-push-wrong.yaml` | `fail` (`ASSERTION_FAILED`) | `FAIL(pinned)` (`ASSERTION_FAILED`): wrong payload expectation rejected |
+| `scenarios/negative/gms-fcm-protected-wrong.yaml` | `fail` (`ASSERTION_FAILED`) | `FAIL(pinned)` (`ASSERTION_FAILED`): private receiver delivery expectation rejected |
+| `scenarios/negative/gms-fcm-off.yaml` | `non_pass` (`INVALID_ARGUMENT`) | `FAIL(pinned)` (`INVALID_ARGUMENT`): off module rejects push with no fake success |
+| `scenarios/gms-absent.yaml` | `pass` | `pass`: off gms note has no attached label; absent `gms_probed` verdict note reports 17 probes |
+| `scenarios/negative/gms-absent-wrong.yaml` | `fail` (`ASSERTION_FAILED`) | `FAIL(pinned)` (`ASSERTION_FAILED`): wrong absence expectation rejected |
+| `scenarios/same-package-bind.yaml` | `pass` | `pass` |
+| `scenarios/negative/same-package-bind-wrong.yaml` | `fail` (`ASSERTION_FAILED`) | `FAIL(pinned)` (`ASSERTION_FAILED`): wrong same-package bind expectation rejected |
+
+### Skipped / Notes
+
+- Observed evidence is framework and fixture based only. The optional S6 local real-SDK oracle was not run; no real SDK, real FIS, network FCM, or genuine Google Play services claim is made.
+- `docs/MODULES.md` was regenerated but unchanged; it already contained the merged `system.time` and G3 `gms` sections.
+- Merge conflict in `docs/explorer/explorer.html` was resolved by combining merged release `system.time`/module-count changes with G4 concept/glossary/ADR edits; JSON, inline script, and all repo refs were checked.
+- `tools/build/build-negative-apps.sh` expects `fixtures/build/apps/debug.keystore`, while `tools/build/build-apps.sh` generates `debug.p12`; a matching local `debug.keystore` was generated from `tools/build/gen-debug-keystore.py` to run `negative_verify`. No build script was changed in G4.
+- `cargo fmt` was not run per worktree rules.
