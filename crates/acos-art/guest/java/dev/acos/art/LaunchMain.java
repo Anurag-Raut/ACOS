@@ -2217,23 +2217,8 @@ public final class LaunchMain {
         cfg.orientation = PANEL_W > PANEL_H
                 ? Configuration.ORIENTATION_LANDSCAPE
                 : Configuration.ORIENTATION_PORTRAIT;
-        android.graphics.Rect bounds = new android.graphics.Rect(0, 0, PANEL_W, PANEL_H);
-        // `Configuration.windowConfiguration` and `WindowConfiguration`'s
-        // setters are `@hide`, so they are reached by reflection (same as every
-        // other internal field on this path).
-        Object wc = get(cfg, "windowConfiguration");
-        if (wc != null) {
-            android.graphics.Rect app = REPORT_INSETS
-                    ? new android.graphics.Rect(0, 0, PANEL_W, PANEL_H)
-                    : new android.graphics.Rect(0, STATUS_INSET, PANEL_W, PANEL_H - NAV_INSET);
-            try {
-                wc.getClass().getMethod("setBounds", android.graphics.Rect.class).invoke(wc, bounds);
-                wc.getClass().getMethod("setAppBounds", android.graphics.Rect.class).invoke(wc, app);
-                wc.getClass().getMethod("setMaxBounds", android.graphics.Rect.class).invoke(wc, bounds);
-            } catch (Throwable t) {
-                System.out.println("ACOSLAUNCH MARK rotate-window-configuration-failed " + unwrap(t));
-            }
-        }
+        // `displayConfiguration()` populates `windowConfiguration` bounds,
+        // appBounds, and maxBounds from the rotated PANEL_W/PANEL_H.
         return cfg;
     }
 
@@ -8186,6 +8171,29 @@ public final class LaunchMain {
         return dir | size | longBits;
     }
 
+    /**
+     * Populate display, app, and max bounds on a Configuration's
+     * WindowConfiguration from the current panel size and inset mode.
+     * Must not call rotatedConfiguration() (which calls displayConfiguration()).
+     */
+    static void applyDisplayBounds(Configuration cfg) {
+        Object wc = get(cfg, "windowConfiguration");
+        if (wc == null) {
+            return;
+        }
+        android.graphics.Rect bounds = new android.graphics.Rect(0, 0, PANEL_W, PANEL_H);
+        android.graphics.Rect app = REPORT_INSETS
+                ? new android.graphics.Rect(0, 0, PANEL_W, PANEL_H)
+                : new android.graphics.Rect(0, STATUS_INSET, PANEL_W, PANEL_H - NAV_INSET);
+        try {
+            wc.getClass().getMethod("setBounds", android.graphics.Rect.class).invoke(wc, bounds);
+            wc.getClass().getMethod("setAppBounds", android.graphics.Rect.class).invoke(wc, app);
+            wc.getClass().getMethod("setMaxBounds", android.graphics.Rect.class).invoke(wc, bounds);
+        } catch (Throwable t) {
+            System.out.println("ACOSLAUNCH MARK display-window-configuration-failed " + unwrap(t));
+        }
+    }
+
     static Configuration displayConfiguration() {
         Configuration cfg = new Configuration();
         cfg.densityDpi = DENSITY_DPI;
@@ -8215,6 +8223,7 @@ public final class LaunchMain {
                 cfg.smallestScreenWidthDp);
         cfg.setLocales(android.os.LocaleList.forLanguageTags(sLocale));
         cfg.uiMode = sUiMode;
+        applyDisplayBounds(cfg);
         return cfg;
     }
 
