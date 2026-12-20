@@ -1181,6 +1181,21 @@ impl Conn {
                         view.stop()?;
                         Ok(Outcome::Value(json!({"view": view_id})))
                     }
+                    "view.clearCache" => {
+                        let include_disk_files = req
+                            .get("includeDiskFiles")
+                            .and_then(Value::as_bool)
+                            .ok_or_else(|| {
+                                Error::proto(
+                                    code::BAD_REQUEST,
+                                    "view.clearCache needs includeDiskFiles as a boolean",
+                                )
+                            })?;
+                        let r = self
+                            .broker
+                            .clear_cache(session, view_id, include_disk_files)?;
+                        Ok(Outcome::Value(r))
+                    }
                     "view.setUserAgent" => {
                         let ua = req["userAgent"].as_str().ok_or_else(|| {
                             Error::proto(code::BAD_REQUEST, "setUserAgent needs userAgent")

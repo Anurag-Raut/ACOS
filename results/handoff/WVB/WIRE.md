@@ -23,6 +23,12 @@ implementations are unchanged for it:
   scrollX/scrollY`); the same four fields are added to every `render` response,
   so `compute*ScrollRange/Offset/Extent` answer from engine truth after the
   first frame (guest geometry only until then).
+* `view.clearCache` (`{view, includeDiskFiles:bool}` → `{view, includeDiskFiles,
+  cleared:true}`) — clears the HTTP cache of the authenticated Session's
+  `BrowserContext` only. `includeDiskFiles` is required and must be a JSON
+  boolean; ACOS Session contexts have a memory-only HTTP cache, so both `false`
+  and `true` evict that context's cached responses. Cookies, DOM storage and
+  history are untouched, and another Session stays warm.
 * `view.focusChanged` (host event `{view, focused, editable, type, tag}`) — the
   page's focused editable field, from `document.activeElement`; it backs
   `onCheckIsTextEditor`/`onCreateInputConnection`. The `ax` tree is exposed by
@@ -197,6 +203,7 @@ DevTools taps `density` times too far right and down).
 | `view.loadUrl` | `{view, url, headers?:{k:v}}` | `{view, url, loadMs}` (returns after `load`; navigation events also fire) |
 | `view.loadData` | `{view, data, mime:"text/html", encoding:"utf8"\|"base64", baseUrl?}` | `{view, url:"data:…", loadMs}` |
 | `view.reload` / `view.stop` | `{view}` | `{view}` |
+| `view.clearCache` | `{view, includeDiskFiles:bool}` | `{view, includeDiskFiles, cleared:true}`. Clears this Session's `BrowserContext` HTTP cache with `Network.clearBrowserCache` on the owned view's target, after earlier pending loads settle and before later loads start. Both boolean values evict the memory-only Session cache; no global profile or other Session cache is touched, and cookies, DOM storage and history are preserved. A missing/non-boolean `includeDiskFiles` is `BAD_REQUEST`; an unknown, destroyed, closed, stale-generation or foreign-context/target view is `NO_VIEW`; a real engine/CDP failure is returned with its wire error code (`INTERNAL`, `TIMEOUT`, `ENGINE_CRASHED`, ...), never a fabricated success. |
 | `view.setUserAgent` | `{view, userAgent}` | `{view, userAgent}` |
 | `view.setVisibility` | `{view, visible, windowVisible}` | `{view, visible, windowVisible}` (v1.1) |
 | `view.settings` | `{view, settings:{key:value,…}}` | `{view, applied:[…], rejected:[…]}` (v1.1). Keys (additive; proto stays 2): `javascriptEnabled`, `userAgent`, `cacheMode` (integer `-1`/`2`), `loadsImagesAutomatically`, `blockNetworkImage`, `blockNetworkLoads`, `domStorageEnabled` (bool; `false` adds a `Page.addScriptToEvaluateOnNewDocument` script with `runImmediately:true` that makes `localStorage`/`sessionStorage` getters return `null`; `true` removes it and takes effect on the next navigation; per view, so another WebView is unaffected; cross-window `storage` events from another same-origin WebView are not suppressed), `useWideViewPort`, `loadWithOverviewMode`, `textZoom` (positive percent), `standardFontFamily`/`fixedFontFamily`/`sansSerifFontFamily`/`serifFontFamily`/`cursiveFontFamily`/`fantasyFontFamily` (one `Page.setFontFamilies` call per target), `defaultFontSize`/`defaultFixedFontSize` (clamped 1..72). WV8 adds the two viewport switches: `useWideViewPort` (default `false` = the layout viewport is the View's width in CSS px and `<meta viewport>` is ignored; `true` = honour the page's `<meta viewport>`, and without one use Chromium's Android default of 980 CSS px) and `loadWithOverviewMode` (default `false` = 100 % scale; `true` = `Emulation.setPageScaleFactor(cssWidth / layoutWidth)`, a visual scale that does not change the layout width). Both re-apply the engine's device metrics, so a guest that set them before `view.create` replays them right after it. |
