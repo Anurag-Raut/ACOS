@@ -2805,6 +2805,7 @@ fn write_reply_to_and_uid(data: &mut Parcel, reply_to: Option<BinderId>, sending
         }
     }
     data.write_int32(sending_uid);
+    data.write_int32(0);
 }
 
 fn message_parcel_parts(
@@ -2887,9 +2888,13 @@ fn decode_reply(parcel: &Parcel) -> DecodedReply {
     let bundle = parcelable::read_bundle(&mut p)
         .expect("reply bundle")
         .expect("non-null reply bundle");
-    assert_eq!(p.read_int32().expect("replyTo null"), 0);
+    assert!(
+        p.read_strong_binder().expect("replyTo null").is_none(),
+        "replyTo must be a null strong binder"
+    );
     assert_eq!(p.read_int32().expect("sendingUid"), 0);
-    assert_eq!(p.remaining(), 0, "reply image ends after sendingUid");
+    assert_eq!(p.read_int32().expect("workSourceUid"), 0);
+    assert_eq!(p.remaining(), 0, "reply image ends after workSourceUid");
     DecodedReply {
         what,
         arg1,
@@ -3012,7 +3017,7 @@ fn scripted_token_reply_round_trips_nested_data_with_exact_image_bytes() {
     assert_eq!(reply.arg1, 101);
     assert_eq!(reply.arg2, 0);
     assert_eq!(reply.when, 0);
-    assert_eq!(reply.size, 200, "exact Message reply byte count");
+    assert_eq!(reply.size, 224, "exact API 34 Message reply byte count");
     assert_eq!(reply_token(&reply), token);
     let inner = reply_data(&reply);
     assert_eq!(inner.entries.len(), 1);
@@ -3581,7 +3586,7 @@ fn malformed_messenger_parcels_are_dropped_without_panics_or_retained_binders() 
                 |data| write_reply_to_and_uid(data, Some(reply_to), 0),
             ),
         ),
-        ("trailing workSourceUid", trailing),
+        ("trailing bytes after workSourceUid", trailing),
     ];
     for (label, mut data) in cases {
         send_parcel_as(session.host_mut(), caller_uid, node, &mut data)

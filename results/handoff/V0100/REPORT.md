@@ -914,15 +914,15 @@ Selected real-ART scenarios (`fidelity=art-reference`):
 | Integration tests | `gms_module` 34, `module_kit` 42, `mproc8_service_bind` 7, `net1_connectivity` 11, `binderpid_identity` 7, `gms_absent` 7 passed; `modules_doc` 2 passed |
 | Release build | Release binaries built (`acos-cli`, `acos-art`, `acos-mcp`, `acos-netd`, `acos-webview`) |
 | Fixture build | `gms-fcm-probe.apk` built; `gms-probe.apk` and existing fixture prerequisites built |
-| Scenarios | `total=4 passed=2 pinned_failed=2 failed=0 skipped=0 false_pass=0 expectation_mismatch=0` |
+| Scenarios | Final clean release pair `total=2 passed=1 pinned_failed=1 failed=0 skipped=0 false_pass=0 expectation_mismatch=0`; earlier 4-scenario run `passed=2 pinned_failed=2` |
 | Docs and layout | MCP docs `1 + 4 + 14` passed; `modules_doc` 2 passed; `check-layout: ok`; `git diff --check` clean |
 
 ### Changes
 
-- `crates/acos-services/src/modules/gms.rs`: Added scripted `android.os.IMessenger` transaction 1 decoding and reply encoding. Decoding requires AIDL presence `1`, `what`, `arg1`, `arg2`, null object presence `0`, `when`, a Bundle, a strong `replyTo` binder and exactly one `sendingUid` word; trailing bytes are rejected. The scripted request requires `{oneWay:false,pkg,data}` and matches `pkg` against the Binder caller's live PMS packages. Plain `what=1` returns nested `data.registration_id` only when a token is configured; missing/empty token, delete, `gcm.topic` and `/topics/` scope return nested `data.error:SERVICE_NOT_AVAILABLE`. Stub and unsupported RPCs return top-level `{unsupported:true}`. Replies target `replyTo` through `PendingDelivery` (`android.os.IMessenger`, code 1, `send`) and use null reply `replyTo` with zero `arg2`/`when`.
+- `crates/acos-services/src/modules/gms.rs`: Added scripted `android.os.IMessenger` transaction 1 decoding and reply encoding. Decoding requires AIDL presence `1`, `what`, `arg1`, `arg2`, null object presence `0`, `when`, a Bundle, a strong `replyTo` binder, and the API 34 `sendingUid` plus `workSourceUid` words, with `remaining() == 0`; trailing bytes after `workSourceUid` are rejected. Both UID words are ignored for authorization and identity stays the Binder caller. The scripted request requires `{oneWay:false,pkg,data}` and matches `pkg` against the Binder caller's live PMS packages. Plain `what=1` returns nested `data.registration_id` only when a token is configured; missing/empty token, delete, `gcm.topic` and `/topics/` scope return nested `data.error:SERVICE_NOT_AVAILABLE`. Stub and unsupported RPCs return top-level `{unsupported:true}`. Replies target `replyTo` through `PendingDelivery` (`android.os.IMessenger`, code 1, `send`) and encode a null strong-binder reply `replyTo` with zero `arg2`, `when`, `sendingUid` and `workSourceUid`.
 - `crates/acos-services/src/modules/gms.rs`: Added `set_token {token}` using G1 token validation (non-empty string, at most 4096 UTF-8 bytes, no unknown keys or bad types). Scripted updates the token cell shared with the node and returns status with `fcm.token_set`; stub rejects without mutation. Attach captures the PMS state and installs the node; detach drops host binds and resets state.
-- `crates/acos-services/tests/gms_module.rs`: Added 11 integration tests covering exact reply byte count (`200` for token `tok-123`), nested token data, distinct request IDs and targets, error replies, unsupported RPCs/stub, `set_token`, sender mismatch and spoofed identities, malformed parcels, invalid/null `replyTo`, wrong interface/code, truncated parcels, single-drain cleanup, and no panic or retained binders.
-- `fixtures/apps/gms-fcm-probe/`: Added a framework-only probe that binds `com.google.android.c2dm.intent.REGISTER` + `com.google.android.gms` with `BIND_AUTO_CREATE`. It requires the exact GMS component and `android.os.IMessenger` descriptor in `onServiceConnected` within 20 seconds, sends one-way request parcels only from that callback using the pinned API-34 image layout, and displays replies from framework Messenger handlers. Buttons refresh the token request and send delete; logs record connection, sends and replies.
+- `crates/acos-services/tests/gms_module.rs`: Added 11 integration tests covering the exact API 34 reply byte count (`224` for token `tok-123`), nested token data, distinct request IDs and targets, error replies, unsupported RPCs/stub, `set_token`, sender mismatch and spoofed identities, malformed parcels, invalid/null `replyTo`, wrong interface/code, truncated parcels, single-drain cleanup, and no panic or retained binders. Request/reply helpers write both API 34 UID words; the malformed trailing case places extra bytes after `workSourceUid`, and the reply decoder asserts the null strong binder plus both UID words.
+- `fixtures/apps/gms-fcm-probe/`: Added a framework-only probe that binds `com.google.android.c2dm.intent.REGISTER` + `com.google.android.gms` with `BIND_AUTO_CREATE`. It requires the exact GMS component and `android.os.IMessenger` descriptor in `onServiceConnected` within 20 seconds, sends requests through real framework `Messenger.send(Message)` using `Message.obtain()`, `message.replyTo = replyMessenger`, and `message.setData(envelope)`, and displays replies from framework Messenger handlers. Buttons refresh the token request and send delete; logs record connection, sends and replies.
 - `scenarios/gms-fcm-token.yaml` and `scenarios/negative/gms-fcm-token-wrong.yaml`: Added the scripted positive flow and negative twin. The positive proves the configured first token, a `service_ctl set_token` change reflected in request 102, and delete request 103 returning `SERVICE_NOT_AVAILABLE`. The negative changes only the expected first token and fails `ASSERTION_FAILED` after the same successful callback and reply.
 - `docs/MODULES.md`: Regenerated from `gen-modules-docs`; the `gms` summary and `set_token` control row now match the module.
 
@@ -952,26 +952,24 @@ Integration tests in `crates/acos-services/tests/gms_module.rs`:
 |---|---|
 | `cargo test -p acos-services --lib modules::gms` | `6 passed; 0 failed; 0 ignored; 472 filtered out` |
 | `cargo test -p acos-services --lib` | `478 passed; 0 failed; 0 ignored` |
-| `cargo test -p acos-services --test gms_module --test module_kit --test mproc8_service_bind --test net1_connectivity --test binderpid_identity --test gms_absent --test modules_doc` | `34 + 42 + 7 + 11 + 7 + 7 passed`; `modules_doc` `2 passed`; all `0 failed` |
+| `cargo test -p acos-services --test gms_module --test module_kit --test gms_absent --test modules_doc` | `34 + 42 + 7 + 2 passed; 0 failed; 0 ignored` (final clean rerun); earlier G2b run also passed `mproc8_service_bind` 7, `net1_connectivity` 11 and `binderpid_identity` 7 |
 | `cargo run -p acos-services --example gen-modules-docs > docs/MODULES.md` and `cargo test -p acos-services --test modules_doc` | Regenerated; `2 passed; 0 failed; 0 ignored` |
 | `cargo test -p acos-mcp --test docs --test guide --test documentation_args` | `1 + 14 + 4 = 19 passed; 0 failed; 0 ignored` |
-| Release build (`cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview`) | Build succeeded |
-| `tools/build/build-apps.sh` and `ACOS_BUILD_ONLY=gms-fcm-probe tools/build/build-apps.sh` | Built fixture prerequisites and `gms-fcm-probe.apk` |
-| `tools/verify/workability.sh --tier 2 --profile release --no-build --only 'scenario:gms-fcm-token,scenario:negative/gms-fcm-token-wrong,scenario:same-package-bind,scenario:negative/same-package-bind-wrong'` | `total=4 passed=2 pinned_failed=2 failed=0 skipped=0 unsupported=0 quarantined=0 false_pass=0 expectation_mismatch=0`; report `.cache/verify/workability-20261220T040711Z.json` |
+| Release build (`cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview`) | Clean final build succeeded after source restore |
+| `tools/build/build-apps.sh` and `ACOS_BUILD_ONLY=gms-fcm-probe tools/build/build-apps.sh` | Built fixture prerequisites and final `gms-fcm-probe.apk` |
+| `tools/verify/workability.sh --tier 2 --profile release --no-build --only 'scenario:gms-fcm-token,scenario:negative/gms-fcm-token-wrong'` | `total=2 passed=1 pinned_failed=1 failed=0 skipped=0 unsupported=0 quarantined=0 false_pass=0 expectation_mismatch=0`; report `.cache/verify/workability-20261220T042927Z.json` |
 | `tools/verify/check-layout.sh` and `git diff --check` | `check-layout: ok`; clean |
 
 Selected real-ART scenarios (`fidelity=art-reference`):
 
 | Scenario | Expected | Result |
 |---|---|---|
-| `scenarios/gms-fcm-token.yaml` | `pass` | `pass` (`connected=true`, req 101 token, set_token, req 102 token, req 103 `SERVICE_NOT_AVAILABLE`) |
-| `scenarios/negative/gms-fcm-token-wrong.yaml` | `fail` (`ASSERTION_FAILED`) | `FAIL(pinned)` after `connected=true`, `send req=101`, `reply req=101 token=first-token-abc123` |
-| `scenarios/same-package-bind.yaml` | `pass` | `pass` |
-| `scenarios/negative/same-package-bind-wrong.yaml` | `fail` (`ASSERTION_FAILED`) | `FAIL(pinned)` |
+| `scenarios/gms-fcm-token.yaml` | `pass` | `pass` (`connected=true`, `send req=101`, `reply req=101 token=first-token-abc123`, req 102 token, delete req 103 `SERVICE_NOT_AVAILABLE`) |
+| `scenarios/negative/gms-fcm-token-wrong.yaml` | `fail` (`ASSERTION_FAILED`) | `FAIL(pinned)`: expected `reply req=101 token=wrong-token-abc123`, got `reply req=101 token=first-token-abc123` |
 
 ### Skipped / Notes
 
 - G3 push delivery, delivery acknowledgements and G4 remain separate slices.
 - No signature spoofing, microG integration, real FCM connection or default token is added.
-- The probe sends the pinned one-UID API-34 `IMessenger` request image through framework `Parcel`/`IBinder.transact`; real framework `Message.writeToParcel` on this image appends `workSourceUid`, which the host rejects as trailing bytes by contract. Replies use the framework Messenger/Handler path.
+- The probe sends requests through real framework `Messenger.send(Message)` (`Message.obtain()`, `message.replyTo = replyMessenger`, `message.setData(envelope)`). The host consumes the API 34 `sendingUid` plus `workSourceUid` layout, ignores both for authorization, and rejects any trailing bytes after `workSourceUid`. Replies encode a null strong-binder `replyTo` and are consumed by framework Messenger/Handler handlers.
 - `cargo fmt` was not run per worktree rules.

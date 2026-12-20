@@ -11,7 +11,6 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.Message;
 import android.os.Messenger;
-import android.os.Parcel;
 import android.os.RemoteException;
 import android.util.Log;
 import android.view.View;
@@ -115,26 +114,16 @@ public class MainActivity extends Activity {
         envelope.putBoolean("oneWay", false);
         envelope.putString("pkg", getPackageName());
         envelope.putBundle("data", request);
-        Parcel data = Parcel.obtain();
+        Message message = Message.obtain();
+        message.what = 1;
+        message.arg1 = requestId;
+        message.replyTo = replyMessenger;
+        message.setData(envelope);
         try {
-            data.writeInterfaceToken(MESSENGER_DESCRIPTOR);
-            data.writeInt(1);
-            data.writeInt(1);
-            data.writeInt(requestId);
-            data.writeInt(0);
-            data.writeInt(0);
-            data.writeLong(0);
-            data.writeBundle(envelope);
-            data.writeStrongBinder(replyMessenger.getBinder());
-            data.writeInt(0);
             line("send req=" + requestId + (delete ? " delete=true" : " token=true"));
-            if (!serviceMessenger.getBinder().transact(1, data, null, IBinder.FLAG_ONEWAY)) {
-                line("send.error req=" + requestId + " error=false");
-            }
+            serviceMessenger.send(message);
         } catch (RemoteException e) {
             line("send.error req=" + requestId + " error=" + e.getClass().getSimpleName());
-        } finally {
-            data.recycle();
         }
     }
 

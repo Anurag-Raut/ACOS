@@ -306,6 +306,7 @@ fn decode_send(data: &mut Parcel) -> Result<Option<SendRequest>> {
         return Ok(None);
     };
     let _sending_uid = data.read_int32()?;
+    let _work_source_uid = data.read_int32()?;
     if data.remaining() != 0 {
         return Ok(None);
     }
@@ -341,6 +342,7 @@ fn encode_reply(what: i32, arg1: i32, bundle: &Bundle) -> Result<Parcel> {
     parcel.write_int32(0);
     parcel.write_int64(0);
     parcelable::write_bundle(&mut parcel, Some(bundle))?;
+    parcel.write_strong_binder_opt(None);
     parcel.write_int32(0);
     parcel.write_int32(0);
     parcel.set_data_position(0);
