@@ -2541,3 +2541,63 @@ At `0b5fb4b64`, the release checkout supplied the missing fixture APKs, includin
 The release profile passed all 484 service library tests, 18 requested orientation tests, two activity theme tests and one rotation resume test.
 The release build and all 21 documentation checks passed. The layout check passed. The audit found zero silent skips.
 These results cover service behavior. Open Camera and RunnerUp still require live rotation and replay.
+
+## W2 · Wire the generated WebView provider
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-w2` |
+| Base | `8094a321bf41b79b372315230db830132077712c` (`origin/release/0.10.0`) |
+| Scope | Provider `clearCache(boolean)` mapping and ordered engine calls; wire tests for the provider-facing W1 contract |
+| Changed files | `tools/build/gen-webview-provider.py`, `fixtures/apps/webview-provider/src/com/android/webview/chromium/WebViewChromiumCore.java`, `fixtures/apps/webview-provider/src/com/android/webview/chromium/WebViewChromium.java`, `crates/acos-webview/tests/wv_provider.rs`, `results/handoff/V0100/REPORT.md` |
+| Acceptance | Generator `--check`, provider APK build, `release_build`, `release_engine --test wv_provider`, `release_docs`, `git diff --check` all passed |
+| Tests | `wv_provider`: 14/14 passed (10 existing + 4 new); docs/modules: 21/21 passed; layout: ok |
+| Local report | `results/handoff/V0100/REPORT.md` (this section); raw logs in `.cache/W2.7TEkPa/` and `~/acos-evidence/v0100/W2/` |
+
+### Implementation
+
+- `gen-webview-provider.py` maps `clearCache(Z)` beside `loadUrl` to `mCore.clearCache(p0)`. Regeneration changed only that generated method in `WebViewChromium.java`; `--check` confirmed the checked-in output is current.
+- `WebViewChromiumCore.clearCache(boolean)` forwards `{view, includeDiskFiles}` with the exact `false` or `true` value to W1 `view.clearCache`. It validates the `{view, includeDiskFiles, cleared:true}` result and rejects a malformed success response.
+- Calls made before the engine view exists use an ordered pending-call queue, so a pre-create `clearCache` and pending navigation calls are preserved in invocation order. Existing `loadUrl`/`loadData`/`loadDataWithBaseUrl` paths use the same queue.
+- All navigation and cache calls run on one ordered daemon worker per WebView. A load submitted after `clearCache` starts only after the broker reply (real completion); the UI thread stays free, so `nav.shouldOverride` and request-interception callbacks cannot deadlock against the cache call. Broker failures and invalid results are surfaced as runtime failures, never silent success; `destroy()` clears pending calls and shuts the worker down.
+
+### Tests added in `wv_provider.rs`
+
+- `clear_cache_false_and_true_evict_http_cache_without_state_loss`: actual cached script refetch after `false` and after `true`; warm reuse before/after; no navigation events; live document, location, `history.length`, cookie and `localStorage` preserved.
+- `clear_cache_invalid_responses_and_view_teardown`: missing/non-boolean `includeDiskFiles` returns `BAD_REQUEST`, unknown and destroyed views return `NO_VIEW`, and recreate after teardown clears successfully.
+- `clear_cache_cold_before_first_navigation_ordering`: sibling view warms the shared Session cache; a never-navigated view clears before its first navigation, stays on `about:blank`, and its first load refetches cold.
+- `clear_cache_simultaneous_contexts_stay_isolated`: two attached Sessions clear simultaneously with different boolean values; state survives, both are cold afterward, and a simultaneous warm load in Session B stays warm while Session A clears; both views reject clear after teardown.
+
+### Before / after evidence
+
+- **Before:** `WebViewChromium.clearCache(boolean)` at `WebViewChromium.java:58` threw `UnsupportedOperationException: ACOS WebView provider: unsupported method WebViewProvider.clearCache(Z)V` (W0 Tuta baseline, `WebViewChromium.java:59`). W5 `wv_provider` had 10 tests.
+- **After:** generated `WebViewChromium.clearCache(boolean)` delegates to `mCore.clearCache(p0)`; provider APK builds and verifies; `wv_provider` has 14 passing tests including the four new cache cases. W1 broker behavior tests and wire docs were integrated at the base.
+
+### Commands and counts
+
+Exact W2 command block run on `v0100/finish-w2` with private slice sockets, `CARGO_TARGET_DIR=$PWD/.cache/target`, shared font/cache paths, capacity checks, `ACOS_ART_SLOTS=2`, `ACOS_ART_EXCLUSIVE=1` for engine execution, and `run-exclusive.sh` + `guarded.sh` (12G / 1800s):
+
+| Command | Result |
+|---|---|
+| `ACOS_NO_GUARD_BUILD=1 bash tools/dev/link-worktree-prereqs.sh` | Exit 1 only because per-worktree arm64 guard was not built under the flag; `tools/dev/agent-env.sh` then built it (`libacos_seccomp_guard.so` installed) |
+| `ln -sfn /home/user/acos/.cache/webview .cache/webview` | Exit 0 |
+| `release_guard python3 tools/build/gen-webview-provider.py` | Exit 0 |
+| `release_guard python3 tools/build/gen-webview-provider.py --check` | Exit 0 |
+| `ACOS_GUARDED=1 release_guard tools/build/build-webview-provider.sh` | Exit 0 (`61843` byte APK, `apksigner verify` passed) |
+| `release_build` (`cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview`) | Exit 0 (`Finished release profile in 1m 03s`) |
+| `release_engine --test wv_provider` (first compile attempt) | Exit 101: new test used `as_str()` on the helper's `String`; fixed assertion only |
+| `release_engine --test wv_provider` (second run) | Exit 101: 13 passed, 1 failed; `clear_cache_invalid_responses_and_view_teardown` setup failed in `hello` timeout because the test tag made `broker.sock` exceed `SUN_LEN` (`path must be shorter than SUN_LEN`); changed only the scratch tag to `cc-invalid` |
+| `release_engine --test wv_provider` (final run) | Exit 0: 14 passed, 0 failed, 0 ignored (1.00s) |
+| `release_docs` (`docs` 1, `documentation_args` 4, `guide` 14, `modules_doc` 2) | Exit 0: 21 passed, 0 failed; `check-layout: ok` |
+| `git diff --check` | Exit 0 |
+
+### Unresolved failures and limitations
+
+- No unresolved W2 acceptance failure. The two earlier failures were a test compile error and a scratch-socket path-length error; neither was an engine or broker behavior failure.
+- W2 verifies the provider-facing wire contract and compiles/packages the provider. It does not execute an app through ART or Tuta Calendar; that end-to-end proof is the W slice.
+- No new scenario pair was defined by W2; no scenario files were added.
+
+### Metric impact
+
+- No runtime performance or RSS metric change: the slice adds the provider cache call, an ordered daemon worker per WebView, and wire tests. The final `wv_provider` run took 1.00s under the 12G/1800s guard.
+- Disposable `.cache/target` deleted after evidence collection; raw logs copied to `~/acos-evidence/v0100/W2/` and kept out of Git.

@@ -118,9 +118,21 @@ public final class WebViewChromiumCore {
     private volatile String mTitle;
     private volatile boolean mCreated;
     private volatile int mProgress;
-    private volatile Runnable mPendingNavigation;
+    /** Calls made before the engine view exists, in invocation order. */
+    private final java.util.ArrayDeque<Runnable> mPendingCalls = new java.util.ArrayDeque<>();
     private final AtomicInteger mLoadSeq = new AtomicInteger();
-    private final Object mLoadLock = new Object();
+    /**
+     * One ordered worker for every engine navigation/cache call. The single
+     * thread keeps `clearCache` before later loads (real completion, not just
+     * request queuing) and never blocks the UI thread, which must answer
+     * `nav.shouldOverride` and intercept callbacks.
+     */
+    private final java.util.concurrent.ExecutorService mViewExecutor =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread thread = new Thread(r, "acos-webview-call");
+                thread.setDaemon(true);
+                return thread;
+            });
     private volatile boolean mPaused;
     private volatile int mScrollX;
     private volatile int mScrollY;
@@ -555,6 +567,25 @@ public final class WebViewChromiumCore {
                 && "NAVIGATION_ABORTED".equals(((AcosWebViewTransport.TransportException) e).code);
     }
 
+    private void queuePendingCall(Runnable call) {
+        synchronized (mPendingCalls) {
+            mPendingCalls.addLast(call);
+        }
+    }
+
+    private void runPendingCalls() {
+        while (true) {
+            Runnable next;
+            synchronized (mPendingCalls) {
+                next = mPendingCalls.pollFirst();
+            }
+            if (next == null) {
+                return;
+            }
+            next.run();
+        }
+    }
+
     private void resetCancelledAdoption() {
         mCreated = false;
         mAdoptTargetId = null;
@@ -616,11 +647,7 @@ public final class WebViewChromiumCore {
             if (adopted) {
                 sendVisibilityOrThrow();
                 requestAxRefresh();
-                Runnable pending = mPendingNavigation;
-                mPendingNavigation = null;
-                if (pending != null) {
-                    pending.run();
-                }
+                runPendingCalls();
                 return;
             }
         } catch (Exception e) {
@@ -714,11 +741,7 @@ public final class WebViewChromiumCore {
         }
         // Warm the accessibility cache off the UI thread.
         requestAxRefresh();
-        Runnable pending = mPendingNavigation;
-        mPendingNavigation = null;
-        if (pending != null) {
-            pending.run();
-        }
+        runPendingCalls();
     }
 
     /**
@@ -839,6 +862,10 @@ public final class WebViewChromiumCore {
         mCreated = false;
         sCores.remove(mView);
         mFrame = null;
+        synchronized (mPendingCalls) {
+            mPendingCalls.clear();
+        }
+        mViewExecutor.shutdown();
         try {
             mTransport.call("view.destroy", params().put("view", mView));
         } catch (Exception e) {
@@ -978,12 +1005,11 @@ public final class WebViewChromiumCore {
         if (!mCreated) {
             ensureCreated();
             if (!mCreated) {
-                mPendingNavigation = () -> loadUrl(url);
+                queuePendingCall(() -> loadUrl(url));
                 mUrl = url;
                 return;
             }
         }
-        mPendingNavigation = null;
         mUrl = url;
         JSONObject params = params();
         try {
@@ -994,35 +1020,78 @@ public final class WebViewChromiumCore {
         }
         final int seq = mLoadSeq.incrementAndGet();
         Log.i(TAG, "view.loadUrl view=" + mView + " url=" + url);
-        Thread load = new Thread(() -> {
-            synchronized (mLoadLock) {
-                if (seq != mLoadSeq.get()) {
-                    Log.i(TAG, "view.loadUrl superseded view=" + mView);
-                    return;
-                }
-                try {
-                    mTransport.call("view.loadUrl", params);
-                    Log.i(TAG, "view.loadUrl done view=" + mView);
-                } catch (Exception e) {
-                    if (isNavigationAborted(e)) {
-                        Log.i(TAG, "view.loadUrl aborted view=" + mView);
-                    } else {
-                        Log.w(TAG, "view.loadUrl failed: " + e);
-                        if (seq == mLoadSeq.get() && mClient != null) {
-                            final WebViewClient failedClient = mClient;
-                            final String failedUrl = url;
-                            final String message = e.toString();
-                            mUi.post(() -> {
-                                failedClient.onReceivedError(mWebView, -2, message, failedUrl);
-                                failedClient.onPageFinished(mWebView, failedUrl);
-                            });
-                        }
+        mViewExecutor.execute(() -> {
+            if (seq != mLoadSeq.get()) {
+                Log.i(TAG, "view.loadUrl superseded view=" + mView);
+                return;
+            }
+            try {
+                mTransport.call("view.loadUrl", params);
+                Log.i(TAG, "view.loadUrl done view=" + mView);
+            } catch (Exception e) {
+                if (isNavigationAborted(e)) {
+                    Log.i(TAG, "view.loadUrl aborted view=" + mView);
+                } else {
+                    Log.w(TAG, "view.loadUrl failed: " + e);
+                    if (seq == mLoadSeq.get() && mClient != null) {
+                        final WebViewClient failedClient = mClient;
+                        final String failedUrl = url;
+                        final String message = e.toString();
+                        mUi.post(() -> {
+                            failedClient.onReceivedError(mWebView, -2, message, failedUrl);
+                            failedClient.onPageFinished(mWebView, failedUrl);
+                        });
                     }
                 }
             }
-        }, "acos-webview-load");
-        load.setDaemon(true);
-        load.start();
+        });
+    }
+
+    /**
+     * `WebView.clearCache(boolean)` (WebView.java:1436): forward both boolean
+     * values to the scoped W1 `view.clearCache` operation. Calls made before
+     * the engine view exists stay queued with pending loads in invocation
+     * order. The ordered worker sends a later load only after the broker
+     * replies that the clear really happened; failures are surfaced, never
+     * reported as success.
+     */
+    void clearCache(final boolean includeDiskFiles) {
+        if (!mCreated) {
+            ensureCreated();
+            if (!mCreated) {
+                queuePendingCall(() -> clearCache(includeDiskFiles));
+                return;
+            }
+        }
+        JSONObject params = params();
+        try {
+            params.put("view", mView);
+            params.put("includeDiskFiles", Boolean.valueOf(includeDiskFiles));
+        } catch (org.json.JSONException e) {
+            throw failure("view.clearCache", e);
+        }
+        mViewExecutor.execute(() -> {
+            try {
+                JSONObject result = mTransport.call("view.clearCache", params).result();
+                Object echoed = result == null ? null : result.opt("includeDiskFiles");
+                if (result == null
+                        || !result.optBoolean("cleared", false)
+                        || result.optInt("view", -1) != mView
+                        || !(echoed instanceof Boolean)
+                        || ((Boolean) echoed).booleanValue() != includeDiskFiles) {
+                    throw new IllegalStateException(
+                            "view.clearCache returned an invalid result: " + result);
+                }
+                Log.i(TAG, "view.clearCache done view=" + mView
+                        + " includeDiskFiles=" + includeDiskFiles);
+            } catch (Exception e) {
+                Log.w(TAG, "view.clearCache failed: " + e);
+                final RuntimeException error = failure("view.clearCache", e);
+                mUi.post(() -> {
+                    throw error;
+                });
+            }
+        });
     }
 
     void loadData(String data, String mime, String encoding) {
@@ -1030,11 +1099,10 @@ public final class WebViewChromiumCore {
         if (!mCreated) {
             ensureCreated();
             if (!mCreated) {
-                mPendingNavigation = () -> loadData(data, mime, encoding);
+                queuePendingCall(() -> loadData(data, mime, encoding));
                 return;
             }
         }
-        mPendingNavigation = null;
         JSONObject params = params();
         try {
             params.put("view", mView);
@@ -1043,27 +1111,23 @@ public final class WebViewChromiumCore {
             params.put("encoding", "base64".equalsIgnoreCase(encoding) ? "base64" : "utf8");
             final JSONObject sent = params;
             final int seq = mLoadSeq.incrementAndGet();
-            Thread load = new Thread(() -> {
-                synchronized (mLoadLock) {
-                    if (seq != mLoadSeq.get()) {
-                        return;
+            mViewExecutor.execute(() -> {
+                if (seq != mLoadSeq.get()) {
+                    return;
+                }
+                try {
+                    JSONObject result = mTransport.call("view.loadData", sent).result();
+                    if (result != null) {
+                        mUrl = result.optString("url", mUrl);
                     }
-                    try {
-                        JSONObject result = mTransport.call("view.loadData", sent).result();
-                        if (result != null) {
-                            mUrl = result.optString("url", mUrl);
-                        }
-                    } catch (Exception e) {
-                        if (isNavigationAborted(e)) {
-                            Log.i(TAG, "view.loadData aborted view=" + mView);
-                        } else {
-                            Log.w(TAG, "view.loadData failed: " + e);
-                        }
+                } catch (Exception e) {
+                    if (isNavigationAborted(e)) {
+                        Log.i(TAG, "view.loadData aborted view=" + mView);
+                    } else {
+                        Log.w(TAG, "view.loadData failed: " + e);
                     }
                 }
-            }, "acos-webview-loaddata");
-            load.setDaemon(true);
-            load.start();
+            });
         } catch (Exception e) {
             if (mClient != null) {
                 mUi.post(() -> mClient.onReceivedError(mWebView, -2, e.toString(), mUrl));
@@ -1076,11 +1140,10 @@ public final class WebViewChromiumCore {
         if (!mCreated) {
             ensureCreated();
             if (!mCreated) {
-                mPendingNavigation = () -> loadDataWithBaseUrl(baseUrl, data, mime, encoding, historyUrl);
+                queuePendingCall(() -> loadDataWithBaseUrl(baseUrl, data, mime, encoding, historyUrl));
                 return;
             }
         }
-        mPendingNavigation = null;
         JSONObject params = params();
         try {
             params.put("view", mView);
@@ -1092,27 +1155,23 @@ public final class WebViewChromiumCore {
             }
             final JSONObject sent = params;
             final int seq = mLoadSeq.incrementAndGet();
-            Thread load = new Thread(() -> {
-                synchronized (mLoadLock) {
-                    if (seq != mLoadSeq.get()) {
-                        return;
+            mViewExecutor.execute(() -> {
+                if (seq != mLoadSeq.get()) {
+                    return;
+                }
+                try {
+                    JSONObject result = mTransport.call("view.loadData", sent).result();
+                    if (result != null) {
+                        mUrl = result.optString("url", mUrl);
                     }
-                    try {
-                        JSONObject result = mTransport.call("view.loadData", sent).result();
-                        if (result != null) {
-                            mUrl = result.optString("url", mUrl);
-                        }
-                    } catch (Exception e) {
-                        if (isNavigationAborted(e)) {
-                            Log.i(TAG, "view.loadData aborted view=" + mView);
-                        } else {
-                            Log.w(TAG, "view.loadData failed: " + e);
-                        }
+                } catch (Exception e) {
+                    if (isNavigationAborted(e)) {
+                        Log.i(TAG, "view.loadData aborted view=" + mView);
+                    } else {
+                        Log.w(TAG, "view.loadData failed: " + e);
                     }
                 }
-            }, "acos-webview-loaddata");
-            load.setDaemon(true);
-            load.start();
+            });
         } catch (Exception e) {
             if (mClient != null) {
                 mUi.post(() -> mClient.onReceivedError(mWebView, -2, e.toString(), mUrl));

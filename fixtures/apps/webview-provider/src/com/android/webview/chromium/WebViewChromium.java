@@ -56,8 +56,7 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public void clearCache(boolean p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.clearCache(Z)V");
+        mCore.clearCache(p0);
     }
     @Override
     public void clearFormData() {
