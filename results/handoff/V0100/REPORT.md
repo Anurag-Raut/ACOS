@@ -1718,3 +1718,59 @@ Note: `acos-services --lib` initially failed on 3 missing gitignored fixture APK
 - In `acos verify`, a second `launch:` step reuses the existing Guest App Process, so the temporary hot-attach proof timed out waiting for `VIBRATOR hasVibrator=true` (proving the cached wrapper stays false); the fresh-process `true` check was verified by `scenario:tail-vibrator`.
 - No new runtime memory or CPU cost (removes an unused tombstone binder when `feedback.vibrator` is `off`; 0 MiB added).
 - Disposable `.cache/target` deleted after collecting evidence.
+
+## B · Initialize display bounds
+
+- **Branch:** `v0100/finish-b`
+- **Base SHA:** `f9e14db97b6ddf9ce4eab1b50f414b6cabae5670` (`origin/release/0.10.0`)
+- **Changed files:**
+  - `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java`
+  - `fixtures/apps/emu-config-probe/src/dev/acos/fixtures/emuconfigprobe/MainActivity.java`
+  - `scenarios/initial-display-bounds.yaml`
+  - `scenarios/negative/initial-display-bounds-wrong.yaml`
+  - `results/handoff/V0100/REPORT.md`
+
+### Root Cause and Fix
+
+`LaunchMain.displayConfiguration()` built the initial process `Configuration` without populating `windowConfiguration` (`bounds`, `appBounds`, `maxBounds`). In AOSP (`ViewConfiguration.java:482-483` and `603-615`), `ViewConfiguration` computes `mMaximumDrawingCacheSize = 4 * maxBounds.width() * maxBounds.height()` and caches the instance per display density in `sConfigurations`. On launch, `maxBounds` was empty (`[0,0][0,0]`), so `ViewConfiguration.get(context)` cached `0` permanently — even after `relayoutWindow` or rotation updated `Configuration`.
+
+Added `applyDisplayBounds(Configuration cfg)` in `LaunchMain.java` using the current `PANEL_W`, `PANEL_H`, `REPORT_INSETS`, `STATUS_INSET`, and `NAV_INSET` values (without calling `rotatedConfiguration()` to avoid recursion). Called `applyDisplayBounds(cfg)` from `displayConfiguration()` and removed the duplicate reflection block from `rotatedConfiguration()`. Extended `fixtures/apps/emu-config-probe/src/dev/acos/fixtures/emuconfigprobe/MainActivity.java` under the dedicated intent action `dev.acos.fixtures.emuconfigprobe.DISPLAY_BOUNDS` (normal launches unchanged), and added `scenarios/initial-display-bounds.yaml` and `scenarios/negative/initial-display-bounds-wrong.yaml`.
+
+### Checks and Counts
+
+| Check | Result |
+|---|---|
+| Pre-fix `scenario:initial-display-bounds` baseline | `FAIL` (`ASSERTION_FAILED`): `create ori=port cache=0 bounds=0,0,0,0 app=null max=0,0,0,0 cb=0`, then `config ori=port cache=0 ... cb=1`, `config ori=land cache=0 ... cb=2` |
+| `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` | Exit 0 (1m 31s cold target, 6.58s incremental; used isolated `SCCACHE_SERVER_UDS` and `TMPDIR=/tmp`) |
+| `ACOS_APP_ONLY=emu-config-probe tools/build/build-apps.sh` | Exit 0 (`emu-config-probe.apk`, 16852 bytes, sha256 `2f69178b9e83688bc13f5d5712f31f549535ec07b60a0af300bc0a911fd29f5d`) |
+| `tools/verify/workability.sh --tier 2 --profile release --no-build --only "scenario:emu-config-probe"` (post-fix run) | Passed (`create loc=en-US ... cb=0 bc=0`, then `cb=1..7` for locale/density/rotation changes with no spurious first-relayout `onConfigurationChanged`) |
+| `tools/verify/workability.sh --tier 2 --profile release --no-build --only "scenario:initial-display-bounds,scenario:negative/initial-display-bounds-wrong"` | `ok=True total=2 passed=1 pinned_failed=1 failed=0 false_pass=0 expectation_mismatch=0` |
+| Positive scenario logcat (`AcosEmuConfig`) | `create ori=port cache=10368000 bounds=0,0,1080,2400 app=0,0,1080,2400 max=0,0,1080,2400 cb=0`; `config ori=land cache=10368000 bounds=0,0,2400,1080 app=0,0,2400,1080 max=0,0,2400,1080 cb=1` |
+| Negative scenario verdict (`initial-display-bounds-wrong`) | `ASSERTION_FAILED`: expected text containing `"cache=0"`, got `"ori=port cache=10368000 bounds=0,0,1080,2400 app=0,0,1080,2400 max=0,0,1080,2400 cb=0"` |
+| `python3 tools/compat/run-app-set.py ... --only "Twire"` + pinned `jq -e` assertions (hash `6449d7a9760224e3410e7513a669cfe853e1b87fab76ca1d1baf8986909f04fe`, regex `only 0 available`) | Exit 0; `1` app matched name and SHA-256; zero `only 0 available` matches in `sweep.json`, `session-exit.json`, or `logcat.txt` |
+| `tools/verify/check-layout.sh` | `check-layout: ok` |
+| `git diff --check` | Exit 0 |
+
+### Before / After Twire 2.12.3 Replay Evidence
+
+| Metric | Original sweep (`compat-run/132572`) | Pre-fix (`compat-run/249098`) | Post-fix (`compat-run/284723`) |
+|---|---|---|---|
+| `software layer` / `drawing cache` warnings | 150 | 152 | 0 |
+| `logd` entries | 197 | 199 | 47 |
+| `peak_rss_mib` | 88 MiB | 91 MiB | 92 MiB |
+| `wall_ms` (guest exit) | 2432 ms | 2446 ms | 2456 ms |
+| `launch_wall_ms` | — | 5151 ms | 4222 ms |
+| `first_frame_ms` | — | 5005 ms | 4080 ms |
+| `draw_seq` (session-exit tail) | 102 | 104 | 104 |
+| `continue_circle` visibility (`tree/3.json`) | `false` (`[466,2137][613,2284]`) | `false` (`[466,2137][613,2284]`) | `false` (`[466,2137][613,2284]`) |
+| `result` / `cause` | `launched` / `no tappable targets` | `launched` / `no tappable targets` | `launched` / `no tappable targets` |
+
+Visual frame check (`live-frames/acos-c1-layer3-frame-76-g76-c3.png`, 1080×2400): `44100` pixels differ in bbox `[375,260][700,584]`. The post-fix frame renders the `welcome_icon` ring's translucent software-layer fade instead of the unblended white ring seen when the drawing cache limit was `0`.
+
+### Limitations and Metrics Impact
+
+- Twire 2.12.3 remains `launched` / `no tappable targets` in the sweep window: `com.perflyst.twire:id/continue_circle` stays `visible: false` in `tree/1.json` and `tree/3.json` during Twire's welcome intro animation.
+- Pre-existing note: `scenarios/emu-config-probe.yaml` places `text:` as a sibling of `selector:` in `wait_for` (so `wait_for` only waits for `id: label`). It was left untouched per slice scope; post-fix logcat confirmed `cb=0` at create (no spurious first-relayout configuration change) and `cb=1..7` for the seven real config changes.
+- Metrics impact (send candidate SHA to M): Twire peak RSS rose `+1 MiB` vs pre-fix (`91 -> 92 MiB`, `+4 MiB` vs `132572`), guest `wall_ms` rose `+10 ms` (`2446 -> 2456 ms`), and `launch_wall_ms` / `first_frame_ms` dropped `929 ms` / `925 ms` (fewer logcat warnings / layout churn, single sample — M should measure under isolation).
+- Note on `cb=` count: initializing `windowConfiguration` bounds eliminated the spurious `onConfigurationChanged` (`cb=1`) on initial `relayoutWindow`, so `scenarios/initial-display-bounds.yaml` asserts `cb=0` initially and `cb=1` after rotation.
+- Disposable `.cache/target` deleted after collecting evidence; raw artifacts stay local and out of Git.
