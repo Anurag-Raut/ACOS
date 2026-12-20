@@ -2,13 +2,14 @@
 
 use std::path::PathBuf;
 
-use acos_parcel::{BinderId, BinderKind};
+use acos_parcel::{BinderId, BinderKind, Parcel};
 use acos_services::ams::{IntentFacts, PackageRecord};
 use acos_services::module::{Module, ModuleConfig, Profile, SessionModules};
 use acos_services::modules::gms::{
-    synthetic_manifest, GmsModule, ACTION_C2DM_RECEIVE, ACTION_C2DM_REGISTER, FCM_SERVICE,
-    GMS_VERSION_CODE, GMS_VERSION_NAME, MAX_TOKEN_BYTES, MESSENGER_DESCRIPTOR, MODULE_ID,
-    SEND_PERMISSION, SYNTHETIC_PACKAGE,
+    synthetic_manifest, GmsModule, ACTION_C2DM_RECEIVE, ACTION_C2DM_REGISTER,
+    ERROR_SERVICE_NOT_AVAILABLE, FCM_SERVICE, GMS_VERSION_CODE, GMS_VERSION_NAME, IMESSENGER_SEND,
+    MAX_TOKEN_BYTES, MESSENGER_DESCRIPTOR, MODULE_ID, SEND_PERMISSION, SYNTHETIC_PACKAGE,
+    WHAT_TOKEN_REQUEST,
 };
 use acos_services::parcelable;
 use acos_services::permissions::{
@@ -20,7 +21,7 @@ use acos_services::pms::{
     LAST_APPLICATION_UID, SIGNATURE_FIRST_NOT_SIGNED, SIGNATURE_NEITHER_SIGNED,
     SIGNATURE_SECOND_NOT_SIGNED, SIGNATURE_UNKNOWN_PACKAGE,
 };
-use acos_services::value::{Parcelable, Value as WireValue};
+use acos_services::value::{Bundle, Parcelable, Value as WireValue};
 use acos_services::{ServiceError, ServiceHost};
 use serde_json::{json, Value as JsonValue};
 
@@ -632,7 +633,7 @@ fn both_profiles_install_the_synthetic_package_and_report_exact_status() {
         assert!(report.reason.as_deref().is_some_and(|r| !r.is_empty()));
         assert_eq!(report.details, Some(status.clone()));
         assert!(report.services.is_empty());
-        assert_eq!(report.controls, vec!["status"]);
+        assert_eq!(report.controls, vec!["status", "set_token"]);
         assert_eq!(report.budget.ram_mib, 1);
         assert_eq!(report.budget.startup_ms, 5);
 
@@ -777,7 +778,7 @@ fn status_is_read_only_and_rejects_bad_args_and_unknown_ops() {
         assert_eq!(snapshot(session.host_mut()), baseline);
     }
 
-    for op in ["set_token", "push", "unknown"] {
+    for op in ["push", "unknown"] {
         let args = json!({"token": secret, "data": secret});
         let error = expect_module_rejected(
             session.control(MODULE_ID, op, &args),
@@ -2759,4 +2760,1108 @@ fn failed_reattach_clears_host_owned_records_callbacks_refs_and_node() {
     );
     assert_eq!(session.host_mut().dynamic_objects(), baseline_dynamic);
     assert_zero_guest_work(&mut session);
+}
+
+const MESSENGER_SEND: u32 = IMESSENGER_SEND;
+
+fn messenger_node(session: &mut SessionModules) -> BinderId {
+    session
+        .host_mut()
+        .binder_for_descriptor(MESSENGER_DESCRIPTOR)
+        .expect("messenger node registered")
+}
+
+fn plain_request() -> Bundle {
+    let mut request = Bundle::new();
+    request.put("scope", WireValue::Str(Some("GCM".to_string())));
+    request.put("sender", WireValue::Str(Some("probe".to_string())));
+    request
+}
+
+fn request_with(key: &str, value: WireValue) -> Bundle {
+    let mut request = plain_request();
+    request.put(key, value);
+    request
+}
+
+fn envelope_with_one_way(one_way: bool, package: &str, request: Bundle) -> Bundle {
+    let mut envelope = Bundle::new();
+    envelope.put("oneWay", WireValue::Bool(one_way));
+    envelope.put("pkg", WireValue::Str(Some(package.to_string())));
+    envelope.put("data", WireValue::Bundle(Some(request)));
+    envelope
+}
+
+fn token_envelope(package: &str, request: Bundle) -> Bundle {
+    envelope_with_one_way(false, package, request)
+}
+
+fn write_reply_to_and_uid(data: &mut Parcel, reply_to: Option<BinderId>, sending_uid: i32) {
+    match reply_to {
+        Some(id) => data.write_strong_binder(id),
+        None => {
+            data.write_strong_binder(BinderId(0));
+            data.write_int32(0);
+        }
+    }
+    data.write_int32(sending_uid);
+}
+
+fn message_parcel_parts(
+    token: &str,
+    presence: i32,
+    what: i32,
+    arg1: i32,
+    obj_presence: i32,
+    envelope: Option<&Bundle>,
+    tail: impl FnOnce(&mut Parcel),
+) -> Parcel {
+    let mut data = Parcel::new();
+    data.write_interface_token(token).expect("interface token");
+    data.write_int32(presence);
+    data.write_int32(what);
+    data.write_int32(arg1);
+    data.write_int32(7);
+    data.write_int32(obj_presence);
+    data.write_int64(1234);
+    parcelable::write_bundle(&mut data, envelope).expect("message bundle");
+    tail(&mut data);
+    data.set_wire_null_stability(true);
+    data.set_data_position(0);
+    data
+}
+
+fn message_parcel(
+    what: i32,
+    arg1: i32,
+    envelope: &Bundle,
+    reply_to: Option<BinderId>,
+    sending_uid: i32,
+) -> Parcel {
+    message_parcel_parts(
+        MESSENGER_DESCRIPTOR,
+        1,
+        what,
+        arg1,
+        0,
+        Some(envelope),
+        |data| write_reply_to_and_uid(data, reply_to, sending_uid),
+    )
+}
+
+fn transact_messenger(
+    host: &mut ServiceHost,
+    caller_uid: u32,
+    node: BinderId,
+    code: u32,
+    data: &mut Parcel,
+) -> Result<(), ServiceError> {
+    acos_parcel::push_calling_identity(caller_uid, 4242);
+    let mut reply = Parcel::new();
+    let result = host.transact(node, code, data, &mut reply, 1);
+    acos_parcel::registry::pop_calling_identity();
+    result
+}
+
+#[derive(Debug, PartialEq)]
+struct DecodedReply {
+    what: i32,
+    arg1: i32,
+    arg2: i32,
+    when: i64,
+    bundle: Bundle,
+    size: usize,
+}
+
+fn decode_reply(parcel: &Parcel) -> DecodedReply {
+    let mut p = parcel.clone();
+    p.set_data_position(0);
+    p.enforce_interface(MESSENGER_DESCRIPTOR)
+        .expect("reply interface token");
+    assert_eq!(p.read_int32().expect("message presence"), 1);
+    let what = p.read_int32().expect("what");
+    let arg1 = p.read_int32().expect("arg1");
+    let arg2 = p.read_int32().expect("arg2");
+    assert_eq!(p.read_int32().expect("obj presence"), 0);
+    let when = p.read_int64().expect("when");
+    let bundle = parcelable::read_bundle(&mut p)
+        .expect("reply bundle")
+        .expect("non-null reply bundle");
+    assert_eq!(p.read_int32().expect("replyTo null"), 0);
+    assert_eq!(p.read_int32().expect("sendingUid"), 0);
+    assert_eq!(p.remaining(), 0, "reply image ends after sendingUid");
+    DecodedReply {
+        what,
+        arg1,
+        arg2,
+        when,
+        bundle,
+        size: parcel.data_size(),
+    }
+}
+
+fn take_deliveries_decoded(host: &mut ServiceHost) -> Vec<(BinderId, DecodedReply)> {
+    host.take_deliveries()
+        .into_iter()
+        .map(|delivery| {
+            assert_eq!(delivery.interface, MESSENGER_DESCRIPTOR);
+            assert_eq!(delivery.code, IMESSENGER_SEND);
+            assert_eq!(delivery.method, "send");
+            (delivery.target, decode_reply(&delivery.data))
+        })
+        .collect()
+}
+
+fn send_parcel_as(
+    host: &mut ServiceHost,
+    caller_uid: u32,
+    node: BinderId,
+    data: &mut Parcel,
+) -> Result<(), ServiceError> {
+    transact_messenger(host, caller_uid, node, MESSENGER_SEND, data)
+}
+
+fn reply_data(reply: &DecodedReply) -> &Bundle {
+    assert_eq!(reply.bundle.entries.len(), 1, "reply has one data key");
+    match reply.bundle.get("data") {
+        Some(WireValue::Bundle(Some(data))) => data,
+        other => panic!("reply data bundle missing: {other:?}"),
+    }
+}
+
+fn reply_token(reply: &DecodedReply) -> &str {
+    let data = reply_data(reply);
+    assert_eq!(data.entries.len(), 1, "token reply has one entry");
+    match data.get("registration_id") {
+        Some(WireValue::Str(Some(token))) => token,
+        other => panic!("registration_id missing: {other:?}"),
+    }
+}
+
+fn reply_error(reply: &DecodedReply) -> &str {
+    let data = reply_data(reply);
+    assert_eq!(data.entries.len(), 1, "error reply has one entry");
+    match data.get("error") {
+        Some(WireValue::Str(Some(error))) => error,
+        other => panic!("error missing: {other:?}"),
+    }
+}
+
+fn assert_unsupported(reply: &DecodedReply) {
+    assert_eq!(reply.bundle.entries.len(), 1, "unsupported reply has one key");
+    assert_eq!(
+        reply.bundle.get("unsupported"),
+        Some(&WireValue::Bool(true))
+    );
+}
+
+fn request_token_reply(
+    session: &mut SessionModules,
+    package: &str,
+    caller_uid: u32,
+    arg1: i32,
+    reply_to: BinderId,
+) -> DecodedReply {
+    let node = messenger_node(session);
+    let mut data = message_parcel(
+        WHAT_TOKEN_REQUEST,
+        arg1,
+        &token_envelope(package, plain_request()),
+        Some(reply_to),
+        0,
+    );
+    send_parcel_as(session.host_mut(), caller_uid, node, &mut data).expect("send accepted");
+    let mut deliveries = take_deliveries_decoded(session.host_mut());
+    assert_eq!(deliveries.len(), 1, "expected one reply delivery");
+    let (target, reply) = deliveries.remove(0);
+    assert_eq!(target, reply_to);
+    reply
+}
+
+#[test]
+fn scripted_token_reply_round_trips_nested_data_with_exact_image_bytes() {
+    let mut session = core_session();
+    let token = "tok-123";
+    attach_gms_json(
+        &mut session,
+        Profile::Scripted,
+        &json!({"fcm": {"token": token}}),
+    )
+    .expect("attach gms");
+    let node = messenger_node(&mut session);
+    let reply_to = guest_binder(10, 1);
+    let mut data = message_parcel(
+        WHAT_TOKEN_REQUEST,
+        101,
+        &token_envelope(PRIMARY_PACKAGE, plain_request()),
+        Some(reply_to),
+        0,
+    );
+    send_parcel_as(
+        session.host_mut(),
+        FIXTURE_UID as u32,
+        node,
+        &mut data,
+    )
+    .expect("send accepted");
+    let mut deliveries = take_deliveries_decoded(session.host_mut());
+    assert_eq!(deliveries.len(), 1);
+    let (target, reply) = deliveries.remove(0);
+    assert_eq!(target, reply_to);
+    assert_eq!(reply.what, WHAT_TOKEN_REQUEST);
+    assert_eq!(reply.arg1, 101);
+    assert_eq!(reply.arg2, 0);
+    assert_eq!(reply.when, 0);
+    assert_eq!(reply.size, 200, "exact Message reply byte count");
+    assert_eq!(reply_token(&reply), token);
+    let inner = reply_data(&reply);
+    assert_eq!(inner.entries.len(), 1);
+    assert_eq!(
+        inner.get("registration_id"),
+        Some(&WireValue::Str(Some(token.to_string())))
+    );
+    assert_eq!(session.host_mut().held_refs(reply_to), 0);
+    assert!(session.host_mut().take_released_binders().is_empty());
+    assert!(session.host_mut().take_deliveries().is_empty());
+}
+
+#[test]
+fn distinct_request_ids_and_targets_echo_what_and_arg1_once() {
+    let mut session = core_session();
+    let token = "distinct-token";
+    attach_gms_json(
+        &mut session,
+        Profile::Scripted,
+        &json!({"fcm": {"token": token}}),
+    )
+    .expect("attach gms");
+    let node = messenger_node(&mut session);
+    let first_target = guest_binder(11, 1);
+    let second_target = guest_binder(11, 2);
+    for (arg1, target) in [(101, first_target), (202, second_target)] {
+        let mut data = message_parcel(
+            WHAT_TOKEN_REQUEST,
+            arg1,
+            &token_envelope(PRIMARY_PACKAGE, plain_request()),
+            Some(target),
+            0,
+        );
+        send_parcel_as(session.host_mut(), FIXTURE_UID as u32, node, &mut data)
+            .expect("send accepted");
+    }
+    let deliveries = take_deliveries_decoded(session.host_mut());
+    assert_eq!(deliveries.len(), 2);
+    assert_eq!(deliveries[0].0, first_target);
+    assert_eq!(deliveries[0].1.what, WHAT_TOKEN_REQUEST);
+    assert_eq!(deliveries[0].1.arg1, 101);
+    assert_eq!(reply_token(&deliveries[0].1), token);
+    assert_eq!(deliveries[1].0, second_target);
+    assert_eq!(deliveries[1].1.what, WHAT_TOKEN_REQUEST);
+    assert_eq!(deliveries[1].1.arg1, 202);
+    assert_eq!(reply_token(&deliveries[1].1), token);
+    assert!(session.host_mut().take_deliveries().is_empty());
+    assert_eq!(session.host_mut().held_refs(first_target), 0);
+    assert_eq!(session.host_mut().held_refs(second_target), 0);
+    assert!(session.host_mut().take_released_binders().is_empty());
+
+    let third_target = guest_binder(11, 3);
+    let reply = request_token_reply(
+        &mut session,
+        PRIMARY_PACKAGE,
+        FIXTURE_UID as u32,
+        303,
+        third_target,
+    );
+    assert_eq!(reply.arg1, 303);
+    assert_eq!(reply_token(&reply), token);
+    assert!(session.host_mut().take_deliveries().is_empty());
+}
+
+#[test]
+fn scripted_reply_uses_service_not_available_for_no_token_delete_topic_and_topic_scope() {
+    let mut session = core_session();
+    attach_gms_json(&mut session, Profile::Scripted, &json!({"fcm": {}})).expect("attach gms");
+    let no_token = request_token_reply(
+        &mut session,
+        PRIMARY_PACKAGE,
+        FIXTURE_UID as u32,
+        111,
+        guest_binder(12, 1),
+    );
+    assert_eq!(no_token.what, WHAT_TOKEN_REQUEST);
+    assert_eq!(no_token.arg1, 111);
+    assert_eq!(reply_error(&no_token), ERROR_SERVICE_NOT_AVAILABLE);
+    assert!(!format!("{:?}", no_token.bundle).contains("registration_id"));
+
+    let mut token_session = core_session();
+    let secret = "topic-secret-token";
+    attach_gms_json(
+        &mut token_session,
+        Profile::Scripted,
+        &json!({"fcm": {"token": secret}}),
+    )
+    .expect("attach gms with token");
+    let cases = [
+        ("delete", request_with("delete", WireValue::Int(1))),
+        (
+            "gcm.topic",
+            request_with(
+                "gcm.topic",
+                WireValue::Str(Some("/topics/news".to_string())),
+            ),
+        ),
+        (
+            "topic scope",
+            request_with(
+                "scope",
+                WireValue::Str(Some("/topics/news".to_string())),
+            ),
+        ),
+    ];
+    for (index, (label, request)) in cases.into_iter().enumerate() {
+        let node = messenger_node(&mut token_session);
+        let reply_to = guest_binder(12, 10 + index as u32);
+        let arg1 = 120 + index as i32;
+        let mut data = message_parcel(
+            WHAT_TOKEN_REQUEST,
+            arg1,
+            &token_envelope(PRIMARY_PACKAGE, request),
+            Some(reply_to),
+            0,
+        );
+        send_parcel_as(
+            token_session.host_mut(),
+            FIXTURE_UID as u32,
+            node,
+            &mut data,
+        )
+        .unwrap_or_else(|error| panic!("{label}: {error}"));
+        let mut deliveries = take_deliveries_decoded(token_session.host_mut());
+        assert_eq!(deliveries.len(), 1, "{label}: one reply");
+        let (target, reply) = deliveries.remove(0);
+        assert_eq!(target, reply_to, "{label}");
+        assert_eq!(reply.what, WHAT_TOKEN_REQUEST, "{label}");
+        assert_eq!(reply.arg1, arg1, "{label}");
+        assert_eq!(reply_error(&reply), ERROR_SERVICE_NOT_AVAILABLE, "{label}");
+        assert_eq!(reply_data(&reply).entries.len(), 1, "{label}");
+        assert!(
+            !format!("{:?}", reply.bundle).contains(secret),
+            "{label}: error reply leaked token"
+        );
+        assert!(!format!("{:?}", reply).contains(secret), "{label}: leaked token");
+        assert_eq!(token_session.host_mut().held_refs(reply_to), 0, "{label}");
+        assert!(
+            token_session.host_mut().take_released_binders().is_empty(),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn unsupported_rpcs_and_stub_requests_return_top_level_unsupported() {
+    let mut scripted = core_session();
+    let secret = "unsupported-secret-token";
+    attach_gms_json(
+        &mut scripted,
+        Profile::Scripted,
+        &json!({"fcm": {"token": secret}}),
+    )
+    .expect("attach scripted gms");
+    for (what, arg1, one_way) in [(2, 201, true), (99, 202, false)] {
+        let node = messenger_node(&mut scripted);
+        let reply_to = guest_binder(13, arg1 as u32);
+        let envelope = envelope_with_one_way(one_way, PRIMARY_PACKAGE, plain_request());
+        let mut data = message_parcel(what, arg1, &envelope, Some(reply_to), 0);
+        send_parcel_as(
+            scripted.host_mut(),
+            FIXTURE_UID as u32,
+            node,
+            &mut data,
+        )
+        .expect("unsupported rpc accepted");
+        let mut deliveries = take_deliveries_decoded(scripted.host_mut());
+        assert_eq!(deliveries.len(), 1);
+        let (target, reply) = deliveries.remove(0);
+        assert_eq!(target, reply_to);
+        assert_eq!(reply.what, what, "reply preserves request what");
+        assert_eq!(reply.arg1, arg1, "reply echoes arg1");
+        assert_unsupported(&reply);
+        assert!(!format!("{:?}", reply.bundle).contains(secret));
+        assert!(scripted.host_mut().take_deliveries().is_empty());
+    }
+
+    let mut stub = core_session();
+    let stub_secret = "stub-secret-token";
+    attach_gms_json(
+        &mut stub,
+        Profile::Stub,
+        &json!({"fcm": {"token": stub_secret}}),
+    )
+    .expect("attach stub gms");
+    for (what, arg1, one_way) in [(1, 301, false), (2, 302, true)] {
+        let node = messenger_node(&mut stub);
+        let reply_to = guest_binder(14, arg1 as u32);
+        let envelope = envelope_with_one_way(one_way, PRIMARY_PACKAGE, plain_request());
+        let mut data = message_parcel(what, arg1, &envelope, Some(reply_to), 0);
+        send_parcel_as(stub.host_mut(), FIXTURE_UID as u32, node, &mut data)
+            .expect("stub request accepted");
+        let mut deliveries = take_deliveries_decoded(stub.host_mut());
+        assert_eq!(deliveries.len(), 1);
+        let (target, reply) = deliveries.remove(0);
+        assert_eq!(target, reply_to);
+        assert_eq!(reply.what, what);
+        assert_eq!(reply.arg1, arg1);
+        assert_unsupported(&reply);
+        assert!(!format!("{:?}", reply.bundle).contains(stub_secret));
+        assert!(stub.host_mut().take_deliveries().is_empty());
+    }
+}
+
+#[test]
+fn set_token_validates_args_updates_scripted_token_and_rejects_stub_without_mutation() {
+    let mut session = core_session();
+    let baseline = snapshot(session.host_mut());
+    let first = "first-set-token";
+    let second = "second-set-token";
+    let secret = "rejected-secret-token";
+    attach_gms_json(
+        &mut session,
+        Profile::Scripted,
+        &json!({"fcm": {"token": first}}),
+    )
+    .expect("attach gms");
+    let before_control = snapshot(session.host_mut());
+    let status = session
+        .control(MODULE_ID, "set_token", &json!({"token": second}))
+        .expect("set_token accepted");
+    assert_eq!(status, expected_status(Profile::Scripted, true));
+    assert!(!status.to_string().contains(first));
+    assert!(!status.to_string().contains(second));
+    assert_eq!(snapshot(session.host_mut()), before_control);
+    let after_update = request_token_reply(
+        &mut session,
+        PRIMARY_PACKAGE,
+        FIXTURE_UID as u32,
+        101,
+        guest_binder(15, 1),
+    );
+    assert_eq!(after_update.arg1, 101);
+    assert_eq!(reply_token(&after_update), second);
+
+    let oversized = "x".repeat(MAX_TOKEN_BYTES + 1);
+    let invalid = [
+        (json!(null), "object"),
+        (json!("text"), "object"),
+        (json!({}), "requires"),
+        (json!({"token": ""}), "empty"),
+        (json!({"token": secret, "extra": 1}), "unknown"),
+        (json!({"token": 7}), "string"),
+        (json!({"token": true}), "string"),
+        (json!({"token": null}), "string"),
+        (json!({"token": {"nested": secret}}), "string"),
+        (json!({"token": oversized}), "4096"),
+    ];
+    for (args, needle) in invalid {
+        let error = expect_module_rejected(
+            session.control(MODULE_ID, "set_token", &args),
+            "invalid set_token args",
+        );
+        assert!(error.contains(needle), "{args:?}: {error}");
+        for forbidden in [first, second, secret, oversized.as_str()] {
+            assert!(
+                !error.contains(forbidden),
+                "set_token error leaked token: {error}"
+            );
+        }
+    }
+    assert_eq!(snapshot(session.host_mut()), before_control);
+    let still_second = request_token_reply(
+        &mut session,
+        PRIMARY_PACKAGE,
+        FIXTURE_UID as u32,
+        102,
+        guest_binder(15, 2),
+    );
+    assert_eq!(still_second.arg1, 102);
+    assert_eq!(reply_token(&still_second), second);
+
+    session.detach_live(MODULE_ID).expect("detach gms");
+    assert_eq!(snapshot(session.host_mut()), baseline);
+    attach_gms_json(
+        &mut session,
+        Profile::Scripted,
+        &json!({"fcm": {"token": first}}),
+    )
+    .expect("reattach gms");
+    let reattached = request_token_reply(
+        &mut session,
+        PRIMARY_PACKAGE,
+        FIXTURE_UID as u32,
+        103,
+        guest_binder(15, 3),
+    );
+    assert_eq!(reattached.arg1, 103);
+    assert_eq!(reply_token(&reattached), first);
+
+    session.detach_live(MODULE_ID).expect("detach gms before off check");
+    assert_eq!(snapshot(session.host_mut()), baseline);
+    let error = expect_module_rejected(
+        session.control(MODULE_ID, "set_token", &json!({"token": secret})),
+        "off module refuses set_token",
+    );
+    assert!(error.contains("off"));
+    assert!(!error.contains(secret));
+
+    attach_gms_json(&mut session, Profile::Stub, &json!({})).expect("attach stub");
+    let stub_status = session
+        .control(MODULE_ID, "status", &JsonValue::Null)
+        .expect("stub status");
+    assert_eq!(stub_status, expected_status(Profile::Stub, false));
+    let error = expect_module_rejected(
+        session.control(MODULE_ID, "set_token", &json!({"token": secret})),
+        "stub refuses set_token",
+    );
+    assert!(error.contains("stub"));
+    assert!(!error.contains(secret));
+    assert_eq!(
+        session
+            .control(MODULE_ID, "status", &JsonValue::Null)
+            .expect("stub status after refusal"),
+        stub_status
+    );
+    session.detach_live(MODULE_ID).expect("detach stub");
+    assert_eq!(snapshot(session.host_mut()), baseline);
+}
+
+#[test]
+fn sender_mismatch_and_spoofed_identities_are_dropped_but_caller_package_is_accepted() {
+    let mut session = core_session();
+    let token = "caller-token";
+    attach_gms_json(
+        &mut session,
+        Profile::Scripted,
+        &json!({"fcm": {"token": token}}),
+    )
+    .expect("attach gms");
+    let node = messenger_node(&mut session);
+    let synthetic = synthetic_uid(&mut session);
+    let before = snapshot(session.host_mut());
+    let drops: Vec<(&str, BinderId, &str, u32, Option<&str>, i32)> = vec![
+        (
+            "wrong package for primary caller",
+            guest_binder(20, 1),
+            SYNTHETIC_PACKAGE,
+            FIXTURE_UID as u32,
+            None,
+            0,
+        ),
+        (
+            "wrong package for synthetic caller",
+            guest_binder(20, 2),
+            PRIMARY_PACKAGE,
+            synthetic as u32,
+            None,
+            0,
+        ),
+        (
+            "unknown caller uid",
+            guest_binder(20, 3),
+            PRIMARY_PACKAGE,
+            424_242,
+            None,
+            0,
+        ),
+        (
+            "forged message sendingUid",
+            guest_binder(20, 4),
+            PRIMARY_PACKAGE,
+            synthetic as u32,
+            None,
+            FIXTURE_UID,
+        ),
+        (
+            "forged bundle identity",
+            guest_binder(20, 5),
+            PRIMARY_PACKAGE,
+            synthetic as u32,
+            Some("identityUid"),
+            FIXTURE_UID,
+        ),
+    ];
+    for (label, reply_to, package, caller_uid, extra_key, sending_uid) in drops {
+        let mut envelope = token_envelope(package, plain_request());
+        if let Some(key) = extra_key {
+            envelope.put(key, WireValue::Int(FIXTURE_UID));
+        }
+        let mut data = message_parcel(
+            WHAT_TOKEN_REQUEST,
+            401,
+            &envelope,
+            Some(reply_to),
+            sending_uid,
+        );
+        send_parcel_as(session.host_mut(), caller_uid, node, &mut data)
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert!(
+            session.host_mut().take_deliveries().is_empty(),
+            "{label}: mismatch produced a reply"
+        );
+        assert_eq!(session.host_mut().held_refs(reply_to), 0, "{label}");
+        assert!(
+            session.host_mut().take_released_binders().is_empty(),
+            "{label}"
+        );
+        assert_eq!(snapshot(session.host_mut()), before, "{label}");
+    }
+
+    let spoofed_target = guest_binder(20, 6);
+    let mut data = message_parcel(
+        WHAT_TOKEN_REQUEST,
+        402,
+        &token_envelope(PRIMARY_PACKAGE, plain_request()),
+        Some(spoofed_target),
+        999_999,
+    );
+    send_parcel_as(
+        session.host_mut(),
+        FIXTURE_UID as u32,
+        node,
+        &mut data,
+    )
+    .expect("caller-owned package accepted");
+    let mut deliveries = take_deliveries_decoded(session.host_mut());
+    assert_eq!(deliveries.len(), 1);
+    let (target, reply) = deliveries.remove(0);
+    assert_eq!(target, spoofed_target);
+    assert_eq!(reply.arg1, 402);
+    assert_eq!(reply_token(&reply), token);
+    assert_eq!(session.host_mut().held_refs(spoofed_target), 0);
+    assert!(session.host_mut().take_released_binders().is_empty());
+}
+
+#[test]
+fn malformed_messenger_parcels_are_dropped_without_panics_or_retained_binders() {
+    let mut session = core_session();
+    let secret = "malformed-secret-token";
+    attach_gms_json(
+        &mut session,
+        Profile::Scripted,
+        &json!({"fcm": {"token": secret}}),
+    )
+    .expect("attach gms");
+    let node = messenger_node(&mut session);
+    let reply_to = guest_binder(30, 1);
+    let caller_uid = FIXTURE_UID as u32;
+    let good = token_envelope(PRIMARY_PACKAGE, plain_request());
+    let before = snapshot(session.host_mut());
+
+    let mut missing_one_way = Bundle::new();
+    missing_one_way.put("pkg", WireValue::Str(Some(PRIMARY_PACKAGE.to_string())));
+    missing_one_way.put("data", WireValue::Bundle(Some(plain_request())));
+
+    let mut wrong_one_way_type = Bundle::new();
+    wrong_one_way_type.put("oneWay", WireValue::Str(Some("false".to_string())));
+    wrong_one_way_type.put("pkg", WireValue::Str(Some(PRIMARY_PACKAGE.to_string())));
+    wrong_one_way_type.put("data", WireValue::Bundle(Some(plain_request())));
+
+    let mut missing_pkg = Bundle::new();
+    missing_pkg.put("oneWay", WireValue::Bool(false));
+    missing_pkg.put("data", WireValue::Bundle(Some(plain_request())));
+
+    let mut empty_pkg = Bundle::new();
+    empty_pkg.put("oneWay", WireValue::Bool(false));
+    empty_pkg.put("pkg", WireValue::Str(Some(String::new())));
+    empty_pkg.put("data", WireValue::Bundle(Some(plain_request())));
+
+    let mut non_string_pkg = Bundle::new();
+    non_string_pkg.put("oneWay", WireValue::Bool(false));
+    non_string_pkg.put("pkg", WireValue::Int(7));
+    non_string_pkg.put("data", WireValue::Bundle(Some(plain_request())));
+
+    let mut missing_data = Bundle::new();
+    missing_data.put("oneWay", WireValue::Bool(false));
+    missing_data.put("pkg", WireValue::Str(Some(PRIMARY_PACKAGE.to_string())));
+
+    let mut non_bundle_data = Bundle::new();
+    non_bundle_data.put("oneWay", WireValue::Bool(false));
+    non_bundle_data.put("pkg", WireValue::Str(Some(PRIMARY_PACKAGE.to_string())));
+    non_bundle_data.put("data", WireValue::Str(Some("not-a-bundle".to_string())));
+
+    let one_way_true = envelope_with_one_way(true, PRIMARY_PACKAGE, plain_request());
+    let trailing = message_parcel_parts(
+        MESSENGER_DESCRIPTOR,
+        1,
+        WHAT_TOKEN_REQUEST,
+        501,
+        0,
+        Some(&good),
+        |data| {
+            write_reply_to_and_uid(data, Some(reply_to), 0);
+            data.write_int32(0);
+        },
+    );
+    let cases = [
+        (
+            "wrong AIDL presence",
+            message_parcel_parts(
+                MESSENGER_DESCRIPTOR,
+                0,
+                WHAT_TOKEN_REQUEST,
+                501,
+                0,
+                Some(&good),
+                |data| write_reply_to_and_uid(data, Some(reply_to), 0),
+            ),
+        ),
+        (
+            "non-null obj",
+            message_parcel_parts(
+                MESSENGER_DESCRIPTOR,
+                1,
+                WHAT_TOKEN_REQUEST,
+                501,
+                1,
+                Some(&good),
+                |data| write_reply_to_and_uid(data, Some(reply_to), 0),
+            ),
+        ),
+        (
+            "oneWay true for what=1",
+            message_parcel(WHAT_TOKEN_REQUEST, 501, &one_way_true, Some(reply_to), 0),
+        ),
+        (
+            "missing oneWay",
+            message_parcel(WHAT_TOKEN_REQUEST, 501, &missing_one_way, Some(reply_to), 0),
+        ),
+        (
+            "wrong oneWay type",
+            message_parcel(
+                WHAT_TOKEN_REQUEST,
+                501,
+                &wrong_one_way_type,
+                Some(reply_to),
+                0,
+            ),
+        ),
+        (
+            "missing pkg",
+            message_parcel(WHAT_TOKEN_REQUEST, 501, &missing_pkg, Some(reply_to), 0),
+        ),
+        (
+            "empty pkg",
+            message_parcel(WHAT_TOKEN_REQUEST, 501, &empty_pkg, Some(reply_to), 0),
+        ),
+        (
+            "non-string pkg",
+            message_parcel(WHAT_TOKEN_REQUEST, 501, &non_string_pkg, Some(reply_to), 0),
+        ),
+        (
+            "missing data",
+            message_parcel(WHAT_TOKEN_REQUEST, 501, &missing_data, Some(reply_to), 0),
+        ),
+        (
+            "non-bundle data",
+            message_parcel(
+                WHAT_TOKEN_REQUEST,
+                501,
+                &non_bundle_data,
+                Some(reply_to),
+                0,
+            ),
+        ),
+        (
+            "null envelope",
+            message_parcel_parts(
+                MESSENGER_DESCRIPTOR,
+                1,
+                WHAT_TOKEN_REQUEST,
+                501,
+                0,
+                None,
+                |data| write_reply_to_and_uid(data, Some(reply_to), 0),
+            ),
+        ),
+        ("trailing workSourceUid", trailing),
+    ];
+    for (label, mut data) in cases {
+        send_parcel_as(session.host_mut(), caller_uid, node, &mut data)
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+        let deliveries = session.host_mut().take_deliveries();
+        assert!(
+            deliveries.is_empty(),
+            "{label}: malformed request produced a reply"
+        );
+        assert_eq!(session.host_mut().held_refs(reply_to), 0, "{label}");
+        assert!(
+            session.host_mut().take_released_binders().is_empty(),
+            "{label}"
+        );
+        assert_eq!(snapshot(session.host_mut()), before, "{label}");
+    }
+    assert!(!format!("{before:?}").contains(secret));
+}
+
+#[test]
+fn null_or_invalid_reply_to_is_dropped_without_retained_binders() {
+    let mut session = core_session();
+    let secret = "reply-to-secret-token";
+    attach_gms_json(
+        &mut session,
+        Profile::Scripted,
+        &json!({"fcm": {"token": secret}}),
+    )
+    .expect("attach gms");
+    let node = messenger_node(&mut session);
+    let caller_uid = FIXTURE_UID as u32;
+    let good = token_envelope(PRIMARY_PACKAGE, plain_request());
+    let before = snapshot(session.host_mut());
+    let cases = [
+        (
+            "null strong replyTo",
+            message_parcel(WHAT_TOKEN_REQUEST, 601, &good, None, 0),
+        ),
+        (
+            "four-byte null replyTo",
+            message_parcel_parts(
+                MESSENGER_DESCRIPTOR,
+                1,
+                WHAT_TOKEN_REQUEST,
+                601,
+                0,
+                Some(&good),
+                |data| {
+                    data.write_int32(0);
+                    data.write_int32(0);
+                },
+            ),
+        ),
+        (
+            "non-binder replyTo object",
+            message_parcel_parts(
+                MESSENGER_DESCRIPTOR,
+                1,
+                WHAT_TOKEN_REQUEST,
+                601,
+                0,
+                Some(&good),
+                |data| {
+                    for _ in 0..6 {
+                        data.write_int32(0);
+                    }
+                    data.write_int32(0);
+                },
+            ),
+        ),
+    ];
+    for (label, mut data) in cases {
+        send_parcel_as(session.host_mut(), caller_uid, node, &mut data)
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert!(
+            session.host_mut().take_deliveries().is_empty(),
+            "{label}: invalid replyTo produced a reply"
+        );
+        assert!(session.host_mut().take_released_binders().is_empty(), "{label}");
+        assert_eq!(snapshot(session.host_mut()), before, "{label}");
+    }
+}
+
+#[test]
+fn wrong_interface_and_wrong_code_report_unsupported_without_delivery() {
+    let mut session = core_session();
+    let secret = "interface-secret-token";
+    attach_gms_json(
+        &mut session,
+        Profile::Scripted,
+        &json!({"fcm": {"token": secret}}),
+    )
+    .expect("attach gms");
+    let node = messenger_node(&mut session);
+    let envelope = token_envelope(PRIMARY_PACKAGE, plain_request());
+    let before = snapshot(session.host_mut());
+    let reply_to = guest_binder(40, 1);
+    let mut wrong_interface = message_parcel_parts(
+        "android.os.IBogus",
+        1,
+        WHAT_TOKEN_REQUEST,
+        701,
+        0,
+        Some(&envelope),
+        |data| write_reply_to_and_uid(data, Some(reply_to), 0),
+    );
+    let error = send_parcel_as(
+        session.host_mut(),
+        FIXTURE_UID as u32,
+        node,
+        &mut wrong_interface,
+    )
+    .expect_err("wrong interface refused");
+    match &error {
+        ServiceError::UnsupportedAndroidApi {
+            interface, code, ..
+        } => {
+            assert_eq!(interface, "android.os.IBogus");
+            assert_eq!(*code, MESSENGER_SEND);
+        }
+        other => panic!("wrong interface: expected UnsupportedAndroidApi, got {other:?}"),
+    }
+    assert!(!error.to_string().contains(secret));
+    assert!(session.host_mut().take_deliveries().is_empty());
+    assert_eq!(session.host_mut().held_refs(reply_to), 0);
+    assert!(session.host_mut().take_released_binders().is_empty());
+    assert_eq!(snapshot(session.host_mut()), before);
+
+    let mut wrong_code = message_parcel(
+        WHAT_TOKEN_REQUEST,
+        702,
+        &envelope,
+        Some(guest_binder(40, 2)),
+        0,
+    );
+    let error = transact_messenger(
+        session.host_mut(),
+        FIXTURE_UID as u32,
+        node,
+        2,
+        &mut wrong_code,
+    )
+    .expect_err("wrong code refused");
+    match &error {
+        ServiceError::UnsupportedAndroidApi {
+            interface, code, ..
+        } => {
+            assert_eq!(interface, MESSENGER_DESCRIPTOR);
+            assert_eq!(*code, 2);
+        }
+        other => panic!("wrong code: expected UnsupportedAndroidApi, got {other:?}"),
+    }
+    assert!(!error.to_string().contains(secret));
+    assert!(session.host_mut().take_deliveries().is_empty());
+    assert_eq!(session.host_mut().held_refs(guest_binder(40, 2)), 0);
+    assert!(session.host_mut().take_released_binders().is_empty());
+    assert_eq!(snapshot(session.host_mut()), before);
+}
+
+#[test]
+fn truncated_messenger_parcels_are_rejected_without_panics_or_deliveries() {
+    let mut session = core_session();
+    let secret = "truncate-secret-token";
+    attach_gms_json(
+        &mut session,
+        Profile::Scripted,
+        &json!({"fcm": {"token": secret}}),
+    )
+    .expect("attach gms");
+    let node = messenger_node(&mut session);
+    let caller_uid = FIXTURE_UID as u32;
+    let reply_to = guest_binder(50, 1);
+    let full = message_parcel(
+        WHAT_TOKEN_REQUEST,
+        801,
+        &token_envelope(PRIMARY_PACKAGE, plain_request()),
+        Some(reply_to),
+        0,
+    );
+    let bytes = full.marshall();
+    let token_len = {
+        let mut token_only = Parcel::new();
+        token_only
+            .write_interface_token(MESSENGER_DESCRIPTOR)
+            .expect("token");
+        token_only.data_size()
+    };
+    assert_eq!(token_len, 60);
+    let before = snapshot(session.host_mut());
+    for cut in 1..token_len {
+        let mut truncated = Parcel::new();
+        truncated.unmarshall(&bytes[..cut]);
+        truncated.set_wire_null_stability(true);
+        truncated.set_data_position(0);
+        let result = send_parcel_as(session.host_mut(), caller_uid, node, &mut truncated);
+        assert!(result.is_err(), "cut {cut} inside token must be refused");
+        assert!(session.host_mut().take_deliveries().is_empty(), "cut {cut}");
+        assert!(session.host_mut().take_released_binders().is_empty(), "cut {cut}");
+    }
+    for cut in token_len..bytes.len() {
+        let mut truncated = Parcel::new();
+        truncated.unmarshall(&bytes[..cut]);
+        truncated.set_wire_null_stability(true);
+        truncated.set_data_position(0);
+        send_parcel_as(session.host_mut(), caller_uid, node, &mut truncated)
+            .unwrap_or_else(|error| panic!("cut {cut} after token: {error}"));
+        assert!(
+            session.host_mut().take_deliveries().is_empty(),
+            "cut {cut}: truncated request produced a reply"
+        );
+        assert_eq!(session.host_mut().held_refs(reply_to), 0, "cut {cut}");
+        assert!(
+            session.host_mut().take_released_binders().is_empty(),
+            "cut {cut}"
+        );
+    }
+    assert_eq!(snapshot(session.host_mut()), before);
+}
+
+#[test]
+fn failed_request_leaves_no_pending_reply_and_next_reply_drains_once() {
+    let mut session = core_session();
+    let token = "recovery-token";
+    attach_gms_json(
+        &mut session,
+        Profile::Scripted,
+        &json!({"fcm": {"token": token}}),
+    )
+    .expect("attach gms");
+    let node = messenger_node(&mut session);
+    let caller_uid = FIXTURE_UID as u32;
+    let first_target = guest_binder(60, 1);
+    let envelope = token_envelope(PRIMARY_PACKAGE, plain_request());
+    let mut malformed = message_parcel_parts(
+        MESSENGER_DESCRIPTOR,
+        1,
+        WHAT_TOKEN_REQUEST,
+        901,
+        0,
+        Some(&envelope),
+        |data| {
+            write_reply_to_and_uid(data, Some(first_target), 0);
+            data.write_int32(0);
+        },
+    );
+    send_parcel_as(session.host_mut(), caller_uid, node, &mut malformed)
+        .expect("malformed request dropped");
+    assert!(session.host_mut().take_deliveries().is_empty());
+    assert_eq!(session.host_mut().held_refs(first_target), 0);
+
+    let mut valid = message_parcel(
+        WHAT_TOKEN_REQUEST,
+        902,
+        &envelope,
+        Some(first_target),
+        0,
+    );
+    send_parcel_as(session.host_mut(), caller_uid, node, &mut valid).expect("valid request");
+    let mut deliveries = take_deliveries_decoded(session.host_mut());
+    assert_eq!(deliveries.len(), 1);
+    let (target, reply) = deliveries.remove(0);
+    assert_eq!(target, first_target);
+    assert_eq!(reply.arg1, 902);
+    assert_eq!(reply_token(&reply), token);
+    assert!(session.host_mut().take_deliveries().is_empty());
+
+    let second_target = guest_binder(60, 2);
+    let mut next = message_parcel(
+        WHAT_TOKEN_REQUEST,
+        903,
+        &envelope,
+        Some(second_target),
+        0,
+    );
+    send_parcel_as(session.host_mut(), caller_uid, node, &mut next).expect("next request");
+    let mut next_deliveries = take_deliveries_decoded(session.host_mut());
+    assert_eq!(next_deliveries.len(), 1);
+    let (next_target, next_reply) = next_deliveries.remove(0);
+    assert_eq!(next_target, second_target);
+    assert_eq!(next_reply.arg1, 903);
+    assert_eq!(reply_token(&next_reply), token);
+    assert!(session.host_mut().take_deliveries().is_empty());
 }
