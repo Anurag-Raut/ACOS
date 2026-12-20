@@ -1943,6 +1943,14 @@ Visual frame check (`live-frames/acos-c1-layer3-frame-76-g76-c3.png`, 1080×2400
 - **Changed files:**
   - `crates/acos-services/src/extras.rs`
   - `crates/acos-services/tests/disable_dynamic_shortcuts.rs`
+
+## C · Resolve calling package
+
+- **Branch:** `v0100/finish-c`
+- **Base SHA:** `53772c2b9a87afd9082d1353df8cfd21ec2747fe` (`origin/release/0.10.0`)
+- **Changed files:**
+  - `crates/acos-services/src/atms.rs`
+  - `crates/acos-services/tests/activity_calling_package.rs`
   - `results/handoff/V0100/REPORT.md`
 
 ### Root Cause and Fix
@@ -1960,6 +1968,15 @@ Visual frame check (`live-frames/acos-c1-layer3-frame-76-g76-c3.png`, 1080×2400
   - Validates every ID before mutating `shortcuts` so state is completely preserved on any rejection.
   - Leaves `requestPinShortcut` (code 6) and `createShortcutResultIntent` (code 7) returning `UNSUPPORTED_ANDROID_API`.
 - Added wire and state tests in `crates/acos-services/tests/disable_dynamic_shortcuts.rs` covering standard-host wire dispatch, empty/unknown IDs, repeated disable, existing dynamic removal, foreign publisher isolation, immutable manifest ID rejection with state preservation, separate tests for empty string vs null element vs null list vs missing arg, bad package/user/foreign UID/`Spanned`/truncated parcel rejections, and unsupported pin/result-intent checks.
+
+`AtmsService::call` had no handler for `android.app.IActivityClientController` code 26 (`getCallingPackage(IBinder token)`), so KeePassDX 4.6.1 crashed during `FileDatabaseSelectActivity.onCreate` with `UnsupportedOperationException: unsupported Android API: android.app.IActivityClientController code 26 (getCallingPackage)`.
+
+Following AOSP `ActivityClientController.java:696-706`, added `AtmsState::calling_package` and `AtmsState::token_accessible`, and dispatched `(AtmsInterface::ClientController, "getCallingPackage")` under the existing `self.state.lock()` inside `AtmsService::call`. The handler:
+
+- returns `null` for a null, missing, finished, or destroyed callee token;
+- checks token ownership against `acos_parcel::calling_uid()` and `acos_parcel::calling_pid()` when a non-zero caller identity is active (denying foreign callers, mismatched UID/PID, unknown process tags, and unattributed `(0, 0)` owner records so no caller identity is disclosed);
+- follows `ActivityRecord.result_to` (rejecting `0` and self-reference `result_to == token`) to a live, unfinished, non-destroyed calling `ActivityRecord` in `self.activities` (preventing leaks from stale `ams.activities` entries after `process_died` or removal);
+- returns `self.activity_package(result_to)` (filtered non-empty) as a nullable UTF-16 string and never substitutes the callee package or any supplied argument.
 
 ### Checks and Counts
 
@@ -1992,4 +2009,34 @@ Visual frame check (`live-frames/acos-c1-layer3-frame-76-g76-c3.png`, 1080×2400
 - `Spanned` `disabledMessage` payloads are rejected with `UNSUPPORTED_ANDROID_API` on direct calls (the generated `acos-aidl` layout models only plain non-`Spanned` `CharSequence`).
 - Observed non-fatal downstream API warning in Mastodon 2.13.8 `unsupported.jsonl`: `android.app.IActivityClientController` code 10 (`reportSizeConfigurations`), `SERVICE_BAD_REQUEST` (`arg 1 (TypedObject(android.window.SizeConfigurationBuckets, nullable=true)): parcel underflow: need 4 byte(s) at 132, have 0`). Out of slice D scope.
 - Metrics impact: mutation-only change (one extra empty `Vec` on `ShortcutState`, no background work or new allocations on the steady path). Mastodon now completes full launch (`91 MiB` peak RSS, `4304 ms` launch wall, `4119 ms` first frame, `2169 ms` guest wall).
+
+| Pre-fix `cargo test -p acos-services --test activity_calling_package` | Expected failure: `1 passed; 5 failed` (all 5 wire tests failed with `UnsupportedAndroidApi { interface: "android.app.IActivityClientController", code: 26, method: "getCallingPackage" }`) |
+| `ACOS_APP_ONLY="counter service-provider hello-views launcher" tools/build/build-apps.sh` | Exit 0 (fixture prerequisites for `--lib` tests) |
+| `cargo test -p acos-services --lib` | `482 passed; 0 failed; 0 ignored; 0 measured` (2.15s) |
+| `cargo test -p acos-services --test activity_calling_package` | `6 passed; 0 failed; 0 ignored; 0 measured` (0.00s) |
+| `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` | Exit 0 (1m 09s) |
+| `python3 tools/compat/run-app-set.py ... --only "KeePassDX"` + pinned `jq -e` assertions (hash `79987ea52d79cde920bc2effbae6d66dbae00a62bf0190d6075d9dacf5433250`, regex `IActivityClientController code 26\b`, code `IActivityClientController:26`) | Exit 0 (`SWEEP_CHECKS=OK`); `1` app matched name and SHA-256; zero code 26 / `getCallingPackage` matches in `sweep.json`, `session-exit.json`, or `logcat.txt` |
+| `tools/verify/check-layout.sh` | `check-layout: ok` |
+| `git diff --check` | Exit 0 |
+
+### Before / After KeePassDX 4.6.1 Replay Evidence
+
+| Metric / Field | Original sweep (`compat-run/132572`) | Post-fix replay (`compat-run/357724`) |
+|---|---|---|
+| `result` / `outcome` | crash / `crash` (`LOOPER_THREW`) | `degraded` / `ok` |
+| `activity_resumed` | `false` | `true` |
+| `guest_exit` | `1` | `0` |
+| `unsupported_apis` | `IActivityClientController:26 (getCallingPackage)` (1) | `[]` (0) |
+| First failure | `UnsupportedOperationException` on code 26 in `FileDatabaseSelectActivity.onCreate` | `AMBIGUOUS_SELECTOR`: `{"bounds":"[0,0][1080,2400]"}` matches 2 visible nodes (main root and `com.getkeepsafe.taptargetview.TapTargetView`) |
+| `peak_rss_mib` | `70 MiB` (crashed in `onCreate`) | `112 MiB` |
+| `wall_ms` (guest exit) | `217 ms` | `3490 ms` (`launch_wall_ms=5978`, `first_frame_ms=4421`) |
+| `logd` entries | `40` | `48` |
+
+Post-fix `session-exit.json` shows `FileDatabaseSelectActivity` resumed with `Create new vault` and `Open existing vault` buttons visible behind `TapTargetView`, and `0` unsupported API errors.
+
+### Limitations and Metrics Impact
+
+- KeePassDX 4.6.1 is now `degraded` rather than crashing: the compat runner stops on `AMBIGUOUS_SELECTOR` for `{"bounds":"[0,0][1080,2400]"}` matching 2 visible nodes (`TapTargetView` onboarding overlay plus root). One benign warning remains in logcat (`java.lang.NoSuchFieldException: SEM_DESKTOP_MODE_ENABLED` from `DexUtil` checking Samsung DeX mode).
+- Scope covers only `IActivityClientController` code 26 (`getCallingPackage`); code 25 (`getCallingActivity`) was not requested and remains untouched.
+- Metrics impact: query-only lookup under the existing state lock (no allocations when returning `null`, one string clone on hit). The KeePassDX RSS and wall-time increase (`70 -> 112 MiB`, `217 -> 3490 ms`) reflects advancing from an immediate `onCreate` crash to a resumed UI frame (`first_frame_ms=4421`).
 - Disposable `.cache/target` deleted after collecting evidence; raw artifacts stay local and out of Git.
