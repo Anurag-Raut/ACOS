@@ -1101,9 +1101,9 @@ pub const TOMBSTONES: &[Tombstone] = &[
         name: "vibrator_manager",
         descriptor: "android.os.IVibratorManagerService",
         module: "feedback.vibrator",
-        reason: "no vibrator hardware model; `Vibrator.vibrate()` is a silent no-op today",
-        reaction: AospReaction::Tombstone,
-        evidence: "base/core/java/android/os/SystemVibratorManager.java:57-63 stores the proxy in its constructor (no transaction at init); SystemVibrator.java:70-78 logs `Failed to retrieve vibrator ids; no vibrator manager service` and returns a silent no-op for a null manager",
+        reason: "no vibrator hardware model; off reports hasVibrator=false and a cached absent manager requires a Guest App Process relaunch after hot attach",
+        reaction: AospReaction::Null,
+        evidence: "base/core/java/android/os/SystemVibratorManager.java:57-83 caches the proxy (null when absent) and returns new int[0] from getVibratorIds(); SystemVibrator.java:65-79,97-103 returns EMPTY_VIBRATOR_INFO and hasVibrator()=false. SystemServiceRegistry.java:760-772 caches the wrapper with its initial service reference, so hot attach requires a Guest App Process relaunch",
     },
     Tombstone {
         name: "vibrator",
@@ -1111,7 +1111,7 @@ pub const TOMBSTONES: &[Tombstone] = &[
         module: "feedback.vibrator",
         reason: "no vibrator hardware model",
         reaction: AospReaction::Null,
-        evidence: "SystemVibrator does not look `vibrator` up itself; it resolves `vibrator_manager` (SystemVibrator.java:61) and does everything through it, so the tombstone there is the one that matters and this name stays null as on API-34 (no client reads it)",
+        evidence: "SystemVibrator does not look `vibrator` up itself; it resolves `vibrator_manager` (SystemVibrator.java:61) and does everything through it, so `vibrator_manager` stays null there too and this name stays null as on API-34 (no client reads it)",
     },
     Tombstone {
         name: "usb",

@@ -331,12 +331,17 @@ fn off_mode_returns_empty_list_and_refuses_open_with_stub_attach_hint() {
     let vib_row = TOMBSTONES
         .iter()
         .find(|r| r.name == "vibrator_manager")
-        .expect("vibrator_manager tombstone");
+        .expect("vibrator_manager decision row");
+    assert_eq!(
+        vib_row.reaction,
+        AospReaction::Null,
+        "vibrator_manager stays absent (null) when feedback.vibrator is off"
+    );
     match vib_row.error(vib_row.descriptor) {
         ServiceError::ModuleUnavailable { attach, .. } => {
             assert!(
                 attach.contains("\"profile\": \"scripted\""),
-                "feedback.vibrator tombstone hint must name profile scripted, got {attach}"
+                "feedback.vibrator attach hint must name profile scripted, got {attach}"
             );
         }
         other => panic!("expected ModuleUnavailable, got {other:?}"),

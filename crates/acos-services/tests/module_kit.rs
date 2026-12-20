@@ -289,9 +289,14 @@ fn a_gap_name_answers_a_structured_tombstone_naming_the_module_and_the_attach_ca
         .attach(&mut host, "core", Profile::Real, &ModuleConfig::default())
         .expect("core attaches");
     let installed = registry.install_tombstones(&mut host);
-    assert!(installed.contains(&"vibrator_manager"));
+    assert!(!installed.contains(&"vibrator_manager"));
+    assert!(host
+        .check_service("vibrator_manager")
+        .expect("lookup is infallible")
+        .is_none());
+    assert!(installed.contains(&"launcherapps"));
 
-    let error = transact(&mut host, "vibrator_manager", 1).expect_err("tombstone must error");
+    let error = transact(&mut host, "launcherapps", 1).expect_err("tombstone must error");
     match &error {
         ServiceError::ModuleUnavailable {
             service,
@@ -299,10 +304,10 @@ fn a_gap_name_answers_a_structured_tombstone_naming_the_module_and_the_attach_ca
             attach,
             ..
         } => {
-            assert_eq!(service, "vibrator_manager");
-            assert_eq!(*module, "feedback.vibrator");
+            assert_eq!(service, "launcherapps");
+            assert_eq!(*module, "system.launcherapps");
             assert!(
-                attach.contains("acos_launch") && attach.contains("feedback.vibrator"),
+                attach.contains("acos_launch") && attach.contains("system.launcherapps"),
                 "the tombstone must name the attach call, got {attach}"
             );
         }
@@ -377,7 +382,7 @@ fn attaching_the_vibrator_serves_the_name_and_the_report_says_which_profile() {
         .expect("core attaches");
     registry.install_tombstones(&mut host);
 
-    // Attaching over a tombstone replaces it (the name is the module's own).
+    // Attaching registers the module's own name over the absent entry.
     registry
         .attach(
             &mut host,
@@ -526,6 +531,10 @@ fn the_standard_install_attaches_core_and_tombstones_the_gaps() {
         .is_none());
     assert!(host
         .check_service("vibrator_manager")
+        .expect("lookup is infallible")
+        .is_none());
+    assert!(host
+        .check_service("launcherapps")
         .expect("lookup is infallible")
         .is_some());
 }

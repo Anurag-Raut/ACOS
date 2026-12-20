@@ -1304,7 +1304,8 @@ mod tests {
             .iter()
             .find(|gap| gap["service"] == "vibrator_manager")
             .expect("vibrator_manager is a known gap");
-        assert_eq!(vibrator["state"], "tombstone");
+        assert_eq!(vibrator["state"], "off");
+        assert_eq!(vibrator["aosp"], "null");
         assert_eq!(vibrator["module"], "feedback.vibrator");
         let wallpaper = gaps
             .iter()

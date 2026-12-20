@@ -61,11 +61,14 @@ steps:
   - tap:
       selector: {text: {exact: "Vibrator"}}
   - scroll_until:
-      selector: {text: {contains: "VIBRATOR unavailable=UnsupportedOperationException"}}
+      selector: {text: {contains: "VIBRATOR hasVibrator=false"}}
       direction: up
       max_attempts: 8
   - wait_for:
-      selector: {text: {contains: "VIBRATOR unavailable=UnsupportedOperationException"}}
+      selector: {text: {contains: "VIBRATOR hasVibrator=false"}}
+      timeout_ms: 20000
+  - wait_for:
+      selector: {text: {contains: "VIBRATOR ids=0 amp=false click=false"}}
       timeout_ms: 20000
   - service_ctl:
       module: hw.usb
