@@ -2771,6 +2771,11 @@ pub(crate) struct InjectedBroadcast {
     pub manifest_receivers: Vec<crate::ams::PendingManifestReceiver>,
 }
 
+pub(crate) struct BroadcastCandidates {
+    pub dynamic: Vec<crate::ams::PendingReceiver>,
+    pub manifest: Vec<crate::ams::PendingManifestReceiver>,
+}
+
 /// `IActivityManager` / `IActivityTaskManager` / `IActivityClientController`.
 pub struct AtmsService {
     interface: AtmsInterface,
@@ -3152,6 +3157,20 @@ impl AtmsService {
     }
 
     /// Deliver a broadcast with an explicit authenticated sender.
+    pub(crate) fn inject_broadcast_from_candidates(
+        &mut self,
+        sender: &crate::ams::BroadcastSender,
+        intent: &crate::ams::IntentFacts,
+    ) -> Result<BroadcastCandidates> {
+        let mut state = self.state.lock().unwrap();
+        let dynamic_before = state.ams.pending_receivers.len();
+        let manifest_before = state.ams.pending_manifest_receivers.len();
+        state.ams.broadcast(intent, 0, 0, None, sender)?;
+        let dynamic = state.ams.pending_receivers.split_off(dynamic_before);
+        let manifest = state.ams.pending_manifest_receivers.split_off(manifest_before);
+        Ok(BroadcastCandidates { dynamic, manifest })
+    }
+
     pub(crate) fn inject_broadcast_from(
         &mut self,
         sender: &crate::ams::BroadcastSender,

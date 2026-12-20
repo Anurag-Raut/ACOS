@@ -355,6 +355,10 @@ pub trait ServiceObject: Send {
         let _ = pid;
         Vec::new()
     }
+
+    fn process_tag_died(&mut self, tag: u32) {
+        let _ = tag;
+    }
 }
 
 /// A node a service created while answering a transaction, waiting for the
@@ -924,6 +928,57 @@ impl Default for ServiceHost {
 pub(crate) struct BroadcastOutcome {
     pub matched: i32,
     pub queued: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StrictDeliveryReceipt {
+    pub uid: i32,
+    pub package: String,
+    pub tag: u32,
+}
+
+#[derive(Debug)]
+pub(crate) struct StrictBroadcastOutcome {
+    pub matched: i32,
+    pub targets: Vec<StrictDeliveryReceipt>,
+}
+
+fn process_matches_strict(
+    process: &crate::atms::ProcessRecord,
+    package: &str,
+    owner_uid: u32,
+) -> bool {
+    if !process.attached {
+        return false;
+    }
+    if !process.package_name.is_empty()
+        && !package.is_empty()
+        && process.package_name != package
+    {
+        return false;
+    }
+    if process.uid != 0
+        && owner_uid != 0
+        && u32::try_from(process.uid).ok() != Some(owner_uid)
+    {
+        return false;
+    }
+    process
+        .app_thread
+        .is_some_and(|thread| thread != 0 && thread & GUEST_BINDER_TAG != 0)
+}
+
+fn strict_attached_process<'a>(
+    processes: &'a [crate::atms::ProcessRecord],
+    tag: u32,
+    package: &str,
+    owner_uid: u32,
+) -> Option<&'a crate::atms::ProcessRecord> {
+    processes
+        .iter()
+        .find(|process| {
+            process.tag == tag && process_matches_strict(process, package, owner_uid)
+        })
 }
 
 pub(crate) fn manifest_schedule_receiver_args(
@@ -2190,6 +2245,21 @@ impl ServiceHost {
     /// manager's own `ProcessRecord` teardown, so a dead process can never leave
     /// a caller waiting for a callback that will not come.
     pub fn objects_process_died(&mut self, pid: i32) {
+        if pid > 0 {
+            let dead_tag = self.atms().and_then(|state| {
+                let guard = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard
+                    .processes
+                    .iter()
+                    .find(|process| process.pid == pid)
+                    .map(|process| process.tag)
+            });
+            if let Some(tag) = dead_tag {
+                self.notify_process_tag_died(tag);
+            }
+        }
         let mut released = Vec::new();
         let unfinished: Vec<u64> = self
             .dynamic
@@ -2218,12 +2288,24 @@ impl ServiceHost {
         }
     }
 
+    fn notify_process_tag_died(&mut self, tag: u32) {
+        for object in self.dynamic.values_mut() {
+            object.process_tag_died(tag);
+        }
+        for entry in self.entries.values_mut() {
+            if let Some(object) = entry.object.as_mut() {
+                object.process_tag_died(tag);
+            }
+        }
+    }
+
     pub fn service_process_died(&mut self, tag: u32) {
         let owned_binders = self.binders_of_process(tag);
         self.service_process_died_with_binders(tag, &owned_binders);
     }
 
     pub fn service_process_died_with_binders(&mut self, tag: u32, owned_binders: &[BinderId]) {
+        self.notify_process_tag_died(tag);
         self.release_process_compositor_buffers(tag, owned_binders);
         self.cleanup_process_alarms(tag, owned_binders);
         let dead_alarm_nodes: Vec<BinderId> = {
@@ -3317,6 +3399,113 @@ impl ServiceHost {
             matched,
             queued: dynamic_queued + manifest_queued,
         })
+    }
+
+    pub(crate) fn broadcast_from_strict(
+        &mut self,
+        sender: &crate::ams::BroadcastSender,
+        intent: &crate::ams::IntentFacts,
+    ) -> Result<StrictBroadcastOutcome> {
+        let (candidates, atms) = {
+            let object = self.ensure("android.app.IActivityManager")?;
+            let service = object
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<crate::atms::AtmsService>())
+                .ok_or_else(|| {
+                    ServiceError::Internal("activity service is not an AtmsService".into())
+                })?;
+            let candidates = service.inject_broadcast_from_candidates(sender, intent)?;
+            (candidates, service.shared_state())
+        };
+        let (processes, manifest_threads) = {
+            let state = atms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let processes = state.processes.clone();
+            let manifest_threads = candidates
+                .manifest
+                .iter()
+                .map(|receiver| state.attached_thread_for_package(&receiver.package))
+                .collect::<Vec<_>>();
+            (processes, manifest_threads)
+        };
+        let mut deliveries = Vec::new();
+        let mut targets = Vec::new();
+        let owner_tags = candidates
+            .dynamic
+            .iter()
+            .map(|receiver| self.binder_owner(BinderId(receiver.receiver)))
+            .collect::<Vec<_>>();
+        for (receiver, owner_tag) in candidates.dynamic.iter().zip(owner_tags) {
+            let binder = receiver.receiver;
+            if binder == 0 || binder & GUEST_BINDER_TAG == 0 {
+                continue;
+            }
+            let tag = owner_tag.unwrap_or_else(|| crate::atms::process_tag_of(binder));
+            let Some(process) = strict_attached_process(
+                &processes,
+                tag,
+                &receiver.owner_package,
+                receiver.owner_uid,
+            ) else {
+                continue;
+            };
+            let Ok(delivery) = receiver.receiver_delivery() else {
+                continue;
+            };
+            let uid = if receiver.owner_uid != 0 {
+                i32::try_from(receiver.owner_uid).unwrap_or(process.uid)
+            } else {
+                process.uid
+            };
+            let package = if receiver.owner_package.is_empty() {
+                process.package_name.clone()
+            } else {
+                receiver.owner_package.clone()
+            };
+            deliveries.push(delivery);
+            targets.push(StrictDeliveryReceipt {
+                uid,
+                package,
+                tag: process.tag,
+            });
+        }
+        for (receiver, thread) in candidates.manifest.into_iter().zip(manifest_threads) {
+            let Some(thread) = thread else {
+                continue;
+            };
+            if thread == 0 || thread & GUEST_BINDER_TAG == 0 {
+                continue;
+            }
+            let Some(process) = processes.iter().find(|process| {
+                process.app_thread == Some(thread)
+                    && process_matches_strict(process, &receiver.package, receiver.owner_uid)
+            }) else {
+                continue;
+            };
+            let Some(delivery) = self.manifest_delivery_for_thread(&receiver, thread) else {
+                continue;
+            };
+            let uid = if receiver.owner_uid != 0 {
+                i32::try_from(receiver.owner_uid).unwrap_or(process.uid)
+            } else {
+                process.uid
+            };
+            let package = if receiver.package.is_empty() {
+                process.package_name.clone()
+            } else {
+                receiver.package.clone()
+            };
+            deliveries.push(delivery);
+            targets.push(StrictDeliveryReceipt {
+                uid,
+                package,
+                tag: process.tag,
+            });
+        }
+        let matched = i32::try_from(deliveries.len()).unwrap_or(i32::MAX);
+        self.deliveries.extend(deliveries);
+        Ok(StrictBroadcastOutcome { matched, targets })
     }
 
     #[must_use]
@@ -4717,14 +4906,6 @@ impl ServiceHost {
         if matches.is_empty() {
             return Vec::new();
         }
-        let Some(method) = acos_aidl::lookup_by_name("android.app.IApplicationThread", "scheduleReceiver")
-        else {
-            eprintln!("ACOSATMS scheduleReceiver: no IApplicationThread.scheduleReceiver table entry");
-            return Vec::new();
-        };
-        if std::env::var_os("ACOS_ATMS_TRACE").is_some() {
-            eprintln!("ACOSATMS scheduleReceiver: method code={}", method.code);
-        }
         let mut out = Vec::new();
         for receiver in matches {
             let thread = self
@@ -4738,39 +4919,46 @@ impl ServiceHost {
                 eprintln!("ACOSATMS scheduleReceiver: no app thread for {}", receiver.package);
                 continue;
             };
-            let Some(info) = self.manifest_activity_info(&receiver.package, &receiver.class) else {
+            if let Some(delivery) = self.manifest_delivery_for_thread(&receiver, thread) {
+                if std::env::var_os("ACOS_ATMS_TRACE").is_some() {
+                    eprintln!(
+                        "ACOSATMS scheduleReceiver {}/{} thread={thread:#x} bytes={}",
+                        receiver.package,
+                        receiver.class,
+                        delivery.data.data_size()
+                    );
+                }
+                out.push(delivery);
+            } else {
                 eprintln!(
-                    "acos-services: manifest receiver {}/{} has no installed ActivityInfo;                      not delivered",
+                    "acos-services: manifest receiver {}/{} not delivered or not encodable",
                     receiver.package, receiver.class
                 );
-                continue;
-            };
-            let args = manifest_schedule_receiver_args(&receiver, &receiver.intent, &info);
-            match crate::codec::build_request("android.app.IApplicationThread", &method, &args) {
-                Ok(data) => {
-                    if std::env::var_os("ACOS_ATMS_TRACE").is_some() {
-                        eprintln!(
-                            "ACOSATMS scheduleReceiver {}/{} thread={thread:#x} bytes={}",
-                            receiver.package,
-                            receiver.class,
-                            data.data_size()
-                        );
-                    }
-                    out.push(PendingDelivery {
-                        target: acos_parcel::BinderId(thread),
-                        interface: "android.app.IApplicationThread".into(),
-                        code: method.code,
-                        method: method.name.clone(),
-                        data,
-                    })
-                }
-                Err(error) => eprintln!(
-                    "acos-services: scheduleReceiver for {}/{} not encodable: {error}",
-                    receiver.package, receiver.class
-                ),
             }
         }
         out
+    }
+
+    fn manifest_delivery_for_thread(
+        &mut self,
+        receiver: &crate::ams::PendingManifestReceiver,
+        thread: u64,
+    ) -> Option<PendingDelivery> {
+        let method = acos_aidl::lookup_by_name(
+            "android.app.IApplicationThread",
+            "scheduleReceiver",
+        )?;
+        let info = self.manifest_activity_info(&receiver.package, &receiver.class)?;
+        let args = manifest_schedule_receiver_args(receiver, &receiver.intent, &info);
+        let data =
+            crate::codec::build_request("android.app.IApplicationThread", &method, &args).ok()?;
+        Some(PendingDelivery {
+            target: acos_parcel::BinderId(thread),
+            interface: "android.app.IApplicationThread".into(),
+            code: method.code,
+            method: method.name.clone(),
+            data,
+        })
     }
 
     /// The `ActivityInfo` a manifest receiver is instantiated with, read from
