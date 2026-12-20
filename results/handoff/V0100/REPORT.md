@@ -2153,3 +2153,76 @@ Post-fix `session-exit.json` shows `FileDatabaseSelectActivity` resumed with `Cr
 - Jitsi Meet 26.5.0 still crashes downstream on `android.media.IAudioService` code `178` (`registerModeDispatcher`); no inference is made about Jitsi recovery from a negative buffer size.
 - No microphone/recording support is claimed.
 - Disposable `.cache/target` deleted after evidence collection; raw artifacts remain local under `.cache/verify/`, `.cache/J-base/`, and `.cache/J.eeIcny/`.
+
+## T0 · Prove activity theme causation separately
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-t0` |
+| Base | `2b4c64b0a40687f2c44839aada6497da0b8b5241` |
+| Scope | Diagnostic only; local scratch/disposable `LaunchMain.java` experiment, no source or test changes committed |
+| APK hashes | VLC `727693d59c4d678c046386812a103209a25423460c9d22e38e12460f12402ab6`; Gotify `26d9e6b4175586024545e5a18f57ecb4cc5acb9bae9a643c07110fc183871e6e` (same in all arms) |
+| Command-block arms | 3 fresh runs: baseline with diagnostic log, corrected disposable override, reverted base |
+| Pinned checks | `jq -e` checks `true` for all 3 runs; `check-layout: ok`; `git diff --check` exit 0 |
+| T2 signature check | Passed on corrected rows: no `requires your app theme to be Theme.MaterialComponents`, `Failed to resolve attribute at index 13`, or Nextcloud signature in cause, unsupported APIs, exit JSON, or logcat |
+| VLC outcome | Original stack fixed by declared theme; new downstream failure `NO_FRESH_FRAME` after `OnboardingActivity` resumed |
+| Gotify outcome | `works` (`launched, tree 5 nodes, 2 tap(s) OK`, `first_frame_ms=380`) |
+| Evidence | Local: `.cache/T0-evidence/` (raw logs, run JSON, session artifacts, manifest/resource dumps, source snapshots); archive copy: `~/acos-evidence/v0100/T0/` |
+| Report | `results/handoff/V0100/REPORT.md` (this section) |
+
+### Pinned manifest, resource, theme, and failure facts
+
+| Item | VLC 3.7.2 | Gotify 2.10.1 |
+|---|---|---|
+| Application `android:theme` | `0x7f1402f9` `Theme.VLC.Transparent` | `0x7f120012` `AppTheme.SplashScreen` |
+| Start route | `org.videolan.vlc.StartActivity` → `org.videolan.vlc.gui.onboarding.OnboardingActivity` | `com.github.gotify.init.InitializationActivity` → `com.github.gotify.login.LoginActivity` |
+| Target manifest class | `org.videolan.vlc.gui.onboarding.OnboardingActivity` | `com.github.gotify.login.LoginActivity` |
+| Declared activity `android:theme` | `0x7f1402ec` `Theme.VLC.Onboarding` | `0x7f120010` `AppTheme.NoActionBar.Login` |
+| Theme parent evidence | `0x7f1402ec` → `0x7f1402ed` `Theme.VLC.Onboarding.7` defines `background_default(0x7f040072)=@color/onboarding_grey` | `0x7f120010` → `0x7f12000f` `AppTheme.NoActionBar` → `0x7f12000b` `AppTheme` → `Theme.Material3.DayNight` |
+| Chosen theme / `ActivityInfo.getThemeResource()` before | `0x7f1402f9` (forced app theme) | `0x7f120012` (forced app theme) |
+| Chosen theme / `ActivityInfo.getThemeResource()` after | `0x7f1402ec` (declared target) | `0x7f120010` (declared target) |
+| Actual class / target logged | `...OnboardingActivity target=none` | `...LoginActivity target=none` |
+| First failed stack frame | `android.content.res.TypedArray.getDrawableForDensity(TypedArray.java:1007)` | `com.google.android.material.internal.ThemeEnforcement.checkTheme(ThemeEnforcement.java:247)` |
+| Failure resource/message | Unresolved attribute index 13, `0x7f040072` (`background_default`), theme `Theme.VLC.Transparent` | `The style on this component requires your app theme to be Theme.MaterialComponents (or a descendant).` |
+| Live frame before crash | none (`first_frame_ms=null`) | none (`first_frame_ms=null`) |
+
+Diagnostic log line added only in the disposable baseline/corrected experiment, before inflation in `LaunchMain.buildActivityInfoNamed`:
+
+`ACOSLAUNCH MARK activity-theme class=<class> target=<target|none> appTheme=0x<id> theme=0x<id> getThemeResource=0x<id>`
+
+### Commands and counts
+
+Each arm ran the same T0 command block from `T0.md` with a fresh `.cache/T0.XXXXXX` output directory and fresh raw stdout/stderr logs:
+
+| Arm | Run dir | `release_build` | `run-app-set.py --only "Gotify,VLC"` | Pinned `jq -e` | Layout/diff |
+|---|---|---|---|---|---|
+| Baseline (diagnostic log only) | `.cache/T0.vo3uYA` (`compat-run/428516`) | Exit 0 (`1m 04s`) | 2 apps: VLC `crash/APP_CRASHED`, Gotify `crash/APP_CRASHED` | `true` | `check-layout: ok`, diff clean |
+| Corrected (disposable theme override) | `.cache/T0.3yCpIE` (`compat-run/434233`) | Exit 0 (`6.68s`) | 2 apps: VLC `crash/NO_FRESH_FRAME`, Gotify `works` | `true` | `check-layout: ok`, diff clean |
+| Revert (base source restored) | `.cache/T0.N6f4VH` (`compat-run/442715`) | Exit 0 (`16.16s`) | 2 apps: VLC `crash/APP_CRASHED`, Gotify `crash/APP_CRASHED` | `true` | `check-layout: ok`, diff clean |
+
+Both APKs were inspected with `aapt2 dump xmltree` and `aapt2 dump resources` from build-tools `35.0.0`; dumps are in each run directory and `.cache/T0-evidence/inspect/`. No T0 behavior test target or scenario pair is defined; no test, doc, or API files were changed. `release_docs` was not run because no API or doc contract changed.
+
+### Before / corrected / revert evidence
+
+| Arm | App | Result / code | `activity_resumed` | `wall_ms` | `first_frame_ms` | `peak_rss_mib` | Cause summary |
+|---|---|---|---|---|---|---|---|
+| Baseline | VLC 3.7.2 | `crash` / `APP_CRASHED` | `false` | `311` | `null` | `88` | `UnsupportedOperationException` at `TypedArray.getDrawableForDensity(TypedArray.java:1007)` |
+| Baseline | Gotify 2.10.1 | `crash` / `APP_CRASHED` | `false` | `185` | `null` | `63` | `IllegalArgumentException` at `ThemeEnforcement.checkTheme(ThemeEnforcement.java:247)` |
+| Corrected | VLC 3.7.2 | `crash` / `NO_FRESH_FRAME` | `true` | `60008` | `null` | `164` | `LIVE_FRAME_UNAVAILABLE: NO_FRESH_FRAME: no live frame within 60s: activity_resumed=true probe=false c1_generation=7 probe_seq=none c1_layers=6 ...` |
+| Corrected | Gotify 2.10.1 | `works` / `-` | `true` | `2120` | `380` | `99` | `launched, tree 5 nodes, 2 tap(s) OK` |
+| Revert | VLC 3.7.2 | `crash` / `APP_CRASHED` | `false` | `293` | `null` | `90` | Same exact causes as baseline and archived `132572` |
+| Revert | Gotify 2.10.1 | `crash` / `APP_CRASHED` | `false` | `190` | `null` | `64` | Same exact causes as baseline and archived `132572` |
+
+Exact `guest_crash_detail.causes` equality: archived `132572` == baseline == revert for both VLC and Gotify (`true`). Matching APK SHA, start route, and before/revert stack are preserved in every arm. Corrected logs show the original `activity_onboarding` / `activity_login` inflation stacks absent.
+
+### Corrected reached views and unresolved failures
+
+- **VLC 3.7.2:** `OnboardingActivity` resumed with lifecycle `onCreate,onStart,onResume` (`activity-resumed.marker`, window `main`). The guest view tree reached the onboarding content: `Welcome to VLC!`, `The free and open source multimedia player`, `org.videolan.vlc:id/next_button` (`NEXT`), and `org.videolan.vlc:id/skip_button` (`SKIP`). The original attribute-13 inflation stack disappeared. The run then failed downstream with `NO_FRESH_FRAME` (no C1 live frame within 60s; `c1_generation=7`, `c1_layers=6`, `activity_resumed=true`, `probe=false`) and unsupported APIs `IAudioFlingerService:23`, `IAudioFlingerService:35`, and `IActivityManager:24 (finishReceiver)`. This is a new downstream failure, not a working app; VLC must not be counted as passing until the frame/first-view path is resolved or re-scoped.
+- **Gotify 2.10.1:** `LoginActivity` resumed with lifecycle `onCreate,onStart,onResume` (`activity-resumed.marker`). Full observed tree (`tree/1.json`, 55 nodes) reached the login UI: `Gotify URL` field, `Check URL` button, `Logs` button, `advanced_settings`, and the credential/options groups. Runner outcome `works`, 2 taps OK, first frame `380 ms`, zero unsupported APIs. The original MaterialComponents theme stack disappeared.
+
+### Limitations and metrics impact
+
+- Diagnostic only: no product code, tests, manifests, scenarios, generated docs, or overrides were committed. The disposable `LaunchMain.java` changes exist only as local scratch snapshots and were reverted before the final arm.
+- T1 may use the pinned activity theme IDs and classes for VLC `OnboardingActivity` and Gotify `LoginActivity`; T2 may rely only on the proved declared-theme selection and must still handle VLC's `NO_FRESH_FRAME` downstream failure.
+- No performance metric impact from this slice. Corrected-arm RSS (`VLC 164 MiB`, `Gotify 99 MiB`) reflects reaching the activity UI rather than crashing in `onCreate`, not a product change.
+- Disposable `.cache/target` deleted after evidence collection; raw artifacts stay local under `.cache/T0-evidence/` and `~/acos-evidence/v0100/T0/`.
