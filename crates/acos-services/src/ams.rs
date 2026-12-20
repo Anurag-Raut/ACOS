@@ -2563,8 +2563,13 @@ impl AmsState {
 
     /// Start (or reuse) an activity and queue the launch transaction.
     ///
-    /// `flags` is the `Intent` flag word; only `FLAG_ACTIVITY_NEW_TASK` (`0x1000_0000`)
-    /// and `FLAG_ACTIVITY_CLEAR_TOP` (`0x0400_0000`) are honoured. Any other
+    /// `flags` is the `Intent` flag word; `FLAG_ACTIVITY_NEW_TASK` (`0x1000_0000`),
+    /// `FLAG_ACTIVITY_CLEAR_TOP` (`0x0400_0000`, miss creation and modelled
+    /// reuse paths), `FLAG_ACTIVITY_SINGLE_TOP` (`0x2000_0000`),
+    /// `FLAG_ACTIVITY_RESET_TASK_IF_NEEDED` (`0x0020_0000`), and
+    /// `FLAG_ACTIVITY_MULTIPLE_TASK` (`0x0800_0000`) are honoured.
+    /// `FLAG_ACTIVITY_CLEAR_TASK` (`0x0000_8000`) is ignored without
+    /// `FLAG_ACTIVITY_NEW_TASK` and refused together with it. Any other
     /// launch-affecting flag is a structured error (never ignored).
     pub fn start_activity(
         &mut self,
@@ -2729,13 +2734,19 @@ impl AmsState {
     ) -> Result<OpenUrlOutcome> {
         const NEW_TASK: i32 = 0x1000_0000;
         const SINGLE_TOP: i32 = 0x2000_0000;
-        if flags & !(NEW_TASK | SINGLE_TOP) != 0 {
+        const CLEAR_TOP: i32 = 0x0400_0000;
+        const CLEAR_TASK: i32 = 0x0000_8000;
+        if flags & !(NEW_TASK | SINGLE_TOP | CLEAR_TOP | CLEAR_TASK) != 0
+            || (flags & (NEW_TASK | CLEAR_TASK) == (NEW_TASK | CLEAR_TASK))
+        {
             return Err(ServiceError::UnsupportedAndroidApi {
                 interface: "acos.intents".into(),
                 code: 0,
                 method: format!(
                     "open_url flags {flags:#x} (honoured: FLAG_ACTIVITY_NEW_TASK \
-                     {NEW_TASK:#x}, FLAG_ACTIVITY_SINGLE_TOP {SINGLE_TOP:#x})"
+                     {NEW_TASK:#x}, FLAG_ACTIVITY_SINGLE_TOP {SINGLE_TOP:#x}, \
+                     FLAG_ACTIVITY_CLEAR_TOP {CLEAR_TOP:#x}; \
+                     FLAG_ACTIVITY_CLEAR_TASK {CLEAR_TASK:#x} ignored without NEW_TASK)"
                 ),
             });
         }
@@ -2886,6 +2897,25 @@ impl AmsState {
         } else {
             LaunchBehaviour::NewInstance
         };
+        if flags & CLEAR_TOP != 0 && behaviour != LaunchBehaviour::NewTask {
+            let has_live_match = self.tasks.last().is_some_and(|task| {
+                task.activities.iter().any(|tok| {
+                    self.activities.iter().any(|a| {
+                        a.token == *tok
+                            && !a.finished
+                            && a.package == component.package
+                            && a.class == component.class
+                    })
+                })
+            });
+            if has_live_match {
+                return Err(ServiceError::UnsupportedAndroidApi {
+                    interface: "acos.intents".into(),
+                    code: 0,
+                    method: "open_url CLEAR_TOP with a matching instance".into(),
+                });
+            }
+        }
         let task_id = self.task_for(&component, behaviour);
         let token = self.next_token;
         self.next_token += 1;
@@ -2958,9 +2988,18 @@ impl AmsState {
         /// `Intent.FLAG_ACTIVITY_MULTIPLE_TASK`: with `NEW_TASK`, always start a
         /// fresh task instead of bringing a matching task to the front.
         const MULTIPLE_TASK: i32 = 0x0800_0000;
-        const HONOURED: i32 =
-            NEW_TASK | CLEAR_TOP | SINGLE_TOP | RESET_TASK_IF_NEEDED | MULTIPLE_TASK;
-        if flags & !HONOURED != 0 {
+        /// `Intent.FLAG_ACTIVITY_CLEAR_TASK`: AOSP (`Intent.java:7443`,
+        /// `ActivityStarter.java:2279`) honours it only together with
+        /// `FLAG_ACTIVITY_NEW_TASK`. Without `NEW_TASK` it is ignored; combined
+        /// task clearing is rejected until implemented.
+        const CLEAR_TASK: i32 = 0x0000_8000;
+        const HONOURED: i32 = NEW_TASK
+            | CLEAR_TOP
+            | SINGLE_TOP
+            | RESET_TASK_IF_NEEDED
+            | MULTIPLE_TASK
+            | CLEAR_TASK;
+        if flags & !HONOURED != 0 || (flags & (NEW_TASK | CLEAR_TASK) == (NEW_TASK | CLEAR_TASK)) {
             return Err(ServiceError::UnsupportedAndroidApi {
                 interface: "android.app.IActivityManager".into(),
                 code: 14,
@@ -3152,11 +3191,36 @@ impl AmsState {
                 _ => LaunchBehaviour::NewInstance,
             }
         };
-        if flags & CLEAR_TOP != 0 && behaviour == LaunchBehaviour::NewInstance {
+        let selected_task_live = if behaviour == LaunchBehaviour::NewTask {
+            None
+        } else {
+            self.tasks.last()
+        };
+        let clear_top_hit = flags & CLEAR_TOP != 0
+            && selected_task_live.is_some_and(|task| {
+                task.activities.iter().any(|tok| {
+                    self.activities.iter().any(|a| {
+                        a.token == *tok
+                            && !a.finished
+                            && a.package == component.package
+                            && a.class == component.class
+                    })
+                })
+            });
+        let reuse_top_hit = matches!(
+            behaviour,
+            LaunchBehaviour::ReuseTop | LaunchBehaviour::FinishAboveAndReuse
+        ) && selected_task_live
+            .and_then(|task| task.activities.last().copied())
+            .and_then(|tok| self.activities.iter().find(|a| a.token == tok))
+            .is_some_and(|a| {
+                !a.finished && a.package == component.package && a.class == component.class
+            });
+        if clear_top_hit && !reuse_top_hit {
             return Err(ServiceError::UnsupportedAndroidApi {
                 interface: "android.app.IActivityManager".into(),
                 code: 14,
-                method: "CLEAR_TOP without a matching instance".into(),
+                method: "CLEAR_TOP with a matching instance".into(),
             });
         }
 

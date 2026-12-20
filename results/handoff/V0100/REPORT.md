@@ -1718,3 +1718,60 @@ Note: `acos-services --lib` initially failed on 3 missing gitignored fixture APK
 - In `acos verify`, a second `launch:` step reuses the existing Guest App Process, so the temporary hot-attach proof timed out waiting for `VIBRATOR hasVibrator=true` (proving the cached wrapper stays false); the fresh-process `true` check was verified by `scenario:tail-vibrator`.
 - No new runtime memory or CPU cost (removes an unused tombstone binder when `feedback.vibrator` is `off`; 0 MiB added).
 - Disposable `.cache/target` deleted after collecting evidence.
+
+
+## F · Handle two launch flag cases (`v0100/finish-f`)
+
+### Summary
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-f` |
+| Base | `f9e14db97b6ddf9ce4eab1b50f414b6cabae5670` (`origin/release/0.10.0`) |
+| Scope | `FLAG_ACTIVITY_CLEAR_TASK` (`0x0000_8000`) ignored without `NEW_TASK` and refused with `NEW_TASK`; `FLAG_ACTIVITY_CLEAR_TOP` (`0x0400_0000`) allows normal creation on miss and refuses unmodelled live hits before mutation |
+| Files changed | `crates/acos-services/src/ams.rs`, `crates/acos-services/tests/tier1_deeplinks_picker.rs`, `crates/acos-services/tests/activity_launch_flags.rs`, `results/handoff/V0100/REPORT.md` |
+| Unit / wire tests | `acos-services --lib`: `482 passed; 0 failed`; `activity_launch_flags`: `5 passed; 0 failed`; `tier1_deeplinks_picker`: `13 passed; 0 failed` |
+| Compat replay | Money Manager Ex 5.5.15-release: `crash` → **`works`** (`launched, tree 12 nodes, 2 tap(s) OK`); K-9 Mail 26.0: cleared `0x20008000`, now reaches `FeatureLauncherActivity$Companion.launch` (`0x10008000`, intentionally refused) |
+| Layout / whitespace | `check-layout: ok`; `git diff --check` clean |
+
+### Changes
+
+- `crates/acos-services/src/ams.rs`:
+  - `AmsState::start_activity_origin_tagged`: added `CLEAR_TASK` (`0x0000_8000`) to `HONOURED` so it is ignored without `NEW_TASK` (preserving `SINGLE_TOP` in `0x2000_8000`), and explicitly rejected `NEW_TASK | CLEAR_TASK` (`0x1000_8000`) before any mutation with `UnsupportedAndroidApi` (`startActivity flags {flags:#x}`).
+  - `AmsState::start_activity_origin_tagged`: replaced the blanket `CLEAR_TOP` refusal on `LaunchBehaviour::NewInstance` with a pre-`task_for` check on the selected live task (`self.tasks.last()` when `behaviour != LaunchBehaviour::NewTask`, else `None`). A miss creates the target normally; an unmodelled hit (any live match when not handled by `ReuseTop`/`FinishAboveAndReuse` on `task.activities.last()`) returns `UnsupportedAndroidApi` (`CLEAR_TOP with a matching instance`) before mutation. Preserved existing `singleTask`/`singleInstance`, `NEW_TASK | CLEAR_TOP` root reuse, and `ReuseTop` paths.
+  - `AmsState::open_url`: updated its flag mask to accept `CLEAR_TOP` and `CLEAR_TASK` without `NEW_TASK`, refuse `NEW_TASK | CLEAR_TASK` before mutation, and refuse unmodelled `CLEAR_TOP` live hits in the selected live task before `task_for`. Preserved `singleTask`/`singleInstance`, `singleTop`/`SINGLE_TOP`, and `NEW_TASK | SINGLE_TOP`.
+  - Updated the `start_activity` doc comment to match the honoured flag set.
+- `crates/acos-services/tests/tier1_deeplinks_picker.rs`: updated `open_url_refuses_flags_it_does_not_honour` to remove `CLEAR_TOP` and `CLEAR_TASK` from the refusal loop, add `NEW_TASK | CLEAR_TASK` (and assert `tasks`/`activities`/`pending_launches` stay empty), keep `NEW_TASK | RESET_TASK_IF_NEEDED` and `i32::MIN` refusals, assert fresh `CLEAR_TOP` miss and `CLEAR_TASK`-alone both launch, and preserve `NEW_TASK | SINGLE_TOP`.
+- `crates/acos-services/tests/activity_launch_flags.rs`: added 5 unit and `IActivityTaskManager::startActivity` Binder-wire tests covering `0x2000_8000` reuse, `NEW_TASK | CLEAR_TASK` refusal before mutation (fresh, populated, and split across `startFlags`/`intent.flags`), `CLEAR_TOP` fresh miss / different-activity miss / finished-instance miss / live hit refusal (top, buried, and beneath finished top) / preserved root & `singleTask` reuse, unknown flag bits (`0x0001_0000`, `i32::MIN`), and host `open_url` parity for all cases.
+
+### Verification
+
+| Command | Result |
+|---|---|
+| `cargo test -p acos-services --lib` | `ok. 482 passed; 0 failed; 0 ignored` |
+| `cargo test -p acos-services --test activity_launch_flags` | `ok. 5 passed; 0 failed; 0 ignored` |
+| `cargo test -p acos-services --test tier1_deeplinks_picker` | `ok. 13 passed; 0 failed; 0 ignored` |
+| `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` | `Finished release profile [optimized] in 1m 12s` |
+| `python3 tools/compat/run-app-set.py --acos "$CARGO_TARGET_DIR/release/acos" --apk-dir /home/user/acos/.cache/compat-apks --keep-scratch --json-out "$run/sweep.json" --only "K-9,Money Manager"` | Exit 0; both pinned SHA-256 matched; `jq` checks passed (`true`); zero `startActivity flags 0x20008000` or `CLEAR_TOP without a matching instance` in `sweep.json`, `session-exit.json`, or `logcat.txt` |
+| `tools/verify/check-layout.sh` | `check-layout: ok` |
+| `git diff --check` | Exit 0 (clean) |
+
+Notes:
+- Pre-fix failures came from the pinned `compat-run/132572` `session-exit.json` baselines cited in brief F.
+- `acos-services --lib` initially failed on 3 missing gitignored fixture APKs (`counter.apk`, `service-provider.apk`, `launcher.apk`); symlinked `fixtures/build -> /home/user/acos/fixtures/build` (excluded via `.git/info/exclude`).
+- `RUSTC_WRAPPER=""` was used for the Rust build/test invocations because the shared `sccache` daemon referenced a stale deleted `TMPDIR` (`/home/user/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-YvCev0`); the shared daemon was left untouched.
+
+### Before / After Replay Evidence
+
+| App (SHA-256) | Before (`compat-run/132572`) | After (`F` replay, `.cache/F.HV0v9Z/sweep.json`) |
+|---|---|---|
+| K-9 Mail 26.0 (`0844af8ad2d778b990d58626a9a43c61ed0c64b2f1fd1d73c835e5273ded00dc`) | `crash` (`GUEST_EXITED`, `activity_resumed=false`, `wall_ms=281`, `peak=75MiB`): `UnsupportedOperationException: unsupported Android API: android.app.IActivityManager code 14 (startActivity flags 0x20008000)` at `DefaultDatabaseUpgradeInterceptor.checkAndHandleUpgrade` (`MainActivity$onCreate$1.invokeSuspend:1406`) | `crash` (`APP_CRASHED` / `GUEST_EXIT_AFTER_RESUME`, `activity_resumed=true`, `wall_ms=333`, `launch_wall_ms=4416`, `peak=91MiB`, `guest_exit=1`): cleared `0x20008000`; downstream `UnsupportedOperationException: unsupported Android API: android.app.IActivityManager code 14 (startActivity flags 0x10008000)` at `FeatureLauncherActivity$Companion.launch` (`MainActivity$onCreate$1.invokeSuspend:1527`) |
+| Money Manager Ex 5.5.15-release (`c24a52e2114b5b51f84ee765c0809887f0045b2fa55d1efff4d990c0954c7d99`) | `crash` (`GUEST_EXITED` / `LOOPER_THREW`, `activity_resumed=false`, `wall_ms=155`, `peak=53MiB`): `UnsupportedOperationException: unsupported Android API: android.app.IActivityManager code 14 (CLEAR_TOP without a matching instance)` at `com.money.manager.ex.home.MainActivity.onCreate` | **`works`** (`outcome=ok`, `activity_resumed=true`, `wall_ms=2431`, `launch_wall_ms=487`, `first_frame_ms=304`, `peak=109MiB`, `guest_exit=0`): `launched, tree 12 nodes, 2 tap(s) OK` (1 non-fatal `SERVICE_BAD_REQUEST` on `IActivityClientController.activityStopped` code 6; 1 `UnknownHostException` error log warning) |
+
+### Limitations and Metrics Impact
+
+- K-9 Mail 26.0 is not yet a working app: after clearing `0x20008000` (`SINGLE_TOP | CLEAR_TASK`), `FeatureLauncherActivity$Companion.launch` calls `startActivity` with `0x10008000` (`NEW_TASK | CLEAR_TASK`), which slice F explicitly keeps refused until combined task clearing is implemented.
+- Money Manager Ex 5.5.15-release now reaches `works` with 1 non-fatal `SERVICE_BAD_REQUEST` (`IActivityClientController.activityStopped` code 6) and 1 offline `UnknownHostException` log warning.
+- `CLEAR_TOP` hit-with-destroy-and-recreate (without `SINGLE_TOP`) and `NEW_TASK | CLEAR_TASK` combined task clearing remain unimplemented and fail closed before state mutation.
+- Metrics impact: negligible (bitmask check and single-task activity scan on `CLEAR_TOP` launches only); no release metrics table change.
+- Raw replay artifacts stay local; disposable `.cache/target` deleted after collecting evidence.
