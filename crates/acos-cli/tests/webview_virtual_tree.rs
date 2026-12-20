@@ -34,14 +34,8 @@ fn webview_page_nodes_carry_virtual_and_native_views_do_not() {
     let scenario = repo_root().join("scenarios/webview-probe.yaml");
     let apk = repo_root().join("fixtures/build/apps/webview-probe.apk");
     let provider = repo_root().join("fixtures/build/apps/webview-provider.apk");
-    if !scenario.is_file() || !apk.is_file() || !provider.is_file() {
-        eprintln!(
-            "SKIP: missing {}/{}/{}",
-            scenario.display(),
-            apk.display(),
-            provider.display()
-        );
-        return;
+    for path in [&scenario, &apk, &provider] {
+        assert!(path.is_file(), "missing WebView prerequisite: {}", path.display());
     }
     let dir = repo_root()
         .join(".cache")
