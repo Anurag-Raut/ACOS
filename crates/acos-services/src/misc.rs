@@ -2197,11 +2197,449 @@ fn sync_result_delivery(target: u64, result_code: i32, extra: Option<i32>) -> Pe
 // audio
 // ---------------------------------------------------------------------------
 
+pub(crate) const AUDIO_SERVICE_DESCRIPTOR: &str = "android.media.IAudioService";
+const TX_TRACK_PLAYER: u32 = 1;
+const TX_PLAYER_ATTRIBUTES: u32 = 2;
+const TX_PLAYER_EVENT: u32 = 3;
+const TX_RELEASE_PLAYER: u32 = 4;
+const TX_PLAYER_SESSION_ID: u32 = 8;
+
+/// `AudioPlaybackConfiguration.PLAYER_STATE_*` / `PLAYER_UPDATE_*` constants.
+const PLAYER_STATE_UNKNOWN: i32 = -1;
+const PLAYER_STATE_RELEASED: i32 = 0;
+const PLAYER_STATE_IDLE: i32 = 1;
+const PLAYER_STATE_STARTED: i32 = 2;
+const PLAYER_STATE_PAUSED: i32 = 3;
+const PLAYER_STATE_STOPPED: i32 = 4;
+const PLAYER_UPDATE_DEVICE_ID: i32 = 5;
+const PLAYER_UPDATE_PORT_ID: i32 = 6;
+const PLAYER_UPDATE_MUTED: i32 = 7;
+const PLAYER_UPDATE_FORMAT: i32 = 8;
+
+/// Decoded `android.media.PlayerBase$PlayerIdCard` wire payload.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlayerIdCard {
+    /// `AudioPlaybackConfiguration.PLAYER_TYPE_*` value.
+    pub player_type: i32,
+    /// Inline `android.media.AudioAttributes` payload.
+    pub attributes: Parcelable,
+    /// Non-null `IPlayer` callback binder.
+    pub player_binder: acos_parcel::BinderId,
+    /// Audio session ID (`>= 0`; `0` is `AUDIO_SESSION_ALLOCATE`).
+    pub session_id: i32,
+}
+
+/// Active player registration tracked by `IAudioService`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackedPlayer {
+    /// Distinct player interface ID (`piid >= 1`).
+    pub piid: i32,
+    /// Calling UID that registered this player.
+    pub owner_uid: u32,
+    /// Calling PID that registered this player.
+    pub owner_pid: i32,
+    /// `AudioPlaybackConfiguration.PLAYER_TYPE_*` value.
+    pub player_type: i32,
+    /// Latest `android.media.AudioAttributes`.
+    pub attributes: Parcelable,
+    /// `IPlayer` callback binder.
+    pub player_binder: acos_parcel::BinderId,
+    /// Latest audio session ID.
+    pub session_id: i32,
+    /// Latest `PLAYER_STATE_*` value.
+    pub state: i32,
+    /// Latest device ID reported via `playerEvent`.
+    pub device_id: i32,
+}
+
+/// Per-session `IAudioService` player tracking table.
+#[derive(Debug, Clone)]
+pub struct PlayerTracker {
+    next_piid: i32,
+    players: std::collections::BTreeMap<i32, TrackedPlayer>,
+}
+
+impl Default for PlayerTracker {
+    fn default() -> Self {
+        Self {
+            next_piid: 1,
+            players: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+impl PlayerTracker {
+    /// Number of active tracked players.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.players.len()
+    }
+
+    /// Whether no players are currently tracked.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.players.is_empty()
+    }
+
+    /// Look up one tracked player by `piid`.
+    #[must_use]
+    pub fn get(&self, piid: i32) -> Option<&TrackedPlayer> {
+        self.players.get(&piid)
+    }
+
+    fn owned_mut(
+        &mut self,
+        piid: i32,
+        owner_uid: u32,
+        owner_pid: i32,
+        method: &str,
+    ) -> Result<&mut TrackedPlayer> {
+        let Some(entry) = self.players.get_mut(&piid) else {
+            return Err(audio_bad_request(
+                method,
+                format!("unknown player id {piid}"),
+            ));
+        };
+        if entry.owner_uid != owner_uid || entry.owner_pid != owner_pid {
+            return Err(audio_bad_request(
+                method,
+                format!("player id {piid} belongs to another owner"),
+            ));
+        }
+        Ok(entry)
+    }
+
+    fn binder_in_use(&self, binder: acos_parcel::BinderId) -> bool {
+        self.players.values().any(|p| p.player_binder == binder)
+    }
+
+    fn register(
+        &mut self,
+        card: PlayerIdCard,
+        owner_uid: u32,
+        owner_pid: i32,
+        refs: &mut crate::refs::GuestRefs,
+    ) -> Result<i32> {
+        let piid = self.next_piid;
+        self.next_piid = piid
+            .checked_add(1)
+            .ok_or_else(|| audio_bad_request("trackPlayer", "player id space exhausted".into()))?;
+        let binder = card.player_binder;
+        self.players.insert(
+            piid,
+            TrackedPlayer {
+                piid,
+                owner_uid,
+                owner_pid,
+                player_type: card.player_type,
+                attributes: card.attributes,
+                player_binder: binder,
+                session_id: card.session_id,
+                state: PLAYER_STATE_IDLE,
+                device_id: 0,
+            },
+        );
+        refs.hold(binder);
+        Ok(piid)
+    }
+
+    fn update_attributes(
+        &mut self,
+        piid: i32,
+        owner_uid: u32,
+        owner_pid: i32,
+        attributes: Parcelable,
+    ) -> Result<()> {
+        let entry = self.owned_mut(piid, owner_uid, owner_pid, "playerAttributes")?;
+        entry.attributes = attributes;
+        Ok(())
+    }
+
+    fn update_event(
+        &mut self,
+        piid: i32,
+        owner_uid: u32,
+        owner_pid: i32,
+        event: i32,
+        event_id: i32,
+    ) -> Result<()> {
+        let entry = self.owned_mut(piid, owner_uid, owner_pid, "playerEvent")?;
+        match event {
+            PLAYER_STATE_UNKNOWN
+            | PLAYER_STATE_RELEASED
+            | PLAYER_STATE_IDLE
+            | PLAYER_STATE_STARTED
+            | PLAYER_STATE_PAUSED
+            | PLAYER_STATE_STOPPED => {
+                if event_id < 0 {
+                    return Err(audio_bad_request(
+                        "playerEvent",
+                        format!("invalid device id {event_id}"),
+                    ));
+                }
+                entry.state = event;
+                entry.device_id = event_id;
+                Ok(())
+            }
+            PLAYER_UPDATE_DEVICE_ID => {
+                if event_id < 0 {
+                    return Err(audio_bad_request(
+                        "playerEvent",
+                        format!("invalid device id {event_id}"),
+                    ));
+                }
+                entry.device_id = event_id;
+                Ok(())
+            }
+            PLAYER_UPDATE_PORT_ID | PLAYER_UPDATE_MUTED | PLAYER_UPDATE_FORMAT => {
+                Err(ServiceError::UnsupportedAndroidApi {
+                    interface: AUDIO_SERVICE_DESCRIPTOR.to_string(),
+                    code: TX_PLAYER_EVENT,
+                    method: "playerEvent".to_string(),
+                })
+            }
+            other => Err(audio_bad_request(
+                "playerEvent",
+                format!("invalid player event {other}"),
+            )),
+        }
+    }
+
+    fn update_session_id(
+        &mut self,
+        piid: i32,
+        owner_uid: u32,
+        owner_pid: i32,
+        session_id: i32,
+    ) -> Result<()> {
+        if session_id < 0 {
+            return Err(audio_bad_request(
+                "playerSessionId",
+                format!("invalid session id {session_id}"),
+            ));
+        }
+        let entry = self.owned_mut(piid, owner_uid, owner_pid, "playerSessionId")?;
+        entry.session_id = session_id;
+        Ok(())
+    }
+
+    fn release(
+        &mut self,
+        piid: i32,
+        owner_uid: u32,
+        owner_pid: i32,
+        refs: &mut crate::refs::GuestRefs,
+    ) -> Result<()> {
+        let _ = self.owned_mut(piid, owner_uid, owner_pid, "releasePlayer")?;
+        if let Some(removed) = self.players.remove(&piid) {
+            if !self.binder_in_use(removed.player_binder) {
+                refs.release(removed.player_binder);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn release_for_pid(&mut self, pid: i32, refs: &mut crate::refs::GuestRefs) {
+        if pid <= 0 {
+            return;
+        }
+        let mut released_binders = Vec::new();
+        self.players.retain(|_, player| {
+            if player.owner_pid == pid {
+                released_binders.push(player.player_binder);
+                false
+            } else {
+                true
+            }
+        });
+        for binder in released_binders {
+            if !self.binder_in_use(binder) {
+                refs.release(binder);
+            }
+        }
+    }
+}
+
+fn audio_bad_request(method: &str, detail: String) -> ServiceError {
+    ServiceError::BadRequest {
+        interface: AUDIO_SERVICE_DESCRIPTOR.to_string(),
+        method: method.to_string(),
+        detail,
+    }
+}
+
+fn ensure_audio_consumed(data: &acos_parcel::Parcel, method: &str) -> Result<()> {
+    if data.data_position() != data.data_size() {
+        return Err(audio_bad_request(
+            method,
+            format!(
+                "unexpected trailing bytes ({} of {})",
+                data.data_size() - data.data_position(),
+                data.data_size()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// True for the `IAudioService` player-tracking transactions handled raw.
+pub(crate) fn is_audio_player_method(interface: &str, method: &str) -> bool {
+    interface == AUDIO_SERVICE_DESCRIPTOR
+        && matches!(
+            method,
+            "trackPlayer"
+                | "playerAttributes"
+                | "playerEvent"
+                | "releasePlayer"
+                | "playerSessionId"
+        )
+}
+
+/// Decode `in PlayerBase.PlayerIdCard pic` (`writeTypedObject` marker + inline fields).
+///
+/// Mirrors `PlayerBase.PlayerIdCard.writeToParcel` (API 34):
+/// `playerType (i32)`, inline `AudioAttributes`, `IPlayer` strong binder, `sessionId (i32)`.
+pub(crate) fn decode_player_id_card(data: &mut acos_parcel::Parcel) -> Result<PlayerIdCard> {
+    let marker = data
+        .read_int32()
+        .map_err(|err| audio_bad_request("trackPlayer", format!("PlayerIdCard marker: {err}")))?;
+    match marker {
+        0 => return Err(audio_bad_request("trackPlayer", "PlayerIdCard is null".into())),
+        1 => {}
+        other => {
+            return Err(audio_bad_request(
+                "trackPlayer",
+                format!("invalid PlayerIdCard marker {other}"),
+            ))
+        }
+    }
+    let player_type = data
+        .read_int32()
+        .map_err(|err| audio_bad_request("trackPlayer", format!("playerType: {err}")))?;
+    if !matches!(player_type, -1 | 1 | 2 | 3 | 11..=15) {
+        return Err(audio_bad_request(
+            "trackPlayer",
+            format!("invalid playerType {player_type}"),
+        ));
+    }
+    let attributes =
+        crate::parcelable::read_payload(crate::parcelable::AUDIO_ATTRIBUTES_CLASS, data).map_err(
+            |err| audio_bad_request("trackPlayer", format!("inline AudioAttributes: {err}")),
+        )?;
+    let player_binder = data
+        .read_strong_binder()
+        .map_err(|err| audio_bad_request("trackPlayer", format!("IPlayer binder: {err}")))?
+        .filter(|id| !id.is_null())
+        .ok_or_else(|| audio_bad_request("trackPlayer", "IPlayer binder is null".into()))?;
+    let session_id = data
+        .read_int32()
+        .map_err(|err| audio_bad_request("trackPlayer", format!("sessionId: {err}")))?;
+    if session_id < 0 {
+        return Err(audio_bad_request(
+            "trackPlayer",
+            format!("invalid sessionId {session_id}"),
+        ));
+    }
+    ensure_audio_consumed(data, "trackPlayer")?;
+    Ok(PlayerIdCard {
+        player_type,
+        attributes,
+        player_binder,
+        session_id,
+    })
+}
+
+/// Shared raw dispatcher for `IAudioService` player-tracking transactions.
+///
+/// Returns `Ok(true)` when `code` is handled, `Ok(false)` for other codes.
+pub(crate) fn handle_audio_player_raw(
+    tracker: &mut PlayerTracker,
+    refs: &mut crate::refs::GuestRefs,
+    code: u32,
+    data: &mut acos_parcel::Parcel,
+    reply: &mut acos_parcel::Parcel,
+) -> Result<bool> {
+    let owner_uid = acos_parcel::calling_uid();
+    let owner_pid = acos_parcel::calling_pid();
+    match code {
+        TX_TRACK_PLAYER => {
+            let card = decode_player_id_card(data)?;
+            let piid = tracker.register(card, owner_uid, owner_pid, refs)?;
+            crate::exception::write_no_exception(reply);
+            reply.write_int32(piid);
+        }
+        TX_PLAYER_ATTRIBUTES => {
+            let piid = data.read_int32().map_err(|err| {
+                audio_bad_request("playerAttributes", format!("piid: {err}"))
+            })?;
+            let marker = data.read_int32().map_err(|err| {
+                audio_bad_request("playerAttributes", format!("AudioAttributes marker: {err}"))
+            })?;
+            if marker != 1 {
+                return Err(audio_bad_request(
+                    "playerAttributes",
+                    format!("invalid or null AudioAttributes marker {marker}"),
+                ));
+            }
+            let attributes =
+                crate::parcelable::read_payload(crate::parcelable::AUDIO_ATTRIBUTES_CLASS, data)
+                    .map_err(|err| {
+                        audio_bad_request(
+                            "playerAttributes",
+                            format!("AudioAttributes payload: {err}"),
+                        )
+                    })?;
+            ensure_audio_consumed(data, "playerAttributes")?;
+            tracker.update_attributes(piid, owner_uid, owner_pid, attributes)?;
+            crate::exception::write_no_exception(reply);
+        }
+        TX_PLAYER_EVENT => {
+            let piid = data
+                .read_int32()
+                .map_err(|err| audio_bad_request("playerEvent", format!("piid: {err}")))?;
+            let event = data
+                .read_int32()
+                .map_err(|err| audio_bad_request("playerEvent", format!("event: {err}")))?;
+            let event_id = data
+                .read_int32()
+                .map_err(|err| audio_bad_request("playerEvent", format!("eventId: {err}")))?;
+            ensure_audio_consumed(data, "playerEvent")?;
+            tracker.update_event(piid, owner_uid, owner_pid, event, event_id)?;
+            crate::exception::write_no_exception(reply);
+        }
+        TX_RELEASE_PLAYER => {
+            let piid = data
+                .read_int32()
+                .map_err(|err| audio_bad_request("releasePlayer", format!("piid: {err}")))?;
+            ensure_audio_consumed(data, "releasePlayer")?;
+            tracker.release(piid, owner_uid, owner_pid, refs)?;
+            crate::exception::write_no_exception(reply);
+        }
+        TX_PLAYER_SESSION_ID => {
+            let piid = data
+                .read_int32()
+                .map_err(|err| audio_bad_request("playerSessionId", format!("piid: {err}")))?;
+            let session_id = data
+                .read_int32()
+                .map_err(|err| audio_bad_request("playerSessionId", format!("sessionId: {err}")))?;
+            ensure_audio_consumed(data, "playerSessionId")?;
+            tracker.update_session_id(piid, owner_uid, owner_pid, session_id)?;
+            crate::exception::write_no_exception(reply);
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
 /// `IAudioService` state (silent, no audio device).
 #[derive(Debug, Default)]
 pub struct AudioState {
     /// Sound effects requested for evidence.
     pub effects: Vec<(i32, i32)>,
+    /// Tracked `PlayerBase` registrations owned by calling processes.
+    pub players: PlayerTracker,
+    /// Strong references held on registered `IPlayer` binders.
+    pub refs: crate::refs::GuestRefs,
 }
 
 impl AudioState {
@@ -2226,8 +2664,46 @@ impl AudioService {
 }
 
 impl ServiceObject for AudioService {
+    fn serves_raw(&self, interface: &str, method: &str) -> bool {
+        is_audio_player_method(interface, method)
+    }
+
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        code: u32,
+        data: &mut acos_parcel::Parcel,
+        reply: &mut acos_parcel::Parcel,
+    ) -> Result<bool> {
+        if interface != AUDIO_SERVICE_DESCRIPTOR {
+            return Ok(false);
+        }
+        let mut state = self.state.lock().unwrap();
+        let state = &mut *state;
+        handle_audio_player_raw(&mut state.players, &mut state.refs, code, data, reply)
+    }
+
+    fn drain_retained(&mut self) -> Vec<acos_parcel::BinderId> {
+        self.state.lock().unwrap().refs.drain_retained()
+    }
+
+    fn drain_released(&mut self) -> Vec<acos_parcel::BinderId> {
+        self.state.lock().unwrap().refs.drain_released()
+    }
+
+    fn release_all_refs(&mut self) -> Vec<acos_parcel::BinderId> {
+        self.state.lock().unwrap().refs.release_all()
+    }
+
+    fn process_died(&mut self, pid: i32) -> Vec<acos_parcel::BinderId> {
+        let mut state = self.state.lock().unwrap();
+        let state = &mut *state;
+        state.players.release_for_pid(pid, &mut state.refs);
+        state.refs.drain_released()
+    }
+
     fn call(&mut self, interface: &str, method: &MethodInfo, args: &[Value]) -> Result<CallResult> {
-        if interface != "android.media.IAudioService" {
+        if interface != AUDIO_SERVICE_DESCRIPTOR {
             return Err(ServiceError::UnsupportedAndroidApi {
                 interface: interface.to_string(),
                 code: method.code,
