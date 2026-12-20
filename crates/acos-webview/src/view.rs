@@ -1313,6 +1313,36 @@ impl NavState {
         outcome
     }
 
+    /// Wait until no navigation call is pending on this view.
+    ///
+    /// `view.clearCache` uses this under its navigation ticket so a load that
+    /// started before the clear finishes first and cannot repopulate the cache
+    /// after the clear. A closed view or an expired deadline is an error, never
+    /// a silent success.
+    fn wait_pending_loads(&self, deadline: Instant) -> Result<()> {
+        let mut g = self.inner.lock().expect("nav");
+        loop {
+            if g.closed {
+                return Err(Error::proto(code::NO_VIEW, "the view is closed"));
+            }
+            if g.call.is_none() {
+                return Ok(());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Error::proto(
+                    code::TIMEOUT,
+                    "timed out waiting for a pending load before cache clear",
+                ));
+            }
+            let (next, _) = self
+                .cv
+                .wait_timeout(g, left.min(Duration::from_millis(50)))
+                .expect("nav idle wait");
+            g = next;
+        }
+    }
+
     fn on_reply(
         &self,
         cdp_id: u64,
@@ -3874,6 +3904,50 @@ impl View {
     pub fn stop(&self) -> Result<()> {
         self.call("Page.stopLoading", json!({}), self.browser.call_timeout)?;
         Ok(())
+    }
+
+    /// Clear the HTTP cache for this view's `BrowserContext` with the command
+    /// proven by W0 (`Network.clearBrowserCache` on a target in that context).
+    ///
+    /// `includeDiskFiles` is Android's flag:
+    /// ACOS Session contexts have a memory-only HTTP cache, so both boolean
+    /// values evict the context's cached responses. A navigation ticket waits
+    /// for an earlier pending load to settle and makes a later navigation wait
+    /// for the real CDP clear to finish; cookies, DOM storage and history are
+    /// untouched.
+    pub fn clear_cache(&self, include_disk_files: bool) -> Result<Value> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(Error::proto(code::NO_VIEW, "the view is closed"));
+        }
+        let ticket = self.reserve_navigation_ticket();
+        self.run_navigation_ticket(ticket, || {
+            let deadline = Instant::now() + self.browser.nav_timeout + Duration::from_secs(1);
+            self.nav.wait_pending_loads(deadline)?;
+            if self.closed.load(Ordering::SeqCst) {
+                return Err(Error::proto(code::NO_VIEW, "the view is closed"));
+            }
+            self.call(
+                "Network.clearBrowserCache",
+                json!({}),
+                self.browser.call_timeout,
+            )
+            .map_err(|e| {
+                if e.is_target_loss() {
+                    Error::proto(
+                        code::NO_VIEW,
+                        format!("view {} target is gone: {e}", self.id),
+                    )
+                } else {
+                    e
+                }
+            })?;
+            Ok(())
+        })?;
+        Ok(json!({
+            "view": self.id,
+            "includeDiskFiles": include_disk_files,
+            "cleared": true,
+        }))
     }
 
     pub fn set_user_agent(&self, ua: &str) -> Result<()> {

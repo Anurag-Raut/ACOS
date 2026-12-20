@@ -2226,3 +2226,56 @@ Exact `guest_crash_detail.causes` equality: archived `132572` == baseline == rev
 - T1 may use the pinned activity theme IDs and classes for VLC `OnboardingActivity` and Gotify `LoginActivity`; T2 may rely only on the proved declared-theme selection and must still handle VLC's `NO_FRESH_FRAME` downstream failure.
 - No performance metric impact from this slice. Corrected-arm RSS (`VLC 164 MiB`, `Gotify 99 MiB`) reflects reaching the activity UI rather than crashing in `onCreate`, not a product change.
 - Disposable `.cache/target` deleted after evidence collection; raw artifacts stay local under `.cache/T0-evidence/` and `~/acos-evidence/v0100/T0/`.
+
+## W1 · Scoped cache clear in the broker
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-w1` |
+| Base | `3d8ce4fbd4f80cdeff26153bed325a13443f06d0` (`origin/release/0.10.0`) |
+| Scope | Broker wire op `view.clearCache` for one Session's `BrowserContext`; behavior tests and wire docs |
+| Changed files | `crates/acos-webview/src/broker.rs`, `crates/acos-webview/src/server.rs`, `crates/acos-webview/src/view.rs`, `crates/acos-webview/tests/engine_cache_scope.rs`, `results/handoff/WVB/WIRE.md`, `results/handoff/V0100/REPORT.md` |
+| Contract | `view.clearCache {view, includeDiskFiles:bool}` → `{view, includeDiskFiles, cleared:true}` |
+| Acceptance | `release_build`, `release_engine --test engine_cache_scope`, `release_engine --lib`, `release_docs`, `git diff --check` all passed |
+| Tests | W1: 3/3 named behavior tests pass; suite: 5/5 (2 W0 + 3 W1); lib: 115/115; docs/modules: 21/21; layout: ok |
+| Local report | `results/handoff/V0100/REPORT.md` (this section); raw logs in `.cache/W1.2sCJjI/` and `~/acos-evidence/v0100/W1/` |
+
+### Implementation
+
+- `server.rs` handles `view.clearCache`, requires `includeDiskFiles` as a JSON boolean (missing/non-boolean is `BAD_REQUEST`), and sends it to the broker.
+- `broker.rs::clear_cache` derives the context from the authenticated Session and view. It rejects stale engine generation, unknown/destroyed/closed views, a view whose recorded `context_id` differs from the Session, and a live target whose `Target.getTargetInfo.browserContextId` differs from the Session context (`NO_VIEW`).
+- `view.rs::clear_cache` reserves a navigation ticket, waits for earlier pending loads through `NavState::wait_pending_loads`, then calls only `Network.clearBrowserCache` on the owned view target. Later navigation waits for the clear ticket. Target loss maps to `NO_VIEW`; other real engine/CDP failures keep their wire error code (`INTERNAL`, `TIMEOUT`, `ENGINE_CRASHED`, ...).
+- Both `includeDiskFiles=false` and `true` evict the memory-only Session cache proven by W0. No global cache or cookie/storage/history deletion is used.
+
+### Behavior evidence
+
+- **Before W1 (W0 facts):** ACOS `BrowserContext`s had memory-only HTTP cache; `Network.clearBrowserCache` evicted sibling and cross-site views in the same context, kept another Session warm, and preserved cookies, `localStorage`, history, and live documents.
+- **After W1 (wire tests):**
+  - `view_clear_cache_scopes_to_session_and_preserves_state`: sibling view and Session isolation; invalid `includeDiskFiles` cases and foreign view rejected without eviction; cold then warm reload after clear; `includeDiskFiles=true` clears the same memory-only Session cache; cookies, `localStorage`, history, and live documents preserved; destroyed/unknown views `NO_VIEW`.
+  - `view_clear_cache_serializes_pending_load_and_keeps_other_session_warm_and_fair`: clear waits for a held pending load; a follow-up navigation queues behind clear and fetches cold afterward; untouched Session B stays warm (`delta=0` for all 4 resources) during the overlapping clear and renders under 10 s without starving fair scheduling.
+  - `view_clear_cache_rejects_foreign_targets_closed_context_and_engine_errors`: foreign recorded-context view, adopted foreign live target, closed view, destroyed/unknown view, closed Session, and disposed context return `NO_VIEW`; bogus CDP session returns real engine error `INTERNAL` with `Session with given id not found.`; all rejections preserve cache.
+- **First failure preserved:** first full run passed 4/5 and failed `view_clear_cache_rejects_foreign_targets_closed_context_and_engine_errors` at line 2090 because the test expected `NO_VIEW` while the real engine error was `INTERNAL` (`Session with given id not found.`). The test assertion was changed to expect the real propagated error (`INTERNAL` + message); the targeted test then passed 1/1, and the full suite passed 5/5.
+
+### Commands and counts
+
+Exact W1 command block run on `v0100/finish-w1` with private slice sockets, `CARGO_TARGET_DIR=$PWD/.cache/target`, shared font/cache paths, capacity checks, and `run-exclusive.sh` + `guarded.sh` (12G / 1800s):
+
+| Command | Result |
+|---|---|
+| `ACOS_NO_GUARD_BUILD=1 bash tools/dev/link-worktree-prereqs.sh` | Shared links created; exit 1 only because the per-worktree arm64 guard is not built under `ACOS_NO_GUARD_BUILD=1` (W1 does not use it) |
+| `release_build` | Exit 0 (`Finished release profile in 6.64s` on final run) |
+| `release_engine --test engine_cache_scope` | Exit 0: 5 passed, 0 failed, 0 ignored (3.12s) |
+| `release_engine --lib` | Exit 0: 115 passed, 0 failed (0.82s) |
+| `release_docs` (`docs` 1, `documentation_args` 4, `guide` 14, `modules_doc` 2) | Exit 0: 21 passed, 0 failed; `check-layout: ok` |
+| `git diff --check` | Exit 0 |
+
+### Unresolved failures and limitations
+
+- No unresolved W1 test or acceptance failure. The engine-rejection test now asserts the real propagated CDP error (`INTERNAL`) instead of misclassifying it as `NO_VIEW`.
+- No new scenario pair was defined by W1; no scenario files were added.
+- The shared prereq helper reports the missing per-worktree arm64 guard under `ACOS_NO_GUARD_BUILD=1`; W1 engine/docs commands do not use it and all build/test/check commands exited 0.
+
+### Metric impact
+
+- No runtime performance or RSS metric impact: this slice adds only the wire handler, cache-clear path, and behavior tests. Test runtime stayed under 4 s for the engine cache suite within the 12G/1800s guard.
+- Disposable `.cache/target` deleted after evidence collection; raw interaction logs remain local and out of Git.

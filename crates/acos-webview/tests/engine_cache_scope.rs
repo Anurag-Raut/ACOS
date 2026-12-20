@@ -16,18 +16,23 @@
 //!   cargo test --release -p acos-webview --test engine_cache_scope -- --nocapture --test-threads=1
 //! ```
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use acos_webview::broker::{BrokerConfig, Browser};
+use acos_webview::broker::{Broker, BrokerConfig, Browser, PopupState};
 use acos_webview::cdp::QueueItem;
 use acos_webview::engine::EngineCache;
+use acos_webview::server::{serve_shared, ServerHandle, SharedConfig};
+use acos_webview::{View, Viewport};
+use common::{assert_png, WireGuest};
 use serde_json::{json, Value};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -38,6 +43,16 @@ const DATA_MARKER: &str = "ACOS_W0_MARKER_DATA_918273";
 const DOC_MARKER: &str = "ACOS_W0_MARKER_DOC_918273";
 const DISK_MARKER: &str = "ACOS_W0_MARKER_DISK_32K_918273";
 const CROSS_MARKER: &str = "ACOS_W0_MARKER_CROSS_918273";
+const W1_SLOW_MARKER: &str = "ACOS_W1_SLOW_JS_918273";
+const VIEW_WIDTH: u32 = 1080;
+const VIEW_HEIGHT: u32 = 2400;
+const VIEW_DENSITY: f64 = 2.625;
+const RES_PATHS: [&str; 4] = [
+    "/res/shared.js",
+    "/res/shared.css",
+    "/res/shared.svg",
+    "/res/data.txt",
+];
 
 #[derive(Debug, Clone, Default)]
 struct ServerState {
@@ -85,9 +100,78 @@ impl ServerState {
     }
 }
 
+#[derive(Default)]
+struct HoldState {
+    hold: bool,
+    waiting: bool,
+    released: bool,
+}
+
+/// One-shot server-side hold for `/res/w1-slow.js`: the W1 serialization probe
+/// starts a navigation whose subresource blocks here, then checks that
+/// `view.clearCache` waits for that load to settle.
+#[derive(Default)]
+struct HoldGate {
+    state: Mutex<HoldState>,
+    cv: Condvar,
+}
+
+impl HoldGate {
+    fn hold(&self) {
+        let mut g = self.state.lock().expect("hold gate");
+        g.hold = true;
+        g.released = false;
+        g.waiting = false;
+    }
+
+    fn release(&self) {
+        let mut g = self.state.lock().expect("hold gate");
+        g.hold = false;
+        g.released = true;
+        self.cv.notify_all();
+    }
+
+    fn wait_if_held(&self) {
+        let mut g = self.state.lock().expect("hold gate");
+        if !g.hold {
+            return;
+        }
+        g.waiting = true;
+        self.cv.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while g.hold && !g.released && Instant::now() < deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let (next, _) = self
+                .cv
+                .wait_timeout(g, left.min(Duration::from_millis(100)))
+                .expect("hold gate wait");
+            g = next;
+        }
+        g.waiting = false;
+    }
+
+    fn wait_until_waiting(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut g = self.state.lock().expect("hold gate");
+        while !g.waiting {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            let (next, _) = self
+                .cv
+                .wait_timeout(g, left)
+                .expect("hold gate wait");
+            g = next;
+        }
+        true
+    }
+}
+
 struct TestServer {
     port: u16,
     state: Arc<Mutex<ServerState>>,
+    gate: Arc<HoldGate>,
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
@@ -98,15 +182,18 @@ impl TestServer {
         let port = listener.local_addr().expect("local addr").port();
         listener.set_nonblocking(true).expect("nonblocking");
         let state = Arc::new(Mutex::new(ServerState::default()));
+        let gate = Arc::new(HoldGate::default());
         let stop = Arc::new(AtomicBool::new(false));
         let st = Arc::clone(&state);
+        let sg = Arc::clone(&gate);
         let sp = Arc::clone(&stop);
         let handle = thread::spawn(move || {
             while !sp.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let st_conn = Arc::clone(&st);
-                        thread::spawn(move || handle_conn(stream, st_conn));
+                        let gate_conn = Arc::clone(&sg);
+                        thread::spawn(move || handle_conn(stream, st_conn, gate_conn));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
@@ -118,6 +205,7 @@ impl TestServer {
         Self {
             port,
             state,
+            gate,
             stop,
             handle: Some(handle),
         }
@@ -134,10 +222,23 @@ impl TestServer {
     fn state(&self) -> ServerState {
         self.state.lock().expect("server state").clone()
     }
+
+    fn hold_slow(&self) {
+        self.gate.hold();
+    }
+
+    fn release_slow(&self) {
+        self.gate.release();
+    }
+
+    fn wait_slow_waiting(&self, timeout: Duration) -> bool {
+        self.gate.wait_until_waiting(timeout)
+    }
 }
 
 impl Drop for TestServer {
     fn drop(&mut self) {
+        self.gate.release();
         self.stop.store(true, Ordering::Relaxed);
         let _ = TcpStream::connect(("127.0.0.1", self.port));
         if let Some(h) = self.handle.take() {
@@ -146,7 +247,7 @@ impl Drop for TestServer {
     }
 }
 
-fn handle_conn(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
+fn handle_conn(mut stream: TcpStream, state: Arc<Mutex<ServerState>>, gate: Arc<HoldGate>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
@@ -394,6 +495,34 @@ window.__probeDone = false;
                     None,
                     b"<!doctype html><title>hist-2</title><body>hist-2</body>".to_vec(),
                 ),
+                "/w1-slow-page" => {
+                    let html = r#"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>w1-slow-page</title>
+<script src="/res/w1-slow.js"></script>
+</head>
+<body><div id="slow">w1 slow page</div></body>
+</html>"#;
+                    (
+                        "text/html; charset=utf-8",
+                        "no-store",
+                        None,
+                        html.as_bytes().to_vec(),
+                    )
+                }
+                "/res/w1-slow.js" => {
+                    let mut js = format!("window.__w1SlowMarker = \"{W1_SLOW_MARKER}\";\n/* ");
+                    js.push_str(&"W".repeat(2048));
+                    js.push_str(" */\n");
+                    (
+                        "application/javascript",
+                        "public, max-age=3600",
+                        Some("\"w1-slow-v1\""),
+                        js.into_bytes(),
+                    )
+                }
                 "/favicon.ico" => ("image/x-icon", "no-store", None, Vec::new()),
                 _ => ("text/plain", "no-store", None, b"not found".to_vec()),
             };
@@ -414,11 +543,17 @@ window.__probeDone = false;
                 | "/res/disk-probe.bin"
                 | "/hist-1"
                 | "/hist-2"
+                | "/w1-slow-page"
+                | "/res/w1-slow.js"
         ) {
             "200 OK"
         } else {
             "404 Not Found"
         };
+
+        if path == "/res/w1-slow.js" {
+            gate.wait_if_held();
+        }
 
         let mut resp = format!(
             "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nCache-Control: {cache_control}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\n",
@@ -1208,5 +1343,772 @@ fn engine_default_context_disk_cache_probe() {
     let _ = browser.dispose_context(&ctx_other);
     browser.cdp.shutdown();
     drop(browser);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// --- W1: scoped `view.clearCache` wire behavior -----------------------------
+
+struct W1Broker {
+    root: PathBuf,
+    socket: PathBuf,
+    handle: ServerHandle,
+    broker: Arc<Broker>,
+}
+
+impl W1Broker {
+    fn start(tag: &str) -> Self {
+        let root = scratch(tag);
+        let cache = EngineCache::default_cache();
+        let mut cfg = BrokerConfig::new(EngineCache::new(cache.root()));
+        cfg.run_root = root.join("run");
+        cfg.idle_shutdown = Duration::from_secs(120);
+        let broker = Broker::new(cfg);
+        let socket = root.join("run").join("webview.sock");
+        let handle = serve_shared(
+            Arc::clone(&broker),
+            &socket,
+            SharedConfig { idle_exit: None },
+        )
+        .expect("serve_shared");
+        Self {
+            root,
+            socket,
+            handle,
+            broker,
+        }
+    }
+
+    fn guest(&self, session: &str) -> WireGuest {
+        let guest = WireGuest::connect_attached(&self.socket, session);
+        guest.hello();
+        guest
+    }
+
+    fn finish(self, guests: Vec<WireGuest>) {
+        for g in &guests {
+            g.close();
+        }
+        drop(guests);
+        drop(self.handle);
+        self.broker.shutdown();
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn require_w1_engine(test: &str) -> bool {
+    acos_test_support::require_prereq(
+        std::env::var("ACOS_WEBVIEW_TEST").as_deref() == Ok("1"),
+        test,
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_some()
+}
+
+fn create_w1_view(guest: &WireGuest, view: i64) {
+    guest
+        .call(
+            "view.create",
+            json!({
+                "view": view,
+                "width": VIEW_WIDTH,
+                "height": VIEW_HEIGHT,
+                "density": VIEW_DENSITY,
+            }),
+        )
+        .unwrap_or_else(|e| panic!("view.create {view}: {e}"));
+}
+
+fn wire_eval(guest: &WireGuest, view: i64, script: &str) -> Value {
+    let reply = guest
+        .call(
+            "view.evaluateJavascript",
+            json!({"view": view, "script": script}),
+        )
+        .unwrap_or_else(|e| panic!("evaluate `{script}` on view {view}: {e}"));
+    let value_json = reply["valueJson"].as_str().unwrap_or("null");
+    serde_json::from_str(value_json).unwrap_or(Value::Null)
+}
+
+fn wire_wait_probe_done(guest: &WireGuest, view: i64, what: &str) -> Value {
+    let deadline = Instant::now() + CALL_TIMEOUT;
+    loop {
+        if wire_eval(guest, view, "window.__probeDone === true").as_bool() == Some(true) {
+            return wire_eval(guest, view, "window.__probeResult");
+        }
+        if Instant::now() >= deadline {
+            panic!("timeout waiting for __probeDone ({what}) on view {view}");
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn wire_load_probe(guest: &WireGuest, view: i64, url: &str) -> Value {
+    guest
+        .call("view.loadUrl", json!({"view": view, "url": url}))
+        .unwrap_or_else(|e| panic!("loadUrl {url} on view {view}: {e}"));
+    wire_wait_probe_done(guest, view, url)
+}
+
+fn assert_probe_result(result: &Value, what: &str) {
+    assert_eq!(result["js"], json!(JS_MARKER), "{what}: {result}");
+    assert_eq!(result["imgOk"], json!(true), "{what}: {result}");
+    assert_eq!(result["status"], json!(200), "{what}: {result}");
+    assert!(
+        result["dataPrefix"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with(DATA_MARKER),
+        "{what}: dataPrefix {result}"
+    );
+    assert!(
+        result["css"]
+            .as_str()
+            .map(|value| value.contains("42"))
+            .unwrap_or(false),
+        "{what}: css {result}"
+    );
+}
+
+fn assert_res_delta(d: &BTreeMap<String, usize>, expected: usize, what: &str) {
+    for path in RES_PATHS {
+        let got = d.get(path).copied().unwrap_or(0);
+        assert_eq!(
+            got, expected,
+            "{what}: {path} delta {got}, expected {expected} (all {d:?})"
+        );
+    }
+}
+
+fn history_urls(guest: &WireGuest, view: i64) -> Vec<String> {
+    let state = guest
+        .call("view.history", json!({"view": view, "action": "state"}))
+        .unwrap_or_else(|e| panic!("view.history state on view {view}: {e}"));
+    state["entries"]
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry["url"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn direct_load_probe(view: &View, url: &str) {
+    view.browser
+        .cdp
+        .call(
+            "Page.navigate",
+            json!({"url": url}),
+            Some(&view.cdp_session),
+            CALL_TIMEOUT,
+        )
+        .unwrap_or_else(|e| panic!("Page.navigate {url}: {e}"));
+    let want = serde_json::to_string(url).expect("url json");
+    let check = format!("location.href === {want} && window.__probeDone === true");
+    let deadline = Instant::now() + CALL_TIMEOUT;
+    loop {
+        let ready = view
+            .evaluate(&check, Duration::from_secs(5), false)
+            .ok()
+            .and_then(|reply| reply["valueJson"].as_str().map(str::to_string))
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .is_some_and(|value| value == json!(true));
+        if ready {
+            break;
+        }
+        if Instant::now() >= deadline {
+            panic!("timeout waiting for probe page {url}");
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn view_clear_cache_scopes_to_session_and_preserves_state() {
+    if !require_w1_engine("view_clear_cache_scopes_to_session_and_preserves_state") {
+        return;
+    }
+    let env = W1Broker::start("w1-scope");
+    let server = TestServer::start();
+    let a = env.guest("w1-scope-a");
+    let b = env.guest("w1-scope-b");
+    create_w1_view(&a, 1);
+    create_w1_view(&a, 2);
+    create_w1_view(&b, 1);
+
+    // Session A: cold page load, then warm (all four subresources cached).
+    let s0 = server.state();
+    let a1_cold = wire_load_probe(&a, 1, &server.url("/page?v=w1-a1-cold"));
+    assert_probe_result(&a1_cold, "a1 cold");
+    assert_res_delta(&delta(&s0, &server.state(), &RES_PATHS), 1, "a1 cold");
+    wire_eval(
+        &a,
+        1,
+        "document.cookie = 'acos_w1=keep_a; path=/; max-age=3600'; \
+         localStorage.setItem('acos_ls', 'keep_a_ls'); 'ok'",
+    );
+    let s1 = server.state();
+    let a1_warm = wire_load_probe(&a, 1, &server.url("/page?v=w1-a1-warm"));
+    assert_probe_result(&a1_warm, "a1 warm");
+    assert_res_delta(&delta(&s1, &server.state(), &RES_PATHS), 0, "a1 warm");
+
+    // Sibling view 2 in Session A shares the Session's BrowserContext cache.
+    let s2 = server.state();
+    let a2_warm = wire_load_probe(&a, 2, &server.url("/page?v=w1-a2-warm"));
+    assert_probe_result(&a2_warm, "a2 sibling warm");
+    assert_res_delta(&delta(&s2, &server.state(), &RES_PATHS), 0, "a2 warm");
+    wire_eval(&a, 2, "window.__w1Token = 'a2-alive'; 'ok'");
+
+    // Session B is a separate BrowserContext: cold, then warm.
+    let s3 = server.state();
+    let b1_cold = wire_load_probe(&b, 1, &server.url("/page?v=w1-b1-cold"));
+    assert_probe_result(&b1_cold, "b1 cold");
+    assert_res_delta(&delta(&s3, &server.state(), &RES_PATHS), 1, "b1 cold");
+    wire_eval(
+        &b,
+        1,
+        "document.cookie = 'acos_w1=keep_b; path=/; max-age=3600'; \
+         localStorage.setItem('acos_ls', 'keep_b_ls'); 'ok'",
+    );
+    let s4 = server.state();
+    let b1_warm = wire_load_probe(&b, 1, &server.url("/page?v=w1-b1-warm"));
+    assert_probe_result(&b1_warm, "b1 warm");
+    assert_res_delta(&delta(&s4, &server.state(), &RES_PATHS), 0, "b1 warm");
+
+    // Give Session A view 1 history entries and a live document token.
+    a.call("view.loadUrl", json!({"view": 1, "url": server.url("/hist-1")}))
+        .expect("A1 hist-1");
+    a.call("view.loadUrl", json!({"view": 1, "url": server.url("/hist-2")}))
+        .expect("A1 hist-2");
+    wire_eval(&a, 1, "window.__w1Token = 'a1-alive'; 'ok'");
+    let hist_before = history_urls(&a, 1);
+    assert!(
+        hist_before.len() >= 2 && hist_before.iter().any(|u| u.contains("/hist-1")),
+        "A1 history should contain navigations: {hist_before:?}"
+    );
+
+    // A Session cannot clear another Session's view id through the wire.
+    let foreign_err = b
+        .call("view.clearCache", json!({"view": 2, "includeDiskFiles": false}))
+        .expect_err("session B must not see session A's view 2");
+    assert_eq!(foreign_err["code"], json!("NO_VIEW"), "{foreign_err}");
+
+    // Missing or non-boolean includeDiskFiles is rejected as BAD_REQUEST.
+    for bad in [
+        json!({}),
+        json!({"includeDiskFiles": "false"}),
+        json!({"includeDiskFiles": 1}),
+        json!({"includeDiskFiles": null}),
+        json!({"includeDiskFiles": []}),
+    ] {
+        let mut params = bad;
+        params["view"] = json!(1);
+        let err = a
+            .call("view.clearCache", params)
+            .expect_err("invalid includeDiskFiles must fail");
+        assert_eq!(err["code"], json!("BAD_REQUEST"), "{err}");
+    }
+
+    // Negative control: rejected requests must not evict the context cache.
+    let s5 = server.state();
+    let a2_still_warm = wire_load_probe(&a, 2, &server.url("/page?v=w1-a2-after-invalid"));
+    assert_probe_result(&a2_still_warm, "a2 still warm");
+    assert_res_delta(
+        &delta(&s5, &server.state(), &RES_PATHS),
+        0,
+        "a2 warm after invalid/foreign clearCache",
+    );
+    wire_eval(&a, 2, "window.__w1Token = 'a2-alive'; 'ok'");
+
+    // Clear Session A's cache from view 1.
+    let cleared = a
+        .call("view.clearCache", json!({"view": 1, "includeDiskFiles": false}))
+        .expect("view.clearCache false");
+    assert_eq!(
+        cleared,
+        json!({"view": 1, "includeDiskFiles": false, "cleared": true})
+    );
+
+    // State in the context and live documents is preserved.
+    assert_eq!(
+        wire_eval(&a, 1, "window.__w1Token || null"),
+        json!("a1-alive"),
+        "A1 live document must survive clearCache"
+    );
+    assert!(
+        wire_eval(&a, 1, "document.cookie")
+            .as_str()
+            .unwrap_or("")
+            .contains("acos_w1=keep_a"),
+        "A1 cookies must survive clearCache"
+    );
+    assert_eq!(
+        wire_eval(&a, 1, "localStorage.getItem('acos_ls')"),
+        json!("keep_a_ls"),
+        "A1 localStorage must survive clearCache"
+    );
+    assert_eq!(
+        history_urls(&a, 1),
+        hist_before,
+        "A1 history entries must survive clearCache"
+    );
+    assert_eq!(
+        wire_eval(&a, 2, "window.__w1Token || null"),
+        json!("a2-alive"),
+        "sibling live document must survive clearCache"
+    );
+    assert!(wire_eval(&b, 1, "document.cookie")
+        .as_str()
+        .unwrap_or("")
+        .contains("acos_w1=keep_b"));
+    assert_eq!(
+        wire_eval(&b, 1, "localStorage.getItem('acos_ls')"),
+        json!("keep_b_ls")
+    );
+
+    // Owned view refetches cold, then warms again.
+    let s6 = server.state();
+    let a1_after = wire_load_probe(&a, 1, &server.url("/page?v=w1-a1-after-clear"));
+    assert_probe_result(&a1_after, "a1 after clear");
+    assert_res_delta(&delta(&s6, &server.state(), &RES_PATHS), 1, "a1 cold after clear");
+    let s7 = server.state();
+    let a1_after_warm = wire_load_probe(&a, 1, &server.url("/page?v=w1-a1-after-clear-warm"));
+    assert_probe_result(&a1_after_warm, "a1 after clear warm");
+    assert_res_delta(
+        &delta(&s7, &server.state(), &RES_PATHS),
+        0,
+        "a1 warm after cold reload",
+    );
+
+    // Clear again from view 1; sibling view 2 in the same Session context was
+    // warmed before, so it must refetch cold after the clear.
+    let cleared_again = a
+        .call("view.clearCache", json!({"view": 1, "includeDiskFiles": false}))
+        .expect("view.clearCache false again");
+    assert_eq!(
+        cleared_again,
+        json!({"view": 1, "includeDiskFiles": false, "cleared": true})
+    );
+    let s8 = server.state();
+    let a2_after = wire_load_probe(&a, 2, &server.url("/page?v=w1-a2-after-clear"));
+    assert_probe_result(&a2_after, "a2 after clear");
+    assert_res_delta(
+        &delta(&s8, &server.state(), &RES_PATHS),
+        1,
+        "a2 sibling cold after clear",
+    );
+
+    // Session B stays warm across Session A's clears.
+    let s9 = server.state();
+    let b1_after = wire_load_probe(&b, 1, &server.url("/page?v=w1-b1-after-a-clear"));
+    assert_probe_result(&b1_after, "b1 after A clear");
+    assert_res_delta(
+        &delta(&s9, &server.state(), &RES_PATHS),
+        0,
+        "b1 untouched Session stays warm after A clear",
+    );
+
+    // includeDiskFiles=true clears the same memory-only Session cache; issuing
+    // it from sibling view 2 clears view 1 as well.
+    let cleared_true = a
+        .call("view.clearCache", json!({"view": 2, "includeDiskFiles": true}))
+        .expect("view.clearCache true");
+    assert_eq!(
+        cleared_true,
+        json!({"view": 2, "includeDiskFiles": true, "cleared": true})
+    );
+    let s10 = server.state();
+    let a1_after_true = wire_load_probe(&a, 1, &server.url("/page?v=w1-a1-after-true"));
+    assert_probe_result(&a1_after_true, "a1 after true clear");
+    assert_res_delta(
+        &delta(&s10, &server.state(), &RES_PATHS),
+        1,
+        "a1 cold after includeDiskFiles=true",
+    );
+    let s11 = server.state();
+    let b1_after_true = wire_load_probe(&b, 1, &server.url("/page?v=w1-b1-after-a-true"));
+    assert_probe_result(&b1_after_true, "b1 after A true clear");
+    assert_res_delta(
+        &delta(&s11, &server.state(), &RES_PATHS),
+        0,
+        "b1 stays warm after A true clear",
+    );
+
+    // Destroyed and unknown views are NO_VIEW.
+    a.call("view.destroy", json!({"view": 2}))
+        .expect("destroy A2");
+    for id in [2, 99] {
+        let err = a
+            .call("view.clearCache", json!({"view": id, "includeDiskFiles": false}))
+            .expect_err("destroyed/unknown view must fail");
+        assert_eq!(err["code"], json!("NO_VIEW"), "{err}");
+    }
+
+    env.finish(vec![a, b]);
+    drop(server);
+}
+
+#[test]
+fn view_clear_cache_serializes_pending_load_and_keeps_other_session_warm_and_fair() {
+    if !require_w1_engine(
+        "view_clear_cache_serializes_pending_load_and_keeps_other_session_warm_and_fair",
+    ) {
+        return;
+    }
+    let env = W1Broker::start("w1-serial");
+    let server = TestServer::start();
+    let a = Arc::new(env.guest("w1-serial-a"));
+    let b = Arc::new(env.guest("w1-serial-b"));
+    create_w1_view(&a, 1);
+    create_w1_view(&b, 1);
+
+    // Warm both Sessions first.
+    let s0 = server.state();
+    let a_cold = wire_load_probe(&a, 1, &server.url("/page?v=w1-a-warm-cold"));
+    assert_probe_result(&a_cold, "A cold warm-up");
+    assert_res_delta(&delta(&s0, &server.state(), &RES_PATHS), 1, "A cold warm-up");
+    let s1 = server.state();
+    wire_load_probe(&a, 1, &server.url("/page?v=w1-a-warm"));
+    assert_res_delta(&delta(&s1, &server.state(), &RES_PATHS), 0, "A warm");
+
+    let s2 = server.state();
+    let b_cold = wire_load_probe(&b, 1, &server.url("/page?v=w1-b-cold"));
+    assert_probe_result(&b_cold, "B cold warm-up");
+    assert_res_delta(&delta(&s2, &server.state(), &RES_PATHS), 1, "B cold warm-up");
+    let s3 = server.state();
+    wire_load_probe(&b, 1, &server.url("/page?v=w1-b-warm"));
+    assert_res_delta(&delta(&s3, &server.state(), &RES_PATHS), 0, "B warm");
+
+    // Start a navigation in Session A whose subresource is held by the server.
+    server.hold_slow();
+    let slow_url = server.url("/w1-slow-page");
+    let a_slow = Arc::clone(&a);
+    let slow_handle = thread::spawn(move || {
+        a_slow.call("view.loadUrl", json!({"view": 1, "url": slow_url}))
+    });
+    assert!(
+        server.wait_slow_waiting(Duration::from_secs(15)),
+        "held slow subresource never reached the test server"
+    );
+    thread::sleep(Duration::from_millis(150));
+
+    // Clear must wait for the pending load to settle.
+    let (clear_tx, clear_rx) = mpsc::channel::<()>();
+    let a_clear = Arc::clone(&a);
+    let clear_handle = thread::spawn(move || {
+        let result = a_clear.call(
+            "view.clearCache",
+            json!({"view": 1, "includeDiskFiles": false}),
+        );
+        let _ = clear_tx.send(());
+        result
+    });
+    assert!(
+        clear_rx.recv_timeout(Duration::from_millis(400)).is_err(),
+        "view.clearCache completed while the pending load was held"
+    );
+
+    // A later navigation on the same view queues behind the clear.
+    let (follow_tx, follow_rx) = mpsc::channel::<()>();
+    let a_follow = Arc::clone(&a);
+    let follow_url = server.url("/page?v=w1-a-after-clear");
+    let follow_handle = thread::spawn(move || {
+        let result = a_follow.call("view.loadUrl", json!({"view": 1, "url": follow_url}));
+        let _ = follow_tx.send(());
+        result
+    });
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        follow_rx.try_recv().is_err(),
+        "follow-up navigation started while clearCache was still waiting"
+    );
+
+    // Untouched Session B stays warm and renders while Session A is blocked.
+    let s_before_b = server.state();
+    let b_during = wire_load_probe(&b, 1, &server.url("/page?v=w1-b-during-a-clear"));
+    assert_probe_result(&b_during, "B during A clear");
+    assert_res_delta(
+        &delta(&s_before_b, &server.state(), &RES_PATHS),
+        0,
+        "B stays warm during overlapping A clear",
+    );
+    let t_render = Instant::now();
+    let (meta, blob) = b.render(1);
+    let render_ms = t_render.elapsed().as_millis();
+    assert_png(&blob.data);
+    assert!(
+        meta["width"].as_u64().unwrap_or(0) > 0,
+        "B render returned no frame size: {meta}"
+    );
+    assert!(
+        render_ms < 10_000,
+        "B render starved while A clear waited on a pending load: {render_ms} ms"
+    );
+
+    assert!(
+        clear_rx.try_recv().is_err(),
+        "view.clearCache completed before the held load was released"
+    );
+    assert!(
+        follow_rx.try_recv().is_err(),
+        "follow-up navigation completed before the held load was released"
+    );
+
+    let s_pre_release = server.state();
+    server.release_slow();
+    let slow_res = slow_handle.join().expect("slow load thread");
+    assert!(slow_res.is_ok(), "pending slow load failed: {slow_res:?}");
+    let clear_res = clear_handle.join().expect("clear thread");
+    assert_eq!(
+        clear_res.expect("clearCache result"),
+        json!({"view": 1, "includeDiskFiles": false, "cleared": true})
+    );
+    clear_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("clear completion signal");
+    let follow_res = follow_handle.join().expect("follow-up thread");
+    assert!(follow_res.is_ok(), "follow-up load failed: {follow_res:?}");
+    follow_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("follow-up completion signal");
+
+    let follow_probe = wire_wait_probe_done(&a, 1, "follow-up after clear");
+    assert_probe_result(&follow_probe, "follow-up after clear");
+    // The follow-up load ran after the clear completed, so it fetched cold.
+    assert_res_delta(
+        &delta(&s_pre_release, &server.state(), &RES_PATHS),
+        1,
+        "follow-up load is cold after serialized clear",
+    );
+
+    let s_after_follow = server.state();
+    let a_warm = wire_load_probe(&a, 1, &server.url("/page?v=w1-a-after-serial-warm"));
+    assert_probe_result(&a_warm, "A warm after serialized clear");
+    assert_res_delta(
+        &delta(&s_after_follow, &server.state(), &RES_PATHS),
+        0,
+        "A warm after cold follow-up",
+    );
+    let s_b_after = server.state();
+    let b_after = wire_load_probe(&b, 1, &server.url("/page?v=w1-b-after-a-serial"));
+    assert_probe_result(&b_after, "B after A serialized clear");
+    assert_res_delta(
+        &delta(&s_b_after, &server.state(), &RES_PATHS),
+        0,
+        "B still warm after A serialized clear",
+    );
+
+    a.close();
+    b.close();
+    env.finish(vec![]);
+    drop(server);
+}
+
+#[test]
+fn view_clear_cache_rejects_foreign_targets_closed_context_and_engine_errors() {
+    if !require_w1_engine(
+        "view_clear_cache_rejects_foreign_targets_closed_context_and_engine_errors",
+    ) {
+        return;
+    }
+    let root = scratch("w1-neg");
+    let http = TestServer::start();
+    let cache = EngineCache::default_cache();
+    let mut cfg = BrokerConfig::new(EngineCache::new(cache.root()));
+    cfg.run_root = root.join("run");
+    cfg.idle_shutdown = Duration::from_secs(120);
+    let broker = Broker::new(cfg);
+    let vp = Viewport::new(VIEW_WIDTH, VIEW_HEIGHT, VIEW_DENSITY).expect("viewport");
+
+    let sa = broker.open_session("w1-neg-a").expect("open sa");
+    let sb = broker.open_session("w1-neg-b").expect("open sb");
+    let a1 = broker.create_view(&sa, 1, vp).expect("create a1");
+    let _a2 = broker.create_view(&sa, 2, vp).expect("create a2");
+    let b1 = broker.create_view(&sb, 1, vp).expect("create b1");
+
+    // Warm both contexts directly through CDP (this direct broker test has no
+    // server event pump).
+    direct_load_probe(&a1, &http.url("/page?v=w1-neg-a-cold"));
+    let warm_a = http.state();
+    direct_load_probe(&a1, &http.url("/page?v=w1-neg-a-warm"));
+    assert_res_delta(&delta(&warm_a, &http.state(), &RES_PATHS), 0, "direct A warm");
+    direct_load_probe(&b1, &http.url("/page?v=w1-neg-b-cold"));
+    let warm_b = http.state();
+    direct_load_probe(&b1, &http.url("/page?v=w1-neg-b-warm"));
+    assert_res_delta(&delta(&warm_b, &http.state(), &RES_PATHS), 0, "direct B warm");
+
+    // 1. A view from another Session's BrowserContext inserted into Session A.
+    let foreign_view = broker
+        .create_view(&sb, 20, vp)
+        .expect("create foreign view in Session B");
+    let removed = sb.remove(20).expect("foreign view in B map");
+    assert!(Arc::ptr_eq(&removed, &foreign_view));
+    drop(removed);
+    sa.insert(Arc::clone(&foreign_view))
+        .expect("insert foreign view into A map");
+    let err = broker
+        .clear_cache(&sa, 20, false)
+        .expect_err("foreign recorded-context view must be rejected");
+    assert_eq!(err.code(), "NO_VIEW", "{err}");
+    assert!(
+        err.to_string()
+            .contains("is not in this session's browser context"),
+        "{err}"
+    );
+    let s1 = http.state();
+    direct_load_probe(&a1, &http.url("/page?v=w1-neg-a-still-warm"));
+    assert_res_delta(
+        &delta(&s1, &http.state(), &RES_PATHS),
+        0,
+        "A cache preserved after foreign view rejection",
+    );
+
+    // 2. A live target created in Session B adopted into Session A: the recorded
+    // context matches A, but the live target's browserContextId does not.
+    let browser = broker.browser().expect("browser");
+    let created = browser
+        .cdp
+        .call(
+            "Target.createTarget",
+            json!({"url": "about:blank", "browserContextId": sb.context_id}),
+            None,
+            CALL_TIMEOUT,
+        )
+        .expect("create target in Session B context");
+    let foreign_target_id = created["targetId"]
+        .as_str()
+        .expect("Target.createTarget targetId")
+        .to_string();
+    sa.popups.lock().expect("popups").insert(
+        foreign_target_id.clone(),
+        PopupState {
+            session: String::new(),
+            opener: a1.target_id.clone(),
+            url: "about:blank".to_string(),
+            settings: None,
+            preinitialized: false,
+        },
+    );
+    let (adopted, deferred) = broker
+        .create_view_from_target(&sa, 21, vp, &foreign_target_id)
+        .expect("adopt foreign target");
+    assert!(!deferred);
+    assert_eq!(adopted.context_id, sa.context_id);
+    assert_eq!(adopted.target_id, foreign_target_id);
+    let err = broker
+        .clear_cache(&sa, 21, false)
+        .expect_err("foreign live target must be rejected");
+    assert_eq!(err.code(), "NO_VIEW", "{err}");
+    assert!(
+        err.to_string()
+            .contains("target is not in this session's browser context"),
+        "{err}"
+    );
+    let s2 = http.state();
+    direct_load_probe(&a1, &http.url("/page?v=w1-neg-a-still-warm-2"));
+    assert_res_delta(
+        &delta(&s2, &http.state(), &RES_PATHS),
+        0,
+        "A cache preserved after foreign target rejection",
+    );
+    let sb_state = http.state();
+    direct_load_probe(&b1, &http.url("/page?v=w1-neg-b-still-warm"));
+    assert_res_delta(
+        &delta(&sb_state, &http.state(), &RES_PATHS),
+        0,
+        "B cache preserved after foreign target rejection",
+    );
+
+    // 3. Closed view.
+    let closed_view = broker.create_view(&sa, 30, vp).expect("create closed view");
+    closed_view.close();
+    let err = broker
+        .clear_cache(&sa, 30, false)
+        .expect_err("closed view must be rejected");
+    assert_eq!(err.code(), "NO_VIEW", "{err}");
+    assert!(err.to_string().contains("closed"), "{err}");
+
+    // 4. Destroyed and unknown views.
+    let destroyed = broker
+        .create_view(&sa, 31, vp)
+        .expect("create destroyed view");
+    broker.destroy_view(&sa, 31).expect("destroy view 31");
+    drop(destroyed);
+    for id in [31, 99] {
+        let err = broker
+            .clear_cache(&sa, id, false)
+            .expect_err("destroyed/unknown view must be rejected");
+        assert_eq!(err.code(), "NO_VIEW", "{err}");
+    }
+
+    // 5. Closed view/context through close_session, and a disposed BrowserContext
+    // whose target is gone.
+    broker.close_session("w1-neg-b");
+    let err = broker
+        .clear_cache(&sb, 1, false)
+        .expect_err("closed Session view must be rejected");
+    assert_eq!(err.code(), "NO_VIEW", "{err}");
+    assert!(
+        err.to_string().contains("closed") || err.to_string().contains("previous engine"),
+        "{err}"
+    );
+
+    let sc = broker.open_session("w1-neg-c").expect("open sc");
+    let c1 = broker.create_view(&sc, 1, vp).expect("create c1");
+    let browser = broker.browser().expect("browser");
+    browser
+        .dispose_context(&sc.context_id)
+        .expect("dispose Session C BrowserContext");
+    let err = broker
+        .clear_cache(&sc, 1, false)
+        .expect_err("target in disposed context must be rejected");
+    assert_eq!(err.code(), "NO_VIEW", "{err}");
+    assert!(
+        err.to_string().contains("target is gone")
+            || err.to_string().to_ascii_lowercase().contains("no target"),
+        "{err}"
+    );
+
+    // 6. Real engine rejection: the CDP call fails on a bogus session and is
+    // propagated as an error, never a fabricated `cleared: true`.
+    let mut engine_view = broker
+        .create_view(&sa, 40, vp)
+        .expect("create engine-rejection view");
+    let removed = sa.remove(40).expect("view 40 in A map");
+    drop(removed);
+    {
+        let inner = Arc::get_mut(&mut engine_view).expect("unique view for engine rejection");
+        inner.cdp_session = "w1-bogus-cdp-session".to_string();
+    }
+    sa.insert(Arc::clone(&engine_view))
+        .expect("reinsert view 40");
+    drop(engine_view);
+    let err = broker
+        .clear_cache(&sa, 40, false)
+        .expect_err("engine rejection must not succeed");
+    assert_eq!(err.code(), "INTERNAL", "{err}");
+    let text = err.to_string();
+    assert!(
+        text.to_ascii_lowercase()
+            .contains("session with given id not found"),
+        "{err}"
+    );
+    let s3 = http.state();
+    direct_load_probe(&a1, &http.url("/page?v=w1-neg-a-after-engine-rejection"));
+    assert_res_delta(
+        &delta(&s3, &http.state(), &RES_PATHS),
+        0,
+        "A cache preserved after engine rejection",
+    );
+
+    drop(c1);
+    let _ = broker.destroy_view(&sa, 20);
+    let _ = broker.destroy_view(&sa, 21);
+    let _ = broker.destroy_view(&sa, 40);
+    let _ = broker.destroy_view(&sc, 1);
+    broker.shutdown();
+    drop(broker);
+    drop(http);
     let _ = std::fs::remove_dir_all(&root);
 }
