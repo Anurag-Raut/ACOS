@@ -15,11 +15,18 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.UserManager;
+import android.os.storage.StorageManager;
+import android.os.storage.StorageVolume;
 import android.util.Log;
 import android.widget.TextView;
 
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -33,6 +40,8 @@ public class MainActivity extends Activity {
             "dev.acos.fixtures.compatcalls.SHARED_PREFS_MAIN_HANDLER";
     private static final String ACTION_AUDIO_RECORD_MIN_BUFFER =
             "dev.acos.fixtures.compatcalls.AUDIO_RECORD_MIN_BUFFER";
+    private static final String ACTION_STORAGE_PROBE =
+            "dev.acos.fixtures.compatcalls.STORAGE_PROBE";
     private SharedPreferences.OnSharedPreferenceChangeListener mPrefsListener;
     private int mSecondTaskResumes;
     private int mSecondTaskDraws;
@@ -49,6 +58,11 @@ public class MainActivity extends Activity {
         if (getIntent() != null
                 && ACTION_AUDIO_RECORD_MIN_BUFFER.equals(getIntent().getAction())) {
             checkAudioRecordMinBuffer((TextView) findViewById(R.id.tasks_report));
+            return;
+        }
+        if (getIntent() != null
+                && ACTION_STORAGE_PROBE.equals(getIntent().getAction())) {
+            runStorageProbe((TextView) findViewById(R.id.tasks_report));
             return;
         }
         if (getIntent() != null
@@ -102,6 +116,126 @@ public class MainActivity extends Activity {
             String report = "audiorecord FAIL " + t;
             Log.e(TAG, report, t);
             out.setText(report);
+        }
+    }
+
+    private void runStorageProbe(TextView out) {
+        StringBuilder summary = new StringBuilder();
+        try {
+            StorageManager sm = (StorageManager) getSystemService(Context.STORAGE_SERVICE);
+            List<StorageVolume> volumes = sm.getStorageVolumes();
+            StorageVolume primary = sm.getPrimaryStorageVolume();
+            File volumeDir = primary == null ? null : primary.getDirectory();
+            String report = "storage volume count=" + volumes.size()
+                    + " state=" + (primary == null ? "null" : primary.getState())
+                    + " path=" + (volumeDir == null ? "null" : volumeDir.getAbsolutePath())
+                    + " primary=" + (primary != null && primary.isPrimary())
+                    + " emulated=" + (primary != null && primary.isEmulated());
+            Log.i(TAG, report);
+            summary.append(report);
+        } catch (Throwable t) {
+            String report = "storage volume FAIL " + t;
+            Log.e(TAG, report, t);
+            summary.append(report);
+        }
+
+        try {
+            File extDir = getExternalFilesDir(null);
+            String report = "storage ext_dir="
+                    + (extDir == null ? "null" : extDir.getAbsolutePath())
+                    + " exists=" + (extDir != null && extDir.exists())
+                    + " can_write=" + (extDir != null && extDir.canWrite());
+            Log.i(TAG, report);
+            summary.append(" | ").append(report);
+
+            File logsDir = extDir == null ? null : new File(extDir, "logs");
+            boolean mkdirs = logsDir != null && logsDir.mkdirs();
+            report = "storage mkdirs=" + mkdirs
+                    + " path=" + (logsDir == null ? "null" : logsDir.getAbsolutePath());
+            Log.i(TAG, report);
+            summary.append(" | ").append(report);
+
+            if (logsDir == null) {
+                report = "storage ext_write FAIL no external files dir";
+                Log.e(TAG, report);
+            } else {
+                File latest = new File(logsDir, "latest.log");
+                byte[] payload = "external-control".getBytes(StandardCharsets.UTF_8);
+                try {
+                    try (FileOutputStream stream = new FileOutputStream(latest)) {
+                        stream.write(payload);
+                    }
+                    byte[] readBack = readAll(latest);
+                    boolean ok = java.util.Arrays.equals(payload, readBack);
+                    report = "storage ext_write " + (ok ? "ok" : "FAIL read_mismatch")
+                            + " path=" + latest.getAbsolutePath()
+                            + " bytes=" + readBack.length
+                            + " read_ok=" + ok;
+                    if (ok) {
+                        Log.i(TAG, report);
+                    } else {
+                        Log.e(TAG, report);
+                    }
+                } catch (Throwable t) {
+                    report = "storage ext_write FAIL " + t;
+                    Log.e(TAG, report);
+                }
+            }
+            summary.append(" | ").append(report);
+        } catch (Throwable t) {
+            String report = "storage ext_dir FAIL " + t;
+            Log.e(TAG, report);
+            summary.append(" | ").append(report);
+        }
+
+        try {
+            File internalDir = new File(getFilesDir(), "logs");
+            boolean mkdirs = internalDir.mkdirs() || internalDir.isDirectory();
+            File latest = new File(internalDir, "latest.log");
+            byte[] payload = "internal-control".getBytes(StandardCharsets.UTF_8);
+            byte[] readBack;
+            try (FileOutputStream stream = new FileOutputStream(latest)) {
+                stream.write(payload);
+            }
+            readBack = readAll(latest);
+            boolean ok = java.util.Arrays.equals(payload, readBack);
+            String report = "storage internal " + (ok ? "ok" : "FAIL read_mismatch")
+                    + " mkdirs=" + mkdirs
+                    + " path=" + latest.getAbsolutePath()
+                    + " bytes=" + readBack.length
+                    + " read_ok=" + ok;
+            if (ok) {
+                Log.i(TAG, report);
+            } else {
+                Log.e(TAG, report);
+            }
+            summary.append(" | ").append(report);
+        } catch (Throwable t) {
+            String report = "storage internal FAIL " + t;
+            Log.e(TAG, report);
+            summary.append(" | ").append(report);
+        }
+
+        out.setText(summary.toString());
+    }
+
+    private static byte[] readAll(File file) throws IOException {
+        try (FileInputStream stream = new FileInputStream(file)) {
+            byte[] data = new byte[(int) file.length()];
+            int offset = 0;
+            while (offset < data.length) {
+                int read = stream.read(data, offset, data.length - offset);
+                if (read < 0) {
+                    break;
+                }
+                offset += read;
+            }
+            if (offset == data.length) {
+                return data;
+            }
+            byte[] partial = new byte[offset];
+            System.arraycopy(data, 0, partial, 0, offset);
+            return partial;
         }
     }
 
