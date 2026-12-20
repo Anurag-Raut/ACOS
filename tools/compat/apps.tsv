@@ -1,11 +1,51 @@
-name	framework	url	sha256
-RefApp dev-f52df4f (control)	React Native	.cache/refapp/refapp-dev-f52df4f-x86_64-debug.apk	649bbc2a10ef9bf5fc94aa14e059f0f1ff067ec35a72bc37ee48e34e20b71d4b
-Jerboa 0.0.88	Jetpack Compose	https://f-droid.org/repo/com.jerboa_88.apk	70c18bd6cc9eafdfbdad3973cb3f728eadaead5548318002c13929c58aaa5824
-Joplin 3.7.14	React Native	https://f-droid.org/repo/net.cozic.joplin_2097823.apk	e5139520d9d7d735389f2c85fc0f527ac2b9f2c7e9abfa59a66b1021cccb8e1f
-Breezy Weather 6.2.2	Jetpack Compose	https://f-droid.org/repo/org.breezyweather_60202.apk	1369d817d426498715f8ccb6750baff19dadd78e85f707088e9bca43977570c0
-Material Files 1.7.5	Classic XML/Kotlin	https://f-droid.org/repo/me.zhanghai.android.files_40.apk	2fe900bf43d725b655008d438f5ca46d0da0f301e3784403b5b96c3fc2df6e8a
-Tusky 33.1	Classic XML/Kotlin	https://f-droid.org/repo/com.keylesspalace.tusky_145.apk	8154cabe67374f2e1f477fc4de8a44bbefe3cafdfa1b05495a6a9f762c6efd7d
-Fossify Gallery 1.14.3	Classic XML/Kotlin (Glide)	https://f-droid.org/repo/org.fossify.gallery_50.apk	2d330eda61579d2ae499bc2accab6e4d6bb77de96d2877ff90e481fac96e1b76
-NewPipe 0.29.3	Classic XML/Kotlin	https://f-droid.org/repo/org.schabi.newpipe_1017.apk	576228432fd261ab3d34b30ea9d5a23b3d53022e18c98f5b5e2e18b885988f05
-Aves 1.15.14	Flutter	https://f-droid.org/repo/deckers.thibault.aves.libre_18804.apk	033b632b0a8fe024f36fd099681a1cce9ae05131b9d3c6f1a04bd058ef933b3d
-FluffyChat 2.11.6	Flutter	https://f-droid.org/repo/chat.fluffy.fluffychat_3580.apk	d784396550127c1acaf7813aacc2b96f15cd7af5fbb4d7edc2f709da5e669b3d
+name	framework	url	sha256	license
+RefApp dev-f52df4f (control)	React Native	.cache/refapp/refapp-dev-f52df4f-x86_64-debug.apk	649bbc2a10ef9bf5fc94aa14e059f0f1ff067ec35a72bc37ee48e34e20b71d4b	private
+Jerboa 0.0.88	Jetpack Compose	https://f-droid.org/repo/com.jerboa_88.apk	70c18bd6cc9eafdfbdad3973cb3f728eadaead5548318002c13929c58aaa5824	AGPL-3.0-only
+Joplin 3.7.14	React Native	https://f-droid.org/repo/net.cozic.joplin_2097823.apk	e5139520d9d7d735389f2c85fc0f527ac2b9f2c7e9abfa59a66b1021cccb8e1f	MIT
+Breezy Weather 6.2.2	Jetpack Compose	https://f-droid.org/repo/org.breezyweather_60202.apk	1369d817d426498715f8ccb6750baff19dadd78e85f707088e9bca43977570c0	LGPL-3.0-only
+Material Files 1.7.5	Classic XML/Kotlin	https://f-droid.org/repo/me.zhanghai.android.files_40.apk	2fe900bf43d725b655008d438f5ca46d0da0f301e3784403b5b96c3fc2df6e8a	GPL-3.0-or-later
+Tusky 33.1	Classic XML/Kotlin	https://f-droid.org/repo/com.keylesspalace.tusky_145.apk	8154cabe67374f2e1f477fc4de8a44bbefe3cafdfa1b05495a6a9f762c6efd7d	GPL-3.0-only
+Fossify Gallery 1.14.3	Classic XML/Kotlin (Glide)	https://f-droid.org/repo/org.fossify.gallery_50.apk	2d330eda61579d2ae499bc2accab6e4d6bb77de96d2877ff90e481fac96e1b76	GPL-3.0-only
+NewPipe 0.29.3	Classic XML/Kotlin	https://f-droid.org/repo/org.schabi.newpipe_1017.apk	576228432fd261ab3d34b30ea9d5a23b3d53022e18c98f5b5e2e18b885988f05	GPL-3.0-or-later
+Aves 1.15.14	Flutter	https://f-droid.org/repo/deckers.thibault.aves.libre_18804.apk	033b632b0a8fe024f36fd099681a1cce9ae05131b9d3c6f1a04bd058ef933b3d	BSD-3-Clause
+FluffyChat 2.11.6	Flutter	https://f-droid.org/repo/chat.fluffy.fluffychat_3580.apk	d784396550127c1acaf7813aacc2b96f15cd7af5fbb4d7edc2f709da5e669b3d	AGPL-3.0-only
+ReadYou 0.16.2	Jetpack Compose	https://f-droid.org/repo/me.ash.reader_47.apk	78b1b8b9b6f6d18baaba31427895f1f10e9ca6cc1e01b3ceeb96df26e8fca075	GPL-3.0-only
+Unitto Titanium yellow	Jetpack Compose	https://f-droid.org/repo/com.sadellie.unitto_76.apk	84867d992141704758dd24f6a89e1b9642aa4655c82ada5613ed562426fa936c	GPL-3.0-only
+Feeder 2.25.0	Jetpack Compose + Room	https://f-droid.org/repo/com.nononsenseapps.feeder_4191.apk	6f52c11138b230d81ccaf2a73ffa1d8fcf036e6be90be8622dfa3ae2d8aee2f8	GPL-3.0-only
+Element X 26.12.0	Jetpack Compose + native	https://f-droid.org/repo/io.element.android.x_202612004.apk	e5108e9a64f5746eedab1192f24258daf02cf812c43982bad06c768221babdae	AGPL-3.0-or-later
+NextPlayer 0.21.0	Jetpack Compose + Media3	https://f-droid.org/repo/dev.anilbeesetti.nextplayer_78.apk	144f4203c3911bd3638af812f864daa948151af636ceb7cc94b13c38615e89cc	GPL-3.0-only
+Plain 3.3.25	Jetpack Compose + Ktor + native	https://f-droid.org/repo/com.ismartcoding.plain_700.apk	3513c4e45d84a497356661ae22fe36e4d6c1298315f7f0cdee60ef49d85cfc8f	AGPL-3.0-only
+FeedFlow 1.22.0	Kotlin Multiplatform (Compose)	https://f-droid.org/repo/com.prof18.feedflow_6244.apk	63b1efea83e8e6d9e95a36a3789a3992b43090ab1e7f39124eeeaef0a8e178e2	Apache-2.0
+F-Droid 2.0.3	Classic XML/Kotlin	https://f-droid.org/repo/org.fdroid.fdroid_2000053.apk	dac55a0d17b1edf7e7286b48cfbd70c7c52fbb32a00af062c68830a437c47959	GPL-3.0-or-later
+K-9 Mail 26.0	Classic XML/Kotlin	https://f-droid.org/repo/com.fsck.k9_39048.apk	0844af8ad2d778b990d58626a9a43c61ed0c64b2f1fd1d73c835e5273ded00dc	Apache-2.0
+Vinyl Music Player 1.11.0	Classic XML/Kotlin + Media3	https://f-droid.org/repo/com.poupa.vinylmusicplayer_202.apk	e387f130f269d64334882bc71a4c8610124cf53f8312b91568b0a92cc073cae3	GPL-3.0-only
+Jellyfin 2.7.3	React Native	https://f-droid.org/repo/org.jellyfin.mobile_2070399.apk	f9f4b3ab46cc9434df811194c2d4351417f4db83a4c1a0facd0a662d69533f7f	GPL-2.0-or-later
+Tuta Calendar 375.261202.1	React Native + native crypto	https://f-droid.org/repo/de.tutao.calendar_397.apk	ef6a3018a334963a1808d06166e3a1fb0823faf4379ea1b917ae66bf7aaf9759	GPL-3.0-or-later
+Ente Auth 4.4.26	Flutter	https://f-droid.org/repo/io.ente.auth_1118.apk	b0d14c249d656371dba9456a9c88cccaba9c96802b1da67d6941ba12498469d9	AGPL-3.0-only
+Wikipedia r50622-r-2026-12-02	WebView-heavy	https://f-droid.org/repo/org.wikipedia_50622.apk	16741bce50de62cd50dee015d4ff1d48708aabd5233760d36b3601903e37212f	Apache-2.0
+AnkiDroid 2.25.3	WebView + native SQLite	https://f-droid.org/repo/com.ichi2.anki_225033004.apk	c7056f611c66fc91a8e290e18268a0d708e813704f51c66e4af1534d468f6790	AGPL-3.0-or-later
+VLC 3.7.2	Media (native)	https://f-droid.org/repo/org.videolan.vlc_13070208.apk	727693d59c4d678c046386812a103209a25423460c9d22e38e12460f12402ab6	GPL-3.0-only
+Organic Maps 2026.12.02-5-FDroid	Maps (native)	https://f-droid.org/repo/app.organicmaps_26120205.apk	87c274574c7428bd7e6c8b9fe5d47645f9b877a00621570146e0f692b1ec20e1	Apache-2.0
+Mastodon 2.13.8	Classic XML/Kotlin (GMS libs)	https://f-droid.org/repo/org.joinmastodon.android_199.apk	93871723fd37caa2fc563962e45659bc5cd012da556e0e6224ff63f94b0f9ce3	GPL-3.0-only
+Element Classic 1.6.62	Classic XML/Kotlin + WebView	https://f-droid.org/repo/im.vector.app_40106624.apk	6ce8ee6c3a5a76ab2928f3f3b6e3934c352a3fd6bf76b7ff3dc291c6cbd928de	AGPL-3.0-or-later
+Aegis Authenticator 3.4.3	Classic XML/Kotlin (encrypted prefs)	https://f-droid.org/repo/com.beemdevelopment.aegis_82.apk	0eecec45de0da3ff1358004b51e2960d9178551643a6ed44f6496ea9ec999c19	GPL-3.0-only
+KeePassDX 4.6.1	Classic XML/Kotlin	https://f-droid.org/repo/com.kunzisoft.keepass.libre_46100.apk	79987ea52d79cde920bc2effbae6d66dbae00a62bf0190d6075d9dacf5433250	GPL-3.0-or-later
+Nextcloud 35.1.1 RC1	Classic XML/Kotlin + WebView	https://f-droid.org/repo/com.nextcloud.client_350010151.apk	06c73219654b4705dc912e3c50a4654a26630c90831bd34946fe47b90399226a	GPL-2.0-only
+AntennaPod 3.13.0	Classic XML/Kotlin + Media3/Room	https://f-droid.org/repo/de.danoeh.antennapod_3130095.apk	61ebc5e7fba80c671e227363dd43b62ee0a1b572a5dcb66593877a9131765b95	GPL-3.0-only
+Fossify Music Player 1.8.6	Classic XML/Kotlin	https://f-droid.org/repo/org.fossify.musicplayer_19.apk	bdc2adc4e75399838eebda71b53906902ab7db2df8674d9f8700bb85b17c7b92	GPL-3.0-only
+Fossify Camera Beta 1.5.0	Camera (Kotlin)	https://f-droid.org/repo/org.fossify.camera_11.apk	116004fd8743f9e47bf25eb9c6049eb77d3f19d59506c3f47513f584c6138435	GPL-3.0-only
+Open Camera 1.57	Camera (Java)	https://f-droid.org/repo/net.sourceforge.opencamera_97.apk	4a9c6d8c98d536e8858bb15c15aa405124e4190a23fe641e6e53cbeb35a930d9	GPL-3.0-or-later
+StreetComplete 64.1	Maps (OSM, Kotlin)	https://f-droid.org/repo/de.westnordost.streetcomplete_6406.apk	806e96f7fa4f57fa4f413d37e52907262a79b626e7d48bb96231917066019bda	GPL-3.0-only
+Kiwix 4.0.1	WebView-heavy (native)	https://f-droid.org/repo/org.kiwix.kiwixmobile.standalone_7231955.apk	1492b07b7982608f3a702c88fa6b963e2a0293291ebd73c0ad6cee564fb0f200	GPL-3.0-only
+Gotify 2.10.1	Classic XML/Kotlin (Room)	https://f-droid.org/repo/com.github.gotify_36.apk	26d9e6b4175586024545e5a18f57ecb4cc5acb9bae9a643c07110fc183871e6e	MIT
+Nextcloud Notes 35.1.0 RC1	Classic XML/Kotlin (Room)	https://f-droid.org/repo/it.niedermann.owncloud.notes_350010051.apk	4546c6b684a6394d539d38d41c932ef869e071e269ce7f58f1b4284ddc48d385	GPL-3.0-or-later
+Money Manager Ex 5.5.15-release	Classic XML/Kotlin (Room)	https://f-droid.org/repo/com.money.manager.ex_2001.apk	c24a52e2114b5b51f84ee765c0809887f0045b2fa55d1efff4d990c0954c7d99	GPL-3.0-or-later
+WiFiAnalyzer 3.3.1	Classic XML/Kotlin	https://f-droid.org/repo/com.vrem.wifianalyzer_72.apk	282a06fcc5ce5d889799113a1c6edf5e408b0902acc542308ad21051a2a7cc2b	GPL-3.0-only
+Twire 2.12.3	Material + WebView + ExoPlayer	https://f-droid.org/repo/com.perflyst.twire_538.apk	6449d7a9760224e3410e7513a669cfe853e1b87fab76ca1d1baf8986909f04fe	GPL-3.0-only
+Jitsi Meet 26.5.0	React Native + WebRTC	https://f-droid.org/repo/org.jitsi.meet_26050004.apk	ca02ce307bd5ef1c2bd6aa1891039173e0eb5653f4303c43ef588b1c03458267	Apache-2.0
+Wire 4.36.0	Classic XML/Kotlin + native	https://f-droid.org/repo/com.wire_100243922.apk	213aec73871210e267b96fd287a9f30dee179805a5c23b9fe9b487d0afd9b085	GPL-3.0-or-later
+OpenTracks v4.29.0	Classic XML/Kotlin (Room + location)	https://f-droid.org/repo/de.dennisguse.opentracks_6766.apk	f63ed60e2a4f1b3d878671bfde2150ceaa89e484618b91390500e1a583694cc1	Apache-2.0
+Markor 2026.10.0	Classic XML/Kotlin	https://f-droid.org/repo/net.gsantner.markor_164.apk	c29412e02d03e4f0511746a1bcef48c6b73fc1f70c1024fbf04903b0b3f4c485	Apache-2.0
+KDE Connect 1.37.6	Classic XML/Kotlin	https://f-droid.org/repo/org.kde.kdeconnect_tp_13706.apk	a92205901130f86ca66aaad1d01efe410f2b866282125a560ae2ea224c05df54	GPL-3.0-only
+Aurora Store 4.8.5	Material (Kotlin)	https://f-droid.org/repo/com.aurora.store_77.apk	925f1ab362c0dab909df1329599fdcbe7b8f1191b07da4f5b270091416296c1d	GPL-3.0-or-later
+RunnerUp 2.11.0.1	Classic XML/Kotlin (osmdroid)	https://f-droid.org/repo/org.runnerup.free_23000372.apk	aea035d36c59cb7c88ad88a42f507054125cd18b97b06e5ce0b4b82ecf771824	GPL-3.0-only

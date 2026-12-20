@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 import importlib.util
+import io
+import json
 import struct
 import tempfile
 import unittest
 import zlib
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -1876,6 +1879,333 @@ class WebViewPixelHonestyTest(unittest.TestCase):
         shot_calls = [c for c in calls if "--screenshot" in c]
         self.assertTrue(shot_calls)
         self.assertEqual(Path(shot_calls[0][shot_calls[0].index("--screenshot") + 1]), stale)
+
+
+class CrashAttributionTest(unittest.TestCase):
+    def test_vinyl_warning_before_fatal_prefers_guest_crash_detail(self):
+        doc = {
+            "guest_exit": 1,
+            "outcome": "crash",
+            "logd_tail": [
+                "W/Resources: failed drawable\njava.lang.RuntimeException: warning only\n"
+                "\tat android.content.res.Resources.getDrawable(Resources.java:910)",
+                "E/AndroidRuntime: FATAL EXCEPTION: main\nProcess: com.poupa.vinylmusicplayer, PID: 2\n"
+                "java.lang.RuntimeException: Unable to create service",
+            ],
+            "guest_crash_detail": {
+                "outcome": "crash",
+                "code": "LOOPER_THREW",
+                "exception": "java.lang.RuntimeException",
+                "message": "java.lang.RuntimeException: Unable to create service",
+                "stack": ["android.app.ActivityThread.handleCreateService(ActivityThread.java:4600)"],
+                "causes": [{
+                    "class": "java.lang.IllegalArgumentException",
+                    "message": "bad request for android.media.IAudioService::trackPlayer: no parcelable codec",
+                    "stack": ["android.os.Parcel.createExceptionOrNull(Parcel.java:3061)"],
+                }],
+            },
+        }
+        ev = {}
+        mod.apply_exit_attribution(ev, doc, result="crash")
+        self.assertEqual(ev["attribution_source"], "guest_crash_detail")
+        self.assertEqual(ev["failure_class"], "java.lang.IllegalArgumentException")
+        self.assertEqual(ev["outer_failure_class"], "java.lang.RuntimeException")
+        self.assertEqual(ev["top_frame"], "android.os.Parcel.createExceptionOrNull(Parcel.java:3061)")
+        self.assertIn("no parcelable codec", ev["failure_message"])
+        self.assertEqual(ev["warning_count"], 1)
+        self.assertEqual(ev["warnings"][0]["class"], "java.lang.RuntimeException")
+        self.assertEqual(ev["warnings"][0]["top_frame"], "android.content.res.Resources.getDrawable(Resources.java:910)")
+
+    def test_jitsi_native_signal_6_and_symbol(self):
+        doc = {
+            "guest_exit": None,
+            "guest_signal": 6,
+            "outcome": "crash",
+            "native_crash": {
+                "signal": 6,
+                "signal_name": "SIGABRT",
+                "summary": 'SIGABRT (6) in thread 36 "pool-1-thread-1": /apex/com.android.runtime/lib64/bionic/libc.so',
+                "frames": [{
+                    "index": 0,
+                    "map": "/apex/com.android.runtime/lib64/bionic/libc.so",
+                    "pc": "00061610",
+                    "symbol": "BuildId: fa337969c798946280caa45e2d71a2e7",
+                }],
+            },
+            "logd_tail": [
+                "E/logdw: #00 pc 0000000000061610  /apex/com.android.runtime/lib64/bionic/libc.so "
+                "(abort+192) (BuildId: fa337969c798946280caa45e2d71a2e7)"
+            ],
+        }
+        ev = {}
+        mod.apply_exit_attribution(ev, doc, result="crash")
+        self.assertEqual(ev["attribution_source"], "native_crash")
+        self.assertEqual(ev["failure_class"], "SIGABRT")
+        self.assertEqual(ev["native_signal"], 6)
+        self.assertEqual(ev["native_signal_name"], "SIGABRT")
+        self.assertEqual(ev["native_symbol"], "abort+192")
+        self.assertEqual(ev["top_frame"], "/apex/com.android.runtime/lib64/bionic/libc.so (abort+192)")
+
+    def test_fdroid_acra_getmysessions_followed_by_exit_10(self):
+        doc = {
+            "guest_exit": 10,
+            "guest_signal": None,
+            "outcome": "crash",
+            "code": "GUEST_EXIT_AFTER_RESUME",
+            "guest_crash": None,
+            "guest_crash_detail": None,
+            "native_crash": None,
+            "logd_tail": [
+                "E/ACRA: ACRA caught a UnsupportedOperationException for org.fdroid.fdroid\n"
+                "java.lang.UnsupportedOperationException: unsupported Android API: android.content.pm.IPackageInstaller code 8 (code 8)\n"
+                "\tat android.os.Parcel.createExceptionOrNull(Parcel.java:3069)\n"
+                "\tat android.content.pm.IPackageInstaller$Stub$Proxy.getMySessions(IPackageInstaller.java:644)",
+                "E/o.f.r.RepoUpdateWorker: Error while running setForeground: java.lang.NullPointerException: null\n"
+                "\tat android.os.PowerExemptionManager.<init>(PowerExemptionManager.java:514)",
+                "I/: System.exit called, status: 10",
+            ],
+        }
+        ev = {}
+        mod.apply_exit_attribution(ev, doc, result="crash")
+        self.assertEqual(ev["attribution_source"], "fatal_log")
+        self.assertEqual(ev["failure_class"], "java.lang.UnsupportedOperationException")
+        self.assertIn("IPackageInstaller code 8", ev["failure_message"])
+        self.assertEqual(ev["top_frame"], "android.os.Parcel.createExceptionOrNull(Parcel.java:3069)")
+        self.assertEqual(ev["warning_count"], 1)
+        self.assertEqual(ev["warnings"][0]["class"], "java.lang.NullPointerException")
+
+    def test_nextcloud_warning_only_has_no_crash_attribution(self):
+        doc = {
+            "guest_exit": 0,
+            "guest_signal": None,
+            "outcome": "ok",
+            "error_logs": [
+                "E/WM-SystemJobScheduler: Unable to schedule {WorkSpec: 123}\n"
+                "java.lang.UnsupportedOperationException: no parcelable codec for android.app.job.JobInfo\n"
+                "\tat android.os.Parcel.createExceptionOrNull(Parcel.java:3069)",
+            ],
+        }
+        ev = {}
+        mod.apply_exit_attribution(ev, doc, result="degraded")
+        self.assertNotIn("attribution_source", ev)
+        self.assertNotIn("failure_class", ev)
+        self.assertNotIn("top_frame", ev)
+        self.assertEqual(ev["warning_count"], 1)
+        self.assertEqual(ev["warnings"][0]["class"], "java.lang.UnsupportedOperationException")
+
+    def test_unknown_abnormal_exit_is_preserved_without_guessing(self):
+        doc = {
+            "guest_exit": 42,
+            "outcome": "crash",
+            "logd_tail": [
+                "W/Something: caught\njava.lang.IllegalStateException: nonfatal\n"
+                "\tat pkg.Foo.bar(Foo.java:10)",
+            ],
+        }
+        ev = {}
+        mod.apply_exit_attribution(ev, doc, result="crash")
+        self.assertEqual(ev["attribution_source"], "unknown_exit")
+        self.assertNotIn("failure_class", ev)
+        self.assertNotIn("top_frame", ev)
+        self.assertEqual(ev["failure_message"], "guest exited with status 42")
+        self.assertEqual(ev["warning_count"], 1)
+
+    def test_record_envelope_does_not_guess_from_raw_logs(self):
+        ev = {}
+        envelope = {
+            "error": {
+                "code": "APP_CRASHED",
+                "class": "app_crash",
+                "message": "guest crashed",
+                "details": {
+                    "logd_tail": "W/Noise: java.lang.NullPointerException: ignored\n\tat pkg.Noise.x(Noise.java:1)",
+                },
+            }
+        }
+        mod.record_envelope(ev, envelope, "APP_CRASHED", "guest crashed")
+        self.assertEqual(ev["error_code"], "APP_CRASHED")
+        self.assertNotIn("failure_class", ev)
+        self.assertNotIn("top_frame", ev)
+
+        payload = json.dumps({
+            "outcome": "crash",
+            "code": "LOOPER_THREW",
+            "exception": "java.lang.IllegalStateException",
+            "message": "boom",
+            "stack": ["pkg.App.main(App.java:7)"],
+            "causes": [],
+        })
+        ev2 = {}
+        mod.record_envelope(ev2, {
+            "error": {"code": "APP_CRASHED", "details": {"reason": "ACOSLAUNCH " + payload}}
+        }, "APP_CRASHED", "guest crashed")
+        self.assertEqual(ev2["attribution_source"], "acoslaunch")
+        self.assertEqual(ev2["failure_class"], "java.lang.IllegalStateException")
+        self.assertEqual(ev2["top_frame"], "pkg.App.main(App.java:7)")
+
+    def test_reclassify_resolves_suffix_preserves_fields_and_matches_live(self):
+        exit_doc = {
+            "guest_exit": 1,
+            "outcome": "crash",
+            "cgroup": "peak=256MiB",
+            "guest_crash_detail": {
+                "exception": "java.lang.RuntimeException",
+                "message": "wrap",
+                "stack": ["pkg.Wrap.run(Wrap.java:1)"],
+                "causes": [{
+                    "class": "java.lang.IllegalArgumentException",
+                    "message": "root cause",
+                    "stack": ["pkg.Root.fail(Root.java:9)"],
+                }],
+            },
+            "logd_tail": [
+                "W/Noise: java.io.IOException: warn\n\tat pkg.Warn.x(Warn.java:2)",
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "evidence"
+            exit_file = root / "compat-run/132572/sessions/s_cli-abc/art-frames/session-exit.json"
+            exit_file.parent.mkdir(parents=True)
+            exit_file.write_text(json.dumps(exit_doc))
+
+            # Online classification via run_app
+            live_ev = {}
+            def fake_run_cli(acos, args, env, timeout):
+                if args[0] == "inspect":
+                    return 0, {"ok": True, "status": "pass", "result": {}}, "", False
+                if args[0] == "launch":
+                    return 1, {
+                        "ok": False,
+                        "status": "fail",
+                        "error": {
+                            "code": "APP_CRASHED",
+                            "class": "app_crash",
+                            "message": "crashed",
+                            "details": {"session_exit_path": str(exit_file)},
+                        },
+                    }, "", False
+                return 0, {"ok": True, "status": "pass", "result": {}}, "", False
+
+            with mock.patch.object(mod, "run_cli", side_effect=fake_run_cli):
+                result, code, _ = mod.run_app("acos", {"name": "demo"}, Path("x.apk"), {}, 30, set(), live_ev)
+            self.assertEqual((result, code), ("crash", "APP_CRASHED"))
+
+            # Offline --reclassify using an old hardcoded absolute prefix + stale wrong attribution
+            sweep_in = Path(tmp) / "sweep.json"
+            out_json = Path(tmp) / "out.json"
+            sweep_in.write_text(json.dumps({
+                "apps": [{
+                    "name": "demo",
+                    "sha256": "a" * 64,
+                    "result": "crash",
+                    "code": "APP_CRASHED",
+                    "cause": "original cause",
+                    "visual_finding": "kept-verbatim",
+                    "first_frame_ms": 1234,
+                    "launch_wall_ms": 5678,
+                    "peak_rss_mib": 256,
+                    "failure_class": "java.io.IOException",
+                    "top_frame": "pkg.Warn.x(Warn.java:2)",
+                    "session_exit_path": "/old/worktree/.cache/compat-run/132572/sessions/s_cli-abc/art-frames/session-exit.json",
+                }]
+            }))
+            rc = mod.main([
+                "--reclassify", str(sweep_in),
+                "--evidence-root", str(root),
+                "--json-out", str(out_json),
+            ])
+            self.assertEqual(rc, 0)
+            rec = json.loads(out_json.read_text())["apps"][0]
+            self.assertEqual(rec["result"], "crash")
+            self.assertEqual(rec["sha256"], "a" * 64)
+            self.assertEqual(rec["cause"], "original cause")
+            self.assertEqual(rec["visual_finding"], "kept-verbatim")
+            self.assertEqual(rec["first_frame_ms"], 1234)
+            self.assertEqual(rec["launch_wall_ms"], 5678)
+            for key in mod.ATTRIBUTION_KEYS:
+                self.assertEqual(rec.get(key), live_ev.get(key), "mismatch for %s" % key)
+
+    def test_reclassify_rejects_missing_files_and_duplicate_hashes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "ev"
+            root.mkdir()
+            sweep = Path(tmp) / "sweep.json"
+            out = Path(tmp) / "out.json"
+            sweep.write_text(json.dumps({
+                "apps": [{
+                    "name": "missing",
+                    "sha256": "b" * 64,
+                    "result": "crash",
+                    "session_exit_path": "/old/compat-run/132572/sessions/s_cli-nope/art-frames/session-exit.json",
+                }]
+            }))
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = mod.main(["--reclassify", str(sweep), "--evidence-root", str(root), "--json-out", str(out)])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("missing exit JSON", err.getvalue())
+
+            sweep.write_text(json.dumps({
+                "apps": [
+                    {"name": "one", "sha256": "c" * 64, "result": "works",
+                     "session_exit_path": "/old/compat-run/132572/sessions/s_1/art-frames/session-exit.json"},
+                    {"name": "two", "sha256": "c" * 64, "result": "works",
+                     "session_exit_path": "/old/compat-run/132572/sessions/s_2/art-frames/session-exit.json"},
+                ]
+            }))
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = mod.main(["--reclassify", str(sweep), "--evidence-root", str(root), "--json-out", str(out)])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("duplicate sha256", err.getvalue())
+
+    def test_missing_artifacts_and_sha_mismatch(self):
+        ev = {}
+        mod.collect_exit_evidence(ev, {"error": {"details": {}}}, "/nonexistent/artifacts", result="crash")
+        self.assertNotIn("failure_class", ev)
+        self.assertNotIn("attribution_source", ev)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            apk = Path(tmp) / "fake.apk"
+            apk.write_bytes(b"not the expected apk")
+            manifest = Path(tmp) / "apps.tsv"
+            manifest.write_text(
+                "name\tframework\turl\tsha256\tlicense\n"
+                "FakeApp\tClassic\t%s\t%s\tMIT\n" % (apk, "0" * 64)
+            )
+            out_json = Path(tmp) / "out.json"
+            with redirect_stdout(io.StringIO()):
+                rc = mod.main([
+                    "--acos", str(Path(tmp) / "no-acos"),
+                    "--manifest", str(manifest),
+                    "--json-out", str(out_json),
+                ])
+            self.assertEqual(rc, 0)
+            rec = json.loads(out_json.read_text())["apps"][0]
+            self.assertEqual(rec["result"], "unsupported")
+            self.assertEqual(rec["code"], "SHA256_MISMATCH")
+
+    def test_manifest_has_50_unique_hashes_and_10_controls(self):
+        entries = mod.read_manifest(Path(__file__).resolve().parent / "apps.tsv")
+        self.assertEqual(len(entries), 50)
+        hashes = [e["sha256"] for e in entries]
+        self.assertEqual(len(set(hashes)), 50)
+        controls = [e for e in entries if e["sha256"] in mod.ORIGINAL_CONTROL_SHA256S]
+        self.assertEqual(len(controls), 10)
+        private_rows = [e for e in entries if e.get("license") == "private"]
+        self.assertEqual(len(private_rows), 1)
+        self.assertEqual(private_rows[0]["sha256"],
+                         "649bbc2a10ef9bf5fc94aa14e059f0f1ff067ec35a72bc37ee48e34e20b71d4b")
+
+    def test_help_documents_flags(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as ctx:
+                mod.main(["--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        text = buf.getvalue()
+        for flag in ("--reclassify", "--evidence-root", "--json-out", "--controls"):
+            self.assertIn(flag, text)
 
 
 if __name__ == "__main__":
