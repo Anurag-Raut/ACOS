@@ -680,6 +680,10 @@ struct SecondaryGuest {
     child: std::process::Child,
     cgroup: crate::cgroup::RunCgroup,
     pid: i32,
+    /// U2: the secondary process's own stdin control pipe. The primary guest
+    /// keeps its `guest_stdin`; a secondary owns this writer and closes it when
+    /// the process is reaped, killed or shut down.
+    control: Option<GuestProbeChannel>,
     stdout_eof: Arc<std::sync::atomic::AtomicBool>,
     /// Guest stderr tail (a dead process's reason is evidence).
     stderr: Arc<std::sync::Mutex<TailBuffer>>,
@@ -734,6 +738,9 @@ struct SecondaryShared {
     /// Value to forward as `ACOS_ART_KEYSTORE` (from `security.keystore` module
     /// spec or legacy env fallback when the module spec omits it).
     keystore_env: Option<String>,
+    /// U2: the session identity bound to secondary probe samples and rotate
+    /// acknowledgements.
+    control_session: String,
     media_shim: Option<PathBuf>,
     media_session_props: Option<PathBuf>,
     app_data: PathBuf,
@@ -886,6 +893,8 @@ impl SecondaryShared {
         // delivery to it (and only to it).
         sb.env("ACOS_PROCESS_TAG", &spec.tag.to_string());
         sb.env("ACOS_PROCESS_NAME", &spec.package);
+        sb.env("ACOS_CONTROL_SESSION", &self.control_session);
+        sb.env("ACOS_CONTROL_GENERATION", &spec.instance.to_string());
         // CR1FIX2 #3: test-only seam, a splash-style fixture waits this long between
         // `super.onCreate()` and `finish()`. Unset in normal runs (no delay).
         if let Ok(v) = std::env::var("ACOS_TEST_FINISH_DELAY_MS") {
@@ -1039,12 +1048,15 @@ fn spawn_secondary(
                 });
             }
             c.process_group(0);
-            c.stdin(Stdio::null())
+            c.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
         },
     )?;
     let pid = child.id() as i32;
+    // U2: the secondary's stdin is its owned control channel. Keep the writer
+    // here; it is closed explicitly when this process exits or is killed.
+    let control = child.stdin.take().map(GuestProbeChannel::pipe);
     let stdout_eof = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // Both streams are drained for the process's whole life: a guest that
     // prints must never block on a full pipe, and its probe lines
@@ -1083,6 +1095,7 @@ fn spawn_secondary(
         child,
         cgroup,
         pid,
+        control,
         stdout_eof,
         stderr: stderr_sink,
         argv: vec![argv],
@@ -1321,6 +1334,7 @@ impl SecondaryPool {
                     guest.cgroup.kill();
                     let _ = guest.child.kill();
                     let _ = guest.child.wait();
+                    drop(guest.control.take());
                     self.atms
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -1343,6 +1357,7 @@ impl SecondaryPool {
                 guest.cgroup.kill();
                 let _ = guest.child.kill();
                 let _ = guest.child.wait();
+                drop(guest.control.take());
                 self.atms
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1597,6 +1612,7 @@ impl SecondaryPool {
             guest.cgroup.kill();
             let _ = guest.child.kill();
             let _ = guest.child.wait();
+            drop(guest.control.take());
             // MPROC7: the launcher killed it, so the launcher removes the
             // activity manager's `ProcessRecord` (the peer will also observe the
             // socket close, but the table must not depend on that).
@@ -1633,6 +1649,8 @@ impl SecondaryPool {
         for (tag, guest) in &mut self.guests {
             match guest.child.try_wait() {
                 Ok(Some(status)) => {
+                    // U2: an exited process cannot receive control commands.
+                    drop(guest.control.take());
                     let stderr = guest.stderr.lock().map(|b| b.to_text()).unwrap_or_default();
                     let deadline = Instant::now() + Duration::from_millis(500);
                     let guest_crash = loop {
@@ -1724,6 +1742,7 @@ impl SecondaryPool {
             guest.cgroup.kill();
             let _ = guest.child.kill();
             let _ = guest.child.wait();
+            drop(guest.control.take());
             eprintln!("acos-art: launch: secondary process tag={tag} stopped (session end)");
         }
     }
@@ -2927,6 +2946,12 @@ pub(crate) fn launch_session(
     let keystore_env = resolve_keystore_env(&module_specs, inherited_keystore.as_deref());
     let net_session_id =
         std::env::var(crate::spike_net::SESSION_ID_ENV).ok().filter(|id| !id.is_empty());
+    // U2: every guest of this session receives the same control session id.
+    // Without a published id, use a launcher-local fallback that still differs
+    // across sessions.
+    let control_session = net_session_id
+        .clone()
+        .unwrap_or_else(|| format!("launch-{}", std::process::id()));
     let net_join_token_file = net_session_id
         .as_ref()
         .map(|_| run.path().join("session/net-join.token"));
@@ -2957,6 +2982,7 @@ pub(crate) fn launch_session(
             .chain(extras.iter().map(|e| (e.staged.clone(), e.guest_path.clone())))
             .collect(),
         keystore_env: keystore_env.clone(),
+        control_session: control_session.clone(),
         media_shim: media_shim.clone(),
         media_session_props: media_session_props.clone(),
         app_data: app_data.clone(),
@@ -3111,6 +3137,8 @@ pub(crate) fn launch_session(
     // (`spawn <tag>`), never from this env.
     sb.env("ACOS_PROCESS_TAG", "0");
     sb.env("ACOS_PROCESS_NAME", &package);
+    sb.env("ACOS_CONTROL_SESSION", &control_session);
+    sb.env("ACOS_CONTROL_GENERATION", "0");
     sb.env("ACOSLAUNCH_RESUME_MS", &resume_ms.to_string());
     // LAUNCHEXTRAS: the host-built Intent bytes, unmarshalled by the guest's
     // first `LaunchActivityItem` (never rebuilt there from loose fields).
@@ -3487,8 +3515,9 @@ pub(crate) fn launch_session(
     // `top_process` Arc nothing ever writes. Every session then served the
     // primary process's sample, so a cross-process launch (`mproc3`) never saw
     // the second process's window and its log/probe lines looked absent.
-    let probe_state = Arc::new(std::sync::Mutex::new(ProbeState::for_session(
+    let probe_state = Arc::new(std::sync::Mutex::new(ProbeState::for_session_with_id(
         Arc::clone(&live.top_process),
+        control_session,
     )));
     // PERF4: the probe state uses the wake the peer thread already signals, so
     // one condvar covers both fact sources (a parsed guest sample and an applied
@@ -4310,7 +4339,7 @@ struct ClearTextOutcome {
     error: Option<String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct ProbeSample {
     seq: u64,
     tree: serde_json::Value,
@@ -4320,6 +4349,11 @@ struct ProbeSample {
     /// for a fast tree only when this is at least the generation that was
     /// current when the request started (P3b invalidation rule).
     generation: u64,
+    /// U2: guest-emitted process identity. `None` for legacy lines that did not
+    /// carry the fields.
+    session: Option<String>,
+    process_tag: Option<u32>,
+    process_generation: Option<u64>,
     /// P11 event mode: guest wall clock of the last draw and its ordinal. The
     /// host binds a settled sample to a draw at/after the gesture publish and
     /// requires the sample to stay on the same draw for one confirmation
@@ -4499,6 +4533,9 @@ struct GuestLaunchRecord {
 
 #[derive(Default)]
 struct ProbeState {
+    /// U2: this session's control identity. Empty in legacy unit fixtures that
+    /// only parse lines without identity fields.
+    session_id: String,
     latest: Option<ProbeSample>,
     /// MPROC5: one sample per app process tag. A session can run several
     /// guests, each printing its own probe lines with its own sequence counter,
@@ -4570,6 +4607,9 @@ struct ProbeState {
     wakes_sent: u64,
     wake_failures: u64,
     stale_samples: u64,
+    /// U2: guest samples rejected because their session, process tag or
+    /// process generation did not match the active process.
+    identity_rejects: u64,
     stall_pending_ms: Option<u64>,
     commit_text_results: std::collections::BTreeMap<u64, CommitTextOutcome>,
     next_commit_text_seq: u64,
@@ -4597,6 +4637,16 @@ impl ProbeState {
             top_process,
             ..Self::default()
         }
+    }
+
+    fn for_session_with_id(
+        top_process: Arc<std::sync::atomic::AtomicU32>,
+        session_id: String,
+    ) -> Self {
+        let mut state = Self::for_session(top_process);
+        state.session_id = session_id;
+        state.process_instances.insert(0, 0);
+        state
     }
 
     /// The tag this state treats as foreground.
@@ -4792,18 +4842,34 @@ fn guest_exit_reply(
     status: Option<std::process::ExitStatus>,
     extra: serde_json::Value,
 ) -> serde_json::Value {
+    guest_exit_reply_for(cmd, error, probe_state, 0, 0, None, status, extra)
+}
+
+/// U2: an exited process's structured failure reply. The crash record is
+/// matched to this process tag and instance; a secondary uses its own stdout
+/// EOF flag instead of the primary's.
+fn guest_exit_reply_for(
+    cmd: &str,
+    error: String,
+    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    tag: u32,
+    instance: u64,
+    stdout_eof: Option<&std::sync::atomic::AtomicBool>,
+    status: Option<std::process::ExitStatus>,
+    extra: serde_json::Value,
+) -> serde_json::Value {
     let deadline = Instant::now() + Duration::from_millis(500);
     let crash = loop {
         let state = probe_state.lock().unwrap_or_else(|e| e.into_inner());
         let crash = state
             .guest_launch
-            .get(&0)
-            .filter(|record| record.instance == 0)
+            .get(&tag)
+            .filter(|record| record.instance == instance)
             .map(|record| record.line.clone());
-        if crash.is_some()
-            || state.stdout_eof.load(std::sync::atomic::Ordering::Acquire)
-            || Instant::now() >= deadline
-        {
+        let eof = stdout_eof
+            .map(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+            .unwrap_or_else(|| state.stdout_eof.load(std::sync::atomic::Ordering::Acquire));
+        if crash.is_some() || eof || Instant::now() >= deadline {
             break crash;
         }
         drop(state);
@@ -5712,6 +5778,19 @@ fn drain_tee_lines<R: std::io::Read>(
                 let seq = value.get("seq").and_then(|v| v.as_u64());
                 let tree = value.get("tree");
                 if let (Some(seq), Some(tree)) = (seq, tree) {
+                    // U2: optional process identity carried by the guest line.
+                    // Legacy lines without these fields remain accepted; when
+                    // present they must match this session and active process.
+                    let session = value
+                        .get("session")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    let process_tag = value
+                        .get("process_tag")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as u32);
+                    let process_generation =
+                        value.get("generation").and_then(|v| v.as_u64());
                     // The root list (`windows`) belongs to the sample; carry it
                     // inside the tree so evidence and step replies can show the
                     // z-order without a second protocol field.
@@ -5849,6 +5928,22 @@ fn drain_tee_lines<R: std::io::Read>(
                         set_animations_state(on);
                     }
                     let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+                    // U2: bind the sample to this Session and active process
+                    // instance. A stale drain thread from a dead instance, a
+                    // mismatched session or a wrong process tag is dropped.
+                    let session_ok = match session.as_deref() {
+                        None => true,
+                        Some(s) => state.session_id.is_empty() || s == state.session_id,
+                    };
+                    let tag_ok = process_tag.is_none_or(|t| t == tag);
+                    let active_instance = state.process_instances.get(&tag).copied();
+                    let generation_ok = active_instance.is_none_or(|active| active == instance)
+                        && process_generation
+                            .is_none_or(|g| g == active_instance.unwrap_or(instance));
+                    if !(session_ok && tag_ok && generation_ok) {
+                        state.identity_rejects = state.identity_rejects.saturating_add(1);
+                        continue;
+                    }
                     // MPROC7: rebase a (re)spawned process's own counter so the
                     // session's probe sequence stays monotonic across a respawn.
                     let raw_seq = seq;
@@ -5892,6 +5987,9 @@ fn drain_tee_lines<R: std::io::Read>(
                             tree,
                             at_ms,
                             generation,
+                            session,
+                            process_tag,
+                            process_generation,
                             draw_ms,
                             draw_seq,
                             settled,
@@ -7737,7 +7835,7 @@ fn wait_for_event_settled(
     cgroup: &mut crate::cgroup::RunCgroup,
     live: &acos_services::registry::LiveHandles,
     probe_state: &Arc<std::sync::Mutex<ProbeState>>,
-    guest_stdin: &mut Option<GuestProbeChannel>,
+    ctx: &mut SettleContext<'_>,
     deadline: Instant,
     min_generation: u64,
     min_probe_seq: u64,
@@ -7779,10 +7877,6 @@ fn wait_for_event_settled(
     // away from that baseline may settle the step as `window_reshown` (see
     // [`WindowReshownGate`]). `None` keeps every other caller byte-identical.
     window_reshown: Option<WindowForest>,
-    mut spawner: Option<(
-        &Arc<std::sync::Mutex<std::collections::VecDeque<acos_services::ams::ProcessSpawnRequest>>>,
-        &mut SecondaryPool,
-    )>,
 ) -> SettleEnd {
     let confirm = Duration::from_millis(env_u64("ACOS_STRICT_SETTLE_CONFIRM_MS", 24));
     // Owner decision (2026-11-12): the pixel-unchanged guard is OFF by default.
@@ -7879,7 +7973,7 @@ fn wait_for_event_settled(
                 .unwrap_or_default()
         ),
     );
-    let entry_wake = request_guest_probe_reset(guest_stdin, probe_state);
+    let entry_wake = ctx.request_probe(live, probe_state, true);
     trace_host(
         probe_state,
         &format!(
@@ -7887,11 +7981,7 @@ fn wait_for_event_settled(
         ),
     );
     loop {
-        drain_pending_spawns(
-            spawner.as_mut().map(|(q, s)| (*q, &mut **s)),
-            probe_state,
-            &live.compositor,
-        );
+        ctx.drain_spawns(probe_state, &live.compositor);
         let (unsupported_seq, marker) = latest_unsupported(probe_state);
         if unsupported_seq > unsupported_baseline {
             return SettleEnd::Unsupported(marker.unwrap_or(serde_json::Value::Null));
@@ -8327,7 +8417,7 @@ fn wait_for_event_settled(
         if last_wake.elapsed() >= Duration::from_millis(wake_ms)
             && current_probe_seq == last_requested_seq
         {
-            let written = request_guest_probe(guest_stdin, probe_state);
+            let written = ctx.request_probe(live, probe_state, false);
             trace_host(
                 probe_state,
                 &format!(
@@ -8415,7 +8505,7 @@ fn wait_for_settled_observation(
     cgroup: &mut crate::cgroup::RunCgroup,
     live: &acos_services::registry::LiveHandles,
     probe_state: &Arc<std::sync::Mutex<ProbeState>>,
-    guest_stdin: &mut Option<GuestProbeChannel>,
+    ctx: &mut SettleContext<'_>,
     deadline: Instant,
     min_generation: u64,
     min_probe_seq: u64,
@@ -8441,10 +8531,6 @@ fn wait_for_settled_observation(
     window_removal: Option<(acos_parcel::BinderId, u64)>,
     // BACKSETTLE: see [`wait_for_event_settled`].
     window_reshown: Option<WindowForest>,
-    mut spawner: Option<(
-        &Arc<std::sync::Mutex<std::collections::VecDeque<acos_services::ams::ProcessSpawnRequest>>>,
-        &mut SecondaryPool,
-    )>,
 ) -> SettleEnd {
     if mode == SettleMode::Strict {
         return wait_for_event_settled(
@@ -8452,7 +8538,7 @@ fn wait_for_settled_observation(
             cgroup,
             live,
             probe_state,
-            guest_stdin,
+            ctx,
             deadline,
             min_generation,
             min_probe_seq,
@@ -8463,7 +8549,6 @@ fn wait_for_settled_observation(
             entry_fnv,
             window_removal,
             window_reshown,
-            spawner,
         );
     }
     // ---- fast (P1): first probe tree that differs from the pre-action baseline.
@@ -8485,11 +8570,7 @@ fn wait_for_settled_observation(
     let wake = settle_wake(probe_state);
     let mut seen = 0u64;
     loop {
-        drain_pending_spawns(
-            spawner.as_mut().map(|(q, s)| (*q, &mut **s)),
-            probe_state,
-            &live.compositor,
-        );
+        ctx.drain_spawns(probe_state, &live.compositor);
         // A structured guest marker is more informative than the generic
         // "no fresh frame" timeout, and it is the only honest result for an
         // Android API the launcher does not implement yet.
@@ -8525,7 +8606,7 @@ fn wait_for_settled_observation(
             && last_change.elapsed() >= quiet
             && last_wake.elapsed() >= Duration::from_millis(20)
         {
-            request_guest_probe(guest_stdin, probe_state);
+            ctx.request_probe(live, probe_state, false);
             last_wake = Instant::now();
         }
         // Fast mode binds the guest's own post-input tree sample. The baseline
@@ -9073,6 +9154,138 @@ impl std::io::Write for GuestProbeChannel {
     }
 }
 
+/// U2: one process's control identity for a rotate acknowledgement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RotateIdentity {
+    session: String,
+    tag: u32,
+    generation: u64,
+}
+
+/// The newest probe sample published by one process tag, if any.
+fn process_probe_sample(
+    state: &Arc<std::sync::Mutex<ProbeState>>,
+    tag: u32,
+) -> Option<ProbeSample> {
+    state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .by_process
+        .get(&tag)
+        .cloned()
+}
+
+/// U2: true only when a guest sample proves a rotate was applied by the
+/// intended active process instance after the request sequence.
+fn rotate_ack_sample(
+    sample: &ProbeSample,
+    identity: &RotateIdentity,
+    active_instance: Option<u64>,
+    after_seq: u64,
+) -> bool {
+    sample.seq > after_seq
+        && sample.session.as_deref() == Some(identity.session.as_str())
+        && sample.process_tag == Some(identity.tag)
+        && sample.process_generation == Some(identity.generation)
+        && active_instance == Some(identity.generation)
+}
+
+#[derive(Debug)]
+enum RotateWait {
+    Fresh(ProbeSample),
+    Exited(std::process::ExitStatus),
+    Timeout,
+}
+
+/// U2: wait for a fresh probe sample from the target process. A stale sample,
+/// another process's sample or an old instance's sample cannot satisfy the
+/// acknowledgement. Child exit is polled through `poll_exit`, so a secondary
+/// death is observed without holding a borrow on its control channel.
+fn wait_for_rotate_sample<F>(
+    state: &Arc<std::sync::Mutex<ProbeState>>,
+    identity: &RotateIdentity,
+    after_seq: u64,
+    deadline: Instant,
+    mut poll_exit: F,
+) -> RotateWait
+where
+    F: FnMut() -> Option<std::process::ExitStatus>,
+{
+    loop {
+        let candidate = {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let active = guard.process_instances.get(&identity.tag).copied();
+            guard
+                .by_process
+                .get(&identity.tag)
+                .cloned()
+                .filter(|sample| rotate_ack_sample(sample, identity, active, after_seq))
+        };
+        if let Some(sample) = candidate {
+            return RotateWait::Fresh(sample);
+        }
+        if let Some(status) = poll_exit() {
+            return RotateWait::Exited(status);
+        }
+        if Instant::now() >= deadline {
+            return RotateWait::Timeout;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RotateControlError {
+    MissingWriter,
+    Closed(String),
+    WriteFailed(String),
+}
+
+impl RotateControlError {
+    fn detail(&self) -> String {
+        match self {
+            Self::MissingWriter => "the target process has no owned control writer".to_string(),
+            Self::Closed(detail) => format!("the target control channel is closed: {detail}"),
+            Self::WriteFailed(detail) => format!("writing ROTATE to the target failed: {detail}"),
+        }
+    }
+}
+
+/// U2: write one `ROTATE` line to the selected process's owned control channel.
+/// A missing or closed writer is an error, never a silent drop.
+fn deliver_rotate_control(
+    writer: Option<&mut GuestProbeChannel>,
+    rotation: u8,
+    deadline: Instant,
+) -> std::result::Result<(), RotateControlError> {
+    let Some(writer) = writer else {
+        return Err(RotateControlError::MissingWriter);
+    };
+    let line = format!("ROTATE {rotation}\n");
+    match writer.write_line_until(line.as_bytes(), deadline) {
+        Ok(()) => Ok(()),
+        Err((_written, err)) if err.kind() == std::io::ErrorKind::BrokenPipe => {
+            Err(RotateControlError::Closed(err.to_string()))
+        }
+        Err((_written, err)) => Err(RotateControlError::WriteFailed(err.to_string())),
+    }
+}
+
+/// U2: apply the WMS change only after the control line reached the target.
+/// Missing or closed writers therefore leave WMS untouched.
+fn rotate_after_control<T, F>(
+    writer: Option<&mut GuestProbeChannel>,
+    rotation: u8,
+    deadline: Instant,
+    apply: F,
+) -> std::result::Result<T, RotateControlError>
+where
+    F: FnOnce() -> T,
+{
+    deliver_rotate_control(writer, rotation, deadline)?;
+    Ok(apply())
+}
+
 /// The FIFO name a zygote child opens for its demand-probe channel. Kept here
 /// so the guest source and this writer cannot drift (`ZygoteApp.z4ProbeStdin`).
 pub(crate) const GUEST_PROBE_FIFO: &str = "probe.fifo";
@@ -9106,14 +9319,11 @@ fn open_guest_probe_fifo(dir: &Path) -> Result<std::fs::File> {
 /// be written (a closed guest stdin, a dead reader) must not be silent — the
 /// caller traces it, and the demand-probe channel's health is part of the
 /// timeout evidence instead of a guess.
-fn write_guest_probe(
-    stdin: &mut Option<GuestProbeChannel>,
+fn write_guest_channel(
+    writer: &mut GuestProbeChannel,
     state: &Arc<std::sync::Mutex<ProbeState>>,
     line: &[u8],
 ) -> bool {
-    let Some(writer) = stdin.as_mut() else {
-        return true;
-    };
     let written = writer
         .write_line_until(line, Instant::now() + Duration::from_millis(100))
         .is_ok();
@@ -9125,6 +9335,83 @@ fn write_guest_probe(
     }
     drop(guard);
     written
+}
+
+fn write_guest_probe(
+    stdin: &mut Option<GuestProbeChannel>,
+    state: &Arc<std::sync::Mutex<ProbeState>>,
+    line: &[u8],
+) -> bool {
+    let Some(writer) = stdin.as_mut() else {
+        return true;
+    };
+    write_guest_channel(writer, state, line)
+}
+
+/// U2: the control channels an interactive settle may wake. The primary keeps
+/// `guest_stdin`; when ATMS publishes a secondary foreground tag, the demand
+/// probe must go to that process's owned control pipe, never the primary's.
+struct SettleContext<'a> {
+    guest_stdin: &'a mut Option<GuestProbeChannel>,
+    secondary: &'a mut SecondaryPool,
+    pending_spawns: Option<
+        &'a Arc<
+            std::sync::Mutex<std::collections::VecDeque<acos_services::ams::ProcessSpawnRequest>>,
+        >,
+    >,
+}
+
+impl SettleContext<'_> {
+    fn request_probe(
+        &mut self,
+        live: &acos_services::registry::LiveHandles,
+        probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+        reset: bool,
+    ) -> bool {
+        let line: &[u8] = if reset {
+            b"PROBE RESET\n"
+        } else {
+            b"PROBE\n"
+        };
+        let foreground = live
+            .top_process
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if foreground == 0 {
+            return write_guest_probe(self.guest_stdin, probe_state, line);
+        }
+        let Some(writer) = self
+            .secondary
+            .guests
+            .get_mut(&foreground)
+            .and_then(|guest| guest.control.as_mut())
+        else {
+            let mut state = probe_state.lock().unwrap_or_else(|e| e.into_inner());
+            state.wake_failures = state.wake_failures.saturating_add(1);
+            return false;
+        };
+        write_guest_channel(writer, probe_state, line)
+    }
+
+    fn drain_spawns(
+        &mut self,
+        probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+        compositor: &Arc<std::sync::Mutex<acos_services::surface_client::SurfaceState>>,
+    ) {
+        let Some(queue) = self.pending_spawns else {
+            return;
+        };
+        loop {
+            let next = queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front();
+            let Some(request) = next else {
+                break;
+            };
+            self.secondary
+                .spawn(&request, probe_state, Arc::clone(compositor));
+        }
+    }
 }
 
 fn request_guest_probe(
@@ -9542,7 +9829,7 @@ fn wait_for_fast_tree(
     cgroup: &mut crate::cgroup::RunCgroup,
     live: &acos_services::registry::LiveHandles,
     probe_state: &Arc<std::sync::Mutex<ProbeState>>,
-    guest_stdin: &mut Option<GuestProbeChannel>,
+    ctx: &mut SettleContext<'_>,
     deadline: Instant,
     min_probe_seq: u64,
 ) -> FastTreeEnd {
@@ -9579,7 +9866,7 @@ fn wait_for_fast_tree(
         }
         if !requested {
             requested = true;
-            request_guest_probe_reset(guest_stdin, probe_state);
+            ctx.request_probe(live, probe_state, true);
             trace_host(probe_state, "fast-tree requested an immediate guest probe");
         }
         if Instant::now() >= deadline {
@@ -10955,12 +11242,17 @@ fn interactive_serve(
                 let probe = if mode == SettleMode::Fast {
                     let deadline = Instant::now()
                         + request_settle_timeout(&request, Duration::from_millis(750));
+                    let mut ctx = SettleContext {
+                        guest_stdin: &mut guest_stdin,
+                        secondary,
+                        pending_spawns: Some(&pending_spawns),
+                    };
                     match wait_for_fast_tree(
                         child,
                         cgroup,
                         live,
                         probe_state,
-                        &mut guest_stdin,
+                        &mut ctx,
                         deadline,
                         min_probe_seq,
                     ) {
@@ -11013,12 +11305,17 @@ fn interactive_serve(
                     // Strict (default): bind the tree and the pixels to the same
                     // settled state. P12b: `settle_timeout_ms` bounds the wait;
                     // a timeout still returns the latest tree (settled:false).
+                    let mut ctx = SettleContext {
+                        guest_stdin: &mut guest_stdin,
+                        secondary,
+                        pending_spawns: Some(&pending_spawns),
+                    };
                     let settled = wait_for_settled_observation(
                         child,
                         cgroup,
                         live,
                         probe_state,
-                        &mut guest_stdin,
+                        &mut ctx,
                         Instant::now()
                             + request_settle_timeout(&request, Duration::from_millis(1500)),
                         0,
@@ -11035,7 +11332,6 @@ fn interactive_serve(
                         None,
                         None,
                         None,
-                        Some((&pending_spawns, secondary)),
                     );
                     match settled {
                         SettleEnd::Settled(settled) => {
@@ -12228,25 +12524,11 @@ fn interactive_serve(
                     evidence.push(reply);
                     continue;
                 };
-                // Secondary processes run with `Stdio::null()` and cannot
-                // receive `ROTATE` over the primary guest's stdin pipe. Refuse
-                // before mutating `WmsState` so display geometry stays
-                // consistent with the foreground process.
+                // U2: route ROTATE to the foreground process's own owned
+                // control channel. The host rotates WMS only after the line
+                // reached that channel, so a missing or closed writer leaves
+                // the display untouched.
                 let foreground = live.top_process.load(std::sync::atomic::Ordering::Relaxed);
-                if foreground != 0 {
-                    let reply = serde_json::json!({
-                        "ok": false,
-                        "cmd": cmd,
-                        "code": "UNSUPPORTED_ANDROID_API",
-                        "error": format!(
-                            "rotate targets foreground secondary process {foreground}; \
-                             rotation is not delivered to secondary processes"
-                        ),
-                    });
-                    protocol_write(&reply);
-                    evidence.push(reply);
-                    continue;
-                }
                 if live
                     .wms
                     .lock()
@@ -12264,61 +12546,100 @@ fn interactive_serve(
                     evidence.push(reply);
                     continue;
                 }
-                let Some(writer) = guest_stdin.as_mut() else {
-                    let reply = serde_json::json!({
-                        "ok": false,
-                        "cmd": cmd,
-                        "code": "NO_GUEST_CONTROL",
-                        "error": "the guest has no stdin control pipe for rotate",
-                    });
-                    protocol_write(&reply);
-                    evidence.push(reply);
-                    continue;
-                };
-                let display = live
-                    .wms
+                let session = probe_state
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .rotate(rotation as u8);
-                let before = latest_probe(probe_state).map(|p| p.seq).unwrap_or(0);
-                {
-                    use std::io::Write;
-                    let _ = writeln!(writer, "ROTATE {rotation}");
-                    let _ = writer.flush();
-                }
-                // The reply is bound to a *new* probe sample: the guest posts
-                // the rotation on its main looper and emits one sample at the
-                // new size, so a sample older than the request can never back
-                // the answer.
-                let deadline = Instant::now() + frame_wait;
-                let mut fresh = None;
-                let mut replied = false;
-                while Instant::now() < deadline {
-                    if let Some(sample) = latest_probe(probe_state) {
-                        if sample.seq > before {
-                            fresh = Some(sample);
-                            break;
-                        }
-                    }
-                    if let Ok(Some(status)) = child.try_wait() {
-                        let reply = guest_exit_reply(
-                            cmd,
-                            format!("the guest exited before it published a rotated probe: {status}"),
-                            probe_state,
-                            Some(status),
-                            serde_json::json!({}),
-                        );
+                    .unwrap_or_else(|e| e.into_inner())
+                    .session_id
+                    .clone();
+                let (generation, secondary_eof) = if foreground == 0 {
+                    (0u64, None)
+                } else {
+                    let Some(guest) = secondary.guests.get(&foreground) else {
+                        let reply = serde_json::json!({
+                            "ok": false, "cmd": cmd, "code": "NO_GUEST_CONTROL",
+                            "error": format!(
+                                "foreground process {foreground} has no running secondary guest for rotate"
+                            ),
+                            "session": session,
+                            "process_tag": foreground,
+                            "tree_process": foreground,
+                        });
                         protocol_write(&reply);
                         evidence.push(reply);
-                        replied = true;
-                        break;
+                        continue;
+                    };
+                    (guest.spec.instance, Some(Arc::clone(&guest.stdout_eof)))
+                };
+                let identity = RotateIdentity {
+                    session,
+                    tag: foreground,
+                    generation,
+                };
+                let before = process_probe_sample(probe_state, foreground)
+                    .map(|p| p.seq)
+                    .unwrap_or(0);
+                let write_deadline = Instant::now() + Duration::from_millis(500);
+                let writer = if foreground == 0 {
+                    guest_stdin.as_mut()
+                } else {
+                    secondary
+                        .guests
+                        .get_mut(&foreground)
+                        .and_then(|guest| guest.control.as_mut())
+                };
+                let display = match rotate_after_control(
+                    writer,
+                    rotation as u8,
+                    write_deadline,
+                    || {
+                        live.wms
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .rotate(rotation as u8)
+                    },
+                ) {
+                    Ok(display) => display,
+                    Err(error) => {
+                        let reply = serde_json::json!({
+                            "ok": false, "cmd": cmd, "code": "NO_GUEST_CONTROL",
+                            "error": format!(
+                                "rotate for foreground process {foreground} was refused before WMS changed: {}",
+                                error.detail()
+                            ),
+                            "session": identity.session,
+                            "process_tag": foreground,
+                            "tree_process": foreground,
+                            "generation": generation,
+                        });
+                        protocol_write(&reply);
+                        evidence.push(reply);
+                        continue;
                     }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                match fresh {
-                    Some(sample) => {
+                };
+                // The reply is bound to a *new* probe sample from the intended
+                // active process instance, never a stale sample or another
+                // process's sample.
+                let deadline = Instant::now() + frame_wait;
+                let wait = if foreground == 0 {
+                    wait_for_rotate_sample(probe_state, &identity, before, deadline, || {
+                        child.try_wait().ok().flatten()
+                    })
+                } else {
+                    wait_for_rotate_sample(probe_state, &identity, before, deadline, || {
+                        secondary
+                            .guests
+                            .get_mut(&foreground)
+                            .and_then(|guest| guest.child.try_wait().ok().flatten())
+                    })
+                };
+                match wait {
+                    RotateWait::Fresh(sample) => {
                         let reply = serde_json::json!({
                             "ok": true, "cmd": cmd,
+                            "session": identity.session,
+                            "process_tag": foreground,
+                            "tree_process": foreground,
+                            "generation": generation,
                             "rotation": rotation,
                             "width": display.frame.width(),
                             "height": display.frame.height(),
@@ -12329,18 +12650,44 @@ fn interactive_serve(
                         protocol_write(&reply);
                         evidence.push(reply);
                     }
-                    None => {
-                        // No fresh sample: the rotation did not reach the
-                        // guest (no reader, or the guest refused). Fail closed
-                        // with a structured error, never a pass.
-                        if !replied {
-                            let reply = serde_json::json!({
-                                "ok": false, "cmd": cmd, "code": "NO_FRESH_TREE",
-                                "error": "the guest published no probe sample at the rotated size",
-                            });
-                            protocol_write(&reply);
-                            evidence.push(reply);
-                        }
+                    RotateWait::Exited(status) => {
+                        let reply = guest_exit_reply_for(
+                            cmd,
+                            format!(
+                                "foreground process {foreground} exited before it published a rotated probe: {status}"
+                            ),
+                            probe_state,
+                            foreground,
+                            generation,
+                            secondary_eof.as_deref(),
+                            Some(status),
+                            serde_json::json!({
+                                "session": identity.session,
+                                "process_tag": foreground,
+                                "tree_process": foreground,
+                                "generation": generation,
+                                "rotation": rotation,
+                            }),
+                        );
+                        protocol_write(&reply);
+                        evidence.push(reply);
+                    }
+                    RotateWait::Timeout => {
+                        // No fresh sample for the intended instance: fail
+                        // closed with a structured error, never a pass.
+                        let reply = serde_json::json!({
+                            "ok": false, "cmd": cmd, "code": "NO_FRESH_TREE",
+                            "error": "the target process published no probe sample at the rotated size",
+                            "session": identity.session,
+                            "process_tag": foreground,
+                            "tree_process": foreground,
+                            "generation": generation,
+                            "rotation": rotation,
+                            "width": display.frame.width(),
+                            "height": display.frame.height(),
+                        });
+                        protocol_write(&reply);
+                        evidence.push(reply);
                     }
                 }
             }
@@ -13328,12 +13675,17 @@ fn interactive_serve(
                 // that already happened is not. Strict inputs only: `fast` is a
                 // navigation rule that never binds a frame.
                 let window_reshown = (mode == SettleMode::Strict).then(|| window_forest(live));
+                let mut ctx = SettleContext {
+                    guest_stdin: &mut guest_stdin,
+                    secondary,
+                    pending_spawns: Some(&pending_spawns),
+                };
                 let settled = wait_for_settled_observation(
                     child,
                     cgroup,
                     live,
                     probe_state,
-                    &mut guest_stdin,
+                    &mut ctx,
                     Instant::now() + settle_timeout,
                     g0,
                     p0,
@@ -13347,7 +13699,6 @@ fn interactive_serve(
                     (!is_home_key && injected.token.0 != 0)
                         .then_some((injected.token, removal_mark)),
                     window_reshown,
-                    Some((&pending_spawns, secondary)),
                 );
                 let (settled_probe, g1, p1, settle_timing) = match settled {
                     SettleEnd::Settled(settled) => (

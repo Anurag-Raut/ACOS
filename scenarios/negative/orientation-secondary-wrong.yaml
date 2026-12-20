@@ -1,0 +1,43 @@
+# NEGATIVE: the foreground secondary process really rotates, so an assertion
+# that reads the stale portrait dimensions after the landscape rotate must fail
+# with ASSERTION_FAILED.
+version: 1
+name: negative-orientation-secondary-wrong
+description: >-
+  Rotate the secondary process to landscape and assert its stale portrait
+  dimensions; the run must fail with ASSERTION_FAILED.
+app: fixtures/build/apps/proc-a.apk
+extra_apks:
+  - fixtures/build/apps/proc-b.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.proca/.ProcAActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: start_b, text: {exact: "Start B"}}
+      timeout_ms: 10000
+
+  - tap:
+      selector: {id: start_b}
+
+  - wait_for:
+      selector:
+        id: geometry
+        text: {regex: '^geometry pid=[1-9][0-9]* same_pid=true w=411 h=842 pxw=1080 pxh=2209 rot=0 ori=port$'}
+      timeout_ms: 30000
+
+  - rotate:
+      orientation: landscape
+
+  # WRONG ON PURPOSE: the stale portrait dimensions of the secondary process.
+  - assert_text:
+      selector: {id: geometry}
+      text: {regex: '^geometry pid=[1-9][0-9]* same_pid=true w=411 h=842 pxw=1080 pxh=2209 rot=0 ori=port$'}

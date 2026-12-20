@@ -92,6 +92,7 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
         live_probe: false,
         session_apks: Vec::new(),
         keystore_env: None,
+        control_session: String::new(),
         media_shim: None,
         media_session_props: None,
         app_data: data.join("app-data"),

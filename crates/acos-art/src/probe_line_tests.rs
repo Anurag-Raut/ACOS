@@ -16,6 +16,8 @@
     impl ProbeState {
         fn clone_for_test(&self) -> ProbeState {
             ProbeState {
+                session_id: self.session_id.clone(),
+                identity_rejects: self.identity_rejects,
                 latest: self.latest.clone(),
                 by_process: self.by_process.clone(),
                 seq_offsets: self.seq_offsets.clone(),
@@ -474,6 +476,9 @@
             tree: serde_json::json!({"nodes": []}),
             at_ms: 1_000,
             generation,
+            session: None,
+            process_tag: None,
+            process_generation: None,
             draw_ms: 0,
             draw_seq: 0,
             settled: false,

@@ -4724,7 +4724,12 @@ public final class LaunchMain {
         StringBuilder j = new StringBuilder(nodes.length() + 512);
         j.append("ACOSPROBE {\"seq\":").append(seq)
                 .append(",\"time\":").append(System.currentTimeMillis())
-                .append(",\"cause\":\"").append(cause).append('"')
+                .append(",\"cause\":\"").append(cause).append('"');
+        if (sControlSession != null && !sControlSession.isEmpty()) {
+            j.append(",\"session\":\"").append(jesc(sControlSession)).append('"');
+        }
+        j.append(",\"process_tag\":").append(sControlProcessTag)
+                .append(",\"generation\":").append(sControlGeneration)
                 .append(",\"view_generation\":").append(sViewGeneration)
                 .append(",\"window_cmd\":{\"done\":").append(windowCmdDone)
                 .append(",\"failed\":").append(windowCmdFailed).append('}')
@@ -5001,6 +5006,11 @@ public final class LaunchMain {
      * `emit_us` on the probe line.
      */
     static final int PROBE_NODE_BUDGET = 2000;
+
+    /** U2: process control identity stamped on every probe sample. */
+    static final String sControlSession = System.getenv("ACOS_CONTROL_SESSION");
+    static final long sControlProcessTag = envLong("ACOS_PROCESS_TAG", 0);
+    static final long sControlGeneration = envLong("ACOS_CONTROL_GENERATION", 0);
 
     /** H15: probe-diagnostic flag, set only by P10_PROBE_ANIM_TRACE=1. */
     static final boolean sAnimTrace = envLong("P10_PROBE_ANIM_TRACE", 0) != 0;
