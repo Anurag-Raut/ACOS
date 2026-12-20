@@ -1603,7 +1603,7 @@ impl<'a> Sandbox<'a> {
             ("ANDROID_I18N_ROOT".into(), "/apex/com.android.i18n".into()),
             (
                 "ANDROID_TZDATA_ROOT".into(),
-                "/apex/com.google.android.tzdata5".into(),
+                "/apex/com.android.tzdata".into(),
             ),
             ("ANDROID_DATA".into(), "/data".into()),
             ("ANDROID_STORAGE".into(), "/data".into()),
@@ -3460,6 +3460,15 @@ mod tests {
         ] {
             assert!(keys.iter().any(|x| x == k), "missing --setenv {k}");
         }
+        let tzroot = argv
+            .windows(3)
+            .find(|w| w[0] == "--setenv" && w[1] == "ANDROID_TZDATA_ROOT")
+            .map(|w| w[2].as_str());
+        assert_eq!(
+            tzroot,
+            Some("/apex/com.android.tzdata"),
+            "the guest must find the tzdata APEX mounted as com.android.tzdata"
+        );
         let clearenv = argv
             .iter()
             .position(|a| a == "--clearenv")

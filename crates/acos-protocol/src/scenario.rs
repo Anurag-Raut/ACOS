@@ -1205,6 +1205,118 @@ pub struct TimeSetup {
     pub timezone: Option<String>,
 }
 
+/// The module id that owns guest time zone and clock controls.
+pub const TIME_MODULE_ID: &str = "system.time";
+
+/// Validate an IANA time zone identifier's shape.
+///
+/// The guest's `TimeZone.getAvailableIDs()` remains the authority on whether
+/// an id exists. This rejects empty, overlong or non-ASCII ids at the API and
+/// scenario boundary.
+pub fn validate_timezone_id(tz: &str) -> std::result::Result<(), String> {
+    if tz.is_empty() {
+        return Err("timezone must not be empty".to_string());
+    }
+    if tz.len() > 64 {
+        return Err("timezone must be at most 64 ASCII characters".to_string());
+    }
+    if !tz
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-' | b'.' | b'/'))
+    {
+        return Err(
+            "timezone must contain only ASCII letters, digits, '_', '+', '-', '.', '/'"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Parse a strict RFC 3339 UTC timestamp into Unix epoch milliseconds.
+///
+/// Accepts `YYYY-MM-DDTHH:MM:SS[.fraction]` followed by `Z`/`z` or a
+/// `+00:00`/`-00:00` offset. Fractional seconds have 1..=9 digits and truncate
+/// to milliseconds. Calendar fields (including leap years) are validated; any
+/// other offset or malformed input returns `None`.
+#[must_use]
+pub fn parse_rfc3339_utc_ms(value: &str) -> Option<i64> {
+    let bytes = value.as_bytes();
+    if bytes.len() < 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let digits = |range: std::ops::Range<usize>| -> Option<i64> {
+        let mut out = 0i64;
+        for &b in &bytes[range] {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            out = out * 10 + i64::from(b - b'0');
+        }
+        Some(out)
+    };
+    let year = digits(0..4)?;
+    let month = digits(5..7)?;
+    let day = digits(8..10)?;
+    let hour = digits(11..13)?;
+    let minute = digits(14..16)?;
+    let second = digits(17..19)?;
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=max_day).contains(&day) {
+        return None;
+    }
+    let mut index = 19;
+    let mut millis = 0i64;
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        let start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        let count = index - start;
+        if !(1..=9).contains(&count) {
+            return None;
+        }
+        for offset in 0..3 {
+            let b = bytes.get(start + offset).copied().unwrap_or(b'0');
+            millis = millis * 10 + i64::from(b - b'0');
+        }
+    }
+    if !matches!(&bytes[index..], b"Z" | b"z" | b"+00:00" | b"-00:00") {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let seconds = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + minute * 60 + second)?;
+    seconds.checked_mul(1000)?.checked_add(millis)
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
 /// `service_ctl`: one service-module operation between assertions (ADR-0029
 /// item 4).
 ///
@@ -2976,11 +3088,16 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
             }
             StepRef::SetTheme(_) => {}
             StepRef::SetTime(time) => {
-                if time.timestamp.len() < 20 || !time.timestamp.contains('T') {
+                if parse_rfc3339_utc_ms(&time.timestamp).is_none() {
                     v.push(
                         format!("{path}.timestamp"),
                         "timestamp must be an RFC 3339 UTC value (e.g. 2026-11-10T10:00:00Z)",
                     );
+                }
+                if let Some(timezone) = &time.timezone {
+                    if let Err(reason) = validate_timezone_id(timezone) {
+                        v.push(format!("{path}.timezone"), reason);
+                    }
                 }
             }
             StepRef::CallActivityMethod(call) => {
@@ -3116,7 +3233,7 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                     let attached_earlier = scenario.steps[..index].iter().any(|step| {
                         step.service_ctl.as_ref().is_some_and(|earlier| {
                             earlier.op == "attach" && earlier.module == ctl.module
-                        })
+                        }) || (ctl.module == TIME_MODULE_ID && step.set_time.is_some())
                     });
                     if !attached_at_launch && !attached_earlier {
                         v.push(
@@ -4343,5 +4460,128 @@ steps:
             .validation_errors()
             .iter()
             .any(|error| error.contains("1..=30000")));
+    }
+
+    #[test]
+    fn rfc3339_utc_parser_validates_calendar_and_fraction() {
+        assert_eq!(parse_rfc3339_utc_ms("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_rfc3339_utc_ms("2026-11-10T10:00:00Z"),
+            Some(1_794_304_800_000)
+        );
+        assert_eq!(
+            parse_rfc3339_utc_ms("2026-11-10t10:00:00z"),
+            Some(1_794_304_800_000)
+        );
+        assert_eq!(
+            parse_rfc3339_utc_ms("2026-11-10T10:00:00+00:00"),
+            Some(1_794_304_800_000)
+        );
+        assert_eq!(
+            parse_rfc3339_utc_ms("2026-11-10T10:00:00-00:00"),
+            Some(1_794_304_800_000)
+        );
+        assert_eq!(
+            parse_rfc3339_utc_ms("2026-11-10T10:00:00.123456789Z"),
+            Some(1_794_304_800_123)
+        );
+        assert_eq!(
+            parse_rfc3339_utc_ms("2024-02-29T00:00:00Z"),
+            Some(1_709_164_800_000)
+        );
+        for bad in [
+            "",
+            "2026-11-10",
+            "2026-11-10T10:00:00",
+            "2026-11-10T10:00:00+01:00",
+            "2026-11-10T10:00:00Zx",
+            "2026-11-10T10:00:00.Z",
+            "2026-11-10T10:00:00.1234567890Z",
+            "2026-11-10T24:00:00Z",
+            "2026-11-10T10:60:00Z",
+            "2026-11-10T10:00:60Z",
+            "2026-13-10T10:00:00Z",
+            "2026-00-10T10:00:00Z",
+            "2026-11-00T10:00:00Z",
+            "2026-11-31T10:00:00Z",
+            "2026-02-29T10:00:00Z",
+            "2025-02-29T10:00:00Z",
+            "nope",
+        ] {
+            assert_eq!(parse_rfc3339_utc_ms(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn timezone_id_shape_validation() {
+        for ok in ["UTC", "Asia/Tokyo", "Etc/GMT+9", "America/Argentina/Buenos_Aires", "A-z_0.9+"] {
+            assert!(validate_timezone_id(ok).is_ok(), "{ok:?}");
+        }
+        let long = "A".repeat(65);
+        for bad in [
+            "",
+            "Asia Tokyo",
+            "Asia/Tokyo\n",
+            "Asia/Tokyo:",
+            "東京",
+            long.as_str(),
+        ] {
+            assert!(validate_timezone_id(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn set_time_validates_timestamp_and_timezone_and_authorizes_system_time() {
+        let head = "version: 1\nname: t\napp: a.apk\nisolation: process\ndisplay: {mode: offscreen, width: 8, height: 8, density_dpi: 420}\nsteps:\n  - launch: {activity: a.b/.Main}\n";
+        let ok = Scenario::from_yaml_str(&format!(
+            "{head}  - set_time: {{timestamp: 2035-06-15T12:34:56Z, timezone: Asia/Tokyo}}\n"
+        ))
+        .expect("valid set_time");
+        assert!(ok.validate().is_ok(), "{:?}", ok.validate());
+
+        for (step, path) in [
+            (
+                "  - set_time: {timestamp: 2035-06-15T12:34:56+09:00}\n",
+                "steps[1].set_time.timestamp",
+            ),
+            (
+                "  - set_time: {timestamp: 2035-02-29T12:34:56Z}\n",
+                "steps[1].set_time.timestamp",
+            ),
+            (
+                "  - set_time: {timestamp: 2035-06-15T12:34:56Z, timezone: 'Asia Tokyo'}\n",
+                "steps[1].set_time.timezone",
+            ),
+        ] {
+            let scenario = Scenario::from_yaml_str_unvalidated(&format!("{head}{step}"))
+                .expect("parses");
+            let validation = scenario.validate();
+            assert!(
+                validation.errors.iter().any(|error| error.path == path),
+                "{step}: {:?}",
+                validation.errors
+            );
+        }
+
+        let ctl = "  - service_ctl: {module: system.time, op: set_time, args: {offset_ms: 1000}}\n";
+        let detached = Scenario::from_yaml_str_unvalidated(&format!("{head}{ctl}"))
+            .expect("parses");
+        assert!(detached
+            .validate()
+            .errors
+            .iter()
+            .any(|error| error.message.contains("not attached by this scenario")));
+
+        let after_set_time = Scenario::from_yaml_str(&format!(
+            "{head}  - set_time: {{timestamp: 2035-06-15T12:34:56Z}}\n{ctl}"
+        ))
+        .expect("valid");
+        assert!(after_set_time.validate().is_ok(), "{:?}", after_set_time.validate());
+
+        let after_attach = Scenario::from_yaml_str(&format!(
+            "{head}  - service_ctl: {{module: system.time, op: attach, profile: real}}\n{ctl}"
+        ))
+        .expect("valid");
+        assert!(after_attach.validate().is_ok(), "{:?}", after_attach.validate());
     }
 }

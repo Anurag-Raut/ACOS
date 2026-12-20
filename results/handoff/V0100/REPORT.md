@@ -1300,3 +1300,116 @@ Selected real-ART scenarios (`fidelity=art-reference`):
 - Push is data-only and does not start a process; private and permission-denied receivers contribute zero; a push with no queued delivery records no pending ack ID.
 - G4 verdict-label, guide and prompt work remains a separate slice.
 - `cargo fmt` was not run per worktree rules.
+
+## EMU-C · `v0100/emu-time`
+
+### Summary
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/emu-time` from `0283733c22bede75f85ddaae9ed7ec486423fb54`; merged `origin/release/0.10.0` at `62318f1a4` |
+| Scope | `system.time` module: per-session time zone and `CLOCK_REALTIME` offset on ART, exposed through `acos_service_ctl`, `acos session ctl`, scenario `service_ctl`, and scenario `set_time` |
+| Files changed | `crates/acos-services/src/modules/time.rs` (new), `crates/acos-services/src/{host,module,registry,alarm_manager}.rs`, `crates/acos-services/tests/{time_module.rs,module_kit.rs}`, `crates/acos-protocol/src/{lib,scenario}.rs`, `crates/acos-art/src/{launch,lib,probe_line_tests,backsettle_tests}.rs`, `crates/acos-art/shim/{artshim.c,render_shim.c}`, `crates/acos-art/guest/java/dev/acos/art/{LaunchMain,RenderNat}.java`, `crates/acos-cli/src/{engine/art,failure}.rs`, `fixtures/apps/time-probe/`, `tools/build/build-apps.sh`, `scenarios/emu-time.yaml`, `scenarios/negative/emu-time-wrong.yaml`, `docs/{MODULES,AGENT_GUIDE,AGENT_API}.md`, `docs/explorer/explorer.html`, `results/handoff/V0100/REPORT.md` |
+| New tests | 13: 3 protocol unit tests, 1 alarm unit test, 7 `time_module` integration tests, 1 `module_kit` conformance row, 1 ART probe ack test |
+| Protocol lib | `146 passed; 0 failed; 0 ignored` |
+| Services lib | `481 passed; 0 failed; 0 ignored` |
+| Services integration | `time_module 7`, `module_kit 43`, `modules_doc 2`, `clipboard_controls 5` passed; `0 failed` |
+| ART lib | `289 passed; 0 failed; 1 ignored` |
+| CLI binary tests | `424 passed; 0 failed; 0 ignored` (`cargo test -p acos-cli --bin acos`) |
+| WM lib tests | `89 passed; 0 failed; 0 ignored` |
+| MCP docs tests | `docs 1 + documentation_args 4 + guide 14 = 19 passed; 0 failed` |
+| Release build | `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` passed |
+| Fixture build | `time-probe.apk` built with `ACOS_APP_ONLY=time-probe tools/build/build-apps.sh` |
+| Scenarios | Fresh release four-scenario run `total=4 passed=2 pinned_failed=2 failed=0 skipped=0 unsupported=0 quarantined=0 false_pass=0 expectation_mismatch=0`; report `.cache/verify/workability-20261220T060743Z.json` |
+| Docs and layout | `docs/MODULES.md` regenerated with `system.time` (35 modules: `core` + 34 attachable); `docs/MCP.md` table unchanged; `check-layout: ok`; `git diff --check` clean |
+
+### Changes
+
+- `crates/acos-services/src/modules/time.rs`: Added the optional `system.time` module (`off`/`real`, hot attach, 1 MiB / 1 ms budget, in-process security, no services or windows). Controls are `status`, `set_timezone {tz}`, and `set_time {timestamp_ms|offset_ms}`. A control enters a pending guest command. A second control while pending returns `IllegalState`. Commit applies time zone or offset, clears pending, updates `persist.sys.timezone` state and Settings Global `auto_time_zone=0` or `auto_time=0`, and broadcasts `ACTION_TIMEZONE_CHANGED` (`time-zone` extra) or `ACTION_TIME_CHANGED`. Abort and detach clear pending without changing applied state or broadcasting; detach keeps the applied time zone and offset.
+- `crates/acos-services/src/host.rs` and `crates/acos-services/src/registry.rs`: Published the live settings state through a weak host slot, so `system.time` updates the same Settings provider the guest reads without extending its lifetime past `core` detach. Added `GuestCommand::SetTimezone` (`TIMEZONE <tz>`) and `SetTime` (`TIME <offset_ms>`).
+- `crates/acos-services/src/alarm_manager.rs`: Removed the fake-success `setTimeZone` and `setTime` stubs so AlarmManager answers `UNSUPPORTED_ANDROID_API`; added a regression test.
+- `crates/acos-services/src/module.rs`: Registered `system.time` in `ModuleRegistry::standard()`.
+- `crates/acos-protocol/src/scenario.rs`: Added `TIME_MODULE_ID`, strict timezone-id shape validation, strict RFC 3339 UTC timestamp parsing, `set_time` validation and `system.time` authorization, and validation that `service_ctl` can use `system.time` after a `set_time` step.
+- `crates/acos-cli/src/engine/art.rs`: `set_time` on ART validates timestamp and timezone, lazily attaches `system.time` at `real` when detached, then runs `service_ctl set_timezone` when given and `service_ctl set_time {timestamp_ms}`.
+- `crates/acos-cli/src/failure.rs`: Mapped `GUEST_TIME_FAILED` to `INVALID_ARGUMENT`.
+- `crates/acos-art/src/launch.rs`: Added `TimeAck`/`time_ack` probe ack handling and `handle_time_guest_commands`: writes the guest control line, waits for the guest ack, commits through `time_commit`, and aborts through `time_abort` on failure, timeout, exit, or I/O error. Mixed time/window batches and secondary-process targets return `UNSUPPORTED_ANDROID_API` and abort pending.
+- `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java`: Added `TIMEZONE` and `TIME` handlers, ack counters and `time_cmd` probe fields, Java time zone update through `persist.sys.timezone`/`TimeZone.setDefault`, and `RenderNat.setTimeOffset` calls.
+- `crates/acos-art/shim/artshim.c`: Added `__system_property_set` and persistent property storage. Added realtime-only interposition for `clock_gettime(CLOCK_REALTIME)`, `gettimeofday`, `time`, and `timespec_get(TIME_UTC)`; zero offset calls the resolved real symbol and monotonic/boot/CPU clocks are unchanged. Shift arithmetic avoids `__int128` because `libartshim` links with `-nostdlib`.
+- `crates/acos-art/guest/java/dev/acos/art/RenderNat.java` and `crates/acos-art/shim/render_shim.c`: Added the `setTimeOffset` native bridge to `libartshim`.
+- `crates/acos-art/src/lib.rs`: Corrected `ANDROID_TZDATA_ROOT` to `/apex/com.android.tzdata`, so guest `TimeZone.getAvailableIDs()` sees tzdata; extended the sandbox argv test assertion.
+- `fixtures/apps/time-probe/` and `tools/build/build-apps.sh`: Added a probe app and build hook. The probe reports `TimeZone.getDefault()`, local formatted date, `auto_time`/`auto_time_zone`, dynamic receiver counts and order, clock jump count, and Java/native clock agreement including monotonic stability.
+- `scenarios/emu-time.yaml` and `scenarios/negative/emu-time-wrong.yaml`: Added the positive scenario and pinned-fail negative twin. The positive proves initial `tz=GMT`/`auto_tz=1 auto_t=1`/no receivers, then `set_time` to `2035-06-15T12:34:56Z` in `Asia/Tokyo` delivers `TZ,TIME`, sets `auto_tz=0 auto_t=0`, and shows `2035-06-15 21:34`. Then `service_ctl set_time {timestamp_ms: 2209086245000}` delivers a second `TIME` and shows `2040-01-02 12:04`; Java, native realtime, and monotonic checks remain true. The negative changes only the final expected time zone and fails `ASSERTION_FAILED`.
+- `docs/MODULES.md`, `docs/AGENT_GUIDE.md`, `docs/AGENT_API.md`, and `docs/explorer/explorer.html`: Regenerated module docs and documented `system.time`, `set_time`, `service_ctl`, broadcast behavior, settings, realtime-only scope, and vDSO/direct-syscall limits. Updated the explorer module count and glossary.
+- Merge resolution (`origin/release/0.10.0` at `62318f1a4`): Kept both EMU-A `Locale`/`Density` and EMU-C `Time` arms in `crates/acos-cli/src/engine/art.rs`. Combined locale, density, and time documentation; kept both detailed notes and left only `set_network`/`set_permission` unsupported on ART. Regenerated `docs/MODULES.md` for gms push and `system.time`. Merged `docs/explorer/explorer.html` JSON with EMU-A/clipboard text plus `system.time` and zero literal `</script>` inside app-data. Preserved all release report sections and appended this EMU-C section.
+
+### Tests Added
+
+Protocol unit tests in `crates/acos-protocol/src/scenario.rs`:
+
+- `rfc3339_utc_parser_validates_calendar_and_fraction`
+- `timezone_id_shape_validation`
+- `set_time_validates_timestamp_and_timezone_and_authorizes_system_time`
+
+Services unit test in `crates/acos-services/src/alarm_manager.rs`:
+
+- `alarm_time_controls_are_unsupported_not_fake_success`
+
+Integration tests in `crates/acos-services/tests/time_module.rs`:
+
+- `time_module_is_off_by_default_and_validates_attach`
+- `timezone_pending_commit_sets_property_state_settings_and_broadcast`
+- `set_time_pending_commit_sets_offset_settings_and_broadcast`
+- `abort_and_detach_clear_pending_without_touching_applied_state`
+- `time_control_arguments_are_strictly_validated`
+- `commit_without_settings_state_is_an_honest_illegal_state`
+- `module_spec_parses_system_time`
+
+Conformance kit row in `crates/acos-services/tests/module_kit.rs`:
+
+- `the_time_module_passes_the_conformance_kit` (and the registry count assertion now expects 35 modules)
+
+ART probe test in `crates/acos-art/src/probe_line_tests.rs`:
+
+- `time_command_acks_read_counters_and_error`
+
+Existing tests extended: `sandbox_argv_hardens_before_first_mount` asserts the corrected tzdata root; the CLI failure mapping table includes `GUEST_TIME_FAILED`.
+
+### Verification
+
+| Command | Result |
+|---|---|
+| `cargo test -p acos-protocol --lib` | `146 passed; 0 failed; 0 ignored` |
+| `cargo test -p acos-services --lib` | `481 passed; 0 failed; 0 ignored` |
+| `cargo test -p acos-services --test time_module --test module_kit --test modules_doc --test clipboard_controls` | `7 + 43 + 2 + 5 passed; 0 failed; 0 ignored` |
+| `cargo test -p acos-art --lib` | `289 passed; 0 failed; 1 ignored` |
+| `cargo test -p acos-cli --bin acos` | `424 passed; 0 failed; 0 ignored` |
+| `cargo test -p acos-wm --lib` | `89 passed; 0 failed; 0 ignored` |
+| `ACOS_BIN=<abs>/.cache/target/release/acos cargo test -p acos-mcp --test docs --test guide --test documentation_args` | `1 + 14 + 4 = 19 passed; 0 failed; 0 ignored` |
+| `cargo run -q -p acos-services --example gen-modules-docs > docs/MODULES.md` and `cargo test -p acos-services --test modules_doc` | Regenerated; `2 passed; 0 failed; 0 ignored` |
+| Release build (`cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview`) | Clean build succeeded |
+| `ACOS_APP_ONLY=time-probe tools/build/build-apps.sh` | Built `fixtures/build/apps/time-probe.apk` |
+| `tools/verify/workability.sh --tier 2 --profile release --no-build --only 'scenario:emu-time,scenario:negative/emu-time-wrong,scenario:emu-config-probe,scenario:negative/emu-config-stale-wrong'` | `total=4 passed=2 pinned_failed=2 failed=0 skipped=0 unsupported=0 quarantined=0 false_pass=0 expectation_mismatch=0`; report `.cache/verify/workability-20261220T060743Z.json` |
+| `tools/verify/check-layout.sh` and `git diff --check` | `check-layout: ok`; clean |
+
+Selected real-ART scenarios (`fidelity=art-reference`):
+
+| Scenario | Expected | Result |
+|---|---|---|
+| `scenarios/emu-time.yaml` | `pass` | `pass` (`wall_ms=892`): initial `auto_tz=1 auto_t=1 tz_rx=0 time_rx=0 order=none jumps=0`; after `set_time` `tz=Asia/Tokyo date=2035-06-15 21:34 auto_tz=0 auto_t=0 tz_rx=1 time_rx=1 order=TZ,TIME jumps=1`; after `service_ctl` `date=2040-01-02 12:04 time_rx=2 order=TZ,TIME,TIME jumps=2`; `java_ok=true native_ok=true mono_ok=true` |
+| `scenarios/negative/emu-time-wrong.yaml` | `FAIL(pinned)` `ASSERTION_FAILED` | `FAIL(pinned)` (`wall_ms=893`): expected `tz=America/New_York`, got `tz=Asia/Tokyo ...` after the same successful controls |
+| `scenarios/emu-config-probe.yaml` | `pass` | `pass`: merged EMU-A scenario passed with locale, density, RTL, broadcast, and rotation checks after the merge |
+| `scenarios/negative/emu-config-stale-wrong.yaml` | `FAIL(pinned)` `ASSERTION_FAILED` | `FAIL(pinned)`: expected `res=Hello`, got `res=Bonjour` after `fr-FR` locale change |
+
+### Metric Note
+
+- Default sessions pay nothing new in process, thread, RAM, or startup: `system.time` is `off` by default and hot-attached only on request or by `set_time`/`service_ctl`.
+- The host settings slot is an inline weak pointer and creates no heap allocation or fd. This was verified by the module conformance kit (`core` attach/detach returns baseline fds/threads/binders/names).
+- Unused guest clock calls take one atomic offset read (0) and call the real symbol unchanged; no default-path allocation or at-launch work is added. The shim property setter and storage only allocate/act on a timezone command.
+
+### Skipped / Notes
+
+- Direct syscalls (`syscall(SYS_clock_gettime, ...)`, `SYS_gettimeofday`, `SYS_time`, raw `int 0x80`/`syscall` instructions) and vDSO clock reads bypass `libartshim.so` interposition and keep the host clock. Java and libc calls through `clock_gettime`, `gettimeofday`, `time`, and `timespec_get` are covered.
+- Time controls target the primary guest process only; a secondary-process guest command returns `UNSUPPORTED_ANDROID_API`. Mixed time and window guest commands are refused and pending is aborted.
+- Time zone IDs are shape-checked at the API boundary and guest-authoritative through `TimeZone.getAvailableIDs()`; `AutoTimeZoneDetector`/NITZ auto updates are not added, and `auto_time`/`auto_time_zone` are cleared to `0` when the controls apply time.
+- No new MCP tool was added; `acos_service_ctl` and `acos session ctl` use the existing closed schema.
+- `cargo fmt` was not run per worktree rules.

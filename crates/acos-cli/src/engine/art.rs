@@ -6645,6 +6645,52 @@ impl SessionBackend for ArtSession {
                     "theme `system` is not supported: ACOS has no system night-mode setting; use `light` or `dark`",
                 )),
             },
+            EnvironmentChange::Time(setup) => {
+                let timestamp_ms =
+                    acos_protocol::scenario::parse_rfc3339_utc_ms(&setup.timestamp)
+                        .ok_or_else(|| BackendError::Failed {
+                            code: acos_protocol::ErrorCode::InvalidArgument,
+                            detail: format!(
+                                "set_time timestamp {:?} is not an RFC 3339 UTC value (e.g. 2026-11-10T10:00:00Z)",
+                                setup.timestamp
+                            ),
+                        })?;
+                if let Some(timezone) = &setup.timezone {
+                    acos_protocol::scenario::validate_timezone_id(timezone).map_err(
+                        |reason| BackendError::Failed {
+                            code: acos_protocol::ErrorCode::InvalidArgument,
+                            detail: format!("set_time timezone: {reason}"),
+                        },
+                    )?;
+                }
+                let module_id = acos_protocol::scenario::TIME_MODULE_ID;
+                let attached = self.modules.iter().any(|row| {
+                    row.get("id").and_then(|v| v.as_str()) == Some(module_id)
+                        && row.get("state").and_then(|v| v.as_str()) == Some("attached")
+                });
+                if !attached {
+                    self.service_op(serde_json::json!({
+                        "op": "attach",
+                        "id": module_id,
+                        "profile": "real",
+                    }))?;
+                }
+                if let Some(timezone) = &setup.timezone {
+                    self.service_op(serde_json::json!({
+                        "op": "ctl",
+                        "id": module_id,
+                        "ctl_op": "set_timezone",
+                        "args": {"tz": timezone},
+                    }))?;
+                }
+                self.service_op(serde_json::json!({
+                    "op": "ctl",
+                    "id": module_id,
+                    "ctl_op": "set_time",
+                    "args": {"timestamp_ms": timestamp_ms},
+                }))?;
+                Ok(())
+            }
             EnvironmentChange::Locale(setup) => self.set_locale(&setup.locale).map(|_| ()),
             EnvironmentChange::Density(setup) => self.set_density(setup.density_dpi).map(|_| ()),
             _ => Err(BackendError::unsupported(

@@ -22,6 +22,7 @@ pub mod sensors;
 pub mod settings;
 pub mod tail_stubs;
 pub mod telephony;
+pub mod time;
 pub mod vibrator;
 pub mod webview;
 pub mod wifi;

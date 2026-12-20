@@ -1108,6 +1108,160 @@ public final class LaunchMain {
             sProbeWake.notifyAll();
         }
     }
+
+    static final java.util.concurrent.atomic.AtomicLong sTimeCmdDone =
+            new java.util.concurrent.atomic.AtomicLong();
+    static final java.util.concurrent.atomic.AtomicLong sTimeCmdFailed =
+            new java.util.concurrent.atomic.AtomicLong();
+    static volatile String sTimeCmdError = "";
+    static volatile long sTimeOffsetMs = 0;
+
+    static void timeCmdFinished(boolean failed, String error) {
+        if (failed) {
+            sTimeCmdError = error == null ? "" : error;
+            sTimeCmdFailed.incrementAndGet();
+        } else {
+            sTimeCmdError = "";
+        }
+        sTimeCmdDone.incrementAndGet();
+        sDirtyAtMs = 0;
+        sTreeDirty.set(true);
+        synchronized (sProbeWake) {
+            sProbeRequested = true;
+            sProbeWake.notifyAll();
+        }
+    }
+
+    static String systemPropertyGet(java.lang.reflect.Method get, String key) {
+        try {
+            Object value = get.invoke(null, key, "");
+            return value == null ? "" : String.valueOf(value);
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    static void installTimeZoneSupplier(java.lang.reflect.Method get) {
+        try {
+            Class<?> hooks = Class.forName("dalvik.system.RuntimeHooks");
+            java.util.function.Supplier<String> supplier = new java.util.function.Supplier<String>() {
+                @Override
+                public String get() {
+                    return systemPropertyGet(get, "persist.sys.timezone");
+                }
+            };
+            hooks.getMethod("setTimeZoneIdSupplier", java.util.function.Supplier.class)
+                    .invoke(null, supplier);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    static void markTimeFailed(String message) {
+        String safe = message == null ? "" : message.replace('\n', ' ').replace('\r', ' ');
+        System.out.println("ACOSLAUNCH MARK time-failed " + safe);
+        System.out.flush();
+        timeCmdFinished(true, safe);
+    }
+
+    static void applyTimeZoneCommand(String tz) {
+        String oldTz = "";
+        String oldConfidence = "";
+        String oldDefaultId = "";
+        boolean propsChanged = false;
+        try {
+            if (tz == null || tz.isEmpty()) {
+                throw new IllegalArgumentException("timezone id is empty");
+            }
+            boolean known = false;
+            for (String id : java.util.TimeZone.getAvailableIDs()) {
+                if (id.equals(tz)) {
+                    known = true;
+                    break;
+                }
+            }
+            if (!known) {
+                throw new IllegalArgumentException("unknown IANA timezone id: " + tz);
+            }
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            java.lang.reflect.Method get = sp.getMethod("get", String.class, String.class);
+            java.lang.reflect.Method set = sp.getMethod("set", String.class, String.class);
+            oldTz = systemPropertyGet(get, "persist.sys.timezone");
+            oldConfidence = systemPropertyGet(get, "persist.sys.timezone_confidence");
+            oldDefaultId = java.util.TimeZone.getDefault().getID();
+            installTimeZoneSupplier(get);
+            set.invoke(null, "persist.sys.timezone", tz);
+            propsChanged = true;
+            set.invoke(null, "persist.sys.timezone_confidence", "100");
+            String readBack = systemPropertyGet(get, "persist.sys.timezone");
+            if (!tz.equals(readBack)) {
+                throw new IllegalStateException("persist.sys.timezone readback was '" + readBack
+                        + "', expected '" + tz + "'");
+            }
+            String confidenceBack = systemPropertyGet(get, "persist.sys.timezone_confidence");
+            if (!"100".equals(confidenceBack)) {
+                throw new IllegalStateException("persist.sys.timezone_confidence readback was '"
+                        + confidenceBack + "', expected '100'");
+            }
+            java.util.TimeZone.setDefault(null);
+            String applied = java.util.TimeZone.getDefault().getID();
+            if (!tz.equals(applied)) {
+                java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone(tz));
+                applied = java.util.TimeZone.getDefault().getID();
+            }
+            if (!tz.equals(applied)) {
+                throw new IllegalStateException("TimeZone.getDefault().getID() is '" + applied
+                        + "' after setting '" + tz + "'");
+            }
+            timeCmdFinished(false, "");
+        } catch (Throwable t) {
+            if (propsChanged) {
+                try {
+                    Class<?> sp = Class.forName("android.os.SystemProperties");
+                    java.lang.reflect.Method set = sp.getMethod("set", String.class, String.class);
+                    set.invoke(null, "persist.sys.timezone", oldTz);
+                    set.invoke(null, "persist.sys.timezone_confidence", oldConfidence);
+                } catch (Throwable ignored) {
+                }
+            }
+            try {
+                if (!oldDefaultId.isEmpty()) {
+                    java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone(oldDefaultId));
+                }
+            } catch (Throwable ignored) {
+            }
+            markTimeFailed(String.valueOf(unwrap(t)));
+        }
+    }
+
+    static void applyTimeCommand(String argument) {
+        try {
+            long offsetMs;
+            try {
+                offsetMs = Long.parseLong(argument);
+            } catch (Throwable bad) {
+                throw new IllegalArgumentException("TIME needs an integer offset_ms, got '" + argument + "'");
+            }
+            long oldOffset = sTimeOffsetMs;
+            long before = System.currentTimeMillis();
+            int rc = RenderNat.setTimeOffset(offsetMs);
+            if (rc != 1) {
+                throw new IllegalStateException("RenderNat.setTimeOffset returned " + rc
+                        + " (libartshim clock offset hook unavailable)");
+            }
+            long after = System.currentTimeMillis();
+            double expectedDelta = (double) offsetMs - (double) oldOffset;
+            double actualDelta = (double) after - (double) before;
+            if (Math.abs(actualDelta - expectedDelta) > 2000.0) {
+                RenderNat.setTimeOffset(oldOffset);
+                throw new IllegalStateException("clock offset verify failed: expected delta "
+                        + expectedDelta + " ms, observed " + actualDelta + " ms");
+            }
+            sTimeOffsetMs = offsetMs;
+            timeCmdFinished(false, "");
+        } catch (Throwable t) {
+            markTimeFailed(String.valueOf(unwrap(t)));
+        }
+    }
     /**
      * SETTLE5: the probe channel's own liveness facts, so a host that waits for
      * a sample can never be left guessing whether its wake reached the guest.
@@ -3923,6 +4077,14 @@ public final class LaunchMain {
                                         + " pending_ms=" + gap + " wake=received");
                                 System.out.flush();
                             }
+                        } else if (word.equalsIgnoreCase("TIMEZONE")
+                                || word.toUpperCase().startsWith("TIMEZONE ")) {
+                            String tz = word.length() > 9 ? word.substring(9).trim() : "";
+                            applyTimeZoneCommand(tz);
+                        } else if (word.equalsIgnoreCase("TIME")
+                                || word.toUpperCase().startsWith("TIME ")) {
+                            String arg = word.length() > 5 ? word.substring(5).trim() : "";
+                            applyTimeCommand(arg);
                         } else if (word.toUpperCase().startsWith("ROTATE")) {
                             // ROT3: a display rotation. It must run on the main
                             // looper (configuration changes are a main-thread
@@ -4437,6 +4599,9 @@ public final class LaunchMain {
         // `done >= N` was walked after WINDOW command N had been applied.
         final long windowCmdDone = sWindowCmdDone.get();
         final long windowCmdFailed = sWindowCmdFailed.get();
+        final long timeCmdDone = sTimeCmdDone.get();
+        final long timeCmdFailed = sTimeCmdFailed.get();
+        final String timeCmdError = sTimeCmdError;
         Object window = activity.getClass().getMethod("getWindow").invoke(activity);
         Object decor = window.getClass().getMethod("getDecorView").invoke(window);
         if (!(decor instanceof View)) return;
@@ -4560,6 +4725,9 @@ public final class LaunchMain {
                 .append(",\"view_generation\":").append(sViewGeneration)
                 .append(",\"window_cmd\":{\"done\":").append(windowCmdDone)
                 .append(",\"failed\":").append(windowCmdFailed).append('}')
+                .append(",\"time_cmd\":{\"done\":").append(timeCmdDone)
+                .append(",\"failed\":").append(timeCmdFailed)
+                .append(",\"error\":\"").append(jesc(timeCmdError)).append("\"}")
                 .append(",\"windows\":[").append(windows).append("]")
                 .append(",\"tree\":{\"nodes\":[").append(nodes).append(']')
                 .append(",\"window_count\":").append(z)

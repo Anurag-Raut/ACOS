@@ -300,6 +300,7 @@ pub fn install_with_handles_and_insets(
     // added after its first `getWindows()` (AOSP
     // `AccessibilityWindowManager` -> `TYPE_WINDOWS_CHANGED`).
     let settings = Arc::new(Mutex::new(crate::provider::SettingsState::new()));
+    host.set_settings(&settings);
     let a11y = Arc::new(Mutex::new(crate::misc::A11yState::with_settings(
         Arc::clone(&settings),
     )));

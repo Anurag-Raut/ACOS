@@ -396,6 +396,50 @@
         assert_eq!(window_ack(&failed, 2, 1), WindowAck::Applied);
     }
 
+    #[test]
+    fn time_command_acks_read_counters_and_error() {
+        let applied = drain(
+            "ACOSPROBE {\"seq\":2,\"time_cmd\":{\"done\":1,\"failed\":0,\"error\":\"\"},\"tree\":{\"nodes\":[]}}\n",
+        )
+        .latest
+        .expect("applied sample");
+        assert_eq!(
+            applied.time_cmd,
+            Some(TimeCmdCounters {
+                done: 1,
+                failed: 0,
+                error: String::new(),
+            })
+        );
+        assert_eq!(time_ack(&applied, 1, 0), TimeAck::Applied);
+        assert_eq!(time_ack(&applied, 2, 0), TimeAck::Pending);
+
+        let stale = drain(
+            "ACOSPROBE {\"seq\":3,\"time_cmd\":{\"done\":2,\"failed\":1,\"error\":\"bad tz\"},\"tree\":{\"nodes\":[]}}\n",
+        )
+        .latest
+        .expect("failed sample");
+        assert_eq!(
+            time_ack(&stale, 2, 0),
+            TimeAck::Failed("bad tz".to_string())
+        );
+        assert_eq!(time_ack(&stale, 2, 1), TimeAck::Applied);
+        assert_eq!(time_ack(&stale, 3, 1), TimeAck::Pending);
+
+        let legacy = drain("ACOSPROBE {\"seq\":4,\"tree\":{\"nodes\":[]}}\n")
+            .latest
+            .expect("legacy sample");
+        assert_eq!(legacy.time_cmd, None);
+        assert_eq!(time_ack(&legacy, 1, 0), TimeAck::Pending);
+
+        let malformed = drain(
+            "ACOSPROBE {\"seq\":5,\"time_cmd\":{\"done\":1},\"tree\":{\"nodes\":[]}}\n",
+        )
+        .latest
+        .expect("malformed counters dropped");
+        assert_eq!(malformed.time_cmd, None);
+    }
+
     /// A guest probe throw must reach the host with its payload, never be
     /// swallowed (W32's only visible symptom was a frozen `seq`).
     #[test]
@@ -440,6 +484,7 @@
             window_gone: false,
             animations_on: None,
             window_cmd: None,
+            time_cmd: None,
         }
     }
 
