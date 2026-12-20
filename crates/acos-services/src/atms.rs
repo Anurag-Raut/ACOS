@@ -2396,6 +2396,51 @@ impl AtmsState {
         ids
     }
 
+    /// Resolve `IActivityClientController.getCallingPackage(IBinder token)`.
+    ///
+    /// Mirrors AOSP `ActivityClientController.getCallingPackage`: checks that
+    /// `token` refers to a live activity owned by the caller (when a non-zero
+    /// caller identity is active), follows `result_to` to the live calling
+    /// activity, and returns that caller's package name. Never substitutes the
+    /// callee or any supplied package.
+    #[must_use]
+    pub fn calling_package(&self, token: u64, caller_uid: u32, caller_pid: i32) -> Option<String> {
+        if token == 0 || !self.token_accessible(token, caller_uid, caller_pid) {
+            return None;
+        }
+        let record = self.activities.iter().find(|a| a.token == token)?;
+        if record.finished || record.lifecycle == ActivityLifecycle::Destroyed {
+            return None;
+        }
+        let result_to = record.result_to;
+        if result_to == 0 || result_to == token {
+            return None;
+        }
+        let caller = self.activities.iter().find(|a| a.token == result_to)?;
+        if caller.finished || caller.lifecycle == ActivityLifecycle::Destroyed {
+            return None;
+        }
+        self.activity_package(result_to)
+            .filter(|package| !package.is_empty())
+    }
+
+    fn token_accessible(&self, token: u64, caller_uid: u32, caller_pid: i32) -> bool {
+        if caller_uid == 0 && caller_pid == 0 {
+            return true;
+        }
+        let owner_tag = process_tag_of(token);
+        let Some(owner) = self.processes.iter().find(|p| p.tag == owner_tag) else {
+            return false;
+        };
+        let uid_known = owner.uid > 0 && caller_uid > 0;
+        let pid_known = owner.pid > 0 && caller_pid > 0;
+        if !uid_known && !pid_known {
+            return false;
+        }
+        (!uid_known || owner.uid as u32 == caller_uid)
+            && (!pid_known || owner.pid == caller_pid)
+    }
+
     fn activity_package(&self, token: u64) -> Option<String> {
         if let Some(entry) = self.ams.activities.iter().rev().find(|a| a.token == token) {
             if !entry.package.is_empty() {
@@ -3855,6 +3900,15 @@ impl ServiceObject for AtmsService {
                     present: true,
                     values: vec![Value::Parcelable(info)],
                 }]
+            }
+            (AtmsInterface::ClientController, "getCallingPackage") => {
+                let token = binder_u64(args.first());
+                let package = state.calling_package(
+                    token,
+                    acos_parcel::calling_uid(),
+                    acos_parcel::calling_pid(),
+                );
+                vec![Value::Str(package)]
             }
             (AtmsInterface::ClientController, "getRequestedOrientation") => {
                 vec![Value::Int(-1)]
