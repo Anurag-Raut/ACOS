@@ -1606,6 +1606,24 @@ Crash `failure_class` distribution (26 crashes): `java.lang.UnsupportedOperation
 
 All three post-fix runs logged `ACOSLAUNCH MARK main-thread-handler initialized` in `launcher.stderr.log`.
 
+## P
+
+Branch `v0100/finish-p` from `b90bef2abfa08235f8c830b7cafbc7c2b5480ea4` (`origin/release/0.10.0`). Scope: `crates/acos-services/src/pms.rs`, `crates/acos-services/tests/instant_app_query.rs`, and this report section. No docs, generated files, or unrelated `IPackageManager` methods changed.
+
+### Summary
+
+| Item | Value |
+|---|---|
+| Base SHA | `b90bef2abfa08235f8c830b7cafbc7c2b5480ea4` |
+| Change | Handle `IPackageManager.isInstantApp` (code 146, `(String, int) -> boolean`) in `PmsService::call` |
+| Validation | Reject wrong arity/types and any `userId != 0` (`USER_SYSTEM`) with `ServiceError::BadRequest` (`EX_ILLEGAL_ARGUMENT`) |
+| Answer | Return `false` for own, unknown, and null package names in user `0` (no ephemeral installs exist) |
+| Non-regression | `notifyPackageUse` (code 105) remains `UNSUPPORTED_ANDROID_API` |
+
+### Baseline Failure (before fix)
+
+`cargo test -p acos-services --test instant_app_query` on unpatched `pms.rs`: `1 passed; 3 failed` (`notify_package_use_remains_unsupported` passed; all three `isInstantApp` tests failed with `UnsupportedAndroidApi { interface: "android.content.pm.IPackageManager", code: 146, method: "isInstantApp" }`).
+
 ### Checks
 
 | Command | Result |
@@ -1625,3 +1643,25 @@ All three post-fix runs logged `ACOSLAUNCH MARK main-thread-handler initialized`
 - The `DeviceHelper.backgroundFetchDeviceName$lambda$0` background thread now proceeds past `apply()` to `HttpsURLConnectionImpl.getInputStream()`, where the offline replay logs `EAI_NODATA` / `ENETUNREACH` as a warning.
 - Metrics impact: one reflective field write per guest process launch (~negligible); no Rust runtime binary behavior changed, and no release metrics table update was needed.
 - Raw artifacts and disposable `.cache/target` are excluded from Git.
+
+| `cargo test -p acos-services --lib` | `482 passed; 0 failed; 0 ignored` |
+| `cargo test -p acos-services --test instant_app_query` | `4 passed; 0 failed; 0 ignored` |
+| `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` | Built cleanly (`1m 16s`) |
+| `python3 tools/compat/run-app-set.py ... --only "AnkiDroid,Element Classic"` | Exit 0; both pinned SHA-256 matched; zero `IPackageManager:146` / `isInstantApp` unsupported hits in `sweep.json`, `session-exit.json`, or `logcat.txt` |
+| `tools/verify/check-layout.sh` | `check-layout: ok` |
+| `git diff --check` | Exit 0 (clean) |
+
+Note: `acos-services --lib` initially failed on 3 missing gitignored fixture APKs (`counter.apk`, `service-provider.apk`, `launcher.apk`, `hello-views.apk`); read-only symlinks from the shared fixture build directory resolved them without modifying any source or shared cache.
+
+### Before / After Replay Evidence
+
+| App (SHA-256) | Before (`compat-run/132572`) | After (`P` replay) |
+|---|---|---|
+| AnkiDroid 2.25.3 (`c7056f61...`) | `crash` (`LOOPER_THREW`, `activity_resumed=false`, `wall_ms=207`, `peak=61MiB`): `UnsupportedOperationException: unsupported Android API: android.content.pm.IPackageManager code 146 (isInstantApp)` in `InternalLeakCanary.isInstantApp` | `crash` (`GUEST_EXITED` / `POST_RESUME_NOT_READY`, `activity_resumed=true`, `wall_ms=5919`, `peak=96MiB`, `guest_exit=0`): cleared `isInstantApp`; downstream `first-traversal-timeout` (`deadline_ms=2000`), 4x `IActivityTaskManager::startActivity` `SERVICE_BAD_REQUEST` (`unmodelled Parcel.VAL_* tag 21`), `WebViewFactory.getProvider` `UnsupportedOperationException` (`webview` off), `PermissionControllerManager` missing package, and ACRA `SharedPreferencesImpl` NPE / `CollectorException` |
+| Element Classic 1.6.62 (`6ce8ee6c...`) | `crash` (`LOOPER_THREW`, `activity_resumed=false`, `wall_ms=364`, `peak=117MiB`): `UnsupportedOperationException: unsupported Android API: android.content.pm.IPackageManager code 146 (isInstantApp)` in `io.realm.Realm.isInstantApp` | `crash` (`APP_CRASHED` / `LOOPER_THREW`, `activity_resumed=false`, `wall_ms=479`, `peak=135MiB`, `guest_exit=1`, `unsupported_api_count=0`): cleared `isInstantApp` and progressed past `Realm.init`; downstream `KeyStoreException: AndroidKeyStore not found` (`NoSuchAlgorithmException`, `security.keystore` module is off) |
+
+### Limitations and Metrics Impact
+
+- Query-only fix; no ephemeral/instant installs are supported and no cross-user permission table exists in `PmsService::call` (`USER_SYSTEM = 0` only).
+- Neither target app works end-to-end yet; both hit distinct downstream blockers listed above.
+- Negligible runtime cost: one constant-time match arm on `IPackageManager::isInstantApp` returning `Value::Bool(false)`.
