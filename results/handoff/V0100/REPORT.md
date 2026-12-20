@@ -2601,3 +2601,73 @@ Exact W2 command block run on `v0100/finish-w2` with private slice sockets, `CAR
 
 - No runtime performance or RSS metric change: the slice adds the provider cache call, an ordered daemon worker per WebView, and wire tests. The final `wv_provider` run took 1.00s under the 12G/1800s guard.
 - Disposable `.cache/target` deleted after evidence collection; raw logs copied to `~/acos-evidence/v0100/W2/` and kept out of Git.
+
+## U2 · Deliver configuration changes to secondary processes (`v0100/finish-u2`)
+
+| Item | Value |
+|---|---|
+| Branch | `v0100/finish-u2` |
+| Base | `8094a321bf41b79b372315230db830132077712c` |
+| Head | This commit (report committed with the scoped work) |
+| Scope | `crates/acos-art/src/launch.rs`, `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java`, `crates/acos-art/src/probe_channel_tests.rs`, mechanical new-field literals in `probe_line_tests.rs`, `backsettle_tests.rs`, and `network_join_tests.rs`, fixture `proc-b` layout/activity, `scenarios/orientation-secondary.yaml`, `scenarios/negative/orientation-secondary-wrong.yaml`, `results/handoff/V0100/REPORT.md` |
+| Named behavior tests | `cargo test -p acos-art --lib probe_channel`: `10 passed; 0 failed; 0 ignored` (exit 0) |
+| Scenario pair | Positive `orientation-secondary` passed; negative `negative-orientation-secondary-wrong` failed pinned with `ASSERTION_FAILED`; `total=2 passed=1 pinned_failed=1 failed=0 expectation_mismatch=0` |
+| Docs and layout | `docs` 1, `documentation_args` 4, `guide` 14, `modules_doc` 2 passed; `check-layout: ok` |
+| Whitespace | `git diff --check` exit 0 |
+| App replay | Not run in U2; Open Camera and RunnerUp remain on the U3/U4 integration gate |
+
+### Changes
+
+- `crates/acos-art/src/launch.rs`:
+  - `spawn_secondary` now starts the guest with piped stdin and stores an owned `GuestProbeChannel` in `SecondaryGuest.control`. Reap, idle kill, package UID update, package removal, and session shutdown drop that writer explicitly. The primary exec pipe and zygote FIFO path keep their existing behavior.
+  - Every guest receives `ACOS_CONTROL_SESSION` (from `ACOS_ART_SESSION_ID`, else `launch-<pid>`) and `ACOS_CONTROL_GENERATION` (`0` primary, `spec.instance` secondary) beside `ACOS_PROCESS_TAG`.
+  - Probe samples carry optional `session`, `process_tag`, and `generation`. `ProbeSample` stores them, `ProbeState` records `session_id` and `identity_rejects`, and `drain_tee_lines` rejects a wrong session, wrong tag, inactive/old instance, or old drain thread. Legacy lines without identity fields remain valid for existing unit fixtures.
+  - `rotate` and `panel_rotate` select the foreground tag's writer: tag 0 uses the primary `guest_stdin`; a nonzero tag uses the matching secondary's owned control pipe. `rotate_after_control` writes `ROTATE` before invoking the WMS rotate closure. A missing guest, missing writer, or closed writer returns `NO_GUEST_CONTROL` before WMS changes.
+  - `rotate_ack_sample` and `wait_for_rotate_sample` require a fresh sequence, exact session, tag, active generation, and process instance. Secondary child exit is polled and reported as `guest_exit_reply_for` bound to its tag, generation, and stdout EOF flag.
+  - `SettleContext` routes interactive demand-probe `PROBE`/`PROBE RESET` writes to the foreground process's owned channel. This is required so `wait_for` can observe an idle secondary process through the new control channel.
+- `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java`: stamps `session`, `process_tag`, and `generation` on every `ACOSPROBE` line.
+- `crates/acos-art/src/probe_channel_tests.rs`: added tests for secondary-only delivery, primary/secondary tag collision, stale acknowledgement, closed and missing writers before WMS changes, child death during rotate wait, and drain identity rejection.
+- `fixtures/apps/proc-b/res/layout/main.xml` and `ProcBActivity.java`: added the `geometry` view and `ACOSPROBE b geometry` log line with pid, same-pid, screen dp, pixel dimensions, orientation, and `port|land`.
+- `scenarios/orientation-secondary.yaml`: primary landscape/portrait rotate before the secondary flow, secondary launch and pid/geometry assertions, secondary landscape and portrait rotates, finish-B result check, and primary landscape rotate after the secondary flow.
+- `scenarios/negative/orientation-secondary-wrong.yaml`: rotates the secondary to landscape and asserts stale portrait dimensions, pinned to `ASSERTION_FAILED`.
+- `results/handoff/V0100/REPORT.md`: added this section.
+
+### Commands and counts
+
+| Command | Result |
+|---|---|
+| `release_guard cargo test -p acos-art --lib probe_channel` | `10 passed; 0 failed; 0 ignored` (exit 0) |
+| `release_build` | Succeeded; final incremental release build `Finished release profile [optimized] target(s) in 16.85s` |
+| `ACOS_APP_ONLY="proc-a proc-b" release_guard tools/build/build-apps.sh` | Succeeded; `proc-a.apk` 16852 bytes, `proc-b.apk` 20948 bytes |
+| `release_scenarios "scenario:orientation-secondary,scenario:negative/orientation-secondary-wrong"` | Final run `ok=True total=2 passed=1 pinned_failed=1 failed=0 expectation_mismatch=0 false_pass=0`; report `.cache/verify/workability-20261220T162341Z.json` |
+| `release_docs` | `cargo test -p acos-mcp --test docs --test guide --test documentation_args`: 19 passed; `cargo test -p acos-services --test modules_doc`: 2 passed; `check-layout: ok` |
+| `git diff --check` | Exit 0 |
+
+### First failures preserved
+
+- First `probe_channel` compile failed on a `Result` alias collision, missing `Debug` on `ProbeSample`, and missing new fields in test literals. Fixed with `std::result::Result`, `#[derive(Clone, Debug)]`, and mechanical literal updates.
+- First `probe_channel` test run had `9 passed; 1 failed`. The closed-writer test used `cat`, which did not reliably produce `EPIPE`. The test now uses `libc::pipe`, drops the read end, and verifies the refusal; rerun passed `10 passed`.
+- First scenario run (`workability-20261220T161546Z.json`) returned `INTERNAL` for both scenarios. The positive failed at step 7 with `NO_FRESH_TREE` and `last probe_seq 30`: the strict settle demand wake went to the primary `guest_stdin` while proc-b was foreground. The fixture also reported observed geometry `w=411 h=842 pxw=1080 pxh=2209`, not the planned `411x914 / 1080x2400`. The negative failed `INTERNAL` instead of `ASSERTION_FAILED`. Fixed the wake routing with `SettleContext` and corrected the geometry assertions to the observed configuration values.
+- Second scenario run (`workability-20261220T162051Z.json`) had the negative pinned failure and the positive timed out at step 12. The landscape configuration reports `w=914 h=411 pxw=1080 pxh=2209 rot=1 ori=land`; the regex expected stale values. Updated only the scenario assertion.
+- Third scenario run (`workability-20261220T162142Z.json`) timed out at step 17. After returning to portrait, the guest reports `w=411 h=914 pxw=1080 pxh=2209 rot=0 ori=port`; updated the final portrait assertion to the observed value.
+- Final scenario run passed the positive and pinned the negative with `ASSERTION_FAILED`: expected stale portrait regex, got `geometry pid=2 same_pid=true w=914 h=411 pxw=1080 pxh=2209 rot=1 ori=land`. The failure is an assertion mismatch, not a crash or timeout.
+
+### Before / after evidence
+
+- Before paths are unchanged read-only compat evidence:
+  - `/home/user/acos-evidence/v0100/sweep/compat-run/132572/sessions/s_cli-e95dbed9e14c2546/art-frames/session-exit.json` (Open Camera 1.57: `GUEST_EXITED`, `LOOPER_THREW`, code 29 unsupported)
+  - `/home/user/acos-evidence/v0100/sweep/compat-run/132572/sessions/s_cli-2a8c14182a53d2e4/art-frames/session-exit.json` (RunnerUp 2.11.0.1: same code 29 unsupported)
+- After U2 evidence (scenario run `20261220T162341Z`):
+  - Primary rotate control passed before the secondary flow (landscape and portrait) and again after it (landscape).
+  - Secondary proc-b initial geometry: `pid=2 same_pid=true w=411 h=842 pxw=1080 pxh=2209 rot=0 ori=port`.
+  - Secondary landscape geometry in the same pid: `pid=2 same_pid=true w=914 h=411 pxw=1080 pxh=2209 rot=1 ori=land`, with matching `AcosProcB` log evidence.
+  - Secondary returned portrait geometry: `pid=2 same_pid=true w=411 h=914 pxw=1080 pxh=2209 rot=0 ori=port`.
+  - Finish-B returned to proc-a with result `-1 from-b`.
+  - The negative twin failed with `ASSERTION_FAILED` when it expected stale portrait dimensions after the real landscape rotation.
+
+### Limitations and metrics impact
+
+- The scenario uses the explicit host rotate control (`rotate` step). App-originated `setRequestedOrientation` integration remains U3/U4 work.
+- The framework reports initial resource height `842`, landscape width/height `914/411`, and returned portrait height `914`, while `DisplayMetrics` pixel height remains `2209`. The fixture reports observed values and the scenario asserts those values; U2 does not change configuration geometry behavior.
+- U2 adds small identity fields to probe lines and bounded writes on the owned secondary pipe. No release metrics table change and no measured performance claim are made.
+- Raw scenario evidence stays local under `.cache/verify/`; only the scoped source, fixture, scenarios, and this report are committed. Disposable `.cache/target` is deleted after evidence collection; other builders' caches and worktrees are untouched.

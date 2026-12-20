@@ -4,7 +4,9 @@ import android.app.Activity;
 import android.app.PendingIntent;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.res.Configuration;
 import android.os.Bundle;
+import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.View;
 import android.widget.Button;
@@ -36,6 +38,24 @@ public class ProcBActivity extends Activity {
     public static final String RESULT_DATA = "from-b";
 
     private TextView status;
+    /** U2: first process pid seen by this activity class; rotation relaunch must keep it. */
+    private static int sFirstPid = -1;
+
+    private String geometryLine() {
+        Configuration cfg = getResources().getConfiguration();
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        int pid = android.os.Process.myPid();
+        if (sFirstPid < 0) {
+            sFirstPid = pid;
+        }
+        boolean landscape = cfg.orientation == Configuration.ORIENTATION_LANDSCAPE;
+        return "geometry pid=" + pid
+                + " same_pid=" + (pid == sFirstPid)
+                + " w=" + cfg.screenWidthDp + " h=" + cfg.screenHeightDp
+                + " pxw=" + dm.widthPixels + " pxh=" + dm.heightPixels
+                + " rot=" + (landscape ? 1 : 0)
+                + " ori=" + (landscape ? "land" : "port");
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -76,6 +96,9 @@ public class ProcBActivity extends Activity {
                 + " pid=" + android.os.Process.myPid();
         Log.i(TAG, line);
         status.setText("B\n" + line);
+        String geometry = geometryLine();
+        ((TextView) findViewById(R.id.geometry)).setText(geometry);
+        Log.i(TAG, "ACOSPROBE b " + geometry);
 
         SharedPreferences prefs = getSharedPreferences("mproc_reset", MODE_PRIVATE);
         int visits = prefs.getInt("visits", 0) + 1;
