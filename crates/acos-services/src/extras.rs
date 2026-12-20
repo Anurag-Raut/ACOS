@@ -20,11 +20,64 @@
 //!
 //! Everything else is a structured [`ServiceError::UnsupportedAndroidApi`].
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
 use acos_aidl::MethodInfo;
 
 use crate::error::{Result, ServiceError};
 use crate::host::{CallResult, ServiceObject};
 use crate::value::{Parcelable, Value};
+
+/// Process-global registry of provisioned package storage views.
+///
+/// The ART launcher provisions `<session>/<pkg>` and registers the host view
+/// root mounted at the guest's `/storage/emulated/0`. The storage service uses
+/// this map to advertise `mounted` only for a provisioned package and to map
+/// `mkdirs`/`fixupAppDir` onto the host tree without exposing another package.
+static STORAGE_VIEWS: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
+
+fn storage_views() -> &'static Mutex<HashMap<String, PathBuf>> {
+    STORAGE_VIEWS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Record the host directory mounted as the package's `/storage/emulated/0`.
+pub fn register_storage_view(package: &str, view_root: &Path) {
+    let mut views = storage_views()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    views.insert(package.to_string(), view_root.to_path_buf());
+}
+
+/// Remove a package's storage registration (used by tests and session reset).
+pub fn unregister_storage_view(package: &str) {
+    let mut views = storage_views()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    views.remove(package);
+}
+
+/// The host view root for `package`, only when it is still a real directory.
+#[must_use]
+pub fn storage_view_for(package: &str) -> Option<PathBuf> {
+    let path = {
+        let views = storage_views()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        views.get(package)?.clone()
+    };
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => Some(path),
+        _ => None,
+    }
+}
+
+/// Whether `package` has a provisioned private storage view on this host.
+#[must_use]
+pub fn is_storage_view_provisioned(package: &str) -> bool {
+    storage_view_for(package).is_some()
+}
 
 /// `ShortcutManager`'s platform cap for a normal application
 /// (`ShortcutService.getMaxShortcutCountPerActivity`).
@@ -65,10 +118,8 @@ fn typed_null() -> Value {
 /// `parcelable.rs`): id, path, internal path, description, five flags, max file
 /// size, owner `UserHandle`, nullable UUID, fsUuid, state. The UUID is `null`
 /// because an emulated volume has none (`StorageManagerService` passes null for
-/// `sPrimaryStorageUuid` on emulated devices); the state is `mounted`, the fs
-/// label is absent.
-#[must_use]
-pub fn primary_emulated_volume() -> Value {
+/// `sPrimaryStorageUuid` on emulated devices); the fs label is absent.
+fn emulated_volume(state: &str) -> Value {
     Value::Parcelable(Parcelable::ordered(
         "android.os.storage.StorageVolume",
         vec![
@@ -91,9 +142,123 @@ pub fn primary_emulated_volume() -> Value {
                 values: Vec::new(),
             },
             Value::Str8(None), // fsUuid
-            Value::Str8(Some("mounted".into())),
+            Value::Str8(Some(state.into())),
         ],
     ))
+}
+
+/// The one emulated volume in its mounted state (the historic public helper).
+#[must_use]
+pub fn primary_emulated_volume() -> Value {
+    emulated_volume("mounted")
+}
+
+fn storage_error(message: impl Into<String>) -> ServiceError {
+    ServiceError::android(crate::exception::EX_SECURITY, message)
+}
+
+fn valid_storage_package(package: &str) -> bool {
+    !package.is_empty()
+        && package.len() <= 255
+        && !package.starts_with('.')
+        && package
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Parse a guest path below `/storage/emulated/0/Android/data/<pkg>/` into the
+/// package name and the relative components beginning at `files` or `cache`.
+fn parse_app_storage_path(raw: &str) -> std::result::Result<(String, Vec<String>), String> {
+    if raw.contains('\0') {
+        return Err(format!("Invalid app storage path: {raw}"));
+    }
+    let Some(rest) = raw.strip_prefix("/storage/emulated/0/") else {
+        return Err(format!(
+            "Invalid app storage path: {raw} is outside /storage/emulated/0"
+        ));
+    };
+    let trimmed = rest.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(format!("Invalid app storage path: {raw}"));
+    }
+    let mut parts = Vec::new();
+    for part in trimmed.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err(format!("Invalid app storage path: {raw}"));
+        }
+        parts.push(part);
+    }
+    if parts.len() < 4 || parts[0] != "Android" || parts[1] != "data" {
+        return Err(format!("Invalid app storage path: {raw}"));
+    }
+    let package = parts[2];
+    if !valid_storage_package(package) {
+        return Err(format!("Invalid app storage path: {raw}"));
+    }
+    if !matches!(parts[3], "files" | "cache") {
+        return Err(format!(
+            "Invalid app storage path: {raw} is not under files or cache"
+        ));
+    }
+    Ok((
+        package.to_string(),
+        parts[3..].iter().map(|p| (*p).to_string()).collect(),
+    ))
+}
+
+fn ensure_real_dir(path: &Path, create: bool) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("{} is not a real directory", path.display()),
+                ));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && create => {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(path)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Walk `<view_root>/Android/data/<package>/<rel...>` without following
+/// symlinks; create missing directories only when `create` is true.
+fn host_app_dir(
+    view_root: &Path,
+    package: &str,
+    rel: &[String],
+    create: bool,
+) -> Result<PathBuf> {
+    ensure_real_dir(view_root, false)
+        .map_err(|error| storage_error(format!("storage view is invalid: {error}")))?;
+    let mut current = view_root.to_path_buf();
+    for component in ["Android", "data", package]
+        .into_iter()
+        .map(str::to_string)
+        .chain(rel.iter().cloned())
+    {
+        current.push(&component);
+        ensure_real_dir(&current, create).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                storage_error(format!(
+                    "refusing app storage path through {}: {error}",
+                    current.display()
+                ))
+            } else {
+                ServiceError::android(
+                    crate::exception::EX_ILLEGAL_STATE,
+                    format!("cannot prepare {}: {error}", current.display()),
+                )
+            }
+        })?;
+    }
+    Ok(current)
 }
 
 /// `IStorageManager` handler.
@@ -119,8 +284,15 @@ impl ServiceObject for StorageService {
             // for user 0; `getPrimaryStorageVolume()[0]` would NPE on an empty
             // array, so the array is never empty here.
             "getVolumeList" => {
-                let _ = (int_arg(args, 0), str_arg(args, 1), int_arg(args, 2));
-                vec![Value::List(Some(vec![primary_emulated_volume()]))]
+                let _ = (int_arg(args, 0), int_arg(args, 2));
+                let mounted = str_arg(args, 1)
+                    .as_deref()
+                    .is_some_and(is_storage_view_provisioned);
+                vec![Value::List(Some(vec![emulated_volume(if mounted {
+                    "mounted"
+                } else {
+                    "unmounted"
+                })]))]
             }
             "getPrimaryStorageUuid" => vec![Value::Str(Some("primary_physical".into()))],
             "getDisks" | "getVolumes" | "getVolumeRecords" => {
@@ -129,10 +301,60 @@ impl ServiceObject for StorageService {
             "lastMaintenance" => vec![Value::Long(0)],
             "isObbMounted" => vec![Value::Bool(false)],
             "getMountedObbPath" => vec![Value::Str(None)],
-            // A real vold would validate the path and create it. ACOS has no
-            // per-app storage sandbox to validate against; the framework calls
-            // this only for directories it is about to use.
-            "mkdirs" | "fixupAppDir" => Vec::new(),
+            "mkdirs" => {
+                let Some(calling) = str_arg(args, 0) else {
+                    return Err(ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: method.name.clone(),
+                        detail: "arg 0 (callingPkg) must be a string".into(),
+                    });
+                };
+                let Some(path) = str_arg(args, 1) else {
+                    return Err(ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: method.name.clone(),
+                        detail: "arg 1 (path) must be a string".into(),
+                    });
+                };
+                let (package, rel) = parse_app_storage_path(&path).map_err(storage_error)?;
+                if package != calling {
+                    return Err(storage_error(format!(
+                        "Invalid mkdirs path: {path} does not contain calling package {calling}"
+                    )));
+                }
+                let view = storage_view_for(&calling).ok_or_else(|| {
+                    storage_error(format!(
+                        "storage view for package {calling} is not provisioned"
+                    ))
+                })?;
+                host_app_dir(&view, &package, &rel, true)?;
+                Vec::new()
+            }
+            "fixupAppDir" => {
+                let Some(path) = str_arg(args, 0) else {
+                    return Err(ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: method.name.clone(),
+                        detail: "arg 0 (path) must be a string".into(),
+                    });
+                };
+                let (package, rel) = parse_app_storage_path(&path).map_err(storage_error)?;
+                let view = storage_view_for(&package).ok_or_else(|| {
+                    storage_error(format!(
+                        "storage view for package {package} is not provisioned"
+                    ))
+                })?;
+                let host = host_app_dir(&view, &package, &rel, false)?;
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|error| {
+                        ServiceError::android(
+                            crate::exception::EX_ILLEGAL_STATE,
+                            format!("cannot fix permissions on {}: {error}", host.display()),
+                        )
+                    })?;
+                Vec::new()
+            }
             "registerListener" | "unregisterListener" => Vec::new(),
             // Privileged device mutations: report honestly instead of a
             // fabricated success.
@@ -900,12 +1122,17 @@ mod tests {
     /// through the same codec the framework's `StorageVolume(Parcel)` uses.
     #[test]
     fn storage_get_volume_list_is_one_mounted_emulated_volume() {
+        let package = format!("com.acos.volume.{}", std::process::id());
+        let dir = std::env::temp_dir().join(format!("acos-extras-volume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        register_storage_view(&package, &dir);
         let mut service = StorageService::new();
         let reply = call(
             &mut service,
             "android.os.storage.IStorageManager",
             "getVolumeList",
-            &[Value::Int(0), Value::Str(Some("pkg".into())), Value::Int(0)],
+            &[Value::Int(0), Value::Str(Some(package.clone())), Value::Int(0)],
         );
         let Value::List(Some(items)) = &reply[0] else {
             panic!("getVolumeList must answer an array, got {:?}", reply[0]);
@@ -924,6 +1151,21 @@ mod tests {
                 .map(Parcelable::class),
             Some(Some("android.os.UserHandle"))
         );
+
+        // Unprovisioned packages never see the volume as mounted.
+        let unprovisioned = format!("com.acos.unprovisioned.{}", std::process::id());
+        unregister_storage_view(&unprovisioned);
+        let unmounted = call(
+            &mut service,
+            "android.os.storage.IStorageManager",
+            "getVolumeList",
+            &[Value::Int(0), Value::Str(Some(unprovisioned)), Value::Int(0)],
+        );
+        let Value::List(Some(items)) = &unmounted[0] else {
+            panic!("getVolumeList must answer an array");
+        };
+        let volume = items[0].as_parcelable().expect("a StorageVolume");
+        assert_eq!(volume.field(13).and_then(Value::as_str), Some("unmounted"));
 
         // Write the one-element array exactly as `writeTypedArray` does, then
         // read it back through the codec: count, presence marker, payload.
@@ -944,6 +1186,124 @@ mod tests {
             crate::parcelable::read_payload("android.os.storage.StorageVolume", &mut parcel)
                 .expect("decodes");
         assert_eq!(decoded.class(), Some("android.os.storage.StorageVolume"));
+        unregister_storage_view(&package);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storage_mkdirs_and_fixup_map_only_registered_packages_without_links() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let key = format!("{}-{}", std::process::id(), std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos());
+        let package = format!("com.acos.storage.{key}");
+        let other = format!("com.acos.other.{key}");
+        let root = std::env::temp_dir().join(format!("acos-extras-storage-{key}"));
+        let view = root.join("view");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&root)
+            .unwrap();
+        for dir in [
+            view.clone(),
+            view.join("Android"),
+            view.join("Android/data"),
+            view.join("Android/data").join(&package),
+        ] {
+            std::fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
+        }
+        let package_dir = view.join("Android/data").join(&package);
+        for leaf in ["files", "cache"] {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(package_dir.join(leaf))
+                .unwrap();
+        }
+        let outside = root.join("outside");
+        std::fs::DirBuilder::new().mode(0o700).create(&outside).unwrap();
+        register_storage_view(&package, &view);
+        let mut service = StorageService::new();
+        let iface = "android.os.storage.IStorageManager";
+
+        let files_deep = format!("/storage/emulated/0/Android/data/{package}/files/sub/deep");
+        call(
+            &mut service,
+            iface,
+            "mkdirs",
+            &[Value::Str(Some(package.clone())), Value::Str(Some(files_deep.clone()))],
+        );
+        let host_deep = package_dir.join("files/sub/deep");
+        assert!(host_deep.is_dir(), "mkdirs must create the mapped host dir");
+        assert_eq!(
+            std::fs::metadata(&host_deep).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        std::fs::set_permissions(&host_deep, std::fs::Permissions::from_mode(0o755)).unwrap();
+        call(
+            &mut service,
+            iface,
+            "fixupAppDir",
+            &[Value::Str(Some(files_deep.clone()))],
+        );
+        assert_eq!(
+            std::fs::metadata(&host_deep).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        // Wrong calling package, traversal, a non-files/cache path, an
+        // unprovisioned package and a symlinked component are all refused.
+        let other_path = format!("/storage/emulated/0/Android/data/{other}/files/sub");
+        let wrong_leaf = format!("/storage/emulated/0/Android/data/{package}/other");
+        for (calling, path) in [
+            (&other, files_deep.as_str()),
+            (
+                &package,
+                "/storage/emulated/0/Android/data/com.acos.storage/../files",
+            ),
+            (&package, wrong_leaf.as_str()),
+            (&other, other_path.as_str()),
+        ] {
+            let error = service
+                .call(
+                    iface,
+                    method(iface, "mkdirs"),
+                    &[Value::Str(Some(calling.clone())), Value::Str(Some(path.to_string()))],
+                )
+                .expect_err("invalid mkdir request must fail");
+            assert!(matches!(error, ServiceError::Android { .. }), "{error}");
+        }
+        let link = package_dir.join("files/escape");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let escaped = format!("/storage/emulated/0/Android/data/{package}/files/escape/sub");
+        assert!(
+            service
+                .call(
+                    iface,
+                    method(iface, "mkdirs"),
+                    &[
+                        Value::Str(Some(package.clone())),
+                        Value::Str(Some(escaped.clone())),
+                    ],
+                )
+                .is_err(),
+            "symlink component must be refused"
+        );
+        assert!(
+            service
+                .call(
+                    iface,
+                    method(iface, "fixupAppDir"),
+                    &[Value::Str(Some(escaped))],
+                )
+                .is_err(),
+            "symlink component must be refused for fixup"
+        );
+        assert!(!outside.join("sub").exists(), "symlink target was modified");
+
+        unregister_storage_view(&package);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
