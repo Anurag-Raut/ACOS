@@ -152,6 +152,7 @@ pub fn synthetic_manifest() -> acos_apk::manifest::Manifest {
             init_order: None,
             label: None,
             label_ref: None,
+            theme: None,
             intent_filters: vec![acos_apk::manifest::IntentFilter {
                 actions: vec![ACTION_C2DM_REGISTER.to_string()],
                 categories: Vec::new(),

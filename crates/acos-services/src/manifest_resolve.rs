@@ -57,6 +57,14 @@ pub struct LauncherActivity {
     /// (`acos_wm::RotationRelaunch::for_rotation`).
     pub config_changes: i32,
     pub activity_config_changes: Vec<(String, i32)>,
+    /// `ActivityInfo.theme` of the chosen launcher: its declared `android:theme`
+    /// resource id, or the target's for an `<activity-alias>`. `0` when none is
+    /// declared, so `ActivityInfo.getThemeResource()` falls back to
+    /// `ApplicationInfo.theme`.
+    pub theme: u32,
+    /// Every declared (non-alias) activity's `android:theme`, `0` when absent.
+    /// Mirrors [`Self::activity_config_changes`].
+    pub activity_themes: Vec<(String, u32)>,
     /// Every enabled launcher candidate in resolution order (declaration
     /// order within the alias and activity groups), as `component` names.
     pub candidates: Vec<String>,
@@ -143,6 +151,7 @@ struct Decl {
     icon: Option<u32>,
     launcher: bool,
     config_changes: Option<i32>,
+    theme: Option<u32>,
 }
 
 /// Walk the AXML DOM exactly as `PackageParser.parseBaseApplication` does.
@@ -243,6 +252,12 @@ pub fn resolve_from_dom(doc: &XmlDocument) -> Result<LauncherActivity, LauncherE
         .config_changes
         .or_else(|| target_decl.and_then(|d| d.config_changes))
         .unwrap_or(0);
+    // `parseActivityAlias` copies the target's `theme`; an alias has no
+    // `android:theme` of its own.
+    let theme = chosen
+        .theme
+        .or_else(|| target_decl.and_then(|d| d.theme))
+        .unwrap_or(0);
     Ok(LauncherActivity {
         component: chosen.name.clone(),
         target: chosen.target.clone(),
@@ -254,6 +269,12 @@ pub fn resolve_from_dom(doc: &XmlDocument) -> Result<LauncherActivity, LauncherE
             .iter()
             .filter(|d| !d.alias)
             .map(|d| (d.name.clone(), get_activity_config_changes(d.config_changes.unwrap_or(0))))
+            .collect(),
+        theme,
+        activity_themes: decls
+            .iter()
+            .filter(|d| !d.alias)
+            .map(|d| (d.name.clone(), d.theme.unwrap_or(0)))
             .collect(),
         candidates: ordered.into_iter().map(|d| d.name.clone()).collect(),
     })
@@ -290,6 +311,12 @@ fn parse_component(node: &XmlNode, package: &str, alias: bool) -> Option<Decl> {
     } else {
         attr_int(node, "configChanges")
     };
+    // An alias inherits its target's theme (`parseActivityAlias`).
+    let theme = if alias {
+        None
+    } else {
+        attr_ref(node, "theme")
+    };
     Some(Decl {
         name,
         target,
@@ -299,6 +326,7 @@ fn parse_component(node: &XmlNode, package: &str, alias: bool) -> Option<Decl> {
         icon: attr_ref(node, "icon"),
         launcher,
         config_changes,
+        theme,
     })
 }
 
@@ -844,6 +872,59 @@ mod tests {
         assert!(got.alias);
         assert_eq!(got.config_changes & 0xD80, 0xD80);
         assert!(!acos_wm::RotationRelaunch::for_rotation(got.config_changes).relaunches());
+    }
+
+    #[test]
+    fn activity_themes_are_per_class_and_alias_inherits_target_theme() {
+        const FIRST: u32 = 0x7f14_02ec;
+        const SECOND: u32 = 0x7f14_02e1;
+        let doc = dom(vec![
+            attr_node(
+                "activity",
+                &[("name", s(".First")), ("theme", r(FIRST))],
+                vec![],
+            ),
+            attr_node(
+                "activity",
+                &[("name", s(".Second")), ("theme", r(SECOND))],
+                vec![],
+            ),
+            attr_node("activity", &[("name", s(".NoTheme"))], vec![]),
+            attr_node(
+                "activity-alias",
+                &[("name", s(".Alias")), ("targetActivity", s(".First"))],
+                vec![filter()],
+            ),
+        ]);
+        let got = resolve_from_dom(&doc).unwrap();
+        assert!(got.alias);
+        assert_eq!(got.component, "dev.acos.test.Alias");
+        assert_eq!(got.target.as_deref(), Some("dev.acos.test.First"));
+        assert_eq!(got.theme, FIRST);
+        assert_eq!(
+            got.activity_themes,
+            vec![
+                ("dev.acos.test.First".to_string(), FIRST),
+                ("dev.acos.test.Second".to_string(), SECOND),
+                ("dev.acos.test.NoTheme".to_string(), 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn absent_launcher_theme_stays_zero_for_application_fallback() {
+        let doc = dom(vec![attr_node(
+            "activity",
+            &[("name", s(".Main"))],
+            vec![filter()],
+        )]);
+        let got = resolve_from_dom(&doc).unwrap();
+        assert_eq!(got.component, "dev.acos.test.Main");
+        assert_eq!(got.theme, 0, "0 lets ActivityInfo.getThemeResource fall back");
+        assert_eq!(
+            got.activity_themes,
+            vec![("dev.acos.test.Main".to_string(), 0)]
+        );
     }
 
     #[test]

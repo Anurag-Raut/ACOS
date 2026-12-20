@@ -273,6 +273,11 @@ pub struct Component {
     pub init_order: Option<i32>,
     pub label: Option<String>,
     pub label_ref: Option<u32>,
+    /// `android:theme` resource ID; `None` when absent (the platform falls back
+    /// to `ApplicationInfo.theme`). For `<activity-alias>`, the target
+    /// activity's theme (`PackageParser.parseActivityAlias`: `info.theme =
+    /// target.info.theme`).
+    pub theme: Option<u32>,
     pub intent_filters: Vec<IntentFilter>,
     /// `<activity-alias android:targetActivity>` as a fully qualified class
     /// name (`ActivityInfo.targetActivity`, which `ActivityThread` loads);
@@ -804,6 +809,27 @@ fn parse_activities(
             out.push(component);
         }
     }
+    // `parseActivityAlias` copies the target's `theme`; an alias has no
+    // `android:theme` of its own in the manifest schema.
+    let alias_themes: Vec<(usize, Option<u32>)> = out
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.kind == ComponentKind::ActivityAlias)
+        .map(|(i, c)| {
+            let theme = c
+                .target_activity
+                .as_deref()
+                .and_then(|target| {
+                    out.iter()
+                        .find(|t| t.kind == ComponentKind::Activity && t.name == target)
+                })
+                .and_then(|t| t.theme);
+            (i, theme)
+        })
+        .collect();
+    for (i, theme) in alias_themes {
+        out[i].theme = theme;
+    }
     out
 }
 
@@ -875,6 +901,9 @@ fn parse_component(
         init_order: init_order_of(node, res),
         label,
         label_ref,
+        theme: (kind == ComponentKind::Activity)
+            .then(|| attr_ref(node, "theme"))
+            .flatten(),
         intent_filters,
         target_activity: attr_string_resolved(node, "targetActivity", res)
             .map(|t| fq_name(package, &t)),
@@ -1637,6 +1666,92 @@ mod tests {
             MetaDataValue::Reference(id) => assert_ne!(id, 0, "a resolved @xml resource id"),
             ref other => panic!("expected a resource reference, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn activity_themes_parse_overrides_inherit_through_alias_and_keep_absent_none() {
+        const APP_THEME: u32 = 0x7f14_02f9;
+        const FIRST: u32 = 0x7f14_02ec;
+        const SECOND: u32 = 0x7f14_02fa;
+        let dom = XmlDocument {
+            strings: Vec::new(),
+            resource_ids: Vec::new(),
+            root: node(
+                "manifest",
+                vec![attr("package", TypedValue::String("pkg".into()))],
+                vec![node(
+                    "application",
+                    vec![
+                        attr("name", TypedValue::String(".App".into())),
+                        attr("theme", TypedValue::Reference(APP_THEME)),
+                    ],
+                    vec![
+                        node(
+                            "activity",
+                            vec![
+                                attr("name", TypedValue::String(".First".into())),
+                                attr("theme", TypedValue::Reference(FIRST)),
+                            ],
+                            Vec::new(),
+                        ),
+                        node(
+                            "activity",
+                            vec![
+                                attr("name", TypedValue::String(".Second".into())),
+                                attr("theme", TypedValue::Reference(SECOND)),
+                            ],
+                            Vec::new(),
+                        ),
+                        node(
+                            "activity",
+                            vec![attr("name", TypedValue::String(".NoTheme".into()))],
+                            Vec::new(),
+                        ),
+                        node(
+                            "activity-alias",
+                            vec![
+                                attr("name", TypedValue::String(".Alias".into())),
+                                attr(
+                                    "targetActivity",
+                                    TypedValue::String(".First".into()),
+                                ),
+                            ],
+                            Vec::new(),
+                        ),
+                    ],
+                )],
+            ),
+        };
+        let manifest = Manifest::parse(&dom).expect("manifest");
+        assert_eq!(manifest.application.theme, Some(APP_THEME));
+        let theme_of = |name: &str| {
+            manifest
+                .activities
+                .iter()
+                .find(|c| c.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+                .theme
+        };
+        assert_eq!(theme_of("pkg.First"), Some(FIRST));
+        assert_eq!(theme_of("pkg.Second"), Some(SECOND));
+        assert_eq!(theme_of("pkg.NoTheme"), None);
+        assert_eq!(
+            (theme_of("pkg.NoTheme"), manifest.application.theme),
+            (None, Some(APP_THEME)),
+            "absent activity theme keeps app-theme fallback"
+        );
+        assert_eq!(
+            theme_of("pkg.Alias"),
+            Some(FIRST),
+            "activity-alias inherits its target's theme"
+        );
+        let alias = manifest
+            .activities
+            .iter()
+            .find(|c| c.name == "pkg.Alias")
+            .expect("alias");
+        assert_eq!(alias.kind, ComponentKind::ActivityAlias);
+        assert_eq!(alias.target_activity.as_deref(), Some("pkg.First"));
     }
 }
 

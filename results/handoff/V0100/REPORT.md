@@ -2226,3 +2226,97 @@ Exact `guest_crash_detail.causes` equality: archived `132572` == baseline == rev
 - T1 may use the pinned activity theme IDs and classes for VLC `OnboardingActivity` and Gotify `LoginActivity`; T2 may rely only on the proved declared-theme selection and must still handle VLC's `NO_FRESH_FRAME` downstream failure.
 - No performance metric impact from this slice. Corrected-arm RSS (`VLC 164 MiB`, `Gotify 99 MiB`) reflects reaching the activity UI rather than crashing in `onCreate`, not a product change.
 - Disposable `.cache/target` deleted after evidence collection; raw artifacts stay local under `.cache/T0-evidence/` and `~/acos-evidence/v0100/T0/`.
+
+## T1 · Parse activity themes
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-t1` |
+| Base | `3d8ce4fbd4f80cdeff26153bed325a13443f06d0` |
+| Scope | Activity `android:theme` data layer: AXML manifest parsing, launcher resolver fields, PMS `ActivityInfo.theme`; no launch-time theme application |
+| Changed files | `crates/acos-apk/src/manifest.rs`, `crates/acos-services/src/manifest_resolve.rs`, `crates/acos-services/src/pms.rs`, `crates/acos-services/src/ams_tests.rs`, `crates/acos-services/src/modules/gms.rs`, `crates/acos-services/tests/activity_themes.rs` |
+| Library tests | `acos-services --lib`: 484 passed, 0 failed; `acos-apk --lib`: 43 passed, 0 failed |
+| Behavior test | `acos-services --test activity_themes`: 2 passed, 0 failed |
+| Release build | `Finished release ... in 1m 07s` |
+| Docs/layout checks | `acos-mcp` docs 1, documentation_args 4, guide 14 passed; `acos-services` modules_doc 2 passed; `check-layout: ok`; `git diff --check` clean |
+| Replay `jq -e` | `true` for both completed runs |
+| Replay outcomes | VLC 3.7.2 `crash/APP_CRASHED`; Gotify 2.10.1 `crash/APP_CRASHED` (diagnostic causes preserved) |
+| Metrics impact | None |
+| Report | `results/handoff/V0100/REPORT.md` (this section) |
+
+### Data-layer changes
+
+- Added `Component.theme: Option<u32>` in `acos-apk`. `<activity android:theme>` is parsed with `attr_ref`. An absent activity theme stays `None`.
+- `<activity-alias>` inherits its target activity's parsed theme after all activities are collected, matching AOSP `PackageParser.parseActivityAlias` (`info.theme = target.info.theme`). An alias's own attributes are not read for `theme`.
+- `LauncherActivity` now carries `theme: u32` for the chosen launcher and `activity_themes: Vec<(String, u32)>` for every declared non-alias activity, mirroring `activity_config_changes`. An absent theme is `0` so `ActivityInfo.getThemeResource()` falls back to `ApplicationInfo.theme`. The launcher `theme` resolves an alias through its target declaration.
+- PMS `InstalledPackage::from_opened` sets `ActivityInfo.theme` from `c.theme.unwrap_or(0) as i32` instead of hard-coded `0`. Component literals in `ams_tests.rs` and `modules/gms.rs` now set `theme: None`.
+
+### Tests and pinned APK comparison
+
+- `crates/acos-apk/src/manifest.rs` unit test: synthetic binary DOM with two per-activity overrides, an alias targeting an overridden activity, an activity with no theme (application fallback), and application theme.
+- `crates/acos-services/src/manifest_resolve.rs` unit tests: per-class theme table, alias theme inheritance with launcher selection, and absent launcher theme staying `0`.
+- `crates/acos-services/tests/activity_themes.rs`:
+  - Synthetic binary manifest covers two overrides, alias target theme, absent theme, application fallback, resolver `theme`/`activity_themes`, and plain launcher zero fallback.
+  - Real pinned APKs match T0 declarations: VLC app `0x7f1402f9`, `OnboardingActivity` `0x7f1402ec`, launcher `StartActivity` `0x7f1402fa`; Gotify app `0x7f120012`, `LoginActivity` `0x7f120010`, launcher `InitializationActivity` `0x7f120012`. The test also checks resolver fields and PMS `ActivityInfo.theme`.
+  - The test locates APKs through `ACOS_COMPAT_APKS`, `/home/user/acos/.cache/compat-apks`, or `.cache/compat-apks`; no APK or cache path is committed.
+
+### Replay evidence and preserved diagnostic outcome
+
+- First run: `.cache/T1.T0RoL6` (compat scratch `.cache/compat-run/516500`), pinned `jq -e`: `true`. A duplicate retry `.cache/T1.7d6Nux` also returned `jq -e`: `true` with the same app results; both are local evidence.
+- Pinned APK hashes: VLC `727693d59c4d678c046386812a103209a25423460c9d22e38e12460f12402ab6`; Gotify `26d9e6b4175586024545e5a18f57ecb4cc5acb9bae9a643c07110fc183871e6e`.
+- VLC 3.7.2: `crash/APP_CRASHED`, cause remains `Unable to start activity ... OnboardingActivity`: `InflateException` inflating `androidx.constraintlayout.widget.ConstraintLayout` in `activity_onboarding`, with `UnsupportedOperationException: Failed to resolve attribute at index 13 ... theme ... 0x7f1402f9 Theme.VLC.Transparent`. Exact `guest_crash_detail.causes` equality to the archived T0 baseline `132572` is `true` (`s_cli-ea1c9b84485cb437`).
+- Gotify 2.10.1: `crash/APP_CRASHED`, cause remains `Unable to start activity ... LoginActivity`: `InflateException` inflating `com.google.android.material.button.MaterialButton` in `activity_login`, with `IllegalArgumentException: The style on this component requires your app theme to be Theme.MaterialComponents (or a descendant).` Exact `guest_crash_detail.causes` equality to the archived T0 baseline `132572` is `true` (`s_cli-04862c0603e0db8e`).
+- Both runs reached `activity_resumed: false` and `APP_CRASHED`; no app is reported as working. `unsupported_apis` is empty for both rows.
+
+### Limitations
+
+- This slice is the data layer only. Launch code (`launch.rs`/`LaunchMain.java`) is unchanged; T2 owns applying the declared theme and the final app signature gates.
+- Diagnostic crash outcomes are preserved exactly for VLC and Gotify; a new downstream failure is not part of this slice.
+- Raw replay artifacts and `.cache` paths stay local. Only the scoped source files, test file, and this report are committed.
+- No performance metric impact measured or claimed. Disposable this-worktree `.cache/target` was deleted after evidence collection.
+
+## T1 · Parse activity themes
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-t1` |
+| Base | `3d8ce4fbd4f80cdeff26153bed325a13443f06d0` |
+| Scope | Activity `android:theme` data layer only (`manifest.rs`, `manifest_resolve.rs`, `pms.rs`, minimal `Component` literal updates, new test target); no `launch.rs`/`LaunchMain.java` change |
+| Changed files | `crates/acos-apk/src/manifest.rs`, `crates/acos-services/src/manifest_resolve.rs`, `crates/acos-services/src/pms.rs`, `crates/acos-services/src/ams_tests.rs`, `crates/acos-services/src/modules/gms.rs`, `crates/acos-services/tests/activity_themes.rs`, `results/handoff/V0100/REPORT.md` |
+| Commands and counts | `acos-services --lib`: 484 passed; `acos-apk --lib`: 43 passed; `activity_themes`: 2 passed; release build: exit 0 (`1m 07s`); `release_docs`: docs 1, documentation_args 4, guide 14, modules_doc 2 passed; `check-layout: ok`; `git diff --check` clean |
+| Pinned replay checks | `run-app-set.py --only "Gotify,VLC"` completed twice; pinned `jq -e` checks `true` both times; expected app names and APK SHA-256 values matched |
+| Replay outcome | VLC 3.7.2 `crash`/`APP_CRASHED`; Gotify 2.10.1 `crash`/`APP_CRASHED`; both diagnostic causes equal the archived T0 `132572` causes |
+| Limitations | T1 stores and exposes theme IDs only; T2 still owns applying per-activity themes at launch and the final app signature gates |
+| Metric impact | None; data-layer change only |
+| Evidence | Local `.cache/T1.T0RoL6/` (first run), `.cache/T1.7d6Nux/` (repeat run), scratch `.cache/compat-run/516500/`; logs `.cache/T1-*.log` |
+| Report | `results/handoff/V0100/REPORT.md` (this section) |
+
+### Implementation
+
+- `Component.theme: Option<u32>` parses activity `android:theme` through `attr_ref`; only `<activity>` reads the attribute. `<activity-alias>` copies its target activity's theme after component collection (`PackageParser.parseActivityAlias`: `info.theme = target.info.theme`). Absent activity themes stay `None`.
+- `LauncherActivity` mirrors `activity_config_changes` with `theme: u32` and `activity_themes: Vec<(String, u32)>`. Alias launchers take the target declaration's theme; absent themes stay `0` so `ActivityInfo.getThemeResource()` falls back to `ApplicationInfo.theme`.
+- `InstalledPackage::from_opened` sets PMS `ActivityInfo.theme = c.theme.unwrap_or(0) as i32`; alias `ActivityInfo` entries inherit the target theme through `Component.theme`.
+- Existing synthetic `Component` literals in `ams_tests.rs` and `modules/gms.rs` set `theme: None`.
+
+### Tests
+
+- Synthetic binary-manifest DOM covers two activity overrides (`0x7f1402ec`, `0x7f1402fa`), an alias inheriting its target theme, an absent activity theme, and the application fallback (`0x7f1402f9`). Resolver tests assert per-class themes, alias target inheritance, and `0` for absent launch themes.
+- Actual APK comparison (`activity_themes.rs`) matches T0 pinned declarations:
+  - VLC 3.7.2: application `0x7f1402f9`; `org.videolan.vlc.gui.onboarding.OnboardingActivity` `0x7f1402ec`; launcher `org.videolan.vlc.StartActivity` `0x7f1402fa`; PMS `ActivityInfo.theme` matches.
+  - Gotify 2.10.1: application `0x7f120012`; `com.github.gotify.login.LoginActivity` `0x7f120010`; launcher `com.github.gotify.init.InitializationActivity` `0x7f120012`; PMS `ActivityInfo.theme` matches.
+- The test reads pinned APKs from `ACOS_COMPAT_APKS`, `/home/user/acos/.cache/compat-apks`, or `.cache/compat-apks`; it skips through `require_prereq` when the cache is absent.
+
+### Replay evidence (diagnostic preserved)
+
+| App | SHA-256 | Result / code | Diagnostic signature |
+|---|---|---|---|
+| VLC 3.7.2 | `727693d59c4d678c046386812a103209a25423460c9d22e38e12460f12402ab6` | `crash` / `APP_CRASHED` | `OnboardingActivity`: `ConstraintLayout` inflation error with `UnsupportedOperationException` at attribute index 13 (`0x7f040072`), theme `0x7f1402f9` |
+| Gotify 2.10.1 | `26d9e6b4175586024545e5a18f57ecb4cc5acb9bae9a643c07110fc183871e6e` | `crash` / `APP_CRASHED` | `LoginActivity`: `MaterialButton` inflation error with `The style on this component requires your app theme to be Theme.MaterialComponents` |
+
+- First run: `.cache/T1.T0RoL6/sweep.json` (VLC session `s_cli-677ef8a791676a6f`, Gotify session `s_cli-ec7c002b8b7556c8`). Repeat run: `.cache/T1.7d6Nux/sweep.json`.
+- Exact `guest_crash_detail.causes` JSON equals archived T0 baseline `132572` for both apps; neither app is reported as working. T1 does not apply themes at launch, so unchanged crashes are the expected diagnostic outcome.
+
+### Limitations and metrics impact
+
+- Launch-side theme application remains out of scope for T1 (owned by T2). This slice changes only manifest parsing, resolver output, and PMS `ActivityInfo` population.
+- No performance metric impact. Raw replay artifacts remain outside Git; only the source, tests, and this report are committed.

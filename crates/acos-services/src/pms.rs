@@ -1347,7 +1347,7 @@ impl InstalledPackage {
                     package_name: manifest.package.clone(),
                     launch_mode: launch_mode_code(c.launch_mode.as_deref()),
                     flags: 0x200, // ActivityInfo.FLAG_HARDWARE_ACCELERATED (API default, targetSdk >= 14)
-                    theme: 0,
+                    theme: c.theme.unwrap_or(0) as i32,
                     label_res: label.res,
                     non_localized_label: label.literal,
                     exported: c.exported.unwrap_or(false),

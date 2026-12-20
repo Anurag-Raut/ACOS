@@ -32,6 +32,7 @@
             init_order: None,
             label: None,
             label_ref: None,
+            theme: None,
             intent_filters: vec![
                 acos_apk::manifest::IntentFilter {
                     data: vec![data(Some(".pdf"), None)],
@@ -72,6 +73,7 @@
             init_order: None,
             label: None,
             label_ref: None,
+            theme: None,
             intent_filters: vec![acos_apk::manifest::IntentFilter::default(); filters],
             target_activity: None,
             enabled: None,
