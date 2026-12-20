@@ -1,0 +1,109 @@
+version: 1
+name: external-app-files
+description: >-
+  Direct-launch app-private external storage: volumes are mounted, mkdir and
+  external read/write work, a same-package secondary activity reopens the
+  marker, reset task keeps the marker in a fresh guest process, reset app
+  clears it, the internal control is retained across task reset, and parent,
+  sibling-package, symlink and other-Session marker access are denied.
+app: fixtures/build/apps/compat-calls-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.text
+  - reset
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 180000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.compatcalls/.MainActivity
+      intent_action: dev.acos.fixtures.compatcalls.STORAGE_PROBE
+      clear_state: true
+  - wait_for:
+      selector:
+        id: tasks_report
+        text: {contains: "storage probe done phase=reopen"}
+      timeout_ms: 20000
+  - assert_log:
+      tag: W2Probe
+      ordered: true
+      timeout_ms: 20000
+      patterns:
+        - '^storage volume count=1 state=mounted path=/storage/emulated/0 primary=true emulated=true$'
+        - '^storage ext_dir=/storage/emulated/0/Android/data/dev\.acos\.fixtures\.compatcalls/files exists=true can_write=true$'
+        - '^storage mkdirs=true exists=true path=/storage/emulated/0/Android/data/dev\.acos\.fixtures\.compatcalls/files/logs$'
+        - '^storage marker absent path=/storage/emulated/0/Android/data/dev\.acos\.fixtures\.compatcalls/files/logs/latest\.log exists=false$'
+        - '^storage ext_write ok path=/storage/emulated/0/Android/data/dev\.acos\.fixtures\.compatcalls/files/logs/latest\.log bytes=16 read_ok=true$'
+        - '^storage internal ok mkdirs=true prior=absent path=/data/app-data/dev\.acos\.fixtures\.compatcalls/files/logs/latest\.log bytes=16 read_ok=true$'
+        - '^storage view_scope ok entries=1 expected=dev\.acos\.fixtures\.compatcalls names=dev\.acos\.fixtures\.compatcalls path=/storage/emulated/0/Android/data$'
+        - '^storage deny_parent ok errno=[0-9]+ path=/storage/emulated/0/Android/data/dev\.acos\.fixtures\.compatcalls/parent-escape\.tmp$'
+        - '^storage deny_sibling ok read_errno=[0-9]+ write_errno=[0-9]+ path=/storage/emulated/0/Android/data/dev\.acos\.fixtures\.compatcalls\.sibling$'
+        - '^storage deny_symlink ok parent_errno=[0-9]+ sibling_errno=[0-9]+ path=/storage/emulated/0/Android/data/dev\.acos\.fixtures\.compatcalls/files$'
+        - '^storage probe done phase=write marker=written ext=ok internal=ok parent=denied sibling=denied symlink=denied other_session_marker=unreadable$'
+        - '^storage reopen launch same_package=true activity=dev\.acos\.fixtures\.compatcalls\.MainActivity$'
+        - '^storage reopen ok path=/storage/emulated/0/Android/data/dev\.acos\.fixtures\.compatcalls/files/logs/latest\.log bytes=16 read_ok=true$'
+        - '^storage internal_retained ok path=/data/app-data/dev\.acos\.fixtures\.compatcalls/files/logs/latest\.log bytes=16 read_ok=true$'
+        - '^storage probe done phase=reopen marker=present ext=ok internal=ok other_session_marker=unreadable$'
+  - assert_text:
+      selector: {id: tasks_report}
+      text: {exact: "storage probe done phase=reopen marker=present ext=ok internal=ok other_session_marker=unreadable"}
+  - assert_no_crash: {}
+  - reset:
+      scope: task
+  - assert_log:
+      tag: W2Probe
+      since_previous_step: true
+      ordered: true
+      timeout_ms: 20000
+      patterns:
+        - '^storage mkdirs=false exists=true path=/storage/emulated/0/Android/data/dev\.acos\.fixtures\.compatcalls/files/logs$'
+        - '^storage marker present ok path=/storage/emulated/0/Android/data/dev\.acos\.fixtures\.compatcalls/files/logs/latest\.log bytes=16 read_ok=true$'
+        - '^storage internal ok mkdirs=true prior=present path=/data/app-data/dev\.acos\.fixtures\.compatcalls/files/logs/latest\.log bytes=16 read_ok=true$'
+        - '^storage view_scope ok entries=1 expected=dev\.acos\.fixtures\.compatcalls names=dev\.acos\.fixtures\.compatcalls path=/storage/emulated/0/Android/data$'
+        - '^storage deny_parent ok errno=[0-9]+ path=/storage/emulated/0/Android/data/dev\.acos\.fixtures\.compatcalls/parent-escape\.tmp$'
+        - '^storage deny_sibling ok read_errno=[0-9]+ write_errno=[0-9]+ path=/storage/emulated/0/Android/data/dev\.acos\.fixtures\.compatcalls\.sibling$'
+        - '^storage deny_symlink ok parent_errno=[0-9]+ sibling_errno=[0-9]+ path=/storage/emulated/0/Android/data/dev\.acos\.fixtures\.compatcalls/files$'
+        - '^storage probe done phase=restart marker=present ext=ok internal=ok parent=denied sibling=denied symlink=denied other_session_marker=unreadable$'
+  - wait_for:
+      selector:
+        id: tasks_report
+        text: {contains: "storage probe done phase=restart"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: tasks_report}
+      text: {exact: "storage probe done phase=restart marker=present ext=ok internal=ok parent=denied sibling=denied symlink=denied other_session_marker=unreadable"}
+  - assert_no_crash: {}
+  - reset:
+      scope: app
+  - assert_log:
+      tag: W2Probe
+      since_previous_step: true
+      ordered: true
+      timeout_ms: 20000
+      patterns:
+        - '^storage mkdirs=true exists=true path=/storage/emulated/0/Android/data/dev\.acos\.fixtures\.compatcalls/files/logs$'
+        - '^storage marker absent path=/storage/emulated/0/Android/data/dev\.acos\.fixtures\.compatcalls/files/logs/latest\.log exists=false$'
+        - '^storage ext_write ok path=/storage/emulated/0/Android/data/dev\.acos\.fixtures\.compatcalls/files/logs/latest\.log bytes=16 read_ok=true$'
+        - '^storage internal ok mkdirs=true prior=absent path=/data/app-data/dev\.acos\.fixtures\.compatcalls/files/logs/latest\.log bytes=16 read_ok=true$'
+        - '^storage view_scope ok entries=1 expected=dev\.acos\.fixtures\.compatcalls names=dev\.acos\.fixtures\.compatcalls path=/storage/emulated/0/Android/data$'
+        - '^storage deny_parent ok errno=[0-9]+ path=/storage/emulated/0/Android/data/dev\.acos\.fixtures\.compatcalls/parent-escape\.tmp$'
+        - '^storage deny_sibling ok read_errno=[0-9]+ write_errno=[0-9]+ path=/storage/emulated/0/Android/data/dev\.acos\.fixtures\.compatcalls\.sibling$'
+        - '^storage deny_symlink ok parent_errno=[0-9]+ sibling_errno=[0-9]+ path=/storage/emulated/0/Android/data/dev\.acos\.fixtures\.compatcalls/files$'
+        - '^storage probe done phase=write marker=written ext=ok internal=ok parent=denied sibling=denied symlink=denied other_session_marker=unreadable$'
+        - '^storage reopen launch same_package=true activity=dev\.acos\.fixtures\.compatcalls\.MainActivity$'
+        - '^storage reopen ok path=/storage/emulated/0/Android/data/dev\.acos\.fixtures\.compatcalls/files/logs/latest\.log bytes=16 read_ok=true$'
+        - '^storage internal_retained ok path=/data/app-data/dev\.acos\.fixtures\.compatcalls/files/logs/latest\.log bytes=16 read_ok=true$'
+        - '^storage probe done phase=reopen marker=present ext=ok internal=ok other_session_marker=unreadable$'
+  - wait_for:
+      selector:
+        id: tasks_report
+        text: {contains: "storage probe done phase=reopen"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: tasks_report}
+      text: {exact: "storage probe done phase=reopen marker=present ext=ok internal=ok other_session_marker=unreadable"}
+  - assert_no_crash: {}

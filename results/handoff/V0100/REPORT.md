@@ -2831,3 +2831,82 @@ After (final release build, local untracked scenarios):
 ### Metrics impact
 
 No release metric table update. The fixture and Plain figures above are single diagnostic observations, not performance comparisons. The change adds one stat/registration lookup for volume state, bounded package directory creation in the Session root, and two exact extra write roots in the per-run Landlock plan; no performance claim is made.
+
+## X · Prove shared storage isolation and replay (`v0100/finish-x`)
+
+| Item | Result |
+|---|---|
+| Slice | X |
+| Branch | `v0100/finish-x` |
+| Base | `770b5397f3316cb8c0f8ee6f15bda25acaa5368c` |
+| Head | This commit (report committed with the scoped work) |
+| Changed files | `fixtures/apps/compat-calls-probe/src/dev/acos/fixtures/compatcalls/MainActivity.java`, `scenarios/external-app-files.yaml`, `scenarios/negative/external-app-files-wrong.yaml`, `docs/AGENT_GUIDE.md`, `COMPATIBILITY.md`, `results/handoff/V0100/REPORT.md` |
+| Scope | Storage probe, scenario pair, and support documentation only; no runtime, mount, service, or Landlock change |
+| Fixture action | `dev.acos.fixtures.compatcalls.STORAGE_PROBE` with optional `storage_secondary=true`; normal launches unchanged |
+| Fixture APK SHA-256 | `e9e238368c41faa0a6dddd8ca1b3a8b8e9dc1765a249e928a3e4157979aaf1ff` |
+| Scenario pair | `external-app-files` pass, 15/15 steps; `negative/external-app-files-wrong` pinned `ASSERTION_FAILED`, 8/9 steps pass then final `assert_text` fails |
+| Workability summary | `ok=true`, `total=2`, `passed=1`, `pinned_failed=1`, `failed=0`, `false_pass=0`, `expectation_mismatch=0`, `interrupted=false` |
+| Landlock activation | Both scenario session exits: `seccomp: OK guard=active insns=83 / OK landlock=active abi=10 rules=17 skipped=0` |
+| Real denial proof | X1 Landlock enforcement test rerun (`8 passed; 0 failed`); parent, sibling, link, and cross-Session reads/writes denied with `EACCES` (errno 13) |
+| Plain 3.3.25 replay | Fresh pinned row `crash` / `APP_CRASHED`; storage error absent; downstream `media.session` unattached failure remains |
+| Deferred review | Owner deferred XR/review; no review or Opus run was started |
+| Local evidence | `.cache/X.yDT2cz/` (`sweep.json`, `rows`, `expected.json`, `workability-final.json`, `positive-artifacts/`, `negative-artifacts/`, `landlock-test.log`), `.cache/verify/20261220T171214Z/`, and preserved earlier runs `.cache/verify/20261220T171038Z/`, `.cache/verify/20261220T171135Z/` |
+| Metrics impact | No release metric table change and no performance claim; scenario wall `5199 ms` positive, `1365 ms` negative; disposable `.cache/target` removed after evidence collection |
+
+### Implementation
+
+- `MainActivity.java` extends the existing `STORAGE_PROBE` action. It reports the volume, calls `getExternalFilesDir(null)`, creates `logs/`, writes the 16-byte `external-control` marker `latest.log`, reads it back, and maintains a 16-byte `internal-control` file under internal `files/logs`. It logs parent-write, sibling-package read/write, symlink parent-write and symlink sibling-read denials, lists `/storage/emulated/0/Android/data` for view scope, and reports the final phase.
+- A same-package secondary is a second `MainActivity` instance launched with `storage_secondary=true` because ACOS models one process per package. The primary finishes after launching it so the tree has one active probe view. The secondary reads the external marker and the retained internal control; it logs `phase=reopen` and does not rewrite the marker.
+- On task reset the marker is present, `mkdirs=false`, and the internal control reports `prior=present` with no rewrite; the probe logs `phase=restart`. On app reset the marker and internal control are absent, so the probe writes them again, reopens through the secondary, and logs `phase=reopen`.
+- `scenarios/external-app-files.yaml` asserts the full ordered log sequence and final UI text for write, same-package reopen, task reset, and app reset. `scenarios/negative/external-app-files-wrong.yaml` runs the same initial and task-reset checks, then asserts the false final claim `other_session_marker=readable` after app reset; the run fails with `ASSERTION_FAILED` on the actual `other_session_marker=unreadable` observation.
+- `docs/AGENT_GUIDE.md` Limits documents the verified direct-launch storage scope and Host Zygote limitation. `COMPATIBILITY.md` records the same scope in the storage row.
+
+### Commands and counts
+
+| Command | Result |
+|---|---|
+| `ACOS_NO_GUARD_BUILD=1 bash tools/dev/link-worktree-prereqs.sh`; webview symlink | Shared prerequisites linked; helper exited 1 under `ACOS_NO_GUARD_BUILD=1` because the per-worktree arm64 guard was not built. The webview symlink was created and no command in this slice required that helper build. |
+| `release_build` (`cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview`) | Exit 0 (`Finished release profile in 1m 09s`) |
+| `ACOS_APP_ONLY=compat-calls-probe release_guard tools/build/build-apps.sh` | Exit 0; fixture APK SHA-256 `e9e238368c41faa0a6dddd8ca1b3a8b8e9dc1765a249e928a3e4157979aaf1ff` |
+| `tools/verify/workability.sh --tier 2 --profile release --no-build --only "scenario:external-app-files,scenario:negative/external-app-files-wrong"` | Exit 0; final report `.cache/verify/workability-20261220T171214Z.json`; `passed=1`, `pinned_failed=1` |
+| `art_run python3 tools/compat/run-app-set.py --acos ... --apk-dir /home/user/acos/.cache/compat-apks --keep-scratch --json-out "$run/sweep.json" --only "Plain"` | Exit 0; one row `Plain 3.3.25`, hash `3513c4e45d84a497356661ae22fe36e4d6c1298315f7f0cdee60ef49d85cfc8f` |
+| Pinned `jq -e` name/hash/row checks | Exit 0; printed `true`; `rows` contains one row |
+| Pinned row loop (`session_exit_path`, `logcat.txt`, `jq -e` ENOENT/unsupported checks) | Exit 0; printed `true`; no `latest.log.*ENOENT` or excluded code in the row, exit file, or log |
+| `release_docs` (`docs`, `documentation_args`, `guide`, `modules_doc`) | `docs` 1, `documentation_args` 4, `guide` 14, `modules_doc` 2 passed, 0 failed; `check-layout: ok` |
+| `release_guard cargo test -p acos-art --lib landlock` | `8 passed; 0 failed; 0 ignored; 297 filtered out` |
+| `release_guard cargo test -p acos-art --lib session_data` | `6 passed; 0 failed; 0 ignored; 299 filtered out` |
+| `tools/verify/check-layout.sh` | `check-layout: ok` |
+| `git diff --check` | Exit 0 |
+
+Earlier scenario runs are preserved: `.cache/verify/workability-20261220T171038Z.json` failed because the primary and secondary activities both remained in the tree and `assert_text` read the primary; fixed by finishing the primary after launch. `.cache/verify/workability-20261220T171135Z.json` failed only because the restart `assert_log` pattern order put `marker present` before `mkdirs=false`; fixed in the scenario YAML. No product code or runtime changed.
+
+### Before and after evidence
+
+Before (X0 baseline):
+
+- Volume reported `count=1 state=mounted path=/storage/emulated/0 primary=true emulated=true` while `ext_dir ... exists=false can_write=false`, `mkdirs=false`, and `storage ext_write FAIL ... latest.log: open failed: ENOENT`.
+- The bwrap argv had no `/storage` destination and the default Landlock plan had no storage write root.
+
+After (final release build; positive scenario `logs/logcat.txt`):
+
+- Write path: `storage ext_dir=.../files exists=true can_write=true`; `storage mkdirs=true`; `storage marker absent ... exists=false`; `storage ext_write ok ... bytes=16 read_ok=true`; `storage internal ok mkdirs=true prior=absent ... bytes=16 read_ok=true`.
+- View and denial: `storage view_scope ok entries=1 expected=dev.acos.fixtures.compatcalls names=dev.acos.fixtures.compatcalls`; `storage deny_parent ok errno=30` (read-only `EROFS` parent); `storage deny_sibling ok read_errno=2 write_errno=2` (`ENOENT` hidden view); `storage deny_symlink ok parent_errno=30 sibling_errno=2`; final `phase=write ... parent=denied sibling=denied symlink=denied other_session_marker=unreadable`.
+- Same-package reopen: `storage reopen launch same_package=true activity=dev.acos.fixtures.compatcalls.MainActivity`; `storage reopen ok ... bytes=16 read_ok=true`; `storage internal_retained ok ... bytes=16 read_ok=true`; final `phase=reopen marker=present ext=ok internal=ok other_session_marker=unreadable`.
+- Task reset: `storage mkdirs=false`; `storage marker present ok ... bytes=16 read_ok=true`; `storage internal ok mkdirs=true prior=present ... bytes=16 read_ok=true`; all three denial checks still `ok`; final `phase=restart marker=present ext=ok internal=ok parent=denied sibling=denied symlink=denied other_session_marker=unreadable`. No external or internal rewrite occurred in the restart sequence.
+- App reset: `storage mkdirs=true`; `storage marker absent ... exists=false`; `storage ext_write ok ... bytes=16 read_ok=true`; `storage internal ok mkdirs=true prior=absent ... bytes=16 read_ok=true`; reopen and internal retention repeat; final `phase=reopen marker=present ext=ok internal=ok other_session_marker=unreadable`.
+- Landlock activation: both scenario `art-frames/session-exit.json` files report `OK landlock=active abi=10 rules=17 skipped=0` with guest exit 0. The rerun `real_landlock_denies_parent_sibling_link_and_cross_session_access` enforces the parent, sibling, link, and cross-Session denial matrix with `EACCES` (errno 13).
+- Negative twin: failed only at step 8 `assert_text`, code `ASSERTION_FAILED`, expected `phase=reopen marker=present ext=ok internal=ok other_session_marker=readable`, actual `... other_session_marker=unreadable`; not a crash or timeout.
+
+### Handoff to R
+
+- Measured mounted-volume mismatch (X0): the framework reported a mounted emulated volume while `/storage/emulated/0/Android/data/<package>` was absent, `mkdirs` failed, and external writes failed with `ENOENT`.
+- Resolution (X1, proven by X): direct launches provision one Session-private package view at `/storage/emulated/0/Android/data/<package>` with only `files` and `cache` writable under read-only `/storage/emulated/0`; the volume reports `mounted` only for a provisioned view, and `mkdirs`/`fixupAppDir` create real directories in that view. Unprovisioned packages and Host Zygote modes report `unmounted` and fail `mkdirs` honestly.
+- Verified scope and limitation: isolation and real file access both pass for the direct-launch package-private external tree (`files`/`cache`). Shared storage outside that tree (sibling packages, `/sdcard`, arbitrary `/storage/emulated/0` paths) is not exposed, and Host Zygote modes remain unmounted. Do not claim unrestricted shared storage.
+
+### Unresolved failures and limitations
+
+- **Plain 3.3.25:** Fresh replay is still `crash` / `APP_CRASHED`; the session exit is `outcome=crash`, `code=GUEST_EXIT_AFTER_RESUME`, `guest_exit=1`, `activity_resumed=true`, `application_created=true`, `wall_ms=1547`, with guard `landlock=active abi=10 rules=17`. The blocker is the unattached `media.session` module in `AudioPlayerService`; storage ENOENT is absent. This slice does not claim Plain passes or upgrade the result.
+- **Host Zygote:** X1's stated limitation remains; this slice changes no runtime code. Zygote modes report the volume unmounted and are not covered by the direct-launch proof.
+- **Cross-Session denial scope:** The fixture runs in one Session and proves the view exposes only its own package and that the negative claim of another Session reading the marker fails. The direct cross-Session read/write denial is enforced by the X1 Landlock child test and confirmed by the rerun `landlock` suite; no second live Session was launched for this slice.
+- **Deferred review:** Owner deferred XR/review; no review or Opus run was started.
+- **Resource cleanup:** Only this worktree's disposable `.cache/target` was removed after copying raw evidence; shared caches and other worktrees were untouched.

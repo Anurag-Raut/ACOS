@@ -17,6 +17,8 @@ import android.os.Looper;
 import android.os.UserManager;
 import android.os.storage.StorageManager;
 import android.os.storage.StorageVolume;
+import android.system.ErrnoException;
+import android.system.Os;
 import android.util.Log;
 import android.widget.TextView;
 
@@ -24,6 +26,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.util.Arrays;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
@@ -42,6 +45,12 @@ public class MainActivity extends Activity {
             "dev.acos.fixtures.compatcalls.AUDIO_RECORD_MIN_BUFFER";
     private static final String ACTION_STORAGE_PROBE =
             "dev.acos.fixtures.compatcalls.STORAGE_PROBE";
+    private static final String EXTRA_STORAGE_SECONDARY = "storage_secondary";
+    private static final String STORAGE_MARKER_NAME = "latest.log";
+    private static final byte[] STORAGE_MARKER =
+            "external-control".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] INTERNAL_CONTROL =
+            "internal-control".getBytes(StandardCharsets.UTF_8);
     private SharedPreferences.OnSharedPreferenceChangeListener mPrefsListener;
     private int mSecondTaskResumes;
     private int mSecondTaskDraws;
@@ -120,6 +129,8 @@ public class MainActivity extends Activity {
     }
 
     private void runStorageProbe(TextView out) {
+        boolean secondary = getIntent() != null
+                && getIntent().getBooleanExtra(EXTRA_STORAGE_SECONDARY, false);
         StringBuilder summary = new StringBuilder();
         try {
             StorageManager sm = (StorageManager) getSystemService(Context.STORAGE_SERVICE);
@@ -139,8 +150,10 @@ public class MainActivity extends Activity {
             summary.append(report);
         }
 
+        File extDir = null;
+        File logsDir = null;
         try {
-            File extDir = getExternalFilesDir(null);
+            extDir = getExternalFilesDir(null);
             String report = "storage ext_dir="
                     + (extDir == null ? "null" : extDir.getAbsolutePath())
                     + " exists=" + (extDir != null && extDir.exists())
@@ -148,39 +161,12 @@ public class MainActivity extends Activity {
             Log.i(TAG, report);
             summary.append(" | ").append(report);
 
-            File logsDir = extDir == null ? null : new File(extDir, "logs");
+            logsDir = extDir == null ? null : new File(extDir, "logs");
             boolean mkdirs = logsDir != null && logsDir.mkdirs();
             report = "storage mkdirs=" + mkdirs
+                    + " exists=" + (logsDir != null && logsDir.isDirectory())
                     + " path=" + (logsDir == null ? "null" : logsDir.getAbsolutePath());
             Log.i(TAG, report);
-            summary.append(" | ").append(report);
-
-            if (logsDir == null) {
-                report = "storage ext_write FAIL no external files dir";
-                Log.e(TAG, report);
-            } else {
-                File latest = new File(logsDir, "latest.log");
-                byte[] payload = "external-control".getBytes(StandardCharsets.UTF_8);
-                try {
-                    try (FileOutputStream stream = new FileOutputStream(latest)) {
-                        stream.write(payload);
-                    }
-                    byte[] readBack = readAll(latest);
-                    boolean ok = java.util.Arrays.equals(payload, readBack);
-                    report = "storage ext_write " + (ok ? "ok" : "FAIL read_mismatch")
-                            + " path=" + latest.getAbsolutePath()
-                            + " bytes=" + readBack.length
-                            + " read_ok=" + ok;
-                    if (ok) {
-                        Log.i(TAG, report);
-                    } else {
-                        Log.e(TAG, report);
-                    }
-                } catch (Throwable t) {
-                    report = "storage ext_write FAIL " + t;
-                    Log.e(TAG, report);
-                }
-            }
             summary.append(" | ").append(report);
         } catch (Throwable t) {
             String report = "storage ext_dir FAIL " + t;
@@ -188,35 +174,350 @@ public class MainActivity extends Activity {
             summary.append(" | ").append(report);
         }
 
+        boolean markerPresent = false;
+        boolean markerOk = false;
+        boolean wroteMarker = false;
+        if (logsDir == null) {
+            String report = "storage ext_write FAIL no external files dir";
+            Log.e(TAG, report);
+            summary.append(" | ").append(report);
+        } else {
+            File marker = new File(logsDir, STORAGE_MARKER_NAME);
+            markerPresent = marker.isFile();
+            try {
+                if (secondary) {
+                    if (!markerPresent) {
+                        String report = "storage reopen FAIL marker_absent path="
+                                + marker.getAbsolutePath();
+                        Log.e(TAG, report);
+                        summary.append(" | ").append(report);
+                    } else {
+                        byte[] existing = readAll(marker);
+                        markerOk = Arrays.equals(STORAGE_MARKER, existing);
+                        String report = "storage reopen " + (markerOk ? "ok" : "FAIL read_mismatch")
+                                + " path=" + marker.getAbsolutePath()
+                                + " bytes=" + existing.length
+                                + " read_ok=" + markerOk;
+                        logStorage(report, markerOk);
+                        summary.append(" | ").append(report);
+                    }
+                } else if (markerPresent) {
+                    byte[] existing = readAll(marker);
+                    markerOk = Arrays.equals(STORAGE_MARKER, existing);
+                    String report = "storage marker present "
+                            + (markerOk ? "ok" : "FAIL read_mismatch")
+                            + " path=" + marker.getAbsolutePath()
+                            + " bytes=" + existing.length
+                            + " read_ok=" + markerOk;
+                    logStorage(report, markerOk);
+                    summary.append(" | ").append(report);
+                } else {
+                    String absent = "storage marker absent path=" + marker.getAbsolutePath()
+                            + " exists=false";
+                    Log.i(TAG, absent);
+                    summary.append(" | ").append(absent);
+                    try {
+                        try (FileOutputStream stream = new FileOutputStream(marker)) {
+                            stream.write(STORAGE_MARKER);
+                        }
+                        byte[] readBack = readAll(marker);
+                        markerOk = Arrays.equals(STORAGE_MARKER, readBack);
+                        wroteMarker = true;
+                        String report = "storage ext_write "
+                                + (markerOk ? "ok" : "FAIL read_mismatch")
+                                + " path=" + marker.getAbsolutePath()
+                                + " bytes=" + readBack.length
+                                + " read_ok=" + markerOk;
+                        logStorage(report, markerOk);
+                        summary.append(" | ").append(report);
+                    } catch (Throwable t) {
+                        String report = "storage ext_write FAIL " + t;
+                        Log.e(TAG, report);
+                        summary.append(" | ").append(report);
+                    }
+                }
+            } catch (Throwable t) {
+                String report = "storage marker FAIL " + t;
+                Log.e(TAG, report);
+                summary.append(" | ").append(report);
+            }
+        }
+
+        boolean internalOk = false;
         try {
             File internalDir = new File(getFilesDir(), "logs");
-            boolean mkdirs = internalDir.mkdirs() || internalDir.isDirectory();
-            File latest = new File(internalDir, "latest.log");
-            byte[] payload = "internal-control".getBytes(StandardCharsets.UTF_8);
-            byte[] readBack;
-            try (FileOutputStream stream = new FileOutputStream(latest)) {
-                stream.write(payload);
-            }
-            readBack = readAll(latest);
-            boolean ok = java.util.Arrays.equals(payload, readBack);
-            String report = "storage internal " + (ok ? "ok" : "FAIL read_mismatch")
-                    + " mkdirs=" + mkdirs
-                    + " path=" + latest.getAbsolutePath()
-                    + " bytes=" + readBack.length
-                    + " read_ok=" + ok;
-            if (ok) {
-                Log.i(TAG, report);
+            File internalLatest = new File(internalDir, STORAGE_MARKER_NAME);
+            if (secondary) {
+                boolean exists = internalLatest.isFile();
+                byte[] existing = exists ? readAll(internalLatest) : new byte[0];
+                internalOk = exists && Arrays.equals(INTERNAL_CONTROL, existing);
+                String report = "storage internal_retained "
+                        + (internalOk ? "ok" : "FAIL missing_or_mismatch")
+                        + " path=" + internalLatest.getAbsolutePath()
+                        + " bytes=" + existing.length
+                        + " read_ok=" + internalOk;
+                logStorage(report, internalOk);
+                summary.append(" | ").append(report);
             } else {
-                Log.e(TAG, report);
+                String prior = "absent";
+                if (internalLatest.isFile()) {
+                    byte[] existing = readAll(internalLatest);
+                    prior = Arrays.equals(INTERNAL_CONTROL, existing) ? "present" : "corrupt";
+                }
+                boolean mkdirs = internalDir.mkdirs() || internalDir.isDirectory();
+                try (FileOutputStream stream = new FileOutputStream(internalLatest)) {
+                    stream.write(INTERNAL_CONTROL);
+                }
+                byte[] readBack = readAll(internalLatest);
+                internalOk = Arrays.equals(INTERNAL_CONTROL, readBack);
+                String report = "storage internal "
+                        + (internalOk ? "ok" : "FAIL read_mismatch")
+                        + " mkdirs=" + mkdirs
+                        + " prior=" + prior
+                        + " path=" + internalLatest.getAbsolutePath()
+                        + " bytes=" + readBack.length
+                        + " read_ok=" + internalOk;
+                logStorage(report, internalOk);
+                summary.append(" | ").append(report);
             }
-            summary.append(" | ").append(report);
         } catch (Throwable t) {
             String report = "storage internal FAIL " + t;
             Log.e(TAG, report);
             summary.append(" | ").append(report);
         }
 
-        out.setText(summary.toString());
+        boolean viewScopeOk = logStorageViewScope();
+        boolean parentDenied = true;
+        boolean siblingDenied = true;
+        boolean symlinkDenied = true;
+        if (!secondary) {
+            parentDenied = checkStorageParentDenied(extDir);
+            siblingDenied = checkStorageSiblingDenied();
+            symlinkDenied = checkStorageSymlinkDenied(extDir);
+        }
+
+        boolean extOk = (secondary ? markerPresent && markerOk : markerOk);
+        String finalLine;
+        if (secondary) {
+            finalLine = "storage probe done phase=reopen marker=" + (markerOk ? "present" : "FAIL")
+                    + " ext=" + (extOk ? "ok" : "FAIL")
+                    + " internal=" + (internalOk ? "ok" : "FAIL")
+                    + " other_session_marker=" + (viewScopeOk ? "unreadable" : "readable");
+        } else if (markerPresent) {
+            finalLine = "storage probe done phase=restart marker=" + (markerOk ? "present" : "FAIL")
+                    + " ext=" + (extOk ? "ok" : "FAIL")
+                    + " internal=" + (internalOk ? "ok" : "FAIL")
+                    + " parent=" + (parentDenied ? "denied" : "reachable")
+                    + " sibling=" + (siblingDenied ? "denied" : "reachable")
+                    + " symlink=" + (symlinkDenied ? "denied" : "reachable")
+                    + " other_session_marker=" + (viewScopeOk ? "unreadable" : "readable");
+        } else {
+            finalLine = "storage probe done phase=write marker=" + (markerOk ? "written" : "FAIL")
+                    + " ext=" + (extOk ? "ok" : "FAIL")
+                    + " internal=" + (internalOk ? "ok" : "FAIL")
+                    + " parent=" + (parentDenied ? "denied" : "reachable")
+                    + " sibling=" + (siblingDenied ? "denied" : "reachable")
+                    + " symlink=" + (symlinkDenied ? "denied" : "reachable")
+                    + " other_session_marker=" + (viewScopeOk ? "unreadable" : "readable");
+        }
+        Log.i(TAG, finalLine);
+        summary.append(" | ").append(finalLine);
+        out.setText(finalLine);
+
+        if (!secondary && wroteMarker && markerOk && extOk && internalOk
+                && parentDenied && siblingDenied && symlinkDenied && viewScopeOk) {
+            launchStorageSecondary();
+        }
+    }
+
+    private static void logStorage(String report, boolean ok) {
+        if (ok) {
+            Log.i(TAG, report);
+        } else {
+            Log.e(TAG, report);
+        }
+    }
+
+    private static int errnoOf(Throwable error) {
+        Throwable current = error;
+        while (current != null) {
+            if (current instanceof ErrnoException) {
+                return ((ErrnoException) current).errno;
+            }
+            current = current.getCause();
+        }
+        String message = error == null ? "" : String.valueOf(error.getMessage());
+        if (message.contains("EACCES")) {
+            return 13;
+        }
+        if (message.contains("EROFS")) {
+            return 30;
+        }
+        if (message.contains("ENOENT")) {
+            return 2;
+        }
+        return -1;
+    }
+
+    private boolean logStorageViewScope() {
+        try {
+            String packageName = getPackageName();
+            File dataRoot = new File("/storage/emulated/0/Android/data");
+            File[] entries = dataRoot.listFiles();
+            String[] names = new String[entries == null ? 0 : entries.length];
+            for (int i = 0; i < names.length; i++) {
+                names[i] = entries[i].getName();
+            }
+            Arrays.sort(names);
+            boolean ok = entries != null && entries.length == 1
+                    && packageName.equals(entries[0].getName())
+                    && entries[0].isDirectory();
+            String report = "storage view_scope " + (ok ? "ok" : "FAIL")
+                    + " entries=" + (entries == null ? -1 : entries.length)
+                    + " expected=" + packageName
+                    + " names=" + String.join(",", names)
+                    + " path=/storage/emulated/0/Android/data";
+            logStorage(report, ok);
+            return ok;
+        } catch (Throwable t) {
+            String report = "storage view_scope FAIL " + t;
+            Log.e(TAG, report);
+            return false;
+        }
+    }
+
+    private boolean checkStorageParentDenied(File extDir) {
+        if (extDir == null) {
+            String report = "storage deny_parent FAIL no_external_dir";
+            Log.e(TAG, report);
+            return false;
+        }
+        File parent = extDir.getParentFile();
+        File probe = new File(parent, "parent-escape.tmp");
+        boolean[] succeeded = new boolean[] {false};
+        int errno = attemptWrite(probe, succeeded);
+        boolean denied = !succeeded[0] && !probe.exists();
+        String report = "storage deny_parent " + (denied ? "ok" : "FAIL reachable=true")
+                + " errno=" + errno
+                + " path=" + probe.getAbsolutePath();
+        logStorage(report, denied);
+        return denied;
+    }
+
+    private boolean checkStorageSiblingDenied() {
+        String packageName = getPackageName();
+        File siblingFiles = new File(
+                "/storage/emulated/0/Android/data/" + packageName + ".sibling/files");
+        File siblingMarker = new File(new File(siblingFiles, "logs"), STORAGE_MARKER_NAME);
+        boolean[] readSucceeded = new boolean[] {false};
+        int readErrno = attemptRead(siblingMarker, readSucceeded);
+        File pwned = new File(new File(siblingFiles, "logs"), "pwned.txt");
+        boolean[] writeSucceeded = new boolean[] {false};
+        int writeErrno = attemptWrite(pwned, writeSucceeded);
+        boolean denied = !readSucceeded[0] && !writeSucceeded[0] && !siblingMarker.exists()
+                && !pwned.exists();
+        String report = "storage deny_sibling " + (denied ? "ok" : "FAIL reachable=true")
+                + " read_errno=" + readErrno
+                + " write_errno=" + writeErrno
+                + " path=" + siblingFiles.getParentFile().getAbsolutePath();
+        logStorage(report, denied);
+        return denied;
+    }
+
+    private boolean checkStorageSymlinkDenied(File extDir) {
+        if (extDir == null) {
+            String report = "storage deny_symlink FAIL no_external_dir";
+            Log.e(TAG, report);
+            return false;
+        }
+        File parent = extDir.getParentFile();
+        File parentLink = new File(extDir, "escape_parent");
+        File siblingLink = new File(extDir, "escape_sibling");
+        File parentEscape = new File(parent, "symlink-escape.tmp");
+        File siblingTarget = new File(
+                "/storage/emulated/0/Android/data/" + getPackageName()
+                        + ".sibling/files/logs/" + STORAGE_MARKER_NAME);
+        boolean denied = false;
+        int parentErrno = -1;
+        int siblingErrno = -1;
+        String failure = null;
+        try {
+            deleteIfExists(parentLink);
+            deleteIfExists(siblingLink);
+            Os.symlink(parent.getAbsolutePath(), parentLink.getAbsolutePath());
+            boolean[] writeSucceeded = new boolean[] {false};
+            parentErrno = attemptWrite(new File(parentLink, "symlink-escape.tmp"), writeSucceeded);
+            boolean parentDenied = !writeSucceeded[0] && !parentEscape.exists();
+
+            Os.symlink(siblingTarget.getAbsolutePath(), siblingLink.getAbsolutePath());
+            boolean[] readSucceeded = new boolean[] {false};
+            siblingErrno = attemptRead(siblingLink, readSucceeded);
+            boolean siblingDenied = !readSucceeded[0];
+
+            denied = parentDenied && siblingDenied;
+            String report = "storage deny_symlink " + (denied ? "ok" : "FAIL reachable=true")
+                    + " parent_errno=" + parentErrno
+                    + " sibling_errno=" + siblingErrno
+                    + " path=" + extDir.getAbsolutePath();
+            logStorage(report, denied);
+        } catch (Throwable t) {
+            failure = t.toString();
+            String report = "storage deny_symlink FAIL create errno=" + errnoOf(t)
+                    + " error=" + failure;
+            Log.e(TAG, report);
+            denied = false;
+        } finally {
+            deleteIfExists(parentLink);
+            deleteIfExists(siblingLink);
+        }
+        return denied;
+    }
+
+    private static int attemptRead(File file, boolean[] succeeded) {
+        succeeded[0] = false;
+        try (FileInputStream stream = new FileInputStream(file)) {
+            stream.read();
+            succeeded[0] = true;
+            return 0;
+        } catch (Throwable t) {
+            return errnoOf(t);
+        }
+    }
+
+    private static int attemptWrite(File file, boolean[] succeeded) {
+        succeeded[0] = false;
+        try (FileOutputStream stream = new FileOutputStream(file)) {
+            stream.write('x');
+            succeeded[0] = true;
+        } catch (Throwable t) {
+            return errnoOf(t);
+        }
+        deleteIfExists(file);
+        return 0;
+    }
+
+    private static void deleteIfExists(File file) {
+        try {
+            if (file.exists() || java.nio.file.Files.isSymbolicLink(file.toPath())) {
+                file.delete();
+            }
+        } catch (Throwable ignored) {
+            // The denial check reports reachability; cleanup is best effort.
+        }
+    }
+
+    private void launchStorageSecondary() {
+        try {
+            Log.i(TAG, "storage reopen launch same_package=true activity="
+                    + MainActivity.class.getName());
+            android.content.Intent intent = new android.content.Intent(this, MainActivity.class);
+            intent.setAction(ACTION_STORAGE_PROBE);
+            intent.putExtra(EXTRA_STORAGE_SECONDARY, true);
+            startActivity(intent);
+            finish();
+        } catch (Throwable t) {
+            Log.e(TAG, "storage reopen launch FAIL " + t, t);
+        }
     }
 
     private static byte[] readAll(File file) throws IOException {

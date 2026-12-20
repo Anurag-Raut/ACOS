@@ -1846,6 +1846,19 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   warns that the live in-memory cache will not see it; `restart_task: true` (or
   `acos_reset {"scope": "task"}`) restarts the guest with app data preserved.
   A scenario seeds before boot with `launch.app_files[]`.
+* **External app files are Session-private.** On direct launches (without the
+  Host Zygote), each Session provisions its own
+  `/storage/emulated/0/Android/data/<package>/{files,cache}` tree for
+  `getExternalFilesDir()` and `getExternalCacheDir()`. `/storage/emulated/0` is a
+  read-only package view, only the package `files` and `cache` subtrees are
+  writable, and the per-run Landlock plan grants no broader storage write root.
+  Parent writes, sibling packages, symlink escapes and other Sessions cannot
+  read or write the package tree. `reset` scope `task` preserves this tree with
+  app data; `app`, `data` and `all` clear it. Shared storage outside the app's
+  own `Android/data/<package>` tree (other packages, `/sdcard`, arbitrary
+  `/storage/emulated/0` paths) is not exposed. Under the Host Zygote
+  (`ACOS_ART_ZYGOTE=on`) external storage is not mounted: the volume reports
+  `unmounted` and `mkdirs` fails honestly.
 * **v0.8.0 reset-scope migration**: `task` is now the CLI default and preserves
   app data. Existing clean-state automation that relied on bare `acos session
   reset` wiping data must pass `--scope all` (or `--scope app`). For 0.7

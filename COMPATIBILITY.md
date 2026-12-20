@@ -132,7 +132,7 @@ where the framework path executes and `none` where it has never run.
 | app/Activity lifecycle + Task/back stack | partial — `attachApplication`/`bindApplication` delivered, no `onCreate` | `results/m2/M2_LOG.md`; `results/m2/boot-release.json` |
 | `Intent` / resolution | partial | `crates/acos-runtime/src/client_transaction.rs` |
 | resources / configuration / `DisplayInfo` | partial | `crates/acos-runtime/src/display_java.rs` + `tests/display.rs` (working tree) |
-| storage (files, `SharedPreferences`, SQLite) | partial | VFS + `MemoryIntArray` (`results/m2/M2_LOG.md`); Settings provider in `results/services/REPORT.md` |
+| storage (internal files, `SharedPreferences`, SQLite, app-private external `files`/`cache`) | partial — direct-launch app-private external storage is Session-private and Landlock-scoped; shared storage outside `/storage/emulated/0/Android/data/<package>` is not exposed, and Host Zygote modes report the volume unmounted | `results/handoff/V0100/REPORT.md` §X; `scenarios/external-app-files.yaml`; VFS + `MemoryIntArray` (`results/m2/M2_LOG.md`); Settings provider in `results/services/REPORT.md` |
 | permissions | partial | PMS objects in `results/services/REPORT.md` |
 | Binder/services/providers/broadcast | partial — instructions are decoded from the real DEX; one process-global transport | `results/services/REPORT.md`; `results/bench/MEMORY_PROFILE.md` §5 |
 | View system / layout / measurement | partial (renderer). No live Activity tree | `results/render/README.md` |

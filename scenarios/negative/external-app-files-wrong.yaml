@@ -1,0 +1,60 @@
+version: 1
+name: external-app-files-wrong
+description: "NEGATIVE: expecting the stored marker to be readable from another Session must fail with ASSERTION_FAILED; the probe's session view is private."
+app: fixtures/build/apps/compat-calls-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.text
+  - reset
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 1024, wall_ms: 180000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.compatcalls/.MainActivity
+      intent_action: dev.acos.fixtures.compatcalls.STORAGE_PROBE
+      clear_state: true
+  - wait_for:
+      selector:
+        id: tasks_report
+        text: {contains: "storage probe done phase=reopen"}
+      timeout_ms: 20000
+  - assert_log:
+      tag: W2Probe
+      ordered: true
+      timeout_ms: 20000
+      patterns:
+        - '^storage marker absent path=/storage/emulated/0/Android/data/dev\.acos\.fixtures\.compatcalls/files/logs/latest\.log exists=false$'
+        - '^storage ext_write ok path=/storage/emulated/0/Android/data/dev\.acos\.fixtures\.compatcalls/files/logs/latest\.log bytes=16 read_ok=true$'
+        - '^storage internal ok mkdirs=true prior=absent path=/data/app-data/dev\.acos\.fixtures\.compatcalls/files/logs/latest\.log bytes=16 read_ok=true$'
+        - '^storage view_scope ok entries=1 expected=dev\.acos\.fixtures\.compatcalls names=dev\.acos\.fixtures\.compatcalls path=/storage/emulated/0/Android/data$'
+        - '^storage deny_parent ok errno=[0-9]+ path=/storage/emulated/0/Android/data/dev\.acos\.fixtures\.compatcalls/parent-escape\.tmp$'
+        - '^storage deny_sibling ok read_errno=[0-9]+ write_errno=[0-9]+ path=/storage/emulated/0/Android/data/dev\.acos\.fixtures\.compatcalls\.sibling$'
+        - '^storage deny_symlink ok parent_errno=[0-9]+ sibling_errno=[0-9]+ path=/storage/emulated/0/Android/data/dev\.acos\.fixtures\.compatcalls/files$'
+        - '^storage probe done phase=write marker=written ext=ok internal=ok parent=denied sibling=denied symlink=denied other_session_marker=unreadable$'
+        - '^storage reopen ok path=/storage/emulated/0/Android/data/dev\.acos\.fixtures\.compatcalls/files/logs/latest\.log bytes=16 read_ok=true$'
+  - reset:
+      scope: task
+  - wait_for:
+      selector:
+        id: tasks_report
+        text: {contains: "storage probe done phase=restart"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: tasks_report}
+      text: {exact: "storage probe done phase=restart marker=present ext=ok internal=ok parent=denied sibling=denied symlink=denied other_session_marker=unreadable"}
+  - reset:
+      scope: app
+  - wait_for:
+      selector:
+        id: tasks_report
+        text: {contains: "storage probe done phase=reopen"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: tasks_report}
+      text: {exact: "storage probe done phase=reopen marker=present ext=ok internal=ok other_session_marker=readable"}
