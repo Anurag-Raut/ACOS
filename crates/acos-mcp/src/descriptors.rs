@@ -544,14 +544,16 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
         // `tests/net_ctl_parity.rs`).
         acos_netd::net_ctl::NET_CTL_TOOL => (
             "Control the network of a session you hold: the relay state, this session's \
-             own connectivity (`offline`/`online`), latency/loss shaping (`delay`, on this \
-             session's veth only) and the explicit host-loopback opt-in (`hostport`, e.g. \
-             Metro's ws://localhost:8081). It is the MCP face of the CLI's `acos_net` verb: \
-             same name, same arguments, closed schema. Needs the session to have the network \
-             module on; a session without a relay netns answers `networked:false` (status) \
-             and a dead relay is `NETWORK_UNAVAILABLE`, never a silent offline. Common \
-             errors: SESSION_NOT_FOUND, NETWORK_UNAVAILABLE, INVALID_ARGUMENT (unknown \
-             argument, unknown action, port out of range).",
+             own connectivity (`offline`/`online`), latency/loss shaping (`delay`) and \
+             throughput caps (`speed` with `down_kbps`/`up_kbps` or a named preset, on \
+             this session's veth only), and the explicit host-loopback opt-in \
+             (`hostport`, e.g. Metro's ws://localhost:8081). It is the MCP face of the \
+             CLI's `acos_net` verb: same name, same arguments, closed schema. Needs the \
+             session to have the network module on; a session without a relay netns \
+             answers `networked:false` (status) and a dead relay is `NETWORK_UNAVAILABLE`, \
+             never a silent offline. Common errors: SESSION_NOT_FOUND, NETWORK_UNAVAILABLE, \
+             INVALID_ARGUMENT (unknown argument, unknown action, unknown preset, port out \
+             of range).",
             acos_netd::net_ctl::net_ctl_schema(),
         ),
         "acos_launch" => (

@@ -1,0 +1,114 @@
+# EMU-D: network throughput shaping (`network:real` on ART).
+#
+# `speed` caps the session veth with `tc tbf` (downlink on the relay veth,
+# uplink on the session peer). The `edge` preset (236/118 kbps) must hold a
+# real HTTPS download/upload in the slow band; `full` must remove both caps so
+# the same transfer in the same guest process measures fast.
+version: 1
+name: net-speed
+description: >-
+  `network:real` on ART with the module's `speed` control: the `edge` preset
+  caps a real in-app HTTPS download and upload to the slow band, and `full`
+  removes the caps so the next measured transfer in the same process is fast.
+app: fixtures/build/apps/net-speed-probe.apk
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+services:
+  - id: network
+    profile: real
+expectation: pass
+needs_env: [pasta]
+expectation_reason: >-
+  Needs the pinned host `pasta` binary for a real session netns; without it the
+  arm cannot be honest, so it is skipped rather than failed.
+budgets:
+  memory_mib: 512
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.netspeed/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: status, text: {exact: idle}}
+      timeout_ms: 10000
+
+  - service_ctl:
+      module: network
+      op: speed
+      args: {preset: edge}
+      expect:
+        id: network
+        op: speed
+        value:
+          action: speed
+          session:
+            down_kbps: 236
+            up_kbps: 118
+
+  - tap:
+      selector: {id: run}
+
+  - wait_for:
+      selector: {id: result, text: {contains: "run=1 "}}
+      timeout_ms: 60000
+
+  - assert_text:
+      selector: {id: status}
+      text: {exact: done}
+  - assert_text:
+      selector: {id: downband}
+      text: {exact: slow}
+  - assert_text:
+      selector: {id: upband}
+      text: {exact: slow}
+
+  - service_ctl:
+      module: network
+      op: speed
+      args: {preset: full}
+      expect:
+        id: network
+        op: speed
+        value:
+          action: speed
+          session:
+            down_kbps: 0
+            up_kbps: 0
+
+  - tap:
+      selector: {id: run}
+
+  - wait_for:
+      selector: {id: result, text: {contains: "run=2 "}}
+      timeout_ms: 60000
+
+  - assert_text:
+      selector: {id: status}
+      text: {exact: done}
+  - assert_text:
+      selector: {id: downband}
+      text: {exact: fast}
+  - assert_text:
+      selector: {id: upband}
+      text: {exact: fast}
+
+  - assert_log:
+      tag: NetSpeed
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - '^run run=1 down_bytes=131072 down_ms=[0-9]+ down_kbps=[0-9]+ down_band=slow up_bytes=131072 up_ms=[0-9]+ up_kbps=[0-9]+ up_band=slow$'
+        - '^run run=2 down_bytes=131072 down_ms=[0-9]+ down_kbps=[0-9]+ down_band=fast up_bytes=131072 up_ms=[0-9]+ up_kbps=[0-9]+ up_band=fast$'
+
+  - assert_no_crash: {}

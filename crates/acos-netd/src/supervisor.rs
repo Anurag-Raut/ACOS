@@ -56,7 +56,10 @@ struct Session {
     child: Option<Child>,
     offline: bool,
     delay_ms: u32,
+    delay_jitter_ms: u32,
     loss_pct: u32,
+    down_kbps: u32,
+    up_kbps: u32,
     host_ports: BTreeSet<u16>,
     /// Every rule this supervisor installed for the session, exactly as it was
     /// written, so detach can remove precisely those and nothing else.
@@ -87,7 +90,10 @@ impl Session {
             pid: self.pid,
             offline: self.offline,
             delay_ms: self.delay_ms,
+            delay_jitter_ms: self.delay_jitter_ms,
             loss_pct: self.loss_pct,
+            down_kbps: self.down_kbps,
+            up_kbps: self.up_kbps,
             host_ports: self.host_ports.iter().copied().collect(),
             alive: self.pid.is_some_and(pid_alive),
             exit: self.exit,
@@ -162,7 +168,10 @@ impl Relay {
             if let Some(t) = self.sessions.get(target) {
                 info.offline = t.offline;
                 info.delay_ms = t.delay_ms;
+                info.delay_jitter_ms = t.delay_jitter_ms;
                 info.loss_pct = t.loss_pct;
+                info.down_kbps = t.down_kbps;
+                info.up_kbps = t.up_kbps;
                 info.host_ports = t.host_ports.iter().copied().collect();
             }
         }
@@ -618,7 +627,10 @@ impl Relay {
             child: Some(child),
             offline: false,
             delay_ms: 0,
+            delay_jitter_ms: 0,
             loss_pct: 0,
+            down_kbps: 0,
+            up_kbps: 0,
             host_ports: BTreeSet::new(),
             rules: Vec::new(),
             owner_pid: owner_pid.map(|p| i32::try_from(p).unwrap_or(-1)),
@@ -845,7 +857,10 @@ impl Relay {
             child: Some(child),
             offline: false,
             delay_ms: 0,
+            delay_jitter_ms: 0,
             loss_pct: 0,
+            down_kbps: 0,
+            up_kbps: 0,
             host_ports: BTreeSet::new(),
             rules: Vec::new(),
             owner_pid: owner_pid.map(|p| i32::try_from(p).unwrap_or(-1)),
@@ -892,7 +907,10 @@ impl Relay {
             child: None,
             offline: false,
             delay_ms: 0,
+            delay_jitter_ms: 0,
             loss_pct: 0,
+            down_kbps: 0,
+            up_kbps: 0,
             host_ports: BTreeSet::new(),
             rules: gates,
             owner_pid: None,
@@ -965,8 +983,13 @@ impl Relay {
         if s.offline {
             cmds.push(plan::offline_rule(&s.net, false));
         }
-        if s.delay_ms > 0 || s.loss_pct > 0 {
+        if s.delay_ms > 0 || s.loss_pct > 0 || s.down_kbps > 0 {
             cmds.push(plan::netem_clear_rule(&s.net));
+        }
+        if s.up_kbps > 0 {
+            if let Some(pid) = s.pid.filter(|p| *p > 0 && pid_alive(*p)) {
+                cmds.push(plan::up_clear_rule(&s.net, u32::try_from(pid).unwrap_or(0)));
+            }
         }
         for p in &s.host_ports {
             cmds.push(plan::hostport_allow_rule(&s.net, *p, false));
@@ -1089,6 +1112,121 @@ impl Relay {
         Ok(s.info())
     }
 
+    /// Apply the requested delay and throughput state, keeping both qdiscs
+    /// when only one control changes. A failure rolls back the other direction.
+    fn set_shaping(
+        &mut self,
+        name: &str,
+        delay_ms: u32,
+        jitter_ms: u32,
+        loss_pct: u32,
+        down_kbps: u32,
+        up_kbps: u32,
+    ) -> Result<SessionInfo, ProtoError> {
+        self.require_up()?;
+        if loss_pct > 100 {
+            return Err(ProtoError {
+                code: ErrorCode::Invalid,
+                message: "loss_pct must be 0..=100".into(),
+            });
+        }
+        let max = acos_netd_ctl::net_ctl::MAX_SPEED_KBPS;
+        if down_kbps > max || up_kbps > max {
+            return Err(ProtoError {
+                code: ErrorCode::Invalid,
+                message: format!("speed must be 0..={max} kbps"),
+            });
+        }
+        let (net, pid, old_delay_ms, old_jitter_ms, old_loss_pct, old_down_kbps, old_up_kbps) = {
+            let s = self.sessions.get(name).ok_or_else(|| ProtoError {
+                code: ErrorCode::NoSuchSession,
+                message: format!("no session {name}"),
+            })?;
+            if let Some(target) = s.joined_to.as_deref() {
+                return Err(ProtoError {
+                    code: ErrorCode::Invalid,
+                    message: format!("session {name} is joined to {target}"),
+                });
+            }
+            (
+                s.net.clone(),
+                s.pid,
+                s.delay_ms,
+                s.delay_jitter_ms,
+                s.loss_pct,
+                s.down_kbps,
+                s.up_kbps,
+            )
+        };
+        let live_pid = pid
+            .filter(|p| *p > 0 && pid_alive(*p))
+            .and_then(|p| u32::try_from(p).ok());
+        if up_kbps > 0 && live_pid.is_none() {
+            return Err(ProtoError {
+                code: ErrorCode::Invalid,
+                message: format!("session {name} has no running guest to shape uplink"),
+            });
+        }
+        let old_down_active = old_delay_ms > 0 || old_loss_pct > 0 || old_down_kbps > 0;
+        let old_up_active = old_up_kbps > 0;
+        if let Some(pid) = live_pid {
+            if up_kbps > 0 {
+                self.fabric_run(&plan::up_shaping_rule(&net, pid, up_kbps))?;
+            } else if old_up_active {
+                self.fabric_run(&plan::up_clear_rule(&net, pid))?;
+            }
+        }
+        let new_down_rules =
+            plan::down_shaping_rules(&net, down_kbps, delay_ms, jitter_ms, loss_pct);
+        let down_result = if new_down_rules.is_empty() {
+            if old_down_active {
+                self.fabric_run(&plan::netem_clear_rule(&net)).map(|_| ())
+            } else {
+                Ok(())
+            }
+        } else {
+            let mut outcome = Ok(());
+            for cmd in &new_down_rules {
+                if let Err(error) = self.fabric_run(cmd) {
+                    outcome = Err(error);
+                    break;
+                }
+            }
+            outcome
+        };
+        if let Err(error) = down_result {
+            if let Some(pid) = live_pid {
+                if old_up_active {
+                    let _ = self.fabric_run(&plan::up_shaping_rule(&net, pid, old_up_kbps));
+                } else if up_kbps > 0 {
+                    let _ = self.fabric_run(&plan::up_clear_rule(&net, pid));
+                }
+            }
+            if old_down_active {
+                let old_rules = plan::down_shaping_rules(
+                    &net,
+                    old_down_kbps,
+                    old_delay_ms,
+                    old_jitter_ms,
+                    old_loss_pct,
+                );
+                for cmd in &old_rules {
+                    let _ = self.fabric_run(cmd);
+                }
+            } else {
+                let _ = self.fabric_run(&plan::netem_clear_rule(&net));
+            }
+            return Err(error);
+        }
+        let s = self.session_mut(name)?;
+        s.delay_ms = delay_ms;
+        s.delay_jitter_ms = jitter_ms;
+        s.loss_pct = loss_pct;
+        s.down_kbps = down_kbps;
+        s.up_kbps = up_kbps;
+        Ok(s.info())
+    }
+
     /// `netem` on the session's veth (`ms = 0, loss_pct = 0` clears it).
     pub fn set_delay(
         &mut self,
@@ -1098,31 +1236,32 @@ impl Relay {
         loss_pct: u32,
     ) -> Result<SessionInfo, ProtoError> {
         self.require_up()?;
-        let net = {
-            let s = self.session_mut(name)?;
-            if let Some(target) = s.joined_to.as_deref() {
-                return Err(ProtoError {
-                    code: ErrorCode::Invalid,
-                    message: format!("session {name} is joined to {target}"),
-                });
-            }
-            s.net.clone()
+        let (down_kbps, up_kbps) = {
+            let s = self.sessions.get(name).ok_or_else(|| ProtoError {
+                code: ErrorCode::NoSuchSession,
+                message: format!("no session {name}"),
+            })?;
+            (s.down_kbps, s.up_kbps)
         };
-        if ms == 0 && loss_pct == 0 {
-            self.fabric_run(&plan::netem_clear_rule(&net))?;
-        } else {
-            if loss_pct > 100 {
-                return Err(ProtoError {
-                    code: ErrorCode::Invalid,
-                    message: "loss_pct must be 0..=100".into(),
-                });
-            }
-            self.fabric_run(&plan::netem_rule(&net, ms, jitter_ms, loss_pct))?;
-        }
-        let s = self.session_mut(name)?;
-        s.delay_ms = ms;
-        s.loss_pct = loss_pct;
-        Ok(s.info())
+        self.set_shaping(name, ms, jitter_ms, loss_pct, down_kbps, up_kbps)
+    }
+
+    /// Throughput caps on the session's veth (`down = 0, up = 0` clears both).
+    pub fn set_speed(
+        &mut self,
+        name: &str,
+        down_kbps: u32,
+        up_kbps: u32,
+    ) -> Result<SessionInfo, ProtoError> {
+        self.require_up()?;
+        let (delay_ms, jitter_ms, loss_pct) = {
+            let s = self.sessions.get(name).ok_or_else(|| ProtoError {
+                code: ErrorCode::NoSuchSession,
+                message: format!("no session {name}"),
+            })?;
+            (s.delay_ms, s.delay_jitter_ms, s.loss_pct)
+        };
+        self.set_shaping(name, delay_ms, jitter_ms, loss_pct, down_kbps, up_kbps)
     }
 
     /// Opt a session (or all attached sessions) in to a named host port.

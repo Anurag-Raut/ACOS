@@ -145,6 +145,14 @@ pub enum Request {
         #[serde(default)]
         loss_pct: u32,
     },
+    /// Throughput caps in kbps (`down: 0, up: 0` clears both).
+    Speed {
+        session: String,
+        #[serde(default)]
+        down_kbps: u32,
+        #[serde(default)]
+        up_kbps: u32,
+    },
     /// Explicit host-port opt-in (`8081` for Metro). The port is forwarded by the
     /// relay only when named, and only sessions that opted in may use it.
     HostPort {
@@ -179,7 +187,13 @@ pub struct SessionInfo {
     pub pid: Option<i32>,
     pub offline: bool,
     pub delay_ms: u32,
+    #[serde(default)]
+    pub delay_jitter_ms: u32,
     pub loss_pct: u32,
+    #[serde(default)]
+    pub down_kbps: u32,
+    #[serde(default)]
+    pub up_kbps: u32,
     pub host_ports: Vec<u16>,
     pub alive: bool,
     /// The guest's exit status once it has ended (`None` while it runs or while

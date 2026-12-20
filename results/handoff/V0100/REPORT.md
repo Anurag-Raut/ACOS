@@ -1033,3 +1033,65 @@ Selected real-ART scenarios (`fidelity=art-reference`):
 - No signature spoofing, microG integration, real FCM connection or default token is added.
 - The probe sends requests through real framework `Messenger.send(Message)` (`Message.obtain()`, `message.replyTo = replyMessenger`, `message.setData(envelope)`). The host consumes the API 34 `sendingUid` plus `workSourceUid` layout, ignores both for authorization, and rejects any trailing bytes after `workSourceUid`. Replies encode a null strong-binder `replyTo` and are consumed by framework Messenger/Handler handlers.
 - `cargo fmt` was not run per worktree rules.
+
+## EMU-D · `v0100/emu-netspeed`
+
+### Summary
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/emu-netspeed` from `origin/release/0.10.0` (`0283733c2`) |
+| Rust tests | netd/netd-ctl `4 + 0 + 1 + 11 + 1 + 17 passed`; services `2 + 5 passed`; MCP `1 + 4 + 14 + 4 passed`; CLI `13 passed, 1 pre-existing ignored`; 0 failed |
+| New test functions | 2 (`speed_caps_are_per_session_and_compose_with_delay`, `speed_caps_downlink_and_uplink_then_clears`); 4 existing tests extended (net_ctl parser/ranges, net_ctl_parity, network_module detached ops, cli_parity) |
+| Scenarios | Final release pair `total=2 passed=1 pinned_failed=1 failed=0 skipped=0 false_pass=0 expectation_mismatch=0`; positive `PASS`, negative `FAIL(pinned)` / `ASSERTION_FAILED` |
+| Docs and layout | `docs/MODULES.md` regenerated; `docs/MCP.md` regenerated unchanged; `check-layout: ok`; `git diff --check` clean |
+
+### Changes
+
+- `crates/acos-netd-ctl/src/net_ctl.rs`: Added `speed` to `acos_net` with `{down_kbps, up_kbps}` and `{preset}` plus presets `gsm 14/14`, `edge 236/118`, `umts 384/128`, `hsdpa 14400/348`, `lte 50000/25000`, and `full 0/0`. Explicit caps range `0..=10000000` kbps and `0/0` clears. Presets reject explicit kbps and unknown names. Updated the closed schema, action keys, and parser tests.
+- `crates/acos-netd-ctl/src/proto.rs`, `client.rs`, `lib.rs`: Added `Request::Speed`, `SessionInfo` `delay_jitter_ms`, `down_kbps`, `up_kbps` fields with serde defaults, and `Client::speed`.
+- `crates/acos-netd/src/plan.rs`: Added `tbf` argument builder and downlink/uplink shaping rules. Downlink uses `tc qdisc replace dev acosvN root handle 1: tbf` on the relay veth; active delay/loss becomes a `netem` child at `parent 1:1`. Uplink uses `nsenter -t <pid> -n -- tc qdisc replace dev acossN root handle 1: tbf`. TBF `burst = max(rate_bytes/50, 1600)` and `limit = max(burst*4, 256 KiB)` avoid burst tail drops.
+- `crates/acos-netd/src/supervisor.rs`: Added `set_shaping`, `set_speed`, per-session cap state, delay and speed composition, rollback on failure, and qdisc removal at detach. Clearing speed keeps active delay and vice versa. `delay_jitter_ms` now reflects the active jitter.
+- `crates/acos-services/src/modules/network.rs`: Added the sixth module control op `speed`, forwarded to `acos-netd`; updated descriptions and feature links.
+- `crates/acos-cli/src/session.rs`: Added `acos session net speed --down-kbps/--up-kbps/--preset`.
+- `crates/acos-mcp/src/descriptors.rs`, `help.rs`: Updated the `acos_net` schema description and module help. No new MCP tool was added.
+- `fixtures/apps/net-speed-probe/` and `tools/build/build-apps.sh`: Added a framework-only probe that runs real HTTPS GET/POST transfers (`speed.cloudflare.com` 128 KiB down/up), reports `run=N down_kbps=X up_kbps=Y`, bands `slow <= 640`, `fast >= 1024`, and logs each run.
+- `scenarios/net-speed.yaml` and `scenarios/negative/net-speed-wrong.yaml`: Added the positive scenario (`edge` preset produces slow transfer, then `full` removes caps and the same process measures fast) and its negative twin (asserts `fast` under `edge`, must fail `ASSERTION_FAILED`).
+- `docs/AGENT_GUIDE.md`, `docs/explorer/explorer.html`: Documented `speed` controls and `tbf`/`netem` composition.
+
+### Tests Added
+
+- `crates/acos-netd/tests/plan_rules.rs`: `speed_caps_are_per_session_and_compose_with_delay` covers downlink/uplink rules, per-session isolation, `netem` child composition, clear rule, and `Request::Speed` wire round-trip.
+- `crates/acos-netd/tests/speed_shaping.rs`: `speed_caps_downlink_and_uplink_then_clears` starts a real relay and session netns, applies a cap, measures real curl transfers in both directions, verifies the cap holds and is removed after clear, and verifies delay and speed compose without losing either control.
+- Extended existing tests: `crates/acos-netd-ctl/src/net_ctl.rs` parser/range/preset/key-ownership tests; `crates/acos-mcp/tests/net_ctl_parity.rs` advertised positive and negative arguments; `crates/acos-services/tests/network_module.rs` detached `speed` refusal; `crates/acos-cli/tests/cli_parity.rs` speed forwarding for preset and explicit kbps.
+- Scenarios: one positive (`scenarios/net-speed.yaml`) and one pinned negative (`scenarios/negative/net-speed-wrong.yaml`).
+
+### Verification
+
+| Command | Result |
+|---|---|
+| `cargo test -p acos-netd-ctl -p acos-netd --lib --tests` | `4 + 0 + 1 + 11 + 1 + 17 passed; 0 failed; 0 ignored` (the 1-test `speed_shaping` integration ran 9s) |
+| `cargo test -p acos-services --test network_module --test modules_doc` | `2 + 5 passed; 0 failed; 0 ignored` |
+| `ACOS_BIN=<abs>/.cache/target/release/acos cargo test -p acos-mcp --test net_ctl_parity --test docs --test guide --test documentation_args` | `1 + 4 + 14 + 4 passed; 0 failed; 0 ignored` |
+| `cargo test -p acos-cli --test cli_parity` | `13 passed; 1 ignored` (pre-existing `from_file_secret...`); 0 failed |
+| `cargo build --release -p acos-cli -p acos-mcp -p acos-art -p acos-webview -p acos-netd` | Release build succeeded |
+| `tools/art-runtime/run-exclusive.sh --task emu-netspeed -- tools/verify/workability.sh --tier 2 --profile release --no-build --only net-speed` | `total=2 passed=1 pinned_failed=1 failed=0 skipped=0 unsupported=0 false_pass=0 expectation_mismatch=0`; report `.cache/verify/workability-20261220T050447Z.json` |
+| `tools/verify/check-layout.sh` and `git diff --check` | `check-layout: ok`; clean |
+
+Selected real-ART scenarios (`fidelity=art-reference`):
+
+| Scenario | Expected | Result |
+|---|---|---|
+| `scenarios/net-speed.yaml` | `pass` | `PASS`: `edge` caps make run 1 slow in both bands; `full` clears both and run 2 in the same guest process measures fast; ordered `NetSpeed` logs match both runs |
+| `scenarios/negative/net-speed-wrong.yaml` | `fail` (`ASSERTION_FAILED`) | `FAIL(pinned)`: expected text exactly `fast`, got `slow` under the active `edge` cap |
+
+### Metric Note
+
+- Default sessions pay no new process, no at-launch work, and no shaping commands. With no `speed` call, the added session fields stay zero and `set_delay` emits the same default rules as before. The only observable default change is three zero-valued fields (`delay_jitter_ms`, `down_kbps`, `up_kbps`) in `SessionInfo`/status JSON; `delay_jitter_ms` makes existing delay state complete.
+
+### Skipped / Notes
+
+- `docs/MCP.md` was regenerated and had no diff because the tool table only names tools and no tool was added.
+- The probe depends on the external `speed.cloudflare.com` endpoints; the scenario declares `needs_env: [pasta]` and uses generous timeouts.
+- `cargo fmt` was not run per worktree rules.
+- Building fixtures wrote only gitignored `fixtures/build/` output; no binaries or run output are committed.

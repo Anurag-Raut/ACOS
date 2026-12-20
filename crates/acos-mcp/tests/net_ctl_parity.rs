@@ -93,6 +93,9 @@ fn every_advertised_argument_parses_and_nothing_else_does() {
         json!({"action": "offline"}),
         json!({"action": "online"}),
         json!({"action": "delay", "ms": 400, "jitter_ms": 25, "loss_pct": 10}),
+        json!({"action": "speed", "down_kbps": 512, "up_kbps": 256}),
+        json!({"action": "speed", "preset": "edge"}),
+        json!({"action": "speed", "preset": "full"}),
         json!({"action": "hostport", "port": 8081}),
         json!({"action": "hostport", "port": 8081, "on": false}),
         // The transport's identity envelope travels with the call.
@@ -107,6 +110,8 @@ fn every_advertised_argument_parses_and_nothing_else_does() {
         json!({"action": "hostport"}),              // port is required
         json!({"action": "hostport", "port": 0}),
         json!({"action": "delay", "loss_pct": 101}),
+        json!({"action": "speed", "preset": "wifi7"}),
+        json!({"action": "speed", "preset": "lte", "up_kbps": 1}),
         json!({"action": "restart"}),
     ] {
         let err = NetAction::from_args(&args).expect_err("not in the schema");

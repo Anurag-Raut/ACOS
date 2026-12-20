@@ -567,6 +567,8 @@ acos session long-press --id longclick --duration-ms 700 --json
 acos session key back --settle content --json          # names or numeric codes (67 = DEL)
 acos session net offline --session s_cli --json
 acos session net status --session s_cli --json
+acos session net speed --session s_cli --preset edge --json
+acos session net speed --session s_cli --down-kbps 512 --up-kbps 256 --json
 acos type --text "Ada" --json                     # focused editor only
 acos logs --tag AcosCounter --min-priority I --json
 acos session list --json
@@ -1869,7 +1871,13 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   a module does not serve are either a tombstone that answers
   `UNSUPPORTED_ANDROID_API` naming the module and the attach call, or Android's
   real missing path (`null`) where AOSP builds working behaviour out of it — see
-  [`../MODULES.md`](../MODULES.md). With the `network` module off the session is
+  [`../MODULES.md`](../MODULES.md). With `network: real`, `acos_net`,
+  `acos_service_ctl {module: "network", op: ...}`, and `acos-netd` expose the hot
+  controls `offline`, `online`, `delay {ms, jitter_ms, loss_pct}`, `speed
+  {down_kbps, up_kbps}` or `{preset: gsm|edge|umts|hsdpa|lte|full}`, `hostport`,
+  and `status`; `speed` caps both directions with `tc tbf` on the session veth
+  (downlink on the relay veth, uplink on the session peer), and `0/0` or `full`
+  clears the caps. With the `network` module off the session is
   an airplane-mode device: apps holding `INTERNET` get a private netns with only
   `lo` up (127.0.0.1/::1, `localhost` and `InetAddress.getLocalHost` work;
   non-loopback connects fail with `ENETUNREACH` and DNS with

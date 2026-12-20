@@ -414,6 +414,47 @@ fn session_net_forwards_the_matching_net_action() {
     for call in calls.iter().filter(|call| call["tool"] == "acos_net") {
         assert_eq!(call["args"]["base"]["session_id"], "s_test", "{call}");
     }
+    let output = run(
+        &daemon.socket,
+        &dir,
+        &[
+            "session",
+            "net",
+            "speed",
+            "--session",
+            "s_test",
+            "--preset",
+            "edge",
+            "--json",
+        ],
+    );
+    assert_eq!(json(&output)["status"], "pass", "speed preset");
+    let output = run(
+        &daemon.socket,
+        &dir,
+        &[
+            "session",
+            "net",
+            "speed",
+            "--session",
+            "s_test",
+            "--down-kbps",
+            "512",
+            "--up-kbps",
+            "256",
+            "--json",
+        ],
+    );
+    assert_eq!(json(&output)["status"], "pass", "speed kbps");
+    let calls = daemon.calls();
+    let speed: Vec<&serde_json::Value> = calls
+        .iter()
+        .filter(|call| call["tool"] == "acos_net" && call["args"]["action"] == "speed")
+        .collect();
+    assert_eq!(speed.len(), 2, "{speed:?}");
+    assert_eq!(speed[0]["args"]["preset"], "edge", "{}", speed[0]);
+    assert_eq!(speed[1]["args"]["down_kbps"], 512, "{}", speed[1]);
+    assert_eq!(speed[1]["args"]["up_kbps"], 256, "{}", speed[1]);
 }
 
 #[test]

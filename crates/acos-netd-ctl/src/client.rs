@@ -3,7 +3,7 @@
 //! This is the surface the session API (CLI/MCP `serve` verbs, later the module
 //! framework) wraps: [`Client::ensure_up`], [`Client::status`],
 //! [`Client::spawn`], [`Client::detach`], [`Client::offline`], [`Client::delay`],
-//! [`Client::host_port`].
+//! [`Client::speed`], [`Client::host_port`].
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -636,6 +636,21 @@ impl Client {
         r.session.take().ok_or_else(|| no_payload(&r))
     }
 
+    /// Per-session throughput caps in kbps (`down = 0, up = 0` clears).
+    pub fn speed(
+        &mut self,
+        session: &str,
+        down_kbps: u32,
+        up_kbps: u32,
+    ) -> Result<SessionInfo, ProtoError> {
+        let mut r = self.request(&Request::Speed {
+            session: session.to_string(),
+            down_kbps,
+            up_kbps,
+        })?;
+        r.session.take().ok_or_else(|| no_payload(&r))
+    }
+
     /// Explicit host-port opt-in.
     pub fn host_port(
         &mut self,
@@ -916,7 +931,10 @@ mod tests {
             pid: Some(42),
             offline: false,
             delay_ms: 0,
+            delay_jitter_ms: 0,
             loss_pct: 0,
+            down_kbps: 0,
+            up_kbps: 0,
             host_ports: Vec::new(),
             alive: true,
             exit: None,
