@@ -1,18 +1,22 @@
 //! Optional in-process `gms` module: synthetic `com.google.android.gms` package
-//! lifecycle and the `fcm` configuration surface (v0.10.0 G1/G2b).
+//! lifecycle and the scripted `fcm` surface (v0.10.0 G1/G2b/G3).
 //!
-//! This slice installs the unsigned synthetic package, its SEND permission and
-//! the exported FCM service record. It answers scripted `IMessenger` token
-//! requests and exposes `status` and `set_token`; push delivery is not part of
-//! this slice.
+//! The module installs the unsigned synthetic package, its SEND permission and
+//! the exported FCM service record. It answers scripted `IMessenger` token and
+//! acknowledgement requests, delivers data-only RECEIVE pushes through the
+//! protected broadcast path, and exposes `status`, `set_token` and `push`.
 
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use acos_parcel::Parcel;
 use serde_json::{json, Value};
 
+use crate::ams::{BroadcastSender, Extra, IntentFacts};
 use crate::error::{Result, ServiceError};
 use crate::host::{CallResult, PendingDelivery, ServiceHost, ServiceObject};
+use crate::permissions::PERMISSION_GRANTED;
 use crate::module::{
     AttachMode, Budget, ControlOp, Module, ModuleConfig, ModuleManifest, ModuleReport, Profile,
     SecurityClass,
@@ -31,6 +35,8 @@ pub const MESSENGER_DESCRIPTOR: &str = "android.os.IMessenger";
 pub const IMESSENGER_SEND: u32 = 1;
 /// Two-way FCM registration request (`Message.what`).
 pub const WHAT_TOKEN_REQUEST: i32 = 1;
+/// Delivery acknowledgement request (`Message.what`).
+pub const WHAT_ACK_REQUEST: i32 = 2;
 /// FCM error returned when no token, delete or topic behaviour is configured.
 pub const ERROR_SERVICE_NOT_AVAILABLE: &str = "SERVICE_NOT_AVAILABLE";
 pub const FCM_SERVICE: &str = "com.google.android.gms.fcm.AcosFcmService";
@@ -38,10 +44,26 @@ pub const GMS_VERSION_CODE: i32 = 230_000_000;
 pub const GMS_VERSION_NAME: &str = "23.0.0";
 pub const GMS_TARGET_SDK: u32 = 34;
 pub const MAX_TOKEN_BYTES: usize = 4096;
+pub const MAX_PUSH_DATA_BYTES: usize = 4096;
+pub const MAX_PUSH_FROM_BYTES: usize = 256;
+pub const MAX_PUSH_ID_BYTES: usize = 256;
+pub const MAX_PENDING_ACKS: usize = 64;
+const DEFAULT_PUSH_FROM: &str = "acos-scripted";
+const RESERVED_PUSH_KEYS: &[&str] = &[
+    "message_id",
+    "from",
+    "message_type",
+    "collapse_key",
+    "rawData",
+    "wrapped_intent",
+    "pending_intent",
+];
+
+static NEXT_MESSAGE_ID: AtomicU64 = AtomicU64::new(1);
 
 const BROADCASTS: &[&str] = &[ACTION_C2DM_RECEIVE];
 
-const CONTROL_OPS: [ControlOp; 2] = [
+const CONTROL_OPS: [ControlOp; 3] = [
     ControlOp {
         name: "status",
         args: "none — synthetic gms package, service, fcm token_set, counters and spoofed_signature",
@@ -49,6 +71,10 @@ const CONTROL_OPS: [ControlOp; 2] = [
     ControlOp {
         name: "set_token",
         args: "{token: string} — scripted only; updates the FCM token and returns status",
+    },
+    ControlOp {
+        name: "push",
+        args: "{data:{string:string}, from?:string, message_id?:string} — scripted only; queues a data-only RECEIVE push and returns {matched,package,message_id}",
     },
 ];
 
@@ -58,7 +84,8 @@ fn manifest_ref() -> &'static ModuleManifest {
         version: "0.1.0",
         summary: "synthetic unsigned com.google.android.gms package (versionCode 230000000, \
                   targetSdk 34), SEND permission reservation and exported AcosFcmService; fcm \
-                  token config, scripted IMessenger token replies and status/set_token controls",
+                  token config, scripted IMessenger token/ack replies, data-only push and \
+                  status/set_token/push controls",
         services: &[],
         replaces: &[],
         process_initializers: &[],
@@ -279,16 +306,159 @@ fn bool_entry(bundle: &Bundle, key: &str) -> Option<bool> {
     }
 }
 
-struct SendRequest {
+fn is_reserved_push_key(key: &str) -> bool {
+    key.starts_with("google.")
+        || key.starts_with("gcm.")
+        || RESERVED_PUSH_KEYS.contains(&key)
+}
+
+fn parse_push_text(field: &str, value: &Value, max_bytes: usize) -> Result<String> {
+    let Value::String(text) = value else {
+        return Err(rejected(format!(
+            "push {field} must be a string, got {}",
+            json_type(value)
+        )));
+    };
+    if text.is_empty() {
+        return Err(rejected(format!("push {field} must not be empty")));
+    }
+    if text.len() > max_bytes {
+        return Err(rejected(format!(
+            "push {field} exceeds {max_bytes} UTF-8 bytes"
+        )));
+    }
+    Ok(text.clone())
+}
+
+#[derive(Debug)]
+struct PushRequest {
+    data: BTreeMap<String, String>,
+    from: String,
+    message_id: String,
+}
+
+fn parse_push_args(args: &Value) -> Result<PushRequest> {
+    let Value::Object(map) = args else {
+        return Err(rejected(format!(
+            "push requires an object with data and optional from/message_id, got {}",
+            json_type(args)
+        )));
+    };
+    for key in map.keys() {
+        if !matches!(key.as_str(), "data" | "from" | "message_id") {
+            return Err(rejected(format!(
+                "unknown push argument {key:?}; accepted keys: data, from, message_id"
+            )));
+        }
+    }
+    let Some(data_value) = map.get("data") else {
+        return Err(rejected("push requires data"));
+    };
+    let Value::Object(data_map) = data_value else {
+        return Err(rejected(format!(
+            "push data must be an object, got {}",
+            json_type(data_value)
+        )));
+    };
+    if data_map.is_empty() {
+        return Err(rejected("push data must not be empty"));
+    }
+    let mut data = BTreeMap::new();
+    let mut total_bytes = 0usize;
+    for (key, value) in data_map {
+        if key.is_empty() {
+            return Err(rejected("push data keys must not be empty"));
+        }
+        if is_reserved_push_key(key) {
+            return Err(rejected(format!("push data contains reserved key {key:?}")));
+        }
+        let Value::String(text) = value else {
+            return Err(rejected(format!(
+                "push data values must be strings, got {}",
+                json_type(value)
+            )));
+        };
+        if text.is_empty() {
+            return Err(rejected("push data values must not be empty"));
+        }
+        total_bytes = total_bytes
+            .saturating_add(key.len())
+            .saturating_add(text.len());
+        if total_bytes > MAX_PUSH_DATA_BYTES {
+            return Err(rejected(format!(
+                "push data exceeds {MAX_PUSH_DATA_BYTES} UTF-8 bytes"
+            )));
+        }
+        data.insert(key.clone(), text.clone());
+    }
+    let from = match map.get("from") {
+        Some(value) => parse_push_text("from", value, MAX_PUSH_FROM_BYTES)?,
+        None => DEFAULT_PUSH_FROM.to_string(),
+    };
+    let message_id = match map.get("message_id") {
+        Some(value) => parse_push_text("message_id", value, MAX_PUSH_ID_BYTES)?,
+        None => format!(
+            "acos-msg-{}",
+            NEXT_MESSAGE_ID.fetch_add(1, Ordering::Relaxed)
+        ),
+    };
+    Ok(PushRequest {
+        data,
+        from,
+        message_id,
+    })
+}
+
+fn build_push_intent(package: &str, push: &PushRequest) -> Result<IntentFacts> {
+    let mut extras = BTreeMap::new();
+    for (key, value) in &push.data {
+        extras.insert(key.clone(), Extra::String(value.clone()));
+    }
+    extras.insert("from".to_string(), Extra::String(push.from.clone()));
+    extras.insert(
+        "google.message_id".to_string(),
+        Extra::String(push.message_id.clone()),
+    );
+    let intent = IntentFacts {
+        action: Some(ACTION_C2DM_RECEIVE.to_string()),
+        package: Some(package.to_string()),
+        extras,
+        ..IntentFacts::default()
+    };
+    let mut probe = Parcel::new();
+    parcelable::write_intent(&mut probe, &intent.to_parcelable())?;
+    Ok(intent)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingAckTarget {
+    uid: i32,
+    package: String,
+    tag: u32,
+}
+
+struct FcmShared {
+    profile: Profile,
+    token: Option<String>,
+    pending: HashMap<String, Vec<PendingAckTarget>>,
+    pushes: u64,
+    rejected_acks: u64,
+}
+
+struct MessageFrame {
     what: i32,
     arg1: i32,
-    one_way: bool,
-    package: String,
-    request: Bundle,
+    envelope: Option<Bundle>,
     reply_to: acos_parcel::BinderId,
 }
 
-fn decode_send(data: &mut Parcel) -> Result<Option<SendRequest>> {
+struct SendRequest {
+    one_way: bool,
+    package: String,
+    request: Bundle,
+}
+
+fn decode_message_frame(data: &mut Parcel) -> Result<Option<MessageFrame>> {
     if data.read_int32()? != 1 {
         return Ok(None);
     }
@@ -299,9 +469,7 @@ fn decode_send(data: &mut Parcel) -> Result<Option<SendRequest>> {
         return Ok(None);
     }
     let _when = data.read_int64()?;
-    let Some(envelope) = parcelable::read_bundle(data)? else {
-        return Ok(None);
-    };
+    let envelope = parcelable::read_bundle(data)?;
     let Some(reply_to) = data.read_strong_binder()? else {
         return Ok(None);
     };
@@ -310,26 +478,27 @@ fn decode_send(data: &mut Parcel) -> Result<Option<SendRequest>> {
     if data.remaining() != 0 {
         return Ok(None);
     }
-    let Some(one_way) = bool_entry(&envelope, "oneWay") else {
-        return Ok(None);
-    };
-    let Some(package) = string_entry(&envelope, "pkg") else {
-        return Ok(None);
-    };
-    if package.is_empty() {
-        return Ok(None);
-    }
-    let Some(request) = bundle_entry(&envelope, "data") else {
-        return Ok(None);
-    };
-    Ok(Some(SendRequest {
+    Ok(Some(MessageFrame {
         what,
         arg1,
+        envelope,
+        reply_to,
+    }))
+}
+
+fn parse_send_envelope(frame: &MessageFrame) -> Option<SendRequest> {
+    let envelope = frame.envelope.as_ref()?;
+    let one_way = bool_entry(envelope, "oneWay")?;
+    let package = string_entry(envelope, "pkg")?;
+    if package.is_empty() {
+        return None;
+    }
+    let request = bundle_entry(envelope, "data")?;
+    Some(SendRequest {
         one_way,
         package: package.to_string(),
         request: request.clone(),
-        reply_to,
-    }))
+    })
 }
 
 fn encode_reply(what: i32, arg1: i32, bundle: &Bundle) -> Result<Parcel> {
@@ -363,9 +532,14 @@ fn is_plain_token_request(request: &Bundle) -> bool {
     )
 }
 
+fn unsupported_bundle() -> Bundle {
+    let mut bundle = Bundle::new();
+    bundle.put("unsupported", WireValue::Bool(true));
+    bundle
+}
+
 struct GmsMessengerNode {
-    profile: Profile,
-    token: Arc<Mutex<Option<String>>>,
+    shared: Arc<Mutex<FcmShared>>,
     pms: Arc<Mutex<PmsState>>,
     pending: Vec<PendingDelivery>,
 }
@@ -381,16 +555,12 @@ impl GmsMessengerNode {
             .any(|name| name == package)
     }
 
-    fn response_bundle(&self, request: &SendRequest) -> Bundle {
-        if self.profile != Profile::Scripted || request.what != WHAT_TOKEN_REQUEST {
-            let mut bundle = Bundle::new();
-            bundle.put("unsupported", WireValue::Bool(true));
-            return bundle;
-        }
+    fn token_response_bundle(&self, request: &SendRequest) -> Bundle {
         let token = if is_plain_token_request(&request.request) {
-            self.token
+            self.shared
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
+                .token
                 .clone()
         } else {
             None
@@ -407,6 +577,56 @@ impl GmsMessengerNode {
         let mut outer = Bundle::new();
         outer.put("data", WireValue::Bundle(Some(data)));
         outer
+    }
+
+    fn consume_ack(&self, frame: &MessageFrame) -> bool {
+        let Some(envelope) = frame.envelope.as_ref() else {
+            return false;
+        };
+        if bool_entry(envelope, "oneWay") != Some(true) {
+            return false;
+        }
+        let Some(package) = string_entry(envelope, "pkg") else {
+            return false;
+        };
+        if package.is_empty() || !self.caller_owns_package(package) {
+            return false;
+        }
+        let Some(request) = bundle_entry(envelope, "data") else {
+            return false;
+        };
+        let Some(message_id) = string_entry(request, "google.message_id") else {
+            return false;
+        };
+        if message_id.is_empty() {
+            return false;
+        }
+        let caller_uid = acos_parcel::calling_uid();
+        let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(targets) = shared.pending.get(message_id) else {
+            return false;
+        };
+        let caller_matches = targets.iter().any(|target| {
+            target.package == package && u32::try_from(target.uid).ok() == Some(caller_uid)
+        });
+        if !caller_matches {
+            return false;
+        }
+        shared.pending.remove(message_id);
+        true
+    }
+
+    fn ack_response_bundle(&self, frame: &MessageFrame) -> Bundle {
+        let accepted = self.consume_ack(frame);
+        if !accepted {
+            self.shared
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .rejected_acks += 1;
+        }
+        let mut bundle = Bundle::new();
+        bundle.put("ack", WireValue::Bool(accepted));
+        bundle
     }
 }
 
@@ -434,21 +654,39 @@ impl ServiceObject for GmsMessengerNode {
         if interface != MESSENGER_DESCRIPTOR || code != IMESSENGER_SEND {
             return Ok(false);
         }
-        let Ok(Some(request)) = decode_send(data) else {
+        let Ok(Some(frame)) = decode_message_frame(data) else {
             return Ok(true);
         };
-        if request.what == WHAT_TOKEN_REQUEST && request.one_way {
-            return Ok(true);
-        }
-        if !self.caller_owns_package(&request.package) {
-            return Ok(true);
-        }
-        let bundle = self.response_bundle(&request);
-        let Ok(data) = encode_reply(request.what, request.arg1, &bundle) else {
+        let profile = self
+            .shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .profile;
+        let bundle = if profile != Profile::Scripted {
+            unsupported_bundle()
+        } else {
+            match frame.what {
+                WHAT_TOKEN_REQUEST => {
+                    let Some(request) = parse_send_envelope(&frame) else {
+                        return Ok(true);
+                    };
+                    if request.one_way {
+                        return Ok(true);
+                    }
+                    if !self.caller_owns_package(&request.package) {
+                        return Ok(true);
+                    }
+                    self.token_response_bundle(&request)
+                }
+                WHAT_ACK_REQUEST => self.ack_response_bundle(&frame),
+                _ => unsupported_bundle(),
+            }
+        };
+        let Ok(data) = encode_reply(frame.what, frame.arg1, &bundle) else {
             return Ok(true);
         };
         self.pending.push(PendingDelivery {
-            target: request.reply_to,
+            target: frame.reply_to,
             interface: MESSENGER_DESCRIPTOR.to_string(),
             code: IMESSENGER_SEND,
             method: "send".to_string(),
@@ -460,13 +698,20 @@ impl ServiceObject for GmsMessengerNode {
     fn drain_raw_deliveries(&mut self) -> Vec<PendingDelivery> {
         std::mem::take(&mut self.pending)
     }
+
+    fn process_tag_died(&mut self, tag: u32) {
+        let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        shared
+            .pending
+            .retain(|_, targets| !targets.iter().any(|target| target.tag == tag));
+    }
 }
 
 /// The optional synthetic GMS module.
 pub struct GmsModule {
     profile: Profile,
     token: Option<String>,
-    token_cell: Option<Arc<Mutex<Option<String>>>>,
+    shared: Option<Arc<Mutex<FcmShared>>>,
     synthetic_uid: Option<i32>,
     pushes: u64,
     pending_acks: u64,
@@ -480,7 +725,7 @@ impl GmsModule {
         Self {
             profile: Profile::Off,
             token: None,
-            token_cell: None,
+            shared: None,
             synthetic_uid: None,
             pushes: 0,
             pending_acks: 0,
@@ -495,9 +740,16 @@ impl GmsModule {
     }
 
     fn reset(&mut self) {
+        if let Some(shared) = self.shared.take() {
+            let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.profile = Profile::Off;
+            guard.token = None;
+            guard.pending.clear();
+            guard.pushes = 0;
+            guard.rejected_acks = 0;
+        }
         self.profile = Profile::Off;
         self.token = None;
-        self.token_cell = None;
         self.synthetic_uid = None;
         self.pushes = 0;
         self.pending_acks = 0;
@@ -505,22 +757,142 @@ impl GmsModule {
     }
 
     fn status_json(&self) -> Value {
+        let (profile, token_set, pushes, pending_acks, rejected_acks) =
+            match self.shared.as_ref() {
+                Some(shared) => {
+                    let guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                    (
+                        guard.profile,
+                        guard.token.is_some(),
+                        guard.pushes,
+                        guard.pending.len() as u64,
+                        guard.rejected_acks,
+                    )
+                }
+                None => (
+                    self.profile,
+                    self.token.is_some(),
+                    self.pushes,
+                    self.pending_acks,
+                    self.rejected_acks,
+                ),
+            };
         json!({
             "module": MODULE_ID,
-            "profile": self.profile.as_str(),
-            "label": format!("gms:{}(fcm)", self.profile.as_str()),
+            "profile": profile.as_str(),
+            "label": format!("gms:{}(fcm)", profile.as_str()),
             "synthetic_package": SYNTHETIC_PACKAGE,
             "version_code": GMS_VERSION_CODE,
             "version_name": GMS_VERSION_NAME,
             "service": FCM_SERVICE,
             "fcm": {
-                "token_set": self.token.is_some(),
+                "token_set": token_set,
             },
-            "pushes": self.pushes,
-            "pending_acks": self.pending_acks,
-            "rejected_acks": self.rejected_acks,
+            "pushes": pushes,
+            "pending_acks": pending_acks,
+            "rejected_acks": rejected_acks,
             "spoofed_signature": false,
         })
+    }
+
+    fn execute_push(&mut self, host: &mut ServiceHost, args: &Value) -> Result<Value> {
+        let push = parse_push_args(args)?;
+        let shared = self
+            .shared
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or_else(|| rejected("module is not attached"))?;
+        {
+            let guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.pending.contains_key(&push.message_id) {
+                return Err(rejected("push message_id is already pending"));
+            }
+            if guard.pending.len() >= MAX_PENDING_ACKS {
+                return Err(rejected(format!(
+                    "pending ack limit ({MAX_PENDING_ACKS}) reached"
+                )));
+            }
+        }
+        let primary = {
+            let Some(atms) = host.atms() else {
+                return Err(rejected("activity task manager is unavailable for push"));
+            };
+            let guard = atms.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.primary_package().map(str::to_string)
+        };
+        let Some(package) = primary.filter(|package| !package.is_empty()) else {
+            return Err(rejected("push requires a primary running app package"));
+        };
+        let attached_uid = self
+            .synthetic_uid
+            .ok_or_else(|| rejected("module has no synthetic package uid"))?;
+        let pms = host
+            .pms_state()
+            .ok_or_else(|| rejected("package service is unavailable for push"))?;
+        let uid = {
+            let guard = pms.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(record) = guard.lookup(Some(SYNTHETIC_PACKAGE)) else {
+                return Err(rejected("synthetic gms package is missing"));
+            };
+            let uid = record.app.uid;
+            if uid != attached_uid {
+                return Err(rejected(
+                    "synthetic gms package uid no longer matches the attached module",
+                ));
+            }
+            if guard.check_permission_for(Some(SYNTHETIC_PACKAGE), SEND_PERMISSION)
+                != PERMISSION_GRANTED
+            {
+                return Err(rejected("synthetic gms package does not hold SEND"));
+            }
+            uid
+        };
+        let uid = u32::try_from(uid).map_err(|_| rejected("synthetic gms uid is invalid"))?;
+        let store = host
+            .permission_store()
+            .ok_or_else(|| rejected("permission store is unavailable for push"))?;
+        {
+            let guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.check_uid_permission(uid, SEND_PERMISSION) != PERMISSION_GRANTED {
+                return Err(rejected(
+                    "synthetic gms uid does not hold the live SEND grant",
+                ));
+            }
+        }
+        let intent = build_push_intent(&package, &push)?;
+        let sender = BroadcastSender {
+            uid,
+            package: SYNTHETIC_PACKAGE.to_string(),
+        };
+        let outcome = host
+            .broadcast_from_strict(&sender, &intent)
+            .map_err(|error| rejected(format!("push dispatch failed: {error}")))?;
+        let matched = outcome.matched;
+        let targets: Vec<PendingAckTarget> = outcome
+            .targets
+            .into_iter()
+            .map(|target| PendingAckTarget {
+                uid: target.uid,
+                package: target.package,
+                tag: target.tag,
+            })
+            .collect();
+        {
+            let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.pushes = guard.pushes.saturating_add(1);
+            if matched > 0
+                && !targets.is_empty()
+                && guard.pending.len() < MAX_PENDING_ACKS
+                && !guard.pending.contains_key(&push.message_id)
+            {
+                guard.pending.insert(push.message_id.clone(), targets);
+            }
+        }
+        Ok(json!({
+            "matched": matched,
+            "package": package,
+            "message_id": push.message_id,
+        }))
     }
 }
 
@@ -565,19 +937,24 @@ impl Module for GmsModule {
                 return Err(rejected("package service is unavailable after synthetic install"));
             }
         };
-        let token_cell = Arc::new(Mutex::new(token.clone()));
+        let shared = Arc::new(Mutex::new(FcmShared {
+            profile,
+            token: token.clone(),
+            pending: HashMap::new(),
+            pushes: 0,
+            rejected_acks: 0,
+        }));
         host.register_dynamic(
             MESSENGER_DESCRIPTOR,
             Box::new(GmsMessengerNode {
-                profile,
-                token: Arc::clone(&token_cell),
+                shared: Arc::clone(&shared),
                 pms,
                 pending: Vec::new(),
             }),
         );
         self.profile = profile;
         self.token = token;
-        self.token_cell = Some(token_cell);
+        self.shared = Some(shared);
         self.synthetic_uid = Some(uid);
         self.pushes = 0;
         self.pending_acks = 0;
@@ -594,7 +971,7 @@ impl Module for GmsModule {
         Ok(())
     }
 
-    fn control(&mut self, _host: &mut ServiceHost, op: &str, args: &Value) -> Result<Value> {
+    fn control(&mut self, host: &mut ServiceHost, op: &str, args: &Value) -> Result<Value> {
         if !self.profile.is_attached() {
             return Err(rejected(format!(
                 "module is off, so {op:?} was not applied; attach gms:scripted"
@@ -612,14 +989,23 @@ impl Module for GmsModule {
                     ));
                 }
                 let token = parse_set_token_args(args)?;
-                if let Some(cell) = &self.token_cell {
-                    *cell.lock().unwrap_or_else(PoisonError::into_inner) = Some(token.clone());
+                if let Some(shared) = &self.shared {
+                    shared
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .token = Some(token.clone());
                 }
                 self.token = Some(token);
                 Ok(self.status_json())
             }
+            "push" => {
+                if self.profile == Profile::Stub {
+                    return Err(rejected("profile stub rejects push; attach gms:scripted"));
+                }
+                self.execute_push(host, args)
+            }
             other => Err(rejected(format!(
-                "unknown control op {other:?}; gms implements status and set_token"
+                "unknown control op {other:?}; gms implements status, set_token and push"
             ))),
         }
     }
@@ -823,5 +1209,114 @@ mod tests {
         assert_eq!(manifest.budget.startup_ms, 5);
         assert_eq!(manifest.attach, AttachMode::Hot);
         assert_eq!(manifest.security, SecurityClass::InProcess);
+    }
+
+    #[test]
+    fn push_args_validate_schema_caps_reserved_keys_and_generated_ids() {
+        let first = parse_push_args(&json!({"data": {"beta": "two", "alpha": "one"}}))
+            .expect("default push");
+        assert_eq!(first.from, DEFAULT_PUSH_FROM);
+        assert!(first.message_id.starts_with("acos-msg-"));
+        assert!(first.message_id.len() > "acos-msg-".len());
+        assert_eq!(
+            first.data.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect::<Vec<_>>(),
+            vec![("alpha", "one"), ("beta", "two")]
+        );
+        let second = parse_push_args(&json!({"data": {"k": "v"}})).expect("second push");
+        assert_ne!(first.message_id, second.message_id);
+        let explicit = parse_push_args(&json!({
+            "data": {"k": "v"},
+            "from": "sender",
+            "message_id": "msg-1"
+        }))
+        .expect("explicit push");
+        assert_eq!(explicit.from, "sender");
+        assert_eq!(explicit.message_id, "msg-1");
+        let intent = build_push_intent("dev.acos.fixtures.target", &explicit)
+            .expect("push intent encodes before dispatch");
+        assert_eq!(intent.action.as_deref(), Some(ACTION_C2DM_RECEIVE));
+        assert_eq!(intent.package.as_deref(), Some("dev.acos.fixtures.target"));
+        assert_eq!(intent.extras.get("from"), Some(&Extra::String("sender".into())));
+        assert_eq!(
+            intent.extras.get("google.message_id"),
+            Some(&Extra::String("msg-1".into()))
+        );
+        assert_eq!(intent.extras.get("k"), Some(&Extra::String("v".into())));
+
+        let secret = "push-secret-value";
+        let bad = [
+            (json!(null), "object"),
+            (json!("text"), "object"),
+            (json!([]), "object"),
+            (json!({}), "requires data"),
+            (json!({"data": null}), "object"),
+            (json!({"data": []}), "object"),
+            (json!({"data": {}}), "empty"),
+            (json!({"data": {"": "v"}}), "empty"),
+            (json!({"data": {"k": ""}}), "empty"),
+            (json!({"data": {"k": 1}}), "string"),
+            (json!({"data": {"k": null}}), "string"),
+            (json!({"data": {"k": true}}), "string"),
+            (json!({"data": {"k": {"nested": secret}}}), "string"),
+            (json!({"data": {"k": "v"}, "extra": 1}), "unknown"),
+            (json!({"data": {"k": "v"}, "from": 1}), "string"),
+            (json!({"data": {"k": "v"}, "from": ""}), "empty"),
+            (json!({"data": {"k": "v"}, "from": "x".repeat(MAX_PUSH_FROM_BYTES + 1)}), "256"),
+            (json!({"data": {"k": "v"}, "message_id": true}), "string"),
+            (json!({"data": {"k": "v"}, "message_id": ""}), "empty"),
+            (json!({"data": {"k": "v"}, "message_id": "x".repeat(MAX_PUSH_ID_BYTES + 1)}), "256"),
+            (
+                json!({"data": {"k": "x".repeat(MAX_PUSH_DATA_BYTES)}}),
+                "4096",
+            ),
+        ];
+        for (args, needle) in bad {
+            let error = parse_push_args(&args).expect_err("invalid push args");
+            assert!(matches!(error, ServiceError::ModuleRejected { .. }));
+            let text = error.to_string();
+            assert!(text.contains(needle), "{args:?}: {text}");
+            assert!(!text.contains(secret), "error leaked payload: {text}");
+        }
+        for key in [
+            "google.message_id",
+            "google.any",
+            "gcm.n.e",
+            "gcm.any",
+            "message_id",
+            "from",
+            "message_type",
+            "collapse_key",
+            "rawData",
+            "wrapped_intent",
+            "pending_intent",
+        ] {
+            let mut data = serde_json::Map::new();
+            data.insert(key.to_string(), json!("v"));
+            let error = parse_push_args(&json!({"data": data}))
+                .expect_err("reserved push key");
+            assert!(error.to_string().contains("reserved"), "{key}: {error}");
+        }
+
+        let exact_ascii = "x".repeat(MAX_PUSH_DATA_BYTES - 1);
+        assert!(parse_push_args(&json!({"data": {"k": exact_ascii}})).is_ok());
+        let exact_multibyte_data = "é".repeat((MAX_PUSH_DATA_BYTES - 2) / 2);
+        assert_eq!(2 + exact_multibyte_data.len(), MAX_PUSH_DATA_BYTES);
+        assert!(parse_push_args(&json!({"data": {"kk": exact_multibyte_data}})).is_ok());
+        let over_multibyte_data = "é".repeat(MAX_PUSH_DATA_BYTES / 2);
+        assert!(parse_push_args(&json!({"data": {"kk": over_multibyte_data}})).is_err());
+        let max_from = "f".repeat(MAX_PUSH_FROM_BYTES);
+        let max_id = "i".repeat(MAX_PUSH_ID_BYTES);
+        assert_eq!(
+            parse_push_args(&json!({"data": {"k": "v"}, "from": max_from, "message_id": max_id}))
+                .expect("exact source and id caps")
+                .from
+                .len(),
+            MAX_PUSH_FROM_BYTES
+        );
+        let multibyte_id = "é".repeat(MAX_PUSH_ID_BYTES / 2);
+        assert_eq!(multibyte_id.len(), MAX_PUSH_ID_BYTES);
+        assert!(parse_push_args(&json!({"data": {"k": "v"}, "message_id": multibyte_id})).is_ok());
+        let over_multibyte_id = "é".repeat(MAX_PUSH_ID_BYTES / 2 + 1);
+        assert!(parse_push_args(&json!({"data": {"k": "v"}, "message_id": over_multibyte_id})).is_err());
     }
 }

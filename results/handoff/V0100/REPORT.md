@@ -1033,3 +1033,85 @@ Selected real-ART scenarios (`fidelity=art-reference`):
 - No signature spoofing, microG integration, real FCM connection or default token is added.
 - The probe sends requests through real framework `Messenger.send(Message)` (`Message.obtain()`, `message.replyTo = replyMessenger`, `message.setData(envelope)`). The host consumes the API 34 `sendingUid` plus `workSourceUid` layout, ignores both for authorization, and rejects any trailing bytes after `workSourceUid`. Replies encode a null strong-binder `replyTo` and are consumed by framework Messenger/Handler handlers.
 - `cargo fmt` was not run per worktree rules.
+
+## G3 · `v0100/gms-push`
+
+### Summary
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/gms-push` from `origin/release/0.10.0` (`0283733c2`) |
+| Scope | Scripted GMS data-only `push`, pending `what=2` ack tracking, protected receiver fixture proof, four ART scenarios |
+| Files changed | `crates/acos-services/src/{ams.rs,ams_tests.rs,atms.rs,host.rs,modules/gms.rs}`, `crates/acos-services/tests/gms_module.rs`, `docs/MODULES.md`, `fixtures/apps/gms-fcm-probe/`, `scenarios/gms-fcm-push.yaml`, `scenarios/negative/{gms-fcm-push-wrong,gms-fcm-protected-wrong,gms-fcm-off}.yaml`, `results/handoff/V0100/REPORT.md` |
+| New tests | 1 lib unit test, 11 integration tests in `gms_module` (45 total in the file) |
+| Lib tests | `modules::gms` 7 passed; 0 failed; 0 ignored (472 filtered out) |
+| Integration tests | `gms_module` 45 passed; `module_kit` 42 passed; `modules_doc` 2 passed; 0 failed; 0 ignored |
+| Release build | Release binaries built (`acos-cli`, `acos-art`, `acos-mcp`, `acos-netd`, `acos-webview`) |
+| Fixture build | `gms-fcm-probe.apk`, `gms-probe.apk`, `counter.apk` and `hello-views.apk` built |
+| Scenarios | `scenario:gms-*,scenario:negative/gms-*`: `total=8 passed=3 pinned_failed=5 failed=0 skipped=0 unsupported=0 quarantined=0 false_pass=0 expectation_mismatch=0`; report `.cache/verify/workability-20261220T055251Z.json` |
+| Docs and layout | MCP docs `1 + 4 + 14 = 19` passed; `modules_doc` 2 passed; `check-layout: ok`; `git diff --check` clean |
+
+### Changes
+
+- `crates/acos-services/src/modules/gms.rs`: Added scripted-only `push {data, from?, message_id?}` with a closed schema, nonempty string map validation, 4096 UTF-8 byte data cap (key plus value bytes), 256 byte `from`/`message_id` caps, reserved key rejection (`google.*`, `gcm.*`, `message_id`, `from`, `message_type`, `collapse_key`, `rawData`, `wrapped_intent`, `pending_intent`), encoded-intent probe before dispatch, default `from=acos-scripted`, generated distinct `acos-msg-<n>` IDs, duplicate pending ID and 64-entry capacity rejection before dispatch, and primary-package/PMS-UID/live-SEND checks. Push returns `{matched,package,message_id}` and increments `pushes` only after dispatch; pending IDs are recorded with target UID/package/process tag before reply and only when a delivery is queued.
+- `crates/acos-services/src/{host.rs,atms.rs,ams.rs}`: Added the strict host broadcast path used by `push` through P1 `BroadcastSender` identity. It queues only newly matched dynamic/manifest receivers, requires a guest-tagged binder plus an attached matching process for each counted target, encodes only successful deliveries, and returns target receipts for pending-ack tracking. Added receiver owner package/UID metadata and a process-death hook that clears pending ack state on target death. Existing host broadcast behavior is unchanged.
+- `crates/acos-services/src/modules/gms.rs`: Added scripted `what=2` ack handling. It validates `oneWay=true`, caller ownership, envelope and nested `google.message_id`, atomically consumes a matching pending ID once, returns top-level `{ack:true}`, returns top-level `{ack:false}` for missing/unknown/wrong-caller/replayed IDs, and counts rejected acks. Stub and `what=3/4/5`/unknown remain top-level `unsupported`; detach resets pending state and reattach rejects the stale connection.
+- `fixtures/apps/gms-fcm-probe/`: Added a normal fixture permission, an exported SEND receiver, a private receiver and an exported receiver requiring the fixture permission the synthetic GMS UID lacks, all with the same RECEIVE filter. The activity sends a same-UID control broadcast first; receivers count control and push separately and log the message ID, sorted payload, and receiver counts. The allowed receiver sends two `what=2` acks from its receiver path and logs both replies. Existing token requests 101-103 and G2b lines remain intact.
+- `scenarios/gms-fcm-push.yaml`, `scenarios/negative/gms-fcm-push-wrong.yaml`, `scenarios/negative/gms-fcm-protected-wrong.yaml`, `scenarios/negative/gms-fcm-off.yaml`: Added the positive push proof, wrong-payload twin, protected-private-receiver negative proof, and off-profile push rejection.
+- `docs/MODULES.md`: Regenerated with `gen-modules-docs`; the `gms` summary and control table now include push and ack replies.
+
+### Tests Added
+
+Lib test in `crates/acos-services/src/modules/gms.rs`:
+
+- `push_args_validate_schema_caps_reserved_keys_and_generated_ids`
+
+Integration tests in `crates/acos-services/tests/gms_module.rs`:
+
+- `push_rejects_malformed_args_before_dispatch_and_accepts_exact_caps`
+- `push_delivers_one_protected_manifest_receiver_and_denies_private_and_missing_grant`
+- `push_private_only_and_no_process_targets_queue_nothing_and_leave_no_pending_ack`
+- `push_requires_primary_package_live_send_grant_and_current_module_uid`
+- `push_is_rejected_on_stub_and_off_without_dispatch_or_counters`
+- `push_skips_unrelated_queue_traffic_and_dynamic_receivers_need_guest_binder_and_process`
+- `push_generates_distinct_ids_and_defaults_across_reattachments`
+- `pending_ack_capacity_rejects_overflow_before_dispatch_then_accepts_after_consume`
+- `ack_accepts_matching_pending_id_once_and_rejects_invalid_frames`
+- `stale_node_is_rejected_after_reattach_and_detach_clears_pending_ack_state`
+- `target_death_clears_pending_ack_state_for_service_and_objects_paths`
+
+The delivery integration test asserts exactly one queued target and two denials (private and missing-grant).
+
+### Verification
+
+| Command | Result |
+|---|---|
+| `cargo test -p acos-services --lib modules::gms` | `7 passed; 0 failed; 0 ignored; 472 filtered out` |
+| `cargo test -p acos-services --test gms_module` | `45 passed; 0 failed; 0 ignored` |
+| `cargo test -p acos-services --test module_kit` | `42 passed; 0 failed; 0 ignored` |
+| `cargo run -p acos-services --example gen-modules-docs > docs/MODULES.md` | Regenerated; `modules_doc` `2 passed; 0 failed; 0 ignored` |
+| `cargo test -p acos-mcp --test docs --test guide --test documentation_args` | `1 + 4 + 14 = 19 passed; 0 failed; 0 ignored` |
+| `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` | Build succeeded |
+| `ACOS_APP_ONLY="gms-fcm-probe gms-probe counter hello-views" tools/build/build-apps.sh` | Built fixtures and prerequisites |
+| `tools/verify/workability.sh --tier 2 --profile release --no-build --only 'scenario:gms-*,scenario:negative/gms-*'` | `total=8 passed=3 pinned_failed=5 failed=0 skipped=0 unsupported=0 quarantined=0 false_pass=0 expectation_mismatch=0`; report `.cache/verify/workability-20261220T055251Z.json` |
+| `tools/verify/check-layout.sh` and `git diff --check` | `check-layout: ok`; clean |
+
+Selected real-ART scenarios (`fidelity=art-reference`):
+
+| Scenario | Expected | Result |
+|---|---|---|
+| `scenarios/gms-fcm-push.yaml` | `pass` | `pass`: control for all three receivers, push `id=push-msg-1 from=test-sender data=alpha=one,beta=two exported=1 private=0 missing_grant=0`, `ack req=201 ack=true`, `ack req=202 ack=false`, status `pushes=1 pending_acks=0 rejected_acks=1` |
+| `scenarios/negative/gms-fcm-push-wrong.yaml` | `fail` (`ASSERTION_FAILED`) | `FAIL(pinned)` (`ASSERTION_FAILED`): same delivery and acks, wrong payload expectation rejected |
+| `scenarios/negative/gms-fcm-protected-wrong.yaml` | `fail` (`ASSERTION_FAILED`) | `FAIL(pinned)` (`ASSERTION_FAILED`): allowed delivery proved, expected private delivery absent |
+| `scenarios/negative/gms-fcm-off.yaml` | `non_pass` (`INVALID_ARGUMENT`) | `FAIL(pinned)` (`INVALID_ARGUMENT`): push rejected by off module, no push delivery line in artifacts |
+| `scenarios/gms-fcm-token.yaml` (G2b control) | `pass` | `pass` |
+| `scenarios/negative/gms-fcm-token-wrong.yaml` (G2b control) | `fail` (`ASSERTION_FAILED`) | `FAIL(pinned)` (`ASSERTION_FAILED`) |
+| `scenarios/gms-absent.yaml` / `scenarios/negative/gms-absent-wrong.yaml` (controls) | `pass` / `fail` (`ASSERTION_FAILED`) | `pass` / `FAIL(pinned)` (`ASSERTION_FAILED`) |
+
+### Skipped / Notes
+
+- No G3 items skipped.
+- No signature spoofing, real FCM connection, system sender wrapper, or app cold-start for push is added.
+- Push is data-only and does not start a process; private and permission-denied receivers contribute zero; a push with no queued delivery records no pending ack ID.
+- G4 verdict-label, guide and prompt work remains a separate slice.
+- `cargo fmt` was not run per worktree rules.

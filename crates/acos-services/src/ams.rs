@@ -2039,6 +2039,10 @@ pub struct StickyBroadcast {
 pub struct PendingReceiver {
     /// `IIntentReceiver` binder.
     pub receiver: u64,
+    /// Owning package of the registered receiver.
+    pub owner_package: String,
+    /// Owning uid of the registered receiver.
+    pub owner_uid: u32,
     /// The broadcast intent.
     pub intent: IntentFacts,
     /// The authenticated broadcast sender.
@@ -2106,6 +2110,8 @@ pub const FLAG_RECEIVER_REGISTERED_ONLY: i32 = 0x4000_0000;
 pub struct PendingManifestReceiver {
     /// Owning package (`ActivityInfo.packageName`).
     pub package: String,
+    /// Owning uid of the receiver package.
+    pub owner_uid: u32,
     /// Fully-qualified receiver class (`ActivityInfo.name`).
     pub class: String,
     /// The broadcast intent (the host sets the component on a copy).
@@ -2494,6 +2500,8 @@ impl AmsState {
             filter: filter.clone(),
             flags,
         };
+        let owner_package = candidate.package.clone();
+        let owner_uid = candidate.uid;
         let mut allowed = Vec::new();
         for sticky in stickies {
             if !self.skip_dynamic_receiver(
@@ -2510,6 +2518,8 @@ impl AmsState {
         for sticky in allowed {
             self.pending_receivers.push(PendingReceiver {
                 receiver,
+                owner_package: owner_package.clone(),
+                owner_uid,
                 intent: sticky.intent,
                 sender: sticky.sender,
                 result_code: 0,
@@ -4219,8 +4229,14 @@ impl AmsState {
                 if self.skip_manifest_receiver(&component, sender, action) {
                     continue;
                 }
+                let owner_uid = self
+                    .manifests
+                    .package(&component.package)
+                    .and_then(|record| u32::try_from(record.uid).ok())
+                    .unwrap_or(0);
                 self.pending_manifest_receivers.push(PendingManifestReceiver {
                     package: component.package.clone(),
+                    owner_uid,
                     class: component.class.clone(),
                     intent: intent.clone(),
                     sender: sender.clone(),
@@ -4249,6 +4265,8 @@ impl AmsState {
             }
             self.pending_receivers.push(PendingReceiver {
                 receiver: receiver.receiver,
+                owner_package: receiver.package.clone(),
+                owner_uid: receiver.uid,
                 intent: intent.clone(),
                 sender: sender.clone(),
                 result_code,

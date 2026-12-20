@@ -3,12 +3,17 @@
 use std::path::PathBuf;
 
 use acos_parcel::{BinderId, BinderKind, Parcel};
-use acos_services::ams::{IntentFacts, PackageRecord};
+use acos_services::ams::{
+    BroadcastSender, DeclaredComponent, Extra, Filter, IntentFacts, PackageRecord,
+    ReceiverFilter, RECEIVER_EXPORTED, RECEIVER_NOT_EXPORTED,
+};
+use acos_services::host::PendingDelivery;
 use acos_services::module::{Module, ModuleConfig, Profile, SessionModules};
 use acos_services::modules::gms::{
     synthetic_manifest, GmsModule, ACTION_C2DM_RECEIVE, ACTION_C2DM_REGISTER,
     ERROR_SERVICE_NOT_AVAILABLE, FCM_SERVICE, GMS_VERSION_CODE, GMS_VERSION_NAME, IMESSENGER_SEND,
-    MAX_TOKEN_BYTES, MESSENGER_DESCRIPTOR, MODULE_ID, SEND_PERMISSION, SYNTHETIC_PACKAGE,
+    MAX_PENDING_ACKS, MAX_PUSH_DATA_BYTES, MAX_PUSH_FROM_BYTES, MAX_PUSH_ID_BYTES, MAX_TOKEN_BYTES,
+    MESSENGER_DESCRIPTOR, MODULE_ID, SEND_PERMISSION, SYNTHETIC_PACKAGE, WHAT_ACK_REQUEST,
     WHAT_TOKEN_REQUEST,
 };
 use acos_services::parcelable;
@@ -633,7 +638,7 @@ fn both_profiles_install_the_synthetic_package_and_report_exact_status() {
         assert!(report.reason.as_deref().is_some_and(|r| !r.is_empty()));
         assert_eq!(report.details, Some(status.clone()));
         assert!(report.services.is_empty());
-        assert_eq!(report.controls, vec!["status", "set_token"]);
+        assert_eq!(report.controls, vec!["status", "set_token", "push"]);
         assert_eq!(report.budget.ram_mib, 1);
         assert_eq!(report.budget.startup_ms, 5);
 
@@ -778,16 +783,21 @@ fn status_is_read_only_and_rejects_bad_args_and_unknown_ops() {
         assert_eq!(snapshot(session.host_mut()), baseline);
     }
 
-    for op in ["push", "unknown"] {
-        let args = json!({"token": secret, "data": secret});
-        let error = expect_module_rejected(
-            session.control(MODULE_ID, op, &args),
-            "unknown gms control op",
-        );
-        assert!(error.contains("unknown control op"), "{error}");
-        assert!(!error.contains(secret), "error leaked token: {error}");
-        assert_eq!(snapshot(session.host_mut()), baseline);
-    }
+    let error = expect_module_rejected(
+        session.control(MODULE_ID, "unknown", &json!({"token": secret, "data": secret})),
+        "unknown gms control op",
+    );
+    assert!(error.contains("unknown control op"), "{error}");
+    assert!(!error.contains(secret), "error leaked token: {error}");
+    assert_eq!(snapshot(session.host_mut()), baseline);
+
+    let push_error = expect_module_rejected(
+        session.control(MODULE_ID, "push", &json!({"token": secret, "data": secret})),
+        "invalid push args",
+    );
+    assert!(push_error.contains("push"), "{push_error}");
+    assert!(!push_error.contains(secret), "error leaked token: {push_error}");
+    assert_eq!(snapshot(session.host_mut()), baseline);
 
     let report = gms_report(&session);
     assert!(!report.to_json().to_string().contains(secret));
@@ -3172,7 +3182,7 @@ fn unsupported_rpcs_and_stub_requests_return_top_level_unsupported() {
         &json!({"fcm": {"token": secret}}),
     )
     .expect("attach scripted gms");
-    for (what, arg1, one_way) in [(2, 201, true), (99, 202, false)] {
+    for (what, arg1, one_way) in [(3, 201, true), (4, 202, false), (5, 203, true), (99, 204, false)] {
         let node = messenger_node(&mut scripted);
         let reply_to = guest_binder(13, arg1 as u32);
         let envelope = envelope_with_one_way(one_way, PRIMARY_PACKAGE, plain_request());
@@ -3869,4 +3879,964 @@ fn failed_request_leaves_no_pending_reply_and_next_reply_drains_once() {
     assert_eq!(next_reply.arg1, 903);
     assert_eq!(reply_token(&next_reply), token);
     assert!(session.host_mut().take_deliveries().is_empty());
+}
+
+const EXTRA_RECEIVER_PERMISSION: &str = "dev.acos.fixtures.gmsfcm.permission.RECEIVE_PUSH";
+const PRIMARY_APP_THREAD: BinderId = BinderId((1u64 << 32) | 0xBEEF);
+
+fn receiver_component(class: &str, exported: bool, permission: Option<&str>) -> DeclaredComponent {
+    DeclaredComponent {
+        package: PRIMARY_PACKAGE.to_string(),
+        class: format!("{PRIMARY_PACKAGE}.{class}"),
+        exported,
+        permission: permission.map(str::to_string),
+        launch_mode: 0,
+        filters: vec![Filter {
+            actions: vec![ACTION_C2DM_RECEIVE.to_string()],
+            ..Filter::default()
+        }],
+    }
+}
+
+fn push_session(
+    receivers: Vec<DeclaredComponent>,
+    attach_process: bool,
+) -> SessionModules {
+    let mut session = core_session();
+    attach_gms_json(&mut session, Profile::Scripted, &json!({})).expect("attach gms");
+    with_atms(&mut session, |state| {
+        state
+            .ams
+            .manifests
+            .packages
+            .retain(|record| record.package != PRIMARY_PACKAGE);
+        state.ams.manifests.packages.push(PackageRecord {
+            package: PRIMARY_PACKAGE.to_string(),
+            uid: FIXTURE_UID,
+            target_sdk: Some(34),
+            receivers,
+            ..PackageRecord::default()
+        });
+    });
+    assert!(session.host_mut().seed_primary_package(PRIMARY_PACKAGE));
+    if attach_process {
+        attach_primary_process(&mut session);
+    }
+    let _ = session.host_mut().take_deliveries();
+    let _ = session.host_mut().take_released_binders();
+    session
+}
+
+fn attach_primary_process(session: &mut SessionModules) {
+    with_atms(session, |state| {
+        if state.process(0).is_none() {
+            state.process_started(0, PRIMARY_PACKAGE, FIXTURE_UID, 4242);
+        }
+        state.attach_application_for(
+            0,
+            PRIMARY_APP_THREAD.0,
+            1,
+            PRIMARY_PACKAGE,
+        );
+        if let Some(process) = state.process_mut(0) {
+            process.attached = true;
+            process.app_thread = Some(PRIMARY_APP_THREAD.0);
+        }
+    });
+    let _ = session.host_mut().take_deliveries();
+    let _ = session.host_mut().take_released_binders();
+}
+
+fn push_control(
+    session: &mut SessionModules,
+    args: JsonValue,
+) -> Result<JsonValue, ServiceError> {
+    session.control(MODULE_ID, "push", &args)
+}
+
+fn gms_status(session: &mut SessionModules) -> JsonValue {
+    session
+        .control(MODULE_ID, "status", &JsonValue::Null)
+        .expect("gms status")
+}
+
+fn status_count(session: &mut SessionModules, key: &str) -> u64 {
+    gms_status(session)
+        .get(key)
+        .and_then(JsonValue::as_u64)
+        .unwrap_or_else(|| panic!("status has no {key}"))
+}
+
+fn schedule_receiver_intent(delivery: &PendingDelivery) -> IntentFacts {
+    assert_eq!(delivery.interface, "android.app.IApplicationThread");
+    assert_eq!(delivery.code, 1);
+    assert_eq!(delivery.method, "scheduleReceiver");
+    let mut parcel = delivery.data.clone();
+    parcel.set_data_position(0);
+    parcel
+        .enforce_interface("android.app.IApplicationThread")
+        .expect("scheduleReceiver interface token");
+    assert_eq!(
+        parcel.read_int32().expect("typed object presence"),
+        1,
+        "scheduleReceiver writes the Intent as a typed object"
+    );
+    let intent = parcelable::read_intent(&mut parcel).expect("scheduleReceiver intent");
+    IntentFacts::from_parcelable(&intent)
+}
+
+fn take_schedule_receiver_deliveries(
+    session: &mut SessionModules,
+) -> Vec<(BinderId, IntentFacts)> {
+    session
+        .host_mut()
+        .take_deliveries()
+        .into_iter()
+        .map(|delivery| {
+            let target = delivery.target;
+            (target, schedule_receiver_intent(&delivery))
+        })
+        .collect()
+}
+
+fn string_extra<'a>(intent: &'a IntentFacts, key: &str) -> Option<&'a str> {
+    match intent.extras.get(key) {
+        Some(Extra::String(value)) => Some(value.as_str()),
+        _ => None,
+    }
+}
+
+fn ack_envelope(package: &str, message_id: Option<&str>, one_way: bool) -> Bundle {
+    let mut data = Bundle::new();
+    if let Some(message_id) = message_id {
+        data.put(
+            "google.message_id",
+            WireValue::Str(Some(message_id.to_string())),
+        );
+    }
+    envelope_with_one_way(one_way, package, data)
+}
+
+fn send_ack_frame(
+    session: &mut SessionModules,
+    node: BinderId,
+    caller_uid: u32,
+    arg1: i32,
+    envelope: Option<&Bundle>,
+) -> Result<Vec<(BinderId, DecodedReply)>, ServiceError> {
+    let reply_to = guest_binder(0, 0xAC00 + arg1 as u32);
+    let mut data = message_parcel_parts(
+        MESSENGER_DESCRIPTOR,
+        1,
+        WHAT_ACK_REQUEST,
+        arg1,
+        0,
+        envelope,
+        |data| write_reply_to_and_uid(data, Some(reply_to), 0),
+    );
+    send_parcel_as(session.host_mut(), caller_uid, node, &mut data)?;
+    let deliveries = take_deliveries_decoded(session.host_mut());
+    assert_eq!(deliveries.len(), 1, "expected one ack reply");
+    assert_eq!(deliveries[0].0, reply_to);
+    Ok(deliveries)
+}
+
+fn request_ack(
+    session: &mut SessionModules,
+    caller_uid: u32,
+    package: &str,
+    message_id: Option<&str>,
+    arg1: i32,
+    one_way: bool,
+) -> DecodedReply {
+    let node = messenger_node(session);
+    let envelope = ack_envelope(package, message_id, one_way);
+    let mut deliveries =
+        send_ack_frame(session, node, caller_uid, arg1, Some(&envelope)).expect("ack sent");
+    deliveries.remove(0).1
+}
+
+fn assert_ack_reply(reply: &DecodedReply, arg1: i32, expected: bool) {
+    assert_eq!(reply.what, WHAT_ACK_REQUEST);
+    assert_eq!(reply.arg1, arg1);
+    assert_eq!(reply.bundle.entries.len(), 1, "ack reply is top-level only");
+    assert_eq!(
+        reply.bundle.get("ack"),
+        Some(&WireValue::Bool(expected)),
+        "unexpected ack reply: {:?}",
+        reply.bundle
+    );
+    assert!(reply.bundle.get("data").is_none());
+}
+
+#[test]
+fn push_rejects_malformed_args_before_dispatch_and_accepts_exact_caps() {
+    let receivers = vec![receiver_component("PushReceiver", true, Some(SEND_PERMISSION))];
+    let mut session = push_session(receivers, true);
+    let baseline = snapshot(session.host_mut());
+    let secret = "push-secret-value";
+    let oversized_data = "x".repeat(MAX_PUSH_DATA_BYTES);
+    let oversized_from = "f".repeat(MAX_PUSH_FROM_BYTES + 1);
+    let oversized_id = "i".repeat(MAX_PUSH_ID_BYTES + 1);
+    let mut reserved = serde_json::Map::new();
+    reserved.insert("google.message_id".to_string(), json!("forged"));
+    let bad = [
+        json!(null),
+        json!({"data": {}}),
+        json!({"data": {"k": 1}}),
+        json!({"data": {"k": secret}, "extra": secret}),
+        json!({"data": reserved}),
+        json!({"data": {"k": oversized_data}}),
+        json!({"data": {"k": "v"}, "from": oversized_from}),
+        json!({"data": {"k": "v"}, "message_id": oversized_id}),
+    ];
+    for args in bad {
+        let error = expect_module_rejected(push_control(&mut session, args.clone()), "bad push");
+        assert!(!error.contains(secret), "push error leaked payload: {error}");
+        assert!(!error.contains(&oversized_data));
+        assert!(!error.contains(&oversized_from));
+        assert_eq!(snapshot(session.host_mut()), baseline, "{args:?}");
+        assert_eq!(status_count(&mut session, "pushes"), 0);
+        assert_eq!(status_count(&mut session, "pending_acks"), 0);
+        assert!(session.host_mut().take_deliveries().is_empty());
+    }
+
+    let data_value = "é".repeat((MAX_PUSH_DATA_BYTES - 2) / 2);
+    assert_eq!(2 + data_value.len(), MAX_PUSH_DATA_BYTES);
+    let max_from = "f".repeat(MAX_PUSH_FROM_BYTES);
+    let max_id = "i".repeat(MAX_PUSH_ID_BYTES);
+    let result = push_control(
+        &mut session,
+        json!({
+            "data": {"kk": data_value},
+            "from": max_from,
+            "message_id": max_id
+        }),
+    )
+    .expect("exact caps accepted");
+    assert_eq!(
+        result,
+        json!({"matched": 1, "package": PRIMARY_PACKAGE, "message_id": max_id})
+    );
+    let deliveries = take_schedule_receiver_deliveries(&mut session);
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(string_extra(&deliveries[0].1, "from"), Some(max_from.as_str()));
+    assert_eq!(
+        string_extra(&deliveries[0].1, "google.message_id"),
+        Some(max_id.as_str())
+    );
+    assert_eq!(
+        string_extra(&deliveries[0].1, "kk"),
+        Some(data_value.as_str())
+    );
+    assert_eq!(status_count(&mut session, "pushes"), 1);
+    assert_eq!(status_count(&mut session, "pending_acks"), 1);
+}
+
+#[test]
+fn push_delivers_one_protected_manifest_receiver_and_denies_private_and_missing_grant() {
+    let receivers = vec![
+        receiver_component("PushReceiver", true, Some(SEND_PERMISSION)),
+        receiver_component("PrivateReceiver", false, None),
+        receiver_component(
+            "MissingGrantReceiver",
+            true,
+            Some(EXTRA_RECEIVER_PERMISSION),
+        ),
+    ];
+    let mut session = push_session(receivers, true);
+    let result = push_control(
+        &mut session,
+        json!({
+            "data": {"alpha": "one", "beta": "two"},
+            "from": "test-sender",
+            "message_id": "push-msg-1"
+        }),
+    )
+    .expect("push accepted");
+    assert_eq!(
+        result,
+        json!({"matched": 1, "package": PRIMARY_PACKAGE, "message_id": "push-msg-1"})
+    );
+    let deliveries = take_schedule_receiver_deliveries(&mut session);
+    assert_eq!(deliveries.len(), 1, "exactly one transaction queued");
+    let (target, intent) = &deliveries[0];
+    assert_eq!(*target, PRIMARY_APP_THREAD);
+    assert_eq!(intent.action.as_deref(), Some(ACTION_C2DM_RECEIVE));
+    assert_eq!(intent.package.as_deref(), Some(PRIMARY_PACKAGE));
+    assert_eq!(
+        intent.component,
+        Some((
+            PRIMARY_PACKAGE.to_string(),
+            format!("{PRIMARY_PACKAGE}.PushReceiver")
+        ))
+    );
+    assert_eq!(string_extra(intent, "from"), Some("test-sender"));
+    assert_eq!(string_extra(intent, "google.message_id"), Some("push-msg-1"));
+    assert_eq!(string_extra(intent, "alpha"), Some("one"));
+    assert_eq!(string_extra(intent, "beta"), Some("two"));
+    let mut extras: Vec<&str> = intent.extras.keys().map(String::as_str).collect();
+    extras.sort_unstable();
+    assert_eq!(extras, vec!["alpha", "beta", "from", "google.message_id"]);
+
+    let (skips, pending_dynamic, pending_manifest) = with_atms(&mut session, |state| {
+        (
+            state.ams.broadcast_skips.clone(),
+            state.ams.pending_receivers.len(),
+            state.ams.pending_manifest_receivers.len(),
+        )
+    });
+    assert_eq!(skips.len(), 2, "two denials recorded: {skips:?}");
+    assert!(skips
+        .iter()
+        .any(|skip| skip.reason == "not exported" && skip.receiver_package == PRIMARY_PACKAGE));
+    assert!(skips.iter().any(|skip| {
+        skip.reason == format!("requires {EXTRA_RECEIVER_PERMISSION}")
+            && skip.receiver_class.as_deref()
+                == Some(format!("{PRIMARY_PACKAGE}.MissingGrantReceiver").as_str())
+    }));
+    assert_eq!(pending_dynamic, 0);
+    assert_eq!(pending_manifest, 0);
+    assert_eq!(status_count(&mut session, "pushes"), 1);
+    assert_eq!(status_count(&mut session, "pending_acks"), 1);
+    assert_eq!(status_count(&mut session, "rejected_acks"), 0);
+
+    let error = expect_module_rejected(
+        push_control(
+            &mut session,
+            json!({"data": {"alpha": "one"}, "message_id": "push-msg-1"}),
+        ),
+        "duplicate pending id",
+    );
+    assert!(error.contains("already pending"), "{error}");
+    assert!(session.host_mut().take_deliveries().is_empty());
+    assert_eq!(status_count(&mut session, "pushes"), 1);
+    assert_eq!(status_count(&mut session, "pending_acks"), 1);
+}
+
+#[test]
+fn push_private_only_and_no_process_targets_queue_nothing_and_leave_no_pending_ack() {
+    let private_receivers = vec![receiver_component("PrivateReceiver", false, None)];
+    let mut private = push_session(private_receivers, true);
+    for attempt in 0..2 {
+        let result = push_control(
+            &mut private,
+            json!({"data": {"k": "v"}, "message_id": "private-only"}),
+        )
+        .expect("accepted push with no eligible receiver");
+        assert_eq!(
+            result,
+            json!({"matched": 0, "package": PRIMARY_PACKAGE, "message_id": "private-only"})
+        );
+        assert!(private.host_mut().take_deliveries().is_empty());
+        assert_eq!(status_count(&mut private, "pushes"), attempt + 1);
+        assert_eq!(status_count(&mut private, "pending_acks"), 0);
+    }
+    let skips = with_atms(&mut private, |state| state.ams.broadcast_skips.clone());
+    assert!(!skips.is_empty());
+    assert!(skips.iter().all(|skip| skip.reason == "not exported"));
+
+    let exported_receivers = vec![receiver_component("PushReceiver", true, Some(SEND_PERMISSION))];
+    let mut detached_process = push_session(exported_receivers, false);
+    let result = push_control(
+        &mut detached_process,
+        json!({"data": {"k": "v"}, "message_id": "retry-id"}),
+    )
+    .expect("push with no running process");
+    assert_eq!(
+        result,
+        json!({"matched": 0, "package": PRIMARY_PACKAGE, "message_id": "retry-id"})
+    );
+    assert!(detached_process.host_mut().take_deliveries().is_empty());
+    assert_eq!(status_count(&mut detached_process, "pushes"), 1);
+    assert_eq!(status_count(&mut detached_process, "pending_acks"), 0);
+
+    attach_primary_process(&mut detached_process);
+    let result = push_control(
+        &mut detached_process,
+        json!({"data": {"k": "v"}, "message_id": "retry-id"}),
+    )
+    .expect("push after process attaches");
+    assert_eq!(
+        result,
+        json!({"matched": 1, "package": PRIMARY_PACKAGE, "message_id": "retry-id"})
+    );
+    let deliveries = take_schedule_receiver_deliveries(&mut detached_process);
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].0, PRIMARY_APP_THREAD);
+    assert_eq!(status_count(&mut detached_process, "pushes"), 2);
+    assert_eq!(status_count(&mut detached_process, "pending_acks"), 1);
+}
+
+#[test]
+fn push_requires_primary_package_live_send_grant_and_current_module_uid() {
+    let mut no_primary = core_session();
+    attach_gms_json(&mut no_primary, Profile::Scripted, &json!({})).expect("attach gms");
+    let error = expect_module_rejected(
+        push_control(&mut no_primary, json!({"data": {"k": "v"}})),
+        "push without primary package",
+    );
+    assert!(error.contains("primary"), "{error}");
+    assert_eq!(status_count(&mut no_primary, "pushes"), 0);
+    assert!(no_primary.host_mut().take_deliveries().is_empty());
+
+    let receivers = vec![receiver_component("PushReceiver", true, Some(SEND_PERMISSION))];
+    let mut session = push_session(receivers, true);
+    let synthetic = synthetic_uid(&mut session);
+    let saved_package = with_pms(&mut session, |state| {
+        state
+            .lookup(Some(SYNTHETIC_PACKAGE))
+            .cloned()
+            .expect("synthetic package")
+    });
+    with_store(&mut session, |store| {
+        let original = store.uid_grants.clone();
+        let mut stripped = original.clone();
+        for (_, _, grants) in &mut stripped {
+            grants.retain(|grant| grant != SEND_PERMISSION);
+        }
+        store.set_uid_grants(stripped);
+    });
+    let error = expect_module_rejected(
+        push_control(&mut session, json!({"data": {"k": "v"}})),
+        "push without live SEND",
+    );
+    assert!(error.contains("SEND"), "{error}");
+    assert!(session.host_mut().take_deliveries().is_empty());
+    assert_eq!(status_count(&mut session, "pushes"), 0);
+    let grants = with_pms(&mut session, |state| state.uid_grants());
+    with_store(&mut session, |store| store.set_uid_grants(grants));
+    with_store(&mut session, |store| {
+        assert_eq!(
+            store.check_uid_permission(synthetic as u32, SEND_PERMISSION),
+            PERMISSION_GRANTED
+        );
+    });
+
+    with_pms(&mut session, |state| {
+        let record = state
+            .packages
+            .iter_mut()
+            .find(|record| record.package.package_name == SYNTHETIC_PACKAGE)
+            .expect("synthetic record");
+        record
+            .granted_permissions
+            .retain(|permission| permission != SEND_PERMISSION);
+    });
+    let error = expect_module_rejected(
+        push_control(&mut session, json!({"data": {"k": "v"}})),
+        "push without package SEND",
+    );
+    assert!(error.contains("SEND"), "{error}");
+    with_pms(&mut session, |state| {
+        let record = state
+            .packages
+            .iter_mut()
+            .find(|record| record.package.package_name == SYNTHETIC_PACKAGE)
+            .expect("synthetic record");
+        *record = saved_package.clone();
+    });
+
+    let mut mismatched = saved_package.clone();
+    mismatched.app.uid += 1;
+    with_pms(&mut session, |state| {
+        let record = state
+            .packages
+            .iter_mut()
+            .find(|record| record.package.package_name == SYNTHETIC_PACKAGE)
+            .expect("synthetic record");
+        *record = mismatched;
+    });
+    let error = expect_module_rejected(
+        push_control(&mut session, json!({"data": {"k": "v"}})),
+        "push with mismatched module uid",
+    );
+    assert!(error.contains("uid"), "{error}");
+    assert!(session.host_mut().take_deliveries().is_empty());
+    assert_eq!(status_count(&mut session, "pushes"), 0);
+    assert_eq!(status_count(&mut session, "pending_acks"), 0);
+}
+
+#[test]
+fn push_is_rejected_on_stub_and_off_without_dispatch_or_counters() {
+    let mut session = core_session();
+    attach_gms_json(&mut session, Profile::Stub, &json!({})).expect("attach stub");
+    let error = expect_module_rejected(
+        push_control(&mut session, json!({"data": {"k": "v"}})),
+        "stub rejects push",
+    );
+    assert!(error.contains("stub"), "{error}");
+    assert_eq!(status_count(&mut session, "pushes"), 0);
+    assert_eq!(status_count(&mut session, "pending_acks"), 0);
+    assert!(session.host_mut().take_deliveries().is_empty());
+
+    session.detach_live(MODULE_ID).expect("detach stub");
+    let error = expect_module_rejected(
+        push_control(&mut session, json!({"data": {"k": "v"}})),
+        "off rejects push",
+    );
+    assert!(error.contains("off"), "{error}");
+    assert!(session.host_mut().take_deliveries().is_empty());
+}
+
+#[test]
+fn push_skips_unrelated_queue_traffic_and_dynamic_receivers_need_guest_binder_and_process() {
+    let receivers = vec![receiver_component("PushReceiver", true, Some(SEND_PERMISSION))];
+    let mut session = push_session(receivers, true);
+    let old_receiver = guest_binder(0, 0x2222);
+    with_atms(&mut session, |state| {
+        state
+            .ams
+            .install_dynamic_receiver(
+                old_receiver.0,
+                PRIMARY_PACKAGE,
+                FIXTURE_UID as u32,
+                None,
+                ReceiverFilter {
+                    actions: vec!["old.ACTION".to_string()],
+                    ..ReceiverFilter::default()
+                },
+                RECEIVER_EXPORTED,
+            )
+            .expect("old receiver");
+        assert_eq!(
+            state
+                .ams
+                .broadcast(
+                    &IntentFacts::action("old.ACTION"),
+                    0,
+                    0,
+                    None,
+                    &BroadcastSender::system(),
+                )
+                .expect("old broadcast"),
+            1
+        );
+    });
+    let old_delivery = PendingDelivery {
+        target: guest_binder(1, 0x1234),
+        interface: "test.Unrelated".to_string(),
+        code: 9,
+        method: "old".to_string(),
+        data: Parcel::new(),
+    };
+    session.host_mut().queue_delivery(old_delivery);
+
+    let result = push_control(
+        &mut session,
+        json!({"data": {"k": "v"}, "message_id": "new-msg"}),
+    )
+    .expect("new push");
+    assert_eq!(result["matched"], json!(1));
+    let (old_pending, pending_manifest) = with_atms(&mut session, |state| {
+        (state.ams.pending_receivers.clone(), state.ams.pending_manifest_receivers.len())
+    });
+    assert_eq!(old_pending.len(), 1);
+    assert_eq!(old_pending[0].intent.action.as_deref(), Some("old.ACTION"));
+    assert_eq!(old_pending[0].receiver, old_receiver.0);
+    assert_eq!(pending_manifest, 0);
+    let deliveries = session.host_mut().take_deliveries();
+    assert_eq!(
+        deliveries.len(),
+        3,
+        "old delivery, one push delivery, and the earlier queued dynamic delivery"
+    );
+    assert_eq!(deliveries[0].interface, "test.Unrelated");
+    assert_eq!(deliveries[0].target, guest_binder(1, 0x1234));
+    assert_eq!(deliveries[1].interface, "android.app.IApplicationThread");
+    assert_eq!(deliveries[1].target, PRIMARY_APP_THREAD);
+    assert_eq!(
+        schedule_receiver_intent(&deliveries[1]).action.as_deref(),
+        Some(ACTION_C2DM_RECEIVE)
+    );
+    assert_eq!(deliveries[2].interface, "android.content.IIntentReceiver");
+    assert_eq!(deliveries[2].target, old_receiver);
+    assert_eq!(status_count(&mut session, "pushes"), 1);
+    assert_eq!(status_count(&mut session, "pending_acks"), 1);
+
+    let dynamic = guest_binder(0, 0x5001);
+    let non_guest = BinderId(0x55);
+    let denied_private = guest_binder(0, 0x5002);
+    let missing_grant = guest_binder(0, 0x5003);
+    with_atms(&mut session, |state| {
+        for (binder, permission, flags) in [
+            (dynamic.0, None, RECEIVER_EXPORTED),
+            (non_guest.0, None, RECEIVER_EXPORTED),
+            (denied_private.0, None, RECEIVER_NOT_EXPORTED),
+            (
+                missing_grant.0,
+                Some(EXTRA_RECEIVER_PERMISSION.to_string()),
+                RECEIVER_EXPORTED,
+            ),
+        ] {
+            state
+                .ams
+                .install_dynamic_receiver(
+                    binder,
+                    PRIMARY_PACKAGE,
+                    FIXTURE_UID as u32,
+                    permission,
+                    ReceiverFilter {
+                        actions: vec![ACTION_C2DM_RECEIVE.to_string()],
+                        ..ReceiverFilter::default()
+                    },
+                    flags,
+                )
+                .expect("dynamic receiver");
+        }
+    });
+    let result = push_control(
+        &mut session,
+        json!({"data": {"k": "dynamic"}, "message_id": "dynamic-msg"}),
+    )
+    .expect("dynamic push");
+    let matched_dynamic = result["matched"].as_i64().expect("matched");
+    assert_eq!(matched_dynamic, 2, "one dynamic and one manifest receiver");
+    let deliveries = session.host_mut().take_deliveries();
+    assert_eq!(matched_dynamic as usize, deliveries.len());
+    let dynamic_deliveries: Vec<&PendingDelivery> = deliveries
+        .iter()
+        .filter(|delivery| delivery.interface == "android.content.IIntentReceiver")
+        .collect();
+    let manifest_deliveries: Vec<&PendingDelivery> = deliveries
+        .iter()
+        .filter(|delivery| delivery.interface == "android.app.IApplicationThread")
+        .collect();
+    assert_eq!(dynamic_deliveries.len(), 1);
+    assert!(dynamic_deliveries
+        .iter()
+        .any(|delivery| delivery.target == dynamic));
+    assert!(!dynamic_deliveries
+        .iter()
+        .any(|delivery| delivery.target == denied_private));
+    assert!(!dynamic_deliveries
+        .iter()
+        .any(|delivery| delivery.target == missing_grant));
+    assert!(!deliveries
+        .iter()
+        .any(|delivery| delivery.target == non_guest));
+    assert_eq!(manifest_deliveries.len(), 1);
+    assert_eq!(manifest_deliveries[0].target, PRIMARY_APP_THREAD);
+    assert_eq!(
+        schedule_receiver_intent(manifest_deliveries[0]).action.as_deref(),
+        Some(ACTION_C2DM_RECEIVE)
+    );
+}
+
+#[test]
+fn push_generates_distinct_ids_and_defaults_across_reattachments() {
+    let receivers = vec![receiver_component("PushReceiver", true, Some(SEND_PERMISSION))];
+    let mut session = push_session(receivers, true);
+    let first = push_control(&mut session, json!({"data": {"k": "one"}})).expect("first push");
+    let first_id = first["message_id"].as_str().expect("message id").to_string();
+    assert!(first_id.starts_with("acos-msg-"), "{first_id}");
+    assert_eq!(first["matched"], json!(1));
+    let deliveries = take_schedule_receiver_deliveries(&mut session);
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(string_extra(&deliveries[0].1, "from"), Some("acos-scripted"));
+    assert_eq!(
+        string_extra(&deliveries[0].1, "google.message_id"),
+        Some(first_id.as_str())
+    );
+    let second = push_control(&mut session, json!({"data": {"k": "two"}})).expect("second push");
+    let second_id = second["message_id"].as_str().expect("second id").to_string();
+    assert_ne!(first_id, second_id);
+    assert_eq!(take_schedule_receiver_deliveries(&mut session).len(), 1);
+
+    let old_node = messenger_node(&mut session);
+    session.detach_live(MODULE_ID).expect("detach gms");
+    assert_eq!(
+        session.host_mut().descriptor_of(old_node),
+        None,
+        "old messenger connection is gone"
+    );
+    attach_gms_json(&mut session, Profile::Scripted, &json!({})).expect("reattach gms");
+    let new_node = messenger_node(&mut session);
+    assert_ne!(new_node, old_node);
+    assert_eq!(status_count(&mut session, "pending_acks"), 0);
+    let third = push_control(&mut session, json!({"data": {"k": "three"}})).expect("third push");
+    let third_id = third["message_id"].as_str().expect("third id").to_string();
+    assert_ne!(third_id, first_id);
+    assert_ne!(third_id, second_id);
+    assert_eq!(take_schedule_receiver_deliveries(&mut session).len(), 1);
+    let ack = request_ack(
+        &mut session,
+        FIXTURE_UID as u32,
+        PRIMARY_PACKAGE,
+        Some(&third_id),
+        501,
+        true,
+    );
+    assert_ack_reply(&ack, 501, true);
+    assert_eq!(status_count(&mut session, "pending_acks"), 0);
+    assert_eq!(status_count(&mut session, "pushes"), 1);
+}
+
+#[test]
+fn pending_ack_capacity_rejects_overflow_before_dispatch_then_accepts_after_consume() {
+    let receivers = vec![receiver_component("PushReceiver", true, Some(SEND_PERMISSION))];
+    let mut session = push_session(receivers, true);
+    for index in 0..MAX_PENDING_ACKS {
+        let id = format!("cap-{index}");
+        let result = push_control(
+            &mut session,
+            json!({"data": {"k": "v"}, "message_id": id}),
+        )
+        .expect("push inside capacity");
+        assert_eq!(result["matched"], json!(1));
+    }
+    let deliveries = take_schedule_receiver_deliveries(&mut session);
+    assert_eq!(deliveries.len(), MAX_PENDING_ACKS);
+    assert_eq!(status_count(&mut session, "pending_acks"), MAX_PENDING_ACKS as u64);
+    assert_eq!(status_count(&mut session, "pushes"), MAX_PENDING_ACKS as u64);
+
+    let error = expect_module_rejected(
+        push_control(
+            &mut session,
+            json!({"data": {"k": "v"}, "message_id": "cap-overflow"}),
+        ),
+        "overflow rejected before dispatch",
+    );
+    assert!(error.contains("limit"), "{error}");
+    assert!(session.host_mut().take_deliveries().is_empty());
+    assert_eq!(status_count(&mut session, "pushes"), MAX_PENDING_ACKS as u64);
+    assert_eq!(status_count(&mut session, "pending_acks"), MAX_PENDING_ACKS as u64);
+
+    let ack = request_ack(
+        &mut session,
+        FIXTURE_UID as u32,
+        PRIMARY_PACKAGE,
+        Some("cap-0"),
+        601,
+        true,
+    );
+    assert_ack_reply(&ack, 601, true);
+    assert_eq!(status_count(&mut session, "pending_acks"), (MAX_PENDING_ACKS - 1) as u64);
+    let result = push_control(
+        &mut session,
+        json!({"data": {"k": "v"}, "message_id": "cap-overflow"}),
+    )
+    .expect("capacity available after consume");
+    assert_eq!(result["matched"], json!(1));
+    assert_eq!(take_schedule_receiver_deliveries(&mut session).len(), 1);
+    assert_eq!(status_count(&mut session, "pending_acks"), MAX_PENDING_ACKS as u64);
+    assert_eq!(status_count(&mut session, "pushes"), (MAX_PENDING_ACKS + 1) as u64);
+}
+
+#[test]
+fn ack_accepts_matching_pending_id_once_and_rejects_invalid_frames() {
+    let receivers = vec![receiver_component("PushReceiver", true, Some(SEND_PERMISSION))];
+    let mut session = push_session(receivers, true);
+    let result = push_control(
+        &mut session,
+        json!({"data": {"k": "v"}, "message_id": "ack-msg"}),
+    )
+    .expect("push");
+    assert_eq!(result["matched"], json!(1));
+    assert_eq!(take_schedule_receiver_deliveries(&mut session).len(), 1);
+    let synthetic = synthetic_uid(&mut session);
+
+    with_pms(&mut session, |state| {
+        state
+            .uid_packages
+            .push((9999, PRIMARY_PACKAGE.to_string()));
+    });
+    let wrong_uid = request_ack(
+        &mut session,
+        9999,
+        PRIMARY_PACKAGE,
+        Some("ack-msg"),
+        701,
+        true,
+    );
+    assert_ack_reply(&wrong_uid, 701, false);
+    with_pms(&mut session, |state| {
+        state
+            .uid_packages
+            .retain(|(uid, package)| !(*uid == 9999 && package == PRIMARY_PACKAGE));
+    });
+    let wrong_caller = request_ack(
+        &mut session,
+        synthetic as u32,
+        SYNTHETIC_PACKAGE,
+        Some("ack-msg"),
+        702,
+        true,
+    );
+    assert_ack_reply(&wrong_caller, 702, false);
+    let unknown = request_ack(
+        &mut session,
+        FIXTURE_UID as u32,
+        PRIMARY_PACKAGE,
+        Some("unknown-msg"),
+        703,
+        true,
+    );
+    assert_ack_reply(&unknown, 703, false);
+    let not_one_way = request_ack(
+        &mut session,
+        FIXTURE_UID as u32,
+        PRIMARY_PACKAGE,
+        Some("ack-msg"),
+        704,
+        false,
+    );
+    assert_ack_reply(&not_one_way, 704, false);
+    let missing_id = request_ack(
+        &mut session,
+        FIXTURE_UID as u32,
+        PRIMARY_PACKAGE,
+        None,
+        705,
+        true,
+    );
+    assert_ack_reply(&missing_id, 705, false);
+    let null_envelope = {
+        let node = messenger_node(&mut session);
+        let mut deliveries = send_ack_frame(
+            &mut session,
+            node,
+            FIXTURE_UID as u32,
+            706,
+            None,
+        )
+        .expect("null envelope ack reply");
+        deliveries.remove(0).1
+    };
+    assert_ack_reply(&null_envelope, 706, false);
+    assert_eq!(status_count(&mut session, "pending_acks"), 1);
+    assert_eq!(status_count(&mut session, "rejected_acks"), 6);
+
+    let accepted = request_ack(
+        &mut session,
+        FIXTURE_UID as u32,
+        PRIMARY_PACKAGE,
+        Some("ack-msg"),
+        707,
+        true,
+    );
+    assert_ack_reply(&accepted, 707, true);
+    assert_eq!(status_count(&mut session, "pending_acks"), 0);
+    assert_eq!(status_count(&mut session, "rejected_acks"), 6);
+    let replay = request_ack(
+        &mut session,
+        FIXTURE_UID as u32,
+        PRIMARY_PACKAGE,
+        Some("ack-msg"),
+        708,
+        true,
+    );
+    assert_ack_reply(&replay, 708, false);
+    assert_eq!(status_count(&mut session, "pending_acks"), 0);
+    assert_eq!(status_count(&mut session, "rejected_acks"), 7);
+    assert_eq!(status_count(&mut session, "pushes"), 1);
+}
+
+#[test]
+fn stale_node_is_rejected_after_reattach_and_detach_clears_pending_ack_state() {
+    let receivers = vec![receiver_component("PushReceiver", true, Some(SEND_PERMISSION))];
+    let mut session = push_session(receivers, true);
+    let old_node = messenger_node(&mut session);
+    let result = push_control(
+        &mut session,
+        json!({"data": {"k": "v"}, "message_id": "stale-msg"}),
+    )
+    .expect("push");
+    assert_eq!(result["matched"], json!(1));
+    assert_eq!(take_schedule_receiver_deliveries(&mut session).len(), 1);
+    session.detach_live(MODULE_ID).expect("detach gms");
+    attach_gms_json(&mut session, Profile::Scripted, &json!({})).expect("reattach gms");
+    let new_node = messenger_node(&mut session);
+    let stale_envelope = ack_envelope(PRIMARY_PACKAGE, Some("stale-msg"), true);
+    let error = send_ack_frame(
+        &mut session,
+        old_node,
+        FIXTURE_UID as u32,
+        801,
+        Some(&stale_envelope),
+    )
+    .expect_err("stale connection rejected");
+    assert!(!error.to_string().is_empty());
+    assert!(session.host_mut().take_deliveries().is_empty());
+    let ack = request_ack(
+        &mut session,
+        FIXTURE_UID as u32,
+        PRIMARY_PACKAGE,
+        Some("stale-msg"),
+        802,
+        true,
+    );
+    assert_ack_reply(&ack, 802, false);
+    assert_eq!(status_count(&mut session, "pending_acks"), 0);
+    assert_eq!(status_count(&mut session, "rejected_acks"), 1);
+    let result = push_control(
+        &mut session,
+        json!({"data": {"k": "v"}, "message_id": "fresh-msg"}),
+    )
+    .expect("fresh push");
+    assert_eq!(result["matched"], json!(1));
+    assert_eq!(take_schedule_receiver_deliveries(&mut session).len(), 1);
+    let fresh = request_ack(
+        &mut session,
+        FIXTURE_UID as u32,
+        PRIMARY_PACKAGE,
+        Some("fresh-msg"),
+        803,
+        true,
+    );
+    assert_ack_reply(&fresh, 803, true);
+    assert_eq!(status_count(&mut session, "pending_acks"), 0);
+    assert_eq!(status_count(&mut session, "rejected_acks"), 1);
+    assert_eq!(new_node, messenger_node(&mut session));
+}
+
+#[test]
+fn target_death_clears_pending_ack_state_for_service_and_objects_paths() {
+    let receivers = vec![receiver_component("PushReceiver", true, Some(SEND_PERMISSION))];
+    let mut session = push_session(receivers, true);
+    let result = push_control(
+        &mut session,
+        json!({"data": {"k": "v"}, "message_id": "death-service"}),
+    )
+    .expect("push");
+    assert_eq!(result["matched"], json!(1));
+    assert_eq!(take_schedule_receiver_deliveries(&mut session).len(), 1);
+    session.host_mut().service_process_died(7);
+    assert_eq!(status_count(&mut session, "pending_acks"), 1);
+    session.host_mut().service_process_died(0);
+    assert_eq!(status_count(&mut session, "pending_acks"), 0);
+    let ack = request_ack(
+        &mut session,
+        FIXTURE_UID as u32,
+        PRIMARY_PACKAGE,
+        Some("death-service"),
+        901,
+        true,
+    );
+    assert_ack_reply(&ack, 901, false);
+    assert_eq!(status_count(&mut session, "rejected_acks"), 1);
+
+    let result = push_control(
+        &mut session,
+        json!({"data": {"k": "v"}, "message_id": "death-objects"}),
+    )
+    .expect("second push");
+    assert_eq!(result["matched"], json!(1));
+    assert_eq!(take_schedule_receiver_deliveries(&mut session).len(), 1);
+    resource_objects_process_died(&mut session, 4242);
+    assert_eq!(status_count(&mut session, "pending_acks"), 0);
+    let ack = request_ack(
+        &mut session,
+        FIXTURE_UID as u32,
+        PRIMARY_PACKAGE,
+        Some("death-objects"),
+        902,
+        true,
+    );
+    assert_ack_reply(&ack, 902, false);
+    assert_eq!(status_count(&mut session, "rejected_acks"), 2);
+}
+
+fn resource_objects_process_died(session: &mut SessionModules, pid: i32) {
+    session.host_mut().objects_process_died(pid);
 }

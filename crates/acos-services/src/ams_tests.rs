@@ -1246,6 +1246,8 @@
     fn performreceive_sticky_argument_follows_initial_sticky() {
         let mut receiver = PendingReceiver {
             receiver: 7,
+            owner_package: "android".into(),
+            owner_uid: 1000,
             intent: IntentFacts::action("android.intent.action.BATTERY_CHANGED"),
             sender: BroadcastSender::system(),
             result_code: 0,
@@ -2171,6 +2173,7 @@
         };
         let mut receiver = PendingManifestReceiver {
             package: "dest.pkg".into(),
+            owner_uid: 10_170,
             class: "dest.pkg.Receiver".into(),
             intent: intent.clone(),
             sender: sender.clone(),
